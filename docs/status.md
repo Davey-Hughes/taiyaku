@@ -78,7 +78,7 @@ boundary only a spoke has, which a reader found at one press.
 
 ## What is built
 
-Five crates, 762 tests, plus 1,343 in `web/`'s TypeScript — 982 in the `node`
+Five crates, 764 tests, plus 1,343 in `web/`'s TypeScript — 982 in the `node`
 project and 361 in the `jsdom` one — and sixteen more in a
 **browser** project of its own, no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, plus `axum`, `tokio`,
@@ -96,7 +96,7 @@ unmeasured when the browser is absent. That adds `@vitest/browser`,
 `@vitest/browser-playwright` and `playwright` to `web/`'s dev dependencies;
 the runtime list above is unchanged. That list did not grow for L1: zoom is a CSS transform and
 a page of arithmetic, and its corpus experiment fingerprints with `image` and
-`rayon` exactly as `align` already did. Seventeen of the 762 are standing checks gated on
+`rayon` exactly as `align` already did. Seventeen of the 764 are standing checks gated on
 `TAIYAKU_CORPUS` — ten in `crates/taiyaku-cli/src/corpus.rs`, three in
 `crates/taiyaku-serve/src/corpus.rs` and four in
 `crates/taiyaku-cli/src/score_corpus.rs` — one of which also needs
@@ -321,13 +321,29 @@ to be properties of two editions rather than of alt editions in general. 1,938
 pages, 25 known credit pages, every candidate extracted and looked at: **signal
 1 is precision 21 of 23, and recall 13 of 15 over the three editions swept
 exhaustively** — the other seven had only flagged pages viewed, so their
-denominators are floors. `MAX_CREDIT_RUN`'s justification no longer
+denominators are floors. *Wave 2 has since taken this to thirteen editions, and
+wave 3 to fourteen: 2,557 pages, 41 known credit pages. Signal 1 is precision 23
+of 25 and finds 23 of the 41 now known. **No rule is correct on all of them, and
+the trade is a measured frontier rather than a gap to close by trying harder:**
+holding the aspect test and sweeping the area threshold gives zero false
+positives at 0.5x to 0.6x the volume's median page
+area, missing 9 of 41, or zero misses at 0.8x to 1.0x for the price of four
+false positives. **This is in progress and nothing in the binary depends on
+it.**
+Wave 2 added an edition with its credit page at a chapter's **start**, which
+signal 1's last-index rule cannot see and which contradicts `UnpairedRun`'s own
+doc. Wave 3 added a webtoon whose alignment is **refused outright** — 0 whole
+pairings of 321 slots, so signal 1 has no input at all — and whose six credit
+pages the size rule misses, because tall scroll strips make the median page
+large enough that a credit page clears the half-median cut. That blind spot was
+pre-registered before the edition was viewed, and it is **relative** rather
+than about resolution.* `MAX_CREDIT_RUN`'s justification no longer
 holds either: `kobayashi-v01` page 152 is a credits card inside a run of 2,
 which the doc comment says had never been measured. And a page's **size** turns
 out to beat its position — area below half the volume's median *and* aspect more
 than 15% off it is 25 of 25 on both counts, reads no alignment, and was
 pre-registered against three held-out editions before they were viewed. See
-`notes.md`, "Ten alt editions, and the three signals that did not survive
+`notes.md`, "Fourteen alt editions, and the four signals that did not survive
 them", and `docs/superpowers/specs/2026-08-13-credit-size-rule-prediction.md`.
 
 `regions` keeps that discipline for a fourth question and is **the first command
