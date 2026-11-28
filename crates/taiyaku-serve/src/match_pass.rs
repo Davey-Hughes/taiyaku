@@ -46,13 +46,21 @@ pub(crate) struct PassSettings {
     /// Asked with each pair as it is scored, the smaller digest first.
     #[cfg(test)]
     pub(crate) after_scoring: Option<PairHook>,
+    /// Asked inside each derive the pass runs, once the library's derive has
+    /// returned and while the job lock and the lease are still held.
+    #[cfg(test)]
+    pub(crate) while_deriving: Option<Hook>,
     /// Asked once each derive the pass runs has ended, and the feed's `ended`
     /// has moved.
     #[cfg(test)]
     pub(crate) after_derive: Option<Hook>,
+    /// Asked with the line the pass says once each derive it runs has ended.
+    #[cfg(test)]
+    pub(crate) after_line: Option<LineHook>,
 }
 
-/// What [`PassSettings::after_derive`] calls.
+/// What [`PassSettings::while_deriving`] and [`PassSettings::after_derive`]
+/// call.
 #[cfg(test)]
 pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
@@ -63,6 +71,10 @@ pub(crate) type DigestHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// What [`PassSettings::after_scoring`] calls.
 #[cfg(test)]
 pub(crate) type PairHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// What [`PassSettings::after_line`] calls.
+#[cfg(test)]
+pub(crate) type LineHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl Default for PassSettings {
     fn default() -> Self {
@@ -76,7 +88,11 @@ impl Default for PassSettings {
             #[cfg(test)]
             after_scoring: None,
             #[cfg(test)]
+            while_deriving: None,
+            #[cfg(test)]
             after_derive: None,
+            #[cfg(test)]
+            after_line: None,
         }
     }
 }
@@ -103,6 +119,16 @@ impl PassSettings {
     fn scoring(&self, _: &(String, String)) {}
 
     #[cfg(test)]
+    fn deriving(&self) {
+        if let Some(hook) = &self.while_deriving {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn deriving(&self) {}
+
+    #[cfg(test)]
     fn derived(&self) {
         if let Some(hook) = &self.after_derive {
             hook();
@@ -111,6 +137,17 @@ impl PassSettings {
 
     #[cfg(not(test))]
     fn derived(&self) {}
+
+    /// Says `line`, the pass's line once a derive has ended. One body in both
+    /// builds, so the call a test reads through `after_line` is the call that
+    /// writes the line.
+    fn say_derived(&self, line: &str) {
+        #[cfg(test)]
+        if let Some(hook) = &self.after_line {
+            hook(line);
+        }
+        say(line);
+    }
 }
 
 /// The match pass in [`ServeState`]: whether one runs, and its job.
@@ -146,12 +183,13 @@ impl Deriver {
         let spawned = std::thread::Builder::new()
             .name("match-derive".to_owned())
             .spawn(move || {
-                // Until the pass, and with it `to`, is dropped. A derive that
-                // panics leaves the thread to run the next.
+                // Until the pass, and with it `to`, is dropped. A panic past
+                // `derive_after`'s own catch, which can come only once the
+                // derive has ended, leaves the thread to run the next.
                 for work in from {
                     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(work)) {
                         say(&format!(
-                            "the derive panicked: {}",
+                            "the derive's thread panicked after the derive: {}",
                             panic_message(payload.as_ref())
                         ));
                     }
@@ -568,7 +606,8 @@ fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, at_bar: usize) {
         ));
         return;
     }
-    // An error is a derive that panicked, which its thread has said.
+    // An error is a panic past `derive_after`'s own catch, which the derive's
+    // thread has said.
     let _ = ended.recv();
 }
 
@@ -589,23 +628,33 @@ fn derive_after(state: &ServeState, job: &Job, at_bar: usize) {
     let Some(settings) = &state.matches.settings else {
         return;
     };
-    let Some(derived) = derived(state, settings.poll, job) else {
+    // A derive that panics is caught here, not by `Deriver::spawn`'s catch: the
+    // works it wrote before the panic are committed and stay, so the registry
+    // reads them and `ended` moves for them, as after a derive that returns
+    // (O631). Caught rather than guarded, so the refresh and the raise run on
+    // the ordinary path, once `derived` has let go of the job lock, the lease
+    // and the connection, and never during an unwind.
+    let caught = std::panic::catch_unwind(AssertUnwindSafe(|| derived(state, settings, job)));
+    let Some(derived) = caught.transpose() else {
         return;
     };
     crate::registry::refresh_before_a_job_says_it_wrote(state);
     state.jobs_ended.ended.fetch_add(1, Ordering::SeqCst);
     settings.derived();
-    say(&derived_line(at_bar, &derived));
+    settings.say_derived(&derived_line(at_bar, &derived));
 }
 
 /// What the pass says once a derive after storing `at_bar` pairs from the
 /// bar up has ended: what it derived and how many files stand joined by
 /// content, the count an admin reads to see the pairs did join; or why it
-/// failed.
-fn derived_line(at_bar: usize, derived: &Result<derive::DeriveReport, String>) -> String {
+/// failed; or that it panicked, and what the panic said.
+fn derived_line(
+    at_bar: usize,
+    derived: &std::thread::Result<Result<derive::DeriveReport, String>>,
+) -> String {
     let pairs = pairs(at_bar);
     match derived {
-        Ok(report) => format!(
+        Ok(Ok(report)) => format!(
             "stored {at_bar} {pairs} at the bar, then derived {} series, {} works, {} editions \
              and {} members; {} {} joined by content",
             report.series,
@@ -615,7 +664,13 @@ fn derived_line(at_bar: usize, derived: &Result<derive::DeriveReport, String>) -
             report.joined,
             if report.joined == 1 { "file" } else { "files" }
         ),
-        Err(why) => format!("stored {at_bar} {pairs} at the bar, then the derive failed: {why}"),
+        Ok(Err(why)) => {
+            format!("stored {at_bar} {pairs} at the bar, then the derive failed: {why}")
+        }
+        Err(payload) => format!(
+            "stored {at_bar} {pairs} at the bar, then the derive panicked: {}",
+            panic_message(payload.as_ref())
+        ),
     }
 }
 
@@ -623,15 +678,19 @@ fn derived_line(at_bar: usize, derived: &Result<derive::DeriveReport, String>) -
 /// `job` was cancelled first, or the store or the lease refused, said.
 fn derived(
     state: &ServeState,
-    poll: Duration,
+    settings: &PassSettings,
     job: &Job,
 ) -> Option<Result<derive::DeriveReport, String>> {
-    let _job_lock = the_job_lock(state, poll, job)?;
+    let _job_lock = the_job_lock(state, settings.poll, job)?;
     let working = state.library.working().map_err(|why| say(&why)).ok()?;
     let lease = the_lease(&state.library, job)
         .map_err(|why| say(&why))
         .ok()??;
-    Some(lease.holding(|| derive::derive_with(&working, derive::Documents::Reconcile)))
+    Some(lease.holding(|| {
+        let report = derive::derive_with(&working, derive::Documents::Reconcile);
+        settings.deriving();
+        report
+    }))
 }
 
 /// The job lock, waiting for it where another job holds it, looking again

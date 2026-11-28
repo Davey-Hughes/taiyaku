@@ -4088,7 +4088,8 @@ async fn a_roots_patch_may_still_clear_exclude_globs() {
 }
 
 /// A caught panic's message is read from a `&str` payload, from a `String`
-/// one, and, from any other, is said not to be readable.
+/// one, and, from any other, is said not to be readable, in words that name
+/// nothing that panicked, since each caller names that before them.
 #[test]
 fn a_panics_message_is_read_from_either_string_payload() {
     let caught = |f: fn()| std::panic::catch_unwind(f).expect_err("panics");
@@ -4104,12 +4105,13 @@ fn a_panics_message_is_read_from_either_string_payload() {
     );
     assert_eq!(
         crate::scan_jobs::panic_message(caught(|| std::panic::panic_any(7_u8)).as_ref()),
-        "the scan panicked with a payload that names no message"
+        "its payload names no message"
     );
 }
 
 /// A root's scan that panics is its `{"error": …}` and says so in the
-/// sentence's first words.
+/// sentence's first words, and only there where its payload names no
+/// message (O630).
 #[test]
 fn a_scan_that_panicked_is_an_error_report_that_says_so() {
     let outcome = std::panic::catch_unwind(|| -> Result<Vec<serde_json::Value>, String> {
@@ -4118,6 +4120,10 @@ fn a_scan_that_panicked_is_an_error_report_that_says_so() {
     assert_eq!(
         crate::scan_jobs::reports_of(1, outcome),
         vec![serde_json::json!({ "error": "the scan panicked: a walk went wrong" })]
+    );
+    assert_eq!(
+        crate::scan_jobs::reports_of(1, Err(Box::new(7_u8))),
+        vec![serde_json::json!({ "error": "the scan panicked: its payload names no message" })]
     );
     assert_eq!(
         crate::scan_jobs::reports_of(1, Ok(Err("it failed".to_string()))),
