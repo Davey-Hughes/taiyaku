@@ -370,6 +370,30 @@ fn a_panic_in_one_file_ends_nothing() {
     assert_eq!(outcome_of(&library, &root, reads), Some(Outcome::Whole));
 }
 
+/// A read whose panic names no message, as `std::panic::panic_any` can give,
+/// is stored as the read's panic, not as a scan's: the reason names the read
+/// once, and nothing else as what panicked (O630).
+#[test]
+fn a_read_whose_panic_names_no_message_is_said_to_be_the_reads() {
+    let (fixture, library, root) = scanned("pass-panics-unworded", &VOLUMES[..1]);
+    let panics = VOLUMES[0];
+    let settings = hooked(PassSettings::default(), move |path, _| {
+        if path.ends_with(panics) {
+            std::panic::panic_any(7_u8);
+        }
+    });
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let panicked = row_of(&library, &root, panics).expect("the file that panicked has a row");
+    assert_eq!(panicked.outcome, Outcome::Unreadable);
+    assert_eq!(
+        panicked.reason.as_deref(),
+        Some("reading it panicked: its payload names no message")
+    );
+}
+
 /// Read from the worker's own thread, as `priority`'s test reads its own.
 #[test]
 fn a_worker_runs_niced_and_idle() {

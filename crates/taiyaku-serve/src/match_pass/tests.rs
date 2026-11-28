@@ -1027,6 +1027,120 @@ fn the_pass_derive_moves_ended_once_the_registry_holds_the_join() {
     );
 }
 
+/// O631: a derive that panics once its works are written still has the
+/// registry read them before it moves `ended`, once, as a derive that returns
+/// does, so a page that reads again then is served the join. The hook panics
+/// with the job lock and the lease held, as a panic inside the library's
+/// derive would, and counts its call only while the lease reads held. No
+/// refresher runs here, so the derive's own refresh alone can serve the join;
+/// the watcher stops once the pass has ended, so a pass that never moves
+/// `ended` fails at once.
+#[test]
+fn a_pass_derive_that_panics_moves_ended_once_the_registry_holds_its_writes() {
+    let panics = Arc::new(AtomicUsize::new(0));
+    let fixture = Fixture::new("match-pass-derive-panics");
+    let (library, en, ja) = an_english_volume_and_its_raw(&fixture);
+    let host: String = {
+        let conn = library.conn();
+        let id = holders(&conn, &en)[0];
+        conn.query_row("SELECT slug FROM work WHERE id = ?1", [id], |r| r.get(0))
+            .expect("the English volume's slug")
+    };
+    let settings = PassSettings {
+        while_deriving: Some(Arc::new({
+            let (panics, library) = (Arc::clone(&panics), Arc::clone(&library));
+            move || {
+                if library.derive_running() {
+                    panics.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!("a derive bug");
+            }
+        })),
+        ..polling()
+    };
+    let state = Arc::new(ServeState {
+        library: Arc::clone(&library),
+        works: crate::Works::library(&library).expect("projects the works"),
+        matches: Arc::new(Pass::with(settings)),
+        ..test_support::state(&fixture)
+    });
+    assert_eq!(
+        served_editions(&state, &host),
+        ["en"],
+        "the fixture: the registry holds the English volume alone"
+    );
+    let before = ended(&state);
+
+    kick(&state);
+    let (watching, watched) = (Arc::clone(&state), host.clone());
+    let served = std::thread::spawn(move || {
+        loop {
+            // Read before `ended`: a pass seen ended has moved it by then, if
+            // it ever does.
+            let settled = watching.matches.settle(Duration::ZERO);
+            if ended(&watching) != before {
+                return Some(served_editions(&watching, &watched));
+            }
+            if settled {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+    });
+    assert!(state.matches.settle(SETTLE), "the pass ends");
+
+    assert_eq!(
+        panics.load(Ordering::SeqCst),
+        1,
+        "the derive panicked, once, with the lease held"
+    );
+    assert_eq!(
+        ended(&state),
+        before + 1,
+        "the derive that panicked moved `ended` once"
+    );
+    {
+        let conn = library.conn();
+        assert_eq!(
+            holders(&conn, &ja),
+            holders(&conn, &en),
+            "the fixture: the derive joined the raw before it panicked"
+        );
+    }
+    assert_eq!(
+        served.join().expect("the watcher ends"),
+        Some(vec!["en".to_owned(), "ja".to_owned()]),
+        "a page that read again as the derive that panicked moved `ended` is served the work \
+         with the raw joined to it"
+    );
+}
+
+/// O631: a pass whose derive panics says its line once, naming the panic, as
+/// a pass whose derive returns says what it derived.
+#[test]
+fn a_pass_derive_that_panics_says_so_in_the_pass_line() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let fixture = Fixture::new("match-pass-derive-panics-said");
+    let (library, _, _) = an_english_volume_and_its_raw(&fixture);
+    let settings = PassSettings {
+        while_deriving: Some(Arc::new(|| panic!("a derive bug"))),
+        after_line: Some(Arc::new({
+            let lines = Arc::clone(&lines);
+            move |line: &str| locked(&lines).push(line.to_owned())
+        })),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(library, &fixture, settings);
+
+    kicked(&state);
+
+    assert_eq!(
+        *locked(&lines),
+        ["stored 1 pair at the bar, then the derive panicked: a derive bug"],
+        "the pass said its line once, naming the panic"
+    );
+}
+
 /// The keys of the editions `state`'s registry serves for `slug`, none where
 /// it holds no such work.
 fn served_editions(state: &ServeState, slug: &str) -> Vec<String> {
@@ -1039,7 +1153,8 @@ fn served_editions(state: &ServeState, slug: &str) -> Vec<String> {
 
 /// The line the pass says after its derive names each count of the report
 /// it reads, the files joined by content among them, each distinct so one
-/// read in another's place shows.
+/// read in another's place shows; and, where the derive panicked, that it
+/// did and what it said, or that it said nothing readable (O630, O631).
 #[test]
 fn the_derive_line_counts_the_files_joined_by_content() {
     let report = derive::DeriveReport {
@@ -1057,9 +1172,11 @@ fn the_derive_line_counts_the_files_joined_by_content() {
 
     assert_eq!(
         [
-            derived_line(1, &Ok(report)),
-            derived_line(7, &Ok(more)),
-            derived_line(1, &Err("the store refused".to_owned())),
+            derived_line(1, &Ok(Ok(report))),
+            derived_line(7, &Ok(Ok(more))),
+            derived_line(1, &Ok(Err("the store refused".to_owned()))),
+            derived_line(1, &Err(Box::new("a derive bug"))),
+            derived_line(2, &Err(Box::new(7_u8))),
         ],
         [
             "stored 1 pair at the bar, then derived 2 series, 3 works, 4 editions and 5 members; \
@@ -1067,6 +1184,8 @@ fn the_derive_line_counts_the_files_joined_by_content() {
             "stored 7 pairs at the bar, then derived 2 series, 3 works, 4 editions and 5 members; \
              6 files joined by content",
             "stored 1 pair at the bar, then the derive failed: the store refused",
+            "stored 1 pair at the bar, then the derive panicked: a derive bug",
+            "stored 2 pairs at the bar, then the derive panicked: its payload names no message",
         ]
     );
 }

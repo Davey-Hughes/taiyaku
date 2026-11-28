@@ -968,19 +968,17 @@ pub(crate) fn status_sent(
     }
 }
 
-/// What a caught panic said, or that it said nothing readable.
+/// What a caught panic said, where its payload is a string, as `panic!`'s
+/// is; for any other payload, that it names no message. It names nothing that
+/// panicked: each caller's own words before it do, whether a scan, the match
+/// pass's derive, a fingerprint read or a refresh before a job says it has
+/// written (O630).
 pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    panic_text(payload)
-        .unwrap_or_else(|| "the scan panicked with a payload that names no message".to_string())
-}
-
-/// What a caught panic said, where it said it as a string: none for any other
-/// payload, which each caller words for what panicked.
-pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> Option<String> {
     payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "its payload names no message".to_string())
 }
 
 /// What each of `count` directories' registry entry then holds: `outcome`'s
