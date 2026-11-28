@@ -443,9 +443,7 @@ fn refresh_caught(state: &crate::ServeState, refresh: impl FnOnce(&crate::ServeS
         let _ = writeln!(
             std::io::stderr(),
             "taiyaku: a refresh before a job says it has written panicked: {}",
-            crate::scan_jobs::panic_text(panicked.as_ref())
-                .as_deref()
-                .unwrap_or("its payload names no message")
+            crate::scan_jobs::panic_message(panicked.as_ref())
         );
     }
 }
