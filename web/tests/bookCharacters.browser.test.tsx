@@ -81,6 +81,22 @@ const nights = {
   },
 }
 
+/**
+ * `nights` with every other block begun by the name, so that beside a docked
+ * panel one lies in the reading area's left third as others lie in its right.
+ */
+const woken = {
+  ...nights,
+  editions: {
+    en: {
+      ...nights.editions.en,
+      blocks: Array.from({ length: 40 }, (_, n) =>
+        para(n % 2 ? `Ned Reed woke. ${NIGHT}` : NIGHT),
+      ),
+    },
+  },
+}
+
 /** The same book with a second edition beside it, block for block, to compare. */
 const twoEditions = {
   ...keepers,
@@ -401,6 +417,22 @@ function shownInPanel(box: DOMRect) {
     box.left >= panel.left - 0.5 &&
     box.right <= panel.right + 0.5
   )
+}
+
+/**
+ * The reading area whose thirds a tap on a paged text is read by:
+ * `.book-area`, less the room kept beside the text for a docked panel as
+ * its margin.
+ */
+function readingAreaOf(text: HTMLElement) {
+  const box = (
+    text.closest('.book-area') as HTMLElement
+  ).getBoundingClientRect()
+  const style = getComputedStyle(text)
+  return {
+    left: box.left + Number.parseFloat(style.marginLeft),
+    right: box.right - Number.parseFloat(style.marginRight),
+  }
 }
 
 /**
@@ -792,6 +824,69 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
     expect(scrolledTo(text)).toEqual(book)
     expect(panel.getBoundingClientRect().height).toBeCloseTo(box.height, 0)
   })
+
+  it.each(['left', 'right'] as const)(
+    'goes with the look-up at a press on a marked name in the reading area’s %s third, drawing no card for it and turning no page',
+    async (side) => {
+      const asked: string[] = []
+      const { host, text } = await openBook({
+        drawn: woken,
+        prefs: { 'book-layout': { mode: 'scroll', paged: true } },
+        who: (words) => {
+          asked.push(words)
+          return { cards: [NED], length: 8 }
+        },
+      })
+      // A page on, so that a turn either way would move the text.
+      key('PageDown')
+      await wait(150)
+      const screen = text.getBoundingClientRect()
+      const names = Array.from({ length: 40 }, (_, n) => n)
+        .flatMap((n) =>
+          [0, 1, 2].map((nth) => wordsIn(host, n, 'Ned Reed', nth)),
+        )
+        .map((range) => range.getBoundingClientRect())
+      // A name in the middle third, where a press on a paged text looks up.
+      const name = names.find(
+        (box) =>
+          box.left > screen.left + screen.width * 0.4 &&
+          box.right < screen.left + screen.width * 0.6 &&
+          box.top > screen.top &&
+          box.bottom < screen.bottom,
+      ) as DOMRect
+      await press(pointer, [name.left + 8, name.top + name.height / 2])
+      await cardsDrawn()
+      expect(asked).toHaveLength(1)
+      // Read with the panel docked, which narrows the area and moves the text.
+      const area = readingAreaOf(text)
+      const third = (area.right - area.left) / 3
+      const page = text.getBoundingClientRect()
+      const panel = (panelEl() as HTMLElement).getBoundingClientRect()
+      const mark = ranges('book-mention')
+        .flatMap((range) => [...range.getClientRects()])
+        .find(
+          (box) =>
+            (side === 'left'
+              ? box.right < area.left + third
+              : box.left > area.right - third) &&
+            box.left >= page.left &&
+            box.right <= page.right &&
+            box.top >= page.top &&
+            box.bottom <= page.bottom &&
+            !meets(box, panel),
+        )
+      expect(mark).toBeDefined()
+      const at = middle(mark as DOMRect)
+      expect(text.contains(document.elementFromPoint(...at))).toBe(true)
+      const place = scrolledTo(text)
+      expect(place[0]).toBeGreaterThan(0)
+      await press(pointer, at)
+      // Asked for the first press alone: no card was looked up for this one.
+      expect(asked).toHaveLength(1)
+      expect(scrolledTo(text)).toEqual(place)
+      expect(panelEl()).toBeNull()
+    },
+  )
 })
 
 describe('the marks under an open look-up', () => {
