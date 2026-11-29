@@ -741,7 +741,9 @@ a.account-button {
     background: var(--scrim);
   }
 
-  :root:has(.library.menu-open) {
+  /* Not under a reader: the page kept hidden under it may hold its menu
+   * open. */
+  :root:not(:has(.reader-route, .reader)):has(.library.menu-open) {
     overflow: hidden;
   }
 }

@@ -4,9 +4,11 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  drawnAddresses,
   emptyReads,
   entryOf,
   heldCounts,
+  hold,
   IDLE_KEPT,
   invalidate,
   invalidatePrefix,
@@ -38,6 +40,39 @@ function listenUntilOff(path: string, listener: () => void = vi.fn()) {
   return off
 }
 
+const holds: (() => void)[] = []
+
+/**
+ * `hold(addresses)`, released after the test too: `emptyReads` leaves pins
+ * to their holders, so one left would keep its address in the next test.
+ */
+function holdUntilOff(addresses: readonly string[]) {
+  const release = hold(addresses)
+  holds.push(release)
+  return release
+}
+
+/** A read whose client call answers `answer` at once, every time. */
+function answered(path: string, answer: string) {
+  return read<string>(
+    path,
+    vi.fn(() => Promise.resolve(answer)),
+  )
+}
+
+/** `count` answered reads under `/api/idle/<tag>/`, each answering its address. */
+function others(count: number, tag = 'other') {
+  return Array.from({ length: count }, (_, i) => {
+    const path = `/api/idle/${tag}/${i}`
+    return answered(path, path)
+  })
+}
+
+/** How many requests `r`'s client call has been sent. */
+function fetchesOf(r: Read<unknown>) {
+  return vi.mocked(r.fetch).mock.calls.length
+}
+
 /** Lets every request already settled run its handlers. */
 const landed = () => new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -66,6 +101,7 @@ function expectKept(reads: readonly { read: Read<unknown> }[]) {
 
 afterEach(() => {
   for (const off of subscriptions.splice(0)) off()
+  for (const release of holds.splice(0)) release()
   emptyReads()
 })
 
@@ -806,6 +842,62 @@ describe('the bound on entries nothing draws (IDLE_KEPT)', () => {
     expect(entryOf(out.read)?.answer).toBe('landed')
     expect(out.fetch).toHaveBeenCalledTimes(1)
     expectKept(idle.slice(1))
+  })
+
+  it('keeps a held entry past the idle bound, and lets it go once released', async () => {
+    const A = answered('/api/a', 'a')
+    await readSet([A])
+    const release = holdUntilOff([A.address])
+    const idle = others(IDLE_KEPT + 1)
+    await readSet(idle)
+    expect(entryOf(A)?.answer).toBe('a')
+    // Neither dropped nor counted: one more than the bound drops one only.
+    expect(idle.map((r) => entryOf(r) !== undefined)).toEqual([
+      false,
+      ...idle.slice(1).map(() => true),
+    ])
+
+    release()
+    // Not trimmed by the release itself: the next landing trims.
+    expect(entryOf(A)?.answer).toBe('a')
+    await readSet(others(1, 'more'))
+    expect(entryOf(A)).toBeUndefined()
+  })
+
+  it('marks a held entry stale on invalidate and sends nothing for it', async () => {
+    const A = answered('/api/a', 'a')
+    await readSet([A])
+    holdUntilOff([A.address])
+    await invalidate(A)
+    expect([fetchesOf(A), entryOf(A)?.stale]).toEqual([1, true])
+  })
+
+  it('lets go of one hold only, however often its answer is called', () => {
+    const one = holdUntilOff(['/api/a'])
+    const other = holdUntilOff(['/api/a'])
+    one()
+    one()
+    const afterOne = heldCounts().pinned
+    other()
+    expect([afterOne, heldCounts().pinned]).toEqual([1, 0])
+  })
+
+  it('leaves holds to their holders when emptied, so an older hold’s answer takes nothing from a newer one', () => {
+    const older = holdUntilOff(['/api/a'])
+    emptyReads()
+    holdUntilOff(['/api/a'])
+    older()
+    expect(heldCounts().pinned).toBe(1)
+  })
+
+  it('names the addresses something draws', async () => {
+    const kept = ['/api/a', '/api/b', '/api/c'].map((p) => answered(p, p))
+    await readSet(kept)
+    const offA = listenUntilOff('/api/a')
+    listen('/api/b')
+    const both = [...drawnAddresses()].sort()
+    offA()
+    expect([both, drawnAddresses()]).toEqual([['/api/a', '/api/b'], ['/api/b']])
   })
 })
 

@@ -711,10 +711,12 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
     ])
   })
 
-  it('restores a series page drawn after a wait once it draws', async () => {
+  // Left for the Library view, with no reader between: a series page left
+  // for a reader is kept under it and shown again at once, so it never waits.
+  it('restores a series page drawn after a wait once it draws, on Back from the Library view', async () => {
     const host = await app(width, '/series/1')
     await scroll(host, 1500)
-    await open('/read/work-1')
+    await open('/')
     const reread = deferred<Awaited<ReturnType<typeof library.oneSeries>>>()
     vi.mocked(library.oneSeries).mockReturnValueOnce(reread.promise)
     act(() => {

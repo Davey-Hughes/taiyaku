@@ -1,0 +1,491 @@
+import { act, type ReactNode, useState } from 'react'
+import { MemoryRouter, type NavigateFunction, useNavigate } from 'react-router'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as api from '../src/api'
+import * as library from '../src/library'
+import { ABOUT, LIBRARY_STATUS, seriesRead } from '../src/pageReads'
+import { entryOf, heldCounts, IDLE_KEPT, read, readSet } from '../src/reads'
+import { AppRoutes } from '../src/Routes'
+import { deferred, flush, land } from './support/async'
+import { mount } from './support/mount'
+import { fakeStorage } from './support/storage'
+
+/**
+ * The page under a reader, through `AppRoutes` under `MemoryRouter`. Both
+ * readers are a stand-in that reports what a reader reports only when one of
+ * its buttons is pressed, and names its tab as a reader does.
+ */
+
+interface StandIn {
+  onLeave: () => void
+  onSeries?: (series: { id: number; title: string } | null) => void
+  onDrawn?: () => void
+}
+
+const { standIn } = vi.hoisted(() => ({
+  standIn: (useDocumentTitle: (name: string) => void) =>
+    function Reader({ onLeave, onSeries, onDrawn }: StandIn) {
+      useDocumentTitle('Reader')
+      return (
+        <div data-testid="reader">
+          <button type="button" onClick={onLeave}>
+            leave
+          </button>
+          <button
+            type="button"
+            onClick={() => onSeries?.({ id: 7, title: 'Seven' })}
+          >
+            in series 7
+          </button>
+          <button
+            type="button"
+            onClick={() => onSeries?.({ id: 8, title: 'Eight' })}
+          >
+            in series 8
+          </button>
+          <button type="button" onClick={() => onDrawn?.()}>
+            drawn
+          </button>
+        </div>
+      )
+    },
+}))
+
+vi.mock('../src/App', async () => ({
+  default: standIn((await import('../src/title')).useDocumentTitle),
+}))
+vi.mock('../src/BookReader', async () => ({
+  BookReader: standIn((await import('../src/title')).useDocumentTitle),
+}))
+vi.mock('../src/about', async (importOriginal) => {
+  const { ABOUT } = await import('./support/about')
+  return {
+    ...(await importOriginal<typeof import('../src/about')>()),
+    about: vi.fn().mockResolvedValue(ABOUT),
+  }
+})
+vi.mock('../src/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/api')>()),
+  progressSavedWithin: vi.fn(),
+}))
+vi.mock('../src/library', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/library')>()),
+  status: vi.fn(),
+  home: vi.fn(),
+  grid: vi.fn(),
+  oneSeries: vi.fn(),
+  work: vi.fn(),
+}))
+
+const thumb = (n: number) => `/api/works/v${n}/raw/pages/0/thumb?v=${n}`
+
+/** Volume `n`, read in the book reader where `book` says so. */
+const volume = (n: number, book = false): library.WorkCard => ({
+  id: n,
+  slug: `v${n}`,
+  title: `Volume ${n}`,
+  volume: n,
+  aligned: false,
+  pages: 180,
+  editions: [
+    {
+      key: 'raw',
+      label: 'Raw',
+      members: 1,
+      pages: 180,
+      missing: 0,
+      cover: thumb(n),
+      ...(book && { book: true }),
+    },
+  ],
+  opens: 'raw',
+})
+
+const card = (id: number, title: string): library.SeriesCard => ({
+  id,
+  title,
+  works: 3,
+  editions: 1,
+  aligned: 0,
+  added: id,
+  unread: 3,
+  cover: thumb(id),
+})
+
+/** Series 7, "Seven": volumes 1 and 3 comics, 2 a book. */
+const SEVEN = {
+  series: { ...card(7, 'Seven'), titles: [] },
+  works: [volume(1), volume(2, true), volume(3)],
+}
+
+const EIGHT = {
+  series: { ...card(8, 'Eight'), titles: [] },
+  works: [volume(4), volume(5)],
+}
+
+/** The Library view's "Back from reading" (O431), stored where the shell keeps it. */
+const storeBackFromReading = (value: string) =>
+  localStorage.setItem(
+    'taiyaku.prefs.browse',
+    JSON.stringify({ backFromReading: value }),
+  )
+
+/** The browse `panel` preference, stored where the shell keeps it. */
+const storePanel = (value: string) =>
+  localStorage.setItem('taiyaku.prefs.browse', JSON.stringify({ panel: value }))
+
+let navigate: NavigateFunction | undefined
+
+/** `routes` at `path`, beside a probe that steps through the history, with the reads landed. */
+async function at(
+  path: string,
+  routes: ReactNode = <AppRoutes />,
+): Promise<HTMLElement> {
+  // Declared here: `useComponentExportOnlyModules` refuses one at module scope.
+  function Nav() {
+    navigate = useNavigate()
+    return null
+  }
+  const host = mount(
+    <MemoryRouter initialEntries={[path]}>
+      {routes}
+      <Nav />
+    </MemoryRouter>,
+  )
+  await land()
+  return host
+}
+
+/** The browser's Back. */
+async function back() {
+  await act(async () => {
+    await navigate?.(-1)
+  })
+  await land()
+}
+
+function need<T extends Element = HTMLElement>(
+  host: ParentNode,
+  selector: string,
+): T {
+  const found = host.querySelector<T>(selector)
+  if (!found) throw new Error(`no ${selector}`)
+  return found
+}
+
+/** Clicks the link to `path` within `within`, a selector, as a reader is opened. */
+async function open(host: HTMLElement, within: string, path: string) {
+  const link = need<HTMLAnchorElement>(host, `${within} a[href="${path}"]`)
+  await flush(() => link.click())
+  await land()
+}
+
+/** Presses the reader's button named `name`. */
+async function press(host: HTMLElement, name: string) {
+  const button = [
+    ...host.querySelectorAll<HTMLButtonElement>(
+      '[data-testid="reader"] button',
+    ),
+  ].find((b) => b.textContent === name)
+  if (!button) throw new Error(`no ${name} button in the reader`)
+  await flush(() => button.click())
+  await land()
+}
+
+const images = (host: ParentNode, selector: string) => [
+  ...host.querySelectorAll<HTMLImageElement>(selector),
+]
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage', fakeStorage())
+  vi.mocked(api.progressSavedWithin).mockResolvedValue()
+  vi.mocked(library.status).mockResolvedValue({
+    libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    restricted: false,
+  })
+  vi.mocked(library.home).mockResolvedValue({
+    continuing: [volume(1), volume(2, true)],
+    added: [],
+    read: [],
+  })
+  vi.mocked(library.grid).mockResolvedValue({
+    series: [card(7, 'Seven'), card(8, 'Eight')],
+    unfiled: [],
+  })
+  vi.mocked(library.oneSeries).mockImplementation((id) =>
+    Promise.resolve(id === 8 ? EIGHT : SEVEN),
+  )
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('the page under a reader', () => {
+  it('shows the same covers of the series page a comic or a book was opened from, by its way out and by Back', async () => {
+    const opened = [
+      ['Volume 1', '/read/v1'],
+      ['Volume 2', '/book/v2'],
+    ] as const
+    const ways = [
+      [
+        'the way out',
+        async (host: HTMLElement) => {
+          await press(host, 'in series 7')
+          await press(host, 'leave')
+        },
+      ],
+      ['Back', () => back()],
+    ] as const
+    for (const [name, path] of opened) {
+      for (const [way, leave] of ways) {
+        const host = await at('/series/7')
+        const before = images(host, '.volumes img')
+        expect(before).toHaveLength(3)
+        await open(host, '.volumes', path)
+        await leave(host)
+        const shell = need(host, '.library')
+        expect(
+          [shell.style.display, host.querySelector('[data-testid="reader"]')],
+          `${name}, by ${way}`,
+        ).toEqual(['', null])
+        const after = images(host, '.volumes img')
+        expect(after).toHaveLength(3)
+        after.forEach((img, i) => {
+          expect(img, `${name}, by ${way}: cover ${i}`).toBe(before[i])
+        })
+      }
+    }
+  })
+
+  it('draws the page under the reader hidden, with its own address', async () => {
+    const host = await at('/series/7')
+    await open(host, '.volumes', '/read/v1')
+    const shell = host.querySelector<HTMLElement>('.library')
+    expect([
+      shell?.style.display,
+      shell?.querySelector('h1')?.textContent,
+    ]).toEqual(['none', 'Seven'])
+  })
+
+  it('keeps the Library view under a reader opened from it under “Where you came from”', async () => {
+    storeBackFromReading('whereYouCameFrom')
+    const host = await at('/')
+    const before = images(host, '.continue img, .grid img')
+    expect(before).toHaveLength(4)
+    await open(host, '.continue', '/read/v1')
+    await back()
+    const after = images(host, '.continue img, .grid img')
+    expect(after).toHaveLength(4)
+    after.forEach((img, i) => {
+      expect(img, `cover ${i}`).toBe(before[i])
+    })
+  })
+
+  it('keeps nothing under a reader opened from the Library view under “Series page” until a series page is put under it', async () => {
+    const host = await at('/')
+    const [before] = images(host, '.grid img')
+    await open(host, '.continue', '/read/v1')
+    const reading = host.querySelector('.library')
+    await back()
+    const [after] = images(host, '.grid img')
+    expect([reading, after === undefined, after === before]).toEqual([
+      null,
+      false,
+      false,
+    ])
+  })
+
+  it('drops the kept page where the way out lands elsewhere', async () => {
+    const host = await at('/series/7')
+    const before = images(host, '.volumes img')
+    const mainBefore = host.querySelector('main')
+    await open(host, '.volumes', '/read/v1')
+    await press(host, 'in series 8')
+    await press(host, 'leave')
+    expect(host.querySelector('h1')?.textContent).toBe('Eight')
+    expect([
+      before[0].isConnected,
+      host.querySelector('main') === mainBefore,
+      heldCounts().pinned,
+    ]).toEqual([false, false, 0])
+  })
+
+  it('holds the kept page’s reads past the idle bound, and lets them go once it is shown', async () => {
+    const host = await at('/series/7')
+    await open(host, '.volumes', '/read/v1')
+    await act(async () => {
+      await readSet(
+        Array.from({ length: IDLE_KEPT + 1 }, (_, i) =>
+          read(`/idle/${i}`, () => Promise.resolve(i)),
+        ),
+      )
+    })
+    // The page's three addresses: its series, and the shell's library status
+    // and version label (`ABOUT`). Unheld, all three go with the oldest.
+    expect([
+      entryOf(seriesRead(7))?.answer?.series.title,
+      entryOf(LIBRARY_STATUS)?.answer !== undefined,
+      entryOf(ABOUT)?.answer !== undefined,
+      heldCounts().pinned,
+    ]).toEqual(['Seven', true, true, 3])
+    await back()
+    expect(heldCounts().pinned).toBe(0)
+  })
+
+  it('takes the title from the reader while it is open and from the page once it is shown', async () => {
+    const host = await at('/series/7')
+    await open(host, '.volumes', '/read/v1')
+    const reading = document.title
+    await back()
+    expect([reading, document.title]).toEqual([
+      'Reader — taiyaku',
+      'Seven — taiyaku',
+    ])
+  })
+
+  it('holds nothing once signed out under a kept page', async () => {
+    let signOut = () => {}
+    // Declared here: `useComponentExportOnlyModules` refuses one at module scope.
+    function Gate() {
+      const [signedIn, setSignedIn] = useState(true)
+      signOut = () => setSignedIn(false)
+      return signedIn ? <AppRoutes /> : null
+    }
+    const host = await at('/series/7', <Gate />)
+    await open(host, '.volumes', '/read/v1')
+    const reading = heldCounts().pinned
+    await flush(() => signOut())
+    expect([reading, heldCounts().pinned]).toEqual([3, 0])
+  })
+})
+
+describe('the page shown again from under a reader', () => {
+  it('reads the series page again once on the way back, after the reader’s last progress save, drawing what it had until then', async () => {
+    vi.mocked(library.oneSeries).mockClear()
+    const host = await at('/series/7')
+    const before = images(host, '.volumes img')
+    const saved = deferred<void>()
+    vi.mocked(api.progressSavedWithin).mockReturnValue(saved.promise)
+    const answer = deferred<Awaited<ReturnType<typeof library.oneSeries>>>()
+    vi.mocked(library.oneSeries).mockReturnValue(answer.promise)
+    const sent = () => vi.mocked(library.oneSeries).mock.calls.length
+    await open(host, '.volumes', '/read/v1')
+    await back()
+    const waiting = [sent(), images(host, '.volumes img').length]
+    await flush(() => saved.resolve())
+    await land()
+    const asked = [sent(), images(host, '.volumes img').length]
+    answer.resolve({ ...SEVEN, works: [...SEVEN.works, volume(4)] })
+    await land()
+    const after = images(host, '.volumes img')
+    expect([waiting, asked, after.length]).toEqual([[1, 3], [2, 3], 4])
+    before.forEach((img, i) => {
+      expect(after[i], `cover ${i}`).toBe(img)
+    })
+  })
+
+  it('closes a volume’s panel left open under the reader, and leaves focus on the body', async () => {
+    storePanel('button')
+    // Read, never answered: the panel draws "Reading…" meanwhile.
+    vi.mocked(library.work).mockReturnValue(new Promise(() => {}))
+    const host = await at('/series/7')
+    const details = need<HTMLButtonElement>(
+      host,
+      'button[aria-label="details for Volume 2"]',
+    )
+    await flush(() => details.click())
+    const opened = host.querySelector('.tile-panel') !== null
+    await open(host, '.volumes', '/read/v1')
+    await back()
+    expect([
+      opened,
+      host.querySelector('.tile-panel'),
+      document.activeElement,
+    ]).toEqual([true, null, document.body])
+  })
+
+  it('draws the phone menu left open closed in the commit that shows the page', async () => {
+    const host = await at('/series/7')
+    const menu = need<HTMLButtonElement>(
+      host,
+      'button[aria-controls="library-menu"]',
+    )
+    await flush(() => menu.click())
+    const shell = need(host, '.library')
+    const opened = shell.classList.contains('menu-open')
+    await act(async () => {
+      await navigate?.('/read/v1')
+    })
+    await land()
+    const records: MutationRecord[] = []
+    const observer = new MutationObserver((list) => {
+      records.push(...list)
+    })
+    observer.observe(shell, {
+      attributeFilter: ['class', 'style'],
+      attributeOldValue: true,
+    })
+    await back()
+    records.push(...observer.takeRecords())
+    observer.disconnect()
+    // The record that takes the page's `display: none` away.
+    const shown = records.findIndex(
+      (r) =>
+        r.attributeName === 'style' &&
+        (r.oldValue ?? '').includes('display: none'),
+    )
+    expect([
+      opened,
+      shown >= 0,
+      records
+        .slice(shown + 1)
+        .filter((r) => r.attributeName === 'class')
+        .map((r) => r.oldValue),
+      shell.classList.contains('menu-open'),
+      document.activeElement === menu,
+    ]).toEqual([true, true, [], false, false])
+  })
+
+  it('draws the View menu left open closed in the commit that shows the page', async () => {
+    const host = await at('/series/7')
+    const view = need<HTMLButtonElement>(host, 'button.view-button')
+    const panel = need(host, '.view-panel')
+    await flush(() => view.click())
+    const opened = [view.getAttribute('aria-expanded'), panel.hidden]
+    // No press outside the menu on the way in, as with the browser's Forward.
+    await act(async () => {
+      await navigate?.('/read/v1')
+    })
+    await land()
+    const shell = need(host, '.library')
+    const records: MutationRecord[] = []
+    const observer = new MutationObserver((list) => {
+      records.push(...list)
+    })
+    observer.observe(shell, {
+      subtree: true,
+      attributeFilter: ['style', 'hidden', 'aria-expanded'],
+      attributeOldValue: true,
+    })
+    await back()
+    records.push(...observer.takeRecords())
+    observer.disconnect()
+    // The record that takes the page's `display: none` away.
+    const shown = records.findIndex(
+      (r) =>
+        r.target === shell &&
+        r.attributeName === 'style' &&
+        (r.oldValue ?? '').includes('display: none'),
+    )
+    expect([
+      opened,
+      shown >= 0,
+      records
+        .slice(shown + 1)
+        .filter((r) => r.target === view || r.target === panel)
+        .map((r) => r.attributeName),
+      [view.getAttribute('aria-expanded'), panel.hidden],
+    ]).toEqual([['true', false], true, [], ['false', true]])
+  })
+})

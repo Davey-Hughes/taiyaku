@@ -49,7 +49,15 @@
  * default was prevented — all of which jsdom answers honestly.
  */
 import { act } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
 import { deferred } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
 import { Unauthenticated, WorkMissing, WorkNotFound } from '../src/api'
@@ -350,6 +358,7 @@ const administrator: Gated = {
 /** What `open` and `openGated` hand the reader beside its work and its way out. */
 interface Opening {
   putsSeriesUnder?: boolean
+  onDrawn?: () => void
 }
 
 async function open(props: Opening = {}): Promise<HTMLElement> {
@@ -701,6 +710,116 @@ describe('opening a work', () => {
     // `useProgressWrite`'s first-run skip, seen from the component: a load
     // must not `PUT` the position it was just told.
     expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+})
+
+// ---- telling the route ------------------------------------------------------
+
+/**
+ * `onDrawn`: the route builds the page under a reader once the reader has
+ * drawn its first page (`keptPage.ts`), and hears that from here.
+ */
+describe('telling the route its first page is drawn', () => {
+  /** The page area's image drawing the page, the one a load is heard from. */
+  const drawing = (host: HTMLElement) =>
+    pageArea(host).querySelector('img') as HTMLImageElement
+
+  /** `event`, fired at `img` as the browser fires an image's `load` or `error`. */
+  const fire = (img: HTMLImageElement, event: string) =>
+    act(() => {
+      img.dispatchEvent(new Event(event))
+    })
+
+  /** Every image loaded already, `width` wide, as one from the memory cache is. */
+  function cached(width: number) {
+    const complete = vi
+      .spyOn(HTMLImageElement.prototype, 'complete', 'get')
+      .mockReturnValue(true)
+    const natural = vi
+      .spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get')
+      .mockReturnValue(width)
+    onTestFinished(() => {
+      complete.mockRestore()
+      natural.mockRestore()
+    })
+  }
+
+  it('tells its route once, when its first page’s image has loaded', async () => {
+    const onDrawn = vi.fn()
+    const host = await open({ onDrawn })
+    const loaded = onDrawn.mock.calls.length
+    fire(drawing(host), 'load')
+    const first = onDrawn.mock.calls.length
+    fire(drawing(host), 'load')
+    expect([
+      pages(host).length,
+      loaded,
+      first,
+      onDrawn.mock.calls.length,
+    ]).toEqual([1, 0, 1, 1])
+  })
+
+  it('tells its route at once where its first page’s image has loaded before the reader looks', async () => {
+    cached(1200)
+    const onDrawn = vi.fn()
+    await open({ onDrawn })
+    expect(onDrawn).toHaveBeenCalledOnce()
+  })
+
+  it('tells its route nothing of an image that failed to load', async () => {
+    // A failed image is complete, with no size.
+    cached(0)
+    const onDrawn = vi.fn()
+    const host = await open({ onDrawn })
+    fire(drawing(host), 'error')
+    expect(onDrawn).not.toHaveBeenCalled()
+  })
+
+  it('tells its route nothing of an image that loads once the reader has left the document, before its listener is taken off', async () => {
+    const onDrawn = vi.fn()
+    const host = await open({ onDrawn })
+    const img = drawing(host)
+    // As a commit in a transition leaves it: out of the document, its
+    // passive cleanups not run yet.
+    host.remove()
+    fire(img, 'load')
+    expect([img.isConnected, onDrawn.mock.calls.length]).toEqual([false, 0])
+  })
+
+  it('tells the route through the onDrawn handed in last', async () => {
+    const first = vi.fn()
+    const last = vi.fn()
+    const host = mount(
+      <App key="one" work="one" onLeave={noop} onDrawn={first} />,
+    )
+    await settle()
+    rerender(<App key="one" work="one" onLeave={noop} onDrawn={last} />)
+    fire(drawing(host), 'load')
+    expect([first.mock.calls.length, last.mock.calls.length]).toEqual([0, 1])
+  })
+
+  it('tells its route nothing from a reader replaced before its image loaded, and once for each reader', async () => {
+    const onDrawn = vi.fn()
+    const host = mount(
+      <App key="one" work="one" onLeave={noop} onDrawn={onDrawn} />,
+    )
+    await settle()
+    const left = drawing(host)
+    rerender(<App key="two" work="two" onLeave={noop} onDrawn={onDrawn} />)
+    await settle()
+    fire(left, 'load')
+    const fromLeft = onDrawn.mock.calls.length
+    fire(drawing(host), 'load')
+    const fromTwo = onDrawn.mock.calls.length
+    rerender(<App key="three" work="three" onLeave={noop} onDrawn={onDrawn} />)
+    await settle()
+    fire(drawing(host), 'load')
+    expect([
+      left.isConnected,
+      fromLeft,
+      fromTwo,
+      onDrawn.mock.calls.length,
+    ]).toEqual([false, 0, 1, 2])
   })
 })
 

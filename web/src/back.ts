@@ -56,6 +56,19 @@ const BACK: Destination = { word: 'Back', phrase: '' }
 export const BENEATH = 'seriesBeneath'
 
 /**
+ * The navigation-state key of a reader's marked entry that holds the whole
+ * address of the series page under it, query included. `BENEATH` holds the
+ * path, which the way back compares; `?edition=` and `?library=` pick what
+ * the page shows, so the page kept under the reader is drawn from this.
+ */
+export const BENEATH_ADDRESS = 'seriesBeneathAddress'
+
+/** The whole address of the series page under a reader's entry, from its navigation state. */
+export function beneathAddress(state: unknown): string | undefined {
+  return stateText(state, BENEATH_ADDRESS)
+}
+
+/**
  * The navigation-state key of a series page's entry that a reader put under
  * itself: the address the reader was pushed from, which names the page's way
  * back where no record is kept for the entry (O423, O431).
@@ -228,7 +241,11 @@ interface Reading {
 export function useBack(
   seriesPage?: string,
   putsUnder = true,
-): Destination & { go: () => void } {
+): Destination & {
+  go: () => void
+  /** Whether it goes to `seriesPage`. */
+  toSeries: boolean
+} {
   const { key, pathname, search, hash, state } = useLocation()
   const arrival = useNavigationType()
   const navigate = useNavigate()
@@ -284,7 +301,10 @@ export function useBack(
     if (from?.split('?')[0] === seriesPage) {
       // A replace: no browser skips one on its Back, input or none.
       now.settled = true
-      void navigate(own, { replace: true, state: marked })
+      void navigate(own, {
+        replace: true,
+        state: { ...marked, [BENEATH_ADDRESS]: from },
+      })
       return
     }
     // The route asked for O422's rule where the page is not under the reader:
@@ -296,7 +316,9 @@ export function useBack(
       now.settled = true
       rewritten.current = true
       void navigate(seriesPage, { replace: true, state: { [CAME_FROM]: from } })
-      void navigate(own, { state: marked })
+      void navigate(own, {
+        state: { ...marked, [BENEATH_ADDRESS]: seriesPage },
+      })
     }
     const activation = () =>
       (navigator as { userActivation?: Activation }).userActivation
@@ -340,8 +362,13 @@ export function useBack(
       })
   }
   if (seriesPage !== undefined && (putsUnder || under()))
-    return { ...destination(seriesPage), go }
-  if (!entryBefore()) return { ...destination(lastLibraryAddress() ?? '/'), go }
+    return { ...destination(seriesPage), go, toSeries: true }
+  if (!entryBefore())
+    return { ...destination(lastLibraryAddress() ?? '/'), go, toSeries: false }
   const from = pushedFrom.get(key) ?? stateText(state, CAME_FROM)
-  return { ...(from === undefined ? BACK : destination(from)), go }
+  return {
+    ...(from === undefined ? BACK : destination(from)),
+    go,
+    toSeries: false,
+  }
 }

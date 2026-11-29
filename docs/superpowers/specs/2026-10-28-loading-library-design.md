@@ -79,7 +79,10 @@ sort or the chosen edition. After this:
    library only when nothing in the app precedes it.
 5. **The store and a scroll keeper**, over making the page scroll at every
    width for the browser to restore, and over keeping the Library view
-   mounted but hidden.
+   mounted but hidden. *Revised 2026-11-28 (O440):* a reader keeps the page
+   under it mounted and hidden, and under "Back from reading"'s "Where you
+   came from" that page can be the Library view, which reverses this ruling
+   for that case only (spec `2026-11-28-page-under-reader-design.md`).
 6. §1 and §3 to §9 as presented, section by section.
 7. *Corrected while planning (2026-10-28)*, from the plan's reading of the
    code: the answers carry each cover's address, built by the server, in

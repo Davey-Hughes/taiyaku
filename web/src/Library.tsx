@@ -43,6 +43,7 @@ import { useGate } from './gate'
 import {
   type Chip,
   editionDownload,
+  firstScreenCovers,
   type Grid,
   type HomeLists,
   type LibraryStatus,
@@ -104,12 +105,13 @@ const CHIPS: { id: Chip; label: string }[] = [
  * card cannot show is where the reader is in it: `progress` holds a slot, and
  * the home route sends no page — O132.
  */
-function ContinueCard({ w }: { w: WorkCard }) {
+function ContinueCard({ w, eager }: { w: WorkCard; eager: boolean }) {
   return (
     <>
       <Cover
         src={w.editions.find((e) => e.key === w.opens)?.cover ?? null}
         title={w.title}
+        eager={eager}
       />
       <span className="title">{w.title}</span>
       {w.volume !== null && <span className="meta">Vol. {w.volume}</span>}
@@ -428,11 +430,17 @@ export function Library() {
     prefs.continueStrip &&
     home !== undefined &&
     home.continuing.length > 0
+  const coverSize = coverSizeOf(prefs)
   useContinueRow(
     continueList,
     stripDrawn,
-    coverSizeOf(prefs),
+    coverSize,
     home?.continuing.length ?? 0,
+  )
+  const { row: firstRow } = firstScreenCovers(
+    coverSize,
+    window.innerWidth,
+    window.innerHeight,
   )
   // The scroll is put back once the body this address draws is there: the
   // hits where a query is, the grid where none is. After the Continue row's
@@ -693,7 +701,7 @@ export function Library() {
             >
               <h2>Continue</h2>
               <ul ref={continueList}>
-                {home.continuing.map((w) => {
+                {home.continuing.map((w, i) => {
                   const lost = unreadable(w)
                   const selects = !lost && panel === 'on-select'
                   const drawsPanel = openCard?.slug === w.slug
@@ -725,14 +733,14 @@ export function Library() {
                         // them back into a page that cannot load. The volume
                         // keeps its name, same as `Series.tsx`'s `Table`.
                         <span className="tile-unreadable">
-                          <ContinueCard w={w} />
+                          <ContinueCard w={w} eager={i < firstRow} />
                           <span className="unreadable">
                             files missing — cannot be opened
                           </span>
                         </span>
                       ) : (
                         <Link to={readerPath(w)}>
-                          <ContinueCard w={w} />
+                          <ContinueCard w={w} eager={i < firstRow} />
                         </Link>
                       )}
                       {/* In the card, never in its link, and not a child of

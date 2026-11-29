@@ -16,6 +16,7 @@
  */
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
+import { useOnReveal } from './pageSlot'
 
 /**
  * `Wrap` is the element holding the button and its panel, which is where
@@ -27,6 +28,10 @@ export function usePopover<Wrap extends HTMLElement = HTMLDivElement>() {
   const button = useRef<HTMLButtonElement>(null)
   const panelId = useId()
   const location = useLocation()
+  // A page shown again from under a reader arrives with it closed, as any
+  // arrival does, in the commit that shows the page: the effect below can
+  // run only after that commit's frame is painted.
+  useOnReveal(() => setOpen(false))
 
   // Focus on a link inside goes back to the button: the close hides that
   // link, and from a hidden element the next Tab starts again at the top of

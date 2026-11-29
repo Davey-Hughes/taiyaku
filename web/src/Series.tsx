@@ -25,12 +25,12 @@
 import { useRef } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
 import { useBack } from './back'
-import { type BrowsePrefs, useBrowsePrefs } from './browseModule'
+import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import { useGate } from './gate'
 import { Cover } from './Cover'
 import {
   type EditionCard,
-  libraryParam,
+  firstScreenCovers,
   readerPath,
   type SeriesCard,
   unreadable,
@@ -38,7 +38,7 @@ import {
   editionDownload,
 } from './library'
 import { messageOf } from './message'
-import { seriesRead } from './pageReads'
+import { seriesPageRead } from './pageReads'
 import { useReseat } from './reseat'
 import { useKeptScroll } from './scrollKeeper'
 import { PageLoading } from './settingsLayout'
@@ -259,13 +259,19 @@ function Table({
 function VolumeCover({
   w,
   shown,
+  eager,
 }: {
   w: WorkCard
   shown: EditionCard | undefined
+  eager: boolean
 }) {
   return (
     <span className="cover-box">
-      <Cover src={(shown ?? w.editions[0])?.cover ?? null} title={w.title} />
+      <Cover
+        src={(shown ?? w.editions[0])?.cover ?? null}
+        title={w.title}
+        eager={eager}
+      />
       {w.aligned && (
         <span className="aligned" title="has an aligned edition">
           ⇄
@@ -276,7 +282,8 @@ function VolumeCover({
 }
 
 export function Series() {
-  const { layout, editionSelector, panel, alwaysShowAligned } = useBrowsePrefs()
+  const prefs = useBrowsePrefs()
+  const { layout, editionSelector, panel, alwaysShowAligned } = prefs
   // `undefined` where no gate sits above this screen, and `gate.ts`'s own
   // rule is that the safe reading of that is "no account known" rather than a
   // permissive one — so the control appears only on an explicit `true`.
@@ -286,35 +293,8 @@ export function Series() {
   // them.
   const mayDownload = useGate()?.who.can_download === true
   const { id } = useParams()
-  // **Parsed before it is read.** `Number('not-a-number')` is `NaN`, and
-  // `/api/library/series/NaN` is a request the server answers with a 400
-  // that says nothing useful to the person who mistyped a URL.
-  //
-  // **Digits alone are not enough.** `/^\d+$/` accepts a string of any
-  // length, but `Number` on one longer than `Number.MAX_SAFE_INTEGER`'s 16
-  // digits either rounds to a *different*, wrong-but-plausible integer
-  // (`Number('9007199254740993') === 9007199254740992`) or, further out,
-  // loses integer shape entirely (`Number('9'.repeat(26)) === 1e+26`) — the
-  // latter would even reach `seriesRead` and produce a request to
-  // `/api/library/series/1e+26`. Real ids are small auto-increment integers,
-  // so this only guards against an id no server could have issued; the
-  // `Number.isSafeInteger` check turns that into the same honest "is not a
-  // series" path a non-numeric `id` already takes, rather than a silently
-  // wrong lookup.
-  const seriesId =
-    id !== undefined && /^\d+$/.test(id) && Number.isSafeInteger(Number(id))
-      ? Number(id)
-      : undefined
   const [params, setParams] = useSearchParams()
-  // **The library the page was opened from** (spec §3.6): its tile counted
-  // what that library holds, so the page lists that. A `?library=` that is no
-  // library id names a library that does not exist, which answers as a series
-  // that does not exist, so nothing is asked.
-  const library = libraryParam(params.get('library'))
-  const body =
-    seriesId === undefined || library === 'invalid'
-      ? undefined
-      : seriesRead(seriesId, library)
+  const body = seriesPageRead(id, params)
 
   // **Only the series the address names is drawn**, and only once its read
   // is in hand: `usePage` answers for the address it is given, so a move to
@@ -414,6 +394,11 @@ export function Series() {
   // no columns of covers to move.
   const volumes = useRef<HTMLUListElement>(null)
   useReseat(volumes, loaded !== undefined && layout !== 'table')
+  const { grid: firstScreen } = firstScreenCovers(
+    coverSizeOf(prefs),
+    window.innerWidth,
+    window.innerHeight,
+  )
   // **`'all'` rather than the first edition**, so the page with the selector
   // on renders identically to the page with it off until the reader chooses.
   // A default of "the first edition" would silently dim every volume the hub
@@ -475,7 +460,7 @@ export function Series() {
               className="volumes"
               data-aligned={alwaysShowAligned ? 'always' : undefined}
             >
-              {loaded.works.map((w) => {
+              {loaded.works.map((w, i) => {
                 // `undefined` under `'all'` means "whatever this volume leads
                 // with", which is `editions[0]` — the hub, by `derive.rs`'s
                 // ordering. Under a chosen key it means the volume does not
@@ -566,7 +551,11 @@ export function Series() {
                           className="tile-unreadable"
                           tabIndex={panel === 'on-select' ? -1 : undefined}
                         >
-                          <VolumeCover w={w} shown={shown} />
+                          <VolumeCover
+                            w={w}
+                            shown={shown}
+                            eager={i < firstScreen}
+                          />
                           <span className="title">{w.title}</span>{' '}
                           <span className="unreadable">
                             files missing — cannot be opened
@@ -574,7 +563,11 @@ export function Series() {
                         </span>
                       ) : (
                         <Link to={readerPath(w)}>
-                          <VolumeCover w={w} shown={shown} />
+                          <VolumeCover
+                            w={w}
+                            shown={shown}
+                            eager={i < firstScreen}
+                          />
                           <span className="title">{w.title}</span>
                         </Link>
                       )}

@@ -86,6 +86,13 @@ export function putsSeriesUnder(prefs: BrowsePrefs): boolean {
   return prefs.backFromReading !== 'whereYouCameFrom'
 }
 
+/** `putsSeriesUnder` of the browse preferences as stored now. */
+export function readsSeriesUnder(): boolean {
+  return putsSeriesUnder(
+    loadBrowsePrefs(browseModule.id, browseModule.defaults) as BrowsePrefs,
+  )
+}
+
 export interface BrowsePrefs {
   /** §3's two presentations. */
   layout: 'grid' | 'table'

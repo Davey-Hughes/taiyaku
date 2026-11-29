@@ -35,7 +35,21 @@ import { coverSizes, coverSources } from './library'
  * size it was. A `null` one is no cover at all, so the placeholder is drawn
  * at once and no image is asked for.
  */
-export function Cover({ src, title }: { src: string | null; title: string }) {
+export function Cover({
+  src,
+  title,
+  eager,
+}: {
+  src: string | null
+  title: string
+  /**
+   * For a cover on its page's first screen (`library.ts`'s
+   * `firstScreenCovers`): a lazy image loads only once it is in view, so a
+   * page drawn hidden would show its first screen's covers missing when
+   * revealed.
+   */
+  eager?: boolean
+}) {
   const [failed, setFailed] = useState<string>()
   const size = coverSizeOf(useBrowsePrefs())
   if (src === null || failed === src)
@@ -55,7 +69,7 @@ export function Cover({ src, title }: { src: string | null; title: string }) {
       srcSet={sources.srcSet}
       sizes={coverSizes(size)}
       alt=""
-      loading="lazy"
+      loading={eager ? 'eager' : 'lazy'}
       onError={() => {
         setFailed(src)
       }}

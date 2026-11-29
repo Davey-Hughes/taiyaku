@@ -32,6 +32,7 @@ import {
 import { INBOX_MIN_SCORE, inboxTotal, listProposals } from './curation'
 import { useGate } from './gate'
 import { usePrefsMap } from './hooks'
+import { useOnReveal } from './pageSlot'
 import type { LibraryStatus } from './library'
 import { fieldChanged, sliceFor, sliceReset } from './module'
 import { LIBRARY_STATUS } from './pageReads'
@@ -192,6 +193,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
     replace: arrival === 'REPLACE',
   })
   const wasOpen = useRef(false)
+  // A page shown again from under a reader arrives with the drawer closed,
+  // as any arrival does, in the commit that shows it, and nothing takes
+  // focus: the effect below would give it to ☰ for a close it saw open.
+  useOnReveal(() => {
+    setMenuOpen(false)
+    wasOpen.current = false
+  })
 
   // Focus follows the drawer: to the navigation's first link on opening,
   // the Libraries heading's, with Close one Shift+Tab back and the wordmark,

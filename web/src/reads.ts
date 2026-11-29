@@ -25,8 +25,9 @@
  * carry a library, a series or a query, so a long session would keep one
  * entry per series and search visited. Past `IDLE_KEPT` entries nothing
  * draws, the one drawn least recently goes; its next arrival is a first
- * visit. An entry something draws, or one whose request is out, is never
- * dropped: the first is on screen, and the second's answer would be lost.
+ * visit. An entry something draws, one held (`hold`), or one whose request
+ * is out, is never dropped: the first is on screen, the second is a hidden
+ * page's to draw again, and the third's answer would be lost.
  *
  * No React here: `usePage` subscribes through `useSyncExternalStore` on
  * `subscribe` and `entryOf`, which is why an entry is the same object until
@@ -146,23 +147,31 @@ function slotOf(r: Read<unknown>): Slot {
   return slot
 }
 
+/** Holds per address (`hold`); an address is here only while one holds it. */
+const pins = new Map<string, number>()
+
 function drawn(address: string): boolean {
   return (listeners.get(address)?.size ?? 0) > 0
 }
 
+/** Outside the bound: drawn, or held. */
+function spared(address: string): boolean {
+  return drawn(address) || pins.has(address)
+}
+
 /**
  * Drops the slots drawn least recently until at most `IDLE_KEPT` that nothing
- * draws remain. A drawn slot is neither dropped nor counted; one whose newest
- * request is not yet applied is counted but kept, since dropping it would
- * drop the answer its reader waits for.
+ * draws remain. A drawn or held slot is neither dropped nor counted; one
+ * whose newest request is not yet applied is counted but kept, since
+ * dropping it would drop the answer its reader waits for.
  */
 function trim(): void {
   let idle = 0
-  for (const address of slots.keys()) if (!drawn(address)) idle += 1
+  for (const address of slots.keys()) if (!spared(address)) idle += 1
   for (const [address, slot] of slots) {
     if (idle <= IDLE_KEPT) return
     const out = slot.newest !== undefined && !slot.newest.applied
-    if (drawn(address) || out) continue
+    if (spared(address) || out) continue
     slots.delete(address)
     idle -= 1
   }
@@ -350,9 +359,53 @@ export function subscribe(address: string, listener: () => void): () => void {
   }
 }
 
-/** How many addresses have a slot, and a listener: exported for its tests. */
-export function heldCounts(): { slots: number; listened: number } {
-  return { slots: slots.size, listened: listeners.size }
+/**
+ * The addresses something draws now: a page about to be hidden holds them
+ * while its subscriptions still name them. `listeners` keeps an address
+ * only while it has a listener.
+ */
+export function drawnAddresses(): string[] {
+  return [...listeners.keys()]
+}
+
+/**
+ * Keeps each of `addresses` past the idle bound until the answer is called,
+ * for a page kept hidden under a reader: its effects are cleaned up, so it
+ * listens to nothing, yet it draws these entries again when shown, and one
+ * dropped would leave it ready with no answer to draw. A hold is not a
+ * listener: `invalidate` and `markStale` mark a held address and read it
+ * for no one, since the page shown again reads every address anyway.
+ * Holds are counted per address: one held twice is kept until both let go.
+ */
+export function hold(addresses: Iterable<string>): () => void {
+  const held = new Set(addresses)
+  for (const address of held) pins.set(address, (pins.get(address) ?? 0) + 1)
+  let released = false
+  // Lets go once, however often it is called, and does not trim: React runs
+  // a commit's passive cleanups before its mount effects, so the page shown
+  // again subscribes just after its hold lets go, and trimming here could
+  // drop an entry it is drawing. The next landing trims.
+  return () => {
+    if (released) return
+    released = true
+    for (const address of held) {
+      const left = (pins.get(address) ?? 0) - 1
+      if (left > 0) pins.set(address, left)
+      else pins.delete(address)
+    }
+  }
+}
+
+/**
+ * How many addresses have a slot, a listener, and a hold: exported for its
+ * tests.
+ */
+export function heldCounts(): {
+  slots: number
+  listened: number
+  pinned: number
+} {
+  return { slots: slots.size, listened: listeners.size, pinned: pins.size }
 }
 
 /**
@@ -476,7 +529,9 @@ export async function readNow<T>(r: Read<T>): Promise<T> {
 
 /**
  * Signing in or out, and every test's end: drops every entry, and every
- * answer still in flight.
+ * answer still in flight. Holds stay with their holders, each let go by its
+ * own answer: one cleared here would let an older hold's answer take away a
+ * newer hold of the same address.
  */
 export function emptyReads(): void {
   const held = [...slots]

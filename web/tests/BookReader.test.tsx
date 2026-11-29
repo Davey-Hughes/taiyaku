@@ -5517,6 +5517,60 @@ describe('the series the library’s answer names — O431', () => {
   })
 })
 
+describe('telling the route its text is drawn', () => {
+  it('tells its route once, when its text is drawn', async () => {
+    const sent = deferred<Response>()
+    const { fetch } = server()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) =>
+        url === '/api/works/w/book' ? sent.promise : fetch(url, init),
+      ),
+    )
+    Element.prototype.scrollIntoView = vi.fn()
+    const onDrawn = vi.fn()
+    const host = mount(
+      <BookReader work="w" onLeave={vi.fn()} onDrawn={onDrawn} />,
+    )
+    await land()
+    const waiting = onDrawn.mock.calls.length
+    await act(async () => {
+      sent.resolve(Response.json(book))
+    })
+    await land()
+    const drawn = [
+      onDrawn.mock.calls.length,
+      host.textContent?.includes('Nobody.'),
+    ]
+    // Space moves the place to the other edition, drawing its text.
+    press(' ')
+    await land()
+    expect([
+      waiting,
+      drawn,
+      host.textContent?.includes('아무도.'),
+      onDrawn.mock.calls.length,
+    ]).toEqual([0, [1, true], true, 1])
+  })
+
+  it('tells its route nothing where the book fails to load', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { fetch } = server(undefined, null)
+    vi.stubGlobal('fetch', fetch)
+    Element.prototype.scrollIntoView = vi.fn()
+    const onDrawn = vi.fn()
+    const host = mount(
+      <BookReader work="w" onLeave={vi.fn()} onDrawn={onDrawn} />,
+    )
+    await land()
+    expect([
+      host.textContent?.includes('could not be opened'),
+      onDrawn.mock.calls.length,
+    ]).toEqual([true, 0])
+    logged.mockRestore()
+  })
+})
+
 /** One edition, `en`, its one block `text` drawn with `marks`. */
 const marked = (text: string, marks: unknown[]) => ({
   title: 'Marked',

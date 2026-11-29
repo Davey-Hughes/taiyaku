@@ -757,8 +757,13 @@
   scrollbar-gutter: stable;
 }
 
+/* Not under a reader (`reader.css` names a drawn one the same way): the
+ * page kept hidden under it still holds its volume grid. */
 @media (width < 900px) or (height < 500px) {
-  :root:has(.volumes, .page-head[data-panel]) {
+  :root:not(:has(.reader-route, .reader)):has(
+    .volumes,
+    .page-head[data-panel]
+  ) {
     scrollbar-gutter: stable;
   }
 }

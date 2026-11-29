@@ -323,8 +323,21 @@ const idx = () => (history.state as { idx: number }).idx
 const readerBack = (host: HTMLElement) =>
   need(host, '[data-testid="reader"] .reader-back')
 
+/**
+ * The series page's Back on the page on show, if there is one: a page kept
+ * under a reader is in the document, hidden.
+ */
+const shownBack = (host: HTMLElement) =>
+  [...host.querySelectorAll<HTMLElement>('main .page-back')].find((back) =>
+    back.checkVisibility(),
+  )
+
 /** The series page's Back. */
-const pageBack = (host: HTMLElement) => need(host, 'main .page-back')
+function pageBack(host: HTMLElement): HTMLElement {
+  const back = shownBack(host)
+  if (!back) throw new Error('no main .page-back on show')
+  return back
+}
 
 /** The scroll that puts `link` `gap` px below the top of the scroller, in view at either width. */
 function above(host: HTMLElement, link: Element, gap = 300): number {
@@ -379,7 +392,7 @@ describe.each([1280, 390])('Back at %i px', (width) => {
             here(),
             idx() - from,
             history.length - entries,
-            host.querySelector('main .page-back')?.textContent,
+            shownBack(host)?.textContent,
           ],
           `round ${round + 1}, the reader's way out`,
         ).toEqual(['Series', '/series/60', -1, 0, 'Library'])
@@ -416,11 +429,7 @@ describe.each([1280, 390])('Back at %i px', (width) => {
       await idle()
       expect([
         book,
-        [
-          here(),
-          idx() - from,
-          host.querySelector('main .page-back')?.textContent,
-        ],
+        [here(), idx() - from, shownBack(host)?.textContent],
       ]).toEqual([
         [
           '/book/work-1',
@@ -655,6 +664,8 @@ describe('A way back pressed twice before it lands (O422)', () => {
   }
 
   it('steps back once for a double-click on the series page’s Back', async () => {
+    // Where the series link still pushes its page over the reader.
+    backToWhereYouCameFrom()
     progressRoute({ current: { edition: 'raw', slot: 0 } })
     realComic()
     const host = await app(1280, '/')
@@ -663,7 +674,7 @@ describe('A way back pressed twice before it lands (O422)', () => {
       need(host, '[data-reader-page]').focus()
       await userEvent.tab()
       await userEvent.click(seriesLink(host))
-      await until(() => host.querySelector('main .page-back') !== null)
+      await until(() => shownBack(host) !== undefined)
       const entries = history.length
       const from = idx()
       await userEvent.dblClick(pageBack(host))
@@ -789,6 +800,13 @@ async function until(check: () => boolean, ms = 4000) {
 const seriesLink = (host: HTMLElement) =>
   need<HTMLAnchorElement>(host, '.reader-top-bar a.reader-title-series')
 
+/**
+ * Under "Where you came from", where the comic reader opened cold goes back to the
+ * library, so its series link pushes the series page over it. Where the way
+ * out goes to that series page, the link takes the way out instead ("The
+ * history under the comic reader", and the book's way out to the series
+ * page put under it).
+ */
 describe.each([1280, 390])(
   'The comic reader’s link to its series at %i px (O427)',
   (width) => {
@@ -798,6 +816,7 @@ describe.each([1280, 390])(
      * at the page it was left on. Three rounds, each from the last.
      */
     it('goes to the series page, and Back reopens the reader at the page it was left on, round after round', async () => {
+      backToWhereYouCameFrom()
       const held: Held = { current: { edition: 'raw', slot: 0 } }
       progressRoute(held)
       realComic()
@@ -814,7 +833,7 @@ describe.each([1280, 390])(
           const named = [link.textContent, link.getAttribute('href')]
           const from = idx()
           await userEvent.click(link)
-          await until(() => host.querySelector('main .page-back') !== null)
+          await until(() => shownBack(host) !== undefined)
           const series = [here(), idx() - from, pageBack(host).textContent]
           await userEvent.click(pageBack(host))
           await until(() => cells(host).length > 0)
@@ -843,6 +862,7 @@ describe.each([1280, 390])(
      * to, not the one before.
      */
     it('reopens at the page turned to when Back comes before the leave’s progress save has settled', async () => {
+      backToWhereYouCameFrom()
       const held: Held = { current: { edition: 'raw', slot: 0 } }
       const saving = deferred<void>()
       progressRoute(held, () => saving.promise)
@@ -855,7 +875,7 @@ describe.each([1280, 390])(
         await userEvent.keyboard('{ArrowRight}')
         await until(() => cells(host)[0] === 'page 2')
         await userEvent.click(seriesLink(host))
-        await until(() => host.querySelector('main .page-back') !== null)
+        await until(() => shownBack(host) !== undefined)
         // The save leaving flushed: sent, and held open.
         await until(() => api.progressSavesOut() === 1)
         const out = here()
@@ -950,6 +970,13 @@ async function barsUp(host: HTMLElement) {
   await until(() => host.querySelector('.reader-top-bar') !== null)
 }
 
+/**
+ * Under "Where you came from", where the book opened cold goes back to the
+ * library, so its series link pushes the series page over it. Where the way
+ * out goes to that series page, the link takes the way out instead ("The
+ * history under the comic reader", and the book's way out to the series
+ * page put under it).
+ */
 describe('The book’s link to its series (O427)', () => {
   /**
    * The book moved on a screen, the bars brought up, the link clicked: the
@@ -958,6 +985,7 @@ describe('The book’s link to its series (O427)', () => {
    * the last.
    */
   it('goes to the series page, and Back reopens the book where it was moved to, round after round', async () => {
+    backToWhereYouCameFrom()
     vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
     vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
     const held: Held = { current: { edition: 'en', slot: 12 } }
@@ -984,7 +1012,7 @@ describe('The book’s link to its series (O427)', () => {
         const named = [link.textContent, link.getAttribute('href')]
         const from = idx()
         await userEvent.click(link)
-        await until(() => host.querySelector('main .page-back') !== null)
+        await until(() => shownBack(host) !== undefined)
         const series = [here(), idx() - from, pageBack(host).textContent]
         await userEvent.click(pageBack(host))
         await until(() => topBlock(host) !== undefined)
@@ -1027,6 +1055,7 @@ describe('The book’s link to its series (O427)', () => {
    * moved to, not where it was before.
    */
   it('reopens where it was moved to when Back comes before the leave’s progress save has settled', async () => {
+    backToWhereYouCameFrom()
     vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
     vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
     const held: Held = { current: { edition: 'en', slot: 12 } }
@@ -1042,7 +1071,7 @@ describe('The book’s link to its series (O427)', () => {
       await new Promise((resolve) => requestAnimationFrame(resolve))
       const left = topBlock(host)
       await userEvent.click(seriesLink(host))
-      await until(() => host.querySelector('main .page-back') !== null)
+      await until(() => shownBack(host) !== undefined)
       // The save leaving flushed: sent, and held open.
       await until(() => api.progressSavesOut() === 1)
       const out = here()
@@ -1120,7 +1149,7 @@ describe.each([1280, 390])('Escape at %i px (O419)', (width) => {
         const from = idx()
         need(host, '[data-reader-page]').focus()
         await userEvent.keyboard('{Escape}')
-        await until(() => host.querySelector('main .page-back') !== null)
+        await until(() => shownBack(host) !== undefined)
         await idle()
         seen.push([here(), idx() - from, history.length - entries])
       }
@@ -1149,7 +1178,7 @@ it('steps back from a book with its bars up from a tap to the series page it was
       const entries = history.length
       const from = idx()
       await userEvent.keyboard('{Escape}')
-      await until(() => host.querySelector('main .page-back') !== null)
+      await until(() => shownBack(host) !== undefined)
       await idle()
       seen.push([here(), idx() - from, history.length - entries])
     }
@@ -1241,7 +1270,7 @@ async function untilLanded(host: HTMLElement, path: string, at: number) {
     () =>
       (here() !== path || idx() !== at) &&
       (!location.pathname.startsWith('/series/') ||
-        host.querySelector('main .page-back') !== null),
+        shownBack(host) !== undefined),
   )
   await idle()
 }
@@ -1255,8 +1284,9 @@ async function untilLanded(host: HTMLElement, path: string, at: number) {
 function screensDrawn(host: HTMLElement): string[] {
   const drawn: string[] = []
   const look = () => {
+    // On show only: a page kept under a reader is in the document, hidden.
     const screen =
-      host.querySelector('#content') !== null
+      host.querySelector('#content')?.checkVisibility() === true
         ? location.pathname
         : host.querySelector('.reader-route') !== null
           ? 'reader'
@@ -1367,7 +1397,7 @@ describe('The comic reader’s way out to its series page (O431)', () => {
               here(),
               idx(),
               history.length - entries,
-              host.querySelector('main .page-back')?.textContent,
+              shownBack(host)?.textContent,
             ],
           ],
           `round ${round + 1}, the reader's way out`,
@@ -1424,7 +1454,7 @@ describe('The comic reader’s way out to its series page (O431)', () => {
               idx(),
               history.length - entries,
               scrolled(host),
-              host.querySelector('main .page-back')?.textContent,
+              shownBack(host)?.textContent,
             ],
           ],
           `round ${round + 1}, the reader's way out`,
@@ -1485,7 +1515,7 @@ describe('The comic reader’s way out to its series page (O431)', () => {
               here(),
               idx(),
               history.length - entries,
-              host.querySelector('main .page-back')?.textContent,
+              shownBack(host)?.textContent,
             ],
           ],
           `round ${round + 1}, the reader's way out`,
@@ -1533,7 +1563,7 @@ describe('The comic reader’s way out to its series page (O431)', () => {
               here(),
               idx(),
               history.length - entries,
-              host.querySelector('main .page-back')?.textContent,
+              shownBack(host)?.textContent,
             ],
           ],
           `round ${round + 1}, Escape`,
@@ -1584,7 +1614,7 @@ describe('The comic reader’s way out to its series page (O431)', () => {
               here(),
               idx(),
               history.length - entries,
-              host.querySelector('main .page-back')?.textContent,
+              shownBack(host)?.textContent,
             ],
           ],
           `round ${round + 1}, Escape`,
@@ -1804,7 +1834,7 @@ describe('The history under the comic reader (O431)', () => {
         (location.pathname.startsWith('/read/')
           ? cells(host).length > 0
           : location.pathname.startsWith('/series/')
-            ? host.querySelector('main .page-back') !== null
+            ? shownBack(host) !== undefined
             : host.querySelector(CARD_1) !== null),
     )
     await idle()
@@ -1998,15 +2028,12 @@ describe('The history under the comic reader (O431)', () => {
 
   /**
    * Opened from the Continue row, a page turned, and the bar's link to the
-   * series: pushed above the reader, whose Back reopens the reader at its
-   * page (O427). The reader's way out then steps back to the series page
-   * under it, and Forward walks to the reader, then to the link's page. The
-   * reopened reader knows that page is under it from its entry's mark and
-   * from the record of the push that put it there (O431): a way out that
-   * heeded neither would replace the reader, and the first Forward would
-   * land on the link's page.
+   * series: the way out's step back to the series page under the reader, no
+   * entry added, whose Back steps back to the row. Forward walks to the
+   * series page and on to the reader at its page: a push would have put the
+   * series page over the reader, for its Back to reopen the reader.
    */
-  it('steps back to the series page under the reader after the series link and its Back, and Forward walks to the reader and the link’s page, round after round', async () => {
+  it('steps back to the series page under the reader by the series link, as by its way out, and Forward walks to the reader at its page, round after round', async () => {
     continuing()
     progressRoute({ current: { edition: 'raw', slot: 0 } })
     realComic()
@@ -2021,48 +2048,40 @@ describe('The history under the comic reader (O431)', () => {
         await userEvent.keyboard('{ArrowRight}')
         await until(() => cells(host)[0] === `page ${round + 2}`)
         await comicBars(host)
-        const opened = place()
+        await seriesAnswered(host)
+        const opened = [...place(), beneath()]
+        const entries = history.length
         const expected = [
-          ['/series/41', 3],
+          ['/series/41', 1, 0],
+          ['/', 0],
+          ['/series/41', 1],
           ['/read/work-1', 2, [`page ${round + 2}`]],
-          ['Series', '/series/41', 1],
-          ['/read/work-1', 2, [`page ${round + 2}`]],
-          ['/series/41', 3],
         ]
         const walked = await walking(expected, [
           async () => {
             await userEvent.click(seriesLink(host))
             await untilLanded(host, '/read/work-1', 2)
-            return place()
+            return [...place(), history.length - entries]
           },
           async () => {
             await userEvent.click(pageBack(host))
-            await until(() => cells(host).length > 0)
-            await idle()
-            return [...place(), cells(host)]
-          },
-          async () => {
-            await comicBars(host)
-            await seriesAnswered(host)
-            const word = wayOut(host).textContent
-            await userEvent.click(wayOut(host))
-            await untilLanded(host, '/read/work-1', 2)
-            return [word, ...place()]
-          },
-          async () => {
-            await walk(host, 'forward')
-            return [...place(), cells(host)]
+            await untilLanded(host, '/series/41', 1)
+            return place()
           },
           async () => {
             await walk(host, 'forward')
             return place()
           },
+          async () => {
+            await walk(host, 'forward')
+            return [...place(), cells(host)]
+          },
         ])
         expect([opened, walked], `round ${round + 1}`).toEqual([
-          ['/read/work-1', 2],
+          ['/read/work-1', 2, '/series/41'],
           expected,
         ])
-        history.go(-3)
+        history.go(-2)
         await until(() => here() === '/' && host.querySelector(CARD_1) !== null)
         await idle()
       }
@@ -2388,10 +2407,11 @@ describe('The reader’s way back with no series known, after a reload, from the
 
   /**
    * The book, from the Continue row: it names its series as the comic reader
-   * does, so its way out, the button in one round and `L` in the next, steps
-   * back to the series page put under it (O431).
+   * does, so its way out, the button in one round, `L` in the next and its
+   * series name in the last, steps back to the series page put under it
+   * (O431).
    */
-  it('steps back from the book to the series page put under it, by its button and by `L`, round after round', async () => {
+  it('steps back from the book to the series page put under it, by its button, by `L` and by its series name, round after round', async () => {
     vi.mocked(library.home).mockResolvedValue({
       continuing: [volume(1, true)],
       added: [],
@@ -2403,7 +2423,7 @@ describe('The reader’s way back with no series known, after a reload, from the
     const host = await appAtTheEnd(1280, '/')
     await outsideAct(async () => {
       for (const [round, press] of (
-        ['click', 'L', 'click'] as const
+        ['click', 'L', 'click', 'name'] as const
       ).entries()) {
         await until(() => host.querySelector(BOOK_CARD) !== null)
         await userEvent.click(need(host, BOOK_CARD))
@@ -2418,6 +2438,7 @@ describe('The reader’s way back with no series known, after a reload, from the
         const opened = [wayOut(host).textContent, here(), idx(), beneath()]
         const entries = history.length
         if (press === 'click') await userEvent.click(wayOut(host))
+        else if (press === 'name') await userEvent.click(seriesLink(host))
         else await userEvent.keyboard('L')
         await landing(host, '/book/work-1', 2)
         expect(
@@ -2678,7 +2699,7 @@ describe('The comic reader’s way back under “Where you came from” (O431)',
               here(),
               idx(),
               history.length - entries,
-              host.querySelector('main .page-back')?.textContent,
+              shownBack(host)?.textContent,
             ],
           ],
           `round ${round + 1}, the reader's way out`,
