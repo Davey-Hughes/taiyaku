@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_thirty_two() {
-    assert_eq!(SCHEMA_VERSION, 32);
+fn the_schema_version_is_thirty_three() {
+    assert_eq!(SCHEMA_VERSION, 33);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4035,6 +4035,8 @@ fn migration_31_drops_member_format_and_keeps_every_other_column_and_row() {
 /// `interrupted` included, since a scan cut before it says nothing of whether
 /// it is still wanted; so no startup tick takes an Off one up. The Automatic
 /// directory is listed whatever its mark, so the read is not empty by itself.
+/// The schedule is read once the later migrations have run, since it reads
+/// their columns too (O456's count, migration 33).
 #[test]
 fn migration_32_marks_no_directory_held_an_interrupted_one_included() {
     let conn = Connection::open_in_memory().expect("in-memory connection");
@@ -4066,12 +4068,65 @@ fn migration_32_marks_no_directory_held_an_interrupted_one_included() {
         [["Integer(0)"]],
         "no directory held"
     );
+    migrate_with(&conn, &MIGRATIONS).expect("migrates the rest of the way");
     let listed: Vec<i64> = crate::schedule::scheduled(&conn, "2026-11-10 12:00:00")
         .expect("reads the schedule")
         .into_iter()
         .map(|one| one.root.id)
         .collect();
     assert_eq!(listed, [9], "the Automatic directory alone is listed");
+}
+
+/// O456: migration 33 marks no directory reading and counts no cut read or
+/// take-up of any, a held one included: no start has counted anything under
+/// it yet, so a mark an earlier version left is taken up as many times as a
+/// new one. It records no clean stop either, so the first start reads the
+/// last end as a death's.
+#[test]
+fn migration_33_counts_nothing_a_held_directory_included() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..32]).expect("migrates to 32");
+    conn.execute_batch(
+        "INSERT INTO root (id, path, last_scan_at, last_scan_status, scan_interval_secs, \
+                           scan_held_at, paused_at) VALUES
+           (1, '/srv/a', '2026-11-10 12:00:00', 'interrupted', 0, '2026-11-10 12:00:00', NULL),
+           (2, '/srv/b', '2026-11-10 12:00:00', 'ok', 0, NULL, NULL),
+           (3, '/srv/c', NULL, 'waiting', NULL, '2026-11-10 12:00:00', NULL),
+           (4, '/srv/d', '2026-11-10 12:00:00', 'cancelled', 0, NULL, '2026-11-10 12:00:00');",
+    )
+    .expect("seeds schema-32 directories, two of them held");
+
+    migrate_with(&conn, &MIGRATIONS[..33]).expect("migrates to 33");
+
+    assert_eq!(version(&conn).expect("reads the version"), 33);
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id, scan_reading_at, scan_cut_reads, scan_take_ups FROM root ORDER BY id"
+        ),
+        [1, 2, 3, 4].map(|id| [
+            format!("Integer({id})"),
+            "Null".to_string(),
+            "Integer(0)".to_string(),
+            "Integer(0)".to_string()
+        ]),
+        "every directory unmarked, at no cut read and no take-up"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id FROM root WHERE scan_held_at IS NOT NULL ORDER BY id"
+        ),
+        [["Integer(1)"], ["Integer(3)"]],
+        "the marks are kept"
+    );
+    assert_eq!(
+        rows_of(&conn, "SELECT COUNT(*) FROM server_run"),
+        [["Integer(0)"]],
+        "no server's run recorded"
+    );
 }
 
 /// An entry no member names holds no reading: a reading held here is what a

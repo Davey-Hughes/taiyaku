@@ -225,6 +225,12 @@ pub(crate) struct Running<'a> {
     scans: Option<&'a Mutex<HashMap<i64, crate::ScanProgress>>>,
     /// The step a cancel stopped the job in, once one has.
     stopped: Cell<Option<Step>>,
+    /// The directory this job last marked reading in the store
+    /// ([`Watch::reading`]), once it has marked one or none.
+    marked: Cell<Option<Option<i64>>>,
+    /// Every directory this job has marked reading, whose cut reads its end
+    /// clears ([`scan::end_reads`]).
+    read: std::cell::RefCell<std::collections::BTreeSet<i64>>,
 }
 
 impl<'a> Running<'a> {
@@ -236,6 +242,8 @@ impl<'a> Running<'a> {
             job,
             scans,
             stopped: Cell::new(None),
+            marked: Cell::new(None),
+            read: std::cell::RefCell::default(),
         }
     }
 
@@ -321,6 +329,21 @@ impl Watch for Running<'_> {
         };
         if rose {
             self.job.marks.written.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Mark `root` in the store as the directory whose files the job reads
+    /// ([`scan::mark_reading`]), once for each change, so a start after a
+    /// death counts the cut against that directory alone (O456). Best-effort,
+    /// as the job's other marks are: a refused write leaves the last mark,
+    /// and the next report tries again.
+    fn reading(&self, conn: &rusqlite::Connection, root: Option<i64>) {
+        if self.marked.get() == Some(root) {
+            return;
+        }
+        if scan::mark_reading(conn, root).is_ok() {
+            self.marked.set(Some(root));
+            self.read.borrow_mut().extend(root);
         }
     }
 }
@@ -599,9 +622,11 @@ pub(crate) fn run_watched(
     }
     let ended = run_job(library, asked, reread, job_lock, running, walk, derive);
     // On every way out, a cancel's and an error's among them. A panic skips
-    // it, and the next start reads the mark as a stop's, as it reads the
-    // `deriving` a panic leaves. A refused clearing scans these once more at
-    // the next start, which costs a scan and loses nothing.
+    // it, and the next start reads either mark as it reads the server's end,
+    // and rewrites the `deriving` a panic leaves. A refused clearing scans
+    // these once more at the next start, which costs a scan, or at a limit
+    // pauses them (O456). The reads were ended first, as the job let the lock
+    // go, so an end between the two counts no read of a scan that finished.
     if let Ok(conn) = library.working() {
         let _ = scan::unmark_held(&conn, &dirs_of(asked));
     }
@@ -623,6 +648,27 @@ pub(crate) fn unmark_cancelled(library: &taiyaku_library::Library, job: &Job) {
     }
     if let Ok(conn) = library.working() {
         let _ = scan::unmark_held(&conn, &job.dirs);
+    }
+}
+
+/// Ends a job's reads ([`scan::end_reads`]) as it is dropped, on every way
+/// out of [`run_job`] once the job holds the job lock. A panic skips it, as
+/// it skips the clearing of the held mark: the next start reads the mark as
+/// it reads the server's end (O456).
+struct EndsReads<'a, 'b> {
+    library: &'a taiyaku_library::Library,
+    running: &'a Running<'b>,
+}
+
+impl Drop for EndsReads<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Ok(conn) = self.library.working() {
+            let read: Vec<i64> = self.running.read.borrow().iter().copied().collect();
+            let _ = scan::end_reads(&conn, &read);
+        }
     }
 }
 
@@ -663,6 +709,9 @@ fn run_job(
         running.stopped.set(Some(Step::Waiting));
         return Ok(cancelled_reports(asked.len(), Vec::new(), Step::Waiting));
     };
+    // Dropped before `_held`, so the reads end while this job holds the lock
+    // and no other job's mark is about yet.
+    let _reads = EndsReads { library, running };
     let working = match library.working() {
         Ok(working) => working,
         Err(why) => {
@@ -715,6 +764,7 @@ fn run_job(
             return Ok(cancel(&working, asked, &unfinished, slots, running, step));
         }
         running.at_dir(at + 1, of);
+        running.reading(&working, Some(root.id));
         match walk(&working, &root, running) {
             Ok(Outcome::Done(report)) => {
                 let _ = scan::mark_deriving(&working, &root);
@@ -743,6 +793,7 @@ fn run_job(
             }
         }
     }
+    running.reading(&working, None);
     if walked.is_empty() && reread.answers_each_slot() {
         // No walk succeeded, so nothing is derived, and every slot already
         // holds its own error. A walk that failed after its commit leaves its

@@ -89,25 +89,28 @@ fn a_tick_starts_its_due_directories_as_one_job() {
     schedule_of(&state, &b, None, AN_HOUR_BEFORE);
 
     let mut calls = Vec::new();
-    Scheduler { first: false }
-        .tick(&state, NOW, |roots, started| {
-            // Read when the job starts, so a reservation made only after it
-            // reads as none.
-            let scans = state
-                .scans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let held: Vec<_> = roots
-                .iter()
-                .map(|root| {
-                    scans
-                        .get(&root.id)
-                        .map(|slot| (slot.started == started, slot.done, slot.library))
-                })
-                .collect();
-            calls.push((ids(&roots), held));
-        })
-        .expect("the tick reads the store");
+    Scheduler {
+        first: false,
+        counts_take_ups: true,
+    }
+    .tick(&state, NOW, |roots, started| {
+        // Read when the job starts, so a reservation made only after it
+        // reads as none.
+        let scans = state
+            .scans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                scans
+                    .get(&root.id)
+                    .map(|slot| (slot.started == started, slot.done, slot.library))
+            })
+            .collect();
+        calls.push((ids(&roots), held));
+    })
+    .expect("the tick reads the store");
 
     let reserved = Some((true, false, None));
     assert_eq!(
@@ -135,7 +138,10 @@ fn a_tick_passes_over_a_directory_a_press_holds_and_the_press_satisfies_its_time
     )
     .expect("the press reserves a");
 
-    let mut scheduler = Scheduler { first: false };
+    let mut scheduler = Scheduler {
+        first: false,
+        counts_take_ups: true,
+    };
     let calls = started_ids(&mut scheduler, &state, NOW).expect("the tick reads the store");
     assert_eq!(calls, [vec![b.id]], "the tick starts b, and passes over a");
 
@@ -162,7 +168,10 @@ fn a_change_between_ticks_is_read_at_the_next_tick() {
     schedule_of(&state, &a, None, AN_HOUR_BEFORE);
     schedule_of(&state, &b, None, NOW);
 
-    let mut scheduler = Scheduler { first: false };
+    let mut scheduler = Scheduler {
+        first: false,
+        counts_take_ups: true,
+    };
 
     // Each job ends without a scan, so a is still due by its last scan, and
     // only the Off below can be why the last tick passes over it.
@@ -278,7 +287,7 @@ async fn spawn_runs_the_startup_scan_once_and_keeps_its_scheduler_between_ticks(
     let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
     let (a, b) = a_and_b(&state);
     let every = std::time::Duration::from_millis(20);
-    let ticking = super::spawn(std::sync::Arc::clone(&state), every);
+    let ticking = super::spawn(std::sync::Arc::clone(&state), every, false);
 
     let mut startup = None;
     for _ in 0..500 {
@@ -506,8 +515,15 @@ fn a_later_tick_passes_over_a_paused_directory_that_is_due() {
     schedule_of(&state, &b, None, AN_HOUR_BEFORE);
     scan::pause(&state.library.conn(), std::slice::from_ref(&a)).expect("pauses a");
 
-    let calls = started_ids(&mut Scheduler { first: false }, &state, NOW)
-        .expect("the tick reads the store");
+    let calls = started_ids(
+        &mut Scheduler {
+            first: false,
+            counts_take_ups: true,
+        },
+        &state,
+        NOW,
+    )
+    .expect("the tick reads the store");
 
     assert_eq!(calls, [vec![b.id]], "b alone; a is paused though due");
 }
@@ -748,15 +764,18 @@ fn a_cut_adds_no_scan_to_an_automatic_or_every_directorys_timer() {
     cut(&state, &a);
 
     let mut later = Vec::new();
-    Scheduler { first: false }
-        .tick(&state, NOW, |roots, started| {
-            later.push(ids(&roots));
-            // Ended at once, so the startup tick after it finds them free.
-            for root in &roots {
-                finish(&state, root.id, started);
-            }
-        })
-        .expect("the later tick reads the store");
+    Scheduler {
+        first: false,
+        counts_take_ups: true,
+    }
+    .tick(&state, NOW, |roots, started| {
+        later.push(ids(&roots));
+        // Ended at once, so the startup tick after it finds them free.
+        for root in &roots {
+            finish(&state, root.id, started);
+        }
+    })
+    .expect("the later tick reads the store");
     let startup =
         started_ids(&mut Scheduler::new(), &state, NOW).expect("the tick reads the store");
 
@@ -803,6 +822,671 @@ async fn a_cut_scan_taken_up_to_its_end_is_not_taken_up_again() {
         (stored(&state, &a), is_held(&state, &a), calls),
         (Some("ok".to_string()), false, Vec::<Vec<i64>>::new()),
         "(a's word, whether a is held, what the next startup tick takes)"
+    );
+}
+
+/// `root`'s count of take-ups ([`scan::count_take_ups`]).
+fn take_ups(state: &ServeState, root: &scan::Root) -> i64 {
+    state
+        .library
+        .conn()
+        .query_row(
+            "SELECT scan_take_ups FROM root WHERE id = ?1",
+            [root.id],
+            |r| r.get(0),
+        )
+        .expect("reads the count")
+}
+
+/// A start whose take-up the process dies in: a new scheduler's startup tick,
+/// whose `start` marks its batch held, as the job's start marks every
+/// directory it holds, runs no job and frees each slot, as the next process
+/// starts with none held. The store keeps every mark, as a death leaves it.
+/// The start reads how the process before it ended first, as serve reads it
+/// before the bind. Answers the ids each call of `start` was handed.
+fn a_start_that_dies(state: &ServeState) -> Vec<Vec<i64>> {
+    let stopped = super::count_last_end(&state.library);
+    let mut calls = Vec::new();
+    Scheduler::after(stopped)
+        .tick(state, NOW, |roots, started| {
+            calls.push(ids(&roots));
+            scan::mark_held(&state.library.conn(), &roots).expect("marks the batch held");
+            for root in &roots {
+                finish(state, root.id, started);
+            }
+        })
+        .expect("the startup tick reads the store");
+    calls
+}
+
+/// O456, the owner's ruling C: a start takes up a scan an earlier process cut
+/// [`schedule::TAKE_UPS`] times at most. Each take-up here ends as
+/// a death ends it, with the mark in place, and the start after the last
+/// pauses the Off directory, as a cancel would, and takes nothing. b, Off as
+/// well and never cut, is left alone throughout.
+#[test]
+fn a_cut_scan_whose_every_take_up_dies_is_taken_up_so_many_times_and_then_paused() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+
+    let mut starts = Vec::new();
+    let mut paused = Vec::new();
+    for _ in 0..=schedule::TAKE_UPS {
+        starts.push(a_start_that_dies(&state));
+        paused.push(pause_and_last_scan(&state, &a).0);
+    }
+
+    let each = usize::try_from(schedule::TAKE_UPS).expect("a count");
+    let mut taken = vec![vec![vec![a.id]]; each];
+    taken.push(Vec::new());
+    let mut paused_after = vec![false; each];
+    paused_after.push(true);
+    assert_eq!(
+        (starts, paused, is_held(&state, &a), take_ups(&state, &a)),
+        (taken, paused_after, true, schedule::TAKE_UPS),
+        "(what each start takes, whether a is paused after each, whether a is held, its \
+         take-ups)"
+    );
+    assert!(
+        !pause_and_last_scan(&state, &b).0,
+        "b, never cut, is not paused"
+    );
+}
+
+/// O456, the owner's ruling C, for a directory that is not Off: an Automatic
+/// directory whose every take-up dies is taken by each start up to the count,
+/// as every start takes it, and then paused, so neither the next start nor a
+/// later tick that finds it due takes it.
+#[test]
+fn an_automatic_directory_whose_every_take_up_dies_is_paused_and_taken_no_more() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, None, AN_HOUR_BEFORE);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    for _ in 0..schedule::TAKE_UPS {
+        assert_eq!(
+            a_start_that_dies(&state),
+            [vec![a.id]],
+            "the fixture: each start up to the count takes a"
+        );
+    }
+
+    let at_the_next_start = a_start_that_dies(&state);
+    let paused = pause_and_last_scan(&state, &a).0;
+    let when_due = started_ids(
+        &mut Scheduler {
+            first: false,
+            counts_take_ups: true,
+        },
+        &state,
+        NOW,
+    )
+    .expect("the later tick reads the store");
+
+    assert_eq!(
+        (at_the_next_start, paused, when_due),
+        (Vec::<Vec<i64>>::new(), true, Vec::<Vec<i64>>::new()),
+        "(what the next start takes, whether a is paused, what a later tick takes with a due)"
+    );
+}
+
+/// O456: a pressed scan of a directory a start paused at the limit clears its
+/// take-ups as it clears the pause, so where the pressed scan is cut too, as
+/// one the process dies in is, the next start takes it up again, as it takes
+/// up a first cut.
+#[test]
+fn a_pressed_scan_that_is_cut_is_taken_up_again_after_a_pause_at_the_limit() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    for _ in 0..=schedule::TAKE_UPS {
+        a_start_that_dies(&state);
+    }
+    assert!(
+        pause_and_last_scan(&state, &a).0,
+        "the fixture: the start after the last take-up paused a"
+    );
+    let job = test_support::a_planted_job();
+
+    let pressed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan_jobs::run_watched(
+            &state.library,
+            std::slice::from_ref(&a),
+            Reread::Dir,
+            &crate::LibraryJob::default(),
+            &scan_jobs::Running::new(&job, None),
+            |_, _, _| panic!("the process stops in the pressed scan's walk"),
+            |conn, fresh, watch| {
+                derive::derive_watched(conn, derive::Documents::Reconcile, fresh, watch)
+            },
+        )
+    }));
+    assert!(pressed.is_err(), "the fixture: the pressed scan is cut");
+    let after_the_press = (
+        pause_and_last_scan(&state, &a).0,
+        is_held(&state, &a),
+        take_ups(&state, &a),
+    );
+
+    let calls = a_start_that_dies(&state);
+
+    assert_eq!(
+        (after_the_press, calls),
+        ((false, true, 0), vec![vec![a.id]]),
+        "((paused, held, take-ups) once the press is cut, what the next start takes)"
+    );
+}
+
+/// O456: the startup tick counts a take-up of each held directory it takes,
+/// and none of one it takes only because it is not Off, whose scan nothing
+/// cut.
+#[test]
+fn the_startup_tick_counts_a_take_up_of_each_held_directory_it_takes_alone() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, None, NOW);
+    cut(&state, &a);
+
+    let calls = a_start_that_dies(&state);
+
+    assert_eq!(
+        (calls, take_ups(&state, &a), take_ups(&state, &b)),
+        (vec![vec![a.id, b.id]], 1, 0),
+        "(the startup tick's batch, a's take-ups, b's)"
+    );
+}
+
+/// O456, the backstop: a start's take-ups run as one job, which marks every
+/// directory it holds, so where that job dies each is counted, whether the
+/// death was in its scan or not, and each is paused at
+/// [`schedule::TAKE_UPS`], though no death was marked as reading it. b, Automatic and never
+/// cut, joins a's take-ups, is counted from the start after its first, and is
+/// paused a start after a.
+#[test]
+fn a_death_in_a_take_up_counts_every_directory_its_job_held() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, None, AN_HOUR_BEFORE);
+    schedule_of(&state, &b, None, AN_HOUR_BEFORE);
+    cut(&state, &a);
+
+    let each = usize::try_from(schedule::TAKE_UPS).expect("a count");
+    let starts: Vec<Vec<Vec<i64>>> = (0..each + 2).map(|_| a_start_that_dies(&state)).collect();
+
+    let mut taken = vec![vec![vec![a.id, b.id]]; each];
+    taken.push(vec![vec![b.id]]);
+    taken.push(Vec::new());
+    assert_eq!(
+        (
+            starts,
+            pause_and_last_scan(&state, &a).0,
+            pause_and_last_scan(&state, &b).0,
+            take_ups(&state, &b)
+        ),
+        (taken, true, true, schedule::TAKE_UPS),
+        "(what each start takes, whether a is paused, whether b is, b's take-ups)"
+    );
+}
+
+/// A start whose take-up the process dies in while reading the files of
+/// `dies_in`, as [`a_start_that_dies`], unless a start paused it: then the
+/// derive leaves its files alone and the take-up ends, clearing each mark of
+/// its batch. The start counts the earlier process's cut read first, as serve
+/// counts it before the bind. Answers the ids each call of `start` was handed.
+fn a_start_that_dies_reading(state: &ServeState, dies_in: &scan::Root) -> Vec<Vec<i64>> {
+    let stopped = super::count_last_end(&state.library);
+    let mut calls = Vec::new();
+    Scheduler::after(stopped)
+        .tick(state, NOW, |roots, started| {
+            calls.push(ids(&roots));
+            let ends = pause_and_last_scan(state, dies_in).0;
+            let conn = state.library.conn();
+            scan::mark_held(&conn, &roots).expect("marks the batch held");
+            if ends {
+                scan::mark_reading(&conn, None).expect("clears the read mark");
+                let dirs: Vec<(i64, std::path::PathBuf)> = roots
+                    .iter()
+                    .map(|root| (root.id, root.path.clone()))
+                    .collect();
+                scan::unmark_held(&conn, &dirs).expect("clears the batch's marks");
+            } else {
+                scan::mark_reading(&conn, Some(dies_in.id)).expect("marks the read");
+            }
+            drop(conn);
+            for root in &roots {
+                finish(state, root.id, started);
+            }
+        })
+        .expect("the startup tick reads the store");
+    calls
+}
+
+/// O456: a take-up of a that dies each time reading the files of b, which
+/// its job does not hold, as the store-wide derive reads another directory's
+/// files, counts cut reads of b alone; the start that counts
+/// [`schedule::CUT_READS`] pauses b, short of a's backstop, and its take-up
+/// of a runs to its end, so a is neither paused nor held.
+#[test]
+fn a_death_reading_a_directory_the_job_does_not_hold_pauses_that_directory_alone() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+
+    let each = usize::try_from(schedule::CUT_READS).expect("a count");
+    let starts: Vec<Vec<Vec<i64>>> = (0..each + 2)
+        .map(|_| a_start_that_dies_reading(&state, &b))
+        .collect();
+
+    let mut taken = vec![vec![vec![a.id]]; each + 1];
+    taken.push(Vec::new());
+    assert_eq!(
+        (
+            starts,
+            [
+                pause_and_last_scan(&state, &a).0,
+                pause_and_last_scan(&state, &b).0
+            ],
+            [is_held(&state, &a), is_held(&state, &b)]
+        ),
+        (taken, [false, true], [false, false]),
+        "(what each start takes, (a, b) paused, (a, b) held)"
+    );
+}
+
+/// O456: a startup tick pauses no directory whose take-up a scan still holds,
+/// as one after a panicked tick finds while the take-ups it started run, and
+/// pauses each other at the limit; the next startup tick, once the slot is
+/// free, pauses the one it held.
+#[test]
+fn a_startup_tick_pauses_no_directory_a_running_scan_holds() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    cut(&state, &b);
+    for _ in 0..schedule::TAKE_UPS {
+        a_start_that_dies(&state);
+    }
+    let running = Instant::now();
+    scan_jobs::reserve(&state, std::slice::from_ref(&a), running, None)
+        .expect("a take-up holds a's slot");
+
+    let while_held =
+        started_ids(&mut Scheduler::new(), &state, NOW).expect("the tick reads the store");
+    let paused_while_held = (
+        pause_and_last_scan(&state, &a).0,
+        pause_and_last_scan(&state, &b).0,
+    );
+    finish(&state, a.id, running);
+    let once_free =
+        started_ids(&mut Scheduler::new(), &state, NOW).expect("the tick reads the store");
+
+    assert_eq!(
+        (
+            while_held,
+            paused_while_held,
+            once_free,
+            pause_and_last_scan(&state, &a).0
+        ),
+        (
+            Vec::<Vec<i64>>::new(),
+            (false, true),
+            Vec::<Vec<i64>>::new(),
+            true
+        ),
+        "(what a tick takes while a's slot is held, whether a and b are paused then, what a \
+         tick takes once it is free, whether a is paused then)"
+    );
+}
+
+/// O456: the startup tick counts the directories its batch holds alone, so a
+/// held directory a press already holds is neither taken nor counted, while
+/// b, held beside it, is both.
+#[test]
+fn the_startup_tick_counts_no_take_up_of_a_held_directory_a_press_holds() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, None, AN_HOUR_BEFORE);
+    cut(&state, &a);
+    cut(&state, &b);
+    scan_jobs::reserve(
+        &state,
+        std::slice::from_ref(&a),
+        Instant::now(),
+        Some(a.libraries[0]),
+    )
+    .expect("the press reserves a");
+
+    let calls = started_ids(&mut Scheduler::new(), &state, NOW).expect("the tick reads the store");
+
+    assert_eq!(
+        (calls, take_ups(&state, &a), take_ups(&state, &b)),
+        (vec![vec![b.id]], 0, 1),
+        "(the startup tick's batch, a's take-ups, b's)"
+    );
+}
+
+/// O456: a later tick counts nothing, though it takes a held directory its
+/// timer finds due: only a start takes up a scan an earlier process cut.
+#[test]
+fn a_later_tick_counts_no_take_up_of_a_held_directory_it_takes() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, None, AN_HOUR_BEFORE);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+
+    let mut calls = Vec::new();
+    Scheduler {
+        first: false,
+        counts_take_ups: true,
+    }
+    .tick(&state, NOW, |roots, started| {
+        calls.push(ids(&roots));
+        for root in &roots {
+            finish(&state, root.id, started);
+        }
+    })
+    .expect("the later tick reads the store");
+
+    assert_eq!(
+        (calls, take_ups(&state, &a)),
+        (vec![vec![a.id]], 0),
+        "(the later tick's batch, a's take-ups)"
+    );
+}
+
+/// O456, the owner's (c): the startup tick after a clean stop the server
+/// before it recorded ([`super::count_last_end`]) takes up the held directory
+/// whose scan the stop cut (Design O314 §5, ruling 9) and counts no take-up
+/// of it: the stop killed nothing, and the start cleared the death's. It
+/// records that it ran, so a clean stop of this server is recorded in turn.
+#[test]
+fn the_startup_tick_after_a_clean_stop_takes_the_cut_scan_up_and_counts_no_take_up() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    a_start_that_dies(&state);
+    assert!(
+        scan::record_stop(&state.library.conn()).expect("records the stop"),
+        "the fixture: that start's stop is recorded"
+    );
+    let stopped = super::count_last_end(&state.library);
+
+    let calls =
+        started_ids(&mut Scheduler::after(stopped), &state, NOW).expect("the tick reads the store");
+    let recorded = scan::record_stop(&state.library.conn()).expect("records this stop");
+
+    assert_eq!(
+        (stopped, calls, take_ups(&state, &a), recorded),
+        (true, vec![vec![a.id]], 0, true),
+        "(read as a clean stop, what the startup tick takes, a's take-ups, whether this \
+         server's stop is recorded)"
+    );
+}
+
+/// O456: a startup tick that takes nothing has still counted every take-up
+/// the last end left, none, so it records that it ran too, and a clean stop
+/// after it is recorded; before it, none is.
+#[test]
+fn a_startup_tick_with_nothing_to_start_records_that_it_ran() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    let before = scan::record_stop(&state.library.conn()).expect("asks to record a stop");
+
+    let calls = started_ids(&mut Scheduler::new(), &state, NOW).expect("the tick reads the store");
+    let after = scan::record_stop(&state.library.conn()).expect("records the stop");
+
+    assert_eq!(
+        (before, calls, after),
+        (false, Vec::<Vec<i64>>::new(), true),
+        "(a stop recorded before the startup tick, what it takes, a stop recorded after it)"
+    );
+}
+
+/// `root`'s cut reads and take-ups.
+fn counts(state: &ServeState, root: &scan::Root) -> (i64, i64) {
+    state
+        .library
+        .conn()
+        .query_row(
+            "SELECT scan_cut_reads, scan_take_ups FROM root WHERE id = ?1",
+            [root.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("reads the counts")
+}
+
+/// The server stops cleanly, as the CLI records it once `serve` returns.
+fn a_recorded_clean_stop(state: &ServeState) {
+    assert!(
+        scan::record_stop(&state.library.conn()).expect("records the stop"),
+        "the fixture: the stop is recorded"
+    );
+}
+
+/// O456, the owner's reset: the start after a recorded clean stop clears the
+/// cut reads the deaths before it left, so b, whose files the deaths before
+/// the stop read one short of the limit, and the stop too, is paused only by
+/// the start after the [`schedule::CUT_READS`]th death after the stop.
+#[test]
+fn a_recorded_clean_stop_clears_the_cut_reads_so_the_deaths_after_it_count_from_none() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    for _ in 1..schedule::CUT_READS {
+        a_start_that_dies_reading(&state, &b);
+    }
+    a_start_that_dies_reading(&state, &b);
+    let at_the_stop = counts(&state, &b).0;
+    a_recorded_clean_stop(&state);
+
+    let mut paused = Vec::new();
+    for _ in 0..=schedule::CUT_READS {
+        a_start_that_dies_reading(&state, &b);
+        paused.push(pause_and_last_scan(&state, &b).0);
+    }
+
+    let each = usize::try_from(schedule::CUT_READS).expect("a count");
+    let mut paused_after = vec![false; each];
+    paused_after.push(true);
+    assert_eq!(
+        (at_the_stop, paused),
+        (schedule::CUT_READS - 1, paused_after),
+        "(b's cut reads as the server stopped, whether b is paused after each start after the \
+         stop)"
+    );
+}
+
+/// O456, the owner's reset, for the backstop: the start after a recorded
+/// clean stop clears the take-ups the deaths before it left and, as the stop
+/// killed nothing, counts none of its own. So a, whose cut scan was taken up
+/// to the limit, the last take-up stopped, is taken up again, and is paused
+/// only once [`schedule::TAKE_UPS`] more starts have taken it up and died.
+#[test]
+fn a_recorded_clean_stop_clears_the_take_ups_so_the_deaths_after_it_count_from_none() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    for _ in 1..schedule::TAKE_UPS {
+        a_start_that_dies(&state);
+    }
+    a_start_that_dies(&state);
+    let at_the_stop = take_ups(&state, &a);
+    a_recorded_clean_stop(&state);
+
+    let mut paused = Vec::new();
+    for _ in 0..=schedule::TAKE_UPS + 1 {
+        a_start_that_dies(&state);
+        paused.push(pause_and_last_scan(&state, &a).0);
+    }
+
+    let each = usize::try_from(schedule::TAKE_UPS + 1).expect("a count");
+    let mut paused_after = vec![false; each];
+    paused_after.push(true);
+    assert_eq!(
+        (at_the_stop, paused),
+        (schedule::TAKE_UPS, paused_after),
+        "(a's take-ups as the server stopped, whether a is paused after each start after the \
+         stop)"
+    );
+}
+
+/// O456, the owner's reset: a recorded clean stop clears the counts, never a
+/// pause, so a directory a start paused at the limit stays paused, and the
+/// start after the stop takes nothing, until Scan is pressed.
+#[test]
+fn a_directory_paused_at_a_limit_stays_paused_across_a_recorded_clean_stop() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    for _ in 0..=schedule::TAKE_UPS {
+        a_start_that_dies(&state);
+    }
+    assert!(
+        pause_and_last_scan(&state, &a).0,
+        "the fixture: the start after the last take-up paused a"
+    );
+    a_recorded_clean_stop(&state);
+
+    let calls = a_start_that_dies(&state);
+
+    assert_eq!(
+        (calls, pause_and_last_scan(&state, &a).0, counts(&state, &a)),
+        (Vec::<Vec<i64>>::new(), true, (0, 0)),
+        "(what the start after the stop takes, whether a is paused, a's (cut reads, take-ups))"
+    );
+}
+
+/// O456: a startup tick that cannot read the store has counted no take-up,
+/// so it records no start: a clean stop before the next tick records
+/// nothing, and the start after counts the take-up the death before left.
+#[test]
+fn a_startup_tick_that_cannot_read_the_store_records_no_start() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    let mut scheduler = Scheduler::after(super::count_last_end(&state.library));
+    state
+        .library
+        .conn()
+        .execute_batch("ALTER TABLE library_root RENAME TO library_root_away")
+        .expect("moves the table the read needs out of its way");
+    let failed = started_ids(&mut scheduler, &state, NOW);
+    state
+        .library
+        .conn()
+        .execute_batch("ALTER TABLE library_root_away RENAME TO library_root")
+        .expect("puts it back");
+    assert!(failed.is_err(), "the fixture: the read fails: {failed:?}");
+
+    let recorded = scan::record_stop(&state.library.conn()).expect("asks to record the stop");
+    let calls = a_start_that_dies(&state);
+
+    assert_eq!(
+        (recorded, calls, take_ups(&state, &a)),
+        (false, vec![vec![a.id]], 1),
+        "(whether the stop was recorded, what the next start takes, a's take-ups)"
+    );
+}
+
+/// O456: a start that cannot read how the server before it ended counts it as
+/// a death would be counted, so its startup tick counts a take-up of the
+/// held directory, the backstop.
+#[test]
+fn a_start_that_cannot_read_the_last_end_counts_the_take_ups() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    state
+        .library
+        .conn()
+        .execute_batch("ALTER TABLE server_run RENAME TO server_run_away")
+        .expect("moves the table the read needs out of its way");
+    let stopped = super::count_last_end(&state.library);
+    state
+        .library
+        .conn()
+        .execute_batch("ALTER TABLE server_run_away RENAME TO server_run")
+        .expect("puts it back");
+
+    let calls =
+        started_ids(&mut Scheduler::after(stopped), &state, NOW).expect("the tick reads the store");
+
+    assert_eq!(
+        (stopped, calls, take_ups(&state, &a)),
+        (false, vec![vec![a.id]], 1),
+        "(read as a clean stop, what the startup tick takes, a's take-ups)"
+    );
+}
+
+/// O456: a take-up that runs to its end clears the count with the mark, so
+/// the directory's next cut is taken up as its first was, though the take-ups
+/// before it used up every one the count allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_up_that_runs_to_its_end_clears_the_count_for_the_next_cut() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots();
+    let (a, b) = a_and_b(&state);
+    schedule_of(&state, &a, Some(0), NOW);
+    schedule_of(&state, &b, Some(0), NOW);
+    cut(&state, &a);
+    for _ in 1..schedule::TAKE_UPS {
+        a_start_that_dies(&state);
+    }
+    let mut last = Vec::new();
+    Scheduler::new()
+        .tick(&state, NOW, |roots, started| {
+            last.push(scan_jobs::spawn(
+                std::sync::Arc::clone(&state),
+                roots,
+                started,
+                Reread::Batch,
+            ));
+        })
+        .expect("the startup tick");
+    assert_eq!(
+        last.len(),
+        1,
+        "the fixture: the last take-up the count allows takes a up"
+    );
+    for job in last {
+        job.await.expect("the scan taken up ends");
+    }
+    let ended = (is_held(&state, &a), take_ups(&state, &a));
+    cut(&state, &a);
+
+    let calls = a_start_that_dies(&state);
+
+    assert_eq!(
+        (ended, calls, take_ups(&state, &a)),
+        ((false, 0), vec![vec![a.id]], 1),
+        "((held, take-ups) once the take-up ends, what the start after the next cut takes, \
+         a's take-ups then)"
     );
 }
 

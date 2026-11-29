@@ -702,6 +702,9 @@ pub async fn serve(
     // and none of its own scans has begun, so each one now is a scan that a
     // stop, a panic or a refused write (O272) left without its last word.
     scheduler::interrupt_cut_derives(&state.library);
+    // O456, before the bind for the same reason: no scan of this server's
+    // own has marked a directory it reads yet.
+    let stopped = scheduler::count_last_end(&state.library);
     // Before the bind, so the `listening` line below is never printed while a
     // signal would still kill the process outright.
     let stop = shutdown_signal();
@@ -744,7 +747,7 @@ pub async fn serve(
     // sidecar paths, does neither.
     if state.works.is_live() {
         registry::spawn_refresher(Arc::clone(&state), registry::REFRESH_EVERY);
-        scheduler::spawn(Arc::clone(&state), scheduler::TICK);
+        scheduler::spawn(Arc::clone(&state), scheduler::TICK, stopped);
         fingerprint_pass::at_startup(&state);
     }
     cache_sweep::spawn(&state, cache_max);
@@ -807,6 +810,38 @@ pub async fn serve(
     }
     served
 }
+
+/// Record in `library` that this server stopped cleanly
+/// ([`taiyaku_library::scan::record_stop`]; O456), so its next start counts
+/// nothing for the stop and clears the counts. Says on stderr where the store
+/// refuses, and the next start then counts the stop as a death.
+///
+/// **For [`serve`]'s caller, last, once `serve` has returned `Ok` and the
+/// runtime has shut down**: a scan reads on until then, and a death there
+/// must still count. Its write waits [`RECORD_STOP_WAIT`] at most, on a
+/// connection of its own, whose open sets the store's busy timeout.
+pub fn record_stop(library: &taiyaku_library::Library) {
+    let recorded = library.working().and_then(|conn| {
+        taiyaku_library::waiting_at_most(&conn, RECORD_STOP_WAIT, |conn| {
+            taiyaku_library::scan::record_stop(conn)
+        })
+        .unwrap_or_else(|| Err("could not set how long to wait for the store".to_string()))
+    });
+    if let Err(why) = recorded {
+        // Not `eprintln!`, which panics when nothing reads stderr.
+        let _ = writeln!(
+            std::io::stderr(),
+            "taiyaku serve: could not record a clean stop, so the next start counts this \
+             one as a death: {why}"
+        );
+    }
+}
+
+/// How long [`record_stop`]'s write waits for the store's write lock. It counts
+/// with [`SHUTDOWN_GRACE`] and [`REQUEST_LOG_DRAIN`] inside the time `docker
+/// stop` allows; the open before the write is not bounded by it, and waits as
+/// any open of the store does, under the store's busy timeout.
+pub const RECORD_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long [`serve`] lets open connections finish after a stop signal before
 /// it returns regardless.

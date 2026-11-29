@@ -1227,3 +1227,79 @@ async fn a_cancel_accepted_before_a_stop_leaves_nothing_the_next_start_takes_up(
          b once the job has read the flag)"
     );
 }
+
+/// O456: a cancel the route accepts clears the count of take-ups with the held
+/// mark, so a scan of the directory cut later is taken up as a first cut is.
+/// The job here is a take-up the startup tick has counted twice, held inside
+/// its walk, past its mark and before its next read of the flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_accepted_clears_the_take_ups_with_the_mark() {
+    let (_router, state, _fixture) = test_support::state_with_two_scanned_roots_on_disk();
+    let roots = scan::roots(&state.library.conn()).expect("the directories");
+    let b = roots[1].clone();
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE root SET scan_interval_secs = 0 WHERE id = ?1",
+            [b.id],
+        )
+        .expect("sets b Off");
+    scan::mark_held(&state.library.conn(), std::slice::from_ref(&b)).expect("an earlier cut");
+    for _ in 0..2 {
+        scan::count_take_ups(&state.library.conn(), std::slice::from_ref(&b))
+            .expect("counts a take-up");
+    }
+    let held = |state: &crate::ServeState| -> (bool, i64) {
+        state
+            .library
+            .conn()
+            .query_row(
+                "SELECT scan_held_at IS NOT NULL, scan_take_ups FROM root WHERE id = ?1",
+                [b.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("reads the directory")
+    };
+    let started = Instant::now();
+    let job =
+        scan_jobs::reserve(&state, std::slice::from_ref(&b), started, None).expect("reserves b");
+    let (walking, walks) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let running = scan_jobs::spawn_job(
+        Arc::clone(&state),
+        vec![b.clone()],
+        started,
+        move |state, roots, running| {
+            scan_jobs::run_watched(
+                &state.library,
+                roots,
+                Reread::Batch,
+                &state.library_job,
+                running,
+                |conn, root, watch| {
+                    let _ = walking.send(());
+                    let _ = released.recv();
+                    scan::scan_root_watched(conn, root, watch)
+                },
+                scan_jobs::job_derive,
+            )
+        },
+    );
+    walks
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the job walks b");
+    let before = held(&state);
+
+    let answer = cancelled(&state, an_administrator(), crate::auth::By::Cookie, job.id).await;
+    let accepted = held(&state);
+    drop(release);
+    running.await.expect("the job ends");
+
+    assert_eq!(answer.0, StatusCode::ACCEPTED, "{answer:?}");
+    assert_eq!(
+        (before, accepted),
+        ((true, 2), (false, 0)),
+        "b's (held, take-ups): walking, once the cancel is accepted"
+    );
+}

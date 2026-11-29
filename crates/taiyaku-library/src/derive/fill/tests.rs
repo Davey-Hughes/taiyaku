@@ -4308,3 +4308,249 @@ fn a_pause_while_the_job_runs_leaves_the_job_reading_the_directory() {
         "every volume holds both directories' editions"
     );
 }
+
+/// What a derive did, in order, as [`Reads`] logs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Read {
+    /// [`Watch::reading`] named this directory, or none, where it changed.
+    Marked(Option<i64>),
+    /// A folder was listed to size it, by `rel_path`.
+    Sized(String),
+    /// An entry, as `(root_id, rel_path)`, gained a digest.
+    Digested(i64, String),
+    /// The cancel flag was asked, once for a run of asks, as [`Asks`] logs it.
+    Asked,
+}
+
+/// A [`Watch`] that logs each change of the directory a derive says it reads
+/// (O456), from none, and, at each report and each read told, the folders
+/// sized and the entries digested since the last, so a file's read follows
+/// the mark it was read under in the log.
+struct Reads<'c> {
+    conn: &'c Connection,
+    held: RefCell<BTreeSet<(i64, String)>>,
+    log: RefCell<Vec<Read>>,
+    marked: Cell<Option<Option<i64>>>,
+}
+
+impl<'c> Reads<'c> {
+    fn new(conn: &'c Connection) -> Self {
+        crate::derive::FOLDER_SIZINGS.with_borrow_mut(Vec::clear);
+        Self {
+            conn,
+            held: RefCell::new(digests_held(conn)),
+            log: RefCell::default(),
+            marked: Cell::new(Some(None)),
+        }
+    }
+
+    /// Log the folders sized and the entries digested since the last call.
+    fn caught_up(&self) {
+        let now = digests_held(self.conn);
+        let mut held = self.held.borrow_mut();
+        let mut log = self.log.borrow_mut();
+        let sized = crate::derive::FOLDER_SIZINGS.with_borrow_mut(std::mem::take);
+        log.extend(sized.into_iter().map(Read::Sized));
+        log.extend(
+            now.difference(&held)
+                .map(|(root, rel_path)| Read::Digested(*root, rel_path.clone())),
+        );
+        *held = now;
+    }
+
+    fn log(&self) -> Vec<Read> {
+        self.log.borrow().clone()
+    }
+}
+
+impl Watch for Reads<'_> {
+    fn at(&self, _step: Step, _done: u64, _of: Option<u64>) {
+        self.caught_up();
+    }
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn reading(&self, _conn: &Connection, root: Option<i64>) {
+        self.caught_up();
+        if self.marked.get() != Some(root) {
+            self.log.borrow_mut().push(Read::Marked(root));
+            self.marked.set(Some(root));
+        }
+    }
+}
+
+/// [`Reads`], also logging an ask of the cancel flag where the last entry is
+/// not one, so the log shows the mark an early pass's first ask runs under.
+struct Asks<'r, 'c>(&'r Reads<'c>);
+
+impl Watch for Asks<'_, '_> {
+    fn at(&self, step: Step, done: u64, of: Option<u64>) {
+        self.0.at(step, done, of);
+    }
+
+    fn cancelled(&self) -> bool {
+        let mut log = self.0.log.borrow_mut();
+        if log.last() != Some(&Read::Asked) {
+            log.push(Read::Asked);
+        }
+        false
+    }
+
+    fn reading(&self, conn: &Connection, root: Option<i64>) {
+        self.0.reading(conn, root);
+    }
+}
+
+/// `(root_id, rel_path)`'s digest, as [`Reads`] logs it.
+fn digested(root: i64, rel_path: &str) -> Read {
+    Read::Digested(root, rel_path.to_string())
+}
+
+/// O456: the filling derive marks the directory of each file it hashes
+/// before it opens the file, once for each change as the queue moves from
+/// directory to directory, and none before each early pass asks its first
+/// cancel, and none once hashing ends, so a death in a pass is not counted
+/// against the last file's directory.
+#[test]
+fn the_filling_derive_marks_each_files_directory_and_none_for_a_pass() {
+    let ja_tree = crate::tests::tempdir("fill-reads-ja");
+    let en_tree = crate::tests::tempdir("fill-reads-en");
+    for tree in [&ja_tree, &en_tree] {
+        for rel_path in [A_V2, B_V1] {
+            write_archive(&tree.path().join(rel_path), 2);
+        }
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let ja = scanned_root(&conn, ja_tree.path(), Some("ja")).id;
+    let en = scanned_root(&conn, en_tree.path(), Some("en")).id;
+    let reads = Reads::new(&conn);
+
+    derive::done(
+        derive::derive_filling_at(
+            &conn,
+            derive::Documents::Reconcile,
+            &[],
+            &Asks(&reads),
+            &every_group(),
+        )
+        .expect("derives"),
+    )
+    .expect("the job ends");
+
+    assert_eq!(
+        reads.log(),
+        [
+            Read::Asked,
+            Read::Marked(Some(ja)),
+            digested(ja, A_V2),
+            Read::Asked,
+            Read::Marked(Some(en)),
+            digested(en, A_V2),
+            Read::Marked(None),
+            Read::Asked,
+            Read::Marked(Some(ja)),
+            digested(ja, B_V1),
+            Read::Asked,
+            Read::Marked(Some(en)),
+            digested(en, B_V1),
+            Read::Marked(None),
+            Read::Asked,
+        ],
+        "A's volume in each directory, a pass that asks under no mark, B's in each, then none"
+    );
+}
+
+/// O456: the full derive a filling derive ends with marks the directory of a
+/// held member its tail hashes, through the watch that drops its Hashing
+/// reports, and none once the tail has read it.
+#[test]
+fn the_full_derives_tail_marks_the_directory_of_a_member_it_hashes() {
+    let (top, library, manga) = crate::scan::tests::manga_holding(
+        "fill-reads-tail",
+        &[("S/S 01.cbz", 3), ("T/T v01.cbz", 3)],
+    );
+    let conn = library.conn();
+    conn.execute(
+        "UPDATE root SET exclude_globs = 'S/' WHERE id = ?1",
+        [manga.id],
+    )
+    .expect("Manga excludes S/");
+    let manga = scan::Root {
+        exclude_globs: Some("S/".to_string()),
+        ..manga
+    };
+    let inner = scan::add_root_checked_in(
+        &conn,
+        &manga.path.join("S"),
+        scan::InLibrary::Named("Inner"),
+    )
+    .expect("adds Inner")
+    .root;
+    write_archive(&top.path().join("m/S/S - v05.cbz"), 2);
+    scan::scan_root(&conn, &manga).expect("Manga drops S/");
+    scan::scan_root(&conn, &inner).expect("Inner walks S");
+    let reads = Reads::new(&conn);
+
+    derive::done(
+        derive::derive_filling_at(
+            &conn,
+            derive::Documents::Reconcile,
+            &[],
+            &reads,
+            &every_group(),
+        )
+        .expect("derives"),
+    )
+    .expect("the job ends");
+
+    assert_eq!(
+        reads.log(),
+        [
+            Read::Marked(Some(inner.id)),
+            digested(inner.id, "S - v05.cbz"),
+            Read::Marked(None),
+            Read::Marked(Some(inner.id)),
+            digested(inner.id, "S 01.cbz"),
+            Read::Marked(None),
+        ],
+        "the queue's volume, then the tail's member, each under Inner's mark"
+    );
+}
+
+/// O456: a derive marks the directory of each folder it lists to size and of
+/// each file it hashes before it reads it, and none once it has read them.
+#[test]
+fn a_derive_marks_the_directory_of_each_folder_it_sizes_and_each_file_it_hashes() {
+    let a_tree = crate::tests::tempdir("derive-reads-a");
+    let b_tree = crate::tests::tempdir("derive-reads-b");
+    write_pages(&a_tree.path().join(GAMMA), 2);
+    write_archive(&b_tree.path().join(BETA), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = scanned_root(&conn, a_tree.path(), None).id;
+    let b = scanned_root(&conn, b_tree.path(), None).id;
+    let reads = Reads::new(&conn);
+
+    derive::done(
+        derive::derive_watched(&conn, derive::Documents::Reconcile, &[], &reads).expect("derives"),
+    )
+    .expect("the derive ends");
+
+    assert_eq!(
+        reads.log(),
+        [
+            Read::Marked(Some(a)),
+            Read::Sized(GAMMA.to_string()),
+            Read::Marked(None),
+            Read::Marked(Some(a)),
+            digested(a, GAMMA),
+            Read::Marked(Some(b)),
+            digested(b, BETA),
+            Read::Marked(None),
+        ],
+        "a's folder sized, then a's folder and b's file hashed, each under its mark"
+    );
+}

@@ -146,6 +146,7 @@ pub fn derive_filling_at(
         if watch.cancelled() {
             return Ok(Outcome::Cancelled(Step::Hashing));
         }
+        watch.reading(conn, Some(queued.root.id));
         // A file gone answers no digest and is left unhashed; the full derive
         // counts it without opening it again.
         if digest(conn, queued.root, &queued.entry)?.is_none() {
@@ -162,6 +163,8 @@ pub fn derive_filling_at(
         {
             continue;
         }
+        // A pass hashes no file: a death in it is not the last file's.
+        watch.reading(conn, None);
         // A cancel asked during the digest stops the job before a pass reads
         // the store (design call 7).
         if watch.cancelled() {
@@ -180,6 +183,7 @@ pub fn derive_filling_at(
             watch.written(written);
         }
     }
+    watch.reading(conn, None);
     watch.at(Step::Hashing, hashed, Some(total));
     if watch.cancelled() {
         return Ok(Outcome::Cancelled(Step::Hashing));
@@ -210,10 +214,10 @@ fn pass_due(since_last_end: Duration, last_pass: Duration, cadence: &Cadence<'_>
     since_last_end >= cadence.floor.max(last_pass.saturating_mul(cadence.factor))
 }
 
-/// A [`Watch`] that drops every Hashing report and forwards the rest and the
-/// cancel flag, for the full derive the filling derive ends with: its files
-/// are hashed by then, so its Hashing step would take the job's line back to
-/// sizing and a zero total on its way to Writing.
+/// A [`Watch`] that drops every Hashing report and forwards the rest, the
+/// cancel flag and each directory read, for the full derive the filling
+/// derive ends with: its files are hashed by then, so its Hashing step would
+/// take the job's line back to sizing and a zero total on its way to Writing.
 struct NoHashing<'a>(&'a dyn Watch);
 
 impl Watch for NoHashing<'_> {
@@ -225,6 +229,10 @@ impl Watch for NoHashing<'_> {
 
     fn cancelled(&self) -> bool {
         self.0.cancelled()
+    }
+
+    fn reading(&self, conn: &Connection, root: Option<i64>) {
+        self.0.reading(conn, root);
     }
 }
 
@@ -262,9 +270,9 @@ pub(super) fn early_pass(
     )
 }
 
-/// A [`Watch`] that drops every report and forwards the cancel flag. The
-/// early pass makes the reports the full derive makes, and they are the only
-/// thing this silences.
+/// A [`Watch`] that drops every report and forwards the cancel flag and each
+/// directory read. The early pass makes the reports the full derive makes,
+/// and they are the only thing this silences.
 struct Quiet<'a>(&'a dyn Watch);
 
 impl Watch for Quiet<'_> {
@@ -272,6 +280,10 @@ impl Watch for Quiet<'_> {
 
     fn cancelled(&self) -> bool {
         self.0.cancelled()
+    }
+
+    fn reading(&self, conn: &Connection, root: Option<i64>) {
+        self.0.reading(conn, root);
     }
 }
 

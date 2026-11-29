@@ -986,7 +986,7 @@ fn derive_in(
     // After the folds, so a work folded away this pass is gone rather than
     // marked or counted found again. Under both `Documents` modes: a
     // rolled-back preview predicts the mark as it predicts everything else.
-    digest_held_members(conn, roots, frozen, &mut report.unreadable)?;
+    digest_held_members(conn, roots, frozen, watch, &mut report.unreadable)?;
     (report.marked_missing, report.found_again) = mark_missing(conn)?;
 
     // After the folds, because a fold is what empties a series — but over the
@@ -1126,6 +1126,9 @@ fn grouped(
                 waiting.frozen.clone_from(frozen);
                 continue;
             }
+            if hashes(&admitted) {
+                watch.reading(conn, Some(root.id));
+            }
             classify(
                 conn,
                 root,
@@ -1145,6 +1148,7 @@ fn grouped(
             }
         }
     }
+    watch.reading(conn, None);
     watch.at(Step::Hashing, hashed, Some(to_hash));
     report.unattached_chapter_dirs = chapter_dirs.len();
     let groups = place(conn, staged, &mut named_series, report)?;
@@ -1243,14 +1247,23 @@ fn read_input<'r>(
                 // One the caller found gone is left unsized, so a gone folder
                 // is not listed again; `classify` opens nothing for it either.
                 let gone = vanished_name(root, &admitted.entry.rel_path);
-                (!report.unreadable.vanished.contains(&gone))
-                    .then(|| bytes_to_hash(root, &admitted.entry))
+                (!report.unreadable.vanished.contains(&gone)).then(|| {
+                    // An archive is sized by its walked size, a folder by
+                    // listing its pages.
+                    if is_folder(&admitted.entry) {
+                        watch.reading(conn, Some(root.id));
+                    }
+                    bytes_to_hash(root, &admitted.entry)
+                })
             } else {
                 None
             };
             kept.push((admitted, bytes));
         }
         to_classify.push((root, kept));
+    }
+    if size {
+        watch.reading(conn, None);
     }
     Ok(Outcome::Done(to_classify))
 }
@@ -3705,6 +3718,7 @@ fn digest_held_members(
     conn: &Connection,
     roots: &[Root],
     frozen: &HashSet<i64>,
+    watch: &dyn Watch,
     unreadable: &mut Unreadable,
 ) -> Result<(), String> {
     // A frozen root's changed files wait for Scan, hashed by no derive (O320).
@@ -3735,12 +3749,16 @@ fn digest_held_members(
             // gone. Asked before the digest: each open of a gone file on a
             // dropped share can wait out the mount's timeout.
             let gone = vanished_name(root, &entry.rel_path);
-            if unreadable.vanished.contains(&gone) || digest(conn, root, &entry)?.is_some() {
+            if unreadable.vanished.contains(&gone) {
                 continue;
             }
-            unreadable.vanished.push(gone);
+            watch.reading(conn, Some(root.id));
+            if digest(conn, root, &entry)?.is_none() {
+                unreadable.vanished.push(gone);
+            }
         }
     }
+    watch.reading(conn, None);
     Ok(())
 }
 

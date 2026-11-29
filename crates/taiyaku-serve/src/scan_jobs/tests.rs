@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use rusqlite::OptionalExtension;
 use serde_json::json;
 use taiyaku_library::{Library, derive, scan};
 
@@ -102,6 +103,232 @@ fn each_directory_reads_deriving_from_its_walk_until_its_derive_ends() {
             (word("ok"), word("ok"))
         ),
         "a while b is walked; a and b inside the derive; a and b once it has returned"
+    );
+}
+
+/// The directory marked as the one a scan reads the files of, if any
+/// ([`scan::mark_reading`]).
+fn marked_reading(conn: &rusqlite::Connection) -> Option<i64> {
+    conn.query_row(
+        "SELECT id FROM root WHERE scan_reading_at IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+    .expect("reads the mark")
+}
+
+/// O456: a job marks each directory as the one it reads the files of while
+/// it walks it, marks none once the walks are done, before the derive, which
+/// marks its own, and clears the mark at its end.
+#[test]
+fn a_job_marks_each_directory_it_walks_and_none_after_the_walks() {
+    let (library, _fixture, a, b) = two_dirs("job-marks-reading");
+    let job = crate::LibraryJob::default();
+    let mut in_the_walks = Vec::new();
+    let mut in_the_derive = None;
+
+    run_with(
+        &library,
+        &[a.clone(), b.clone()],
+        Reread::Dir,
+        &job,
+        |conn, root| {
+            in_the_walks.push(marked_reading(conn));
+            scan::scan_root(conn, root)
+        },
+        |conn| {
+            in_the_derive = Some(marked_reading(conn));
+            derive::derive(conn)
+        },
+    )
+    .expect("the scan succeeds");
+
+    assert_eq!(
+        (in_the_walks, in_the_derive, marked_reading(&library.conn())),
+        (vec![Some(a.id), Some(b.id)], Some(None), None),
+        "(the mark in a's walk and b's, in the derive, once the job has returned)"
+    );
+}
+
+/// O456: a job's end clears the cut reads of each directory it read the
+/// files of, one it does not hold included, as the store-wide derive reads
+/// one; a job that did not read a directory leaves its count.
+#[test]
+fn a_job_s_end_clears_the_cut_reads_of_each_directory_it_read() {
+    let (library, _fixture, a, b) = two_dirs("job-clears-cut-reads");
+    let set_two = || {
+        library
+            .conn()
+            .execute("UPDATE root SET scan_cut_reads = 2 WHERE id = ?1", [b.id])
+            .expect("sets b's cut reads");
+    };
+    let cut_reads = || -> i64 {
+        library
+            .conn()
+            .query_row(
+                "SELECT scan_cut_reads FROM root WHERE id = ?1",
+                [b.id],
+                |r| r.get(0),
+            )
+            .expect("reads b's cut reads")
+    };
+    let job = super::Job::new(
+        std::time::Instant::now(),
+        Vec::new(),
+        std::sync::Arc::default(),
+    );
+    let run_reading = |reads_b: bool| {
+        super::run_watched(
+            &library,
+            std::slice::from_ref(&a),
+            Reread::Dir,
+            &crate::LibraryJob::default(),
+            &super::Running::new(&job, None),
+            scan::scan_root_watched,
+            |conn, fresh, watch| {
+                if reads_b {
+                    watch.reading(conn, Some(b.id));
+                }
+                derive::derive_watched(conn, derive::Documents::Reconcile, fresh, watch)
+            },
+        )
+        .expect("a's scan answers");
+    };
+    set_two();
+
+    run_reading(true);
+    let after_reading_b = cut_reads();
+    set_two();
+    run_reading(false);
+
+    assert_eq!(
+        (after_reading_b, cut_reads()),
+        (0, 2),
+        "(b's cut reads after a job that read it, after one that did not)"
+    );
+}
+
+/// O456: a job's end clears the cut reads of what it read while it still
+/// holds the job lock. Cleared once the lock is free, the clearing could land
+/// after a queued job took the lock and marked a directory both read, wiping
+/// that job's mark, so a death in it would not be counted.
+///
+/// The probe runs inside the clearing's own write: an in-memory library's
+/// working connection is the one the trigger and its function are on.
+#[test]
+fn a_job_s_end_clears_its_reads_before_it_lets_the_job_lock_go() {
+    let (library, _fixture, a, b) = two_dirs("job-ends-reads-holding-the-lock");
+    let job_lock = std::sync::Arc::new(crate::LibraryJob::default());
+    let held_at_each_clearing = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let conn = library.conn();
+        let lock = std::sync::Arc::clone(&job_lock);
+        let seen = std::sync::Arc::clone(&held_at_each_clearing);
+        conn.create_scalar_function(
+            "job_lock_held",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                seen.lock()
+                    .expect("the probe's record")
+                    .push(lock.is_held());
+                Ok(0)
+            },
+        )
+        .expect("adds the probe");
+        conn.execute_batch(&format!(
+            "UPDATE root SET scan_cut_reads = 2 WHERE id = {b};
+             CREATE TEMP TRIGGER reads_ended AFTER UPDATE OF scan_cut_reads ON main.root
+               WHEN NEW.id = {b} AND NEW.scan_cut_reads = 0
+             BEGIN SELECT job_lock_held(); END;",
+            b = b.id
+        ))
+        .expect("plants the probe on b's cut reads");
+    }
+    let job = super::Job::new(
+        std::time::Instant::now(),
+        Vec::new(),
+        std::sync::Arc::default(),
+    );
+
+    super::run_watched(
+        &library,
+        std::slice::from_ref(&a),
+        Reread::Dir,
+        &job_lock,
+        &super::Running::new(&job, None),
+        scan::scan_root_watched,
+        |conn, fresh, watch| {
+            watch.reading(conn, Some(b.id));
+            derive::derive_watched(conn, derive::Documents::Reconcile, fresh, watch)
+        },
+    )
+    .expect("a's scan answers");
+
+    assert_eq!(
+        *held_at_each_clearing.lock().expect("the probe's record"),
+        vec![true],
+        "whether the job lock was held at each clearing of b's cut reads"
+    );
+}
+
+/// O456: a job cancelled while it waits for the job lock read nothing, so it
+/// leaves the mark of the job that holds the lock, whose death a start must
+/// still count against the directory it was reading.
+#[test]
+fn a_job_cancelled_while_it_waits_leaves_the_running_job_s_mark() {
+    let (library, _fixture, a, b) = two_dirs("job-queued-leaves-mark");
+    scan::mark_reading(&library.conn(), Some(a.id)).expect("the running job marks a");
+    let job_lock = crate::LibraryJob::default();
+    let _holder = job_lock.lock().expect("the running job holds the lock");
+    let job = test_support::a_planted_job();
+    job.request_cancel();
+
+    let ended = super::run_watched(
+        &library,
+        std::slice::from_ref(&b),
+        Reread::Dir,
+        &job_lock,
+        &super::Running::new(&job, None),
+        scan::scan_root_watched,
+        |conn, fresh, watch| {
+            derive::derive_watched(conn, derive::Documents::Reconcile, fresh, watch)
+        },
+    );
+
+    assert_eq!(
+        (ended.is_ok(), marked_reading(&library.conn())),
+        (true, Some(a.id)),
+        "(whether the cancelled job answered, the mark it left)"
+    );
+}
+
+/// O456: a job a walk's error ends clears the mark it set for that walk, so
+/// the next start counts no read its process's end cut.
+#[test]
+fn a_job_a_walk_s_error_ends_clears_its_mark() {
+    let (library, _fixture, a, b) = two_dirs("job-walk-fails");
+    let job = crate::LibraryJob::default();
+
+    let ended = run_with(
+        &library,
+        &[a.clone(), b.clone()],
+        Reread::Dir,
+        &job,
+        |conn, root| {
+            if root.id == b.id {
+                return Err("b's walk was told to fail".to_string());
+            }
+            scan::scan_root(conn, root)
+        },
+        derive::derive,
+    );
+
+    assert_eq!(
+        (ended.is_err(), marked_reading(&library.conn())),
+        (true, None),
+        "(whether the job failed, the mark it left)"
     );
 }
 
@@ -2502,6 +2729,42 @@ impl<F: Fn(Step, bool) -> bool> Watch for Stopping<'_, F> {
         self.inner.written(works);
         self.written.set(true);
     }
+
+    fn reading(&self, conn: &rusqlite::Connection, root: Option<i64>) {
+        self.inner.reading(conn, root);
+    }
+}
+
+/// A watch that passes everything on to `inner`, and stops the process, as
+/// [`Stopping`] does, once it has passed on that the job reads the files of
+/// directory `dies_in`: a file of it kills the process when opened.
+struct DiesReading<'a> {
+    inner: &'a dyn Watch,
+    dies_in: i64,
+}
+
+impl Watch for DiesReading<'_> {
+    fn at(&self, step: Step, done: u64, of: Option<u64>) {
+        self.inner.at(step, done, of);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
+    }
+
+    fn written(&self, works: u64) {
+        self.inner.written(works);
+    }
+
+    fn reading(&self, conn: &rusqlite::Connection, root: Option<i64>) {
+        self.inner.reading(conn, root);
+        assert_ne!(
+            root,
+            Some(self.dies_in),
+            "the process stops reading the files of directory {}",
+            self.dies_in
+        );
+    }
 }
 
 /// What a job that was cut and taken up must leave as one that ran through
@@ -2592,8 +2855,8 @@ fn added_off(library: &Library, dir: &std::path::Path) -> scan::Root {
 
 /// A pressed scan of `a` over the store at `store`, its walk and its filling
 /// derive, a pass after every group, each watched under `stop`, which must
-/// stop the process before the job ends.
-fn cut_by_a_stop(store: &std::path::Path, a: &scan::Root, stop: impl Fn(Step, bool) -> bool) {
+/// end the process before the job ends, as a death does: no stop is recorded.
+fn cut_by_a_death(store: &std::path::Path, a: &scan::Root, stop: impl Fn(Step, bool) -> bool) {
     let library = Library::open(store).expect("opens the store");
     let job = test_support::a_planted_job();
     let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2634,10 +2897,11 @@ async fn the_next_start(
         ..test_support::state(fixture.path())
     });
     scan::interrupt_derives(&next.library.conn()).expect("rewrites the cut words");
+    let stopped = crate::scheduler::count_last_end(&next.library);
     let now = taiyaku_library::schedule::now(&next.library.conn()).expect("the store's clock");
     let mut calls = Vec::new();
     let mut taken_up = Vec::new();
-    crate::scheduler::Scheduler::new()
+    crate::scheduler::Scheduler::after(stopped)
         .tick(&next, &now, |roots, started| {
             calls.push(roots.iter().map(|root| root.id).collect::<Vec<_>>());
             taken_up.push(super::spawn(
@@ -2654,6 +2918,312 @@ async fn the_next_start(
     (next, calls)
 }
 
+/// [`the_next_start`], whose take-up is cut as [`cut_by_a_death`] cuts a
+/// scan: each job of its startup tick runs its walk and its filling derive
+/// watched under `stop`, which must stop it before it ends, so the clearing of
+/// its mark is skipped, as a death skips it. `spawn_job` catches the stop and
+/// frees the slots, which a new process starts without. Answers the ids of
+/// each batch.
+async fn a_start_whose_take_up_is_cut(
+    fixture: &test_support::Fixture,
+    store: &std::path::Path,
+    stop: impl Fn(Step, bool) -> bool + Clone + Send + 'static,
+) -> Vec<Vec<i64>> {
+    let next = std::sync::Arc::new(crate::ServeState {
+        library: std::sync::Arc::new(Library::open(store).expect("opens the store again")),
+        cache_dir: fixture.path().join("next-covers"),
+        ..test_support::state(fixture.path())
+    });
+    scan::interrupt_derives(&next.library.conn()).expect("rewrites the cut words");
+    let stopped = crate::scheduler::count_last_end(&next.library);
+    let now = taiyaku_library::schedule::now(&next.library.conn()).expect("the store's clock");
+    let mut calls = Vec::new();
+    let mut taken_up = Vec::new();
+    crate::scheduler::Scheduler::after(stopped)
+        .tick(&next, &now, |roots, started| {
+            calls.push(roots.iter().map(|root| root.id).collect::<Vec<_>>());
+            let stop = stop.clone();
+            taken_up.push(super::spawn_job(
+                std::sync::Arc::clone(&next),
+                roots,
+                started,
+                move |state, roots, running| {
+                    super::run_watched(
+                        &state.library,
+                        roots,
+                        Reread::Batch,
+                        &state.library_job,
+                        running,
+                        |conn, root, watch| {
+                            scan::scan_root_watched(conn, root, &Stopping::new(watch, &stop))
+                        },
+                        |conn, fresh, watch| {
+                            derive::derive_filling_at(
+                                conn,
+                                derive::Documents::Reconcile,
+                                fresh,
+                                &Stopping::new(watch, &stop),
+                                &every_group(),
+                            )
+                        },
+                    )
+                },
+            ));
+        })
+        .expect("the startup tick");
+    for job in taken_up {
+        job.await.expect("the cut take-up's thread ends");
+    }
+    calls
+}
+
+/// O456, through the job runner, the backstop: the first scan of an Off
+/// directory cut by a death in the derive's writes, where it reads no file, and
+/// every take-up of it cut the same way, is taken up
+/// [`taiyaku_library::schedule::TAKE_UPS`] times; the start after the last
+/// pauses it and takes nothing, and the directory keeps its mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_whose_every_take_up_a_death_cuts_is_taken_up_so_many_times_and_then_left() {
+    let fixture = test_support::Fixture::new("cut-every-take-up");
+    let dir = three_series(&fixture);
+    let cut_store = store_at(&fixture, "cut");
+    let a = added_off(&Library::open(&cut_store).expect("opens the store"), &dir);
+    let in_its_writes = |step: Step, _: bool| step == Step::Writing;
+    cut_by_a_death(&cut_store, &a, in_its_writes);
+
+    let mut starts = Vec::new();
+    for _ in 0..taiyaku_library::schedule::TAKE_UPS {
+        starts.push(a_start_whose_take_up_is_cut(&fixture, &cut_store, in_its_writes).await);
+    }
+    let (next, last) = the_next_start(&fixture, &cut_store).await;
+
+    let each = usize::try_from(taiyaku_library::schedule::TAKE_UPS).expect("a count");
+    assert_eq!(
+        starts,
+        vec![vec![vec![a.id]]; each],
+        "each start up to the count takes a up as one job"
+    );
+    let conn = next.library.conn();
+    assert_eq!(
+        (last, paused(&conn, &a), held(&conn, [&a])),
+        (Vec::<Vec<i64>>::new(), true, [true]),
+        "(what the start after the last takes, whether a is paused, whether it is held)"
+    );
+}
+
+/// O456, through the job runner: a scan cut by a death in its walk was reading
+/// the directory's files, so each start counts a cut read of it, and the
+/// start that counts [`taiyaku_library::schedule::CUT_READS`] pauses it
+/// before any take-up of it, short of the backstop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_cut_in_its_walk_each_time_is_paused_at_the_cut_read_limit() {
+    let fixture = test_support::Fixture::new("cut-every-walk");
+    let dir = three_series(&fixture);
+    let cut_store = store_at(&fixture, "cut");
+    let a = added_off(&Library::open(&cut_store).expect("opens the store"), &dir);
+    let in_its_walk = |step: Step, _: bool| step == Step::Resolving;
+    cut_by_a_death(&cut_store, &a, in_its_walk);
+
+    let mut starts = Vec::new();
+    for _ in 1..taiyaku_library::schedule::CUT_READS {
+        starts.push(a_start_whose_take_up_is_cut(&fixture, &cut_store, in_its_walk).await);
+    }
+    let (next, last) = the_next_start(&fixture, &cut_store).await;
+
+    let each = usize::try_from(taiyaku_library::schedule::CUT_READS - 1).expect("a count");
+    assert_eq!(
+        starts,
+        vec![vec![vec![a.id]]; each],
+        "each start short of the limit takes a up"
+    );
+    let conn = next.library.conn();
+    assert_eq!(
+        (last, paused(&conn, &a), held(&conn, [&a])),
+        (Vec::<Vec<i64>>::new(), true, [true]),
+        "(what the start at the limit takes, whether a is paused, whether it is held)"
+    );
+}
+
+/// O456, the owner's (c) and reset, through the job runner: a scan cut by a
+/// death in its walk, then cut in its walk at every start by a stop the
+/// server records, as a deploy's is, is taken up by every start, more of them
+/// than either limit allows deaths, and never paused: a stop counts no cut
+/// read and no take-up, and clears both counts the death left. The start
+/// after the last stop takes it up to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_whose_every_take_up_a_recorded_stop_cuts_is_taken_up_at_every_start() {
+    let fixture = test_support::Fixture::new("stop-every-take-up");
+    let dir = three_series(&fixture);
+    let cut_store = store_at(&fixture, "cut");
+    let a = added_off(&Library::open(&cut_store).expect("opens the store"), &dir);
+    let in_its_walk = |step: Step, _: bool| step == Step::Resolving;
+    cut_by_a_death(&cut_store, &a, in_its_walk);
+
+    let mut starts = Vec::new();
+    for _ in 0..=taiyaku_library::schedule::TAKE_UPS {
+        starts.push(a_start_whose_take_up_is_cut(&fixture, &cut_store, in_its_walk).await);
+        let library = Library::open(&cut_store).expect("opens the store");
+        assert!(
+            scan::record_stop(&library.conn()).expect("records the stop"),
+            "the fixture: each start's stop is recorded"
+        );
+    }
+    let counted =
+        {
+            let library = Library::open(&cut_store).expect("opens the store");
+            let conn = library.conn();
+            conn.query_row(
+            "SELECT scan_cut_reads, scan_take_ups, paused_at IS NOT NULL FROM root WHERE id = ?1",
+            [a.id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+        )
+        .expect("reads a's counts")
+        };
+    let (next, last) = the_next_start(&fixture, &cut_store).await;
+
+    let each = usize::try_from(taiyaku_library::schedule::TAKE_UPS + 1).expect("a count");
+    assert_eq!(
+        (starts, counted),
+        (vec![vec![vec![a.id]]; each], (0, 0, false)),
+        "(what each start takes, a's (cut reads, take-ups, paused) after the last stop)"
+    );
+    let conn = next.library.conn();
+    assert_eq!(
+        (last, paused(&conn, &a), held(&conn, [&a])),
+        (vec![vec![a.id]], false, [false]),
+        "(what the start after the last stop takes, whether a is paused, whether it is held)"
+    );
+}
+
+/// The next process over the store at `store`, as [`the_next_start`], whose
+/// take-ups run the real walk and the filling derive under [`DiesReading`],
+/// so one that reads a file of `dies_in` stops there, as a death does, and
+/// one that does not runs to its end. Answers the ids of each batch.
+async fn a_start_that_dies_reading(
+    fixture: &test_support::Fixture,
+    store: &std::path::Path,
+    dies_in: i64,
+) -> Vec<Vec<i64>> {
+    let next = std::sync::Arc::new(crate::ServeState {
+        library: std::sync::Arc::new(Library::open(store).expect("opens the store again")),
+        cache_dir: fixture.path().join("next-covers"),
+        ..test_support::state(fixture.path())
+    });
+    scan::interrupt_derives(&next.library.conn()).expect("rewrites the cut words");
+    let stopped = crate::scheduler::count_last_end(&next.library);
+    let now = taiyaku_library::schedule::now(&next.library.conn()).expect("the store's clock");
+    let mut calls = Vec::new();
+    let mut taken_up = Vec::new();
+    crate::scheduler::Scheduler::after(stopped)
+        .tick(&next, &now, |roots, started| {
+            calls.push(roots.iter().map(|root| root.id).collect::<Vec<_>>());
+            taken_up.push(super::spawn_job(
+                std::sync::Arc::clone(&next),
+                roots,
+                started,
+                move |state, roots, running| {
+                    super::run_watched(
+                        &state.library,
+                        roots,
+                        Reread::Batch,
+                        &state.library_job,
+                        running,
+                        scan::scan_root_watched,
+                        |conn, fresh, watch| {
+                            derive::derive_filling_at(
+                                conn,
+                                derive::Documents::Reconcile,
+                                fresh,
+                                &DiesReading {
+                                    inner: watch,
+                                    dies_in,
+                                },
+                                &every_group(),
+                            )
+                        },
+                    )
+                },
+            ));
+        })
+        .expect("the startup tick");
+    for job in taken_up {
+        job.await.expect("the take-up's thread ends");
+    }
+    calls
+}
+
+/// O456, the owner's choice to pin the pause to one directory: a pressed scan
+/// of a and b whose derive dies on opening b's file, and every take-up of
+/// both that dies the same way, counts cut reads of b alone; the start that
+/// counts [`taiyaku_library::schedule::CUT_READS`] pauses b, whose files the
+/// derive then leaves frozen, so its take-up of a runs to its end and writes
+/// a's volume. b keeps its mark and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_that_dies_reading_one_directory_pauses_it_alone_and_ends_the_other() {
+    let fixture = test_support::Fixture::new("dies-reading-b");
+    let a_dir = fixture.path().join("a");
+    let b_dir = fixture.path().join("b");
+    test_support::write_pages(&a_dir.join("Alpha").join("Alpha - v01"), 2);
+    test_support::write_pages(&b_dir.join("Beta").join("Beta - v01"), 2);
+    let store = store_at(&fixture, "dies");
+    let library = Library::open(&store).expect("opens the store");
+    let (a, b) = (added_off(&library, &a_dir), added_off(&library, &b_dir));
+    let job = test_support::a_planted_job();
+    let pressed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::run_watched(
+            &library,
+            &[a.clone(), b.clone()],
+            Reread::Dir,
+            &crate::LibraryJob::default(),
+            &super::Running::new(&job, None),
+            scan::scan_root_watched,
+            |conn, fresh, watch| {
+                derive::derive_filling_at(
+                    conn,
+                    derive::Documents::Reconcile,
+                    fresh,
+                    &DiesReading {
+                        inner: watch,
+                        dies_in: b.id,
+                    },
+                    &every_group(),
+                )
+            },
+        )
+    }));
+    assert!(pressed.is_err(), "the fixture: the pressed scan dies in b");
+    drop(library);
+
+    let mut starts = Vec::new();
+    for _ in 0..taiyaku_library::schedule::CUT_READS {
+        starts.push(a_start_that_dies_reading(&fixture, &store, b.id).await);
+    }
+
+    let mut taken = vec![vec![vec![a.id, b.id]]; 2];
+    taken.push(vec![vec![a.id]]);
+    let library = Library::open(&store).expect("opens the store once more");
+    let conn = library.conn();
+    let series: Vec<String> = conn
+        .prepare("SELECT s.sort_title FROM work w JOIN series s ON s.id = w.series_id")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the works' series");
+    assert_eq!(
+        (
+            starts,
+            [paused(&conn, &a), paused(&conn, &b)],
+            held(&conn, [&a, &b]),
+            series
+        ),
+        (
+            taken,
+            [false, true],
+            [false, true],
+            vec!["Alpha".to_string()]
+        ),
+        "(what each start takes, (a, b) paused, (a, b) held, the series written)"
+    );
+}
+
 /// Design O314 §5, ruling 9, through the job runner: the first scan of
 /// an Off directory, cut by a stop after a pass wrote its first volume, is
 /// taken up by the next start as one job, which leaves the works one scan that
@@ -2665,7 +3235,7 @@ async fn a_first_scan_of_an_off_directory_cut_by_a_stop_is_taken_up_as_one_job()
     let dir = three_series(&fixture);
     let cut_store = store_at(&fixture, "cut");
     let a = added_off(&Library::open(&cut_store).expect("opens the store"), &dir);
-    cut_by_a_stop(&cut_store, &a, |_, written| written);
+    cut_by_a_death(&cut_store, &a, |_, written| written);
     let early = work_ids(&Library::open(&cut_store).expect("opens the store").conn());
     assert_eq!(
         early.len(),
@@ -2715,7 +3285,7 @@ async fn a_first_scan_of_an_off_directory_cut_in_its_walk_is_taken_up_as_one_job
     let dir = three_series(&fixture);
     let cut_store = store_at(&fixture, "cut");
     let a = added_off(&Library::open(&cut_store).expect("opens the store"), &dir);
-    cut_by_a_stop(&cut_store, &a, |step, _| step == Step::Resolving);
+    cut_by_a_death(&cut_store, &a, |step, _| step == Step::Resolving);
     {
         let cut = Library::open(&cut_store).expect("opens the store");
         let conn = cut.conn();

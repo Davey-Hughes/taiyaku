@@ -1850,7 +1850,8 @@ pub(crate) struct RootWithScan {
     pub(crate) last_scan_at: Option<String>,
     /// As a page is sent it ([`crate::scan_jobs::status_sent`]).
     pub(crate) last_scan_status: Option<String>,
-    /// When a cancel paused the directory until a pressed scan covers it.
+    /// When a cancel, or a start that gave up on a scan that kept ending the
+    /// server (O456), paused the directory until a pressed scan covers it.
     pub(crate) paused_at: Option<String>,
 }
 
