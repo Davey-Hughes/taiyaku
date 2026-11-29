@@ -1103,4 +1103,23 @@
   .search-box input {
     max-width: none;
   }
+
+  /* With no sidebar heading to level with, the word stands as far below
+   * the search field as it does above the covers, to the eye: the line box
+   * holds more room above the capitals than below the baseline, so this is
+   * less than the margin below. `Shell.browser.test.tsx` measures the ink. */
+  .continue h2 {
+    margin-top: var(--space-2);
+  }
+
+  /* A series title belongs with the way back above it, so it stands no
+   * further below the back button than the next row stands below it. The
+   * room goes on the row, not the h1, so View stays centred on the title. */
+  .page-back ~ .page-head {
+    margin-bottom: var(--space-4);
+  }
+
+  .page-back ~ .page-head h1 {
+    margin-block: 0;
+  }
 }
