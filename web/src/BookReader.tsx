@@ -217,10 +217,14 @@ interface Props {
   /** The way out (`back.ts`), and what it is called: the library where none is given. */
   onLeave: () => void
   leaveTo?: Destination
+  /** As `App`'s: whether the way out goes to the series page, which the series name then takes. */
+  leavesToSeries?: boolean
   /** As `App`'s: the work's series from the library's answer, as it lands (O431). */
   onSeries?: (series: WorkDetail['series']) => void
   /** As `App`'s: whether "Back from reading" was "Series page" as the reader opened, for the help's `L` row (O431). */
   putsSeriesUnder?: boolean
+  /** As `App`'s, called once its text is first drawn. */
+  onDrawn?: () => void
 }
 
 interface Place {
@@ -491,8 +495,10 @@ export function BookReader({
   work,
   onLeave,
   leaveTo = destination('/'),
+  leavesToSeries = false,
   onSeries,
   putsSeriesUnder = true,
+  onDrawn,
 }: Props) {
   const gate = useGate()
   const [book, setBook] = useState<Book>()
@@ -1823,6 +1829,16 @@ export function BookReader({
     resizeText,
   ])
 
+  // The route hears once that the text is drawn (`onDrawn`): `book` and
+  // `place` are what the render past the guards below draws it from.
+  const toldDrawn = useRef(false)
+  const textDrawn = book !== undefined && place !== undefined
+  useEffect(() => {
+    if (!textDrawn || toldDrawn.current) return
+    toldDrawn.current = true
+    onDrawn?.()
+  }, [textDrawn, onDrawn])
+
   if (failed) {
     return (
       <Message onLeave={onLeave} phrase={leaveTo.phrase}>
@@ -2383,6 +2399,7 @@ export function BookReader({
         <TopBar
           title={book.title}
           series={series ?? undefined}
+          seriesLeaves={leavesToSeries}
           editionLine={
             comparing
               ? columnKeys.map((k) => book.editions[k].label).join(' · ')

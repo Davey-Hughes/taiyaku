@@ -16,6 +16,7 @@ import {
   useState,
 } from 'react'
 import type { BrowsePrefs } from './browseModule'
+import { useOnReveal } from './pageSlot'
 import { landFocus } from './landFocus'
 import {
   type AlignmentCard,
@@ -211,6 +212,15 @@ export function useVolumePanel({
   const refocusing = useRef(false)
   /** The `choosePanel` call `leave` made. */
   const leaving = useRef<symbol>(undefined)
+  // A page shown again from under a reader arrives with no panel open, as
+  // any arrival does, and a change waiting on the editor's save is dropped
+  // with it: the panel left open would be drawn over the page come back to.
+  useOnReveal(() => {
+    setOpen(undefined)
+    opened.current = undefined
+    choosing.current = undefined
+    leaving.current = undefined
+  })
 
   // The screen lays the open panel as it opens and while it stays open, and
   // again when `laidFor` changes.

@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from 'react'
+import type { CSSProperties, MouseEvent, ReactNode } from 'react'
 import { Link } from 'react-router'
 import type { AnyLayout } from './layouts'
 import { TOGGLE_KEY as SETTINGS_KEY } from './modules/settings'
@@ -45,6 +45,14 @@ const ICONS: Record<AnyLayout, ReactNode> = {
  */
 const PAGED_WORDS = 'Page turning'
 
+/**
+ * Whether a click on a link follows it in this tab: the main button, with no
+ * key held that opens it elsewhere.
+ */
+const followsInPlace = (event: MouseEvent) =>
+  event.button === 0 &&
+  !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+
 /** A page and the way it turns: the book reader's paged switch. */
 const PAGED_ICON = (
   <>
@@ -85,6 +93,12 @@ export interface TopBarProps<L extends AnyLayout = Mode> {
    */
   series?: { id: number; title: string }
   /**
+   * Whether the way out goes to that series' page: a plain click on its name
+   * then takes the way out, as the button does, and a modified or middle
+   * click opens the link as any link's does.
+   */
+  seriesLeaves?: boolean
+  /**
    * The layouts the reader offers, in the order drawn, the one shown, and its
    * switch; a reader with none draws no layout group.
    */
@@ -121,6 +135,7 @@ export function TopBar<L extends AnyLayout = Mode>({
   title,
   editionLine,
   series,
+  seriesLeaves = false,
   layouts,
   layoutWords,
   mode,
@@ -152,7 +167,20 @@ export function TopBar<L extends AnyLayout = Mode>({
         )}
         <span className="reader-title-line">
           {series !== undefined && (
-            <Link className="reader-title-series" to={`/series/${series.id}`}>
+            <Link
+              className="reader-title-series"
+              to={`/series/${series.id}`}
+              onClick={(event) => {
+                if (!seriesLeaves || !followsInPlace(event)) return
+                // The link's push would put the page over the reader, for
+                // Back to reopen it; the way out goes back to the page under
+                // the reader, as it was left, or puts the page in the
+                // reader's place where none is under it, and Back from it
+                // goes on back.
+                event.preventDefault()
+                onLeave()
+              }}
+            >
               <span className="reader-title-series-name">{series.title}</span>
             </Link>
           )}

@@ -1,7 +1,9 @@
 import { useRef } from 'react'
 import { Link } from 'react-router'
+import { coverSizeOf, useBrowsePrefs } from './browseModule'
 import { Cover } from './Cover'
 import {
+  firstScreenCovers,
   narrowedTo,
   readerPath,
   type SeriesCard,
@@ -39,13 +41,18 @@ export function SeriesGrid({
 }) {
   const list = useRef<HTMLUListElement>(null)
   useReseat(list, true)
+  const { grid } = firstScreenCovers(
+    coverSizeOf(useBrowsePrefs()),
+    window.innerWidth,
+    window.innerHeight,
+  )
   return (
     <ul ref={list} className="grid">
-      {series.map((s) => (
+      {series.map((s, i) => (
         <li key={s.id}>
           <Link to={narrowedTo(`/series/${s.id}`, library)}>
             <span className="cover-box">
-              <Cover src={s.cover} title={s.title} />
+              <Cover src={s.cover} title={s.title} eager={i < grid} />
               {s.aligned > 0 && <span className="aligned">⇄ {s.aligned}</span>}
             </span>
             <span className="title">{s.title}</span>

@@ -38,6 +38,7 @@ import {
   useSyncExternalStore,
 } from 'react'
 import { useDrawnWait } from './hooks'
+import { useReveals } from './pageSlot'
 import { type Entry, entryOf, type Read, readSet, subscribe } from './reads'
 
 export interface Page<T extends readonly unknown[]> {
@@ -109,6 +110,9 @@ export function usePage<T extends readonly unknown[]>(
   const readBy = useRef(new Map<string, object>())
   /** The list's addresses as the effect below last saw them. */
   const listed = useRef(new Set<string>())
+  const reveals = useReveals()
+  /** The reveal count the effect below last read for. */
+  const readFor = useRef(reveals)
   /** Counts the sets of this mount that have settled with a failure. */
   const [settles, drawAgain] = useReducer((n: number) => n + 1, 0)
 
@@ -121,6 +125,15 @@ export function usePage<T extends readonly unknown[]>(
   // nothing.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for `list`, whose `Read`s may be new objects on every render for the same addresses; reading again for those would send a request per render.
   useEffect(() => {
+    // A page shown again from under a reader (`keptPage.ts`) arrives again,
+    // with the list it had as it was hidden: every address is read as on an
+    // arrival, or the progress the reader saved would never be drawn. What
+    // has settled stays settled, so the answers and failures kept are drawn
+    // until the reads land.
+    if (readFor.current !== reveals) {
+      readFor.current = reveals
+      listed.current = new Set()
+    }
     const now = addressesIn(key)
     for (const address of listed.current) {
       if (!now.has(address)) {
@@ -159,7 +172,7 @@ export function usePage<T extends readonly unknown[]>(
       // again to see it. An answer counted already.
       if (failed) drawAgain()
     })
-  }, [key])
+  }, [key, reveals])
 
   const settledNow = list.every((r, i) => {
     const entry = entries[i]

@@ -5,7 +5,7 @@
  * hand, so the order answers land in is the test's to choose, and the wait
  * line's clock is held, so 199 ms and 200 ms are read without a race.
  */
-import { act, useEffect } from 'react'
+import { Activity, act, useEffect } from 'react'
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   entryOf,
@@ -14,6 +14,7 @@ import {
   type Read,
   readSet,
 } from '../src/reads'
+import { Reveals } from '../src/pageSlot'
 import { PageHeader, PageLoading } from '../src/settingsLayout'
 import { mount, rerender } from './support/mount'
 import { address } from './support/reads'
@@ -541,5 +542,41 @@ describe('usePage', () => {
     expect(shape(host)).toEqual([HEADER, 'body: /api/arriving "kept"'])
     expect(entryOf(arriving.read)?.answer).toBe('kept')
     expect(new Set(drawn)).toEqual(new Set(['body']))
+  })
+
+  it('reads every address again when its page is shown from hidden, drawing the kept answers meanwhile', async () => {
+    const a = address<string>('/api/a')
+    const b = address<string>('/api/b')
+    // Declared here: `useComponentExportOnlyModules` refuses one at module scope.
+    function Probe() {
+      const { answers } = usePage<[string, string]>([a.read, b.read])
+      return <p>{answers.join(' ')}</p>
+    }
+    /** The probe as the page slot draws a page: shown or hidden, under its reveal count. */
+    const slot = (reveals: number, mode: 'visible' | 'hidden') => (
+      <Reveals.Provider value={reveals}>
+        <Activity mode={mode}>
+          <Probe />
+        </Activity>
+      </Reveals.Provider>
+    )
+    const fetches = () => [a.fetch.mock.calls.length, b.fetch.mock.calls.length]
+    const host = mount(slot(0, 'visible'))
+    const arrived = fetches()
+    a.requests[0].resolve('a1')
+    b.requests[0].resolve('b1')
+    await land()
+    rerender(slot(0, 'hidden'))
+    await land()
+    rerender(slot(1, 'visible'))
+    const shown = [fetches(), host.textContent]
+    a.requests[1]?.resolve('a2')
+    b.requests[1]?.resolve('b2')
+    await land()
+    expect([arrived, shown, host.textContent]).toEqual([
+      [1, 1],
+      [[2, 2], 'a1 b1'],
+      'a2 b2',
+    ])
   })
 })

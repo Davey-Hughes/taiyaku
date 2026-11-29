@@ -14,6 +14,8 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   BENEATH,
+  BENEATH_ADDRESS,
+  beneathAddress,
   CAME_FROM,
   type Destination,
   forgetBack,
@@ -38,7 +40,7 @@ afterEach(() => {
 
 interface Drawn {
   arrival: NavigationType
-  back: Destination & { go: () => void }
+  back: Destination & { go: () => void; toSeries: boolean }
   location: Location
   navigate: NavigateFunction
 }
@@ -266,6 +268,32 @@ describe('a reader’s way back to its series page (O431)', () => {
       [SERIES, 'REPLACE'],
     ])
   })
+
+  it('says the way out goes to the series page where it does, and not where it goes back where it came from', async () => {
+    const putUnder = at(['/', '/read/work-1'], 1, SERIES)
+    const markedUnder = at(
+      ['/', { pathname: '/read/work-1', state: { [BENEATH]: SERIES } }],
+      1,
+      SERIES,
+      false,
+    )
+    const notUnder = at(['/', '/read/work-1'], 1, SERIES, false)
+    // Pushed from the series page, so named for it, with no series given.
+    const noSeries = at(['/'], 1)
+    await go(() => noSeries().navigate(SERIES))
+    await go(() => noSeries().navigate('/read/work-1'))
+    expect(
+      [putUnder, markedUnder, notUnder, noSeries].map((drawn) => [
+        drawn().back.word,
+        drawn().back.toSeries,
+      ]),
+    ).toEqual([
+      ['Series', true],
+      ['Series', true],
+      ['Back', false],
+      ['Series', false],
+    ])
+  })
 })
 
 /**
@@ -385,7 +413,14 @@ const READER = '/read/work-1'
 const AT_HOME: [string, unknown] = ['/', null]
 const OPENED: [string, unknown] = [READER, null]
 const UNDER: [string, unknown] = [SERIES, { [CAME_FROM]: '/' }]
-const OVER: [string, unknown] = [READER, { [BENEATH]: SERIES }]
+const OVER: [string, unknown] = [
+  READER,
+  { [BENEATH]: SERIES, [BENEATH_ADDRESS]: SERIES },
+]
+const STAMPED: [string, unknown] = [
+  READER,
+  { [BENEATH]: SERIES, [BENEATH_ADDRESS]: '/series/41?edition=en' },
+]
 
 describe('a reader puts its series page under itself (O431)', () => {
   afterEach(() => {
@@ -398,11 +433,44 @@ describe('a reader puts its series page under itself (O431)', () => {
     await go(() => r.drawn().navigate(READER))
     expect([r.history(), r.drawn().arrival]).toEqual([
       {
-        entries: [AT_HOME, ['/series/41?edition=en', null], OVER],
+        entries: [AT_HOME, ['/series/41?edition=en', null], STAMPED],
         index: 2,
       },
       'REPLACE',
     ])
+  })
+
+  it('marks a reader opened from its series page with that page’s whole address', async () => {
+    const r = reading(['/', '/series/41?edition=en&library=2'], SERIES)
+    await go(() => r.drawn().navigate(READER))
+    expect(r.history().entries.at(-1)).toEqual([
+      READER,
+      {
+        [BENEATH]: SERIES,
+        [BENEATH_ADDRESS]: '/series/41?edition=en&library=2',
+      },
+    ])
+  })
+
+  it('marks a reader that put its series page under itself with that page’s path', async () => {
+    const r = reading(['/'], SERIES)
+    await go(() => r.drawn().navigate(READER))
+    await input(keydown('ArrowRight'))
+    expect(r.history().entries.at(-1)).toEqual([
+      READER,
+      { [BENEATH]: SERIES, [BENEATH_ADDRESS]: SERIES },
+    ])
+  })
+
+  it('reads the whole address a reader’s mark carries, and none from an entry without one', () => {
+    expect([
+      beneathAddress({
+        [BENEATH]: SERIES,
+        [BENEATH_ADDRESS]: '/series/41?edition=en',
+      }),
+      beneathAddress({ [BENEATH]: SERIES }),
+      beneathAddress(null),
+    ]).toEqual(['/series/41?edition=en', undefined, undefined])
   })
 
   it('puts the series page under a reader opened from elsewhere at the first input, never drawing it', async () => {
@@ -485,7 +553,8 @@ describe('a reader puts its series page under itself (O431)', () => {
   })
 
   it('puts nothing under a reader with no series page, on any input', async () => {
-    // Reloaded with the mark, its answer not yet in; then a volume opened.
+    // Reloaded with a mark without its address, its answer not yet in; then
+    // a volume opened.
     const r = reading(['/', { pathname: READER, state: { [BENEATH]: SERIES } }])
     const inputs = () => [
       keydown('ArrowRight'),
@@ -498,8 +567,15 @@ describe('a reader puts its series page under itself (O431)', () => {
     await go(() => r.drawn().navigate('/read/work-2'))
     await input(...inputs())
     expect([reloaded, r.history()]).toEqual([
-      { entries: [AT_HOME, OVER], index: 1 },
-      { entries: [AT_HOME, OVER, ['/read/work-2', null]], index: 2 },
+      { entries: [AT_HOME, [READER, { [BENEATH]: SERIES }]], index: 1 },
+      {
+        entries: [
+          AT_HOME,
+          [READER, { [BENEATH]: SERIES }],
+          ['/read/work-2', null],
+        ],
+        index: 2,
+      },
     ])
   })
 
@@ -515,7 +591,7 @@ describe('a reader puts its series page under itself (O431)', () => {
         UNDER,
         OVER,
         [SERIES, { [CAME_FROM]: READER }],
-        ['/read/work-2', { [BENEATH]: SERIES }],
+        ['/read/work-2', { [BENEATH]: SERIES, [BENEATH_ADDRESS]: SERIES }],
       ],
       index: 4,
     })
@@ -554,7 +630,7 @@ describe('a reader puts its series page under itself (O431)', () => {
           UNDER,
           OVER,
           [SERIES, { [CAME_FROM]: READER }],
-          ['/read/work-2', { [BENEATH]: SERIES }],
+          ['/read/work-2', { [BENEATH]: SERIES, [BENEATH_ADDRESS]: SERIES }],
         ],
         index: 4,
       },
@@ -613,7 +689,7 @@ describe('a press of the way out, while its step is still to land (O431)', () =>
     expect([stamped, await r.land(), where(r.drawn())]).toEqual([
       [
         {
-          entries: [AT_HOME, ['/series/41?edition=en', null], OVER],
+          entries: [AT_HOME, ['/series/41?edition=en', null], STAMPED],
           index: 2,
         },
         [READER, 'REPLACE'],
@@ -683,7 +759,7 @@ describe('a reader its series page is not under keeps O422’s rule, when its ro
     expect([stamped, where(r.drawn())]).toEqual([
       [
         {
-          entries: [AT_HOME, ['/series/41?edition=en', null], OVER],
+          entries: [AT_HOME, ['/series/41?edition=en', null], STAMPED],
           index: 2,
         },
         'REPLACE',

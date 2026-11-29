@@ -530,6 +530,58 @@ describe('Series, grid layout', () => {
   })
 })
 
+describe('Series, the first screen of covers', () => {
+  const sizes = new Map<string, PropertyDescriptor | undefined>()
+  beforeEach(() => {
+    for (const [name, value] of [
+      ['innerWidth', 1024],
+      ['innerHeight', 768],
+    ] as const) {
+      sizes.set(name, Object.getOwnPropertyDescriptor(window, name))
+      Object.defineProperty(window, name, { configurable: true, value })
+    }
+  })
+  afterEach(() => {
+    for (const [name, descriptor] of sizes) {
+      if (descriptor) Object.defineProperty(window, name, descriptor)
+      else Reflect.deleteProperty(window, name)
+    }
+    sizes.clear()
+  })
+
+  it('loads the first screen of volume covers at once and the rest lazily', async () => {
+    const slug = (i: number) => `gotoubun-v${String(i + 1).padStart(2, '0')}`
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: Array.from({ length: 30 }, (_, i) =>
+        work({
+          id: i + 1,
+          slug: slug(i),
+          title: `Go-Toubun no Hanayome v${String(i + 1).padStart(2, '0')}`,
+          volume: i + 1,
+          // The third volume has lost its files: the tile with no link draws
+          // its cover too, and on the first screen.
+          ...(i === 2 && {
+            editions: [edition({ missing: 2, cover: coverOf(slug(i), 'raw') })],
+          }),
+        }),
+      ),
+    })
+    const host = await settle()
+    const covers = [...host.querySelectorAll('.volumes img')]
+    expect(covers).toHaveLength(30)
+    expect(
+      covers.map((img, i) => [i, img.closest('.tile-unreadable') !== null]),
+    ).toEqual(covers.map((_, i) => [i, i === 2]))
+    covers.forEach((img, i) => {
+      expect([i, img.getAttribute('loading')]).toEqual([
+        i,
+        i < 28 ? 'eager' : 'lazy',
+      ])
+    })
+  })
+})
+
 /**
  * O62's guard (`unreadable`, spec C1 §8) applies in the grid too, not only in
  * `Table`: `browseModule.ts` makes `layout: 'grid'` the **default**, and

@@ -15,22 +15,26 @@
  * hand. The wasm module is a module-level ES import, so it initialises once per
  * *page* and a remount costs a sidecar fetch and a resolver construction.
  */
-import { type ReactNode, useState } from 'react'
-import { Navigate, Route, Routes, useParams } from 'react-router'
+import { Activity, type ReactNode, useContext, useState } from 'react'
+import {
+  Navigate,
+  Route,
+  Routes,
+  UNSAFE_LocationContext,
+  useLocation,
+  useParams,
+} from 'react-router'
 import { About } from './About'
 import { Account } from './Account'
 import App from './App'
 import { type Destination, useBack, useBackTracker } from './back'
 import { BookReader } from './BookReader'
-import {
-  type BrowsePrefs,
-  browseModule,
-  loadBrowsePrefs,
-  putsSeriesUnder,
-} from './browseModule'
+import { readsSeriesUnder } from './browseModule'
 import { Config } from './Config'
 import { useGate } from './gate'
+import { READER_PATHS, ReaderDrawn, readerAt, useKeptPages } from './keptPage'
 import { Library } from './Library'
+import { Reveals } from './pageSlot'
 import type { WorkDetail } from './library'
 import { Licence } from './Licence'
 import { Proposals } from './Proposals'
@@ -73,15 +77,19 @@ function BookRoute() {
 }
 
 /**
- * What a reader is handed: its way out, that way's name, where to name its
- * work's series, and whether "Back from reading" is "Series page", which its
- * help says of `L`.
+ * What a reader is handed: its way out, that way's name, whether it goes to
+ * the work's series page, where to name its work's series, whether "Back
+ * from reading" is "Series page", which its help says of `L`, and what it
+ * calls once it has drawn its first page, when a series page put under it is
+ * built (`keptPage.ts`).
  */
 interface ReaderWay {
   onLeave: () => void
   leaveTo: Destination
+  leavesToSeries: boolean
   onSeries: (series: WorkDetail['series']) => void
   putsSeriesUnder: boolean
+  onDrawn: () => void
 }
 
 type DrawReader = (work: string, way: ReaderWay) => ReactNode
@@ -105,18 +113,17 @@ function ReaderRoute({ draw }: { draw: DrawReader }) {
  */
 function WayOut({ work, draw }: { work: string; draw: DrawReader }) {
   const [seriesPage, setSeriesPage] = useState<string>()
-  const [putsUnder] = useState(() =>
-    putsSeriesUnder(
-      loadBrowsePrefs(browseModule.id, browseModule.defaults) as BrowsePrefs,
-    ),
-  )
-  const { word, phrase, go } = useBack(seriesPage, putsUnder)
+  const [putsUnder] = useState(readsSeriesUnder)
+  const { word, phrase, go, toSeries } = useBack(seriesPage, putsUnder)
+  const onDrawn = useContext(ReaderDrawn)
   return draw(work, {
     onLeave: go,
     leaveTo: { word, phrase },
+    leavesToSeries: toSeries,
     onSeries: (series) =>
       setSeriesPage(series === null ? undefined : `/series/${series.id}`),
     putsSeriesUnder: putsUnder,
+    onDrawn,
   })
 }
 
@@ -151,88 +158,128 @@ function LicenceScreen() {
   return <Licence />
 }
 
+/**
+ * Every route but the readers', at module scope: the same element on each
+ * render of `AppRoutes`, so a page hidden under a reader is not rendered
+ * again as the reader's entry changes.
+ */
+const PAGE_ROUTES = (
+  <Routes>
+    <Route
+      path="/"
+      element={
+        <Shell>
+          <Library />
+        </Shell>
+      }
+    />
+    <Route
+      path="/series/:id"
+      element={
+        <Shell>
+          <Series />
+        </Shell>
+      }
+    />
+    {/* A redirect to the Library view's search bar, so no shell of its own. */}
+    <Route path="/search" element={<Search />} />
+    <Route
+      path="/proposals"
+      element={
+        <Shell>
+          <Proposals />
+        </Shell>
+      }
+    />
+    {/*
+      A splat, because `Config` declares its own child routes from `TABS` —
+      see that file's own doc comment for why the list and the routes it
+      implies live together. Every other route here is a leaf.
+
+      No admin guard, like `/proposals` above: a non-admin who types this
+      reaches it and is shown the server's own 403 sentence, which is what
+      `api.ts`'s `getJson` makes possible.
+    */}
+    <Route
+      path="/config/*"
+      element={
+        <Shell>
+          <Config />
+        </Shell>
+      }
+    />
+    {/*
+      O94. Every signed-in account's rather than an administrator's, so the
+      sidebar draws its link for everyone: `Account`'s own doc comment says
+      no route it calls names another account. It needs no work in the
+      library, which is the case the reader's panel could never reach.
+    */}
+    <Route
+      path="/account"
+      element={
+        <Shell>
+          <AccountScreen />
+        </Shell>
+      }
+    />
+    {/* Every account's, like `/account`: the label that leads here is drawn
+      for everyone. */}
+    <Route
+      path="/about"
+      element={
+        <Shell>
+          <AboutScreen />
+        </Shell>
+      }
+    />
+    <Route
+      path="/about/licence"
+      element={
+        <Shell>
+          <LicenceScreen />
+        </Shell>
+      }
+    />
+    <Route path="*" element={<Navigate to="/" replace />} />
+  </Routes>
+)
+
+/** The readers' routes, drawn beside the page slot rather than in it. */
+const READER_ROUTES = (
+  <Routes>
+    <Route path={READER_PATHS[0]} element={<Reader />} />
+    <Route path={READER_PATHS[1]} element={<BookRoute />} />
+  </Routes>
+)
+
+/**
+ * The page slot, then a reader where the address is one. The page under a
+ * reader stays mounted in an `Activity`, hidden, reading the location it
+ * was kept at (`keptPage.ts`), so the way back shows the tree it left; a
+ * new page id is a new tree. The slot comes first so that the commit
+ * hiding it runs its layout cleanups, where the scroll keeper saves its
+ * scroll, before the reader's nodes go in.
+ */
 export function AppRoutes() {
   useBackTracker()
+  const { page, reveals, readerDrawn } = useKeptPages()
+  const { pathname } = useLocation()
   return (
-    <Routes>
-      <Route
-        path="/"
-        element={
-          <Shell>
-            <Library />
-          </Shell>
-        }
-      />
-      <Route
-        path="/series/:id"
-        element={
-          <Shell>
-            <Series />
-          </Shell>
-        }
-      />
-      {/* A redirect to the Library view's search bar, so no shell of its own. */}
-      <Route path="/search" element={<Search />} />
-      <Route
-        path="/proposals"
-        element={
-          <Shell>
-            <Proposals />
-          </Shell>
-        }
-      />
-      {/*
-        A splat, because `Config` declares its own child routes from `TABS` —
-        see that file's own doc comment for why the list and the routes it
-        implies live together. Every other route here is a leaf.
-
-        No admin guard, like `/proposals` above: a non-admin who types this
-        reaches it and is shown the server's own 403 sentence, which is what
-        `api.ts`'s `getJson` makes possible.
-      */}
-      <Route
-        path="/config/*"
-        element={
-          <Shell>
-            <Config />
-          </Shell>
-        }
-      />
-      {/*
-        O94. Every signed-in account's rather than an administrator's, so the
-        sidebar draws its link for everyone: `Account`'s own doc comment says
-        no route it calls names another account. It needs no work in the
-        library, which is the case the reader's panel could never reach.
-      */}
-      <Route
-        path="/account"
-        element={
-          <Shell>
-            <AccountScreen />
-          </Shell>
-        }
-      />
-      {/* Every account's, like `/account`: the label that leads here is drawn
-        for everyone. */}
-      <Route
-        path="/about"
-        element={
-          <Shell>
-            <AboutScreen />
-          </Shell>
-        }
-      />
-      <Route
-        path="/about/licence"
-        element={
-          <Shell>
-            <LicenceScreen />
-          </Shell>
-        }
-      />
-      <Route path="/read/:work" element={<Reader />} />
-      <Route path="/book/:work" element={<BookRoute />} />
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+    <>
+      {page && (
+        <Activity key={page.id} mode={page.hidden ? 'hidden' : 'visible'}>
+          {/* The provider, not `<Routes location>`: react-router wraps the
+              matches in a location of its own, as a POP, only when one is
+              given, so giving it to a hidden page and not to a shown one
+              would change the tree's shape and remount it. */}
+          <UNSAFE_LocationContext.Provider value={page.at}>
+            <Reveals.Provider value={reveals}>{PAGE_ROUTES}</Reveals.Provider>
+          </UNSAFE_LocationContext.Provider>
+        </Activity>
+      )}
+      {readerAt(pathname) && (
+        <ReaderDrawn value={readerDrawn}>{READER_ROUTES}</ReaderDrawn>
+      )}
+    </>
   )
 }

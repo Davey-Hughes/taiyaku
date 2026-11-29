@@ -22,7 +22,15 @@ import { listBackups } from './backup'
 import { listRoots } from './config'
 import { listProposals } from './curation'
 import { libraryScanStatus, listLibraries } from './libraries'
-import { grid, home, narrowedTo, oneSeries, search, status } from './library'
+import {
+  grid,
+  home,
+  libraryParam,
+  narrowedTo,
+  oneSeries,
+  search,
+  status,
+} from './library'
 import { invalidate, type Read, read, readsUnder } from './reads'
 import { listRules } from './rules'
 import { listSplitEditions } from './splitEditions'
@@ -76,6 +84,45 @@ export const seriesRead = (id: number, library?: number) =>
   read(narrowedTo(`/api/library/series/${id}`, library), () =>
     afterSaves(() => oneSeries(id, library)),
   )
+
+/**
+ * The read a series page at `/series/{id}` with the query `params` draws its
+ * body from, or none where the address names no series to ask for. The page
+ * and `keptPage.ts`, which builds the page hidden under a reader, both read
+ * the address through this, so the read built for is the one drawn.
+ */
+export function seriesPageRead(
+  id: string | undefined,
+  params: URLSearchParams,
+): ReturnType<typeof seriesRead> | undefined {
+  // **Parsed before it is read.** `Number('not-a-number')` is `NaN`, and
+  // `/api/library/series/NaN` is a request the server answers with a 400
+  // that says nothing useful to the person who mistyped a URL.
+  //
+  // **Digits alone are not enough.** `/^\d+$/` accepts a string of any
+  // length, but `Number` on one longer than `Number.MAX_SAFE_INTEGER`'s 16
+  // digits either rounds to a *different*, wrong-but-plausible integer
+  // (`Number('9007199254740993') === 9007199254740992`) or, further out,
+  // loses integer shape entirely (`Number('9'.repeat(26)) === 1e+26`) — the
+  // latter would even reach `seriesRead` and produce a request to
+  // `/api/library/series/1e+26`. Real ids are small auto-increment integers,
+  // so this only guards against an id no server could have issued; the
+  // `Number.isSafeInteger` check turns that into the same honest "is not a
+  // series" path a non-numeric `id` already takes, rather than a silently
+  // wrong lookup.
+  const seriesId =
+    id !== undefined && /^\d+$/.test(id) && Number.isSafeInteger(Number(id))
+      ? Number(id)
+      : undefined
+  // **The library the page was opened from** (spec §3.6): its tile counted
+  // what that library holds, so the page lists that. A `?library=` that is no
+  // library id names a library that does not exist, which answers as a series
+  // that does not exist, so nothing is asked.
+  const library = libraryParam(params.get('library'))
+  return seriesId === undefined || library === 'invalid'
+    ? undefined
+    : seriesRead(seriesId, library)
+}
 
 /** The hits for `q` in a library, or in every library: search's body. */
 export const searchRead = (q: string, library: number | undefined) =>

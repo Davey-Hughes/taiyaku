@@ -1,4 +1,5 @@
-import { MemoryRouter } from 'react-router'
+import { act } from 'react'
+import { MemoryRouter, useLocation } from 'react-router'
 import { describe, expect, it, vi } from 'vitest'
 import { mount, rerender } from './support/mount'
 import {
@@ -28,6 +29,50 @@ const button = (host: ParentNode, text: string) =>
   [...host.querySelectorAll('button')].find(
     (b) => b.textContent === text,
   ) as HTMLButtonElement
+
+/**
+ * The bar at a reader's address under a router, its series 7, and its link
+ * to that series with the path the router is at.
+ */
+function routed(over: Partial<TopBarProps>) {
+  let path: string | undefined
+  function Where() {
+    path = useLocation().pathname
+    return null
+  }
+  const host = mount(
+    <MemoryRouter initialEntries={['/read/v1']}>
+      <TopBar {...props({ series: { id: 7, title: 'Seven' }, ...over })} />
+      <Where />
+    </MemoryRouter>,
+  )
+  const link = host.querySelector('.reader-title-series') as HTMLAnchorElement
+  return { link, path: () => path }
+}
+
+/**
+ * Clicks `link` as `init` says, and says whether the click was left to the
+ * link: its default not taken by the time it reaches the document, which
+ * then takes it, since jsdom follows no link.
+ */
+function click(link: Element, init: MouseEventInit = {}): boolean {
+  let left = false
+  const reach = (event: Event) => {
+    left = !event.defaultPrevented
+    event.preventDefault()
+  }
+  document.addEventListener('click', reach)
+  try {
+    act(() => {
+      link.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, ...init }),
+      )
+    })
+  } finally {
+    document.removeEventListener('click', reach)
+  }
+  return left
+}
 
 /** The layout group's buttons, each as its name's text, hover text and pressed state. */
 const layoutButtons = (host: ParentNode) =>
@@ -88,6 +133,42 @@ describe('TopBar', () => {
     expect(
       [...line.children].map((el) => [el.className, el.textContent]),
     ).toEqual([['reader-title-edition', 'Vol. 1 · Raw, monochrome']])
+  })
+
+  it('takes the way out on a plain click of the series name where the way out goes to that series page', () => {
+    const onLeave = vi.fn()
+    const { link, path } = routed({ onLeave, seriesLeaves: true })
+    const left = click(link)
+    expect([
+      onLeave.mock.calls.length,
+      path(),
+      left,
+      link.getAttribute('href'),
+    ]).toEqual([1, '/read/v1', false, '/series/7'])
+  })
+
+  it('leaves a modified click and a click without seriesLeaves to the link', () => {
+    const onLeave = vi.fn()
+    const { link, path } = routed({ onLeave, seriesLeaves: true })
+    const modified: [string, MouseEventInit][] = [
+      ['ctrl', { ctrlKey: true }],
+      ['meta', { metaKey: true }],
+      ['shift', { shiftKey: true }],
+      ['alt', { altKey: true }],
+      ['middle', { button: 1 }],
+    ]
+    const seen = modified.map(([name, init]) => [
+      name,
+      click(link, init),
+      path(),
+    ])
+    const plain = routed({ onLeave })
+    click(plain.link)
+    expect([seen, plain.path(), onLeave.mock.calls.length]).toEqual([
+      modified.map(([name]) => [name, true, '/read/v1']),
+      '/series/7',
+      0,
+    ])
   })
 
   it('shows the edition line alone until the title arrives', () => {

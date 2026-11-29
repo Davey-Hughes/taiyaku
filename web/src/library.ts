@@ -267,6 +267,26 @@ export function coverSizes(size: number): string {
 }
 
 /**
+ * How many covers a page's first screen can show, in a window `width` by
+ * `height` px with covers `coverSize` px wide: `grid` for a grid of tiles,
+ * `row` for the Continue row's one row of cards. Those load eagerly, since a
+ * page drawn hidden would show its first screen's covers missing when
+ * revealed. A bound from the window, as a hidden page has no layout to
+ * measure: a tile is at least the cover size wide (`library.css`'s
+ * `--tile-min`) and a cover is 2:3, so no more columns fit, and a part-shown
+ * row counts as a row. A window narrower than one cover still shows one.
+ */
+export function firstScreenCovers(
+  coverSize: number,
+  width: number,
+  height: number,
+): { grid: number; row: number } {
+  const columns = Math.max(1, Math.floor(width / coverSize))
+  const rows = Math.ceil(height / (coverSize * 1.5))
+  return { grid: columns * rows, row: columns }
+}
+
+/**
  * One edition as a single CBZ — spec C2's download route.
  *
  * **A URL, not a fetch.** The series page links to it with a plain

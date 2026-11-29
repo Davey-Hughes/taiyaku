@@ -283,6 +283,8 @@ export interface ChromeProps extends FilmstripProps {
   editionLine: string
   /** The series the work is filed in, which the top bar links to — `TopBar`'s `series`. */
   series?: { id: number; title: string }
+  /** Whether the way out goes to that series' page — `TopBar`'s `seriesLeaves`. */
+  seriesLeaves?: boolean
   /** The layouts the work offers, the one on screen, and the top bar's way to change it. */
   layouts: readonly Layout[]
   mode: Layout
@@ -349,6 +351,7 @@ export function Chrome({
   title,
   editionLine,
   series,
+  seriesLeaves,
   layouts,
   mode,
   onMode,
@@ -589,6 +592,7 @@ export function Chrome({
           title={title}
           editionLine={editionLine}
           series={series}
+          seriesLeaves={seriesLeaves}
           layouts={layouts}
           layoutWords={PAGE_LAYOUT_WORDS}
           mode={mode}

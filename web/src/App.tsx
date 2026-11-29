@@ -318,6 +318,12 @@ export interface AppProps {
   /** What the way out is called; the library's name where none is given. */
   leaveTo?: Destination
   /**
+   * Whether the way out goes to the work's series page, so the top bar's
+   * series name takes it (`TopBar`'s `seriesLeaves`); a link's push where
+   * none is given.
+   */
+  leavesToSeries?: boolean
+  /**
    * Handed the series the library's answer for the work names, `null` for
    * none, as that answer lands, for the way out to go to (O431); never
    * before it lands or where it fails, when the series is not known.
@@ -329,14 +335,22 @@ export interface AppProps {
    * is given.
    */
   putsSeriesUnder?: boolean
+  /**
+   * Called once, when an image in the page area has first loaded: the route
+   * builds a series page put under the reader only then (`keptPage.ts`), so
+   * that page's reads and covers never hold up the reader's own first page.
+   */
+  onDrawn?: () => void
 }
 
 function App({
   work,
   onLeave,
   leaveTo = destination('/'),
+  leavesToSeries = false,
   onSeries,
   putsSeriesUnder = true,
+  onDrawn,
 }: AppProps) {
   const [session, setSession] = useState<Session>()
   // O176: what the load threw, when it threw anything but a 401, as
@@ -1635,6 +1649,33 @@ function App({
     session?.state.viewing,
     zoomPrefs.onSwap,
   ])
+
+  // The route hears once that the first page is drawn (`onDrawn`): from the
+  // first image in the page area to load, heard on the way down since `load`
+  // does not bubble, or at once where one loaded before this ran, as one
+  // from the memory cache may have. A failed image is complete with no size,
+  // and tells nothing. Once per mount, and only while the page area is in the
+  // document: a commit in a transition can take the reader out before its
+  // cleanup takes the listener off, and the route would take a load heard
+  // then for the next reader's first page.
+  const toldDrawn = useRef(false)
+  const hasSession = session !== undefined
+  useEffect(() => {
+    const area = pageAreaRef.current
+    if (!hasSession || area === null || toldDrawn.current) return
+    const tell = () => {
+      if (toldDrawn.current || !area.isConnected) return
+      toldDrawn.current = true
+      onDrawn?.()
+    }
+    const images = [...area.querySelectorAll('img')]
+    if (images.some((image) => image.complete && image.naturalWidth > 0)) {
+      tell()
+      return
+    }
+    area.addEventListener('load', tell, true)
+    return () => area.removeEventListener('load', tell, true)
+  }, [hasSession, onDrawn])
 
   // O176: the load failed, so there is no reader to draw — `ReaderFailed`
   // says so and offers the way out. Here and not higher, for the reason every
@@ -3110,6 +3151,7 @@ function App({
         title={heading.title}
         editionLine={heading.editionLine}
         series={detail?.series ?? undefined}
+        seriesLeaves={leavesToSeries}
         layouts={editions.length > 1 ? PAGE_LAYOUTS_COMPARED : PAGE_LAYOUTS}
         mode={layout}
         onMode={setMode}
