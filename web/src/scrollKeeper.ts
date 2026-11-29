@@ -29,6 +29,7 @@
  */
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useLocation, useNavigationType } from 'react-router'
+import { useReveals } from './pageSlot'
 
 /** The navigation-state key `onLeave` sets: a key of its own, so the search box, which reads only its tag, takes the arrival as a change it did not make. */
 export const RESTORE_SCROLL = 'restoreScroll'
@@ -88,9 +89,13 @@ function marked(state: unknown, mark: string): boolean {
   return (state as Record<string, unknown> | null)?.[mark] === true
 }
 
-/** The entry a view draws, where its arrival lands (`null`: where it is), and whether it has. */
+/**
+ * The entry a view draws, the reveal it was drawn for, where its arrival
+ * lands (`null`: where it is), and whether it has.
+ */
 interface Drawn {
   readonly key: string
+  readonly reveals: number
   readonly to: number | null
   landed: boolean
 }
@@ -109,13 +114,18 @@ export function useKeptScroll(
   const location = useLocation()
   const arrival = useNavigationType()
   const { key } = location
+  const reveals = useReveals()
   const isLibrary = options?.library === true
   const drawn = useRef<Drawn | undefined>(undefined)
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for the location, read once per entry; `ready` is the other trigger.
+  // A page shown again from under a reader (`keptPage.ts`) arrives again,
+  // whichever entry it was kept or built at: the reader has had the
+  // document meanwhile, so the reveal, always a `POP`, lands at the entry's
+  // kept scroll.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` and `reveals` stand for the arrival, read once per entry and reveal; `ready` is the other trigger.
   useLayoutEffect(() => {
     let entry = drawn.current
-    if (entry?.key !== key) {
+    if (entry?.key !== key || entry.reveals !== reveals) {
       const address = `${location.pathname}${location.search}`
       let to: number | null = 0
       if (arrival === 'POP') to = kept.get(key) ?? 0
@@ -130,7 +140,7 @@ export function useKeptScroll(
         library?.address === address
       )
         to = kept.get(library.key) ?? 0
-      entry = { key, to, landed: false }
+      entry = { key, reveals, to, landed: false }
       drawn.current = entry
       if (isLibrary) library = { address, key }
     }
@@ -141,7 +151,7 @@ export function useKeptScroll(
     kept.set(key, scroller().scrollTop)
     if (to === null) return
     for (const listener of [...landings]) listener()
-  }, [key, ready])
+  }, [key, ready, reveals])
 
   // Saved as the reader scrolls, which the browser reports once a frame at
   // most for each element that scrolls, and as the view goes. Both are this
@@ -161,6 +171,10 @@ export function useKeptScroll(
       capture: true,
       passive: true,
     })
+    // React runs this cleanup before it hides a page put under a reader, and
+    // none of a hidden page's effects, so no save reads its `#content` while
+    // hidden, which beside the sidebar still computes as the scroller and
+    // would report 0 for the entry.
     return () => {
       document.removeEventListener('scroll', scrolled, { capture: true })
       scrolled()

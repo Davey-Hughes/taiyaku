@@ -4,6 +4,7 @@ import {
   coverSizes,
   coverSources,
   type EditionCard,
+  firstScreenCovers,
   grid,
   home,
   libraryParam,
@@ -363,5 +364,13 @@ describe('cover sizes', () => {
     [240, `${filled(512)}, 240px`],
   ])('for a %i px cover is %s', (size, sizes) => {
     expect(coverSizes(size)).toBe(sizes)
+  })
+})
+
+describe('first screen covers', () => {
+  it('bounds the covers a first screen can show by the window and the cover size', () => {
+    expect(firstScreenCovers(144, 390, 844)).toEqual({ grid: 8, row: 2 })
+    expect(firstScreenCovers(144, 1024, 768)).toEqual({ grid: 28, row: 7 })
+    expect(firstScreenCovers(240, 200, 300)).toEqual({ grid: 1, row: 1 })
   })
 })

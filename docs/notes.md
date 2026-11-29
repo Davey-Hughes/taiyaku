@@ -34649,3 +34649,219 @@ the marks the name itself holds there. `taiyaku-library` requires it, and
 - **All of `taiyaku-library`** passed under 0.2.1: 1948 passed and 6
   ignored, the count it had under 0.2.0, since the new test takes the place
   of the one it replaces.
+
+## O440: the page under a reader (2026-11-28)
+
+2026-11-28, the PR that keeps the page under a reader. It builds O440 and
+closes it on the owner's iPhone check, dated below, and narrows O230;
+their rows in `docs/status.md` say what it does, and spec
+`2026-11-28-page-under-reader-design.md` holds the design and the owner's
+rulings. It follows an earlier attempt, `covers-on-back`, which was not
+merged: a hold that put up black over the way back while the covers
+decoded, a keeper that held the covers' images in detached `Image`s, and a
+warm-up that loaded the first covers of the series page under a reader
+opened from elsewhere. None of it is carried over. Its investigations are
+under `.superpowers/sdd/2026-11-27-duet-five/covers-on-back/`, which is not
+committed; what follows is `investigate-2.md`'s reading of the owner's
+Safari Web Inspector HAR of that attempt on the iPhone, two returns from a
+reader to the series page it was opened from. Its WebKit sources are cited
+at WebKit `main` 55d124aa, fetched 2026-11-28; which WebKit Safari 27.0.1
+ships was not checked.
+
+- **The page does not wait for its read.** The series page draws its cards
+  from the read the tab kept, in its first render (`usePage`), and the
+  series read each return sends is the arrival's re-read, sent behind the
+  drawn page, as ruling 3 of the loading design has it.
+- **The covers waited for WebKit's lazy-load observer.** WebKit found no
+  usable entry for the covers in its memory cache, so each
+  `<img loading="lazy">` was deferred (`ImageLoader.cpp`:318-323) until
+  the lazy-load observer reported it (`LazyLoadElementObserver.cpp`:95-103,
+  125-137), and then loaded through the network process
+  (`CachedResourceLoader.cpp`:1779-1780), from the disk cache, 352–389 ms
+  after each return began. A new target's first observation waits for a
+  rendering update (`Document.cpp`:11020-11026;
+  `IntersectionObserver.cpp`:281-302).
+- **The black was the hold's.** The attempt's hold saw on-screen covers that
+  were not complete and put up black for its whole 150 ms cap, since
+  `decode()` on an image that has not loaded waits for the load. Then the
+  empty boxes showed, then the covers.
+- **Why the harnesses missed it.** Headless Chromium on localhost found
+  every cover in its memory cache, held by the keeper or still there, and
+  had its reads answered in a few ms, so there was no lazy load to wait on
+  and no swipe. The first
+  investigation's WebKit run took the owner's path, with the API delayed by
+  a proxy, but could not make the phone's state: Linux WebKit kept even the
+  covers nothing held, the context was ephemeral with no HTTP cache, the
+  Back was `history.back()` rather than a swipe, and Linux has no iOS
+  memory pressure.
+- **Two questions are open.** Why the phone's covers were not reusable from
+  memory: by WebKit `main`'s source an entry with clients is never pruned
+  (`MemoryCache.cpp`:274-327, 342-410; `MemoryRelease.cpp`:108-113,
+  133-136), so the keeper's held `Image` should have kept each address
+  reusable. And what held the lazy loads off for about 0.35 s: iOS's back
+  swipe, which freezes the page's layer tree until its animation ends
+  (`WebPageProxy.cpp`:19876-19885, 19893-19905; `WebPage.cpp`:7551,
+  4224-4257), or a busy main thread after the reader's teardown. Whether a
+  frozen layer tree stops rendering updates was not read, the HAR cannot
+  tell the two apart, and how the owner went back is not recorded.
+
+`investigate-2.md` recommended keeping the page under the reader: a
+connected `<img>` is never asked for again, which takes the memory cache,
+the lazy load and the swipe's freeze out of the way back. The owner's
+iPhone check, dated below, is what shows it. What this PR decided where
+the spec left it to the builder:
+
+- **The first screen.** A page drawn hidden has no layout to measure, so
+  `library.ts`'s `firstScreenCovers` takes an upper bound from the window
+  and the cover size: a tile is at least the cover size wide and a cover
+  is 2:3, so `max(1, floor(width / coverSize))` columns by
+  `ceil(height / (coverSize × 1.5))` rows, a part-shown row counting as a
+  row, and the Continue row is one row of that many cards. Each list works
+  it out in render, and `Cover` loads those covers eagerly and the rest
+  lazily.
+- **The page slot.** `Routes.tsx`'s `AppRoutes` draws the kept page
+  first, in an `Activity` keyed by the page, then the reader. The page
+  reads its own address through react-router's `UNSAFE_LocationContext`
+  rather than `<Routes location>`: react-router wraps the matches in a
+  location of its own, as a POP, only when one is given, so giving it to a
+  hidden page and not to a shown one would change the tree's shape and
+  remount it. Both route tables are elements made once, at module level,
+  and the slot comes first so that the commit hiding the page runs its
+  layout cleanups, where the scroll keeper saves its scroll, before the
+  reader goes in. The page's reads are held from a layout effect of that
+  commit, before its passive cleanups unsubscribe the page, and let go in a
+  passive cleanup that React runs in the same flush as the shown page's
+  subscriptions, so no landing can trim the store between the two. The two
+  `:root:has()` rules a library page sets, in `library.css` and
+  `shell.css`, skip a document that draws a reader, so a hidden page sets
+  nothing on the root. Sign-out drops the page with no code of its own:
+  `Gate.tsx` draws the login in place of `AppRoutes`.
+- **The page the tab never drew.** The comic reader tells its route once
+  that its first page is drawn, when the first image in its page area has
+  loaded, or at once where one already has; the book reader once its text
+  is drawn. A failed load tells nothing, and nor does a reader already out
+  of the document. Only then does the route read what the hidden page's
+  first render draws from, its series, the library status and the version
+  label, holding them past the idle bound, and mount the page once they
+  land, so the page's reads and covers never hold up the reader's own. A
+  Back before they land draws the page as an arrival does, and the reads
+  still out then mount nothing. A reloaded reader builds from its mark's
+  full address (`BENEATH_ADDRESS`), since the page reads `?library=` and
+  `?edition=` and `BENEATH` holds the path only; a mark without it keeps
+  nothing. A reader never pushes another reader: `App.tsx` and
+  `BookReader.tsx` import nothing from react-router, the top bar's one link
+  goes to a series page, a link in a book opens an outside address in a new
+  tab or a place in the book (`BookRuns.tsx`'s `Linked`), and the one step
+  from a reader to a reader is O431's rewrite of the same address.
+  `decode()` before a reveal is not built; if the phone's first frame after
+  a reveal lacks covers that asked nothing of the network, the route would
+  decode each loaded cover once the page is hidden or built, never awaited
+  by the reveal.
+- **The series' title** in the reader's top bar, by the owner's ruling that
+  day: where the reader's way out goes to its series page, a plain click
+  takes the way out, since the link's push would put the page over the
+  reader, for Back to reopen it. A modified or middle click opens it as a
+  link does.
+
+Two limits are known and left:
+
+- A page mounted anew loads its first screen's covers eagerly even where it
+  lands far down at its kept scroll, out of view of them: at the default
+  cover size, by `firstScreenCovers`' bound, up to 8 grid covers on a
+  390×844 phone and 50 at 1440×900, and on the Library view the Continue
+  row's first 2 and 10 as well, 10 and 60 in all; their cost is not
+  measured.
+- A phone turned while reading leaves the hidden page's eager covers and
+  kept scroll as the old layout had them, so covers newly in view after the
+  reveal load lazily, as they do on `main`.
+
+**The live harness, `main` against this PR.** Run 2026-11-28, 17:09–18:29
+UTC: covers-on-back's `flash.mjs` and `m1.mjs`, unmodified, in headless
+Chromium against one release build serving `main`'s bundle (fd046381) on
+one server and this PR's, as it stood before the whole-branch review's
+fixes, on another, each with a fresh database over one
+145-archive copy of the test library. Desktop is 1440×900 and phone
+390×844 at density 3; `--gc` collects garbage before each return, and
+`--net slow` is CDP's 150 ms latency and 0.84 MB/s. The 1-minute load at
+each run's start was 0.75–4.77 on 32 cores, and every run exited 0. A
+return counts in the first pair of columns where its first frame lacked a
+cover the settled view shows; the second pair counts the cover requests in
+each server's request log between a return's press and its end. With the
+page kept, the slow network's one such return lacked a cover asked of the
+server 0.2 s before the press and drawn 23 ms after it, and on the phone
+under "Where you came from" the cover requests came 27–73 ms after the
+press, one on each of 4 returns a run. In 6 of the 8 phone returns that
+asked for a Continue cover, a later frame drew that cover blank for 14–15
+ms.
+The runs' files are under
+`.superpowers/sdd/page-under-reader-evidence/harness/`, which is not
+committed.
+
+| run | first frame lacked a cover: `main` | this PR | covers asked of the server on returns: `main` | this PR |
+|---|---|---|---|---|
+| A: a series page's volume and back, desktop | 5/20 | 0/20 | 0 | 0 |
+| A, desktop, `--gc` | 20/20 | 0/20 | 0 | 0 |
+| A, phone | 11/20 | 0/20 | 0 | 0 |
+| A, phone, `--gc` | 20/20 | 0/20 | 0 | 0 |
+| A, desktop, critical memory pressure | 3/10 | 0/10 | 34 | 0 |
+| B: a Continue card and back under "Where you came from", desktop | 7/20 | 0/20 | 0 | 0 |
+| B, "Where you came from", desktop, `--gc` | 20/20 | 0/20 | 0 | 0 |
+| B, "Where you came from", phone | 12/20 | 2/20 | 0 | 4 |
+| B, "Where you came from", phone, `--gc` | 20/20 | 0/20 | 0 | 4 |
+| B under "Series page", 12 series pages not drawn before, desktop | 12/12 | 0/12 | 83 | 0 |
+| the same, `--gc` | 12/12 | 0/12 | 83 | 0 |
+| the same, `--net slow` | 12/12 | 1/12 | 83 | 0 |
+| `m1`: a series page left at its foot, then back to it under "Series page" from a Continue card, phone, its read kept | 5/8 | 0/8 | 0 | 0 |
+| `m1`, its read kept, `--gc` | 8/8 | 0/8 | 0 | 0 |
+| `m1`, its read dropped by 55 searches | 8/8 | 0/8 | 0 | 0 |
+| `m1`, its read dropped, `--gc` | 8/8 | 0/8 | 0 | 0 |
+
+**The owner's iPhone, 2026-11-29.** In Safari's Web Inspector the owner
+recorded a HAR of each build and three Timelines recordings of each, the
+second and third with the memory instrument. The harness's release build served
+`main`'s bundle at fd046381, reached at port 10001, and this PR's
+bundle as reviewed, before its rebase onto a later `main`, at 10002, each
+over its harness database. The returns were from a reader opened from its
+series page and from a Continue-row book; none in the first two Timelines
+pairs was by the reader's Series button, and each return from a reader in
+the third was. What the recordings show:
+
+- **The Series button.** In the third pair, a return by the reader's
+  Series button, one from a book opened from its series page and one from a
+  Continue-row book on each build, drew on `main` the title and every cover
+  as an empty box in its first frame and the covers in its next, and on
+  this PR's build the title and every cover in its first frame. `main`
+  asked for 8 images within 1.5 s of each, and this PR's build for none.
+- **The first frame.** In the second pair, from a Continue-row book, the
+  first of `main`'s two such returns drew the series page with neither its
+  title nor a cover for its first 4 frames, and the first with covers came
+  206 ms after it, once they had loaded from the disk cache; the second, by
+  a swipe, drew every cover in its first frame. On this PR's build its one
+  such return's first frame, 23 ms after it, drew the title and every cover
+  but the fourth (below).
+- **No cover asked for.** On this PR's build no return in the HAR asked
+  for a cover, and none in the Timelines that was checked for one. On
+  `main` each return in the HAR loaded the series page's 8 covers, from the
+  network or the disk cache; in the first Timelines pair `main`'s two
+  returns drew every cover in their first frame, each once its 8 had loaded
+  from the disk cache.
+- **A built page's late cover.** In 2 of the 4 returns the Timelines
+  recorded to a series page drawn hidden under a Continue-row book, the
+  first frame drew the fourth cover, at the foot of the first screen, as an
+  empty box, and the next frame drew it, with no request for it; in the
+  first of them the page's covers had loaded from the disk cache while it
+  was hidden. The cause is not established: O672. It is the case the
+  paragraph on the page the tab never drew, above, leaves `decode()` for.
+- **Memory.** While reading, the second pair's memory instrument read
+  746–895 MiB on `main` and 715–769 MiB on this PR's build, the total of
+  its categories. That shows no excess for one page kept, and could not
+  size its cost.
+- **By eye.** The owner, of this PR's build: "on the 10002 server there
+  was no flashing".
+
+The owner ruled that day that the check passes and O440 closes, that O672
+is opened, to be fixed in a PR of its own, and that keeping a second page,
+the Library view under a series page ("C" in the spec), stays parked. The
+exports and what was read from them are under
+`.superpowers/sdd/page-under-reader-evidence/phone/`, which is not
+committed.

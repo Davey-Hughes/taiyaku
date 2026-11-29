@@ -2333,6 +2333,82 @@ describe('the library screen', () => {
   })
 })
 
+describe('the library screen, the first screen of covers', () => {
+  const sizes = new Map<string, PropertyDescriptor | undefined>()
+  beforeEach(() => {
+    for (const [name, value] of [
+      ['innerWidth', 1024],
+      ['innerHeight', 768],
+    ] as const) {
+      sizes.set(name, Object.getOwnPropertyDescriptor(window, name))
+      Object.defineProperty(window, name, { configurable: true, value })
+    }
+  })
+  afterEach(() => {
+    for (const [name, descriptor] of sizes) {
+      if (descriptor) Object.defineProperty(window, name, descriptor)
+      else Reflect.deleteProperty(window, name)
+    }
+    sizes.clear()
+  })
+
+  it('loads the first screen of series covers and Continue cards at once and the rest lazily', async () => {
+    const slug = (i: number) => `a-series-v${String(i + 1).padStart(2, '0')}`
+    vi.mocked(library.home).mockResolvedValue({
+      continuing: Array.from({ length: 9 }, (_, i) =>
+        work({
+          id: i + 1,
+          slug: slug(i),
+          title: `A Series v${String(i + 1).padStart(2, '0')}`,
+          volume: i + 1,
+          // The third card has lost its files: the card with no link draws
+          // its cover too, and in the first row.
+          ...(i === 2 && {
+            editions: [
+              {
+                key: 'raw',
+                label: 'Raw',
+                members: 1,
+                pages: 180,
+                missing: 2,
+                cover: coverOf(slug(i), 'raw'),
+              },
+            ],
+          }),
+        }),
+      ),
+      added: [],
+      read: [],
+    })
+    vi.mocked(library.grid).mockResolvedValue({
+      series: Array.from({ length: 30 }, (_, i) =>
+        series({ id: i + 1, title: `Series ${i + 1}` }),
+      ),
+      unfiled: [],
+    })
+    const host = await show()
+    const tiles = [...host.querySelectorAll('.grid img')]
+    expect(tiles).toHaveLength(30)
+    tiles.forEach((img, i) => {
+      expect([i, img.getAttribute('loading')]).toEqual([
+        i,
+        i < 28 ? 'eager' : 'lazy',
+      ])
+    })
+    const cards = [...host.querySelectorAll('.continue img')]
+    expect(cards).toHaveLength(9)
+    expect(
+      cards.map((img, i) => [i, img.closest('.tile-unreadable') !== null]),
+    ).toEqual(cards.map((_, i) => [i, i === 2]))
+    cards.forEach((img, i) => {
+      expect([i, img.getAttribute('loading')]).toEqual([
+        i,
+        i < 7 ? 'eager' : 'lazy',
+      ])
+    })
+  })
+})
+
 describe('the library page’s View panel — spec §2', () => {
   beforeEach(() => {
     vi.mocked(library.home).mockResolvedValue({
