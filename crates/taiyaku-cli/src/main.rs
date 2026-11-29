@@ -1317,17 +1317,24 @@ fn serve(args: &[String]) -> Result<(), String> {
         eprintln!("taiyaku: --cache-max has no effect with taiyaku.json paths; nothing is swept");
     }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("{e}"))?;
-    let outcome = runtime.block_on(taiyaku_serve::serve(Arc::new(db_library), works, options));
+    let library = Arc::new(db_library);
+    let outcome = runtime.block_on(taiyaku_serve::serve(Arc::clone(&library), works, options));
     // **Not left to `Drop`**, which waits for every blocking task to finish. A
     // scan started from the web UI is a detached `spawn_blocking`, and dropping
     // the runtime under one holds the process until the scan ends.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN);
+    // Last, so a scan that kills the process while the runtime shuts down
+    // still counts as a death (O456).
+    if outcome.is_ok() {
+        taiyaku_serve::record_stop(&library);
+    }
     outcome
 }
 
 /// How long a stopping server waits for blocking tasks before it exits anyway.
-/// Added to `taiyaku_serve::SHUTDOWN_GRACE` and `REQUEST_LOG_DRAIN`, it must
-/// stay inside the container runtime's stop timeout.
+/// Added to `taiyaku_serve::SHUTDOWN_GRACE`, `REQUEST_LOG_DRAIN` and
+/// `RECORD_STOP_WAIT`, it must stay inside the container runtime's stop
+/// timeout.
 const RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(2);
 
 // `docker stop`'s default timeout is ten seconds. Summed in milliseconds, as
@@ -1336,6 +1343,7 @@ const _: () = assert!(
     taiyaku_serve::SHUTDOWN_GRACE.as_millis()
         + taiyaku_serve::REQUEST_LOG_DRAIN.as_millis()
         + RUNTIME_SHUTDOWN.as_millis()
+        + taiyaku_serve::RECORD_STOP_WAIT.as_millis()
         < 10_000,
     "a stopping server's waits add up to docker stop's ten seconds or more"
 );

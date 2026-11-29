@@ -60,6 +60,16 @@ pub trait Watch {
     /// ready while the step stays Hashing. Nothing by default: only a scan
     /// job's watch shows the count.
     fn written(&self, _works: u64) {}
+
+    /// The job is about to read files of directory `root`, by id, or now
+    /// reads none, told on `conn`, the connection it runs on, with no
+    /// transaction open: before each directory's walk, and as the derive
+    /// opens a file of another directory than the last or stops opening
+    /// files. Nothing by default: only a server scan job's watch keeps it in
+    /// the store ([`crate::scan::mark_reading`]), so the starts after deaths
+    /// count, and at a limit pause, only the directory whose file killed the
+    /// process (O456).
+    fn reading(&self, _conn: &rusqlite::Connection, _root: Option<i64>) {}
 }
 
 /// A [`Watch`] that keeps nothing and is never cancelled, for every caller

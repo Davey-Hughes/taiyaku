@@ -11607,6 +11607,10 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
          ALTER TABLE scan_entry DROP COLUMN held_title;
          ALTER TABLE scan_entry DROP COLUMN counted_by;
          ALTER TABLE root DROP COLUMN scan_held_at;
+         ALTER TABLE root DROP COLUMN scan_reading_at;
+         ALTER TABLE root DROP COLUMN scan_cut_reads;
+         ALTER TABLE root DROP COLUMN scan_take_ups;
+         DROP TABLE server_run;
          UPDATE meta SET value = '26' WHERE key = 'schema_version';
          UPDATE scan_entry SET sha256 = NULL, pages = 4 WHERE rel_path = '{C002}';"
     ))

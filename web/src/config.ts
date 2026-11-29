@@ -99,7 +99,8 @@ export interface Root {
    */
   last_scan_status: string | null
   /**
-   * When a cancel paused it, UTC as the store writes `datetime('now')`: the
+   * When a cancel paused it, or a start that gave up on a scan that kept
+   * ending the server (O456), UTC as the store writes `datetime('now')`: the
    * scheduler leaves it alone until Scan is pressed. `null` while not paused.
    */
   paused_at: string | null

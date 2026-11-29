@@ -2161,6 +2161,402 @@ fn serve_marks_cut_derives_interrupted_before_it_says_it_is_listening() {
     );
 }
 
+/// O456, the owner's ruling C, the backstop: a server whose store holds a
+/// directory that earlier starts took up its cut scan as many times as they
+/// will, none of them ending, pauses it as its scheduler starts, and says
+/// which directory on stderr and why. The directory beside it, cut once, is
+/// not paused.
+#[cfg(unix)]
+#[test]
+fn serve_pauses_a_directory_whose_cut_scan_was_taken_up_too_often_and_says_so() {
+    let given_up = TempDir::new("cli-serve-given-up");
+    let cut_once = TempDir::new("cli-serve-cut-once");
+    let db_dir = TempDir::new("cli-serve-given-up-db");
+    let cache = TempDir::new("cli-serve-given-up-cache");
+    let db = db_path(&db_dir);
+    let roots = roots_set(
+        &db,
+        &[
+            (
+                &given_up,
+                format!(
+                    "scan_held_at = datetime('now'), scan_take_ups = {}",
+                    taiyaku_library::schedule::TAKE_UPS
+                ),
+            ),
+            (&cut_once, "scan_held_at = datetime('now')".to_string()),
+        ],
+    );
+    let wanted = format!(
+        "taiyaku: paused {} until Scan is pressed: {} starts took up a cut scan of it and none \
+         of them ended",
+        roots[0].1.display(),
+        taiyaku_library::schedule::TAKE_UPS
+    );
+
+    let seen = serve_until_it_says(&db, &cache, &wanted);
+
+    assert_eq!(
+        paused_of(&db, &roots),
+        [true, false],
+        "(taken up too often, cut once)"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|line| line.starts_with("taiyaku: paused "))
+            .count(),
+        1,
+        "one line, for the one directory paused: {seen:?}"
+    );
+}
+
+/// O456, the owner's choice to pin the pause to one directory: a server
+/// whose store marks that the last process ended while a scan read the
+/// files of b, one short of [`taiyaku_library::schedule::CUT_READS`] times,
+/// counts that read before it listens and says so, then pauses b
+/// alone as its scheduler starts and says why. a, held by the same cut job
+/// and taken up once, is not paused.
+#[cfg(unix)]
+#[test]
+fn serve_counts_a_read_its_last_end_cut_and_pauses_that_directory_alone_at_the_limit() {
+    let a = TempDir::new("cli-serve-held-a");
+    let b = TempDir::new("cli-serve-read-b");
+    let db_dir = TempDir::new("cli-serve-read-db");
+    let cache = TempDir::new("cli-serve-read-cache");
+    let db = db_path(&db_dir);
+    let roots = roots_set(
+        &db,
+        &[
+            (
+                &a,
+                "scan_held_at = datetime('now'), scan_take_ups = 1".to_string(),
+            ),
+            (
+                &b,
+                format!(
+                    "scan_reading_at = datetime('now'), scan_cut_reads = {}",
+                    taiyaku_library::schedule::CUT_READS - 1
+                ),
+            ),
+        ],
+    );
+    let counted = format!(
+        "taiyaku: the server ended while a scan read the files of {}: {} time(s) counted; at {} \
+         the scan is paused until Scan is pressed",
+        roots[1].1.display(),
+        taiyaku_library::schedule::CUT_READS,
+        taiyaku_library::schedule::CUT_READS
+    );
+    let wanted = format!(
+        "taiyaku: paused {} until Scan is pressed: the server ended {} times while a scan read \
+         its files",
+        roots[1].1.display(),
+        taiyaku_library::schedule::CUT_READS
+    );
+
+    let seen = serve_until_it_says(&db, &cache, &wanted);
+
+    let listening = seen.iter().position(|line| line.contains(" listening on "));
+    let count = seen.iter().position(|line| *line == counted);
+    assert_eq!(
+        (
+            count
+                .zip(listening)
+                .map(|(count, listening)| count < listening),
+            paused_of(&db, &roots),
+            seen.iter()
+                .filter(|line| line.starts_with("taiyaku: paused "))
+                .count()
+        ),
+        (Some(true), vec![false, true], 1),
+        "(the count said before listening, (a, b) paused, the pauses said): {seen:?}"
+    );
+}
+
+/// O456, the owner's (c): a server stopped by SIGTERM, as `docker stop` stops
+/// it in a deploy, while the scan it took up holds a directory whose files are
+/// marked read, records its clean stop once its runtime has shut down, so the
+/// next start counts no cut read and no take-up, clears the take-up the first
+/// start counted, and still takes the scan up.
+#[cfg(unix)]
+#[test]
+fn serve_stopped_by_sigterm_mid_scan_counts_nothing_at_its_next_start_and_takes_the_scan_up() {
+    let ended = serve_twice_over_a_held_scan("cli-serve-stopped", |child| send_sigterm(child));
+
+    assert_eq!(
+        ended.outcome(),
+        (true, true, false, 0, 0),
+        "(exited cleanly, the stop recorded, the next start said a cut read, a's cut reads, \
+         a's take-ups): {ended:?}"
+    );
+}
+
+/// O456: a server killed, as a crash or an out-of-memory kill ends it, in the
+/// same place records nothing, and the next start counts the cut read and a
+/// take-up, says the read, and takes the scan up again.
+#[cfg(unix)]
+#[test]
+fn serve_killed_mid_scan_counts_a_cut_read_and_a_take_up_at_its_next_start() {
+    let ended = serve_twice_over_a_held_scan("cli-serve-killed", |child| {
+        child.kill().expect("kills the server");
+    });
+
+    assert_eq!(
+        ended.outcome(),
+        (false, false, true, 1, 2),
+        "(exited cleanly, the stop recorded, the next start said a cut read, a's cut reads, \
+         a's take-ups): {ended:?}"
+    );
+}
+
+/// O456: a server killed while it stops, its runtime still waiting for the
+/// scan's thread, has recorded no clean stop: the record comes last, so a
+/// scan that kills the process there still counts as a death. The kill lands
+/// a second into the runtime's two-second wait.
+#[cfg(unix)]
+#[test]
+fn serve_killed_while_it_stops_counts_a_cut_read_and_a_take_up_at_its_next_start() {
+    let ended = serve_twice_over_a_held_scan("cli-serve-killed-stopping", |child| {
+        send_sigterm(child);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        child.kill().expect("kills the server");
+    });
+
+    assert_eq!(
+        ended.outcome(),
+        (false, false, true, 1, 2),
+        "(exited cleanly, the stop recorded, the next start said a cut read, a's cut reads, \
+         a's take-ups): {ended:?}"
+    );
+}
+
+/// What [`serve_twice_over_a_held_scan`] saw.
+#[cfg(unix)]
+#[derive(Debug)]
+struct TwoStarts {
+    first_exit: std::process::ExitStatus,
+    stop_recorded: bool,
+    second: Vec<String>,
+    cut_reads: i64,
+    take_ups: i64,
+}
+
+#[cfg(unix)]
+impl TwoStarts {
+    /// Whether the first server exited with success and recorded its stop,
+    /// whether the second said it counted a cut read, and a's cut reads and
+    /// take-ups once the second took a's scan up.
+    fn outcome(&self) -> (bool, bool, bool, i64, i64) {
+        (
+            self.first_exit.success(),
+            self.stop_recorded,
+            self.second
+                .iter()
+                .any(|line| line.starts_with("taiyaku: the server ended while a scan read")),
+            self.cut_reads,
+            self.take_ups,
+        )
+    }
+}
+
+/// Two servers in turn over a store whose one directory, a, is Off and held
+/// by a cut scan, while this test holds the derive lease: each start takes a's
+/// scan up, and the take-up waits for the lease and does not end. With the
+/// first's take-up waiting, a's files are marked read, as a scan's read marks
+/// them, and `stop` ends the first; the second runs until its own take-up
+/// waits. Answers how the first ended, what the second said and a's counts
+/// then.
+#[cfg(unix)]
+fn serve_twice_over_a_held_scan(name: &str, stop: impl FnOnce(&mut ServeChild)) -> TwoStarts {
+    let a = TempDir::new(&format!("{name}-a"));
+    let db_dir = TempDir::new(&format!("{name}-db"));
+    let cache = TempDir::new(&format!("{name}-cache"));
+    let db = db_path(&db_dir);
+    let roots = roots_set(&db, &[(&a, "scan_held_at = datetime('now')".to_string())]);
+    let library = taiyaku_library::Library::open(Path::new(&db)).expect("opens");
+    let _lease = library
+        .derive_lease(taiyaku_library::lease::Wait::No)
+        .expect("takes the derive lease")
+        .expect("no other derive holds it");
+    let waits = "taiyaku: a scan is waiting for another derive of this library to finish";
+
+    let (mut first_child, first) = serve_saying(&db, &cache, waits);
+    taiyaku_library::scan::mark_reading(&library.conn(), Some(roots[0].0))
+        .expect("marks a's files read");
+    stop(&mut first_child);
+    let first_exit = exit_within(&mut first_child, std::time::Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("the first server did not exit: {first:?}"));
+    let stop_recorded = library
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM server_run WHERE stopped_at IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("reads the record")
+        == 1;
+    let (_second_child, second) = serve_saying(&db, &cache, waits);
+    let (cut_reads, take_ups) = library
+        .conn()
+        .query_row(
+            "SELECT scan_cut_reads, scan_take_ups FROM root WHERE id = ?1",
+            [roots[0].0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("reads a's counts");
+    TwoStarts {
+        first_exit,
+        stop_recorded,
+        second,
+        cut_reads,
+        take_ups,
+    }
+}
+
+/// Runs serve over the store at `db` until it says `wanted` on stderr, and
+/// leaves it running. Answers the server and every line it said up to and
+/// with `wanted`.
+#[cfg(unix)]
+fn serve_saying(db: &str, cache: &TempDir, wanted: &str) -> (ServeChild, Vec<String>) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = probe.local_addr().expect("reads the port").to_string();
+    drop(probe);
+    let mut child = ServeChild(
+        taiyaku()
+            .args([
+                "serve",
+                "--db",
+                db,
+                "--cache",
+                cache.to_str().expect("a utf-8 temp path"),
+                "--addr",
+                &addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs"),
+    );
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (said, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if said.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        let left = Duration::from_secs(20).saturating_sub(started.elapsed());
+        match heard.recv_timeout(left) {
+            Ok(line) => {
+                let done = line == wanted;
+                seen.push(line);
+                if done {
+                    return (child, seen);
+                }
+            }
+            Err(_) => panic!("the server never said {wanted:?}: {seen:?}"),
+        }
+    }
+}
+
+/// Adds each directory of `dirs` to the store at `db`, sets it Off, and sets
+/// the columns its SQL names. Answers each id and path.
+#[cfg(unix)]
+fn roots_set(db: &str, dirs: &[(&TempDir, String)]) -> Vec<(i64, std::path::PathBuf)> {
+    let library = taiyaku_library::Library::open(Path::new(db)).expect("opens");
+    let conn = library.conn();
+    dirs.iter()
+        .map(|(path, set)| {
+            let root = taiyaku_library::scan::add_root(&conn, path).expect("adds the directory");
+            conn.execute(
+                &format!("UPDATE root SET scan_interval_secs = 0, {set} WHERE id = ?1"),
+                [root.id],
+            )
+            .expect("sets the directory's columns");
+            (root.id, root.path)
+        })
+        .collect()
+}
+
+/// Runs serve over the store at `db` until it says `wanted` on stderr, then
+/// stops it. Answers every line it said up to and with `wanted`.
+#[cfg(unix)]
+fn serve_until_it_says(db: &str, cache: &TempDir, wanted: &str) -> Vec<String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = probe.local_addr().expect("reads the port").to_string();
+    drop(probe);
+    let mut child = ServeChild(
+        taiyaku()
+            .args([
+                "serve",
+                "--db",
+                db,
+                "--cache",
+                cache.to_str().expect("a utf-8 temp path"),
+                "--addr",
+                &addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs"),
+    );
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (said, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if said.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        let left = Duration::from_secs(20).saturating_sub(started.elapsed());
+        match heard.recv_timeout(left) {
+            Ok(line) => {
+                let done = line == wanted;
+                seen.push(line);
+                if done {
+                    return seen;
+                }
+            }
+            Err(_) => panic!("the server never said {wanted:?}: {seen:?}"),
+        }
+    }
+}
+
+/// Whether each of `roots` is paused in the store at `db`.
+#[cfg(unix)]
+fn paused_of(db: &str, roots: &[(i64, std::path::PathBuf)]) -> Vec<bool> {
+    let library = taiyaku_library::Library::open(Path::new(db)).expect("opens again");
+    let conn = library.conn();
+    roots
+        .iter()
+        .map(|(id, _)| {
+            conn.query_row(
+                "SELECT paused_at IS NOT NULL FROM root WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("reads the pause")
+        })
+        .collect()
+}
+
 /// Only a server started with no `taiyaku.json` sweeps its cache, so
 /// `--cache-max` beside sidecar paths says, before `listening`, that it has no
 /// effect. A server over the whole library is swept and says nothing, and

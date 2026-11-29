@@ -32872,6 +32872,20 @@ is left is in the design's §7: a stop after a job starts and before its first
 mark leaves none, and the clearing is best effort, one UPDATE per directory,
 each able to wait out the 5 s busy timeout, so a cancel can answer slowly
 and a clearing that late can wipe a newer job's mark.
+*Note, 2026-11-28: a take-up that the process dies in clears nothing, so
+every start took it up again (O456). Since O456's PR, on the owner's rulings
+of that day, a scan job marks the directory whose files it reads
+(`root.scan_reading_at`, migration 033), the server's start counts the mark
+it finds as a cut read of that directory, and the start that counts the
+third pauses that directory alone, whatever its schedule, and says so on
+stderr. Five take-ups that die with no mark naming a directory pause every
+directory their job held, the backstop. A job's end clears the counts of
+what it read. A clean stop, a deploy's, is recorded as the server's last
+act, once its runtime has shut down, and the next start counts no cut read
+and no take-up for it, resets both counts but no pause, and takes the scan
+up, so a deploy keeps ruling 9 whole; a death, or a stop the store refuses
+to record, counts and resets nothing. The fingerprint pass and the match
+pass's derive mark nothing; the pass's loop at every start is O638.*
 
 **The mutation sweep** is in `docs/mutants-baseline.md`'s run log, its two
 rows of 2026-11-23; the factor no test pins is O454.

@@ -123,6 +123,108 @@ fn a_held_off_directory_is_listed_and_never_due() {
     );
 }
 
+/// O456, the owner's rulings: a start gives up the directory whose files
+/// three processes were reading as they ended, so a one-off end that cuts a
+/// read still resumes it, and a file that kills the process costs three
+/// restarts; and, the backstop, every directory of a scan it has taken up five
+/// times, none to its end.
+#[test]
+fn a_start_gives_a_scan_up_at_three_cut_reads_or_five_take_ups() {
+    assert_eq!(
+        (CUT_READS, TAKE_UPS, GIVE_UP),
+        (
+            3,
+            5,
+            scan::GiveUp {
+                cut_reads: 3,
+                take_ups: 5
+            }
+        )
+    );
+}
+
+/// O456: a directory whose cut reads have reached [`CUT_READS`] is not
+/// listed, held or not, whatever its schedule, so no tick takes it, though
+/// its pause was refused: the derive reads every directory's files, so the
+/// file a process ended on may be in one its scan did not hold. One a cut
+/// read short of it is listed as before.
+#[test]
+fn a_directory_whose_cut_reads_reached_the_limit_is_not_listed() {
+    let dir = crate::tests::tempdir("schedule-cut-reads-at-the-limit");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let held_off_at = dir_with(&conn, dir.path(), "held-off-at", Some(0), None);
+    let automatic_at = dir_with(&conn, dir.path(), "automatic-at", None, None);
+    let held_off_short = dir_with(&conn, dir.path(), "held-off-short", Some(0), None);
+    let automatic_short = dir_with(&conn, dir.path(), "automatic-short", None, None);
+    scan::mark_held(&conn, &[held_off_at.clone(), held_off_short.clone()])
+        .expect("marks the Off ones held");
+    for (root, cut_reads) in [
+        (&held_off_at, CUT_READS),
+        (&automatic_at, CUT_READS),
+        (&held_off_short, CUT_READS - 1),
+        (&automatic_short, CUT_READS - 1),
+    ] {
+        conn.execute(
+            "UPDATE root SET scan_cut_reads = ?2 WHERE id = ?1",
+            rusqlite::params![root.id, cut_reads],
+        )
+        .expect("sets its cut reads");
+    }
+
+    let now = "2026-11-10 12:00:00";
+    assert_eq!(
+        [
+            due_at(&conn, now, held_off_at.id),
+            due_at(&conn, now, automatic_at.id),
+            due_at(&conn, now, held_off_short.id),
+            due_at(&conn, now, automatic_short.id),
+        ],
+        [None, None, Some(false), Some(true)],
+        "(held Off at the limit, Automatic not held at it, held Off a read short, \
+         Automatic a read short)"
+    );
+}
+
+/// O456: a held directory whose take-ups have reached [`TAKE_UPS`] is not
+/// listed, whatever its schedule, so no tick takes it, though its pause was
+/// refused; one held a take-up short of it is listed as before.
+#[test]
+fn a_held_directory_whose_take_ups_reached_the_limit_is_not_listed() {
+    let dir = crate::tests::tempdir("schedule-held-at-the-limit");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let off_at = dir_with(&conn, dir.path(), "off-at", Some(0), None);
+    let automatic_at = dir_with(&conn, dir.path(), "automatic-at", None, None);
+    let off_short = dir_with(&conn, dir.path(), "off-short", Some(0), None);
+    let automatic_short = dir_with(&conn, dir.path(), "automatic-short", None, None);
+    for (root, take_ups) in [
+        (&off_at, TAKE_UPS),
+        (&automatic_at, TAKE_UPS),
+        (&off_short, TAKE_UPS - 1),
+        (&automatic_short, TAKE_UPS - 1),
+    ] {
+        scan::mark_held(&conn, std::slice::from_ref(root)).expect("marks it held");
+        conn.execute(
+            "UPDATE root SET scan_take_ups = ?2 WHERE id = ?1",
+            rusqlite::params![root.id, take_ups],
+        )
+        .expect("sets its take-ups");
+    }
+
+    let now = "2026-11-10 12:00:00";
+    assert_eq!(
+        [
+            due_at(&conn, now, off_at.id),
+            due_at(&conn, now, automatic_at.id),
+            due_at(&conn, now, off_short.id),
+            due_at(&conn, now, automatic_short.id),
+        ],
+        [None, None, Some(false), Some(true)],
+        "(Off at the limit, Automatic at it, Off a take-up short, Automatic a take-up short)"
+    );
+}
+
 /// A mark adds no scan to a timer: a held Automatic directory scanned a
 /// minute ago is listed, as it always is, and not due.
 #[test]

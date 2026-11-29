@@ -2967,7 +2967,11 @@ pub fn pause(conn: &Connection, roots: &[Root]) -> Result<(), String> {
     )
 }
 
-/// Clear each of `roots`' pause, for a pressed scan that covers it.
+/// Clear each of `roots`' pause, for a pressed scan that covers it, and its
+/// counts of take-ups and cut reads ([`count_take_ups`], [`count_cut_reads`]),
+/// so a scan the press starts is counted from none (O456). In one write, so a
+/// startup tick that pauses a directory at a limit ([`pause_taken_up`]) either
+/// finds the counts cleared or has its pause cleared after it.
 ///
 /// # Errors
 ///
@@ -2976,9 +2980,275 @@ pub fn unpause(conn: &Connection, roots: &[Root]) -> Result<(), String> {
     update_each(
         conn,
         roots.iter().map(|root| (root.id, root.path.as_path())),
-        "UPDATE root SET paused_at = NULL WHERE id = ?1 AND path = ?2",
+        "UPDATE root SET paused_at = NULL, scan_take_ups = 0, scan_cut_reads = 0 \
+         WHERE id = ?1 AND path = ?2",
         "is no longer paused",
     )
+}
+
+/// When a start gives a directory's scan up ([`pause_taken_up`]; O456).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GiveUp {
+    /// At this many cut reads of its files ([`count_cut_reads`]).
+    pub cut_reads: i64,
+    /// At this many take-ups of a scan that holds it ([`count_take_ups`]).
+    pub take_ups: i64,
+}
+
+/// Why [`pause_taken_up`] paused a directory, with the count that reached
+/// its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaveUp {
+    /// Its files were being read as the process ended, this many times.
+    CutReads(i64),
+    /// A scan that held it was taken up this many times, none to its end.
+    TakenUp(i64),
+}
+
+/// A directory [`pause_taken_up`] paused: its id, its path, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenUp {
+    pub id: i64,
+    pub path: PathBuf,
+    pub why: GaveUp,
+}
+
+/// Pause each of `roots`, by id and path, that is not paused and has reached
+/// a limit of `give_up`, and answer each paused, by path (O456): its cut
+/// reads ([`count_cut_reads`]), held or not, since a derive reads every
+/// directory's files; or, held ([`mark_held`]), its take-ups
+/// ([`count_take_ups`]), the backstop for an end no read names. The pause is
+/// a cancel's ([`pause`]), which [`crate::schedule::scheduled`] leaves out
+/// and every derive freezes, so only a pressed scan tries it again. All or
+/// none, so a refusal pauses nothing it does not answer.
+///
+/// # Errors
+///
+/// If the store refuses a write.
+pub fn pause_taken_up(
+    conn: &Connection,
+    give_up: GiveUp,
+    roots: &[Root],
+) -> Result<Vec<TakenUp>, String> {
+    let refused =
+        |e: rusqlite::Error| format!("pausing the directories whose scan was given up: {e}");
+    let tx = crate::Nested::open(conn, "pause_taken_up").map_err(refused)?;
+    let mut paused = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "UPDATE root SET paused_at = datetime('now') \
+                 WHERE id = ?1 AND path = ?2 AND paused_at IS NULL \
+                 AND (scan_cut_reads >= ?3 \
+                      OR (scan_held_at IS NOT NULL AND scan_take_ups >= ?4)) \
+                 RETURNING scan_cut_reads, scan_take_ups",
+            )
+            .map_err(refused)?;
+        for root in roots {
+            let counted: Option<(i64, i64)> = stmt
+                .query_row(
+                    rusqlite::params![
+                        root.id,
+                        root.path.to_string_lossy(),
+                        give_up.cut_reads,
+                        give_up.take_ups
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(refused)?;
+            if let Some((cut_reads, take_ups)) = counted {
+                // The cut reads first: they name this directory, where the
+                // take-ups count every one its job held.
+                let why = if cut_reads >= give_up.cut_reads {
+                    GaveUp::CutReads(cut_reads)
+                } else {
+                    GaveUp::TakenUp(take_ups)
+                };
+                paused.push(TakenUp {
+                    id: root.id,
+                    path: root.path.clone(),
+                    why,
+                });
+            }
+        }
+    }
+    tx.commit().map_err(refused)?;
+    paused.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(paused)
+}
+
+/// Mark directory `root`, by id, as the one whose files the server's scan job
+/// reads now, and every other as reading none; `None` marks none (O456). One
+/// write, so a mark names one directory at most: a start that finds it
+/// ([`count_cut_reads`]) knows whose files the last process was reading as
+/// it ended. Written on the job's own connection, outside any transaction.
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn mark_reading(conn: &Connection, root: Option<i64>) -> Result<(), String> {
+    conn.execute(
+        "UPDATE root SET scan_reading_at = CASE WHEN id = ?1 THEN datetime('now') END \
+         WHERE scan_reading_at IS NOT NULL OR id = ?1",
+        [root],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("marking which directory a scan reads: {e}"))
+}
+
+/// End a scan job's reads as the job lets the job lock go, however it ends
+/// but by a stop or a death: clear the [`mark_reading`] mark and the cut
+/// reads ([`count_cut_reads`]) of each directory of `read`, by id, the ones
+/// it marked, since a read the process outlived killed nothing (O456).
+/// Another job's mark is left: only the lock's holder marks. All or none.
+///
+/// # Errors
+///
+/// If the store refuses a write.
+pub fn end_reads(conn: &Connection, read: &[i64]) -> Result<(), String> {
+    let refused = |e: rusqlite::Error| format!("ending a scan's reads: {e}");
+    let tx = crate::Nested::open(conn, "end_reads").map_err(refused)?;
+    {
+        let mut stmt = tx
+            .prepare("UPDATE root SET scan_reading_at = NULL, scan_cut_reads = 0 WHERE id = ?1")
+            .map_err(refused)?;
+        for id in read {
+            stmt.execute([id]).map_err(refused)?;
+        }
+    }
+    tx.commit().map_err(refused)
+}
+
+/// A directory [`count_cut_reads`] counted: its id, its path, and its cut
+/// reads so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutRead {
+    pub id: i64,
+    pub path: PathBuf,
+    pub cut_reads: i64,
+}
+
+/// Count one cut read of each directory an earlier process marked reading
+/// ([`mark_reading`]), clear the mark, and answer each, by path (O456): that
+/// process ended while its scan read the directory's files. For the server's
+/// start alone, before any scan of its own begins, whose mark it would
+/// otherwise count, and through [`count_last_end`], which leaves a recorded
+/// clean stop's marks uncounted. One write, so a mark is counted once.
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn count_cut_reads(conn: &Connection) -> Result<Vec<CutRead>, String> {
+    let refused = |e: rusqlite::Error| format!("counting the scans cut while reading: {e}");
+    let mut counted: Vec<CutRead> = conn
+        .prepare(
+            "UPDATE root SET scan_cut_reads = scan_cut_reads + 1, scan_reading_at = NULL \
+             WHERE scan_reading_at IS NOT NULL RETURNING id, path, scan_cut_reads",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok(CutRead {
+                    id: r.get(0)?,
+                    path: PathBuf::from(r.get::<_, String>(1)?),
+                    cut_reads: r.get(2)?,
+                })
+            })?
+            .collect()
+        })
+        .map_err(refused)?;
+    counted.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(counted)
+}
+
+/// How the server process before this one ended, as its start reads it
+/// ([`count_last_end`]; O456).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastEnd {
+    /// It stopped cleanly once its startup tick had run ([`record_stop`]),
+    /// so nothing it cut is counted, and every count is cleared.
+    Stopped,
+    /// It ended some other way: a death, a stop refused its record, or one
+    /// before its startup tick ran. Each directory it was reading as it ended
+    /// is counted one cut read ([`count_cut_reads`]).
+    Cut(Vec<CutRead>),
+}
+
+/// Read how the server process before this one ended, and delete the record
+/// of it, for the server's start before any scan of its own begins (O456).
+/// After a recorded clean stop ([`record_stop`]), count nothing, since a stop
+/// kills no scan, and clear every directory's read mark, cut reads and
+/// take-ups, so the limits count deaths since the last clean stop; a pause
+/// stays for Scan. Otherwise count the mark, as [`count_cut_reads`] does. The
+/// record goes either way, so a death of this process is not read as that
+/// stop. All or none.
+///
+/// # Errors
+///
+/// If the store refuses a write.
+pub fn count_last_end(conn: &Connection) -> Result<LastEnd, String> {
+    let refused = |e: rusqlite::Error| format!("reading how the last server ended: {e}");
+    let tx = crate::Nested::open(conn, "count_last_end").map_err(refused)?;
+    let stopped = tx
+        .query_row(
+            "DELETE FROM server_run RETURNING stopped_at IS NOT NULL",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(refused)?
+        .unwrap_or(false);
+    let last = if stopped {
+        tx.execute(
+            "UPDATE root SET scan_reading_at = NULL, scan_cut_reads = 0, scan_take_ups = 0 \
+             WHERE scan_reading_at IS NOT NULL OR scan_cut_reads <> 0 OR scan_take_ups <> 0",
+            [],
+        )
+        .map_err(refused)?;
+        LastEnd::Stopped
+    } else {
+        LastEnd::Cut(count_cut_reads(&tx)?)
+    };
+    tx.commit().map_err(refused)?;
+    Ok(last)
+}
+
+/// Record that this server's startup tick has run (O456): it has counted the
+/// take-ups the last end left ([`count_take_ups`]), so from now on a clean
+/// stop of it may be recorded ([`record_stop`]). Replaces a record an
+/// earlier process left that [`count_last_end`] could not delete, so that
+/// process's stop is not read as this one's.
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn mark_started(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO server_run (id, stopped_at) VALUES (1, NULL)",
+        [],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("recording that the server's startup scans began: {e}"))
+}
+
+/// Record that this server stopped cleanly (O456), so its next start counts
+/// no cut read and no take-up for the stop ([`count_last_end`]) and still
+/// takes up every scan it cut. `Ok(false)`, recording nothing, where no
+/// startup tick of this process was recorded ([`mark_started`]): the
+/// take-ups the last end left are still to count, and the next start counts
+/// them. A refusal records nothing either, and the next start counts the
+/// stop as a death.
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn record_stop(conn: &Connection) -> Result<bool, String> {
+    conn.execute(
+        "UPDATE server_run SET stopped_at = datetime('now') WHERE id = 1",
+        [],
+    )
+    .map(|changed| changed == 1)
+    .map_err(|e| format!("recording that the server stopped: {e}"))
 }
 
 /// Mark each of `roots` held by a scan job of the server, from the moment
@@ -2988,7 +3258,8 @@ pub fn unpause(conn: &Connection, roots: &[Root]) -> Result<(), String> {
 /// in a walk that has recorded nothing too, or, marked by [`mark_queued`],
 /// while it waited for the lock. The startup tick scans a held directory
 /// again whatever its schedule, unless a cancel paused it
-/// ([`crate::schedule::scheduled`]; O314 spec, §7 "Server: a restart mid-job").
+/// ([`crate::schedule::scheduled`]; O314 spec, §7 "Server: a restart mid-job"),
+/// until a start gives it up ([`pause_taken_up`]; O456).
 ///
 /// # Errors
 ///
@@ -3004,7 +3275,9 @@ pub fn mark_held(conn: &Connection, roots: &[Root]) -> Result<(), String> {
 
 /// Clear the [`mark_held`] of each of `dirs`, by id and path, so the next
 /// start does not scan it again: as its job ends however it ends but by a
-/// stop or a panic, and as a cancel of its job is accepted.
+/// stop or a panic, and as a cancel of its job is accepted. Its counts
+/// ([`count_take_ups`], [`count_cut_reads`]) go with it, so a scan cut after
+/// one that ended is counted from none (O456).
 ///
 /// # Errors
 ///
@@ -3013,8 +3286,32 @@ pub fn unmark_held(conn: &Connection, dirs: &[(i64, PathBuf)]) -> Result<(), Str
     update_each(
         conn,
         dirs.iter().map(|(id, path)| (*id, path.as_path())),
-        "UPDATE root SET scan_held_at = NULL WHERE id = ?1 AND path = ?2",
+        "UPDATE root SET scan_held_at = NULL, scan_take_ups = 0, scan_cut_reads = 0 \
+         WHERE id = ?1 AND path = ?2",
         "is no longer held by a scan",
+    )
+}
+
+/// Count one take-up of each of `roots` that is marked held ([`mark_held`]), by id and
+/// path: the startup tick's, of a scan an earlier process cut and did not stop cleanly
+/// (O456). [`unmark_held`] and a recorded clean stop ([`count_last_end`]) clear the
+/// count, so it counts the take-ups since the scan was marked or the server last
+/// stopped cleanly, none of them to its end. A job marks every directory it holds, so a
+/// death counts each: the backstop for one no read names ([`count_cut_reads`]).
+///
+/// A directory that is not held is left as it reads: the startup tick also
+/// takes directories that are not Off, whose scan nothing cut.
+///
+/// # Errors
+///
+/// As [`mark_derived`].
+pub fn count_take_ups(conn: &Connection, roots: &[Root]) -> Result<(), String> {
+    update_each(
+        conn,
+        roots.iter().map(|root| (root.id, root.path.as_path())),
+        "UPDATE root SET scan_take_ups = scan_take_ups + 1 \
+         WHERE id = ?1 AND path = ?2 AND scan_held_at IS NOT NULL",
+        "has been taken up once more",
     )
 }
 

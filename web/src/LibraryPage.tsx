@@ -23,7 +23,9 @@
  * it shows inside them. Scan library reads Cancel while one does, and the
  * directories each job walks say "Scanning…" in the table. Each job's line
  * is its step and count, and names the other libraries it holds. Once none
- * holds the library, a directory a cancel paused says so, and since when.
+ * holds the library, a paused directory says so, and since when: a cancel
+ * paused it, or a start that gave up on a scan that kept ending the server
+ * (O456).
  * Its own press, or a 409, which is proof of a scan in flight, asks the feed
  * at once, and Scan library is held until that answer lands: the button goes
  * from Scan library to Cancel with no free press between.
@@ -919,9 +921,9 @@ export function LibraryPage({
         ? linked
         : undefined
   /**
-   * When a cancel paused the first of the library's directories it paused,
-   * while one is paused: the earliest, since the store writes a time that
-   * sorts as a string.
+   * When a cancel, or a start that gave up on a cut scan (O456), paused the
+   * first of the library's directories it paused, while one is paused: the
+   * earliest, since the store writes a time that sorts as a string.
    */
   const pausedSince = library.dirs
     .flatMap((dir) => (dir.paused_at === null ? [] : [dir.paused_at]))
