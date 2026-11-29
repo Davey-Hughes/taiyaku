@@ -2303,6 +2303,629 @@ fn the_held_mark_leaves_the_dir_that_took_a_removed_ones_id_alone() {
     );
 }
 
+/// Directory `id`'s (held, take-ups) ([`super::count_take_ups`]).
+fn held_and_take_ups(conn: &Connection, id: i64) -> (bool, i64) {
+    conn.query_row(
+        "SELECT scan_held_at IS NOT NULL, scan_take_ups FROM root WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .expect("reading the mark and its count")
+}
+
+/// O456: a take-up is counted on a held directory alone, once per count, and
+/// each directory's count is its own. The startup tick counts its whole batch,
+/// whose directories that are not Off are taken whether a scan was cut or not.
+#[test]
+fn a_take_up_is_counted_on_a_held_directory_alone() {
+    let dir = crate::tests::tempdir("scan-take-ups-held");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok", "failed"]);
+    super::mark_held(&conn, &roots[..1]).expect("marks the first held");
+
+    super::count_take_ups(&conn, &roots).expect("counts");
+    super::count_take_ups(&conn, &roots).expect("counts again");
+
+    assert_eq!(
+        [
+            held_and_take_ups(&conn, roots[0].id),
+            held_and_take_ups(&conn, roots[1].id)
+        ],
+        [(true, 2), (false, 0)],
+        "(held, take-ups) of the held directory and of the one beside it"
+    );
+}
+
+/// O456: clearing the held mark, as a job's end and an accepted cancel do,
+/// clears its count with it, so a scan cut after one that ended starts from
+/// none; a mark set again, as a take-up's own job sets it, keeps the count.
+#[test]
+fn clearing_the_held_mark_clears_its_take_ups_and_marking_it_again_keeps_them() {
+    let dir = crate::tests::tempdir("scan-take-ups-cleared");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok"]);
+    let root = &roots[0];
+    super::mark_held(&conn, &roots).expect("marks it held");
+    super::count_take_ups(&conn, &roots).expect("counts");
+    super::mark_held(&conn, &roots).expect("the take-up's job marks it again");
+    let marked_again = held_and_take_ups(&conn, root.id);
+
+    super::unmark_held(&conn, &[(root.id, root.path.clone())]).expect("clears the mark");
+    let cleared = held_and_take_ups(&conn, root.id);
+    super::mark_held(&conn, &roots).expect("a later scan marks it");
+
+    assert_eq!(
+        (marked_again, cleared, held_and_take_ups(&conn, root.id)),
+        ((true, 1), (false, 0), (true, 0)),
+        "(held, take-ups): marked again by the take-up's job, cleared, marked by a later scan"
+    );
+}
+
+/// O456: the count asks the directory's id and its path, as the mark does: a
+/// stale root counts nothing on the directory that took its id.
+#[test]
+fn counting_a_take_up_leaves_the_dir_that_took_a_removed_ones_id_alone() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (stale, new, _walked, _other) =
+        stale_root_and_the_dir_that_took_its_id(&conn, "stale-take-ups");
+    super::mark_held(&conn, std::slice::from_ref(&new)).expect("marks the new directory");
+
+    super::count_take_ups(&conn, std::slice::from_ref(&stale)).expect("the write runs");
+
+    assert_eq!(held_and_take_ups(&conn, new.id), (true, 0));
+}
+
+/// Set directory `id`'s (held, take-ups, paused) by hand.
+fn set_held_take_ups_paused(conn: &Connection, id: i64, held: bool, take_ups: i64, paused: bool) {
+    conn.execute(
+        "UPDATE root SET scan_held_at = CASE WHEN ?2 THEN '2026-11-10 12:00:00' END, \
+                         scan_take_ups = ?3, \
+                         paused_at = CASE WHEN ?4 THEN '2026-11-10 12:00:00' END \
+         WHERE id = ?1",
+        rusqlite::params![id, held, take_ups, paused],
+    )
+    .expect("sets the mark, the count and the pause");
+}
+
+/// A start that gives a directory up at three of either count.
+const AT_THREE: super::GiveUp = super::GiveUp {
+    cut_reads: 3,
+    take_ups: 3,
+};
+
+/// Whether directory `id` is paused.
+fn is_paused(conn: &Connection, id: i64) -> bool {
+    conn.query_row(
+        "SELECT paused_at IS NOT NULL FROM root WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .expect("reading the pause")
+}
+
+/// O456, the owner's ruling C: a start pauses a held directory whose
+/// take-ups have reached the limit, and answers it with its count; one held
+/// below the limit, one at it that is not held, and one already paused are
+/// left as they read and not answered, so a later start says nothing twice.
+#[test]
+fn pausing_the_taken_up_pauses_each_held_directory_at_the_limit_alone() {
+    let dir = crate::tests::tempdir("scan-pause-taken-up");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(
+        &conn,
+        dir.path(),
+        &["ok", "failed", "interrupted", "cancelled", "refused"],
+    );
+    for (root, (held, take_ups, paused)) in roots.iter().zip([
+        (true, 3, false),
+        (true, 4, false),
+        (true, 2, false),
+        (false, 3, false),
+        (true, 3, true),
+    ]) {
+        set_held_take_ups_paused(&conn, root.id, held, take_ups, paused);
+    }
+
+    let answered = super::pause_taken_up(&conn, AT_THREE, &roots).expect("pauses");
+
+    assert_eq!(
+        answered,
+        [
+            super::TakenUp {
+                id: roots[1].id,
+                path: roots[1].path.clone(),
+                why: super::GaveUp::TakenUp(4)
+            },
+            super::TakenUp {
+                id: roots[0].id,
+                path: roots[0].path.clone(),
+                why: super::GaveUp::TakenUp(3)
+            }
+        ],
+        "the held directories past the limit and at it, by path: failed, then ok"
+    );
+    assert_eq!(
+        roots
+            .iter()
+            .map(|root| is_paused(&conn, root.id))
+            .collect::<Vec<_>>(),
+        [true, true, false, false, true],
+        "paused: at the limit, past it, below it, not held, already paused"
+    );
+    assert_eq!(
+        held_and_take_ups(&conn, roots[0].id),
+        (true, 3),
+        "the pause keeps the mark and the count"
+    );
+}
+
+/// O456: a start pauses only the directories it hands over, by id and path:
+/// one a running scan holds is not handed, and a directory that took a
+/// removed one's id is not paused for it.
+#[test]
+fn pausing_the_taken_up_leaves_a_directory_it_is_not_handed_alone() {
+    let dir = crate::tests::tempdir("scan-pause-taken-up-handed");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok", "failed"]);
+    for root in &roots {
+        set_held_take_ups_paused(&conn, root.id, true, 3, false);
+    }
+    let (stale, new, _walked, _other) =
+        stale_root_and_the_dir_that_took_its_id(&conn, "stale-pause-taken-up");
+    set_held_take_ups_paused(&conn, new.id, true, 3, false);
+
+    let answered =
+        super::pause_taken_up(&conn, AT_THREE, &[roots[0].clone(), stale]).expect("pauses");
+
+    assert_eq!(
+        (
+            answered.iter().map(|dir| dir.id).collect::<Vec<_>>(),
+            [roots[0].id, roots[1].id, new.id].map(|id| is_paused(&conn, id))
+        ),
+        (vec![roots[0].id], [true, false, false]),
+        "(answered, paused: the handed one, the one not handed, the one that took a stale id)"
+    );
+}
+
+/// O456: a press clears the count with the pause, in one write, so a startup
+/// tick that pauses directories at the limit after the press has resumed one
+/// leaves it to the press's scan.
+#[test]
+fn a_press_clears_the_take_ups_so_a_start_pauses_it_no_more() {
+    let dir = crate::tests::tempdir("scan-press-clears-take-ups");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok"]);
+    set_held_take_ups_paused(&conn, roots[0].id, true, 3, true);
+
+    super::unpause(&conn, &roots).expect("the press resumes it");
+    let pressed = held_and_take_ups(&conn, roots[0].id);
+    let paused_after = super::pause_taken_up(&conn, AT_THREE, &roots).expect("pauses");
+
+    assert_eq!(
+        (pressed, paused_after, is_paused(&conn, roots[0].id)),
+        ((true, 0), Vec::new(), false),
+        "((held, take-ups) once pressed, what a start pauses then, whether it is paused)"
+    );
+}
+
+/// The ids of the directories marked reading ([`super::mark_reading`]).
+fn marked_reading(conn: &Connection) -> Vec<i64> {
+    conn.prepare("SELECT id FROM root WHERE scan_reading_at IS NOT NULL ORDER BY id")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the read marks")
+}
+
+/// Directory `id`'s cut reads ([`super::count_cut_reads`]).
+fn cut_reads(conn: &Connection, id: i64) -> i64 {
+    conn.query_row("SELECT scan_cut_reads FROM root WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .expect("reads the cut reads")
+}
+
+/// O456: a read mark names one directory at most: marking another moves it,
+/// in the one write, and marking none clears it, so the mark a start finds
+/// is the last directory the process read.
+#[test]
+fn marking_a_read_moves_the_one_mark_and_marking_none_clears_it() {
+    let dir = crate::tests::tempdir("scan-mark-reading");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok", "failed"]);
+    let (a, b) = (roots[0].id, roots[1].id);
+
+    super::mark_reading(&conn, Some(a)).expect("marks a");
+    let first = marked_reading(&conn);
+    super::mark_reading(&conn, Some(b)).expect("marks b");
+    let moved = marked_reading(&conn);
+    super::mark_reading(&conn, None).expect("marks none");
+
+    assert_eq!(
+        (first, moved, marked_reading(&conn)),
+        (vec![a], vec![b], Vec::new()),
+        "(marked: a, then b, then none)"
+    );
+}
+
+/// O456: a start counts one cut read of the directory it finds marked
+/// reading, clears the mark so a second count adds nothing, and answers it;
+/// a directory not marked keeps its count.
+#[test]
+fn a_start_counts_the_marked_read_once_and_clears_the_mark() {
+    let dir = crate::tests::tempdir("scan-count-cut-reads");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok", "failed"]);
+    let (a, b) = (&roots[0], &roots[1]);
+    super::mark_reading(&conn, Some(b.id)).expect("marks b");
+
+    let counted = super::count_cut_reads(&conn).expect("counts");
+    let again = super::count_cut_reads(&conn).expect("counts again");
+
+    assert_eq!(
+        (counted, again, marked_reading(&conn)),
+        (
+            vec![super::CutRead {
+                id: b.id,
+                path: b.path.clone(),
+                cut_reads: 1
+            }],
+            Vec::new(),
+            Vec::new()
+        ),
+        "(answered, answered again, marked after)"
+    );
+    assert_eq!(
+        [cut_reads(&conn, a.id), cut_reads(&conn, b.id)],
+        [0, 1],
+        "(a's cut reads, b's)"
+    );
+}
+
+/// The answer [`super::count_last_end`] gives for a death while the files of
+/// `root` were read, the `cut_reads`th counted.
+fn cut_once_more(root: &Root, cut_reads: i64) -> super::LastEnd {
+    super::LastEnd::Cut(vec![super::CutRead {
+        id: root.id,
+        path: root.path.clone(),
+        cut_reads,
+    }])
+}
+
+/// A store whose one directory, held by a cut scan taken up once and read
+/// cut once before, is marked read by a server whose startup tick has run
+/// ([`super::mark_started`]): a server stopping or dying in a take-up's read.
+fn a_server_reading_a_held_directory(conn: &Connection, dir: &Path) -> Root {
+    let roots = dirs_reading(conn, dir, &["ok"]);
+    set_held_take_ups_paused(conn, roots[0].id, true, 1, false);
+    conn.execute(
+        "UPDATE root SET scan_cut_reads = 1 WHERE id = ?1",
+        [roots[0].id],
+    )
+    .expect("sets one cut read");
+    super::mark_started(conn).expect("records the startup tick");
+    super::mark_reading(conn, Some(roots[0].id)).expect("marks the read");
+    roots[0].clone()
+}
+
+/// O456, the owner's (c) and reset: a start after a clean stop the server
+/// recorded counts no cut read of the directory it finds marked, clears the
+/// mark and the counts the deaths before left, and leaves the directory held,
+/// so its scan is taken up (Design O314 ruling 9). The record goes with the
+/// read, so the start after a later death counts again, from none.
+#[test]
+fn a_start_after_a_recorded_clean_stop_counts_no_cut_read_and_keeps_the_scan_held() {
+    let dir = crate::tests::tempdir("scan-clean-stop");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = a_server_reading_a_held_directory(&conn, dir.path());
+    let recorded = super::record_stop(&conn).expect("records the stop");
+
+    let last = super::count_last_end(&conn).expect("reads the last end");
+    let after = (
+        cut_reads(&conn, a.id),
+        held_and_take_ups(&conn, a.id),
+        marked_reading(&conn),
+    );
+    super::mark_reading(&conn, Some(a.id)).expect("marks the read again");
+    let next = super::count_last_end(&conn).expect("reads the next end");
+
+    assert_eq!(
+        (recorded, last, after, next),
+        (
+            true,
+            super::LastEnd::Stopped,
+            (0, (true, 0), Vec::new()),
+            cut_once_more(&a, 1)
+        ),
+        "(recorded, the last end, (a's cut reads, (held, take-ups), marked) after it, the end \
+         after a death that follows)"
+    );
+}
+
+/// O456: a server that dies once its startup tick has run leaves the record
+/// of that tick with no stop in it, and the next start counts the read it
+/// was cutting, as it counts one with no record at all.
+#[test]
+fn a_start_after_a_death_once_the_startup_tick_ran_counts_the_cut_read() {
+    let dir = crate::tests::tempdir("scan-death-after-tick");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = a_server_reading_a_held_directory(&conn, dir.path());
+
+    let last = super::count_last_end(&conn).expect("reads the last end");
+
+    assert_eq!(
+        (last, marked_reading(&conn)),
+        (cut_once_more(&a, 2), Vec::new()),
+        "(the last end, marked after it)"
+    );
+}
+
+/// O456, the race a stop leaves: a scan reads on, on its own thread, after
+/// the server has recorded its clean stop and until the process ends, and
+/// may mark another directory then. The start after counts that mark no
+/// more than the one the stop found.
+#[test]
+fn a_read_marked_after_the_stop_was_recorded_counts_no_cut_read() {
+    let dir = crate::tests::tempdir("scan-mark-after-stop");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = a_server_reading_a_held_directory(&conn, dir.path());
+    let b = dirs_reading(&conn, &dir.path().join("b"), &["ok"]).remove(0);
+    super::record_stop(&conn).expect("records the stop");
+    super::mark_reading(&conn, Some(b.id)).expect("the scan reads on, in b");
+
+    let last = super::count_last_end(&conn).expect("reads the last end");
+
+    assert_eq!(
+        (
+            last,
+            cut_reads(&conn, a.id),
+            cut_reads(&conn, b.id),
+            marked_reading(&conn)
+        ),
+        (super::LastEnd::Stopped, 0, 0, Vec::new()),
+        "(the last end, a's cut reads, b's, marked after it)"
+    );
+}
+
+/// O456: a clean stop the store refuses to record leaves the read it cut
+/// counted at the next start, as a death's is: the refusal loses no death.
+#[test]
+fn a_clean_stop_refused_its_record_counts_as_a_death() {
+    let dir = crate::tests::tempdir("scan-stop-refused");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = a_server_reading_a_held_directory(&conn, dir.path());
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_the_stop BEFORE UPDATE ON server_run \
+         BEGIN SELECT RAISE(ABORT, 'the store is full'); END;",
+    )
+    .expect("refuses the record");
+    let refused = super::record_stop(&conn).is_err();
+    conn.execute_batch("DROP TRIGGER refuse_the_stop;")
+        .expect("takes the refusal away");
+
+    let last = super::count_last_end(&conn).expect("reads the last end");
+
+    assert_eq!(
+        (refused, last, held_and_take_ups(&conn, a.id)),
+        (true, cut_once_more(&a, 2), (true, 1)),
+        "(refused, the last end, a's (held, take-ups))"
+    );
+}
+
+/// O456, the owner's reset: only a recorded clean stop clears the counts. A
+/// stop the store refused to record, and one before this server's startup
+/// tick ran, record nothing, so each next start counts on from the counts the
+/// deaths before it left.
+#[test]
+fn a_stop_that_is_not_recorded_clears_no_count() {
+    let dir = crate::tests::tempdir("scan-stop-not-recorded");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = a_server_reading_a_held_directory(&conn, dir.path());
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_the_stop BEFORE UPDATE ON server_run \
+         BEGIN SELECT RAISE(ABORT, 'the store is full'); END;",
+    )
+    .expect("refuses the record");
+    let refused = super::record_stop(&conn).is_err();
+    conn.execute_batch("DROP TRIGGER refuse_the_stop;")
+        .expect("takes the refusal away");
+    let after_the_refusal = (
+        super::count_last_end(&conn).expect("reads the last end"),
+        held_and_take_ups(&conn, a.id),
+    );
+    super::mark_reading(&conn, Some(a.id)).expect("marks the read again");
+
+    let recorded = super::record_stop(&conn).expect("asks to record the stop");
+    let before_the_tick = (
+        super::count_last_end(&conn).expect("reads the next end"),
+        held_and_take_ups(&conn, a.id),
+    );
+
+    assert_eq!(
+        (refused, after_the_refusal, recorded, before_the_tick),
+        (
+            true,
+            (cut_once_more(&a, 2), (true, 1)),
+            false,
+            (cut_once_more(&a, 3), (true, 1))
+        ),
+        "(refused, (the end, a's (held, take-ups)) after the refusal, recorded before the \
+         startup tick, (the end, a's (held, take-ups)) after that stop)"
+    );
+}
+
+/// O456: a server stopped before its startup tick ran has not counted the
+/// take-ups the end before it left, so its stop records nothing and the next
+/// start counts as after a death, the read included.
+#[test]
+fn a_stop_before_the_startup_tick_records_nothing_and_its_read_counts() {
+    let dir = crate::tests::tempdir("scan-stop-before-tick");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = dirs_reading(&conn, dir.path(), &["ok"]).remove(0);
+    super::mark_reading(&conn, Some(a.id)).expect("marks the read");
+
+    let recorded = super::record_stop(&conn).expect("asks to record the stop");
+    let last = super::count_last_end(&conn).expect("reads the last end");
+
+    assert_eq!(
+        (recorded, last),
+        (false, cut_once_more(&a, 1)),
+        "(recorded, the last end)"
+    );
+}
+
+/// O456: a startup tick replaces a stop's record a start could not delete,
+/// so where this server then dies, the next start reads a death, not the
+/// earlier server's stop.
+#[test]
+fn a_startup_tick_replaces_an_earlier_server_s_stop_its_start_left() {
+    let dir = crate::tests::tempdir("scan-tick-replaces-stop");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = a_server_reading_a_held_directory(&conn, dir.path());
+    super::record_stop(&conn).expect("records the earlier server's stop");
+
+    super::mark_started(&conn).expect("records this server's startup tick");
+    let last = super::count_last_end(&conn).expect("reads the last end");
+
+    assert_eq!(last, cut_once_more(&a, 2), "the last end is a death");
+}
+
+/// O456: the end of a scan that holds a directory clears its cut reads with
+/// the held mark, as a press does with the pause, so a death after either is
+/// counted from none.
+#[test]
+fn a_scan_s_end_and_a_press_clear_the_cut_reads() {
+    let dir = crate::tests::tempdir("scan-cut-reads-cleared");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok"]);
+    let root = &roots[0];
+    let set_two = || {
+        conn.execute(
+            "UPDATE root SET scan_cut_reads = 2 WHERE id = ?1",
+            [root.id],
+        )
+        .expect("sets two cut reads");
+    };
+    super::mark_held(&conn, &roots).expect("marks it held");
+    set_two();
+
+    super::unmark_held(&conn, &[(root.id, root.path.clone())]).expect("the scan ends");
+    let ended = cut_reads(&conn, root.id);
+    set_two();
+    super::unpause(&conn, &roots).expect("Scan is pressed");
+
+    assert_eq!(
+        (ended, cut_reads(&conn, root.id)),
+        (0, 0),
+        "(cut reads once the scan ended, once Scan was pressed)"
+    );
+}
+
+/// O456: a job's end clears its read mark and the cut reads of each
+/// directory it read, and leaves the count of one it did not read, and a
+/// mark on one, which is another job's.
+#[test]
+fn ending_a_job_s_reads_clears_the_mark_and_the_cut_reads_of_each_it_read() {
+    let dir = crate::tests::tempdir("scan-end-reads");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(&conn, dir.path(), &["ok", "failed", "cancelled"]);
+    let (a, b, c) = (roots[0].id, roots[1].id, roots[2].id);
+    conn.execute("UPDATE root SET scan_cut_reads = 2", [])
+        .expect("sets two cut reads of each");
+    super::mark_reading(&conn, Some(b)).expect("marks b");
+
+    super::end_reads(&conn, &[a, b]).expect("the job ends");
+    let ended = marked_reading(&conn);
+    super::mark_reading(&conn, Some(c)).expect("another job marks c");
+    super::end_reads(&conn, &[a]).expect("a job that read a alone ends");
+
+    assert_eq!(
+        (
+            ended,
+            marked_reading(&conn),
+            [
+                cut_reads(&conn, a),
+                cut_reads(&conn, b),
+                cut_reads(&conn, c)
+            ]
+        ),
+        (Vec::new(), vec![c], [0, 0, 2]),
+        "(marked after the first end, after the second, (a, b, c)'s cut reads)"
+    );
+}
+
+/// O456: a start pauses a directory whose cut reads reached the limit, held
+/// or not, and names that reason first; one held whose take-ups alone reached
+/// theirs is paused as the backstop; one a cut read short is left, as is one
+/// already paused.
+#[test]
+fn pausing_the_taken_up_pauses_a_directory_at_the_cut_read_limit_held_or_not() {
+    let dir = crate::tests::tempdir("scan-pause-cut-reads");
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = dirs_reading(
+        &conn,
+        dir.path(),
+        &["cancelled", "failed", "interrupted", "ok", "refused"],
+    );
+    for (root, (held, take_ups, cut_reads, paused)) in roots.iter().zip([
+        (false, 0, 3, false),
+        (true, 5, 3, false),
+        (true, 5, 0, false),
+        (false, 0, 2, false),
+        (false, 0, 3, true),
+    ]) {
+        set_held_take_ups_paused(&conn, root.id, held, take_ups, paused);
+        conn.execute(
+            "UPDATE root SET scan_cut_reads = ?2 WHERE id = ?1",
+            rusqlite::params![root.id, cut_reads],
+        )
+        .expect("sets its cut reads");
+    }
+    let limits = super::GiveUp {
+        cut_reads: 3,
+        take_ups: 5,
+    };
+
+    let answered = super::pause_taken_up(&conn, limits, &roots).expect("pauses");
+
+    assert_eq!(
+        answered
+            .iter()
+            .map(|dir| (dir.id, dir.why))
+            .collect::<Vec<_>>(),
+        [
+            (roots[0].id, super::GaveUp::CutReads(3)),
+            (roots[1].id, super::GaveUp::CutReads(3)),
+            (roots[2].id, super::GaveUp::TakenUp(5)),
+        ],
+        "by path: not held at the read limit, held at both limits, held at the take-up one"
+    );
+    assert_eq!(
+        roots
+            .iter()
+            .map(|root| is_paused(&conn, root.id))
+            .collect::<Vec<_>>(),
+        [true, true, true, false, true],
+        "paused, and the one a read short is not"
+    );
+}
+
 /// Directories under `dir`, one per status, each added and set to it.
 fn dirs_reading(conn: &Connection, dir: &Path, statuses: &[&str]) -> Vec<Root> {
     statuses

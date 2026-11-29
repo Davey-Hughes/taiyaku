@@ -344,13 +344,26 @@ fn is_busy(e: &rusqlite::Error) -> bool {
 /// timeout goes back to `BUSY_TIMEOUT`, which every connection this crate
 /// hands out carries, however `write` ends.
 pub fn without_waiting<T>(conn: &Connection, write: impl FnOnce(&Connection) -> T) -> Option<T> {
-    conn.busy_timeout(Duration::ZERO).ok()?;
+    waiting_at_most(conn, Duration::ZERO, write)
+}
+
+/// Run `write` once on `conn`, refused after `wait` rather than after the
+/// busy timeout where another connection holds the store's write lock: for a
+/// write with a deadline of its own, such as a stopping server's inside the
+/// container runtime's stop timeout. As [`without_waiting`], which waits for
+/// nothing.
+pub fn waiting_at_most<T>(
+    conn: &Connection,
+    wait: Duration,
+    write: impl FnOnce(&Connection) -> T,
+) -> Option<T> {
+    conn.busy_timeout(wait).ok()?;
     let _restore = RestoresTheWait(conn);
     Some(write(conn))
 }
 
 /// Gives a connection back [`BUSY_TIMEOUT`] when dropped, for
-/// [`without_waiting`].
+/// [`waiting_at_most`].
 struct RestoresTheWait<'a>(&'a Connection);
 
 impl Drop for RestoresTheWait<'_> {

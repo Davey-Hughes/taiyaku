@@ -729,6 +729,224 @@ async fn serve_marks_a_scan_cut_during_its_derive_interrupted_before_it_listens(
     );
 }
 
+/// O456: `serve` counts the read mark an earlier process left as one more
+/// cut read of that directory, and clears the mark, by the time it answers; a
+/// directory with no mark keeps its count. The CLI's
+/// `serve_counts_a_read_its_last_end_cut_and_pauses_that_directory_alone_at_the_limit`
+/// holds that the count comes before the bind.
+///
+/// The registry is fixed, so this `serve` starts no scan of its own and no
+/// tick pauses anything. `multi_thread` and the poll are
+/// `serve_binds_the_address_and_answers_on_it`'s, for its reasons.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_counts_a_read_an_earlier_process_cut_and_clears_its_mark() {
+    let tmp = crate::test_support::Fixture::new("serve-cut-reads");
+    let works = vec![crate::test_support::work(&tmp)];
+    let library = crate::test_support::library();
+    let (cut, unread) = {
+        let conn = library.conn();
+        let add = |name: &str| {
+            let dir = tmp.join(name);
+            std::fs::create_dir_all(&dir).expect("makes the directory");
+            let root = taiyaku_library::scan::add_root(&conn, &dir).expect("adds the directory");
+            conn.execute(
+                "UPDATE root SET scan_cut_reads = 1 WHERE id = ?1",
+                [root.id],
+            )
+            .expect("sets one cut read");
+            root.id
+        };
+        let (cut, unread) = (add("cut"), add("unread"));
+        taiyaku_library::scan::mark_reading(&conn, Some(cut)).expect("marks cut as read");
+        (cut, unread)
+    };
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cache = tmp.join("cache");
+
+    let serving = tokio::spawn({
+        let addr = addr.clone();
+        let library = std::sync::Arc::clone(&library);
+        async move {
+            crate::serve(
+                library,
+                crate::Works::fixed(works),
+                crate::ServeOptions {
+                    addr,
+                    cache: Some(cache),
+                    ..crate::ServeOptions::default()
+                },
+            )
+            .await
+        }
+    });
+
+    let url = format!("http://{addr}/api/works");
+    let answered = first_answer(&serving, |left| {
+        ureq::get(&url)
+            .header(
+                "authorization",
+                crate::test_support::fixture_authorization(),
+            )
+            .config()
+            .timeout_global(Some(left))
+            .build()
+            .call()
+    })
+    .await
+    .is_some();
+    serving.abort();
+    assert!(answered, "serve must bind the address and answer on it");
+
+    let conn = library.conn();
+    let read = |id: i64| -> (i64, bool) {
+        conn.query_row(
+            "SELECT scan_cut_reads, scan_reading_at IS NOT NULL FROM root WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("reads the count and the mark")
+    };
+    assert_eq!(
+        (read(cut), read(unread)),
+        ((2, false), (1, false)),
+        "(cut's cut reads and whether it is marked, unread's)"
+    );
+}
+
+/// O456, the owner's (c) and reset: `serve` counts no read mark a clean stop
+/// of the server before it left ([`taiyaku_library::scan::record_stop`]) and
+/// clears the mark and the cut read a death left, by the time it answers, and
+/// deletes the record, so a death of its own is counted at the next start.
+/// The twin of [`serve_counts_a_read_an_earlier_process_cut_and_clears_its_mark`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_counts_no_read_a_recorded_clean_stop_cut_and_clears_its_mark() {
+    let tmp = crate::test_support::Fixture::new("serve-stopped-reads");
+    let works = vec![crate::test_support::work(&tmp)];
+    let library = crate::test_support::library();
+    let cut = {
+        let conn = library.conn();
+        let dir = tmp.join("cut");
+        std::fs::create_dir_all(&dir).expect("makes the directory");
+        let root = taiyaku_library::scan::add_root(&conn, &dir).expect("adds the directory");
+        conn.execute(
+            "UPDATE root SET scan_cut_reads = 1 WHERE id = ?1",
+            [root.id],
+        )
+        .expect("sets one cut read");
+        taiyaku_library::scan::mark_started(&conn).expect("the last server's tick ran");
+        taiyaku_library::scan::mark_reading(&conn, Some(root.id)).expect("marks cut as read");
+        assert!(
+            taiyaku_library::scan::record_stop(&conn).expect("records the stop"),
+            "the fixture: the stop is recorded"
+        );
+        root.id
+    };
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cache = tmp.join("cache");
+
+    let serving = tokio::spawn({
+        let addr = addr.clone();
+        let library = std::sync::Arc::clone(&library);
+        async move {
+            crate::serve(
+                library,
+                crate::Works::fixed(works),
+                crate::ServeOptions {
+                    addr,
+                    cache: Some(cache),
+                    ..crate::ServeOptions::default()
+                },
+            )
+            .await
+        }
+    });
+
+    let url = format!("http://{addr}/api/works");
+    let answered = first_answer(&serving, |left| {
+        ureq::get(&url)
+            .header(
+                "authorization",
+                crate::test_support::fixture_authorization(),
+            )
+            .config()
+            .timeout_global(Some(left))
+            .build()
+            .call()
+    })
+    .await
+    .is_some();
+    serving.abort();
+    assert!(answered, "serve must bind the address and answer on it");
+
+    let conn = library.conn();
+    let read: (i64, bool) = conn
+        .query_row(
+            "SELECT scan_cut_reads, scan_reading_at IS NOT NULL FROM root WHERE id = ?1",
+            [cut],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("reads the count and the mark");
+    let records: i64 = conn
+        .query_row("SELECT COUNT(*) FROM server_run", [], |r| r.get(0))
+        .expect("reads the record");
+    assert_eq!(
+        (read, records),
+        ((0, false), 0),
+        "((cut's cut reads, whether it is marked), records of a server's run left)"
+    );
+}
+
+/// O456: a stopping server whose store another connection holds the write
+/// lock of gives up its record of the clean stop within
+/// [`crate::RECORD_STOP_WAIT`], not the store's longer busy timeout, so the
+/// stop stays inside `docker stop`'s ten seconds; and the next start counts
+/// that stop as a death, the read it cut included.
+#[test]
+fn a_stop_whose_record_the_store_s_lock_refuses_gives_up_in_time_and_counts_as_a_death() {
+    let tmp = crate::test_support::Fixture::new("serve-stop-refused");
+    let store = tmp.join("library.db");
+    let library = taiyaku_library::Library::open(&store).expect("opens the store");
+    let cut = {
+        let conn = library.conn();
+        let dir = tmp.join("cut");
+        std::fs::create_dir_all(&dir).expect("makes the directory");
+        let root = taiyaku_library::scan::add_root(&conn, &dir).expect("adds the directory");
+        taiyaku_library::scan::mark_started(&conn).expect("the server's tick ran");
+        taiyaku_library::scan::mark_reading(&conn, Some(root.id)).expect("marks cut as read");
+        root
+    };
+    let holder = rusqlite::Connection::open(&store).expect("opens a second connection");
+    holder
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("holds the write lock");
+
+    let began = std::time::Instant::now();
+    crate::record_stop(&library);
+    let waited = began.elapsed();
+    holder.execute_batch("ROLLBACK;").expect("lets the lock go");
+    let last = taiyaku_library::scan::count_last_end(&library.conn()).expect("reads the last end");
+
+    assert!(
+        waited < std::time::Duration::from_secs(4),
+        "the record waited {waited:?}, as long as the store's busy timeout"
+    );
+    assert_eq!(
+        last,
+        taiyaku_library::scan::LastEnd::Cut(vec![taiyaku_library::scan::CutRead {
+            id: cut.id,
+            path: cut.path.clone(),
+            cut_reads: 1
+        }]),
+        "the last end is a death"
+    );
+}
+
 /// Spec §4: a live `serve` scans every directory that is not Off once it
 /// listens, with no press and before any is due.
 ///

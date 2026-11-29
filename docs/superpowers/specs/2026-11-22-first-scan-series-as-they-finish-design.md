@@ -560,6 +560,24 @@ the job's step line until the job ends, as it keeps `cancelled` or
 ruling of 2026-11-24 (O455, the scan words' PR): the page reads
 `scanning…` as its last scan while the job runs, as the tables draw
 Scanning.*
+*Note, 2026-11-28: "a cut is taken up once" holds for a take-up that
+ends. One that the process dies in clears nothing, so every start took it
+up again (O456). By the owner's rulings of 2026-11-28, a scan job marks the
+directory whose files it reads (`root.scan_reading_at`, migration 033), in
+its walk and in its derive's hashing and sizing. The server's start counts
+the mark as a cut read of that directory, and at `schedule::CUT_READS`,
+three, it pauses that directory alone, held or not, as a cancel
+does (`scan::pause_taken_up`), and says so on stderr; the schedule leaves
+it out and the derive leaves its files alone until Scan is pressed. The
+startup tick also counts each take-up of a held directory
+(`root.scan_take_ups`), and at `schedule::TAKE_UPS`, five, pauses every
+directory the dying job held, for an end no mark names. A job's end clears
+the cut reads of what it read; it, an accepted cancel and a press clear the
+take-ups. A clean stop of the server, a deploy's, is recorded once its
+runtime has shut down (`server_run`, migration 033), and the next start
+counts no cut read and no take-up for it, resets both counts but no pause,
+and still takes the cut scan up; a death, or a stop the store refuses to
+record, counts and resets nothing.*
 
 ### Server: the paused freeze (O320)
 

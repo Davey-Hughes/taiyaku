@@ -20,6 +20,32 @@ use crate::scan;
 /// shorter one already in the store is read as this.
 pub const MIN_INTERVAL_SECS: i64 = 300;
 
+/// How many starts find the server's last process ended while its scan read
+/// a directory's files ([`scan::count_cut_reads`]) before the start pauses
+/// that directory alone, for a pressed Scan (O456).
+///
+/// **More than one**, so one end that is not a recorded clean stop, a
+/// one-off kill for memory or a stop whose record the store refused
+/// ([`scan::record_stop`]), does not leave the directory waiting for Scan
+/// (Design O314 §5, ruling 9); **few**, since a file that kills the process
+/// each time it is read costs one restart per read.
+pub const CUT_READS: i64 = 3;
+
+/// How many times a start takes up a scan an earlier process cut,
+/// counted by [`scan::count_take_ups`], before it pauses every directory the
+/// scan held, for a pressed Scan (O456): the backstop for an end no read
+/// names, such as one in the derive's writes or a kill for memory. More than
+/// [`CUT_READS`], so a death a read names pauses that directory first.
+pub const TAKE_UPS: i64 = 5;
+
+/// When a start gives a directory's scan up ([`scan::pause_taken_up`]).
+pub const GIVE_UP: scan::GiveUp = scan::GiveUp {
+    cut_reads: CUT_READS,
+    take_ups: TAKE_UPS,
+};
+
+const _: () = assert!(CUT_READS > 1 && TAKE_UPS > CUT_READS);
+
 /// The interval a directory is scanned at, in seconds, from its stored
 /// `scan_interval_secs`; `None` for Off.
 ///
@@ -63,8 +89,8 @@ pub struct Scheduled {
 /// nested in it. One is due where it is not Off and [`next_scan_at`] is `None`
 /// or is at or before `now`.
 ///
-/// **A paused directory is left out** however due or held: a cancelled job
-/// paused it, and only a pressed scan resumes it ([`scan::pause`]).
+/// **A paused directory is left out** however due or held: a cancel or a start
+/// ([`scan::pause_taken_up`]) paused it, and only Scan resumes it ([`scan::unpause`]).
 ///
 /// **Compared as text**: `now` ([`now`]) and `next_scan_at` share one
 /// fixed-width `datetime()` shape, so text order is time order.
@@ -80,26 +106,45 @@ pub fn scheduled(conn: &Connection, now: &str) -> Result<Vec<Scheduled>, String>
     let roots = scan::roots(conn)?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, last_scan_at, paused_at IS NOT NULL, scan_held_at IS NOT NULL FROM root",
+            "SELECT id, last_scan_at, paused_at IS NOT NULL, \
+                    scan_held_at IS NOT NULL, scan_take_ups, scan_cut_reads FROM root",
         )
         .map_err(|e| format!("reading when each directory was last scanned: {e}"))?;
-    let last: HashMap<i64, (Option<String>, bool, bool)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))
+    let last: HashMap<i64, (Option<String>, bool, bool, i64, i64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+            ))
+        })
         .map_err(|e| format!("reading when each directory was last scanned: {e}"))?
         .collect::<Result<_, _>>()
         .map_err(|e| format!("reading when each directory was last scanned: {e}"))?;
-    let paused = |root: &scan::Root| last.get(&root.id).is_some_and(|(_, paused, _)| *paused);
-    let held = |root: &scan::Root| last.get(&root.id).is_some_and(|(_, _, held)| *held);
+    let paused = |root: &scan::Root| last.get(&root.id).is_some_and(|(_, paused, ..)| *paused);
+    let held = |root: &scan::Root| last.get(&root.id).is_some_and(|(_, _, held, ..)| *held);
+    let given_up = |root: &scan::Root| {
+        last.get(&root.id)
+            .is_some_and(|(_, _, held, take_ups, cut_reads)| {
+                *cut_reads >= CUT_READS || (*held && *take_ups >= TAKE_UPS)
+            })
+    };
     // A held directory is listed whatever its schedule: at the server's start
     // its mark is a scan a stop cut ([`scan::mark_held`]), which the startup
     // tick takes up, as it takes every directory listed (Design O314 §5, ruling
     // 9). Never due by it, so no later tick takes a held Off directory, while
-    // its own job holds it or after a panic left the mark.
+    // its own job holds it or after a panic left the mark. One at a limit
+    // ([`GIVE_UP`]) is left out, as the start pauses it
+    // ([`scan::pause_taken_up`]); one whose pause was refused is not frozen,
+    // so another job's derive may still read its files.
     let mut listed: Vec<Scheduled> = roots
         .into_iter()
-        .filter(|root| (every(root.scan_interval_secs).is_some() || held(root)) && !paused(root))
+        .filter(|root| {
+            (every(root.scan_interval_secs).is_some() || held(root))
+                && !paused(root)
+                && !given_up(root)
+        })
         .map(|root| {
-            let last_scan_at = last.get(&root.id).and_then(|(at, _, _)| at.as_deref());
+            let last_scan_at = last.get(&root.id).and_then(|(at, ..)| at.as_deref());
             // `next_scan_at` is `None` for Off as for a directory never
             // scanned, and only the second is due.
             let due = every(root.scan_interval_secs).is_some()

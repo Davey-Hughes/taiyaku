@@ -10,8 +10,9 @@
  * from Scan directory to Cancel with no free press between. When the job
  * leaves the feed, or the answer its press asked for holds none, since the
  * scan ended before any poll saw it, the directory's status is read once for
- * that scan's report. While no job holds it, a directory a cancel paused says
- * so, and since when.
+ * that scan's report. While no job holds it, a paused directory says so, and
+ * since when: a cancel paused it, or a start that gave up on a scan that kept
+ * ending the server (O456).
  *
  * **A field is patched on blur, and only the field the admin actually
  * edited** — an absent key means "leave this column alone" to
