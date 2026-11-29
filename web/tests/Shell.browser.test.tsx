@@ -231,6 +231,45 @@ function need<T extends Element = HTMLElement>(
 }
 
 /**
+ * Where an element's first run of text draws ink, top and bottom, and its
+ * last line's baseline, in the page. A line's range box is the font's ascent
+ * and descent, so a baseline is the ascent below its top. The canvas
+ * measures the whole run at once, so a wrapped run's top and bottom are its
+ * tallest and deepest glyphs, set on its first line and its last.
+ */
+function inkOf(element: Element): {
+  top: number
+  bottom: number
+  baseline: number
+} {
+  const text = [...element.childNodes].find(
+    (node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim(),
+  )
+  if (!text) throw new Error('no text to measure')
+  const range = document.createRange()
+  range.selectNodeContents(text)
+  // One box per line: the ink starts on the first and ends on the last.
+  const lines = [...range.getClientRects()]
+  const first = lines[0]
+  const last = lines.at(-1)
+  if (!first || !last) throw new Error('no line to measure')
+  const style = getComputedStyle(element)
+  const pen = document.createElement('canvas').getContext('2d')
+  if (!pen) throw new Error('no canvas')
+  pen.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+  const metrics = pen.measureText(text.textContent ?? '')
+  const baseline = last.top + metrics.fontBoundingBoxAscent
+  return {
+    top:
+      first.top +
+      metrics.fontBoundingBoxAscent -
+      metrics.actualBoundingBoxAscent,
+    bottom: baseline + metrics.actualBoundingBoxDescent,
+    baseline,
+  }
+}
+
+/**
  * How far the page itself scrolls sideways: zero is the spec's promise.
  * Read by scrolling it to its far edge and back, not as `scrollWidth` less
  * `clientWidth`: where the root keeps a scrollbar's gutter (the series
@@ -452,6 +491,33 @@ describe('the library home at 390 px', () => {
       ),
     ).toBeLessThan(1)
   })
+
+  // Measured to the word's ink, not its box: the line box holds more room
+  // above the capitals than below the baseline, so equal boxes would not
+  // look equal. A coarse pointer makes the heading row taller than the
+  // field, which moves the word against the field's edge.
+  it.each(['fine', 'coarse'] as const)(
+    'sets the Continue heading as far below the search field as above the covers, with a %s pointer',
+    async (pointer) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: CONTINUING,
+        added: [],
+        read: [],
+      })
+      const host = await at('/', 390)
+      await document.fonts.ready
+      const ink = inkOf(need(host, '.continue h2'))
+      const field = need(host, '.page-head .search-box input')
+      const above = ink.top - field.getBoundingClientRect().bottom
+      // The cover's hairline is a 1px shadow outside its box.
+      const cover = need(host, '.continue ul img, .continue ul .cover-missing')
+      const below = cover.getBoundingClientRect().top - 1 - ink.bottom
+      // Chromium gives the canvas's metrics in whole pixels, so a reading can
+      // be a pixel out; the half pixel past that is unevenness no one sees.
+      expect(Math.abs(above - below)).toBeLessThanOrEqual(1.5)
+    },
+  )
 })
 
 describe('the series page and search at 390 px', () => {
@@ -470,6 +536,45 @@ describe('the series page and search at 390 px', () => {
     expect(host.querySelector('.edition-selector select')).not.toBeNull()
     expect(sideways()).toBe(0)
   })
+
+  // From baseline to ink top: a descender in the back word or the title
+  // would otherwise decide the spacing. A finger's back button is 8px taller
+  // than a mouse's (`library.css`), half of it under the word; the title
+  // stays out of that target rather than make up for it.
+  it.each(['fine', 'coarse'] as const)(
+    'sets the title no further below the back button than the edition row is below the title, View centred on it, with a %s pointer',
+    async (pointer) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      const host = await at('/series/7', 390)
+      await document.fonts.ready
+      const back = inkOf(need(host, 'main .page-back'))
+      const heading = need(host, '.page-head h1')
+      const title = inkOf(heading)
+      const row = need(host, '.edition-selector').getBoundingClientRect()
+      const above = title.top - back.baseline
+      const below = row.top - title.baseline
+      expect(above).toBeLessThanOrEqual(below + (pointer === 'coarse' ? 4 : 0))
+      // Nothing between the back button and the title's line but View's
+      // centring. The browser's own h1 margins would stand there, and they
+      // widen the gap below the title as much as the one above, so the
+      // comparison above cannot see them.
+      const view = need(host, '.page-head .view-button')
+      const line = heading.getBoundingClientRect()
+      expect(
+        line.top - need(host, 'main .page-back').getBoundingClientRect().bottom,
+      ).toBeLessThanOrEqual(
+        Math.max(0, (view.getBoundingClientRect().height - line.height) / 2) +
+          0.5,
+      )
+      const middle = (box: DOMRect) => (box.top + box.bottom) / 2
+      expect(
+        Math.abs(
+          middle(view.getBoundingClientRect()) -
+            middle(heading.getBoundingClientRect()),
+        ),
+      ).toBeLessThan(1)
+    },
+  )
 
   it('lays the series table out without sideways scroll, the table scrolling in its box', async () => {
     localStorage.setItem(
