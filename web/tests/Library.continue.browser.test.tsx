@@ -1778,11 +1778,11 @@ describe('the Continue heading and the line under the row (O288 items 1, 4)', ()
     [956, 440, 'fine'],
     [956, 440, 'coarse'],
   ] as const)(
-    'leaves the heading as it was in the phone layout at %ix%i (%s pointer)',
+    'gives the heading the phone layout’s own margin, not the level rule’s, at %ix%i (%s pointer)',
     async (width, height, pointer) => {
       if (pointer === 'coarse') onTestFinished(coarseRulesOn())
       const { host } = await drawn({ width, height, size: 144, entries: 6 })
-      expect(getComputedStyle(need(host, '.continue h2')).marginTop).toBe('0px')
+      expect(getComputedStyle(need(host, '.continue h2')).marginTop).toBe('8px')
     },
   )
 
