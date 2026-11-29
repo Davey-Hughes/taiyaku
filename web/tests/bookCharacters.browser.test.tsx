@@ -2,6 +2,7 @@ import { act } from 'react'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import type { CharacterCard } from '../src/book'
+import { readingArea } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
 import { deferred, flush, settleUntil } from './support/async'
@@ -417,22 +418,6 @@ function shownInPanel(box: DOMRect) {
     box.left >= panel.left - 0.5 &&
     box.right <= panel.right + 0.5
   )
-}
-
-/**
- * The reading area whose thirds a tap on a paged text is read by:
- * `.book-area`, less the room kept beside the text for a docked panel as
- * its margin.
- */
-function readingAreaOf(text: HTMLElement) {
-  const box = (
-    text.closest('.book-area') as HTMLElement
-  ).getBoundingClientRect()
-  const style = getComputedStyle(text)
-  return {
-    left: box.left + Number.parseFloat(style.marginLeft),
-    right: box.right - Number.parseFloat(style.marginRight),
-  }
 }
 
 /**
@@ -853,12 +838,13 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
           box.right < screen.left + screen.width * 0.6 &&
           box.top > screen.top &&
           box.bottom < screen.bottom,
-      ) as DOMRect
+      )
+      if (!name) throw new Error('no name in the middle third')
       await press(pointer, [name.left + 8, name.top + name.height / 2])
       await cardsDrawn()
       expect(asked).toHaveLength(1)
       // Read with the panel docked, which narrows the area and moves the text.
-      const area = readingAreaOf(text)
+      const area = readingArea(text)
       const third = (area.right - area.left) / 3
       const page = text.getBoundingClientRect()
       const panel = (panelEl() as HTMLElement).getBoundingClientRect()
@@ -875,8 +861,8 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
             box.bottom <= page.bottom &&
             !meets(box, panel),
         )
-      expect(mark).toBeDefined()
-      const at = middle(mark as DOMRect)
+      if (!mark) throw new Error(`no marked name in the ${side} third`)
+      const at = middle(mark)
       expect(text.contains(document.elementFromPoint(...at))).toBe(true)
       const place = scrolledTo(text)
       expect(place[0]).toBeGreaterThan(0)
@@ -1007,7 +993,8 @@ describe('the marks under an open look-up', () => {
           box.right < screen.left + screen.width * 0.6 &&
           box.top > screen.top &&
           box.bottom < screen.bottom,
-      ) as DOMRect
+      )
+    if (!name) throw new Error('no name in the middle third')
     await press('mouse', [name.left + 8, name.top + name.height / 2])
     await cardsDrawn()
     const first = shown()
