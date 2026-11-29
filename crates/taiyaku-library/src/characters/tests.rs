@@ -574,15 +574,15 @@ fn a_stutter_is_looked_for_in_the_tapped_word_alone_and_after_its_start() {
     let whole = ask(&library, &book, c4, "Ned-Reed put out the lamp.");
     assert_eq!(
         (shown(&whole), marked(&whole)),
-        (vec!["Ned Reed"], (0, Some(8))),
-        "the word's start names one Reed, and past its hyphen it would name both"
+        (vec!["Ned Reed"], (0, Some(3))),
+        "the word's start names one Reed, and Ned Reed is written with a space, so the hyphen ends the name and the mark covers Ned alone"
     );
 
     let earliest = ask(&library, &book, c4, "Er-Ned-Reed put out the lamp.");
     assert_eq!(
         (shown(&earliest), marked(&earliest)),
-        (vec!["Ned Reed"], (3, Some(8))),
-        "past the first hyphen names one Reed, and past the second it would name both"
+        (vec!["Ned Reed"], (3, Some(3))),
+        "past the first hyphen names one Reed, and Ned Reed is written with a space, so the second hyphen ends the name and the mark covers Ned alone"
     );
 
     let next_word = ask(&library, &book, c4, "So Ne-Ned put out the lamp.");
@@ -704,24 +704,32 @@ fn of_two_names_that_reach_the_tap_the_one_that_starts_earlier_answers() {
     assert_eq!(marked(&earlier), (-10, Some(16)));
 }
 
-/// KNOWN WRONG, held as it is: a name is read on from a word of `before`
-/// across a sentence's end or a closing quotation mark, since haiyaku parts
-/// words at every character that is not a letter or a digit and so reads
-/// "Ira. Dunn" as the name Ira Dunn. With nothing before it, the same tap
-/// lists everyone of that surname. A match
-/// that stops at punctuation would be haiyaku's to add (`docs/notes.md`,
-/// "Seen at the prototype and by the tests").
+/// Between two words of a name the text may hold nothing but white space and
+/// the marks the name itself holds there. "Ira Dunn" holds a space alone, so a
+/// full stop, a comma or a closing quotation mark after "Ira" ends the name,
+/// and the tap on "Dunn" answers as with nothing before it: Mr. Dunn, Ira Dunn
+/// and Hal Dunn, every Dunn known by chapter 2, marked from the tap. Read on
+/// across the mark, it would name Ira Dunn alone. "Mr. Dunn" holds its full
+/// stop and is read across one
+/// (`a_tap_on_the_surname_after_a_title_names_the_one_so_titled`).
 #[test]
-fn known_wrong_a_name_is_read_across_a_sentence_end_or_a_closing_quote() {
+fn a_name_is_not_read_across_a_mark_it_does_not_hold() {
     let library = shelf();
     let (book, c2) = (ferry_house(), "OEBPS/c2.xhtml");
-    let past_a_stop = ask_after(&library, &book, c2, "He rowed to Ira. ", "Dunn was gone.");
-    assert_eq!(shown(&past_a_stop), ["Ira Dunn"]);
-    assert_eq!(marked(&past_a_stop), (-5, Some(9)));
-
-    let past_a_quote = ask_after(&library, &book, c2, "\u{201c}Ira,\u{201d} ", "Dunn said.");
-    assert_eq!(shown(&past_a_quote), ["Ira Dunn"]);
-    assert_eq!(marked(&past_a_quote), (-6, Some(10)));
+    for (before, text) in [
+        ("He rowed to Ira. ", "Dunn was gone."),
+        ("\u{201c}Ira,\u{201d} ", "Dunn said."),
+        ("\u{201c}Ira\u{201d} ", "Dunn said."),
+        ("Ira, ", "Dunn rowed on."),
+    ] {
+        let after = ask_after(&library, &book, c2, before, text);
+        assert_eq!(
+            (shown(&after), marked(&after)),
+            (vec!["Mr. Dunn", "Ira Dunn", "Hal Dunn"], (0, Some(4))),
+            "after {before:?}"
+        );
+        assert_eq!(after, ask(&library, &book, c2, text), "after {before:?}");
+    }
 }
 
 #[test]
