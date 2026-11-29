@@ -33759,7 +33759,16 @@ for each mention is haiyaku API work (O543).
   every Dunn is listed (taiyaku-library's
   `known_wrong_a_name_is_read_across_a_sentence_end_or_a_closing_quote` holds
   it as it is), and a match that stops at punctuation would be haiyaku's to
-  add.
+  add. *O653 has since closed: haiyaku 0.2.1 stops the look-up at a mark the
+  name does not hold between its words, so a tap on Dunn after "Ira. ",
+  "“Ira,” ", "“Ira” " or "Ira, " lists Mr. Dunn, Ira Dunn and Hal Dunn, as
+  with nothing before it, and
+  `a_name_is_not_read_across_a_mark_it_does_not_hold` holds those four cases
+  in place of the test named above; under 0.2.0 the bare quote's named Ira
+  Dunn alone. Under 0.2.1 a hyphenated "Ned-Reed" marks
+  the given name only, and whether a hyphen or a middle dot may stand for the
+  space a name holds is haiyaku's own O34, in haiyaku's repository. See "O653:
+  haiyaku 0.2.1 stops a name at a mark it does not hold (2026-11-29)".*
 - One tap in Firefox drew no card on a first try at the prototype and did not
   recur. By a reading of the code, not a probe, nothing in its path is
   Firefox's own, and the likeliest cause is this branch's: a characters answer
@@ -34605,3 +34614,38 @@ test module, kept with the logs under
   the next line, so the file ends without one,
   `entries_written_to_disk_are_valid_json_lines_with_the_expected_keys`
   fails, and passed as `main` has it.
+
+## O653: haiyaku 0.2.1 stops a name at a mark it does not hold (2026-11-29)
+
+The row in `docs/status.md` says what changed. haiyaku 0.2.1's name look-up
+lets the text between two words of a name hold nothing but white space and
+the marks the name itself holds there. `taiyaku-library` requires it, and
+`cargo update -p haiyaku --precise 0.2.1` moved haiyaku's entry in
+`Cargo.lock` and no other.
+
+- **A mark after "Ira".** In chapter 2 of E, The Ferry House, a tap on
+  "Dunn" with nothing before it lists Mr. Dunn, Ira Dunn and Hal Dunn and
+  marks 4 units from the tap. Under 0.2.1 the same tap after "He rowed to
+  Ira. ", after "“Ira,” ", after "“Ira” " and after "Ira, " answers exactly
+  that, the whole answer equal to the bare tap's
+  (`a_name_is_not_read_across_a_mark_it_does_not_hold`). With haiyaku put
+  back to 0.2.0 (the requirement `0.2` and the lock at 0.2.0), the test
+  failed, and a copy of it for each of the four cases failed on its own:
+  after "He rowed to Ira. ", after "“Ira” " and after "Ira, " the answer was
+  Ira Dunn alone, marked from -5 for 9 units, and after "“Ira,” " Ira Dunn
+  alone, from -6 for 10.
+- **A hyphen inside a name.** The version moved one other test,
+  `a_stutter_is_looked_for_in_the_tapped_word_alone_and_after_its_start`.
+  "Ned-Reed put out the lamp." and "Er-Ned-Reed put out the lamp." still
+  list Ned Reed alone, now matched by the given name rather than the whole
+  name, and the mark covers "Ned", 3 units, from 0 and from 3, where 0.2.0
+  marked 8 units whole. Ned Reed's name holds a space between its words and
+  no hyphen, so the hyphen ends the name. The owner took 0.2.1's answer on
+  2026-11-29, and the test now expects it; each of its two marks, copied
+  into a test of its own, fails under 0.2.0 with 8 units. Whether a hyphen
+  or a middle dot may stand for the space a name holds is haiyaku's own
+  open item O34, in haiyaku's repository. The test's two cases with no name
+  in reach, "So Ne-Ned" and "Ne- Ned", answer nothing under both versions.
+- **All of `taiyaku-library`** passed under 0.2.1: 1948 passed and 6
+  ignored, the count it had under 0.2.0, since the new test takes the place
+  of the one it replaces.
