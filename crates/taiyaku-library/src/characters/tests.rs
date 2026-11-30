@@ -574,15 +574,22 @@ fn a_stutter_is_looked_for_in_the_tapped_word_alone_and_after_its_start() {
     let whole = ask(&library, &book, c4, "Ned-Reed put out the lamp.");
     assert_eq!(
         (shown(&whole), marked(&whole)),
-        (vec!["Ned Reed"], (0, Some(3))),
-        "the word's start names one Reed, and Ned Reed is written with a space, so the hyphen ends the name and the mark covers Ned alone"
+        (vec!["Ned Reed"], (0, Some(8))),
+        "the word's start names one Reed, and Ned Reed is written with a space, which a hyphen stands for when the words beside it are in the name's case, so the mark covers the whole name"
     );
 
     let earliest = ask(&library, &book, c4, "Er-Ned-Reed put out the lamp.");
     assert_eq!(
         (shown(&earliest), marked(&earliest)),
-        (vec!["Ned Reed"], (3, Some(3))),
-        "past the first hyphen names one Reed, and Ned Reed is written with a space, so the second hyphen ends the name and the mark covers Ned alone"
+        (vec!["Ned Reed"], (3, Some(8))),
+        "past the first hyphen names one Reed, and Ned Reed is written with a space, which the second hyphen stands for, the words beside it in the name's case, so the mark covers the whole name"
+    );
+
+    let unicode_hyphen = ask_after(&library, &book, c4, "Ned\u{2010}", "Reed put out the lamp.");
+    assert_eq!(
+        (shown(&unicode_hyphen), marked(&unicode_hyphen)),
+        (vec!["Ned Reed"], (-4, Some(8))),
+        "the web's wordAt joins only an ASCII hyphen into a tapped word, so a tap on Reed past U+2010 sends Ned and the U+2010 as the text before the tap, where that form of the hyphen, the words beside it in the name's case, stands for Ned Reed's space and the mark covers the whole name"
     );
 
     let next_word = ask(&library, &book, c4, "So Ne-Ned put out the lamp.");
