@@ -949,30 +949,23 @@ async fn patching_a_series_title_to_text_another_series_already_holds_does_not_d
     );
 }
 
-/// **Pinned independently of the refusal.** The test above proves
-/// `set_series_titles` refuses to *create* the collision through this route.
-/// It cannot prove the per-work loop's own `apply_with_series_id` call is
-/// what stops a *pre-existing* collision from being acted on, because that
-/// refusal aborts the request before the loop ever runs.
+/// **A title collision already in the store moves none of the series' works
+/// and deletes no series (O187).** The test above proves `set_series_titles`
+/// refuses to *create* the collision through this route, but that refusal
+/// ends the request before the per-work loop runs, so it cannot show what the
+/// loop does with a collision that is already there. This one plants it
+/// directly: `series_title`'s primary key is `(series_id, title)`, so a second
+/// series holding the shared series' title text is schema-legal. The second
+/// PATCH, after the collision is planted, sends no `titles`, so
+/// `set_series_titles` has nothing to refuse, and `tags` alone still sends
+/// every work through the loop (`edit_series_member_raw`).
 ///
-/// This drives the collision in directly, the way a stale import or a
-/// pre-refusal migration could: `series_title`'s primary key is
-/// `(series_id, title)`, so a second series holding the *same* title text as
-/// the shared series' own is schema-legal — nothing here weakens or bypasses
-/// `set_series_titles` itself, it is simply never called, because the PATCH
-/// below sends no `titles` field at all. `tags` alone still reaches every work
-/// in the series through the identical per-work loop (`patch_series`'s own doc
-/// comment — `reading`, `tags` and `external` flow through
-/// `edit_series_member_raw`), so the loop runs with the collision already
-/// sitting in the database and nothing to stop it from being read back through
-/// `librarydoc::of` and re-resolved.
-///
-/// The collision is planted on the *unrelated* series deliberately, not the
-/// shared one: `find_series_by_title` looks among the series of the work's
-/// library, where the fixture puts both, and answers the one with the lower
-/// id regardless of which row was written first, and the fixture's own doc
-/// comment establishes that the unrelated series is always minted with the
-/// lower id.
+/// **The collision sits on the unrelated series.** `find_series_by_title`
+/// looks across the whole store and answers the lowest `series_id` that holds
+/// the text, whatever the row's `hand`. The fixture gives the unrelated series
+/// the lower id, and the test asserts that order, so a loop that resolved by
+/// title would move both works onto the unrelated series, and the shared one,
+/// left with no works, would be deleted with its titles and external id.
 #[tokio::test]
 async fn patch_series_does_not_delete_it_over_a_pre_existing_title_collision() {
     let (router, state, _fixture, _root_a) =
@@ -1010,13 +1003,32 @@ async fn patch_series_does_not_delete_it_over_a_pre_existing_title_collision() {
          this test would stop discriminating without ever failing"
     );
 
-    // Tags and external ids, seeded before the collision exists at all, so
-    // their survival below is actually proven rather than assumed.
+    // The shared series' primary title as the derive wrote it, read in a
+    // scope of its own: the handler takes the same connection lock.
+    let (shared_title, shared_kind) = {
+        let conn = state.library.conn();
+        let (title, kind): (String, String) = conn
+            .query_row(
+                "SELECT title, kind FROM series_title WHERE series_id = ?1 AND is_primary = 1",
+                [shared_series_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("the shared series' own primary title");
+        (title, kind)
+    };
+
+    // An external id, seeded before the collision exists, so its survival
+    // below is proven rather than assumed; the seed's tags are not, since the
+    // second PATCH replaces them. The title is the shared series' own text,
+    // which nothing else holds yet. `librarydoc::of` carries only a person's
+    // titles (`hand = 1`) and the derive wrote this one as its own, so the
+    // seed sends it for `set_series_titles` to write as a person's.
     let seed = send_json(
         &router,
         Method::PATCH,
         &format!("/api/library/series/{shared_series_id}"),
         &serde_json::json!({
+            "titles": [{ "title": shared_title, "kind": shared_kind, "primary": true }],
             "tags": ["romance"],
             "external": { "anilist": "42" }
         }),
@@ -1026,22 +1038,68 @@ async fn patch_series_does_not_delete_it_over_a_pre_existing_title_collision() {
     let seed_text = test_support::body_string(seed).await;
     assert_eq!(seed_status, StatusCode::OK, "{seed_text}");
 
+    // The loop applies what `librarydoc::of` reads. If a work's document had
+    // no title, the loop would never ask `find_series_by_title`, and
+    // `librarydoc::apply` would refuse the external id the document carries,
+    // so a loop that resolved by title would fail this test at that 409 and
+    // never at the collision.
+    {
+        let conn = state.library.conn();
+        let mut works = conn
+            .prepare("SELECT id FROM work WHERE series_id = ?1 ORDER BY id")
+            .expect("preparing the read of the shared series' works");
+        let work_ids: Vec<i64> = works
+            .query_map([shared_series_id], |r| r.get(0))
+            .expect("reading the shared series' works")
+            .collect::<Result<_, _>>()
+            .expect("reading a work id");
+        drop(works);
+        assert_eq!(
+            work_ids.len(),
+            2,
+            "the shared series must hold both volumes before the collision: {work_ids:?}"
+        );
+        for work_id in work_ids {
+            let doc = taiyaku_library::librarydoc::of(&conn, work_id)
+                .unwrap_or_else(|e| panic!("reading work {work_id}'s document: {e}"));
+            let titles = &doc.series.titles;
+            assert_eq!(
+                titles.len(),
+                1,
+                "work {work_id}'s document must carry the shared series' title, \
+                 or the per-work loop never asks `find_series_by_title` and this \
+                 test cannot see it resolve by title (O187): {titles:?}"
+            );
+            assert_eq!(
+                titles[0].title, shared_title,
+                "work {work_id}'s document must carry the shared series' own \
+                 title text, the text the collision below repeats, or \
+                 `find_series_by_title` is never asked about it (O187)"
+            );
+            assert!(
+                titles[0].primary,
+                "work {work_id}'s document must carry the shared series' title \
+                 as primary, as the seed sent it: {titles:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(titles[0].kind).expect("a title kind serializes"),
+                shared_kind.as_str(),
+                "work {work_id}'s document must carry the shared series' title \
+                 with the kind the seed sent: {titles:?}"
+            );
+        }
+    }
+
     // The schema-legal collision `set_series_titles` exists to refuse,
     // planted directly rather than through any route: the unrelated series
     // gains a second `series_title` row naming the exact text the shared
-    // series already holds as its own primary title.
-    let shared_title = {
+    // series holds as its primary title. Its `hand` is left at the default;
+    // `find_series_by_title` does not read it.
+    {
         let conn = state.library.conn();
-        let (title, kind): (String, String) = conn
-            .query_row(
-                "SELECT title, kind FROM series_title WHERE series_id = ?1 AND is_primary = 1",
-                [shared_series_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("the shared series' own primary title");
         conn.execute(
             "INSERT INTO series_title (series_id, title, kind, is_primary) VALUES (?1, ?2, ?3, 0)",
-            rusqlite::params![unrelated_series_id, title, kind],
+            rusqlite::params![unrelated_series_id, shared_title, shared_kind],
         )
         .expect(
             "planting the collision directly in the database, bypassing \
@@ -1049,12 +1107,12 @@ async fn patch_series_does_not_delete_it_over_a_pre_existing_title_collision() {
              permits and a stale import or a future relaxation of that \
              refusal could produce",
         );
-        title
-    };
+    }
 
     // No `titles` field at all: `set_series_titles` is never called, so its
     // refusal never has anything to refuse. The per-work loop below still
-    // runs — `tags` alone reaches it — with the collision already resident.
+    // runs — `tags` alone reaches it — with the collision already resident
+    // and each work's document carrying the text it repeats.
     let response = send_json(
         &router,
         Method::PATCH,
@@ -1122,8 +1180,7 @@ async fn patch_series_does_not_delete_it_over_a_pre_existing_title_collision() {
         .expect("counting tags on the shared series' works");
     assert!(
         tags > 0,
-        "the tags seeded above must survive, not cascade away with a series \
-         this edit must not delete: {text}"
+        "the shared series' works must still carry the tags this edit wrote: {text}"
     );
 
     let external: i64 = conn
