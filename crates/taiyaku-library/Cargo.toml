@@ -29,9 +29,9 @@ base64 = "0.23.1"
 # binary) would compile for nothing. And haiyaku's `bundled` would be a second
 # say in which SQLite links: `rusqlite`'s `bundled` below already gives the one
 # connection its one SQLite, and Cargo's feature unification hands haiyaku the
-# same one. At least 0.2.1: its name look-up stops at a mark the name does not
-# hold between its words, which a look-up from before a tap needs (O653).
-haiyaku = { version = "0.2.1", default-features = false }
+# same one. At least 0.2.2, for its name look-up: a mark the name does not hold
+# ends it (O653), and one hyphen stands for a space the name holds (O676).
+haiyaku = { version = "0.2.2", default-features = false }
 # O92's scanner half: `root.exclude_globs` applied to the walk. The matcher
 # behind ripgrep, taken whole rather than reimplemented — it reads a line
 # exactly as a `.gitignore` file holds it, so negation, anchoring,
