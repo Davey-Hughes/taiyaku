@@ -33769,6 +33769,8 @@ for each mention is haiyaku API work (O543).
   the given name only, and whether a hyphen or a middle dot may stand for the
   space a name holds is haiyaku's own O34, in haiyaku's repository. See "O653:
   haiyaku 0.2.1 stops a name at a mark it does not hold (2026-11-29)".*
+  *haiyaku 0.2.2 has since closed its O34: see "O676: haiyaku 0.2.2 reads a
+  hyphen as the space a name holds (2026-11-29)".*
 - One tap in Firefox drew no card on a first try at the prototype and did not
   recur. By a reading of the code, not a probe, nothing in its path is
   Firefox's own, and the likeliest cause is this branch's: a characters answer
@@ -34644,8 +34646,10 @@ the marks the name itself holds there. `taiyaku-library` requires it, and
   2026-11-29, and the test now expects it; each of its two marks, copied
   into a test of its own, fails under 0.2.0 with 8 units. Whether a hyphen
   or a middle dot may stand for the space a name holds is haiyaku's own
-  open item O34, in haiyaku's repository. The test's two cases with no name
-  in reach, "So Ne-Ned" and "Ne- Ned", answer nothing under both versions.
+  open item O34, in haiyaku's repository. *haiyaku 0.2.2 has since closed
+  its O34: see "O676: haiyaku 0.2.2 reads a hyphen as the space a name holds
+  (2026-11-29)".* The test's two cases with no name in reach, "So Ne-Ned"
+  and "Ne- Ned", answer nothing under both versions.
 - **All of `taiyaku-library`** passed under 0.2.1: 1948 passed and 6
   ignored, the count it had under 0.2.0, since the new test takes the place
   of the one it replaces.
@@ -34865,3 +34869,40 @@ the Library view under a series page ("C" in the spec), stays parked. The
 exports and what was read from them are under
 `.superpowers/sdd/page-under-reader-evidence/phone/`, which is not
 committed.
+
+## O676: haiyaku 0.2.2 reads a hyphen as the space a name holds (2026-11-29)
+
+The row in `docs/status.md` says what changed. In haiyaku 0.2.2, where a
+name holds white space alone between two words, the name look-up also reads
+one hyphen with no white space on either side, the words beside it in the
+name's case or in capitals, and a dash still ends the match; it also counts
+the middle dot's four forms as one mark. That closes haiyaku's own open item
+O34, in haiyaku's repository. `taiyaku-library` requires it, and
+`cargo update -p haiyaku --precise 0.2.2` moved haiyaku's entry in
+`Cargo.lock` and no other.
+
+- **A hyphen inside a name.** In chapter 4 of A, The Lamp Keepers,
+  "Ned-Reed put out the lamp." and "Er-Ned-Reed put out the lamp." list Ned
+  Reed alone under both versions. Under 0.2.2 the mark covers the whole
+  name, 8 units, from 0 and from 3
+  (`a_stutter_is_looked_for_in_the_tapped_word_alone_and_after_its_start`);
+  under 0.2.1 it covered "Ned", 3 units. Ned Reed's name holds a space
+  between its words, and the hyphen, with the words beside it in the name's
+  case, stands for it. With haiyaku put back to 0.2.1 (the requirement
+  `0.2.1` and the lock as `main` has it), the test failed at its first mark,
+  from 0 for 3 units against 8, and a copy of each of its two cases, run on
+  its own, failed: "Ned-Reed" answered Ned Reed marked from 0 for 3 units
+  and "Er-Ned-Reed" Ned Reed marked from 3 for 3. The test's two cases with
+  no name in reach, "So Ne-Ned" and "Ne- Ned", are unchanged. A tap on
+  "Reed" after "Ned" and a U+2010 hyphen reaches the look-up from before the
+  tap, with `"Ned\u{2010}"` sent before it, as `wordAt` in `web/` joins a
+  word across "-" and not across U+2010; the same test holds that 0.2.2
+  answers it with Ned Reed alone, marked from -4 for 8 units, and a copy of
+  that case run on its own under 0.2.1 answered Ned Reed and Ada Reed,
+  marked from 0 for 4.
+- **No other test moved.** Under 0.2.2, with the test as `main` has it,
+  `taiyaku-library` failed that test alone: 1947 passed, 1 failed and 6
+  ignored.
+- **All of `taiyaku-library`** passed under both versions: 1948 passed and
+  6 ignored under 0.2.1, as on `main`, and the same under 0.2.2 with the
+  test's new marks.
