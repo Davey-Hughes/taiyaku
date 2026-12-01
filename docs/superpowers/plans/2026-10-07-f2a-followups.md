@@ -84,7 +84,7 @@ row is narrowed, not closed (Task 10):
 
 ## Global Constraints
 
-- **Branch:** `f2a-followups`, cut from `main` at `8d9ea19c`. Its first
+- **Branch:** `f2a-followups`, cut from `main` at `c4951e3f`. Its first
   commit is this plan. Work on it.
 - **No attribution lines anywhere**: not in commit messages, code comments or
   documentation.
@@ -122,7 +122,7 @@ row is narrowed, not closed (Task 10):
   `web/src/classNames.test.ts`, in the node project, fails for a class no
   selector names.
 - **A failure is "pre-existing" only if it fails the same way on `main` at
-  `8d9ea19c`**, checked in a worktree, never against another commit on this
+  `c4951e3f`**, checked in a worktree, never against another commit on this
   branch.
 - **No figure in a code comment that a later change would have to correct**:
   no counts of tests, call sites, routes or libraries.

@@ -150,7 +150,7 @@ folder, which is the shape O191 needs.
 
 ## 1. What was read
 
-All of it at `main` 953b2486 unless a branch is named.
+All of it at `main` 9b3aef51 unless a branch is named.
 
 - **A root is a folder with its settings, and nothing above it.** Its settings
   are `root.path`, `scan_interval_secs`, `last_scan_at`, `last_scan_status`,

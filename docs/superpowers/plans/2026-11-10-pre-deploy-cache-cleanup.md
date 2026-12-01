@@ -19,7 +19,7 @@ No migration, no web change, and no `ServeState` field.
 
 **Tech Stack:** Rust (`taiyaku-serve`, `taiyaku-cli`). The one SQL statement is a plain `SELECT` of an existing column.
 
-**Spec:** `docs/superpowers/specs/2026-11-10-pre-deploy-design.md` §1 (lanes and coordination) and §6 (this lane), cited as "spec §n". Pre-flight: `.superpowers/sdd/pre-deploy-evidence/daily-preflight.md` item 3 (local, not committed). The code was read at main 10ae1e74. Locations are by symbol; line numbers are hints taken there.
+**Spec:** `docs/superpowers/specs/2026-11-10-pre-deploy-design.md` §1 (lanes and coordination) and §6 (this lane), cited as "spec §n". Pre-flight: `.superpowers/sdd/pre-deploy-evidence/daily-preflight.md` item 3 (local, not committed). The code was read at main d0db60a7. Locations are by symbol; line numbers are hints taken there.
 
 **The owner's rulings of 2026-11-10** (binding; do not re-open):
 - An orphan sweep at startup and every 24 h.
@@ -50,7 +50,7 @@ The spec's own calls (spec §6 decisions 3 to 6) are settled too, and are not re
 - **The schedule test needs a paused clock.** `taiyaku-serve`'s `[dev-dependencies]` gain `tokio = { version = "1", features = ["test-util"] }`, for `#[tokio::test(start_paused = true)]`. Tokio stops a paused clock from advancing while a `spawn_blocking` task runs, so a sweep on the blocking pool is waited for.
 - **No row is opened for the NAS measurements** (spec §6 "Measured on the NAS later"). The spec holds them.
 
-**Spec gaps:** none found against the code at 10ae1e74. The race between the sweep and a derive in progress is not named by the spec; the plan's call is above.
+**Spec gaps:** none found against the code at d0db60a7. The race between the sweep and a derive in progress is not named by the spec; the plan's call is above.
 
 **New interfaces this plan names** (the plan is where they are first written):
 - `crates/taiyaku-serve/src/cache_sweep.rs`, with its tests in `cache_sweep/tests.rs` (the crate's `#[cfg(test)] mod tests;` pattern), and `mod cache_sweep;` in `lib.rs` after `mod cache_root;`. All items `pub(crate)` or private:
@@ -75,7 +75,7 @@ The spec's own calls (spec §6 decisions 3 to 6) are settled too, and are not re
 
 ## Global Constraints
 
-- **Five lanes in parallel.** This lane runs in its own git worktree `W` (an absolute path the controller gives each dispatch), on branch `pre-deploy-cache` cut from main 10ae1e74. Every command runs against `$W` by absolute path. Never `cd` (it is zoxide here); where a command must start inside `$W`, write `builtin cd $W && …` as the only `cd`.
+- **Five lanes in parallel.** This lane runs in its own git worktree `W` (an absolute path the controller gives each dispatch), on branch `pre-deploy-cache` cut from main d0db60a7. Every command runs against `$W` by absolute path. Never `cd` (it is zoxide here); where a command must start inside `$W`, write `builtin cd $W && …` as the only `cd`.
 - **Evidence.** `E=/home/davey/projects/taiyaku/.superpowers/sdd/pre-deploy-evidence/lane-5-cache`, absolute, in the main checkout, so reports outlive the worktree. Logs and each task's report (`$E/T<n>-report.md`) go there, written by Bash (`cat >| … <<'EOF'`), never under `target/`. The Write tool is refused under `.superpowers/`.
 - **Build directories.** Never set `CARGO_TARGET_DIR`: the worktree builds into its own `$W/target`. Never share one between worktrees.
 - **Shared files** (spec §1). Lane 3 adds startup work to `taiyaku_serve::serve` too. This lane's changes to `crates/taiyaku-serve/src/lib.rs` are exactly four: `mod cache_sweep;`, the `cache_max` field on `ServeOptions`, that field in `serve`'s `let ServeOptions { … } = options;`, and one call to `cache_sweep::spawn` beside `registry::spawn_refresher`, after the bind. Nothing else in `serve` moves. `README.md` and `docs/status.md` are shared with other lanes; `docs/status.md` is edited only in Task 5.
@@ -90,7 +90,7 @@ The spec's own calls (spec §6 decisions 3 to 6) are settled too, and are not re
   - Wait for load < 24 (`cat /proc/loadavg`) first, and record the load.
   - Quote its `all green` line and the `.exit` file. Never trust the harness's exit code, and never pipe the gate through `tail`.
   - Its `status-test-count` step only agrees after Task 5, so the gate runs in the Finish, not per task.
-- **Pre-existing failures.** A failure in a file the task did not touch is pre-existing only if the same command fails at main 10ae1e74, not at another commit on this branch. Report it; do not fix it.
+- **Pre-existing failures.** A failure in a file the task did not touch is pre-existing only if the same command fails at main d0db60a7, not at another commit on this branch. Report it; do not fix it.
 - **Watched mutations.** Every new or tightened assertion gets one:
   - Put the named defect back by hand and watch the test fail.
   - Restore, and check with `git diff` that the restore is complete.

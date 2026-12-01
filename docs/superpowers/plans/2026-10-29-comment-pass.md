@@ -10,7 +10,7 @@
 
 ## The PRs
 
-| PR | Branch | Scope | Guard area | Blocks / comment lines at aca6dc6e | Chunk prefix |
+| PR | Branch | Scope | Guard area | Blocks / comment lines at ecf49251 | Chunk prefix |
 |---|---|---|---|---|---|
 | 1 | `comments-web-src` | `web/src`, `web/vite.config.ts` | `web/src` | 3,094 / 22,189 | `ws` |
 | 2 | `comments-web-tests` | `web/tests` | `web/tests` | 4,620 / 16,509 | `wt` |
@@ -18,7 +18,7 @@
 | 4 | `comments-serve` | `crates/taiyaku-serve` | `crates/taiyaku-serve` | 2,488 / 16,038 | `srv` |
 | 5 | `comments-cli-scripts` | `crates/taiyaku-cli`, `scripts`, `.forgejo`, root files, and whatever PR 1's inventory finds outside 1–4 | `crates/taiyaku-cli`, `scripts` | 1,436 + 193 / 8,580 + 2,174 | `cli` |
 
-- The block counts come from `.superpowers/sdd/comment-pass/size/*-all.md` at aca6dc6e. Task 1 cuts each PR again at its own base.
+- The block counts come from `.superpowers/sdd/comment-pass/size/*-all.md` at ecf49251. Task 1 cuts each PR again at its own base.
 - **Web goes first.** The pilot read only Rust, so PR 1 tests whether its rates hold for TypeScript (`result.md` §3, caveat 1) before the rest is committed to. The checkpoint after PR 1's sixth review is where that is decided.
 - Each PR is cut from `main` after the one before it merges. It gets its own fresh ledger, `.superpowers/sdd/progress.md`, and its own notes file, `docs/superpowers/notes/<cut date>-code-history-<scope>.md`.
 - **A PR may span sessions, but a session hands off only between chunks.** A chunk's implementation, review, fix and fix check finish in the session that started it, so that no fix round depends on an agent from an earlier session.
@@ -59,7 +59,7 @@
 **Files:** `.superpowers/sdd/comment-pass/{worklist,check_comment_only,lexer}.py` and `check/*`; create `brief.md`, `review-brief.md` and `check/rekey.py`.
 
 - [ ] **Step 1: Directives as code.** `git grep` the whole tree at `<BASE>` for directive comments (the Global Constraints' list, plus any `-ignore`, `-disable` or `-expect-error` form). Make `check_comment_only.py` put each directive's text into the code stream, so that changing one fails. Record the forms found in `brief.md`.
-- [ ] **Step 2: `worklist.py --max-lines N`.** A chunk closes before a file that would take it past N comment lines, and a file over N alone is its own chunk. Prove it: in a detached scratch worktree at `aca6dc6e`, re-cut the pilot's three crates with `--all --max-blocks 150 --max-lines 1300`. The result must be the same six chunks as `p/chunks.tsv`.
+- [ ] **Step 2: `worklist.py --max-lines N`.** A chunk closes before a file that would take it past N comment lines, and a file over N alone is its own chunk. Prove it: in a detached scratch worktree at `ecf49251`, re-cut the pilot's three crates with `--all --max-blocks 150 --max-lines 1300`. The result must be the same six chunks as `p/chunks.tsv`.
 - [ ] **Step 3: Lexer agreement.** For every file under `web/src` and `web/tests`, plus `web/vite.config.ts`, at `<BASE>`, compare the comment lines `lexer.py` finds with those the guard's lexer (`scripts/check-comments.mjs`) finds. Write the per-file differences to `ws/lexer-agreement.md`, and explain or fix every one. A TSX `{/* … */}`, a regex literal holding `//`, and a template string holding `/*` are the cases to look for.
 - [ ] **Step 4: Prove each check on TypeScript and CSS, on a throwaway branch** cut from `comments-web-src`. Run a two-block trial in a `.tsx` file and another in a `.css` file: one replace with a move, one delete. Each check must pass on the clean trial and fail on its planted defect:
   - `check_comment_only.py`: a one-character code change, and an edited `biome-ignore` comment.
@@ -69,7 +69,7 @@
   - The guard: an added comment line carrying a date.
 
   Delete the branch, then confirm `git status` on `comments-web-src` is clean.
-- [ ] **Step 5: `check/rekey.py BASE [HEAD]`.** For each `path:line[:col]` key in `docs/mutants-baseline.md`, map its line through `git diff -U0 BASE HEAD`. Print each key whose line moved, with its new key, or `gone` if the line itself changed. In a second section, list every `path:line` cite in `docs/` and in code comments that points into a file changed since BASE, with the same mapping. Prove it on the pilot: take the baseline file at `af694710`, map it through `af694710..20f25cdb`, and compare with the baseline at `20f25cdb`. Its output must match the re-keys the pilot made. The one allowed difference is `format.rs`'s key, which was stale at base (O226).
+- [ ] **Step 5: `check/rekey.py BASE [HEAD]`.** For each `path:line[:col]` key in `docs/mutants-baseline.md`, map its line through `git diff -U0 BASE HEAD`. Print each key whose line moved, with its new key, or `gone` if the line itself changed. In a second section, list every `path:line` cite in `docs/` and in code comments that points into a file changed since BASE, with the same mapping. Prove it on the pilot: take the baseline file at `2ec44070`, map it through `2ec44070..22cd08aa`, and compare with the baseline at `22cd08aa`. Its output must match the re-keys the pilot made. The one allowed difference is `format.rs`'s key, which was stale at base (O226).
 - [ ] **Step 6: The briefs.** Build `brief.md` from `p/p-brief.md` and `review-brief.md` from `p/p-review-brief.md`. Drop the control run (§12) and the pilot's names. Each dispatch names its `<prefix>/params.md` (scope paths, BASE, notes file, chunk prefix, checks), and the brief reads it first. The per-chunk checks:
   - Every chunk: `decisions_check`, `id_mismatch`, `apply`, `check_comment_only.py <BASE>`, `check_moves.py` with width, `partial_cuts.py`, and the guard with `--base <BASE>`.
   - Rust: `cargo fmt -p … -- --check`, `cargo clippy --jobs 8 -p … --all-targets --all-features -- -D warnings`, rustdoc with `-D rustdoc::broken_intra_doc_links`, the advisory doc lints from `p-brief.md` §9, and `check/rekey.py <BASE>`.

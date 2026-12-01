@@ -24,7 +24,7 @@ The design is
 Section references below (§5, §6, §7, §11) name it; C3 §6 names
 [`2026-08-14-library-curation-design.md`](../specs/2026-08-14-library-curation-design.md).
 
-**Nothing on the server changes.** PR A (`7d323e5`) shipped `can_stamp` on the
+**Nothing on the server changes.** PR A (`df39970`) shipped `can_stamp` on the
 account row, in `Principal`, in `/api/me`'s body, in `PATCH
 /api/library/users/{id}`, and both `stamp-comicinfo` routes. This branch is
 `web/` and `docs/` only. If a task here finds itself editing a `.rs` file,
@@ -1317,7 +1317,7 @@ git commit -m "an administrator can grant can_stamp without writing a PATCH by h
 **Not touched, because PR A already did them:** `README.md`, `docs/notes.md`,
 `docs/mutants-baseline.md`, `2026-08-14-library-auth-design.md`,
 `2026-08-14-library-store-design.md` §10. Confirm with
-`git show --stat 7d323e5` before editing any of them.
+`git show --stat df39970` before editing any of them.
 
 - [ ] **Step 1: `2026-08-14-library-curation-design.md` §6**
 

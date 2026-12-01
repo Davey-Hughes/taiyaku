@@ -21,7 +21,7 @@ mirroring is inherited rather than rewritten.
 
 ## Global Constraints
 
-- **Branch:** `style-pass-4-touch`, off `main` at `333b3ab`. The spec section
+- **Branch:** `style-pass-4-touch`, off `main` at `26115a9`. The spec section
   is already committed there as `54d9674`.
 - **The spec is `docs/superpowers/specs/2026-09-17-style-pass-design.md` §9.**
   Read §9 before Task 1 and re-read the subsection a task names before starting
@@ -52,7 +52,7 @@ mirroring is inherited rather than rewritten.
 
 ## Decided while planning
 
-Probes and readings taken from `main` at `333b3ab` before the tasks were
+Probes and readings taken from `main` at `26115a9` before the tasks were
 drawn. Each one is a fact a task depends on.
 
 1. **`setChromeVisible` has exactly two call sites** — `App.tsx:799`

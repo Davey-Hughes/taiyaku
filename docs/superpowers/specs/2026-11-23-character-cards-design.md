@@ -1,7 +1,7 @@
 # Character cards: a tapped name says who that is, from haiyaku
 
 Status: approved by the owner, 2026-11-23. Branch `haiyaku-cards`
-from main 01b6d0ba (#298). Rows O540–O549 are this lane's.
+from main fd159687 (#298). Rows O540–O549 are this lane's.
 
 This is taiyaku's half of the work. haiyaku's half shipped as haiyaku 0.2.0
 (haiyaku's repository, `docs/superpowers/specs/2026-11-23-haiyaku-name-lookup-design.md`):
@@ -19,7 +19,7 @@ thing taiyaku builds on haiyaku; a Cast panel that lists everyone comes later.
 haiyaku is a library in its own right (the owner, 2026-11-23): taiyaku calls it
 the way any reader app could, and taiyaku draws what it hands out.
 
-## 2. How it works today (at 01b6d0ba)
+## 2. How it works today (at fd159687)
 
 **The tap.** In look-up mode `lookUpTapped` (`web/src/BookReader.tsx`) takes
 the tapped block and offset from `offsetAtPoint`. Japanese sends

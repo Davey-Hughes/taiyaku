@@ -1,7 +1,7 @@
 # Grouping the Configuration screens, and folder becomes directory — design
 
 **Date:** 2026-10-20. **Branch:** `config-grouping-proto`, from `main` at
-`72f98caf`. **Replaces** the Later entry "Next: group the Configuration
+`e6a31ce7`. **Replaces** the Later entry "Next: group the Configuration
 screens, carrying Stump's motifs over" in `docs/status.md`; this is piece 3
 of the sidebar and readability spec (`2026-10-18-sidebar-readability-about-design.md`, §0).
 

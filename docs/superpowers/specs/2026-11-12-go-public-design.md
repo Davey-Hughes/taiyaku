@@ -8,7 +8,7 @@ Each lane's plan is written from this document.
 
 The rulings and surveys behind it are in `.superpowers/sdd/deploy-evidence/`,
 local and not committed; what a plan needs from them is restated here. Line
-numbers are at `main` ec4eb11c. "(inferred)" marks what was reasoned, not
+numbers are at `main` e3549e16. "(inferred)" marks what was reasoned, not
 read or run.
 
 ## 1. Why, and the lanes

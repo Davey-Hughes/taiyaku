@@ -1,6 +1,6 @@
 # Compact series tiles: O283, the rest of O274, and O285 opened
 
-A short design for one web PR, on `compact-tiles` from main dd70ca14. The
+A short design for one web PR, on `compact-tiles` from main 44972585. The
 owner settled it on 2026-11-14 by trying a throwaway prototype over five
 rounds; its code ("O283 prototype") is a spike, not the implementation.
 Decisions are marked **(owner)** or **(controller)**; none is open.
@@ -265,7 +265,7 @@ the owner.
 7. **`i`'s name** becomes "details for …" (the panel now holds the title
    and the download as well as alignment). (controller)
 8. **The reference for "the prototype does"**: its round-5 diff against
-   dd70ca14 is kept at
+   44972585 is kept at
    `.superpowers/sdd/compact-tiles-evidence/prototype-round5.diff`
    (gitignored, local; 638 lines). It is a spike: read for fades,
    offsets and ordering the rulings leave unstated, never copied.

@@ -293,7 +293,7 @@ and silently reverts on scanned ones is worse than no editor.
 
 > **Corrected 2026-08-27: the premise was already false when this was
 > written, and the scope decision it produced is reversed.** `derive` has not
-> written those columns unconditionally since **#77 (`cec59e2`,
+> written those columns unconditionally since **#77 (`16fd570`,
 > 2026-08-18)**, eight days before this document. `derive.rs:1197` guards the
 > `UPDATE work SET series_id = ?1, volume = ?2` — and, under the same `if`,
 > `write_edition_metadata`'s `edition.kind` and `edition.language` — behind

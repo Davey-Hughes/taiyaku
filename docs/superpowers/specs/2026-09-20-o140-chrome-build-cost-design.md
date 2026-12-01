@@ -17,7 +17,7 @@ what the PR does.
 
 ## 0. How every figure below was measured
 
-The app is `main` at `86b3533` served by vite (`:5199`) against
+The app is `main` at `c695be4` served by vite (`:5199`) against
 `taiyaku serve --db target/style-pass/lib/library.db` (`:18140`), the scratch
 copy of the NAS library. Driven in Chromium through the Chrome DevTools MCP
 server at a `390x844x1` emulated viewport with **4× CPU throttling** — the

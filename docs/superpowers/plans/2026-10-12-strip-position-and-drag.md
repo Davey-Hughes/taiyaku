@@ -31,7 +31,7 @@ put back by hand**. A test that cannot be made to fail holds nothing.
 
 ## Global Constraints
 
-- **Branch:** `strip-position-and-drag`, cut from `main` at `1eb5723e`. A
+- **Branch:** `strip-position-and-drag`, cut from `main` at `afa2e046`. A
   task works in a worktree of its own, reset to the branch's head before its
   first step (`git reset --hard <head>`, then `git log -1` to prove it), and
   commits there. The controller cherry-picks.
@@ -75,7 +75,7 @@ put back by hand**. A test that cannot be made to fail holds nothing.
   (`web/src/classNames.test.ts`), and a colour is a token
   (`web/src/colourLiterals.test.ts`).
 - **A failure is "pre-existing" only if it fails the same way on `main` at
-  `1eb5723e`**, checked in a worktree, never against another commit on this
+  `afa2e046`**, checked in a worktree, never against another commit on this
   branch.
 - **No test may need a wall-clock race to pass.** A race may make a test
   fail under its defect; it may never be what makes it pass.
@@ -325,7 +325,7 @@ rewritten.
 
 ## Finishing (the controller's)
 
-1. A whole-branch review of `1eb5723e..HEAD`, with the reviewer's own
+1. A whole-branch review of `afa2e046..HEAD`, with the reviewer's own
    mutations, in both reading directions and in the built app.
 2. The user tries the final build in Firefox on the hand-check server.
 3. The gate: `env -u TAIYAKU_CORPUS NEXTEST_TEST_THREADS=8 RUST_TEST_THREADS=8 scripts/check-all.sh`,

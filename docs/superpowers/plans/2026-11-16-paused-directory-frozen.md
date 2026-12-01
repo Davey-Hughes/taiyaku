@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- **Where.** Worktree `W=/home/davey/projects/taiyaku/.claude/worktrees/paused-frozen`, branch `paused-frozen`, based on main `b1c842e0`. Never `cd` into the main checkout or another worktree; use absolute paths, `env -C $W` or `git -C $W`. Line numbers below are hints at `8a9186be`; find code by symbol.
+- **Where.** Worktree `W=/home/davey/projects/taiyaku/.claude/worktrees/paused-frozen`, branch `paused-frozen`, based on main `7219f0a6`. Never `cd` into the main checkout or another worktree; use absolute paths, `env -C $W` or `git -C $W`. Line numbers below are hints at `8a9186be`; find code by symbol.
 - **Evidence.** `E=/home/davey/projects/taiyaku/.superpowers/sdd/paused-frozen-evidence`, set in every Bash call that uses it (gitignored in the main checkout). Logs and reports go there by Bash (`cat >| $E/T<n>-report.md <<'EOF'`); the Write tool is refused under `.superpowers/`.
 - **Build** into `CARGO_TARGET_DIR=$W/target` only, never a target shared with another worktree.
 - **Shell** is zsh with noclobber: overwrite with `>|`, start a log with `>|` or `tee`, never `>>` first. `grep -a` on every log. Never wait in a loop on `grep -q`.
@@ -21,7 +21,7 @@
 - **Attribution:** none, anywhere.
 - **Watched mutations.** Every new test is watched failing against the defect its step names: put the defect in by hand, see the test fail on its assertion (not on a setup `expect`), restore, check `git -C $W diff`. A test with several assertions is watched once per assertion with a defect the earlier ones tolerate. Record defect, test and failure message in the task report. If no named defect makes a test fail, report it; do not weaken the test or drop the step.
 - **Fixtures assert themselves.** Each test asserts its fixture's precondition (`"the fixture: …"`) before acting, as the neighbours do, so a fixture that changed under it fails loudly rather than passing.
-- **Pre-existing failures** count only if the same command fails at main `b1c842e0` (Task 0's baseline is that code).
+- **Pre-existing failures** count only if the same command fails at main `7219f0a6` (Task 0's baseline is that code).
 - **Commits:** one per task, never `--amend`, no push. Before committing, check the previous task's hash is an ancestor of `HEAD`. Read `git -C $W show --stat HEAD` after each commit.
 - **Pinned names** (the plan is where they first exist): migration `027_held_reading.sql`; columns `scan_entry.held_sha256`, `held_format`, `held_pages`, `held_title`; `derive::derive_watched(conn, documents, fresh: &[i64], watch)`; `derive::frozen_entries`; `derive::drop_held`; `Candidate::frozen`; `CopyAt::rel_path` and `CopyAt::frozen`; test helpers `scan::tests::held_reading` and `derive::tests::standing`.
 - **Not in this plan** (spec §4): freezing removals, any change to who sets or clears a pause, O318, O314, words on a page, web code.

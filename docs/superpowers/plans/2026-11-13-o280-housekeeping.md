@@ -20,10 +20,10 @@ No migration, no SQL, no change to `taiyaku-core`, `taiyaku-wasm`, `View` or `Si
 **Tech Stack:** Rust (`taiyaku-serve`), TypeScript/React (`web/`), bash.
 
 **Inputs.** There is no spec. The inputs are:
-- the survey `.superpowers/sdd/deploy-evidence/o280/survey.md` (read at main 4b9d1d01; it marks each claim read or inferred), cited as "survey §n";
+- the survey `.superpowers/sdd/deploy-evidence/o280/survey.md` (read at main 53a57c3a; it marks each claim read or inferred), cited as "survey §n";
 - the owner's rulings in `.superpowers/sdd/deploy-evidence/rulings.md`, section "2026-11-13".
 
-Locations are by symbol. Line numbers are hints at BASE = main 4b9d1d01.
+Locations are by symbol. Line numbers are hints at BASE = main 53a57c3a.
 
 **The owner's rulings of 2026-11-13, as this plan reads them** (final; do not re-open):
 1. **O280.** A non-administrator is sent each member's FILE NAME only (not omitted, not relative), per caller.
@@ -104,7 +104,7 @@ There is no spec. These are places where the survey or a ruling is wrong against
 ## Global Constraints
 
 - **Paths.**
-  - `W=/home/davey/projects/taiyaku/.claude/worktrees/o280-housekeeping`, branch `o280-housekeeping`, cut from BASE = main 4b9d1d01.
+  - `W=/home/davey/projects/taiyaku/.claude/worktrees/o280-housekeeping`, branch `o280-housekeeping`, cut from BASE = main 53a57c3a.
   - `E=/home/davey/projects/taiyaku/.superpowers/sdd/deploy-evidence/o280`, absolute and in the MAIN checkout, so reports survive the worktree.
   - Every command names `$W` by absolute path. Never `cd`: it is zoxide here. Where a tool must run from a directory, write `builtin cd <dir> && …` within that one call.
 - **Before Task 1**, the controller:
@@ -126,7 +126,7 @@ There is no spec. These are places where the survey or a ruling is wrong against
     - `docs/sidecar.md`: PR A adds one sentence to the `Edition` section's `path` bullet. Lane 4 may edit the notes documents' paragraphs further down.
   - **Keep PR A's change to the shared writers minimal.** PR A touches no notes or progress handler, and no correction (`patch_alignments`) line.
   - **PR A does not touch** `taiyaku-core`'s `sidecar.rs` (`Member`, `to_json`), `view.rs`, `taiyaku-wasm` or `web/src/resolver.ts`. The conditional overlaps that lane 4's plan lists for those files therefore do not arise.
-- **Commits.** One commit per task, its subject naming the O-number(s). Never `git commit --amend`. Before reporting, check with `git -C $W log --oneline 4b9d1d01..HEAD` that each task's commit is an ancestor of HEAD.
+- **Commits.** One commit per task, its subject naming the O-number(s). Never `git commit --amend`. Before reporting, check with `git -C $W log --oneline 53a57c3a..HEAD` that each task's commit is an ancestor of HEAD.
 - **Comments say why**: the reason, the invariant, what breaks if it changes. Never history or measurements, never a commit hash or a version figure; a comment may point at an O-number.
   - `scripts/check-comments.mjs` and `scripts/comment-budget.json` hold this in the gate. The `scripts` area has a budget too, and Task 3 adds a file to it.
   - Run `node $W/scripts/check-comments.mjs --base <the task's start head>` before committing.
@@ -147,7 +147,7 @@ There is no spec. These are places where the survey or a ruling is wrong against
   - Then `./node_modules/.bin/tsc -b` and `./node_modules/.bin/biome check ./src ./tests`, the same way.
   - A browser-project failure with import or connection errors and no failed assertion is the headless Chromium crashing. Read `coredumpctl list` and `/proc/loadavg`, then rerun the whole project.
   - The Filmstrip "Tab brings focus to the rail" case also goes red under load, on main too.
-- **Pre-existing failures.** A failure is pre-existing only if the same command fails at BASE 4b9d1d01, not at another commit of this branch. Report it; do not fix it.
+- **Pre-existing failures.** A failure is pre-existing only if the same command fails at BASE 53a57c3a, not at another commit of this branch. Report it; do not fix it.
 - **Watched mutations.** Every new or tightened assertion gets one.
   - Put the named defect back by hand and watch the test fail.
   - Restore, and check with `git -C $W diff` that the restore is complete.
@@ -259,7 +259,7 @@ Survey §1 (the gate), §2 (`to_json`'s other callers), §4 (the reader reads on
 
 ### Task 2: New library's directory path keeps every keystroke of a burst (O281)
 
-Survey §6a. Ruling 2. The evidence that it happens on BASE's ancestor 28b18b60:
+Survey §6a. Ruling 2. The evidence that it happens on BASE's ancestor f4779d7c:
 - `.superpowers/sdd/deploy-evidence/lane-1/FU-B-main-burst.log`: the `sync-burst` rows on `path` drop a keystroke and log React #185.
 - `FU-B-main-adddir-control.log`: Add directory keeps every one.
 - The burst is `syncBurst` in `FU-B-repro.mjs`.
@@ -405,7 +405,7 @@ Read the Open items section, row O280 (~1903), the O280 notes bullet (~4726), th
 
 ### Finish
 
-1. **Whole-branch review** of `4b9d1d01..HEAD`, against the rulings, the settled calls, the spec gaps and Review Focus, in two lanes:
+1. **Whole-branch review** of `53a57c3a..HEAD`, against the rulings, the settled calls, the spec gaps and Review Focus, in two lanes:
    - (a) the server: Task 1, with Review Focus 1–3. The reviewer reads `administers` against `administering_or_forbidden`, and the tag path in `get_sidecar`.
    - (b) the web, the guard and the docs: Tasks 2–4, with Review Focus 4–5. The reviewer re-reads each clause of the freshness sentence against the code.
 

@@ -1,7 +1,7 @@
 # O220: an account can be left seeing no library — design
 
 **Date:** 2026-10-17. **Branch:** `o220-no-library`, from `main` at
-`7a5b7f22`. **Closes:** O220. **Reverses:** O205's guard and the "last tick
+`3d98a2f7`. **Closes:** O220. **Reverses:** O205's guard and the "last tick
 cannot be cleared" half of O193 (§4, §7).
 
 The user wants a library removable even when it is the only one some account
@@ -16,7 +16,7 @@ behaviour rather than on the refusal this deletes.
 
 ## 0. What exists, read on 2026-10-17
 
-Read at `7a5b7f22`. Nothing here was measured.
+Read at `3d98a2f7`. Nothing here was measured.
 
 - An account's grant is its rows in `user_library` (migration 015). There is
   no other grant column. **No rows means every library**, and nothing can

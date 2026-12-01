@@ -8,7 +8,7 @@
 
 **Tech Stack:** React 19 + react-router, CSS custom properties and container queries, vitest (`node`, `jsdom` and `browser` projects in `web/vite.config.ts`).
 
-**Spec:** `docs/superpowers/specs/2026-10-20-config-grouping-design.md`: §1, §2 and §4's closing paragraphs ("The rest follow the same pattern" to "Help text") and §6, for Rules, `/account`, About and Licence (§0's PR 3). **Branch:** `config-grouping-3` in the main checkout `/home/davey/projects/taiyaku`, from `main` at `a4c58019`.
+**Spec:** `docs/superpowers/specs/2026-10-20-config-grouping-design.md`: §1, §2 and §4's closing paragraphs ("The rest follow the same pattern" to "Help text") and §6, for Rules, `/account`, About and Licence (§0's PR 3). **Branch:** `config-grouping-3` in the main checkout `/home/davey/projects/taiyaku`, from `main` at `1d986701`.
 
 ## Rulings
 
@@ -83,7 +83,7 @@
 ## Before Task 1
 
 - [ ] Record the baseline:
-  - The forge's commit status for `a4c58019` (gitea MCP, or `curl` per the Gitea memory).
+  - The forge's commit status for `1d986701` (gitea MCP, or `curl` per the Gitea memory).
   - `main`'s lint warning count.
   - The node, jsdom and browser projects run once on this branch, each into a log, with their totals and any failing tests. The ledger records these.
 
@@ -336,4 +336,4 @@ Admins can already set another account's password on its page. The user asked; n
 
 ### After the tasks
 
-The whole-branch review (`scripts/review-package a4c58019 HEAD`, split by slice if the diff is large), one fix wave, a review of the fixes, the claim check over the status entries, README and PR body, then the push and PR asks. No Rust is planned; if none changed, the mutation sweep is recorded as not run, with `git diff --stat main -- crates` as the reason.
+The whole-branch review (`scripts/review-package 1d986701 HEAD`, split by slice if the diff is large), one fix wave, a review of the fixes, the claim check over the status entries, README and PR body, then the push and PR asks. No Rust is planned; if none changed, the mutation sweep is recorded as not run, with `git diff --stat main -- crates` as the reason.

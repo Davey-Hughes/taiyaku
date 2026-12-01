@@ -20,7 +20,7 @@ No migration.
 
 **Tech Stack:** Rust (`taiyaku-serve`, `taiyaku-library`), TypeScript/React (`web/`), vitest projects `node`, `jsdom` and `browser`.
 
-**Spec:** `docs/superpowers/specs/2026-11-12-go-public-design.md`, cited as "spec §n". This plan implements §5 (lane 3) and follows §7 (overlaps, merge order) and §9 "Lane 3". The code was surveyed at main ec4eb11c in `.superpowers/sdd/deploy-evidence/survey-accounts.md`. O184's task is `docs/superpowers/plans/2026-11-10-pre-deploy-missing-works.md`, "Part 2, Task 4". Its line numbers are stale; this plan gives them again at ec4eb11c. Locations are by symbol. Line numbers are hints taken at ec4eb11c.
+**Spec:** `docs/superpowers/specs/2026-11-12-go-public-design.md`, cited as "spec §n". This plan implements §5 (lane 3) and follows §7 (overlaps, merge order) and §9 "Lane 3". The code was surveyed at main e3549e16 in `.superpowers/sdd/deploy-evidence/survey-accounts.md`. O184's task is `docs/superpowers/plans/2026-11-10-pre-deploy-missing-works.md`, "Part 2, Task 4". Its line numbers are stale; this plan gives them again at e3549e16. Locations are by symbol. Line numbers are hints taken at e3549e16.
 
 **Rulings** (binding; do not re-open):
 - **The owner, 2026-11-12:**
@@ -162,7 +162,7 @@ No migration.
 
 ## Global Constraints
 
-- **Lanes.** Lanes 1, 2 and 3 run at once, each in its own git worktree on its own branch, cut from main once the spec PR merges. Call that commit BASE; ec4eb11c is provisional.
+- **Lanes.** Lanes 1, 2 and 3 run at once, each in its own git worktree on its own branch, cut from main once the spec PR merges. Call that commit BASE; e3549e16 is provisional.
   - `W=/home/davey/projects/taiyaku/.claude/worktrees/go-public-3`.
   - `E=/home/davey/projects/taiyaku/.superpowers/sdd/deploy-evidence/lane-3`, in the MAIN checkout, so reports survive the worktree.
   - Every command runs against `$W` by absolute path. Never `cd`: it is zoxide here. Where a tool must run from a directory, write `builtin cd <dir> && …` in that one call.
@@ -211,7 +211,7 @@ The failure modes the spec implies that no task's tests would otherwise exercise
 
 ## Pre-flight rulings (controller, 2026-11-12; binding, override the task text where they differ)
 
-From the pre-flight scan `.superpowers/sdd/deploy-evidence/lane-3/preflight.md` (0 BLOCKER, 3 Important, 24 Minor). BASE is **28b18b60** (the spec PR's merge; docs-only over ec4eb11c).
+From the pre-flight scan `.superpowers/sdd/deploy-evidence/lane-3/preflight.md` (0 BLOCKER, 3 Important, 24 Minor). BASE is **f4779d7c** (the spec PR's merge; docs-only over e3549e16).
 
 - **Task 1 (I3, Important).** `a_document_that_does_not_parse_is_refused_before_the_grant_is_asked` (routes/tests.rs ~6104) joins class (b): its truth half expects the gate's 403, alike for the granted, the hidden and the unknown slug; its notes half is unchanged. Files also: `held` in auth/tests.rs (~3128, ~3190-3209) reads notes alone, and the KeepsUnseen comment ("a note and a truth box") is corrected — notes are the only `KeepsUnseen` route left.
 - **Task 2 (I2, Important).** `every_route_naming_a_work_answers_a_hidden_one_as_a_slug_no_work_holds` (routes/tests.rs ~5932-6012) is kept: exempt `/api/works/{work}/alignments` from `told_apart` by name, with the reason (O58: no request from a limited account reaches its grant); keep the hidden-equals-unknown assertion for it and keep `walked == 13`. Record it as its own class in T2-report.

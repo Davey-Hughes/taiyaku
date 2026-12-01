@@ -18,7 +18,7 @@ Web only: no server, API or route change.
 
 **Tech Stack:** TypeScript/React 19 (`web/`); the vitest projects `node`, `jsdom` and `browser` (Chromium, two launches: `*.scrollbars.browser.test.tsx` runs only in the one that shows scrollbars).
 
-**Spec:** `docs/superpowers/specs/2026-11-14-compact-series-tiles-design.md`, approved by the owner on 2026-11-14 and committed at 60f25185 on main 64ffd2b7 (#247's merge, which changed none of the web files below). Every (owner) and (controller) decision in it is settled, its "Settled after review" list included. The prototype's diff, `.superpowers/sdd/compact-tiles-evidence/prototype-round5.diff`, is the reference for fades, offsets and ordering the spec leaves unstated: read it, never copy it (its comments say "O283 prototype"). Line numbers below are hints at 60f25185; locate by symbol.
+**Spec:** `docs/superpowers/specs/2026-11-14-compact-series-tiles-design.md`, approved by the owner on 2026-11-14 and committed at 60f25185 on main 6867ed4c (#247's merge, which changed none of the web files below). Every (owner) and (controller) decision in it is settled, its "Settled after review" list included. The prototype's diff, `.superpowers/sdd/compact-tiles-evidence/prototype-round5.diff`, is the reference for fades, offsets and ordering the spec leaves unstated: read it, never copy it (its comments say "O283 prototype"). Line numbers below are hints at 60f25185; locate by symbol.
 
 **Spec gaps found against the code** (each settled in the task named):
 1. The hiding rule's condition written as `(hover: hover) and not (any-pointer: coarse)` is not valid Media Queries 4 (`and` takes a parenthesised condition, and `not …` is not one), so Chromium would read it as `not all` and never hide `i`. Written `(hover: hover) and (not (any-pointer: coarse))`. Task 3.
@@ -70,7 +70,7 @@ Web only: no server, API or route change.
   - Load the UI face before the editor first mounts (`document.fonts.load` on the form's font): `fitTitle` measures on mount, and a face that lands later changes no width.
   - Chromium crashes: a red browser run with import or connection errors and no failed assertion is headless Chromium crashing. Check `coredumpctl list` and `/proc/loadavg`, then rerun the whole project.
 - **Watched mutations.** Every new or tightened assertion is watched failing. Put the named defect in by hand, watch the test go red on its assertion (not on a throw from setup), restore it, and check the restore with `git diff`. Record each in the task report: the defect, the test, the message.
-- **Pre-existing failures** count only if the same command fails at main 64ffd2b7, checked in a detached scratch worktree under the session scratchpad. Copy `web/node_modules`, never symlink it, and copy `crates/taiyaku-wasm/pkg`. Report them; do not fix them.
+- **Pre-existing failures** count only if the same command fails at main 6867ed4c, checked in a detached scratch worktree under the session scratchpad. Copy `web/node_modules`, never symlink it, and copy `crates/taiyaku-wasm/pkg`. Report them; do not fix them.
 - **Classes.** `classNames.test.ts` fails on a class no selector names, and on a `HOOKS` exemption whose class gains a rule or leaves its file. Move or delete the entry with the test that selects by it.
 - **Commits.** One per task, its subject naming the O-number(s). Never `--amend`. Before committing, check the previous task's hash is an ancestor of `HEAD`. Branch `compact-tiles`, in the main checkout, no worktree. Each task's report goes to `$E/T<n>-report.md`, written by Bash (`cat >| … <<'EOF'`); the Write tool is refused under `.superpowers/`.
 - **No Rust.** If a task finds it needs a server change, it stops and reports.
@@ -335,7 +335,7 @@ Spec, "Placement" and "Contents"; gaps 7 and 8 above. No close rules yet: `i` st
 
 **Files:**
 - New `web/src/tilePanel.ts`:
-  - `contentSpan(area: Element): { start: number; end: number }`: the area's content box, left to right. It is `MetadataEditor.tsx`'s deleted `contentSpan`; recover it with `git -C /home/davey/projects/taiyaku show dd70ca14:web/src/MetadataEditor.tsx`, ~227-236.
+  - `contentSpan(area: Element): { start: number; end: number }`: the area's content box, left to right. It is `MetadataEditor.tsx`'s deleted `contentSpan`; recover it with `git -C /home/davey/projects/taiyaku show 44972585:web/src/MetadataEditor.tsx`, ~227-236.
   - `panelSpan(tile: { left: number; right: number; width: number }, gap: number, area: { start: number; end: number }): { left: number; width: number }`: the rule in Global Constraints. It is the deleted `layOpen`'s width and left (~255-264), with its half-pixel reason in the comment.
   - `layPanel(panel: HTMLElement, tile: HTMLElement): void`. It finds the grid (`tile.parentElement`) and `.library > main`, and does nothing without them. It reads the column gap and the tile's rect, then sets `panel.style.left` (relative to the tile) and `panel.style.width`.
 - `web/src/Series.tsx`:

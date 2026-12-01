@@ -27,7 +27,7 @@ React 19, vitest, biome, pnpm.
 ## Read this first
 
 **This plan was written on 2026-10-06, before F2a was built.** It was read
-against `main` at `6846c7e7` (F2a and its follow-ups merged) on 2026-10-07,
+against `main` at `544ecfbb` (F2a and its follow-ups merged) on 2026-10-07,
 and each task that main contradicts now opens with a **Corrected against
 main** block. **Where that block and the task's text below it disagree, the
 block governs.** Task 4 is new: O208's merges in `taiyaku-serve`, which the
@@ -36,7 +36,7 @@ ask.
 
 ## Global Constraints
 
-- **Branch:** `folder-move`, cut from `main` at `6846c7e7`.
+- **Branch:** `folder-move`, cut from `main` at `544ecfbb`.
 - **The spec is `docs/superpowers/specs/2026-10-05-libraries-design.md`.**
   Read "Decisions the user made, 2026-10-06, for F2", §6.2 and §12's Move
   list before Task 1, and O192's row in `docs/status.md` with "What a folder
@@ -79,7 +79,7 @@ ask.
   fixtures' plumbing is yours to fix against the code as it is. If a step's
   *claim about existing code* is wrong, stop and report.
 - **What this plan says the derive does was probed, not only read.** On
-  2026-10-06, at `062d09ef` (`main` `d963659a` plus documents), each
+  2026-10-06, at `062d09ef` (`main` `1b2d5539` plus documents), each
   arrangement Task 3 builds was made by hand in a throwaway test and derived:
   `.superpowers/sdd/folder-move-evidence/plan-probe-062d09ef.log`, with the
   probe's source beside it. What was **not** run is the move itself, which
@@ -2706,7 +2706,7 @@ one of each.
   `libraries_api/tests.rs`, `auth/tests.rs` or `tests.rs`. A test written for
   Step 3's gap, if one is needed, goes beside its neighbours.
 
-**What is written twice on `main` at `6846c7e7`** (O208's row):
+**What is written twice on `main` at `544ecfbb`** (O208's row):
 
 1. **The answer.** `config_api::RootAnswer` with `root_panicked`, and
    `libraries_api::LibraryAnswer` with `library_panicked` and

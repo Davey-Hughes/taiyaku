@@ -10,7 +10,7 @@
 
 **Spec:** [`docs/superpowers/specs/2026-09-17-style-pass-design.md`](../specs/2026-09-17-style-pass-design.md) — §5 ② and §7. This plan is its PR ②.
 
-**Branch:** `style-2-shell-library`, off `c70413e`, which already carries §7 (`aab6bea`).
+**Branch:** `style-2-shell-library`, off `867892c`, which already carries §7 (`aab6bea`).
 
 ## Decided while planning
 
@@ -2627,7 +2627,7 @@ Steps 3 to 6 need the running app, and Step 6 needs the user holding their iPhon
 
 - [ ] **Step 1: Serve the scratch copy of the real library**
 
-This branch changes nothing under `crates/` (`git diff --stat main -- crates` prints nothing), so `target/debug/taiyaku`, built at `dbd47a3`, is current. The scratch copy from ① is at `target/style-pass/lib/library.db`, with `local` / `stylepass`. Skip whatever is already listening (`ss -ltn | command grep -E ':(8491|5291) '`); otherwise start each with the Bash tool's `run_in_background`:
+This branch changes nothing under `crates/` (`git diff --stat main -- crates` prints nothing), so `target/debug/taiyaku`, built at `15ecaf3`, is current. The scratch copy from ① is at `target/style-pass/lib/library.db`, with `local` / `stylepass`. Skip whatever is already listening (`ss -ltn | command grep -E ':(8491|5291) '`); otherwise start each with the Bash tool's `run_in_background`:
 
 ```bash
 exec target/debug/taiyaku serve --addr 127.0.0.1:8491 --db target/style-pass/lib/library.db --cache target/style-pass/cache --insecure-cookies --log-requests target/style-pass/two/requests.log

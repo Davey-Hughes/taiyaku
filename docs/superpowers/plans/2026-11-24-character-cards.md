@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-23-character-cards-design.md` (approved; its §5 owner decisions and §12 calls are settled and nothing here reopens them). Every executor reads it before its task.
 
-**Worktree:** `/home/davey/projects/taiyaku/.claude/worktrees/haiyaku-cards` (below `$W`), branch `haiyaku-cards`, the design at `22f47174` on main `01b6d0ba`. `CLAUDE.md` is not in the worktree: read `/home/davey/projects/taiyaku/CLAUDE.md`. **Evidence:** `/home/davey/projects/taiyaku/.superpowers/sdd/haiyaku-cards-evidence/` (below `$EV`), in the main checkout and gitignored. Every log, mutation script and report a task names goes there, written by Bash (`>|`), never inside `$W`. It does not exist on 2026-11-24: the controller creates it (`mkdir -p`) before the first dispatch.
+**Worktree:** `/home/davey/projects/taiyaku/.claude/worktrees/haiyaku-cards` (below `$W`), branch `haiyaku-cards`, the design at `22f47174` on main `fd159687`. `CLAUDE.md` is not in the worktree: read `/home/davey/projects/taiyaku/CLAUDE.md`. **Evidence:** `/home/davey/projects/taiyaku/.superpowers/sdd/haiyaku-cards-evidence/` (below `$EV`), in the main checkout and gitignored. Every log, mutation script and report a task names goes there, written by Bash (`>|`), never inside `$W`. It does not exist on 2026-11-24: the controller creates it (`mkdir -p`) before the first dispatch.
 
 ## haiyaku 0.2.0, as this plan uses it
 

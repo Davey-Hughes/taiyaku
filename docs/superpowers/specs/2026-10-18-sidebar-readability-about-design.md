@@ -1,7 +1,7 @@
 # Sidebar, readability and About — design
 
 **Date:** 2026-10-18. **Branch:** `sidebar-readability-proto`, from `main` at
-`e4f2e4e5`. **Closes:** O221 (with the first PR). **Replaces** the Later
+`54e30525`. **Closes:** O221 (with the first PR). **Replaces** the Later
 entry "A sidebar and readability redesign" in `docs/status.md`.
 
 The user asked for "some slight redesign" after O219: keep the site's motif,

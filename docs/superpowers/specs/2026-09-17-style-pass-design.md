@@ -1,7 +1,7 @@
 # The style pass — design
 
 **Status: settled in brainstorming on 2026-09-17. ① merged as #162
-(`c70413e`), ② as #163 (`053ad8c`). ②'s details settled on 2026-09-18, in
+(`867892c`), ② as #163 (`9917047`). ②'s details settled on 2026-09-18, in
 §7; ③'s on 2026-09-19, in §8.**
 
 Written in the style of the rest of `docs/`: every decision records the
@@ -18,11 +18,11 @@ for the reader, which is behaviour and gets its own PR, ④ in §5.
 The mockups the decisions below were made against live in the brainstorming
 session's `.superpowers/brainstorm/` directory, which is gitignored. They used
 real covers and a real page from a scratch copy of the NAS library, served by
-a debug build of `dbd47a3`.
+a debug build of `15ecaf3`.
 
 ## 0. What exists
 
-Measured on `dbd47a3`, 2026-09-17.
+Measured on `15ecaf3`, 2026-09-17.
 
 **No design system.** `web/src/index.css` is 1,693 lines of global classes
 for the library, proposals and configuration screens, built on CSS system
@@ -249,7 +249,7 @@ this pass. PR ⑤, which restyles that screen, owns the question (§5).
 `index.css` becomes a list of `@import`s, which Vite inlines at build time.
 `main.tsx` and `label.tsx` keep importing it as they do now.
 
-| File | Holds | Its first rule in `index.css` at `dbd47a3` |
+| File | Holds | Its first rule in `index.css` at `15ecaf3` |
 | --- | --- | --- |
 | `styles/tokens.css` | `@fontsource` imports, colour tokens, type and spacing scales, the `--box-*` palette | the palette's `:root`, line 41; the rest new |
 | `styles/base.css` | the `html`/`body`/`#root` height chain; buttons, inputs, selects, tables, links, headings, focus | `:root`, line 1; the rest new |
@@ -460,10 +460,10 @@ rather than each PR checking its own screens alone.
 Settled with the user on 2026-09-18, before planning. What §5 ② already
 says is not repeated here.
 
-**Measured first**, on `c70413e`, with the scratch copy of the NAS library
+**Measured first**, on `867892c`, with the scratch copy of the NAS library
 served in Chromium at 390×844. The library still draws its 14 rem sidebar
 at that width, with the chips wrapping one per line, as §0 found on
-`dbd47a3`. With the sidebar column hidden by an injected rule and the grid
+`15ecaf3`. With the sidebar column hidden by an injected rule and the grid
 set to one column, a series page gave two volume columns of 155.5 px, and
 an open alignment panel and metadata editor fitted inside their tile: the
 volume grid needs a narrower frame, not a new layout.
@@ -699,11 +699,11 @@ at 390×844 with a real page and real strip tiles from the scratch copy of the
 NAS library (in the brainstorming session's gitignored directory). What §5 ③
 already says is not repeated here.
 
-**What exists**, read from `main` at `dbb68e4` for this section:
+**What exists**, read from `main` at `5ea9ed5` for this section:
 
 - The `single`, `two` and `scroll` buttons sit in flow above the page at all
   times — `App.tsx`'s toolbar row, outside `Chrome`. Measured in the
-  browser project on `dbb68e4`, in Chromium with the fonts ① bundles: the
+  browser project on `5ea9ed5`, in Chromium with the fonts ① bundles: the
   row is 37 px tall and the page area below it 863 px at 1440×900 (987 at
   768×1024), so the row costs 37 px of every height-bound page.
   There is no layout key: the Settings panel's Layout section is the only
@@ -983,7 +983,7 @@ On top of §5's list for every PR:
 Settled with the user on 2026-09-20, before planning. What §5 ④ already says
 is not repeated here.
 
-**What exists**, read from `main` at `333b3ab` for this section:
+**What exists**, read from `main` at `26115a9` for this section:
 
 - **The chrome has exactly two ways to appear**, and `setChromeVisible` has
   exactly two call sites: `keyPlan`'s `Tab`, which `App.tsx` answers with

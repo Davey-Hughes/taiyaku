@@ -21,7 +21,7 @@ first; it records which alternatives each decision beat.
 
 ## Global Constraints
 
-- **Branch:** `o134-sharper-strip-tile`, off `main` at `db5bb80b`. The remote
+- **Branch:** `o134-sharper-strip-tile`, off `main` at `53919b8b`. The remote
   is squash-only: the PR body becomes the one commit message.
 - **Never run the gate with `TAIYAKU_CORPUS` set.** `env -u TAIYAKU_CORPUS scripts/check-all.sh`,
   and quote the `all green` line when reporting it — piping it through `tail`

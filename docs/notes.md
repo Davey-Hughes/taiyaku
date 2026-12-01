@@ -11874,7 +11874,7 @@ is not. So moving the modules out took every one of them out of coverage.
 
 | | files | lines | covered | lines % |
 | --- | ---: | ---: | ---: | ---: |
-| inline, 174619c | 44 | 19486 | 18979 | 97.40% |
+| inline, ac327e2 | 44 | 19486 | 18979 | 97.40% |
 | in their own files | 45 | 7421 | 6986 | **94.14%** |
 
 **Roughly 12,000 of the 19,486 lines were test code measuring itself.** Test
@@ -11940,7 +11940,7 @@ copies disagree — and was not made here.
 
 `15041 lines, 14402 covered, 95.75%`, `38 files` and a `413 covered lines` blind
 spot appear in `scripts/coverage-floor.mjs`, `.forgejo/workflows/ci.yml`,
-`docs/ci.md` and `docs/status.md`. Measured at 174619c, before this branch
+`docs/ci.md` and `docs/status.md`. Measured at ac327e2, before this branch
 touched anything, the tree was already at 19486 lines, 18979 covered, 97.40%
 over 44 files with an 857-line blind spot. Nothing derives those numbers, and
 the test count beside them — the one figure a gate does derive — has been correct
@@ -13368,7 +13368,7 @@ link (one existing test replaced by three). Counted with
 `cargo nextest list --workspace --all-features`.
 
 `web/`'s figures in `status.md` were **already stale before this branch**, and
-by more than it changed. Measured on `main` at `3595b02`: 1,030 in the `node`
+by more than it changed. Measured on `main` at `c6e514d`: 1,030 in the `node`
 project and 497 in `jsdom`, against the 1,024 and 488 recorded — 1,527 rather
 than 1,512. This branch adds seven `jsdom` tests, so the corrected pair is
 1,030 and 504. Both projects were run on `main` and again on the branch rather
@@ -14194,7 +14194,7 @@ moment that loop was deleted, which is passing for the wrong reason.
 
 **The before figure was taken with the same counter, not inferred.**
 `crates/taiyaku-library/src/browse.rs` and its `tests.rs` were restored to
-`c85c357`, the instrumentation re-applied to that version alone, and the
+`a665eec`, the instrumentation re-applied to that version alone, and the
 measurement re-run — so the only difference between the two columns is the
 query shape.
 
@@ -15899,7 +15899,7 @@ first.
 
 ### The slide is dilution, not regression
 
-Re-measured on `main` at `b6a1a0a`: 97.42 / **92.80** / 99.16 / 99.22 over 108
+Re-measured on `main` at `471b3c9`: 97.42 / **92.80** / 99.16 / 99.22 over 108
 files, branches **2619/2822**. Splitting that report against `git log` — the 42
 web source files added since 2026-08-15, none deleted and none renamed in the
 window, so the two sets are exactly the old tree and C4's three UI PRs:
@@ -15943,7 +15943,7 @@ and 30 uncovered ones. Predicted before the edit and measured after:
 
 | | branches | pct | margin |
 |---|---|---:|---:|
-| `main` at `b6a1a0a` | 2619/2822 | 92.80 | 0.80 |
+| `main` at `471b3c9` | 2619/2822 | 92.80 | 0.80 |
 | after `messageOf` | 2571/2744 | 93.69 | 1.69 |
 | after nine guard tests | 2580/2744 | 94.02 | 2.02 |
 | after the `Tab` test | 2581/2744 | **94.05** | **2.05** |
@@ -16419,7 +16419,7 @@ built the tag for the same rendering separately, as
 **It was reached once, on the branch that introduced it.** The first version
 of this entry said it had never been reached, on the strength of `git log -S`
 on `main`: the resized tag and `PAGE_FORMAT_VERSION = 2` arrive in the same
-commit, `f81913d` (#35), and there is no `= 1` on `main` at all. But `main`
+commit, `f261f0c` (#35), and there is no `= 1` on `main` at all. But `main`
 holds only #35's squash. The whole-branch review read the PR's own commits,
 which `refs/pull/35/head` keeps:
 
@@ -16632,7 +16632,7 @@ answered `None`. `routes::get_page` then read the page again to serve it. The
 row deferred the fix until a page turn had been timed on the editions it names.
 
 **Substrate.** Everything below ran on the development workstation: 32 cores,
-the corpus on local NVMe with a warm page cache, a release build of `4ff7c6a`
+the corpus on local NVMe with a warm page cache, a release build of `173d83b`
 serving a scratch copy of `gotoubun-v01`'s sidecar with every member path made
 absolute, and a scratch database and cache. It is **not** the production host,
 which is a container on the Unraid NAS. The 1-minute load average is given
@@ -16938,11 +16938,11 @@ per URL, so prefetch warmed nothing a turn drew. The row asked for a page turn
 on `en-mono`, where decode dominates, timed before the fix and after it.
 
 **Substrate.** The development workstation: 32 cores, the corpus on local NVMe
-with a warm page cache, and a release build of `3e06320`, which this branch
+with a warm page cache, and a release build of `9c8b817`, which this branch
 does not change. It served a scratch copy of `gotoubun-v01`'s sidecar with
 every member path made absolute, a scratch database, and a new, empty
 `--cache` for every run. It is **not** the production host. The reader was the
-production bundle, built with `vite build` once from `3e06320` and once from
+production bundle, built with `vite build` once from `9c8b817` and once from
 this branch, each served by `vite preview` through the same `/api` proxy. The
 browser, driven by Playwright, reported itself as Chrome 153 on Linux. The
 1-minute load average read 2.13, 2.43 and 2.74 before the first, second and
@@ -16963,9 +16963,9 @@ The runs alternated: before, after, before, after.
 
 | run | build | median | p90 | worst | drawn pages requested after the keypress | page requests, full size / `?w=1024` | transferred |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `3e06320` | 229.5 ms | 339.9 ms | 341.6 ms | 36 of 36 | 55 / 38 | 91.78 MB |
+| 1 | `9c8b817` | 229.5 ms | 339.9 ms | 341.6 ms | 36 of 36 | 55 / 38 | 91.78 MB |
 | 2 | this branch | 3.8 ms | 6.9 ms | 16.2 ms | 0 of 36 | 0 / 44 | 6.86 MB |
-| 3 | `3e06320` | 210.6 ms | 325.7 ms | 381.0 ms | 36 of 36 | 55 / 38 | 91.78 MB |
+| 3 | `9c8b817` | 210.6 ms | 325.7 ms | 381.0 ms | 36 of 36 | 55 / 38 | 91.78 MB |
 | 4 | this branch | 3.1 ms | 7.4 ms | 7.5 ms | 0 of 36 | 0 / 42 | 6.86 MB |
 
 Twenty turns drew 36 pages: sixteen landed on a pair and four on a page drawn
@@ -17096,7 +17096,7 @@ Fixture: the browser pass's own `target/browser-check/library.db`, its shelf
 hardlinked from `corpus/`, served by `target/release/taiyaku serve` on
 127.0.0.1:8137 with `--insecure-cookies` and a scratch `--cache`; no crate
 changes on this branch. Two bundles were built into scratch with `vite build`:
-`dist-before` with `main`'s `Chrome.tsx` (`0ae0eaf`) copied over the branch's
+`dist-before` with `main`'s `Chrome.tsx` (`4eda8d8`) copied over the branch's
 for the build and restored after (checked with `cmp`), and `dist-after` from
 the branch. `web/src` differs from `main` only in `Chrome.tsx` and two test
 files, and no test file is part of a bundle. Each was served by `vite preview`,
@@ -17235,7 +17235,7 @@ finished loading … not wrapped in act"; `scheduleCallback$1` pushes work onto
 the act queue whenever one exists, without reading the flag; and
 `react.development.js`, where `act` lives, never names it. The profiling build
 has the same function and the same two callers. The flag and the claim entered
-together in `f81913d` (2026-08-09), with `react` already at `^19.2.8`, and this
+together in `f261f0c` (2026-08-09), with `react` already at `^19.2.8`, and this
 file's record of that ("`act` was not flushing effects") was read off the
 warning.
 
@@ -17410,7 +17410,7 @@ All twenty `library::tests::scan*` tests pass on the branch.
   measured.
 - `add_root_checked`'s doc named `import` as a caller of `add_root`. It never
   was: `git log -S'add_root('` over the CLI's `library.rs` and `main.rs` finds
-  one commit, `cec59e2`, which added `scan`'s call, and over
+  one commit, `16fd570`, which added `scan`'s call, and over
   `taiyaku-library`'s `import` module finds none. Corrected.
 
 ## O79: a progress document commits once — 2026-09-14
@@ -17428,7 +17428,7 @@ the document, or a database error".
 `progressdoc::from_json` deserialises the whole text — as a `ProgressDoc`, and
 failing that as the bare legacy `Progress` — and returns before
 `apply_progress`'s loop begins, so a malformed position anywhere in a document
-fails with nothing written. The function is the same in `91b08d8`, the commit
+fails with nothing written. The function is the same in `ddd54d8`, the commit
 that filed O79, as on `main`; in that commit the loop already called
 `state::put_progress_at`, not the `state::put_progress` the row names.
 `a_progress_json_that_does_not_parse_is_reported_and_skipped` already asserted
@@ -17592,12 +17592,12 @@ unbuffered path, it returned without one, so there was nothing newer to drop the
 decode still in flight, and it was drawn when it settled.
 
 The `src === shown` return is already in `PageView.tsx` at #10 (`5172922`).
-There, and at `f81913d^`, `presentWhenDecoded` called `present` only
+There, and at `f261f0c^`, `presentWhenDecoded` called `present` only
 `if (!stale())`, and `stale` is true once `latestRef` has moved off the request,
-so a return was safe. #35 (`f81913d`) removed that gate so a flick shows
+so a return was safe. #35 (`f261f0c`) removed that gate so a flick shows
 intermediate pages, and added the ordering: `git log -S` on `main` finds "does
 not gate this" in `decode.ts` and `inOrder` in `PageView.tsx` first in
-`f81913d`.
+`f261f0c`.
 
 ### In a browser, before and after
 
@@ -17610,8 +17610,8 @@ between vite's `/api` proxy and the server held any request whose URL matched a
 pattern, for a set time, before forwarding it, and logged when it held, sent
 and got each answer back. The browser, driven by Playwright, reported
 `Chrome/153.0.0.0` on Linux. Before the fix the reader was `vite` in
-development at `19a6988`. After it, the reader was two production bundles,
-built with `vite build` from `19a6988` and from this branch and served by
+development at `9404323`. After it, the reader was two production bundles,
+built with `vite build` from `9404323` and from this branch and served by
 `vite preview` through the same proxy, with the server restarted on a new
 `--cache`.
 
@@ -17670,7 +17670,7 @@ settles while unbuffered.
 
 `PageView`'s own doc comment said `presentWhenDecoded`'s `stale()` check
 decides which attempt may touch the image, which has not been so since #35:
-`f81913d^` presents only `if (!stale())`, and `f81913d` presents every decode
+`f261f0c^` presents only `if (!stale())`, and `f261f0c` presents every decode
 that settles. It now names `ordering.ts` and `inOrder` instead.
 
 `PageView.tsx` stays at 100% on all four coverage measures. The web aggregate
@@ -17746,7 +17746,7 @@ server started. After the last run, with every server stopped by PID,
 Neither row closes. Each describes a gap the code has since partly filled, so
 each keeps its prose as written and gains an in-place note saying what moved.
 Both were flagged while classifying the open rows on 2026-09-14 and are
-re-measured here on `6a2e72d`. The same pass escapes seven rows whose cells did
+re-measured here on `263277c`. The same pass escapes seven rows whose cells did
 not render.
 
 *O77 has since closed, on #153; O51 is still open. Marked here rather than
@@ -17787,7 +17787,7 @@ the next one.
 ### O51: both columns are written
 
 - `git log -S'UPDATE root SET last_scan_at' -- crates` names one commit,
-  `46bf9e1` (#105).
+  `d888682` (#105).
 - `scan_root`'s callers outside tests are `taiyaku-cli`'s `library scan`,
   `taiyaku-serve`'s `POST /api/library/roots/{id}/scan`, and the corpus check in
   `corpus.rs`.
@@ -17853,14 +17853,14 @@ before the ten handler runs and after the last run of this section.
 
 ### The premise, re-proved
 
-On `6a2e72d`'s code, with `get_progress`'s closure moved (`routes.rs` line
+On `263277c`'s code, with `get_progress`'s closure moved (`routes.rs` line
 1323): `2129 tests run: 2129 passed, 4 skipped`, and
 `a_progress_read_does_not_stall_the_runtime` passed in 0.045 s. Nothing else in
 the workspace saw it.
 
 ### The handlers, enumerated
 
-`routes.rs` at `6a2e72d` holds ten `tokio::task::spawn_blocking(` calls, one in
+`routes.rs` at `263277c` holds ten `tokio::task::spawn_blocking(` calls, one in
 each of `list_works` (line 410), `get_page` (793), `get_thumb` (864),
 `get_notes` (995), `put_notes` (1066), `get_truth` (1177), `put_truth` (1246),
 `get_progress` (1323), `put_progress` (1364) and `patch_alignments` (1647).
@@ -18010,11 +18010,11 @@ own password, was mounted only by `App.tsx`, which `Routes.tsx` mounts on
 `/read/:work` alone, and that C4 PR C's `UserRow` sends an administrator there
 when `users_api::patch_user` refuses a reset of their own password.
 
-### The premise, on `main` (`6a2e72d`)
+### The premise, on `main` (`263277c`)
 
 - `Routes.tsx` declared seven routes: `/`, `/series/:id`, `/search`,
   `/proposals`, `/config/*`, `/read/:work` and `*`. None was an account route.
-- `git grep '<Account' 6a2e72d -- web/src` found it rendered in `App.tsx`
+- `git grep '<Account' 263277c -- web/src` found it rendered in `App.tsx`
   alone outside the tests, which are `Account.test.tsx`'s mounts and a comment
   in `App.test.tsx`. `App.tsx` renders it unconditionally with `visible={accountOpen}`, and
   `accountOpen` is set by `keyPlan`'s `open-account`, which `keys.ts` binds to
@@ -18368,7 +18368,7 @@ was the write half: a store fault during an accept answered 409, because
 
 ### What each `Err` was, on `main`
 
-Read from `proposals.rs` at `6a2e72d`, following each function's own `?` and
+Read from `proposals.rs` at `263277c`, following each function's own `?` and
 every helper it reaches. *Refusal* is a state the library declines, *missing*
 is no such proposal, and *store* is an error SQLite returned.
 
@@ -18403,7 +18403,7 @@ first. The three writes had all three classes in one type.
 
 ### The row, against the code
 
-Two of its claims did not hold in `791df0a` (#88), the commit that filed the
+Two of its claims did not hold in `695f583` (#88), the commit that filed the
 row and added `Offer`, and do not hold on `main`:
 
 - `evidence` did not report "the library refuses this" as an `Err`. It read
@@ -18784,7 +18784,7 @@ Five findings from the O70, O71, O78 and O83 branches were recorded in those
 branches' notes and not opened, because each would have moved the open count on
 a branch that was closing something else. They are opened here with no code
 change. Two already carry their measurement where they were found. The other
-three are re-read here on `332a5ca`.
+three are re-read here on `2f51bd3`.
 
 - **O114**, a rescan minting a second series after a title correction: "O83",
   "A rescan after the correction, seen and not acted on".
@@ -18982,13 +18982,13 @@ unchanged.
 ### Eight handlers, not four
 
 `refuse_if_hidden` is `pub(crate)`. A search for both names across `crates/`
-on `aaacc2b` finds four callers besides the four the row named:
+on `a55818d` finds four callers besides the four the row named:
 `opds::stream_page`, `opds::cover`, `download::edition` and
 `download::member`, each asking `refuse_if_hidden` first in the handler,
 before its own `spawn_blocking`. Nothing else calls either check.
 
 The stall test below, run with only the tests, their fixture and `pub(crate)`
-on the two OPDS handlers added to `aaacc2b`, failed with every one of the
+on the two OPDS handlers added to `a55818d`, failed with every one of the
 eight stalled, and every call answered 200:
 
 ```
@@ -19033,7 +19033,7 @@ rather than three also keeps all three inside what the stall test measures.
   `patch_alignments` the body `not a correction`: 404 for root 2, 400 for
   root 1.
 
-The second and third also pass on `aaacc2b`'s handlers. They hold an order the
+The second and third also pass on `a55818d`'s handlers. They hold an order the
 fix had to keep, not one it changed.
 
 **What the stall test cannot see.** The watchdog holds the library's mutex
@@ -19047,7 +19047,7 @@ Each change was applied to the final code by a script that checked it replaced
 exactly one occurrence, or the named one of two. The script then ran
 `cargo test --workspace --all-features --no-fail-fast`, restored the file and
 compared its sha256. The eight "back on the async worker" changes call a
-synchronous copy of the check as `aaacc2b` had it, appended to `routes.rs` for
+synchronous copy of the check as `a55818d` had it, appended to `routes.rs` for
 that run only. Every run compiled. The control counted 2156 passed and 0
 failed, and each red run 2156 less the failures listed.
 
@@ -19140,7 +19140,7 @@ from, and a test that fails if a new one is written the old way.
 Two copies of one test binary were started together, ten times, with one
 `TMPDIR` shared between the two copies and a different one for each binary.
 That is what two checkouts sharing `/tmp` look like, reduced to one checkout.
-The binaries were built from `aaacc2b`. Each filter passed on its own first.
+The binaries were built from `a55818d`. Each filter passed on its own first.
 
 | binary, filter | attempts with a failure | copies that failed | what they said |
 | --- | --- | --- | --- |
@@ -19175,14 +19175,14 @@ taken, for the reason the helpers this replaces gave: the workspace's
 dependency list is short enough to quote in `docs/status.md`, and this is the
 whole of what that crate would be used for.
 
-There were four copies of the same shape on `aaacc2b` —
+There were four copies of the same shape on `a55818d` —
 `taiyaku-read`'s `format/tests.rs`, `taiyaku-library`'s `tests.rs` and
 `export/tests.rs`, and `taiyaku-serve`'s `test_support::Fixture` — and each is
 now this type. `Fixture` stays in `taiyaku-serve` as a type alias for it.
 
 ### What moved
 
-On `aaacc2b`, `git grep 'temp_dir()'` over `crates/` counts 138 lines in 32
+On `a55818d`, `git grep 'temp_dir()'` over `crates/` counts 138 lines in 32
 files. On this branch, untracked files included, it counts five, all in the
 helper's own two files: its one call, its test's assertion that a directory
 is under the temp dir, and the standing check's name and two lines of its
@@ -19192,7 +19192,7 @@ doc. The rest, by shape:
   file the test wanted inside it.
 - **A name a helper was handed.** `taiyaku-serve`'s `test_support::work`,
   `state`, `state_with_two_editions`, `work_with_edition_key` and `log` take a
-  directory rather than a name; `aaacc2b` held over 160 calls to them. So do
+  directory rather than a name; `a55818d` held over 160 calls to them. So do
   seventeen local helpers in `taiyaku-serve`'s test modules and seven in
   `taiyaku-cli`'s. Each caller makes a guard just before the statement that
   needs it and passes `&tmp`. `test_support::cleanup` and its 156 calls are
@@ -19425,7 +19425,7 @@ wait off it in ten handlers without timing it either.
 
 O119's table ("O119") was read on O115's branch (`67f2f5b`), not on `main` as
 it stands, so it was not reused. A script over `crates/taiyaku-serve/src/` at
-`a57fde4`, read through `git show` with test files and `test_support.rs`
+`332e3ae`, read through `git show` with test files and `test_support.rs`
 excluded, blanked comments and string literals, found the parentheses of every
 `spawn_blocking(` call, and listed every `.conn()` and `.working()` on a
 library outside them: 28 of 79. A second script placed every call of the
@@ -19482,7 +19482,7 @@ rest, and collects the calls that stalled.
   inserts root 1 and moves every member under it, because a scanned member's
   `root_id` is NULL here too, and no grant admits one.
 
-With only the test added to `a57fde4`, it failed at its last assertion, so all
+With only the test added to `332e3ae`, it failed at its last assertion, so all
 fourteen calls had answered as asserted:
 
 ```
@@ -19552,7 +19552,7 @@ passed the `taiyaku-library` suite. "O77 and O51" above found it caught on
 alone, a test that pins a preview against a real save and does not name the
 guard.
 
-### Before the test, on `eeff032`
+### Before the test, on `87b507f`
 
 The substitution was applied by hand in place (one match), then
 `cargo nextest run --workspace --all-features --no-fail-fast`, then `git
@@ -19622,7 +19622,7 @@ it, fourteen in `derive::tests`, one in `proposals::tests` and one in
 The entry `derive.rs:1451:51: replace && with || in unattached_chapter_dirs` is
 removed, with its `derive.rs` heading, which held nothing else. It was the
 third of that file's three kinds, a missing assertion, and a test now names it.
-Its key was stale as well: the guard sits at line 2392 on `eeff032`.
+Its key was stale as well: the guard sits at line 2392 on `87b507f`.
 
 `scripts/mutants-baseline.mjs`'s header said "92 of the 105 entries below are
 untriaged". Counted over the lines after `<!-- entries -->`, the file held 116
@@ -19749,11 +19749,11 @@ O119 ("What remains") recorded that `opds::work_feed`'s
 `download::advertised_type` asks the filesystem on the async worker, that it is
 not the library's mutex, and that it was not measured. O116 ("What remains")
 recorded it again, and neither changed it. The user chose on 2026-09-15 to file
-and fix it on one branch, so O120 opens and closes here, on `main` at `eeff032`.
+and fix it on one branch, so O120 opens and closes here, on `main` at `87b507f`.
 
 ### What the handler does on the async worker, read
 
-Every step of `work_feed`'s body on `eeff032`, in order:
+Every step of `work_feed`'s body on `87b507f`, in order:
 
 | step | what it does | on the async worker |
 | --- | --- | --- |
@@ -19795,7 +19795,7 @@ read by hand. `corpus.rs` is `#[cfg(test)]` and is left out.
 
 | where | call | where it runs |
 | --- | --- | --- |
-| `download::passthrough_extension` | `is_file()` | from `advertised_type`: **the async worker** on `eeff032`, which is this item, and the blocking pool since; and from `download::prepare`, inside `download::edition`'s `spawn_blocking` |
+| `download::passthrough_extension` | `is_file()` | from `advertised_type`: **the async worker** on `87b507f`, which is this item, and the blocking pool since; and from `download::prepare`, inside `download::edition`'s `spawn_blocking` |
 | `download::prepare` | `metadata` | inside `download::edition`'s `spawn_blocking` |
 | `download::prepare_member` | `is_dir()`, `metadata` | inside `download::member`'s `spawn_blocking` |
 | `download::passthrough` | `File::open` | on the thread each download route starts for its body: `produce`'s in `edition`, and `member`'s own |
@@ -19864,7 +19864,7 @@ with nothing applied, passed 586 of 586.
 
 | change | failed | message |
 | --- | --- | --- |
-| `work_feed` as on `eeff032`: no trip, `advertised_type` called in the loop | the new test alone, 585 passing | `…/work/volume.pdf was statted by thread(s) ["2301903"], which the runtime did not start: the async worker is 2301903 and the blocking pool is []` |
+| `work_feed` as on `87b507f`: no trip, `advertised_type` called in the loop | the new test alone, 585 passing | `…/work/volume.pdf was statted by thread(s) ["2301903"], which the runtime did not start: the async worker is 2301903 and the blocking pool is []` |
 | `advertised_types` calling its closure in place of `spawn_blocking` | the new test alone, 585 passing | the same, with thread `2311209` both the one that statted and the async worker, and an empty blocking pool |
 | the loop declaring `CBZ_TYPE` for every edition, its answers unread | the new test alone, 585 passing | the child's `` `raw`'s acquisition link must declare application/pdf `` |
 | `advertised_types` typing every edition as the sidecar's first, `en` | the new test alone, 585 passing | the child's `` `raw`'s acquisition link must declare application/pdf `` |
@@ -19898,7 +19898,7 @@ O72 recorded that spec C3 §4's "a dismissal you disagree with later is a thing
 you have to be able to find" was met at the store and the API and nowhere a
 person could reach: `Proposals.tsx` sent `state: 'open'` and nothing else.
 
-Read before building, on `eeff032`, and each true: `proposals::list` and
+Read before building, on `87b507f`, and each true: `proposals::list` and
 `GET /api/library/proposals` take a `state`, and
 `curation::tests::dismissing_takes_a_proposal_out_of_the_open_list` already
 reads `?state=dismissed`; nothing reopens a dismissal — no route, no CLI flag,
@@ -20105,7 +20105,7 @@ Pointing both handlers back at `NoAnswer::Failed` survived.
 
 `dismiss` read the state, refused `accepted`, and then ran `UPDATE proposal SET
 state = ?1 WHERE id = ?2` with no condition. That shape is on `main` at
-`eeff032` and came in with `cec59e2`, the library scanner (#77, 2026-08-18),
+`87b507f` and came in with `16fd570`, the library scanner (#77, 2026-08-18),
 per `git log -S` on the statement. An accept committing between the read and
 the write left a `dismissed` row holding a live `created_rule_id`. Reopening
 made that worse: `reopen`'s `WHERE state = 'dismissed'` would make the row
@@ -20254,7 +20254,7 @@ assertion `left == right` failed: position slot 5 and note slot 3 on the target 
 ```
 
 It reproduced over real archives too — the drive below, run with a release
-binary built from `eeff032`.
+binary built from `87b507f`.
 
 ### What the fold does now
 
@@ -20299,7 +20299,7 @@ does not: `run.by` does, and `alignment.by` reads `hand` only on an edge
 ### Over real archives, before and after
 
 `scratchpad/o76/drive.sh BIN RUNDIR PORT`, run once with the release binary
-built from `eeff032` and once with this branch's, into
+built from `87b507f` and once with this branch's, into
 `target/o76-real-main` and `target/o76-real-branch`:
 
 1. `Go-Toubun no Hanayome - v01.cbz` from `corpus/gotoubun-v01/raw-mono` and
@@ -20322,7 +20322,7 @@ built from `eeff032` and once with this branch's, into
    the imported one into it.
 6. `serve` again and read the surviving work back.
 
-| | `main` (`eeff032`) | this branch |
+| | `main` (`87b507f`) | this branch |
 | --- | --- | --- |
 | fold line | `16 row(s) discarded` | `0 row(s) discarded, 0 alignment(s) not carried` |
 | spread flags on `en-mono` | none | `4,45,46,49,90,121,152` |
@@ -20826,7 +20826,7 @@ its page in memory through it.
 ### Timed before and after
 
 **Substrate.** This workstation, not the NAS: 32 cores, the corpus on local
-NVMe with a warm page cache. Release builds of `main` (`c2e3e72`, built in a
+NVMe with a warm page cache. Release builds of `main` (`f873682`, built in a
 detached worktree) and of this branch. Each build served a scratch copy of
 `gotoubun-v01`'s sidecar with every member path made absolute, with a fresh
 copy of a scratch database holding one admin account and its API key, and a
@@ -20851,7 +20851,7 @@ once per build before the runs: the page at `?w=1024` and at full size came
 back with the same type and size, `image/jpeg`, 197077 B, and the hit 83482 B,
 the sizes `strace` recorded under O107. Milliseconds:
 
-`main`, `c2e3e72`, 00:07:
+`main`, `f873682`, 00:07:
 | run | filmstrip | fits `?w=1024` median / p90 / max | resize `?w=768` median / p90 / max | full size median / p90 / max | cache hit median / p90 / max | n | load |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | no | 1.67 / 2.16 / 2.31 | 19.80 / 21.03 / 23.72 | 1.32 / 1.61 / 1.89 | 0.18 / 0.30 / 2.27 | 41 | 5.48 |
@@ -21953,7 +21953,7 @@ iPhone over the tailnet. Every figure below was read off the running app unless
 it says otherwise.
 
 **The planning probes.** `setChromeVisible` had exactly two call sites on
-`main` at `333b3ab` — `keyPlan`'s `Tab` and the correction path — so a finger
+`main` at `26115a9` — `keyPlan`'s `Tab` and the correction path — so a finger
 could not reach the chrome at all, which is why ③'s device pass saw the
 reader's ground and nothing the reader draws on it. `readerIntent` is declared
 inside the keydown effect, so the pointer reaches it through a ref, as
@@ -23217,7 +23217,7 @@ What this does not show: Ink, a touch context, or any browser but Chromium.
 
 The audit the accessibility pass's design puts first
 (`docs/superpowers/specs/2026-09-26-accessibility-pass-design.md` §1). It
-changes no code. Measured on branch `a11y-audit`, from `main` at `a173dd3c`.
+changes no code. Measured on branch `a11y-audit`, from `main` at `4ebd1366`.
 
 **The rig.** A copy of the real library (`/home/davey/temp/manga-test/library.db`)
 at `target/a11y/lib/library.db`, with a second account, `reader`, added to it,
@@ -23593,14 +23593,14 @@ printed nothing.
 The accessibility pass's third part
 (`docs/superpowers/specs/2026-09-26-accessibility-pass-design.md` §4):
 O154, O156, O163, O164 and O165, and the two rows the branch filed and
-closed, O173 and O174. Branch `a11y-markup`, from `main` at `16504d61`.
+closed, O173 and O174. Branch `a11y-markup`, from `main` at `55e10b9e`.
 
 **The rig**, as the audit's and §3's: `/home/davey/temp/manga-test/library.db`
 (sha256 `d5ebc0c2…a59e67`, no `-wal` or `-shm` beside it) copied to
 `target/a11y-markup/lib/library.db`, a throwaway account (`a11y8`, `admin`)
 added to the copy only, a release `taiyaku serve --db` on the copy at
 `127.0.0.1:8551`, and two production builds, each behind its own `vite
-preview`: `main` at `16504d61` and the branch at `1d074b38`, whose code is
+preview`: `main` at `55e10b9e` and the branch at `1d074b38`, whose code is
 `7595fc63`'s. Playwright-driven Chromium (`HeadlessChrome/151.0.7922.34`, as
 the account screen's session list prints it), signed in as
 `a11y8`, at 1440×900 and 390×844. Twelve captures
@@ -23719,7 +23719,7 @@ that is `Routes.tsx`'s black `.reader-route` with nothing on it — with the
 tab reading "taiyaku" and one `console.error` (O176).
 `Config.browser.test.tsx`'s "does not scroll sideways with a populated scan
 report" failed run alone with `-t` — `expected 402 to be less than or equal
-to 390` — once on `main` at `16504d61` and once on the branch, and passed on
+to 390` — once on `main` at `55e10b9e` and once on the branch, and passed on
 the branch when its whole file ran. It is not simply a matter of order: the
 same case failed inside a whole run on the reader branch on 2026-09-30 and
 twice on this one — the second time inside `scripts/check-all.sh`, with that
@@ -23864,7 +23864,7 @@ among them. The document reads 390 of 390, so `assertNoSidewaysScroll` could
 never have seen it.
 
 **Where the old comment's figures came from** (the lane's, read from its
-logs and not run twice). The case as it was at `5e09e474`, in a worktree of
+logs and not run twice). The case as it was at `930495b0`, in a worktree of
 that commit: with the defect put back and with the rule as committed alike,
 it failed alone three times of three on `expected 402 to be less than or
 equal to 390` and passed inside its file three times of three. So ⑤b's
@@ -24207,7 +24207,7 @@ changed.
 
 A classic horizontal scrollbar, drawn on the rail itself. The row asked for
 one rail measured across contexts, and this is that: `main`'s code at
-`399b3e3d`, the production build behind `vite preview`, `taiyaku serve` on a
+`8f8f9a18`, the production build behind `vite preview`, `taiyaku serve` on a
 scratch copy of the real library's database, and
 `akame-ga-kill----v01--2015--cbz` with the bars up and at least five
 thumbnails drawn. The same expressions took every row. "Taken" is the rail's
@@ -24372,7 +24372,7 @@ the lane's.
 **On the running app, before and after.** Chrome 154.0.8037.92's own tree,
 read as the chrome-devtools MCP server's page snapshot at 1440×900, on a
 production build served against a scratch copy of the real library's
-database: `main` at `399b3e3d` before, in the copy of that build that
+database: `main` at `8f8f9a18` before, in the copy of that build that
 carried O145's probe script, and `7b8c1bb8` after. On the rules screen
 a rule was selected so that its form was drawn, and on the proposals screen a
 row was opened so that its accept form was.
@@ -24575,7 +24575,7 @@ container write neither `.taiyaku/` nor the watch probe's file at the root.
 - Appdata Backup keeps taiyaku on its stop list and excludes the cache
   directory.
 
-**2026-10-05, the image job's first run on `main`** (the squash, `953b2486`):
+**2026-10-05, the image job's first run on `main`** (the squash, `9b3aef51`):
 193 s by the forge's tasks API, `run_started` 13:39:27 to 13:42:40. It pushed
 `sha-953b248` and `latest`. The job's 60-minute timeout is to be re-sized at
 the next CI change.
@@ -24803,7 +24803,7 @@ copied to scratch; the release binary at `93bd9033`; `uptime` read between
   byte-identical, then and after eight more derives. That derive also filed
   one of the four series in no library under `Volumes`, the one a
   chapter-only directory there names; the other three stayed.
-- `main` (`d1630cbb`), given the same folder on a second copy, answered
+- `main` (`b73f6e74`), given the same folder on a second copy, answered
   `1896 works … 1 rekeyed, 1 merged`: it folded the scratch volume into
   `Volumes`' first work and changed that work's content key.
 - A walk of the scratch folder and a derive of everything took 0.43 to
@@ -25417,7 +25417,7 @@ folder holding thousands of works that all join. Where O210's time goes.
 (1,896 works), with a scratch
 folder of one volume added as the library `Chapters`: 1,897 works. Over it,
 `taiyaku library scan --root <the scratch folder>` with `main`'s release binary
-at d0508b2a took 11.85, 11.83 and 11.75 s with the store on ext4, of which
+at 2ddc5cec took 11.85, 11.83 and 11.75 s with the store on ext4, of which
 1.4 s was CPU, and 0.46, 0.46 and 0.48 s with the same copy on tmpfs, where a
 sync costs nothing (`runs-ext4-tmpfs-d0508b2a.log`). `strace -c` over one ext4
 run counted 7,774 `fdatasync` calls taking 10.4 s, 1.34 ms each. A stack for
@@ -25670,9 +25670,9 @@ and 626.9 MiB in another.
 
 | build | allocator | burst | answered 401, 429 | resident before | peak | later |
 |---|---|---|---|---|---|---|
-| `main` `451f6910` | default | 40 | 40, 0 | 13.0 MiB | 709.2 MiB | not read |
-| `main` `451f6910` | default | 40 | 40, 0 | 11.0 MiB | 626.9 MiB | 33.2 MiB at 1 s |
-| `main` `451f6910` | default | 200 | 155, 45 | 13.4 MiB | 1211.8 MiB | not read |
+| `main` `ec6055aa` | default | 40 | 40, 0 | 13.0 MiB | 709.2 MiB | not read |
+| `main` `ec6055aa` | default | 40 | 40, 0 | 11.0 MiB | 626.9 MiB | 33.2 MiB at 1 s |
+| `main` `ec6055aa` | default | 200 | 155, 45 | 13.4 MiB | 1211.8 MiB | not read |
 | `7f39f666`, the cap alone | default | 40 | 40, 0 | 11.1 MiB | 603.2 MiB | 603.6 MiB at 30 s |
 | `7f39f666`, the cap alone | default | 200 | 52, 148 | 13.5 MiB | 629.6 MiB | not read |
 | `7f39f666`, the cap alone | `MALLOC_MMAP_THRESHOLD_=1048576` | 40 | 40, 0 | 11.6 MiB | 90.3 MiB | 14.4 MiB at 1 s |
@@ -25834,7 +25834,7 @@ front of the deployed server. What a wipe costs there.
 was replaced on 2026-11-14 by the owner (O286): the share, between 64 and
 160 px.*
 
-**The hand check.** `main` at `1eb5723e`, a release build and a production
+**The hand check.** `main` at `afa2e046`, a release build and a production
 build of the web app, served on this machine from a scratch copy of the test
 library's database, in the user's Firefox (asked later that day which
 browser it had been, the user said Firefox). A notch of the wheel over the
@@ -26067,7 +26067,7 @@ option in a `build` key of its own above `test`; the config already had a
 `build` key further down, which replaced it, and the new test stayed red until
 the option moved there.
 
-**The built stylesheet**, from `vite build` on `main` at 55eaac53 and on the
+**The built stylesheet**, from `vite build` on `main` at e6fbca6b and on the
 branch:
 
 | | bytes | `--lightningcss-` | `light-dark(` |
@@ -26404,7 +26404,7 @@ that reading a stamp of those volumes writes the field's name.
 
 ## Overlapping libraries PR 1 on the test library (2026-11-03)
 
-A store made by `main` 6067071d, opened, migrated and rescanned by this
+A store made by `main` c0102ef0, opened, migrated and rescanned by this
 branch's release build, on a copy of the test library at
 `/home/davey/temp/manga-test`. The commands and their output are in
 `.superpowers/sdd/overlap-evidence/pr1/drive/`, which is not committed.
@@ -30470,7 +30470,7 @@ with until it is made again.
 
 ### The rebase and its fix round (2026-11-18)
 
-Review after the rebase onto `be02b5ab` found the following. Each was changed
+Review after the rebase onto `523de0e7` found the following. Each was changed
 on this branch except O388, which stays open. The logs named are under
 `.superpowers/sdd/jxl-pages-evidence/rebase-2026-11-18/fix-round/`.
 
@@ -30540,7 +30540,7 @@ On the owner's ruling of 2026-11-19, every stage of the image and every
 the image links trixie's libarchive, `libarchive13t64` 3.7.4-4+deb13u1,
 where it linked bookworm's `libarchive13` 3.6.2. 3.7.4 was measured first, in
 `rust:1-trixie` with `libarchive-dev` 3.7.4-4+deb13u1, against main at
-3c85ee95 (#264).
+ed6f7ed8 (#264).
 
 **The owner's 21 RARs.** The probe of "RAR through libarchive: the checksum
 check (2026-11-18)" read every page of each, one by one and as whole books,
@@ -30789,7 +30789,7 @@ the first message of each, with a log per mutation.
   jxl-color parses as an enum encoding.
 
 A cargo-mutants sweep over the branch's diff, run after the review's fixes
-and the branch's first rebase onto main (`f5fa08df`), caught all 26 mutants
+and the branch's first rebase onto main (`603bf9f9`), caught all 26 mutants
 it made, none of them unviable (`docs/mutants-baseline.md`, 2026-11-19). The
 later rebase onto main changed no code the sweep mutated. cargo-mutants
 makes no mutant of the parts M6, M7, M10 and M11 put wrong by hand.
@@ -30825,10 +30825,10 @@ times main's.
 - That run (`T2d/`) passed all three; the rest of this section reports it.
 
 **The run** (`T2d/run.sh`, `T2d/verdict.md`). Two release builds on this
-desktop: main, the build of fc484285, which was the branch's merge base with
+desktop: main, the build of f9ccda8f, which was the branch's merge base with
 main when the runs were made, and the branch, the build of this branch's
-code on fc484285 (`T2d/binaries.txt`). Main's commits after fc484285, up to
-44e27960, onto which the branch was then rebased, change no Rust file but
+code on f9ccda8f (`T2d/binaries.txt`). Main's commits after f9ccda8f, up to
+00d785f1, onto which the branch was then rebased, change no Rust file but
 tests. The branch was later rebased onto a main that holds #274 (O350),
 which checks the encoded colour-profile size a page's header declares before
 jxl-oxide decodes the page; the run did not measure that check. The Bisque
@@ -31456,7 +31456,7 @@ nothing of it, and `derive::unchanged` required it NULL.
 `/home/davey/temp/manga-test` into a scratch directory: `Bocchi the Rock! -
 Anthology Comic` (two `.cbz`), `RuriDragon` (four `.cbz`) and one
 `Kaguya-sama` colour volume held as a directory of images. Main's binary at
-4b7a4f4f scanned them as two directories into a store at version 30, and the
+f95fe169 scanned them as two directories into a store at version 30, and the
 branch's binary then opened it with `library libraries`, which migrates.
 
 | | At 30 | At 31 |
@@ -31635,7 +31635,7 @@ a process of its own. The failing configuration below is
 count set. The logs named are kept locally under
 `.superpowers/sdd/2026-11-21-o399/evidence/`.
 
-- **The red, on `main` at `edbc19b4`** (`red-1-main-edbc19b4.log`, at a
+- **The red, on `main` at `dfebc492`** (`red-1-main-edbc19b4.log`, at a
   load of 72): 1500 passed, and `serve_binds_the_address_and_answers_on_it`,
   `serve_serves_the_web_app_it_is_given` and
   `serve_caches_covers_and_tiles_under_the_resolved_root` failed.
@@ -34781,7 +34781,7 @@ Two limits are known and left:
 
 **The live harness, `main` against this PR.** Run 2026-11-28, 17:09–18:29
 UTC: covers-on-back's `flash.mjs` and `m1.mjs`, unmodified, in headless
-Chromium against one release build serving `main`'s bundle (fd046381) on
+Chromium against one release build serving `main`'s bundle (6db57e52) on
 one server and this PR's, as it stood before the whole-branch review's
 fixes, on another, each with a fresh database over one
 145-archive copy of the test library. Desktop is 1440×900 and phone
@@ -34823,7 +34823,7 @@ committed.
 **The owner's iPhone, 2026-11-29.** In Safari's Web Inspector the owner
 recorded a HAR of each build and three Timelines recordings of each, the
 second and third with the memory instrument. The harness's release build served
-`main`'s bundle at fd046381, reached at port 10001, and this PR's
+`main`'s bundle at 6db57e52, reached at port 10001, and this PR's
 bundle as reviewed, before its rebase onto a later `main`, at 10002, each
 over its harness database. The returns were from a reader opened from its
 series page and from a Continue-row book; none in the first two Timelines

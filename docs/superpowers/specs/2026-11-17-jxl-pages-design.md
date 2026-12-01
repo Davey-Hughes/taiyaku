@@ -47,7 +47,7 @@ client that cannot show JPEG XL is served a JPEG made once and cached.
 - One response cached for both variants of a page, so a client that cannot
   decode JPEG XL gets the stored bytes from a cache.
 
-## What exists on main (9e50c44f)
+## What exists on main (fd41ff95)
 
 - `IMAGE_EXTENSIONS` (`crates/taiyaku-read/src/pages.rs:12`) decides what is
   a page, for archives and folders alike. It has no `jxl`.

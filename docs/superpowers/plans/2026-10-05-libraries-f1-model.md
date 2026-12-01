@@ -61,7 +61,7 @@ the gate. No web change.
   `cargo test -p taiyaku-library -p taiyaku-serve -p taiyaku-cli --
   --test-threads=8`, plus `cargo clippy --workspace --all-targets
   --all-features -- -D warnings` and `cargo fmt --all -- --check`. A failure
-  is "pre-existing" only if it fails the same way on `main` at `d1630cbb`,
+  is "pre-existing" only if it fails the same way on `main` at `b73f6e74`,
   checked in a worktree, never against another commit on this branch.
 - **No figure in a code comment that a later change would have to correct**:
   no counts of tests, call sites, works or libraries. A migration file is
@@ -77,7 +77,7 @@ the gate. No web change.
 - **Never touch `/home/davey/temp/manga-test/`.** Task 7 copies its
   `library.db` into your session scratchpad and proves afterwards that the
   original is byte-identical. Its digest starts `d5ebc0c237865035`.
-- **Line numbers given are at `d1630cbb` and are hints only.** Find the words.
+- **Line numbers given are at `b73f6e74` and are hints only.** Find the words.
   If the words are not there at all, stop and report.
 - **Nothing outside F1 changes.** No web file, no route, no JSON shape. A
   defect found on the way goes in the task's report for Task 8's
@@ -2183,7 +2183,7 @@ grep -rn "roots_for(\|granted_roots(" --include='*.rs' crates/taiyaku-serve/src 
 cat .superpowers/sdd/libraries-f1-evidence/principal-roots.txt
 ```
 
-At `d1630cbb` the families were:
+At `b73f6e74` the families were:
 
 | Family | Sites | Test in Step 5 |
 | --- | --- | --- |
@@ -2776,7 +2776,7 @@ names only `$R`; `1897` works; `Drive Other|1` and `Volumes|1896`; `2` series
 of that title.
 
 **If `Volumes' works unchanged` does not print**, do not stop yet: build
-`main` at `d1630cbb` in a worktree, run the same Step 3 scan without
+`main` at `b73f6e74` in a worktree, run the same Step 3 scan without
 `--library` on a second fresh copy, and compare that copy's dump to
 `works-before.txt` the same way. Only a difference `main` does not show is
 this branch's. Report both diffs either way.
@@ -2878,7 +2878,7 @@ grep -rn "user_root\|grant-root\|revoke-root\|grant_root\|revoke_root\|root_by_p
 
 Each hit outside a migration file either describes the present (fix it to say
 `user_library`, `grant-library`, a library) or is a test's history (leave it,
-and say so in the report). Known at `d1630cbb`: `auth.rs` (the `Principal`
+and say so in the report). Known at `b73f6e74`: `auth.rs` (the `Principal`
 doc and `from_account`'s), `routes.rs` (one comment), `browse.rs` (module doc
 and `root_clause`'s), `scan.rs` (`apply_removal`, done in Task 2),
 `account/tests.rs`, `schema/tests.rs`. Do not edit an applied migration file.

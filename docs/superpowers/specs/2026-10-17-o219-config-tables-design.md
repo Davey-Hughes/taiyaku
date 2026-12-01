@@ -1,7 +1,7 @@
 # O219: Configuration's libraries and accounts as tables — design
 
 **Date:** 2026-10-17. **Branch:** `o219-config-tables`, from `main` at
-`9013e067`. **Closes:** O219 (with the second PR), O199 (with the first).
+`47353089`. **Closes:** O219 (with the second PR), O199 (with the first).
 
 Trying F3 on 2026-10-17, the user found Configuration → Libraries confusing,
 cluttered and long: making a library took a name, a path, "Add to the list"

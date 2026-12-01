@@ -3,7 +3,7 @@
 Asked for by the user on 2026-10-18, while trying O219's Libraries pages:
 "can we add a task later to examine whether we can instead have libraries that
 overlap folders?" `docs/status.md` carried it under Later, with a survey of the
-assumptions as the first step. The survey was read at `main` 6067071d, in two
+assumptions as the first step. The survey was read at `main` c0102ef0, in two
 halves (the store and scanner; serve, the web, the CLI and the docs), with the
 store half's questions also run against scratch stores. This document is what
 the user decided from it, and the three PRs that build it.

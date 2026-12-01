@@ -1,7 +1,7 @@
 # The admin follow-ups — design
 
 **Date:** 2026-09-25. **Branch:** `admin-follow-ups`, from `main` at
-`e8eecfc5`. **Closes:** O149, O153, O155, O157, O159.
+`4d93734a`. **Closes:** O149, O153, O155, O157, O159.
 
 Five open items the style pass ⑤ left on the admin screens, done as one PR.
 Three were **decisions** (O149, O153, O155). Each was drawn on the real

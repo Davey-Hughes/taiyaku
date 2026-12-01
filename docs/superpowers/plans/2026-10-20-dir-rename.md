@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (axum, `taiyaku-serve`, `taiyaku-cli`, `taiyaku-library`), React 19 + react-router, vitest (`node`, `jsdom`, `browser` projects), cargo-nextest, cargo-mutants, biome.
 
-**Spec:** `docs/superpowers/specs/2026-10-20-config-grouping-design.md` §5, §6 (the rename). **Branch:** `dir-rename` in the main checkout `/home/davey/projects/taiyaku`, cut from `main` at `72f98caf`, carrying the spec as its first commit. No O-number; the status entry is the Later one, "Next: group the Configuration screens".
+**Spec:** `docs/superpowers/specs/2026-10-20-config-grouping-design.md` §5, §6 (the rename). **Branch:** `dir-rename` in the main checkout `/home/davey/projects/taiyaku`, cut from `main` at `e6a31ce7`, carrying the spec as its first commit. No O-number; the status entry is the Later one, "Next: group the Configuration screens".
 
 **Inventory:** every occurrence, bucketed, with `file:line`, is in `.superpowers/sdd/dir-rename-evidence/inventory.md` (copied there from the session scratchpad before Task 1). Each task's implementer reads its own buckets there rather than re-surveying.
 

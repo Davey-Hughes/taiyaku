@@ -7,7 +7,7 @@ call" where the rulings are silent, with the pre-flight it follows when one
 recommended it. Each lane's plan is written from this document. Sites are
 named by symbol.
 
-The rulings and the pre-flights that carry line numbers at `main` 6ecd66e3
+The rulings and the pre-flights that carry line numbers at `main` e2bb1265
 (`formats-preflight.md`, `o244-survey.md`, `daily-preflight.md`) are in
 `.superpowers/sdd/pre-deploy-evidence/`, which is local and not committed.
 Everything a plan needs from them is restated here.

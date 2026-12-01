@@ -25,7 +25,7 @@ PR: someone setting up a library can see that a scan is running, from
 any page, can see how far it has got in figures the server actually
 counts, and can stop it cleanly.
 
-## 2. How it works today (at 210ec5e3)
+## 2. How it works today (at d94a8c4d)
 
 **The job.** `scan_jobs::spawn` runs each job in `spawn_blocking`. The
 three entry points are the Scan directory and Scan library presses and

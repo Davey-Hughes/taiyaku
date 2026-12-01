@@ -1,7 +1,7 @@
 # The strip's position mark, and dragging the strip — design
 
 **Date:** 2026-10-12. **Branch:** `strip-position-and-drag`, from `main` at
-`1eb5723e`. **Closes:** O216. **Opens:** one row, for a defect found on the
+`afa2e046`. **Closes:** O216. **Opens:** one row, for a defect found on the
 way (§5).
 
 O216 was opened by O138's review with two things unmeasured and one decision
@@ -15,7 +15,7 @@ built with its tests.
 
 ## 0. What exists, read on 2026-10-12
 
-Read at `1eb5723e`.
+Read at `afa2e046`.
 
 - The strip's rail (`Filmstrip.tsx`, class `reader-strip-rail`) draws no
   scrollbar since O138. A vertical wheel scrolls it, a finger scrolls it as

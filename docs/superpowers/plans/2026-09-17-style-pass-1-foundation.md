@@ -2359,7 +2359,7 @@ Expected: `exit 0`. Record both blocks for `notes.md`: the JS and CSS sizes befo
 
 - [ ] **Step 2: Serve a scratch copy of the real library**
 
-This branch changes nothing under `crates/` (`git diff --stat main -- crates` prints nothing), so `target/debug/taiyaku` built at `dbd47a3` is current; rebuild it with `cargo build -p taiyaku-cli` only if that diff is not empty. Skip what is already running (`ss -ltn | command grep -E ':(8491|5291) '`). Otherwise:
+This branch changes nothing under `crates/` (`git diff --stat main -- crates` prints nothing), so `target/debug/taiyaku` built at `15ecaf3` is current; rebuild it with `cargo build -p taiyaku-cli` only if that diff is not empty. Skip what is already running (`ss -ltn | command grep -E ':(8491|5291) '`). Otherwise:
 
 ```bash
 mkdir -p target/style-pass/lib target/style-pass/cache

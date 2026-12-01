@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (taiyaku-library, taiyaku-serve, taiyaku-cli, taiyaku-core), TypeScript tests under `web/` (vitest).
 
-**Spec:** O236's row and bullet in `docs/status.md`. Locations are by symbol. The line numbers are hints taken at main 4a214fb7.
+**Spec:** O236's row and bullet in `docs/status.md`. Locations are by symbol. The line numbers are hints taken at main 66de992c.
 
 ## Global Constraints
 
@@ -21,7 +21,7 @@
 - Gate: run the repo's own `scripts/check-all.sh`, never a copy, with `NEXTEST_TEST_THREADS=8 RUST_TEST_THREADS=8`, into a log file. Quote its `all green` line. Do not pipe it through `tail`.
 - Web tests: `./node_modules/.bin/vitest run --reporter=default` from `web/`. Do not use `pnpm exec`.
 - Every changed assertion gets a watched mutation: put the old string or behaviour back, see the test fail, restore it, and check `git diff` shows the restore. Record each one in the task report.
-- Branch `o236-code-strings` from main 4a214fb7, in the main checkout. Evidence and reports go in `.superpowers/sdd/o236-evidence/`.
+- Branch `o236-code-strings` from main 66de992c, in the main checkout. Evidence and reports go in `.superpowers/sdd/o236-evidence/`.
 
 ---
 

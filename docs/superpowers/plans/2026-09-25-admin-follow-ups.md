@@ -25,7 +25,7 @@ this plan and the spec disagree, stop and say so.
 
 ## Global Constraints
 
-- **Branch `admin-follow-ups`**, already created from `main` at `e8eecfc5`.
+- **Branch `admin-follow-ups`**, already created from `main` at `4d93734a`.
   Commit at the end of every task. Do not push.
 - **Every new or changed test is watched failing with its defect put back
   by hand** before the task is done. The step says which defect. A test
@@ -105,7 +105,7 @@ git -C /home/davey/projects/taiyaku log --oneline -3
 ```
 
 Expected: `admin-follow-ups`, no status lines, and the spec's commits on
-top of `e8eecfc5`.
+top of `4d93734a`.
 
 - [ ] **Step 2: Confirm the real library is untouched**
 

@@ -47,7 +47,7 @@ another.**
 1. **No way to change a role, `can_download`, `can_stream` or a name.** O54
    records the consequence — the two capability columns *"cannot be set to 0
    outside a fixture until spec C4's user administration"* — and it is still
-   true on `main` at `46bf9e1`.
+   true on `main` at `d888682`.
 2. **No way to delete an account.** Nothing in the tree issues
    `DELETE FROM user`.
 3. **No writer for the whole grant list.** `grant_root` and `revoke_root` are

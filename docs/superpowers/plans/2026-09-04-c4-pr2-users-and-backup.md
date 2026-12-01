@@ -50,7 +50,7 @@ design — all three have a §1 and a §4, so the prefix is never optional.
   unauthenticated.
 - **`docs/status.md` states the test count twice** and CI checks it against the
   JUnit report. The two exact strings, verified 2026-09-04 on `main` at
-  `46bf9e1`: `Six crates, 1939 tests` (line 121) and
+  `d888682`: `Six crates, 1939 tests` (line 121) and
   `Nineteen of the 1939 are standing checks` (line 179). The baseline entering
   this plan is **1939 Rust tests**. Any task that adds a test moves both
   figures; Task 11 sweeps them, but a mid-plan push needs them current.

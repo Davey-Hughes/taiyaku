@@ -1,6 +1,6 @@
 # The accessibility pass — design
 
-**Date:** 2026-09-26. **Branch:** `a11y-audit`, from `main` at `a173dd3c`.
+**Date:** 2026-09-26. **Branch:** `a11y-audit`, from `main` at `4ebd1366`.
 **Owns:** O135, O154, O156, and whatever the audit below files.
 
 The pass the style pass spec (2026-09-17 §5) put after ⑤: every screen the
@@ -180,7 +180,7 @@ or otherwise, is still open (O162), and so is what the escape gesture does;
 
 ## 3. The reader (O135, O161, O162)
 
-**Designed 2026-09-30. Branch:** `a11y-reader`, from `main` at `77819d3e`.
+**Designed 2026-09-30. Branch:** `a11y-reader`, from `main` at `888383cc`.
 **Owns:** O135, O161, O162, and O166, which this design files if the
 branch's first task reproduces it (§3.2).
 
@@ -443,7 +443,7 @@ closes O162 too.*
 
 ## 4. The markup (O154, O156, and the audit's rows)
 
-**Designed 2026-10-01. Branch:** `a11y-markup`, from `main` at `16504d61`.
+**Designed 2026-10-01. Branch:** `a11y-markup`, from `main` at `55e10b9e`.
 **Owns:** O154, O156, O163, O164, O165, and two rows this design files,
 O173 (every screen has the same `document.title`) and O174 (no skip link).
 The user folded both into §4 on 2026-10-01 rather than filing them for later.

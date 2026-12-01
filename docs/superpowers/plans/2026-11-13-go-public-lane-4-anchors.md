@@ -21,9 +21,9 @@ One migration, 22 (`crates/taiyaku-library/src/schema/022_stamp_aliases.sql`, Ta
 **Tech Stack:** Rust (`taiyaku-core`, `taiyaku-wasm`, `taiyaku-library`, `taiyaku-serve`), TypeScript/React (`web/`), vitest projects `node`, `jsdom` and `browser`, `wasm-pack`.
 
 **Spec:** `docs/superpowers/specs/2026-11-12-go-public-design.md`, cited as "spec §n". This plan implements §6 (lane 4) and follows §7 (overlaps) and §9 "Lane 4".
-- There was no lane survey. The code was read for this plan at **main 4b9d1d01**, after lanes 1–3 merged (#240, #241, #242) and the toolchain pin (#243).
+- There was no lane survey. The code was read for this plan at **main 53a57c3a**, after lanes 1–3 merged (#240, #241, #242) and the toolchain pin (#243).
 - The pre-flight is `.superpowers/sdd/deploy-evidence/plans/lane-4-preflight.md`. This revision applies its findings and the controller's rulings on them.
-- Locations are by symbol; line numbers are hints at 4b9d1d01.
+- Locations are by symbol; line numbers are hints at 53a57c3a.
 - The pre-deploy design (`docs/superpowers/specs/2026-11-10-pre-deploy-design.md`) is cited as "pre-deploy".
 
 **Rulings** (binding; do not re-open):
@@ -113,7 +113,7 @@ One migration, 22 (`crates/taiyaku-library/src/schema/022_stamp_aliases.sql`, Ta
     - **Never sent.** Reads still send the current anchor (`notes_anchored_in`, `progress_anchored_in`); no alias reaches a client, so no old digest of a hidden member does.
 
 **Spec gaps** (not resolved silently; the controller tells the owner):
-1. **Locations moved since ec4eb11c, or never held.** At 4b9d1d01:
+1. **Locations moved since e3549e16, or never held.** At 53a57c3a:
    - `get_notes` is at ~1104 (spec 1042), `put_notes` ~1180 (1118), `get_progress` ~1539 (1445), `put_progress` ~1602 (1508).
    - `scan::removal_cost` ~2010 (1969). `removal_json`'s destructuring ~1348 (1335). O244's row ~1867 (`status.md:1853`).
    - "`App.tsx:1648`" (the retry re-sends every note) is now `scheduleSave` ~1653 and `writeNotes` ~1670.
@@ -252,11 +252,11 @@ One migration, 22 (`crates/taiyaku-library/src/schema/022_stamp_aliases.sql`, Ta
 ## Global Constraints
 
 - **The worktree and the rebase.**
-  - Lane 4's worktree is cut from main **4b9d1d01** now. It rebases onto PR A once PR A merges, which PR A does first.
+  - Lane 4's worktree is cut from main **53a57c3a** now. It rebases onto PR A once PR A merges, which PR A does first.
   - `W=/home/davey/projects/taiyaku/.claude/worktrees/go-public-4` (the controller confirms the path in each dispatch).
   - `E=/home/davey/projects/taiyaku/.superpowers/sdd/deploy-evidence/lane-4`, in the MAIN checkout, so reports survive the worktree.
   - Every command runs against `$W` by absolute path. Never `cd`: it is zoxide here. Where a tool must run from a directory, write `builtin cd <dir> && …` in that one call.
-  - Tasks 1–9 run on 4b9d1d01. **Task 10 and the Finish run after the rebase onto PR A**: Task 10 measures every count after it, and the Finish gate runs on the rebased head. If PR A has not merged when Task 9 ends, wait.
+  - Tasks 1–9 run on 53a57c3a. **Task 10 and the Finish run after the rebase onto PR A**: Task 10 measures every count after it, and the Finish gate runs on the rebased head. If PR A has not merged when Task 9 ends, wait.
 - **PR A** (O280 and housekeeping, plan `deploy-evidence/plans/2026-11-13-o280-housekeeping.md`) runs on its own branch. Shared files:
   - `crates/taiyaku-serve/src/routes.rs`: PR A changes `get_sidecar` and adds `with_file_names` beside `filter_sidecar_editions`. Lane 4 changes the four notes and progress handlers.
   - `crates/taiyaku-serve/src/routes/tests.rs`, `mod narrowing`:

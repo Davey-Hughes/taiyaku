@@ -54,7 +54,7 @@ number is cited.
 
 The design is dated 2026-08-14 and says "Not built." Specs A (#76) and B (#77) have both
 landed since. Six of its statements are now stale; each is verified against the code at
-`cec59e2` and carried into the task that owns it. **The design document is corrected in
+`16fd570` and carried into the task that owns it. **The design document is corrected in
 place by Task 12** rather than left disagreeing with the plan, following this project's
 convention of correcting and marking rather than deleting.
 
@@ -2511,7 +2511,7 @@ grep -c '^| O[0-9]* | \[x\]' docs/status.md
 grep -n -A1 '^What remains:' docs/status.md
 ```
 
-At `cec59e2` this reads 53 rows, 33 closed, 20 open, and the count words agree. Confirm
+At `16fd570` this reads 53 rows, 33 closed, 20 open, and the count words agree. Confirm
 they still do before touching anything — the sweep catches drift on the way in as well as
 on the way out.
 

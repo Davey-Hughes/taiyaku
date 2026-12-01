@@ -12,7 +12,7 @@
 
 **Tech Stack:** Rust (`taiyaku-library`, `taiyaku-serve`, `taiyaku-cli`), SQLite, TypeScript/React (`web/`), vitest projects `node`, `jsdom` and `browser`.
 
-**Spec:** `docs/superpowers/specs/2026-11-10-pre-deploy-design.md` §1 and §5 (cited "spec §5", "decision n"), which builds Part D (§5) of `docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md` (cited "Part D"). Pre-flight: `.superpowers/sdd/pre-deploy-evidence/daily-preflight.md` §2. The code was read for this plan at main 10ae1e74. Locations are by symbol; line numbers are hints at 10ae1e74.
+**Spec:** `docs/superpowers/specs/2026-11-10-pre-deploy-design.md` §1 and §5 (cited "spec §5", "decision n"), which builds Part D (§5) of `docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md` (cited "Part D"). Pre-flight: `.superpowers/sdd/pre-deploy-evidence/daily-preflight.md` §2. The code was read for this plan at main d0db60a7. Locations are by symbol; line numbers are hints at d0db60a7.
 
 **Rulings** (binding; do not re-open; `.superpowers/sdd/pre-deploy-evidence/rulings.md`):
 - Two PRs: mark, hide and bring back; then list and remove (ruled 2026-11-10).
@@ -20,7 +20,7 @@
 - A removal of missing works takes the library job lock and answers 409 in O245's words (told to the owner 2026-11-10, no objection).
 - Every decision in spec §5 is final, the spec's own calls included.
 
-**What the plan settles** (the plan writer's calls, from the code at 10ae1e74; the controller tells the owner the starred ones):
+**What the plan settles** (the plan writer's calls, from the code at d0db60a7; the controller tells the owner the starred ones):
 - **Where the pass runs.** Digests are written in `derive::classify` through `derive::digest`, in the first loop over the roots, before `place`, the write loop and the fold loop. The pass runs right after the fold loop and before `series_holding_no_work` is counted, under both `Documents` modes (spec §5 "The mark").
 - **The clear is the mark's condition negated.** One SQL fragment says "missing": the work has a member, every member has a `member_root` row, and no member's `sha256` is held by a `scan_entry` in a directory its `member_root` rows name. The mark sets it where it holds and the mark is NULL; the clear empties it where it does not hold and the mark is set. So a marked work that comes to have a member under no directory (O249's leftover) is cleared and shown, as an imported work is.
 - **\* An index in the same migration**, `scan_entry (root_id, sha256)`. `scan_entry` has none on `sha256` today (`schema/003_scanner.sql`), so without it every member's probe reads every entry of its directory. Task 1 records `EXPLAIN QUERY PLAN` with and without it, as O62's close measured its join with a negative control.
@@ -67,7 +67,7 @@
 
 ## Global Constraints
 
-- **Worktrees.** Five lanes run at once, each in its own git worktree. The controller gives each dispatch `W`, the worktree's absolute path. Part 1's branch is `pre-deploy-missing`, cut from main 10ae1e74; Part 2's is `pre-deploy-missing-remove`, cut from main after PR 1 merges, in a fresh worktree. Every command runs against `$W` by absolute path; never `cd` (it is zoxide here). Where a tool must run from a directory, write `builtin cd $W/... && ...`.
+- **Worktrees.** Five lanes run at once, each in its own git worktree. The controller gives each dispatch `W`, the worktree's absolute path. Part 1's branch is `pre-deploy-missing`, cut from main d0db60a7; Part 2's is `pre-deploy-missing-remove`, cut from main after PR 1 merges, in a fresh worktree. Every command runs against `$W` by absolute path; never `cd` (it is zoxide here). Where a tool must run from a directory, write `builtin cd $W/... && ...`.
 - **Evidence.** `E=/home/davey/projects/taiyaku/.superpowers/sdd/pre-deploy-evidence/lane-4-missing`, absolute and in the MAIN checkout, so reports survive the worktree. Logs and each task's report (`$E/P1-T<n>-report.md`, `$E/P2-T<n>-report.md`) go there, written by Bash (`cat >| … <<'EOF'`), never under `target/`. The Write tool is refused under `.superpowers/`.
 - **Builds.** Never set a shared `CARGO_TARGET_DIR`: each worktree builds into its own `$W/target`. `$W/web/node_modules` is a real copy, never a symlink, and `crates/taiyaku-wasm/pkg` is copied in by the controller; never `pnpm exec`; call `./node_modules/.bin/<tool>` directly.
 - **Comments.** A code comment says why: the reason, the invariant, what breaks if it changes. It never carries history or measurements, and it may point at an O-number. `scripts/check-comments.mjs` enforces part of this through the gate, including each area's share in `scripts/comment-budget.json`. If the gate fails on a share, follow `docs/ci.md`, "The comment guard", and say so in the report.
@@ -75,14 +75,14 @@
 - **Gate.** The repo's own `scripts/check-all.sh`, never a copy. It runs from the repository it sits in (`cd "$(git rev-parse --show-toplevel)"`), so: `builtin cd $W && env -u TAIYAKU_CORPUS NEXTEST_TEST_THREADS=8 RUST_TEST_THREADS=8 ./scripts/check-all.sh >| $E/<name>.log 2>&1; echo "exit $?" >| $E/<name>.exit`. Wait for load < 24 (`cat /proc/loadavg`) and record the load. Read the `.exit` file and quote the `all green` line; never the harness's exit code, never the gate piped through `tail`.
 - **Rust, per task.** `cargo nextest run --manifest-path $W/Cargo.toml -p <crate> --test-threads=8 >| $E/<task>-<crate>.log 2>&1`, for each crate the task touches; then `cargo clippy --manifest-path $W/Cargo.toml --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --manifest-path $W/Cargo.toml --all -- --check`. Read the summary lines from the logs.
 - **Web, per task.** `builtin cd $W/web && ./node_modules/.bin/vitest run --project <node|jsdom|browser> --reporter=default >| $E/<task>-<project>.log 2>&1`, whole projects, never a named file; then `./node_modules/.bin/tsc -b` and `./node_modules/.bin/biome check ./src ./tests` the same way. A task touching a `*.browser.test.tsx` file or CSS runs the whole browser project (CI never runs it). A browser failure with import or connection errors and no failed assertion is the headless Chromium crashing: check `coredumpctl list` and `/proc/loadavg`, then rerun the whole project.
-- **Pre-existing failures.** A failure is pre-existing only if the same command fails at main 10ae1e74 (Part 1) or at the main Part 2 was cut from (Part 2), never at another commit of the branch. Report it; do not fix it.
+- **Pre-existing failures.** A failure is pre-existing only if the same command fails at main d0db60a7 (Part 1) or at the main Part 2 was cut from (Part 2), never at another commit of the branch. Report it; do not fix it.
 - **`docs/status.md`** is edited only in each part's closes task (spec §1, coordination). Its `status-test-count` gate step checks the Rust total against the JUnit count, so the gate is red on the Rust total until then; the per-task checks are nextest, clippy and fmt, and the first gate runs in the closes task.
 - **Existing tests that move.** A derive now marks every work whose members have `member_root` rows and no `scan_entry` of their digest: seeded fixtures (`derive/tests.rs`'s `seed_work`, which gives members root 1 and so `member_root` rows) are such works. A test whose assertion moves because of it is reported with why, never edited to the new number unread.
 - **Watched mutations.** Every new or tightened assertion gets one: put the named defect back by hand, see the test fail, restore, and check with `git diff` that the restore is complete. Record each in the task report: the defect, the failing test, the assertion's message. A test that names a guard must reach it. A hand mutation's `cargo nextest` of `taiyaku-cli` rebuilds `target/debug/taiyaku`; rebuild after restoring before driving the binary.
 - **Sentences are literals.** A test asserts a user-facing sentence written out in the test, never one computed through the helper under test.
 - **Real interaction.** Web tests that navigate do it outside `act`, with real clicks; a real-key browser test focuses the page first.
 - **Commits.** One commit per task, its subject naming the O-number(s). Never `--amend`. Parallel lanes share the machine: check each commit hash is an ancestor of `HEAD`.
-- **Migrations.** Part 1's migration takes 020, the next free number at 10ae1e74. Lane 2 adds one too (provisionally 020). The second lane to merge renames its file, its `include_str!`, `SCHEMA_VERSION`, the `MIGRATIONS` length and the version test, and runs the schema tests again (spec §1). Lane 1 edits `schema.rs` elsewhere.
+- **Migrations.** Part 1's migration takes 020, the next free number at d0db60a7. Lane 2 adds one too (provisionally 020). The second lane to merge renames its file, its `include_str!`, `SCHEMA_VERSION`, the `MIGRATIONS` length and the version test, and runs the schema tests again (spec §1). Lane 1 edits `schema.rs` elsewhere.
 - **SQL on 3.40.1.** Each part adds SQL beyond a plain `SELECT`, so its closes task runs the library, serve and CLI crates' tests in `rust:1-bookworm` (SQLite 3.40.1), the recipe in Part 1 Task 6 Step 5.
 - **Files other lanes edit** (conflicts are text only, in other functions; spec §1): `scan.rs` and `config_api.rs` and web `config.ts` (lane 3); `opds::works_feed`'s loop (lane 1's comment on the href, a few lines from this lane's skip); `schema.rs` and `schema/tests.rs` (lanes 1 and 2); `library_job.rs`'s `LibraryJob` doc, which gains a taker here; `README.md` (lanes 1, 3 and 5). No task adds a field to `ServeState`.
 
@@ -162,7 +162,7 @@ Spec §5 "The mark" (O243, the exclude pattern, both `Documents` modes) and Test
 
 Spec §5 "The hide", first three bullets; decision 3; Part D §5.2 ("the plan enumerates those listings from the code before the first change, and the review checks the enumeration"). Pre-flight §2.6.
 
-**The enumeration** (from `crates/taiyaku-library/src/browse.rs` at 10ae1e74; the reviewer checks it against `rg -n 'FROM work|JOIN work' crates/taiyaku-library/src/browse.rs`):
+**The enumeration** (from `crates/taiyaku-library/src/browse.rs` at d0db60a7; the reviewer checks it against `rg -n 'FROM work|JOIN work' crates/taiyaku-library/src/browse.rs`):
 
 | # | Site | Reached by | Takes the predicate | Why |
 |---|---|---|---|---|

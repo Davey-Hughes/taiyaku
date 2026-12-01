@@ -17,7 +17,7 @@ cited: `2026-11-16-paused-directory-frozen-design.md` ("FZ") and
 `2026-11-19-content-matching-volume-joins-design.md` ("VJ"). The recon
 behind this document is `.superpowers/sdd/2026-11-22-o314/recon.md`.
 
-Line citations are to main at 42b68c29. **Read** marks what I saw in the
+Line citations are to main at ae6ec645. **Read** marks what I saw in the
 code at the line given; **inferred** marks my reasoning from it. Paths
 are shortened: `derive.rs`, `scan.rs`, `import.rs`, `progress.rs` and
 `lease.rs` are in `crates/taiyaku-library/src/`, and `joins.rs` in its
@@ -48,7 +48,7 @@ they land, derive has to work series by series. If seeing what's been
 found and how far along it is would be enough, PR 2 stays much smaller."
 On 2026-11-22 the owner answered: read series as they land (§5).
 
-## 2. How it works today (at 42b68c29)
+## 2. How it works today (at ae6ec645)
 
 **The job** (read). `scan_jobs::run` (scan_jobs.rs:479) hands
 `run_watched` (:530) the walk, `scan::scan_root_watched`, and the

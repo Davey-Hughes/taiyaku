@@ -22,7 +22,7 @@ reuses the grid `Library.tsx` already draws.
 
 - **Spec:** `docs/superpowers/specs/2026-08-14-library-browse-design.md`. This
   plan is its §11 "Plan B": steps 7, 8 and 9.
-- **Plan A shipped as `b9581ac` (#82) and is on `main`.** §11 said both plans
+- **Plan A shipped as `bfa00e3` (#82) and is on `main`.** §11 said both plans
   land on one branch; that is no longer true, and this plan gets its own branch
   off `main`. Nothing else about the seam changes.
 - **Empty grant means unrestricted.** `roots: &[i64]` empty applies *no* filter

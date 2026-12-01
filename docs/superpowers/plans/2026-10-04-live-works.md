@@ -61,7 +61,7 @@ pnpm.
   `pnpm --dir web exec vitest run --project node --project jsdom
   --reporter=default`, plus `--project browser` when a `*.browser.test.tsx`
   changed. A failure is "pre-existing" only if it fails the same way on `main`
-  at `8f8cdba2`, checked in a worktree, never against another commit on this
+  at `add4419d`, checked in a worktree, never against another commit on this
   branch.
 - **`--reporter=default` on every vitest run.** Under Claude Code vitest
   otherwise picks its `agent` reporter, which hides passing tests' output.
@@ -79,7 +79,7 @@ pnpm.
   `library.db` into your session scratchpad and proves afterwards that the
   original is byte-identical.
 - **Comment anchors quoted in this plan may wrap across `///` lines.** Find
-  the words, not the line number. Line numbers given are at `8f8cdba2` and are
+  the words, not the line number. Line numbers given are at `add4419d` and are
   hints only. If the words are not there at all, stop and report.
 - **Nothing outside Part A changes.** A defect found on the way goes in the
   task's report for Task 7's `docs/status.md` edit. Do not fix it unless it
@@ -499,7 +499,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 ```
 
-Expected: all pass. Report any other test that pins the schema version or the migration count (grep `SCHEMA_VERSION` and `MIGRATIONS` across `crates/`). At `8f8cdba2` there is only `the_schema_version_is_thirteen`.
+Expected: all pass. Report any other test that pins the schema version or the migration count (grep `SCHEMA_VERSION` and `MIGRATIONS` across `crates/`). At `add4419d` there is only `the_schema_version_is_thirteen`.
 
 - [ ] **Step 7: Commit**
 
@@ -1953,7 +1953,7 @@ git commit -m "Refresh a live registry every two seconds, from serve"
 
 - [ ] **Step 1: The server**
 
-In `config_api.rs`, delete from `finished_scan_json`'s doc comment the paragraph beginning "**`note` — the one thing this body says about what it is not.**" through "…this same response just wrote.", and delete the `"note": …` entry (its three continuation lines included) from the `json!`. No server test asserts the field (checked at `8f8cdba2`: `grep -rn '"note"' crates/taiyaku-serve/src/config_api/tests.rs` finds only rule notes).
+In `config_api.rs`, delete from `finished_scan_json`'s doc comment the paragraph beginning "**`note` — the one thing this body says about what it is not.**" through "…this same response just wrote.", and delete the `"note": …` entry (its three continuation lines included) from the `json!`. No server test asserts the field (checked at `add4419d`: `grep -rn '"note"' crates/taiyaku-serve/src/config_api/tests.rs` finds only rule notes).
 
 - [ ] **Step 2: The web**
 

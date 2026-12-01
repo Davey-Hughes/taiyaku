@@ -26,7 +26,7 @@ the system SQLite, axum 0.8, cargo-nextest in the gate; React 19, react-router
 ## Global Constraints
 
 - **Branch:** `libraries-admin`, which already holds the spec commit
-  `19aa301c` and this plan, cut from `main` at `d963659a`. Work on it.
+  `19aa301c` and this plan, cut from `main` at `1b2d5539`. Work on it.
 - **The spec is `docs/superpowers/specs/2026-10-05-libraries-design.md`.**
   Read "Decisions the user made, 2026-10-06, for F2", §5, §6, §6.1, §7, §8,
   §11 and §12 before Task 1. §6.2 (Move) is F2b's and is not built here.
@@ -69,7 +69,7 @@ the system SQLite, axum 0.8, cargo-nextest in the gate; React 19, react-router
   selector names. Tasks 8, 9 and 10 each add a starting rule for the classes
   they introduce, and Task 11 corrects those rules by measurement.
 - **A failure is "pre-existing" only if it fails the same way on `main` at
-  `d963659a`**, checked in a worktree, never against another commit on this
+  `1b2d5539`**, checked in a worktree, never against another commit on this
   branch.
 - **No figure in a code comment that a later change would have to correct**:
   no counts of tests, call sites, routes or libraries.
@@ -94,7 +94,7 @@ the system SQLite, axum 0.8, cargo-nextest in the gate; React 19, react-router
 - **Never touch `/home/davey/temp/manga-test/`.** Task 12 copies its
   `library.db` into your session scratchpad and proves afterwards that the
   original is byte-identical.
-- **Line numbers given are at `d963659a` and are hints only.** Find the words.
+- **Line numbers given are at `1b2d5539` and are hints only.** Find the words.
   If the words are not there at all, stop and report.
 - **Nothing outside F2a changes.** No Move, no `derive` change, no
   `/api/library/status`, sidebar, grid or OPDS change. A defect found on the
@@ -7069,7 +7069,7 @@ In `web/src/Config.browser.test.tsx`:
   becomes `vi.mocked(librariesApi.listLibraries).mockResolvedValue(holding(X))`,
   and `mount(inShell(<Roots />))` becomes `mount(inShell(<Libraries />))`.
   The row-level selectors (`.root-row`, `.remove-root`, `.regime dd`) are
-  unchanged. The cases, by their names at `d963659a`:
+  unchanged. The cases, by their names at `1b2d5539`:
 
   | Case | Beyond the two substitutions |
   | --- | --- |

@@ -8,11 +8,11 @@
 
 **Tech Stack:** Rust (`taiyaku-library`, `taiyaku-serve`, `taiyaku-cli`), SQLite (system library: 3.54 here, 3.40.1 in CI and the image), TypeScript/React (`web/`).
 
-**Spec:** §5, with §1, §6, §7 and decisions 24–27. The code was read and run for this plan at 146054c8:
+**Spec:** §5, with §1, §6, §7 and decisions 24–27. The code was read and run for this plan at 2d08821a:
 - `.superpowers/sdd/overlap-evidence/pr3/survey-store.md`, with logs `survey-store-run-*.log` (the census is `survey-store-run-3-census.log`; the migration shape that ran on both SQLite versions is §B.3, and what each trigger shape does is §B.4);
 - `.superpowers/sdd/overlap-evidence/pr3/survey-serve.md`.
 
-Locations are given by symbol. Line numbers are hints taken at 146054c8. The surveys' tables (store §A.1, serve §A and §B) are the site lists. Each task names the rows it owns.
+Locations are given by symbol. Line numbers are hints taken at 2d08821a. The surveys' tables (store §A.1, serve §A and §B) are the site lists. Each task names the rows it owns.
 
 **The user's rulings of 2026-11-05** (spec decisions 24–27):
 - **Removal on a shared directory's page:** two rows, only while another library holds it. "Remove from Manga" reads "Kids keeps it; nothing is deleted.", and "Remove this directory" reads "From every library that holds it, with what it would take." A directory in one library keeps its one Remove…. Remove from this library never deletes: on the last link it is refused and points to Remove this directory.
@@ -28,7 +28,7 @@ Locations are given by symbol. Line numbers are hints taken at 146054c8. The sur
 - **New library over a directory another library holds links it**, as the add does.
 - **`scan --add PATH` with no `--library`, over a directory another library holds, is refused as now.** It names no library to link to.
 - **Move takes a required source library.** A default for a directory with one link would let a stale page move it out of a library it was linked to since.
-- **The add asks W of the target library before it links.** At 146054c8, `scan::beside` returned at the first equal path, before it asked about nesting in the target. A plain relaxation would have linked `/m/kids` into a library that holds `/m` whenever `/m/kids` had the lower id (store survey §0.6).
+- **The add asks W of the target library before it links.** At 2d08821a, `scan::beside` returned at the first equal path, before it asked about nesting in the target. A plain relaxation would have linked `/m/kids` into a library that holds `/m` whenever `/m/kids` had the lower id (store survey §0.6).
 - **A removal that empties several libraries names each of them.** Its `left_with_no_library` is every limited account whose every grant is among them. Asking `only_grant_holders` of each library in turn misses an account granted exactly those (store survey run 2).
 - **Removing a library unlinks its shared directories and removes the rest.** It clears the scan slots of the removed directories only, and it says which directories it leaves to which library ("…and leaves `/m` to Kids.").
 - **The directory page says the other libraries once**, in its header: "Also in Kids, which shares these settings and scans." Each name links to that library's page for the directory. The wording avoids decision 17's "Also shown in", which means nested.

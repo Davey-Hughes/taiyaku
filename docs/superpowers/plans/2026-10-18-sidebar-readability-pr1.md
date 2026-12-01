@@ -8,7 +8,7 @@
 
 **Tech Stack:** React 19 + react-router 8, vitest (projects `node`, `jsdom`, `browser` in `web/vite.config.ts`) with the helpers in `web/src/testing/` (`mouse.ts` for real pointer input), biome.
 
-**Spec:** `docs/superpowers/specs/2026-10-18-sidebar-readability-about-design.md` §1, §2, §3, §5, §6, §7. **Branch:** `sidebar-readability` in the main checkout `/home/davey/projects/taiyaku`, from `main` at `e4f2e4e5`. **Closes:** O221, and O223 (opened by this PR: main's Search box drops keystrokes typed fast). PR 2 (spec §4, About and licence) has its own plan.
+**Spec:** `docs/superpowers/specs/2026-10-18-sidebar-readability-about-design.md` §1, §2, §3, §5, §6, §7. **Branch:** `sidebar-readability` in the main checkout `/home/davey/projects/taiyaku`, from `main` at `54e30525`. **Closes:** O221, and O223 (opened by this PR: main's Search box drops keystrokes typed fast). PR 2 (spec §4, About and licence) has its own plan.
 
 ## Global Constraints
 
@@ -26,7 +26,7 @@
 
 ## Measured before planning
 
-Census at `bbf39fe8` against `main` (`e4f2e4e5`), whole projects. `main` is green in all three once the fonts are reachable (a worktree with a symlinked `node_modules` makes Vite refuse the @fontsource files; the main checkout has no symlink). Lint exit 0 with 4 warnings (main 1); typecheck clean.
+Census at `bbf39fe8` against `main` (`54e30525`), whole projects. `main` is green in all three once the fonts are reachable (a worktree with a symlinked `node_modules` makes Vite refuse the @fontsource files; the main checkout has no symlink). Lint exit 0 with 4 warnings (main 1); typecheck clean.
 
 | File | Project | Failing | Cause | Task |
 |---|---|---|---|---|

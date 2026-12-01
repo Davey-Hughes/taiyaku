@@ -29,7 +29,7 @@ hundreds of gigabytes, hashed by:
 Cancel should mean what it says: the paused directory costs nothing
 until someone presses Scan, and nothing it held is lost meanwhile.
 
-## 2. How it works today (at b1c842e0)
+## 2. How it works today (at 7219f0a6)
 
 - A pause is `root.paused_at` (migration 026); `scan::paused` returns
   the paused ids. A pressed Scan directory or Scan library, and a CLI

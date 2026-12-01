@@ -10,7 +10,7 @@
 
 **Spec:** [`docs/superpowers/specs/2026-09-17-style-pass-design.md`](../specs/2026-09-17-style-pass-design.md) — §5 ③ and §8. This plan is its PR ③.
 
-**Branch:** `style-pass-3-reader`, off `dbb68e4`, which carries §8 (`8fc236c`).
+**Branch:** `style-pass-3-reader`, off `5ea9ed5`, which carries §8 (`8fc236c`).
 
 ## Decided while planning
 
@@ -35,7 +35,7 @@ branch, before any task.
    0px)`, `html:has(.reader)`, `rgb(21 19 15 / 0.92)`, `@media (width <
    900px)` redefining a custom property, and `clip-path: inset(50%)`.
 4. **Today's layout row is 37 px.** Measured in the browser project on
-   `dbb68e4`: the row 37 px tall and the page area 863 px at 1440×900, 987
+   `5ea9ed5`: the row 37 px tall and the page area 863 px at 1440×900, 987
    at 768×1024. Spec §8 now quotes it.
 5. **Tests find the reader's buttons by `textContent`** — `App.test.tsx`'s
    and `App.browser.test.tsx`'s `button()`, `Chrome.test.tsx`'s `Library`.

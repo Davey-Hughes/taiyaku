@@ -20,7 +20,7 @@ One PR (ruled). No migration.
 
 **Tech Stack:** Rust (axum 0.8, rusqlite), TypeScript/React (`web/`), vitest projects `node`, `jsdom` and `browser`, and Playwright (in `web/node_modules`) for the hand-check.
 
-**Spec:** `docs/superpowers/specs/2026-11-12-go-public-design.md`: §4 (lane 2), §7 (overlaps, merge order) and §9 (proof), cited as "spec §n". Locations are by symbol. Line numbers are hints at main ec4eb11c. The survey behind §4 is `.superpowers/sdd/deploy-evidence/survey-hardening.md`, sections B and C.
+**Spec:** `docs/superpowers/specs/2026-11-12-go-public-design.md`: §4 (lane 2), §7 (overlaps, merge order) and §9 (proof), cited as "spec §n". Locations are by symbol. Line numbers are hints at main e3549e16. The survey behind §4 is `.superpowers/sdd/deploy-evidence/survey-hardening.md`, sections B and C.
 
 **The owner's rulings of 2026-11-12** (`.superpowers/sdd/deploy-evidence/rulings.md`; binding, do not re-open):
 - One PR with three parts. The security headers. The IPv6 key at /64, with a mapped IPv4 address canonicalised first. A per-account ceiling that is an ALARM ONLY: it counts per account, logs and shows past a ceiling, and locks nothing. Auth spec §7's pair lockout stays.
@@ -97,7 +97,7 @@ Each of these was found against the code. None is resolved silently; each says w
 ## Global Constraints
 
 - **Paths.**
-  - `W=/home/davey/projects/taiyaku/.claude/worktrees/go-public-2` is this lane's worktree. Its branch is cut from main at BASE, the merge of the spec PR (provisionally ec4eb11c).
+  - `W=/home/davey/projects/taiyaku/.claude/worktrees/go-public-2` is this lane's worktree. Its branch is cut from main at BASE, the merge of the spec PR (provisionally e3549e16).
   - `E=/home/davey/projects/taiyaku/.superpowers/sdd/deploy-evidence/lane-2` is absolute and in the MAIN checkout, so reports survive the worktree.
   - Every command names `$W` by absolute path. Never `cd`: it is zoxide here. Where a tool must run from a directory, write `builtin cd <dir> && …` within that one call.
 - **Before Task 1.**
@@ -162,7 +162,7 @@ The five failure modes most likely to reach a person that the spec implies and n
 
 ## Pre-flight rulings (controller, 2026-11-12; binding, override the task text where they differ)
 
-From the pre-flight scan `.superpowers/sdd/deploy-evidence/lane-2/preflight.md` (0 BLOCKER, 2 Important, 17 Minor). BASE is **28b18b60** (the spec PR's merge; docs-only over ec4eb11c).
+From the pre-flight scan `.superpowers/sdd/deploy-evidence/lane-2/preflight.md` (0 BLOCKER, 2 Important, 17 Minor). BASE is **f4779d7c** (the spec PR's merge; docs-only over e3549e16).
 
 - **Task 1.** Files also include `web/tests/theme.test.ts` ~42-44, whose comment "`index.html`'s pre-paint script spells it out" goes stale (now `theme.js` spells the key). The order test also asserts the `theme.js` script's index is below `indexHtml.indexOf('</head>')`; named mutation: move it into `<body>` above the module script — the test fails.
 - **Task 2.** The policy value is named `SECURITY_POLICY` (not `CONTENT_SECURITY_POLICY`, which sits beside `header::CONTENT_SECURITY_POLICY` in the same function). The written-out policy literal the tests assert lives once in `test_support` and both test files use it (still a literal, never the code's const). The wrong-password `POST /api/session` step sends `host` and `origin` headers: without them `refuse_cross_site` answers 403 first.

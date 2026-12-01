@@ -12,11 +12,11 @@
 
 - **The comment rule (the user, 2026-10-17):** a comment holds the why: the reason, the invariant, what breaks if it changes. History (what the code used to do, how a defect was found, a struck-out earlier reason, a PR's story) and measurements come out of comments, moved to the docs or dropped. A comment may point at a notes section or an O-number; it does not retell it.
 - **Trim level:** "drop history, keep why" (the user's example: `derive.rs`'s O210 block, 9 lines to 6).
-- **Comment-only:** every commit on this branch leaves `python3 .superpowers/sdd/comment-pass/check_comment_only.py aca6dc6e` at exit 0. `aca6dc6e` is `main` when the branch was cut; the plan's own commit changes only `docs/`.
+- **Comment-only:** every commit on this branch leaves `python3 .superpowers/sdd/comment-pass/check_comment_only.py ecf49251` at exit 0. `ecf49251` is `main` when the branch was cut; the plan's own commit changes only `docs/`.
 - **Moves default to DROP.** A removed sentence is moved only when it passes `d-brief.md`'s (a)/(b)/(c) test. Moved text is verbatim: same case, punctuation and paragraph breaks. It goes to `docs/superpowers/notes/2026-10-29-code-history-core-read-wasm.md`, and `apply.py` writes the headings.
 - **Kept intact:** fenced code in comments, the `# Errors`, `# Panics`, `# Safety` and `# Examples` sections, and the first sentence of every public item's doc.
 - **Replacement text** adds no fact the original did not state, reads as true of the code today, backticks every identifier (`clippy::doc_markdown`), and is rewrapped to the comment width around it (rules 8–12 of `redextape-ref/c-constraints.md`).
-- **False at base:** a comment found untrue of the code at `aca6dc6e` is listed in the report (file, sentence, why), not fixed. The user decides at the end.
+- **False at base:** a comment found untrue of the code at `ecf49251` is listed in the report (file, sentence, why), not fixed. The user decides at the end.
 - **Models:** implementers run `model: "sonnet"`; the control implementer, every reviewer, Task 0 and the end checks run `model: "opus"`. A reviewer is never told which model wrote what it reviews.
 - **This machine:** the Bash tool is zsh with `noclobber` (start a log with `>|`), `grep` is a function (`grep -a`), and `cd` is zoxide (use absolute paths). Cargo runs with `--jobs 8` and test threads at 8. Never two committing agents in one checkout.
 - **Size:** one subagent task finishes in under ~150 calls; a chunk is at most 150 blocks.
@@ -43,11 +43,11 @@
 
   Then delete the branch and confirm `git status` on `comments-pilot` is clean. Also run `check_comment_only.py --self-test` and require exit 0.
 - [ ] **Step 3: Write the briefs.** `p/p-brief.md` is the implementer brief: `redextape-ref/d-brief.md` adapted to Rust and taiyaku, plus `c-constraints.md` rules 8–12 and this plan's Global Constraints. Its per-chunk checks:
-  - `check_comment_only.py aca6dc6e`, `check/check_moves.py HEAD`, `check/partial_cuts.py`, `check/id_mismatch.py`.
+  - `check_comment_only.py ecf49251`, `check/check_moves.py HEAD`, `check/partial_cuts.py`, `check/id_mismatch.py`.
   - `cargo clippy -p taiyaku-core -p taiyaku-read -p taiyaku-wasm --all-targets --all-features -- -D warnings`.
   - The rustdoc line from `scripts/check-all.sh` (`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links"`), limited to the three crates.
 
-  `p/p-review-brief.md` adapts `redextape-ref/d-review-brief.md`. The reviewer reads the chunk's `.md` (every block), a decisions file, and the source at `aca6dc6e` (`git show aca6dc6e:<path>`). It is read-only and ends with a TSV of findings: `block  severity  class  note`.
+  `p/p-review-brief.md` adapts `redextape-ref/d-review-brief.md`. The reviewer reads the chunk's `.md` (every block), a decisions file, and the source at `ecf49251` (`git show ecf49251:<path>`). It is read-only and ends with a TSV of findings: `block  severity  class  note`.
   - **Severity:** Critical (now false or a safety argument lost), Important, Minor.
   - **Class:** `false-now`, `lost-why`, `lost-referent`, `widened`, `added-fact`, `move-not-verbatim`, `over-move`, `missed-trim` (a kept block still holding history or a measurement), or `other`.
   - The last line gives the counts of changed blocks and kept blocks read.
@@ -95,7 +95,7 @@ Run it before Task 2 reaches the control chunk; it may run alongside Task 2's ot
   - This session's last `cost-state` record (`modelUsage`, by model).
   - Per-agent shares from `~/temp/claude-cost-audit/` (its README). Subagent output tokens are under-recorded, so say so.
   - Give $ per block for: Sonnet implementing, Opus implementing (control), Opus reviewing, and the fix round.
-- [ ] **Projection** to the repo's 15,418 blocks (`worklist.py --all`, all areas, at `aca6dc6e`) for two setups: Sonnet implements, then Opus reviews every block and fixes; or Opus implements, then Opus reviews and fixes. State the caveat: three Rust crates may not predict `web/`.
+- [ ] **Projection** to the repo's 15,418 blocks (`worklist.py --all`, all areas, at `ecf49251`) for two setups: Sonnet implements, then Opus reviews every block and fixes; or Opus implements, then Opus reviews and fixes. State the caveat: three Rust crates may not predict `web/`.
 - [ ] Write `p/result.md` and give the user the table. The user chooses A, B or C and the model.
 
 ### Task 7: Gate and PR

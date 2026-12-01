@@ -6,7 +6,7 @@
 
 The owner's idea, a nice-to-have rather than a pain: shorter book URLs, if
 there is a clean way. The test library's are long because a slug is minted
-once and every one there predates afb6e4ba (`berserk---v01--2003--cbz`;
+once and every one there predates 57cf613a (`berserk---v01--2003--cbz`;
 1,896 works, average 42 characters, longest 108). While trying the O283
 prototype the owner also asked that a title not show its file extension by
 default (`Berserk - v01 (2003).cbz` → `Berserk - v01 (2003)`).

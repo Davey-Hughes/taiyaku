@@ -2,7 +2,7 @@
 
 2026-11-16. Settled by the owner in live trials on a rig served from a
 scratch copy of the test library. The prototype as they tried it was built
-on main 1345a786; rebased since, it is the first commit on `resize-polish`,
+on main fb253649; rebased since, it is the first commit on `resize-polish`,
 "Prototype as the owner tried it". Its report, with the measurements quoted
 below, is `.superpowers/sdd/2026-11-16-resize-polish/glide-report.md`. This
 PR opens and closes O303 to O306 (lane 2 holds O301 to O309). The prototype
@@ -335,7 +335,7 @@ item 1 holds only beside the sidebar), the fade is half width, and the
 reader's strip tiles are 96 px (the owner took it; see "Settled after the
 builder check").
 
-Every site that turns at 900 px, with lines as on main 1345a786. Each takes
+Every site that turns at 900 px, with lines as on main fb253649. Each takes
 the condition or its complement.
 
 Phone side, `@media (width < 900px)`:

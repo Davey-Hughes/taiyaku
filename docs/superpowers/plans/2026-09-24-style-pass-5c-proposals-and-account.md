@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - **Spec:** `docs/superpowers/specs/2026-09-17-style-pass-design.md` §12. §5's checklist applies to this PR as to every other in the pass.
-- **Branch:** `style-pass-5c-proposals-and-account`, off `main` at `5e09e474`. The spec's §12 is already written into the working tree on it and is committed by Task 0.
+- **Branch:** `style-pass-5c-proposals-and-account`, off `main` at `930495b0`. The spec's §12 is already written into the working tree on it and is committed by Task 0.
 - **Colour comes from `styles/tokens.css` only.** §4 rule 2. `colourLiterals.test.ts` fails on any hex, `rgb()`/`rgba()`/`hsl()`/`hsla()` or CSS system-colour keyword added under `src/`, and its allowance only shrinks. **This PR takes `ALLOWED` to `{}`** — do not add an entry, and do not leave one.
 - **No `opacity` for quiet text.** Quiet is bought with `--muted`, size and border. The one exemption is a disabled control — `.proposal-detail .compare` and `.proposals .row .dismiss:disabled` are the two that exist, and `.proposal-detail`'s own comment names them.
 - **Spacing, type and radius come from tokens**: `--space-1: 4px` `--space-2: 8px` `--space-3: 12px` `--space-4: 16px` `--space-5: 24px` `--space-6: 32px` `--space-7: 48px`; `--text-h1: 2rem` `--text-h2: 1.5rem` `--text-h3: 1.25rem` `--text-body: 1rem` `--text-ui: 0.875rem` `--text-meta: 0.75rem`; `--radius-control: 2px`. Colour tokens: `--bg --surface --field --line --line-strong --text --muted --accent --on-accent --danger --success --warning`, plus the reader's `--scrim --reader-panel --reader-hair --reader-ground`.
@@ -175,7 +175,7 @@ Tasks 2 and 3 apply the same rule, so it is written here rather than twice.
 - Modify: `web/src/styles/admin.css:29-212`
 
 **Interfaces:**
-- Consumes: nothing. This task runs **first**, against `admin.css` exactly as `5e09e474` left it, so every line number below is the one in the file today.
+- Consumes: nothing. This task runs **first**, against `admin.css` exactly as `930495b0` left it, so every line number below is the one in the file today.
 - Produces: nothing new. The range's rules keep every selector they have.
 
 - [ ] **Step 1: Rewrite the fourteen rules**
@@ -2342,7 +2342,7 @@ Run against the spec rather than from memory, and it found four things.
 
 **4. What this review actually caught**, listed because three of the four would have failed at execution time rather than at review time:
 
-- **The sweep's line numbers went stale.** Tasks 1 and 2 were written third and fourth and would have run after two tasks that insert into the same file. They are now **first**, against `admin.css` exactly as `5e09e474` left it, and every later task locates by selector. A 55-row table keyed by line number, applied to a file two commits have already shifted, is the failure this would have been.
+- **The sweep's line numbers went stale.** Tasks 1 and 2 were written third and fourth and would have run after two tasks that insert into the same file. They are now **first**, against `admin.css` exactly as `930495b0` left it, and every later task locates by selector. A 55-row table keyed by line number, applied to a file two commits have already shifted, is the failure this would have been.
 - **Task 4 would have imported a `.tsx` into the `node` project**, to reach one number. No `node` test in this tree does that — the project is "pure TypeScript with no DOM" by its own config comment. `TILE_HEIGHT_PX` moves to `tileSize.ts` instead, which is pure, already holds `requestedTileEdge`, and is already read this way by `styles/reader.css.test.ts` — the precedent O148's row itself names.
 - **Task 7's helper regex read the wrong block.** `/@media\s*\(pointer:\s*coarse\)\s*\{([\s\S]*)\}\s*$/` matches leftmost, so it would have captured from the **first** coarse block in `admin.css` to the end of the file — reporting a floor that exists whether or not the new one was ever written. Replaced with a brace counter from `lastIndexOf`, plus an assertion on how many coarse blocks the file holds, so the helper says something if it is ever reading a different one.
 - **Task 3's "one rule, three preludes" assertion asserted nothing.** It looked the rule up by its own body and checked the lookup succeeded, which it always would. It now asserts the prelude's three selectors, which is the thing that can actually drift — three rules with identical bodies pass every other assertion in that file and are exactly what the decision is against.

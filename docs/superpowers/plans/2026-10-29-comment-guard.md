@@ -48,7 +48,7 @@ It runs from `scripts/check-all.sh` and from CI, each run preceded by `--self-te
 - Create: `scripts/check-comments.mjs`, `scripts/comment-budget.json`, `docs/superpowers/plans/2026-10-29-comment-guard.md` (this plan, committed first).
 - Modify: `scripts/check-all.sh`, `.forgejo/workflows/ci.yml`.
 
-- [ ] **Setup.** In your worktree, run `git switch -c comment-guard origin/main` (or `git reset --hard origin/main` on the branch the harness made). Check `git log -1` is `aca6dc6e` or later on `main`. Copy this plan to `docs/superpowers/plans/2026-10-29-comment-guard.md` and commit it.
+- [ ] **Setup.** In your worktree, run `git switch -c comment-guard origin/main` (or `git reset --hard origin/main` on the branch the harness made). Check `git log -1` is `ecf49251` or later on `main`. Copy this plan to `docs/superpowers/plans/2026-10-29-comment-guard.md` and commit it.
 - [ ] **The lexer**, ported from `lexer.py`, with a `--self-test` table: per language, one comment, one string holding `//` or `/*`, and one code line, each classified right. Rust raw strings, nested block comments, lifetimes; TS template literals with `${}`, regex literals, JSX comments.
 - [ ] **Rule 3** and `scripts/comment-budget.json`, written from the tree at the base. The gate passes on the unchanged tree.
 - [ ] **Prove rule 3 by hand on a scratch branch.** Add 30 comment lines to one `web/src` file: it fails, naming `web/src`. Delete 1,000 comment lines' worth from one area: it fails as stale, giving the value. Delete the scratch branch.

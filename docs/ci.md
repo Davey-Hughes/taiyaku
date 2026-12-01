@@ -667,7 +667,7 @@ from the day it landed until this one. Here they are, with a reason each:
 | `taiyaku-cli/src/band_sweep.rs` | the same: a gated one-off measurement, scoring eight component-size bands over those 45 pages so `BAND` is read off a table rather than argued for |
 | `taiyaku-cli/src/book_experiment.rs` | the same: a gated one-off measurement, aligning whole books at sixteen settings and scoring each against hand-made keys, for the tables in `docs/notes.md` |
 | `taiyaku-cli/src/match_experiment.rs` and the files under `match_experiment/` | the same: a gated one-off measurement, scoring whether page fingerprints can match manga and comics editions by content, for the section in `docs/notes.md`; its regex entry, `match_experiment[/a-z_]*`, matches the submodule files too, so one row covers them all |
-| `taiyaku-cli/src/borrow_frequency.rs` | the same: a gated one-off measurement, walking the corpus to count how often a reader meets a gap and who lends the page — added to the regex in `ca20d05` and to this table on 2026-08-14, having matched in between without being listed |
+| `taiyaku-cli/src/borrow_frequency.rs` | the same: a gated one-off measurement, walking the corpus to count how often a reader meets a gap and who lends the page — added to the regex in `b9362b4` and to this table on 2026-08-14, having matched in between without being listed |
 | `taiyaku-cli/src/corpus.rs` | cannot execute without `TAIYAKU_CORPUS`, which CI does not have |
 | `taiyaku-serve/src/corpus.rs` | the same |
 | `taiyaku-library/src/corpus.rs` | the same — added by the library scanner branch (the standing scan/derive check over real material) and matched by `/corpus` from the day it landed, listed here on 2026-08-18 having been exempt without being named, exactly as `borrow_frequency.rs` was |
@@ -713,7 +713,7 @@ matched, and that is worth recording rather than quietly correcting.**
 `band_sweep.rs` and `score_corpus.rs` were in the regex and had never been in
 the table; `truth_population.rs` and `model_experiment.rs` were added on
 2026-08-12 without the paragraph below them being re-read; `borrow_frequency.rs`
-entered the regex with `ca20d05` and reached this table on 2026-08-14, found by
+entered the regex with `b9362b4` and reached this table on 2026-08-14, found by
 counting the two reports rather than by reading the list. So a count written
 once as a measurement has now drifted four times while the list beside it
 stayed authoritative — the same lesson `scripts/status-test-count.mjs` exists
@@ -1125,7 +1125,7 @@ reason: not "this report is empty" but "this is not an istanbul summary".
 ### Why the Rust floor is 91, and the toolchain is pinned
 
 **Rust 1.100.0 changed what a line's coverage counts, not what the tests run.**
-Measured 2026-11-12 on one commit, `main` at `28b18b60`, with the same tests and
+Measured 2026-11-12 on one commit, `main` at `f4779d7c`, with the same tests and
 the same commands on two toolchains:
 
 | toolchain | lines | covered | lines covered |

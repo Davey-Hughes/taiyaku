@@ -27,7 +27,7 @@ React 19, react-router, vitest, biome, pnpm.
 
 ## Read this first
 
-**This plan was written on 2026-10-17 against `main` at `15e03a9d`**, after
+**This plan was written on 2026-10-17 against `main` at `e573e9bb`**, after
 F1, F2a, F2b, O57/O60/O138, O216 and O218 merged. The spec,
 `docs/superpowers/specs/2026-10-05-libraries-design.md`, was written before
 all of them; where the code has moved since, this plan says so in "Spec
@@ -47,7 +47,7 @@ byte-identical volume two works. Log and source:
 
 ## Global Constraints
 
-- **Branch:** `libraries-browse`, cut from `main` at `15e03a9d`.
+- **Branch:** `libraries-browse`, cut from `main` at `e573e9bb`.
 - **The spec is `docs/superpowers/specs/2026-10-05-libraries-design.md`.**
   Read §3 (Browsing), §4 (OPDS), §5 (Access), §10, §11's F3 item and §12's
   Browsing, Access and Real material bullets before Task 1, and the O191 and
@@ -89,7 +89,7 @@ byte-identical volume two works. Log and source:
   `web/src/classNames.test.ts`, in the node project, fails for a class no
   selector names.
 - **"Pre-existing" means it fails the same way on `main`**, checked in a
-  worktree at `15e03a9d`.
+  worktree at `e573e9bb`.
 - **No figure in a code comment that a later change would have to correct.**
   Comments say what the code does and why it must, in the surrounding files'
   voice, and do not narrate this plan.
@@ -689,7 +689,7 @@ Step 8 the server.
 - [ ] **Step 6: Every call that passed a root as a narrowing**
 
 These pass a **root** id where a library id now goes, on `main` at
-`15e03a9d`, all in `browse/tests.rs`:
+`e573e9bb`, all in `browse/tests.rs`:
 
 | Line | Test |
 | --- | --- |

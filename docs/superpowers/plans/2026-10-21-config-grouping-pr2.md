@@ -8,7 +8,7 @@
 
 **Tech Stack:** React 19 + react-router, CSS custom properties and container queries, vitest (`node`, `jsdom`, `browser` projects in `web/vite.config.ts`).
 
-**Spec:** `docs/superpowers/specs/2026-10-20-config-grouping-design.md` §1–§4 and §6, for Libraries, Users and Backup (§0's PR 2). **Branch:** `config-grouping` in the main checkout `/home/davey/projects/taiyaku`, from `main` at `4ee86198`:
+**Spec:** `docs/superpowers/specs/2026-10-20-config-grouping-design.md` §1–§4 and §6, for Libraries, Users and Backup (§0's PR 2). **Branch:** `config-grouping` in the main checkout `/home/davey/projects/taiyaku`, from `main` at `b8c66a2d`:
 
 - `d224d46a` files O225 and O226.
 - `49a0e712`, `7e24229e` and `a4e4492c` are the prototype's `a5337327`, `ded13af7` and `1f538bc9`, replayed with the rename. `git range-diff` shows only folder→directory/dir.
@@ -40,7 +40,7 @@ At `a4e4492c`, typecheck and lint pass. The node project has 3 failures and jsdo
 
 ## Before Task 1
 
-- [ ] Record the baseline. Read the forge's commit status for `4ee86198`, `main`'s CI (gitea MCP, or `curl` per the Gitea memory). Count `main`'s lint warnings. Run the browser project once on this branch into a log, and list its failing files and tests. That run is Task 8's starting list.
+- [ ] Record the baseline. Read the forge's commit status for `b8c66a2d`, `main`'s CI (gitea MCP, or `curl` per the Gitea memory). Count `main`'s lint warnings. Run the browser project once on this branch into a log, and list its failing files and tests. That run is Task 8's starting list.
 
 ---
 
@@ -120,7 +120,7 @@ At `a4e4492c`, typecheck and lint pass. The node project has 3 failures and jsdo
 
 **Files:**
 - Modify: `web/src/AccountPage.test.tsx` (40 failing at `a4e4492c`) and `web/src/AccountPage.browser.test.tsx`; `web/src/AccountPage.tsx` only where a test finds a defect.
-- Read first: `AccountPage.tsx:538-1000` (the sections), `git show 4ee86198:web/src/AccountPage.tsx` (the help text before the rewrite), and `git diff 4ee86198 HEAD -- web/src/AccountPage.tsx`.
+- Read first: `AccountPage.tsx:538-1000` (the sections), `git show b8c66a2d:web/src/AccountPage.tsx` (the help text before the rewrite), and `git diff b8c66a2d HEAD -- web/src/AccountPage.tsx`.
 
 - [ ] **Step 1:** Re-pin each failing test against the sections: Role & permissions, Libraries, Password, Sessions & keys, and the removal box. The last-admin reason is two sentences, one beside Role and one beside Remove…. The locked notice sits under the header.
 - [ ] **Step 2:** Add one test calling `expectRowsWired` on the page, with and without an every-library grant.
@@ -160,7 +160,7 @@ At `a4e4492c`, typecheck and lint pass. The node project has 3 failures and jsdo
 **Files:**
 - Modify: `web/src/LibraryPage.tsx:412-441`. The rename form's `label.field` becomes a `Row`. Check that `:528`'s raw `<h4>` sits under an h3 section; it should, by the heading rule.
 - Modify: `web/src/LibraryPage.test.tsx` (18 failing), `web/src/RootRow.test.tsx` (8), `web/src/DirPage.test.tsx` (5) and `web/src/Backup.test.tsx` (4).
-- Read first: `git diff 4ee86198 HEAD -- web/src/LibraryPage.tsx web/src/RootRow.tsx web/src/DirPage.tsx web/src/Backup.tsx`.
+- Read first: `git diff b8c66a2d HEAD -- web/src/LibraryPage.tsx web/src/RootRow.tsx web/src/DirPage.tsx web/src/Backup.tsx`.
 
 - [ ] **Step 1:** Re-pin the four files. A library: header with ‹ Libraries, the name, the works-and-directories count, Scan library and Rename… as actions; Directories in a box with Add directory…; What the scan found; then the removal box, whose button reads Remove….
   - A directory: header with ‹ the library, the path as title, and the facts as description. Scan directory · Move… are the actions, and Move's box opens under the header. Then How it is scanned, How it is read, the scan report, and the removal box.

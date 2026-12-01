@@ -64,7 +64,7 @@ These would be failures even if RAR files opened:
 - RAR code that no CI job compiles or tests.
 - Any code derived from UnRAR in the build.
 
-## What exists on main (9e50c44f)
+## What exists on main (fd41ff95)
 
 - `taiyaku_read::sniff` recognises RAR from its bytes. `Format::is_readable`
   refuses it, and its doc comment is the O90 record

@@ -2,7 +2,7 @@
 
 **Status: settled in brainstorming on 2026-08-14; amended 2026-08-20 against
 the shipped A2 and B, which reopened two questions this spec had not asked;
-amended again the same day against its own shipped server half (`8a99580`,
+amended again the same day against its own shipped server half (`8bdfa85`,
 #81), which is §5.5. Server half built; UI half not built.**
 
 Written in the style of the rest of `docs/`: every decision records the
@@ -431,7 +431,7 @@ already in it, and `/api/library/works/{slug}` is where those are shown.
 
 ### 5.5 Four facts the UI needs and the shipped API does not carry
 
-*(Added 2026-08-20, after the server half merged as `8a99580` (#81). Found by
+*(Added 2026-08-20, after the server half merged as `8bdfa85` (#81). Found by
 reading §2, §3 and §8 against the routes that shipped rather than against §5,
 which describes them accurately and still leaves four screens unbuildable. §5's
 own listing says `/api/library/series` does "sort, filter, paginate"; the
@@ -631,7 +631,7 @@ this spec adds is coverage CI enforces.
 
 ## 11. Branch shape
 
-**Steps 1, 4 and 5 shipped as `8a99580` (#81) on 2026-08-20** — migrations 6
+**Steps 1, 4 and 5 shipped as `8bdfa85` (#81) on 2026-08-20** — migrations 6
 and 7, `serve --db`, the six `/api/library/*` routes, the root filter and
 `library user grant-root` / `revoke-root`. The ten steps keep their original
 numbers rather than being renumbered, so this list and that commit still

@@ -18,7 +18,7 @@ No migration: `root.scan_interval_secs` exists since migration 1.
 
 **Tech Stack:** Rust (`taiyaku-library`, `taiyaku-serve`), TypeScript/React (`web/`), vitest projects `node`, `jsdom` and `browser`.
 
-**Spec:** `docs/superpowers/specs/2026-11-12-go-public-design.md`, §3 (lane 1), §7 (overlaps) and §9 ("Lane 1"). Cited as "spec §n". The survey is `.superpowers/sdd/deploy-evidence/survey-hardening.md`, sections A and D. Locations are by symbol; line numbers are hints at main ec4eb11c.
+**Spec:** `docs/superpowers/specs/2026-11-12-go-public-design.md`, §3 (lane 1), §7 (overlaps) and §9 ("Lane 1"). Cited as "spec §n". The survey is `.superpowers/sdd/deploy-evidence/survey-hardening.md`, sections A and D. Locations are by symbol; line numbers are hints at main e3549e16.
 
 **The owner's rulings of 2026-11-12** (binding; do not re-open; `.superpowers/sdd/deploy-evidence/rulings.md`):
 - Build "Add as Off". The add form's "Don't scan yet (schedule Off)" starts **unticked**.
@@ -31,7 +31,7 @@ No migration: `root.scan_interval_secs` exists since migration 1.
 - O263 (`docs/status.md`): the README restores by a **move**, which `schema/tests.rs`' `a_database_moved_into_place_between_two_failed_migrations_is_backed_up_again` rests on. Never "copy".
 
 **What the plan settles** (the plan's calls; the controller tells the owner):
-- **Signatures.** `add_root_checked_in` keeps its signature (160 call sites at ec4eb11c, most of them fixtures) and becomes `add_root_checked_with(…, None)`. `add_root_in` keeps its signature (92 call sites) and passes `None` to `insert_root`. `create_library` gains the parameter: of its 21 call sites, all but `libraries_api::create_library`'s are tests. The checked paths call `insert_root` directly, as their paths are already canonical.
+- **Signatures.** `add_root_checked_in` keeps its signature (160 call sites at e3549e16, most of them fixtures) and becomes `add_root_checked_with(…, None)`. `add_root_in` keeps its signature (92 call sites) and passes `None` to `insert_root`. `create_library` gains the parameter: of its 21 call sites, all but `libraries_api::create_library`'s are tests. The checked paths call `insert_root` directly, as their paths are already canonical.
 - **The store writes what it is handed.** The range check lives in `taiyaku-serve`, as it does for the `PATCH` (`scan::update_root` checks nothing either).
 - **`schedule_kept`** is true only for a link whose stored `scan_interval_secs` is not equal to the one asked. An absent field asks for Automatic (`None`), per spec §3 decision 2. So an *unticked* add of a link whose shared schedule is Off or Every also answers `schedule_kept: true`, and the page says the schedule it keeps. Raw values are compared, not `schedule::every`'s reading, because Automatic and an Every of the same length are different settings.
 - **Names.** `dir_path_from_json` becomes `new_dir_from_json`, as it now reads two fields.
@@ -67,7 +67,7 @@ No migration: `root.scan_interval_secs` exists since migration 1.
 
 ## Global Constraints
 
-- **Parallel lanes.** Lanes 1, 2 and 3 run at once, each in its own git worktree, on a branch cut from main once the spec PR merges (BASE; provisionally ec4eb11c).
+- **Parallel lanes.** Lanes 1, 2 and 3 run at once, each in its own git worktree, on a branch cut from main once the spec PR merges (BASE; provisionally e3549e16).
   - `W=/home/davey/projects/taiyaku/.claude/worktrees/go-public-1`. Every command runs against `$W` by absolute path. Never `cd` (it is zoxide here); where a tool must run inside a directory, write `builtin cd <dir> && …` as one call.
   - `E=/home/davey/projects/taiyaku/.superpowers/sdd/deploy-evidence/lane-1`, absolute, in the MAIN checkout, so reports survive the worktree. `mkdir -p $E` if it is missing. Logs and each task's report (`$E/T<n>-report.md`) go there, written by Bash (`cat >| … <<'EOF'`); the Write tool is refused under `.superpowers/`. Never write evidence under `target/`.
   - Never set a shared `CARGO_TARGET_DIR`: the worktree builds into `$W/target`.
@@ -108,7 +108,7 @@ The five inputs the spec implies and its tests do not exercise, most likely firs
 
 ## Pre-flight rulings (controller, 2026-11-12; binding, override the task text where they differ)
 
-From the pre-flight scan `.superpowers/sdd/deploy-evidence/lane-1/preflight.md` (0 BLOCKER, 0 Important, 14 Minor). BASE is **28b18b60** (the spec PR's merge; docs-only over ec4eb11c, so every line hint holds).
+From the pre-flight scan `.superpowers/sdd/deploy-evidence/lane-1/preflight.md` (0 BLOCKER, 0 Important, 14 Minor). BASE is **f4779d7c** (the spec PR's merge; docs-only over e3549e16, so every line hint holds).
 
 - **Task 1.**
   - Step 4 also names the mutation for test 4: "the floor written `<=` (300 refused), or `null` refused as not a number: test 4 fails".

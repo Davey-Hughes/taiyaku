@@ -20,7 +20,7 @@ There is no migration, no watcher and no `ServeState` field. The CLI is unchange
 
 **Tech Stack:** Rust (`taiyaku-library`, `taiyaku-serve`), TypeScript/React (`web/`), vitest projects `node`, `jsdom` and `browser`.
 
-**Spec:** `docs/superpowers/specs/2026-11-10-pre-deploy-design.md`, §1 (lanes and coordination) and §4 (this lane). §4 builds Part C, which is §4 of `docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md`, with the deltas §4 states. They are cited as "spec §4, <subsection>" and "Part C §4.n". Pre-flight: `.superpowers/sdd/pre-deploy-evidence/daily-preflight.md` §1. Locations are by symbol. Line numbers are hints taken at main 10ae1e74.
+**Spec:** `docs/superpowers/specs/2026-11-10-pre-deploy-design.md`, §1 (lanes and coordination) and §4 (this lane). §4 builds Part C, which is §4 of `docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md`, with the deltas §4 states. They are cited as "spec §4, <subsection>" and "Part C §4.n". Pre-flight: `.superpowers/sdd/pre-deploy-evidence/daily-preflight.md` §1. Locations are by symbol. Line numbers are hints taken at main d0db60a7.
 
 **The owner's rulings of 2026-11-10** (binding; do not re-open; `.superpowers/sdd/pre-deploy-evidence/rulings.md`):
 - **Ruled:** the schedule is per directory. It is one setting, `root.scan_interval_secs`, shared by every library that holds the directory. The libraries design's decision 6 is superseded, and that spec already says so.
@@ -124,7 +124,7 @@ There is no migration, no watcher and no `ServeState` field. The CLI is unchange
 ## Global Constraints
 
 - **Parallel lanes.**
-  - Five lanes run at once, each in its own git worktree on its own branch, cut from main 10ae1e74.
+  - Five lanes run at once, each in its own git worktree on its own branch, cut from main d0db60a7.
   - This lane's branch is `pre-deploy-scans`. `W` is its worktree, the absolute path the controller gives each dispatch.
   - `E=/home/davey/projects/taiyaku/.superpowers/sdd/pre-deploy-evidence/lane-3-scans`. It is absolute and in the MAIN checkout, so reports survive the worktree.
   - Every command runs against `$W` by absolute path. Never `cd` (it is zoxide here). Where a tool must start inside a directory, use `builtin cd <dir> && …`.
@@ -154,7 +154,7 @@ There is no migration, no watcher and no `ServeState` field. The CLI is unchange
   - Wait for load < 24 (`cat /proc/loadavg`) before starting it, and record the load.
   - Read the `.exit` file, never the harness's exit code. Quote the `all green` line. Never pipe the gate through `tail`.
   - **Run the gate first in Task 7.** Spec §1 has this lane edit `docs/status.md` only in its last task. Until then the Rust test count there is stale, and the gate's `status-test-count` step fails.
-- **Pre-existing failures.** A failure is pre-existing only if the same command fails at main 10ae1e74, not at another commit of this branch. Report it; do not fix it.
+- **Pre-existing failures.** A failure is pre-existing only if the same command fails at main d0db60a7, not at another commit of this branch. Report it; do not fix it.
 - **Watched mutations.** Every new or tightened assertion gets one.
   - Put the named defect back by hand, and watch the test fail.
   - Restore, and check with `git -C $W diff` that the restore is complete.

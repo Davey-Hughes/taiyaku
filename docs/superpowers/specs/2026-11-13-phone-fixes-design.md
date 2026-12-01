@@ -1,6 +1,6 @@
 # Phone fixes: O229, O171, O141, O172, O274
 
-A short design for one web PR. The survey behind it, read at 635b91bb, is
+A short design for one web PR. The survey behind it, read at bfaa7fdb, is
 `.superpowers/sdd/phone-family-evidence/survey.md` (not committed).
 
 ## Intent

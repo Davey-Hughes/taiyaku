@@ -8,12 +8,12 @@
 
 **Tech Stack:** Rust (`taiyaku-library`, `taiyaku-serve`, `taiyaku-cli`), SQLite (system library: 3.54 here, 3.40.1 in CI and the image), TypeScript/React (`web/`).
 
-**Spec:** §4, with §1, §6 and §7. The code was read and run for this plan at af107c43:
+**Spec:** §4, with §1, §6 and §7. The code was read and run for this plan at feb01cdc:
 - `.superpowers/sdd/overlap-evidence/pr2/survey-store.md`, with logs `survey-store-run-*.log`;
 - `.superpowers/sdd/overlap-evidence/pr2/survey-serve.md`;
 - `.superpowers/sdd/overlap-evidence/pr2/handover-experiment.md`, with logs `handover-run-*.log`.
 
-Locations are given by symbol; line numbers are hints taken at af107c43.
+Locations are given by symbol; line numbers are hints taken at feb01cdc.
 
 **The user's ruling of 2026-11-04:**
 - **"Scan library" walks every directory the library shows.** That is its own directories and each nested directory it reaches, each scanned as its own root by its own rules. The same holds for the CLI's `scan --library` (Task 3).

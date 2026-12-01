@@ -22,7 +22,7 @@ There are no server changes.
 
 **Tech Stack:** TypeScript/React 19 (`web/`), and the vitest projects `node`, `jsdom` and `browser`.
 
-**Spec:** `docs/superpowers/specs/2026-11-13-phone-fixes-design.md`. It was approved on 2026-11-13 and amended the same day, after the pre-flight, in two places: the panel's module count (pre-flight M10) and O229's focus target (M11). The survey behind it is `.superpowers/sdd/phone-family-evidence/survey.md`, which gives file:line for every element and the tests that hold each one. The code was read at main 635b91bb; branch `phone-fixes` adds only the spec and this plan on top of it. Locations are given by symbol, and line numbers are hints taken at 635b91bb.
+**Spec:** `docs/superpowers/specs/2026-11-13-phone-fixes-design.md`. It was approved on 2026-11-13 and amended the same day, after the pre-flight, in two places: the panel's module count (pre-flight M10) and O229's focus target (M11). The survey behind it is `.superpowers/sdd/phone-family-evidence/survey.md`, which gives file:line for every element and the tests that hold each one. The code was read at main bfaa7fdb; branch `phone-fixes` adds only the spec and this plan on top of it. Locations are given by symbol, and line numbers are hints taken at bfaa7fdb.
 
 **Rulings** (binding; do not re-open):
 - O229: the user picked the Settings entry on 2026-11-13, over a bar stop and a link to `/account`.
@@ -87,7 +87,7 @@ There are no server changes.
   - Run whole projects, never a named file. `-t` is only for watching one mutation fail.
   - A task that touches CSS or a `*.browser.test.tsx` file runs the whole browser project, which CI never runs.
 - **Browser crashes.** A browser-project failure with import or connection errors and no failed assertion is the headless Chromium crashing. Check `coredumpctl list` and `/proc/loadavg`, then rerun the whole project. The Filmstrip "Tab brings focus to the rail" case also goes red under load, on main too.
-- **Pre-existing failures.** A failure in a file the task did not touch counts as pre-existing only if the same command fails at main 635b91bb, not at another commit on this branch. Check it in a detached scratch worktree under the session scratchpad (copy `web/node_modules`, never symlink it; copy `crates/taiyaku-wasm/pkg`), not by switching this checkout. Report it; do not fix it.
+- **Pre-existing failures.** A failure in a file the task did not touch counts as pre-existing only if the same command fails at main bfaa7fdb, not at another commit on this branch. Check it in a detached scratch worktree under the session scratchpad (copy `web/node_modules`, never symlink it; copy `crates/taiyaku-wasm/pkg`), not by switching this checkout. Report it; do not fix it.
 - **Watched mutations.** Every new or tightened assertion gets one:
   - Put the named defect back by hand and watch the test fail.
   - Restore it, and check with `git diff` that the restore is complete.
@@ -310,7 +310,7 @@ Spec "Design", O274. Survey §O274, "Smallest fix".
 
 ### Task 6: The closes and the narrowing in `docs/status.md`
 
-Read the Open items section: rows O141, O171, O172, O229 and O274. Find which have prose bullets with `grep -a -n '^- \*\*O<n>' docs/status.md`; at 635b91bb only O274 had one.
+Read the Open items section: rows O141, O171, O172, O229 and O274. Find which have prose bullets with `grep -a -n '^- \*\*O<n>' docs/status.md`; at bfaa7fdb only O274 had one.
 
 - [ ] **Step 1: Close O141, O171, O172 and O229** with the five-part edit:
   1. The row's checkbox.
@@ -381,7 +381,7 @@ Spec, "The Title box opens downward". It builds on 09697925: at rest the box is 
 - [ ] **Step 2:** Grep `docs/` for other prose about the Title box's width or its sideways scroll and correct each hit the same way; list them.
 - [ ] **Step 3: Two new open rows, the owner's (2026-11-13).** Add them after O281 in the open-items table, in the table's own shape (`| O282 | [ ] | **…** …`), and update every count of open items in `status.md` (the "leaving eighty-nine" sentence, "the eighty-nine open items tabled above", and any other count a grep for the number finds), so the doc check passes. Each row's substance, to be worded in the table's style, with no figure or claim beyond these:
   - **O282, notes on a phone.** A note's margin tab is placed outside the page box (`tabStyle` in `web/src/Annotations.tsx`: `left: 100%` or `right: 100%` plus a 4 px margin), so when the page fills a portrait phone's width the tab lies past the screen's edge; on 2026-11-13 the owner could not see it on an iPhone. By the code, not measured. And no touch control starts a note: `n` is the only route to `annotations:new` (`modules/annotations.ts`, `App.tsx`'s `moduleKey`). A finger reaches an existing note only through "Notes on this page", which shows only with Settings → Annotations → reveal ticked. The owner: not a priority now, kept so it is not lost.
-  - **O283, shorter book URLs.** A book's URL carries its slug, made once from its title and never changed (`slugify` in `crates/taiyaku-library/src/import.rs`). A library made before afb6e4ba has slugs like `akame-ga-kill----v01--2015--cbz`; since then a title such as `Spy × Family - v01 (2020).cbz` becomes `spy-family-v01-2020`. The owner wants shorter URLs and asked to take this up sooner rather than later. Which form (the year dropped, or the volume under its series, such as `/read/<series>/v01`) and whether existing slugs change, with the old ones redirecting, are decisions not yet made.
+  - **O283, shorter book URLs.** A book's URL carries its slug, made once from its title and never changed (`slugify` in `crates/taiyaku-library/src/import.rs`). A library made before 57cf613a has slugs like `akame-ga-kill----v01--2015--cbz`; since then a title such as `Spy × Family - v01 (2020).cbz` becomes `spy-family-v01-2020`. The owner wants shorter URLs and asked to take this up sooner rather than later. Which form (the year dropped, or the volume under its series, such as `/read/<series>/v01`) and whether existing slugs change, with the old ones redirecting, are decisions not yet made.
   - Run the check that reads `docs/status.md` (find it in `scripts/check-all.sh`) and record its result.
   - *Amended after Task 9's review:* O282's notes report was folded into O139; the URLs row is O282 and the compact-tile row O283.
 - [ ] **Step 4:** Commit `… (O274, O282, O283)`. Write `$E/T9-report.md`.

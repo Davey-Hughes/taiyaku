@@ -22,7 +22,7 @@
 - **Gate** (Finish, and after any late code fix): `env -C $W -u TAIYAKU_CORPUS NEXTEST_TEST_THREADS=8 RUST_TEST_THREADS=8 scripts/check-all.sh >| $E/gate.log 2>&1; echo "exit $?" >| $E/gate.exit`, at `/proc/loadavg` < 24. Read `gate.exit`; quote the `all green` line. Never the gate through `tail`, never a copy of the script.
 - **SQLite 3.40.1.** Task 5 adds a migration, so it and the Finish run `-p taiyaku-library -p taiyaku-serve -p taiyaku-cli` in `rust:1-bookworm` by the recipe in memory `taiyaku-sqlite-340-in-ci` (host toolchain 1.100.0 mounted read-only). Only the named `strace` tests may fail there, for want of `strace`: the memory's three plus Task 2's (a). Any other failure is real.
 - **Watched mutations.** Every new or rewritten assertion is watched failing: put the named defect in by hand, see the test fail on its assertion (not a setup throw), restore, check `git diff`. Record defect, test and message in the task report.
-- **Pre-existing failures** count only if the same command fails at main 210ec5e3, in a detached scratch worktree under the session scratchpad with `web/node_modules` and `crates/taiyaku-wasm/pkg` copied, never symlinked.
+- **Pre-existing failures** count only if the same command fails at main d94a8c4d, in a detached scratch worktree under the session scratchpad with `web/node_modules` and `crates/taiyaku-wasm/pkg` copied, never symlinked.
 - **The real library is read-only.** `/home/davey/temp/manga-test` and `/mnt/daveynet/nfs/media 1` (an RW NFS mount of the NAS share) are only ever opened read-only, by Task 1's bench and the drive's `cp`. No server, scan, `chmod` or write touches either. Nothing hard-links out of them.
 - **Servers.** Never touch 127.0.0.1:4398 or :4399 or anything under another worktree. Kill by PID after reading `/proc/<pid>/exe`; check the port again.
 - **Commits:** one per task, never `--amend`, no push. Before committing, check the previous task's hash is an ancestor of `HEAD`.
@@ -362,7 +362,7 @@ Spec: §3 Goals 3–5; §7 Web "Library page", "No confirmation dialog", "The pe
   - (d) `names the other libraries a job covers`: a job over Manga and Comics names Comics on Manga's page.
   - (e) `sends no scan-status poll while the feed shows a job`: the `libraryScanStatus` mock's calls do not grow over five 1000 ms ticks.
   - (f) `scanEnds.test.tsx` `a library page reads its list again when a scan it did not start ends (O273)`. Last scan reads Never. A job appears and leaves; the list then has `last_scan_at`; Last scan shows that time within one 1000 ms poll.
-- [ ] **Step 2: Watch (f) fail at main 210ec5e3** in the scratch worktree, on its Last scan assertion. Record the message.
+- [ ] **Step 2: Watch (f) fail at main d94a8c4d** in the scratch worktree, on its Last scan assertion. Record the message.
 - [ ] **Step 3: Implement.** jsdom whole, node whole.
 - [ ] **Step 4: Mutations.** The idle poll at 50000 ms: (a) fails. `cancelling` ignored: (b) fails. The paused line keyed on `last_scan_status` instead of `paused_at`: (c) fails. The old main poll restored: (e) fails. The feed's invalidation removed: (f) fails.
 - [ ] **Step 5:** Task checks. Commit `Draw a library's scan from the feed, with Cancel, its step and its pause (O273)`. Report.
@@ -393,7 +393,7 @@ Spec: §3 Goals 3–5; §7 Web "Directory page"; closes O273 (directory half); �
   - (e) `a cancelled report says at which step`: `Cancelled while hashing`.
   - (f) `scanEnds.test.tsx` `a directory page reads its facts again when a scan it did not start ends (O273)`: Last scan and next scan change within one poll.
   - (g) O257's shape: `a directory's own scan named beside a sibling's draws Scanning`. Run it at main too. O257 closes only if it fails there.
-- [ ] **Step 2:** Watch (f) and (g) at main 210ec5e3; record each message, or (g)'s pass.
+- [ ] **Step 2:** Watch (f) and (g) at main d94a8c4d; record each message, or (g)'s pass.
 - [ ] **Step 3: Implement.** jsdom whole.
 - [ ] **Step 4: Mutations.** `jobHoldingDir` matched on library instead of directory: (a) fails. `scanStatus` read on every feed answer: (d) fails. The `cancelled` branch removed: (e) fails.
 - [ ] **Step 5:** Task checks. Commit `Draw a directory's scan from the feed, with Cancel, its step and its pause (O273)`. Report, with O257's outcome.

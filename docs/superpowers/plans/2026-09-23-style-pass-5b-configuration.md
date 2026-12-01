@@ -29,7 +29,7 @@
 
 | cascade | uncovered by the widened gate |
 |---|---|
-| this branch (`149a5b49`) | 3 — `.account input`, `.reader-dialog-panel :where(input)`, `.reader-dialog-panel :where(select)` |
+| this branch (`d71f44c7`) | 3 — `.account input`, `.reader-dialog-panel :where(input)`, `.reader-dialog-panel :where(select)` |
 | with #173's `reader.css` | **1** — `.account input` |
 
 #173 adds the companion `.reader-dialog-panel :where(input, select, textarea)`, whose selector text differs from the exposed `.reader-dialog-panel :where(input, select)` by one name. Today's gate pairs rules by *exact selector text*, so that difference would matter — Task 8's expansion is what makes the superset pair correctly, and the table above is the proof it does.
@@ -447,7 +447,7 @@ git commit -m "⑤b: the card carries the measure, not the controls"
 
 ## Task 3: Empty the pre-token holdouts
 
-Every one of `admin.css`'s remaining **5** `color-mix(in srgb, currentColor …)` borders and **9** `opacity` dims falls in this tail. Counted at `149a5b49`: `color-mix` at lines 1147, 1189, 1266, 1331, 1412; `opacity` at 1158, 1177, 1227, 1244, 1254, 1279, 1308, 1319, 1407.
+Every one of `admin.css`'s remaining **5** `color-mix(in srgb, currentColor …)` borders and **9** `opacity` dims falls in this tail. Counted at `d71f44c7`: `color-mix` at lines 1147, 1189, 1266, 1331, 1412; `opacity` at 1158, 1177, 1227, 1244, 1254, 1279, 1308, 1319, 1407.
 
 **Files:**
 - Modify: `web/src/styles/admin.css`
@@ -955,7 +955,7 @@ git commit -m "⑤b: a zero in the scan report recedes without being hidden"
 
 ## Task 6: `--danger` reaches the two removal blocks
 
-`--danger` is defined in `tokens.css:54`, its contrast is computed on three grounds in both themes by `index.css.test.ts`'s `TEXT_TOKENS` floors, and **it is referenced by no rule in any stylesheet** — verified at `149a5b49`.
+`--danger` is defined in `tokens.css:54`, its contrast is computed on three grounds in both themes by `index.css.test.ts`'s `TEXT_TOKENS` floors, and **it is referenced by no rule in any stylesheet** — verified at `d71f44c7`.
 
 The real copy in these blocks is not what the ⑤b mockup drew. Read it before styling it: the root block's button is `Remove ${root.path}`, and its irreversibility line is a full paragraph ("Nothing here can be undone from this screen. The files on disk are untouched; …"), not "This cannot be undone". Both blocks have `.counts` and `.irreversible`; the root block also has a `<details className="removal-derive">` and a Cancel button.
 
