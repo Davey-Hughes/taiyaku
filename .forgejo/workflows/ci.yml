@@ -375,6 +375,12 @@ jobs:
       # wrong one.
       - name: Check the test count in docs/status.md
         run: node scripts/status-test-count.mjs target/nextest/default/junit.xml docs/status.md
+      # The script `pr-title.yml` and `merge-message.yml` run. Neither of those
+      # runs a test, so without this step the script's tests would run nowhere.
+      # Node and git alone: the tests stand a forge up on localhost and reach no
+      # network. Mirrored in scripts/check-all.sh.
+      - name: Test the commit-message script
+        run: node --test scripts/forge-commit-message.test.mjs
       # Keeps comments from growing back once trimmed; see
       # scripts/check-comments.mjs. Last in this job so that a comment failure
       # never hides a test result. Mirrored in scripts/check-all.sh.

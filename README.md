@@ -933,7 +933,8 @@ PR is the only way in.
     scripts/check-all.sh --no-web       # same, skipping the web job
     scripts/check-all.sh --corpus-debug # corpus checks in debug, for overflow checks
     git push -u origin my-change
-    tea pr create                   # or open it in the web UI
+    tea pr create                   # or open it in the web UI, then once CI is green:
+    forge-merge <N>
 
 Run `scripts/check-all.sh` before pushing anyway, even though CI runs the same five jobs on the PR.
 It is the same gate several minutes earlier, and it is the reason a red PR is unusual rather than
@@ -974,6 +975,28 @@ between `#14` and `#27` carried until their messages were rewritten. Deleting th
 does not undo that either: the template is split on its *first* newline, and a file with no second
 part falls back to the default body, which is the `Reviewed-on:` trailer this template exists to
 suppress.
+
+Squash commits are wrapped at 72 columns by the forge's `wrap-commit.js`. The subject is the PR
+title plus ` (#N)` and is never wrapped or shortened, so:
+
+- **A PR title is at most 65 characters** (64 from PR #1000). The subject must fit in 72 columns,
+  and 72 − len(` (#NNN)`) = 65. A longer title cannot be fixed at merge time.
+- **A PR description is ordinary Markdown, one line per paragraph, never wrapped by hand.**
+  Forgejo renders a single newline in a description as a line break, so a hand-wrapped description
+  reads badly on the PR page; the wrapper does the wrapping when the commit is written.
+
+`forge-merge <N>` shows the commit message it will write and asks before merging; `--dry-run` stops
+after showing it and `--yes` skips the question. The web squash merge form has a **Wrap to 72**
+button that wraps the message in place and must be pressed before merging.
+
+Two workflows guard the message path:
+
+- `pr-title.yml` runs when a PR is opened, edited, reopened or pushed to, and fails when the title
+  plus ` (#N)` is over 72 columns. Its status, `pr-title / check (pull_request)`, is a required
+  check on `main` once added to branch protection.
+- `merge-message.yml` runs after every push to `main`, rebuilds each commit's message from its PR
+  with the wrapper, and fails on a mismatch or a commit without `(#N)`. It cannot block a merge;
+  a red mark on `main` is the signal. It skips forced pushes.
 
 Once per clone, so a non-fast-forward `git pull` fails rather than quietly creating a merge commit:
 

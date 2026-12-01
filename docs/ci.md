@@ -102,6 +102,25 @@ volume was cleared.
 
 ### The workflows that are not jobs
 
+`pr-title.yml` runs when a PR is opened, edited, reopened or pushed to, and fails when
+the title plus ` (#N)` is over 72 columns. It is a workflow of its own because
+`ci.yml` lists no `types:` under `pull_request`, so it runs on opened, reopened and
+pushed to, never on `edited`; adding `edited` there would start all five jobs on every
+description edit. `pr-title.yml` costs a clone and one request. Its status,
+`pr-title / check (pull_request)`, becomes a required check on `main` once added to
+branch protection — that step is separate, since the check's status does not exist
+until the first run against a PR.
+
+`merge-message.yml` runs after every push to `main`. It rebuilds each new commit's
+message from its PR's title and description with the wrapper the forge serves
+(`wrap-commit.js`) and fails on any difference, and on a commit with no `(#N)`. It
+cannot block a merge — it runs after the commit is on `main` — so a red mark on
+`main` is the signal that a merge bypassed the wrapper. It skips a forced push, whose
+range is not a set of new merges. It is a workflow of its own because `ci.yml` also fires on pull requests, the weekly
+schedule and dispatch, where no commit landed on `main`; a job there would run on those
+triggers too. It carries no `paths:` filter because the check is on the commit message,
+not on the files the commit touches — every push to `main` must be checked.
+
 `mutants.yml` is dispatched by hand and **gates nothing**. It is not in the table above,
 it is not in `check-all.sh`, and no pull request waits on it. See "Mutation
 testing, and why it cannot be a gate" below.
