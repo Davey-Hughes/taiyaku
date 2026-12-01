@@ -70,6 +70,10 @@ before(async () => {
       res.end(JSON.stringify(pulls[pull[1]]))
     }
   })
+  server.on('connect', (req, socket) => {
+    requests.push(req.url)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+  })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   forge = `http://127.0.0.1:${server.address().port}`
   scratch = mkdtempSync(join(tmpdir(), 'forge-commit-message-test-'))
@@ -140,6 +144,19 @@ describe('title', () => {
     assert.match(r.stderr, /wrapper download failed: HTTP 500/)
   })
 
+  test('tries the default forge when FORGE_URL is empty', {
+    skip: !process.allowedNodeEnvironmentFlags.has('--use-env-proxy') && 'requires --use-env-proxy to avoid contacting the live forge',
+  }, async () => {
+    const r = await title('Short', '5', {
+      FORGE_URL: '',
+      NODE_USE_ENV_PROXY: '1',
+      HTTPS_PROXY: forge,
+      HTTP_PROXY: forge,
+    })
+    assert.equal(r.code, 2)
+    assert.deepEqual(requests, ['forge.daveynet.xyz:443'])
+  })
+
   test('needs no token or checkout', async () => {
     const r = await run(['title'], { env: { PR_TITLE: 'Short', PR_NUMBER: '5', FORGEJO_TOKEN: '' }, cwd: tmpdir() })
     assert.equal(r.code, 0)
@@ -194,6 +211,18 @@ describe('commits', () => {
     const head = await commit(dir, 'Add a thing (#7)')
     assert.equal((await check(dir, base, head)).code, 0)
   })
+
+  for (const [state, value] of [['unset', undefined], ['empty', '']]) {
+    test(`asks about davey/taiyaku when FORGEJO_REPOSITORY is ${state}`, async () => {
+      pulls = { 7: { title: 'Add a thing', body: '' } }
+      const dir = await repo()
+      const base = await git(dir, 'rev-parse', 'HEAD')
+      const head = await commit(dir, 'Add a thing (#7)')
+      const r = await run(['commits', base, head], { cwd: dir, env: { FORGEJO_REPOSITORY: value } })
+      assert.deepEqual(requests.filter((u) => u.startsWith('/api/')), ['/api/v1/repos/davey/taiyaku/pulls/7'])
+      assert.equal(r.code, 0, r.stderr)
+    })
+  }
 
   test('fails an unwrapped body and prints what it should have been', async () => {
     pulls = { 7: { title: 'Add a thing', body: 'one two three four five six' } }
