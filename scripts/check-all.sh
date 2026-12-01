@@ -341,6 +341,15 @@ else
   run node scripts/status-test-count.mjs target/nextest/default/junit.xml docs/status.md
 fi
 
+# --- the commit-message script's tests ---
+# A step of CI's `test` job, mirrored here. Node and git alone, a stand-in forge on localhost, so it
+# needs none of the coverage tools and reaches no network.
+if ! command -v node >/dev/null 2>&1; then
+  note_skip "the commit-message script's tests (node not on PATH)"
+else
+  run node --test scripts/forge-commit-message.test.mjs
+fi
+
 # --- the comment guard ---
 # The last step of CI's `test` job, mirrored here. It reads the tree and the branch's diff against
 # its merge base with origin/main, so unlike the step above it needs node and git alone, and runs
