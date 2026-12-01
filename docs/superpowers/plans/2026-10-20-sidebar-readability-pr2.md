@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (axum, `taiyaku-serve`), React 19 + react-router, vitest (`node`, `jsdom`, `browser` projects in `web/vite.config.ts`), Docker buildx, Forgejo Actions.
 
-**Spec:** `docs/superpowers/specs/2026-10-18-sidebar-readability-about-design.md` §4, §6 (About), §7. **Branch:** `about-licence` in the main checkout `~/projects/taiyaku`, cut from `main` at `df7bfafb`. No O-number is open for this; the status entry is the Later one, "Next: a version label, an About page and a licence page".
+**Spec:** `docs/superpowers/specs/2026-10-18-sidebar-readability-about-design.md` §4, §6 (About), §7. **Branch:** `about-licence` in the main checkout `~/projects/taiyaku`, cut from `main` at `1a98e518`. No O-number is open for this; the status entry is the Later one, "Next: a version label, an About page and a licence page".
 
 ## Global Constraints
 

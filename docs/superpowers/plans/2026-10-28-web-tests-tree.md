@@ -66,7 +66,7 @@ instances), TypeScript `tsc -b`, Biome, pnpm.
 
 - [ ] **Step 1: Confirm the starting point**
 
-Run: `git -C ~/projects/taiyaku diff --quiet d0c4dad2 HEAD -- web && echo same`
+Run: `git -C ~/projects/taiyaku diff --quiet 311b7f11 HEAD -- web && echo same`
 Expected: `same` (the branch differs from main only in docs, so a baseline
 taken here is main's).
 
