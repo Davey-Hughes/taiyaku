@@ -6,10 +6,10 @@ use std::sync::atomic::Ordering;
 ///
 /// # Panics
 ///
-/// Panics if `v` exceeds `u8::MAX`. It cannot at either call site: `real_page_bytes`
+/// Panics if `v` exceeds `u8::MAX`. It cannot at any call site: `real_page_bytes`
 /// multiplies a coordinate `from_fn` bounds to `0..16` by 16, topping out at
-/// `15 * 16 == 240`, and the aspect-ratio fixture below takes `x % 256` / `y %
-/// 256`, always inside `0..256` by construction.
+/// `15 * 16 == 240`, and the aspect-ratio fixture below and `page_of` take
+/// `x % 256` / `y % 256`, always inside `0..256` by construction.
 fn channel(v: u32) -> u8 {
     u8::try_from(v).expect("channel value exceeds u8::MAX")
 }
@@ -28,6 +28,23 @@ fn real_page_bytes() -> Vec<u8> {
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(page)
         .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    encoded.into_inner()
+}
+
+/// A `width` by `height` gradient page encoded as `format`, for tests that need
+/// a page of a given size: above a long edge, at it or under it (O147).
+///
+/// Kept here rather than in `test_support`, since only this module sizes a
+/// cover or a tile. Each caller asserts what it relies on, the size and
+/// whether the bytes are a whole JPEG, since the encoder decides both.
+fn page_of(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let page = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([channel(x % 256), channel(y % 256), 128])
+    });
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(page)
+        .write_to(&mut encoded, format)
         .unwrap();
     encoded.into_inner()
 }
@@ -294,6 +311,9 @@ fn tempdir_for_test() -> crate::test_support::Fixture {
 /// A filmstrip tile is smaller than a cover, and the two never collide in
 /// the cache even for page 0 of the same member — which is the one page
 /// that is both.
+///
+/// The page is above both edges, since a page within one is not enlarged to it
+/// (O147), and a 16x16 page would make the tile and the cover one encode.
 #[test]
 fn a_thumb_is_smaller_than_a_cover_and_keyed_apart() {
     let dir = std::path::Path::new("/tmp/does-not-matter");
@@ -302,7 +322,7 @@ fn a_thumb_is_smaller_than_a_cover_and_keyed_apart() {
         thumb_cache_path(dir, "abc", 0, THUMB_LONG_EDGE)
     );
 
-    let page = real_page_bytes();
+    let page = page_of(900, 1400, image::ImageFormat::Png);
     let cover = thumbnail(&page).unwrap();
     let tile = thumbnail_at(&page, THUMB_LONG_EDGE).unwrap();
     assert!(
@@ -559,14 +579,80 @@ fn hold_every_permit() -> (
     std::sync::MutexGuard<'static, ()>,
     Vec<crate::limit::SemaphoreGuard<'static>>,
 ) {
+    hold_permits(MAX_CONCURRENT_GENERATIONS)
+}
+
+/// `count` generation permits, held until the returned guards drop, under
+/// `hold_every_permit`'s lock and for its reason: a caller holding fewer than
+/// all of them still takes them one at a time.
+fn hold_permits(
+    count: usize,
+) -> (
+    std::sync::MutexGuard<'static, ()>,
+    Vec<crate::limit::SemaphoreGuard<'static>>,
+) {
     static ONE_HOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let one_holder = ONE_HOLDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let permits = (0..MAX_CONCURRENT_GENERATIONS)
-        .map(|_| GENERATION_LIMIT.acquire())
-        .collect();
+    let permits = (0..count).map(|_| GENERATION_LIMIT.acquire()).collect();
     (one_holder, permits)
+}
+
+/// The step a generation is held at, for
+/// `a_permit_was_free_while_a_generation_was_held`: `wait_here` says the
+/// generation has reached it, then blocks until the test lets it go.
+struct HeldStep {
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl HeldStep {
+    fn wait_here(self) {
+        let _ = self.reached.send(());
+        // An error means the test has let go, which is the release too.
+        let _ = self.release.recv();
+    }
+}
+
+/// Holds every generation permit but one, runs `generate` on another thread,
+/// which takes the last one and calls `HeldStep::wait_here` part-way through,
+/// and returns whether a probe asking for a permit had one after 300 ms (O129).
+///
+/// **A generation that holds its permit leaves none free**, so the answer is
+/// `false` however slow the machine is; one whose guard was bound to `_` gave
+/// its permit back at once, and the probe takes it. The wait for the step ends
+/// after five seconds, so a generation that never reaches it fails, not hangs.
+fn a_permit_was_free_while_a_generation_was_held(generate: impl FnOnce(HeldStep) + Send) -> bool {
+    let (_one_holder, held) = hold_permits(MAX_CONCURRENT_GENERATIONS - 1);
+    let (reached, reached_seen) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let step = HeldStep {
+        reached,
+        release: released,
+    };
+    let taken = std::sync::atomic::AtomicBool::new(false);
+    let probe_took = &taken;
+    let (got_there, early) = std::thread::scope(|scope| {
+        scope.spawn(move || generate(step));
+        let got_there = reached_seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        scope.spawn(move || {
+            let _permit = GENERATION_LIMIT.acquire();
+            probe_took.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let early = probe_took.load(Ordering::SeqCst);
+        drop(release);
+        drop(held);
+        (got_there, early)
+    });
+    assert!(
+        got_there,
+        "the generation never reached its held step within five seconds"
+    );
+    early
 }
 
 /// Runs `request` on another thread while this thread holds every generation
@@ -1018,10 +1104,13 @@ fn a_reading_page_and_a_tile_never_share_a_cache_path() {
 /// come from one argument. A second size is a second file, and the first is
 /// left exactly as it was — which is what lets a library that has been read
 /// keep every tile it has already made.
+///
+/// The page is above the larger rung, since a page within one is not enlarged
+/// to it (O147).
 #[test]
 fn a_tile_is_cached_and_generated_at_the_long_edge_it_was_asked_for() {
     let dir = tempdir_for_test();
-    let page = || Ok(real_page_bytes());
+    let page = || Ok(page_of(900, 1400, image::ImageFormat::Png));
 
     let small = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, page).unwrap();
     let large = cached_or_generated_thumb(dir.path(), "abc", 7, 480, page).unwrap();
@@ -1435,4 +1524,378 @@ fn a_part_transparent_pixel_is_blended_onto_white() {
             );
         }
     }
+}
+
+/// A JPEG `width` by `height` that ends at its EOI, for the O147 tests below.
+/// It asserts both, since the encoder decides them.
+fn whole_jpeg_of(width: u32, height: u32) -> Vec<u8> {
+    let jpeg = page_of(width, height, image::ImageFormat::Jpeg);
+    assert!(whole_jpeg(&jpeg), "premise: the fixture is a whole JPEG");
+    let decoded = image::load_from_memory(&jpeg).unwrap();
+    assert_eq!(
+        decoded.width(),
+        width,
+        "premise: the fixture is {width} wide"
+    );
+    assert_eq!(decoded.height(), height, "premise: and {height} high");
+    jpeg
+}
+
+/// O147: a whole JPEG within the long edge comes back as its own bytes, at a
+/// tile rung, at an edge equal to its own and as a cover, and is resized only
+/// above it, whether its long edge is its height or its width.
+///
+/// A byte comparison rather than a size, as the row asks: a re-encode at the
+/// page's own size passes a size check and still costs the page a generation
+/// of loss.
+#[test]
+fn a_whole_jpeg_within_the_long_edge_is_handed_back_as_it_is() {
+    let jpeg = whole_jpeg_of(12, 20);
+
+    assert_the_page(
+        &thumbnail_at(&jpeg, 480).unwrap(),
+        &jpeg,
+        "a page under the 480 rung",
+    );
+    assert_the_page(
+        &thumbnail_at(&jpeg, 20).unwrap(),
+        &jpeg,
+        "a page whose long edge equals the request",
+    );
+    assert_the_page(
+        &thumbnail(&jpeg).unwrap(),
+        &jpeg,
+        "a page under a cover's long edge",
+    );
+
+    let shrunk = thumbnail_at(&jpeg, 19).unwrap();
+    assert!(shrunk != jpeg, "a page a pixel over the request is resized");
+    assert_eq!(long_edge_of(&shrunk), 19, "to the request");
+
+    // A request between a landscape page's height and its width is over its
+    // long edge, which a rule reading the height alone would not see.
+    let wide = whole_jpeg_of(20, 12);
+    assert_the_page(
+        &thumbnail_at(&wide, 20).unwrap(),
+        &wide,
+        "a landscape page whose width equals the request",
+    );
+    let narrowed = thumbnail_at(&wide, 19).unwrap();
+    assert!(
+        narrowed != wide,
+        "a landscape page a pixel wider than the request is resized"
+    );
+    assert_eq!(long_edge_of(&narrowed), 19, "to the request");
+}
+
+/// `jpeg` with an EXIF segment after its SOI whose one entry is the
+/// orientation tag, set to `orientation`: 1 draws the page as stored, 6
+/// turns it a quarter clockwise.
+fn with_exif_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+    // APP1, 34 bytes; little-endian TIFF with its one IFD at 8; one entry,
+    // tag 0x0112 a single SHORT; its value padded to four bytes; no next IFD.
+    let mut exif = b"\xff\xe1\x00\x22".to_vec();
+    exif.extend_from_slice(b"Exif\0\0II\x2a\0\x08\0\0\0");
+    exif.extend_from_slice(&[1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0]);
+    exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+    let mut tagged = jpeg[..2].to_vec();
+    tagged.extend_from_slice(&exif);
+    tagged.extend_from_slice(&jpeg[2..]);
+    tagged
+}
+
+/// How a viewer that honours EXIF draws `jpeg`, and whether it carries EXIF.
+fn exif_of(jpeg: &[u8]) -> (image::metadata::Orientation, bool) {
+    let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).unwrap();
+    let carries_exif = image::ImageDecoder::exif_metadata(&mut decoder)
+        .unwrap()
+        .is_some();
+    let drawn = image::ImageDecoder::orientation(&mut decoder).unwrap();
+    (drawn, carries_exif)
+}
+
+/// O147: a whole JPEG within the long edge comes back as its own bytes only
+/// when a viewer draws it as stored, its EXIF orientation 1 or absent. One
+/// whose orientation turns it is a JPEG at its own size, as at a size it is
+/// resized to, so every tile and the cover of one page are drawn the same way.
+#[test]
+fn a_whole_jpeg_is_handed_back_as_it_is_only_when_drawn_as_stored() {
+    use image::metadata::Orientation;
+    let untagged = whole_jpeg_of(12, 20);
+    let upright = with_exif_orientation(&untagged, 1);
+    let turned = with_exif_orientation(&untagged, 6);
+    assert_eq!(
+        exif_of(&untagged),
+        (Orientation::NoTransforms, false),
+        "premise: the untagged page carries no EXIF"
+    );
+    assert_eq!(
+        exif_of(&upright),
+        (Orientation::NoTransforms, true),
+        "premise: orientation 1 is EXIF that draws the page as stored"
+    );
+    assert_eq!(
+        exif_of(&turned),
+        (Orientation::Rotate90, true),
+        "premise: orientation 6 turns the page"
+    );
+    assert!(
+        whole_jpeg(&upright) && whole_jpeg(&turned),
+        "premise: both tagged pages are whole JPEGs"
+    );
+
+    for (kind, page) in [("no tag", &untagged), ("orientation 1", &upright)] {
+        assert_the_page(
+            &thumbnail_at(page, 480).unwrap(),
+            page,
+            &format!("{kind}: a page under the 480 rung"),
+        );
+        assert_the_page(
+            &thumbnail(page).unwrap(),
+            page,
+            &format!("{kind}: a page under a cover's long edge"),
+        );
+    }
+
+    for (what, served) in [
+        ("the 480 rung", thumbnail_at(&turned, 480).unwrap()),
+        ("its own long edge", thumbnail_at(&turned, 20).unwrap()),
+        ("a cover", thumbnail(&turned).unwrap()),
+    ] {
+        assert!(
+            served != turned,
+            "orientation 6 at {what}: not the page's own bytes, which a viewer turns"
+        );
+        assert!(whole_jpeg(&served), "orientation 6 at {what}: a whole JPEG");
+        assert_eq!(
+            exif_of(&served).0,
+            Orientation::NoTransforms,
+            "orientation 6 at {what}: drawn as stored"
+        );
+        let decoded = image::load_from_memory(&served).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (12, 20),
+            "orientation 6 at {what}: at the page's own size"
+        );
+    }
+    assert_eq!(
+        exif_of(&thumbnail_at(&turned, 19).unwrap()).0,
+        Orientation::NoTransforms,
+        "orientation 6 resized to 19: drawn as stored, as at every larger size"
+    );
+}
+
+/// O147: a whole JPEG carrying more than one EXIF segment is a JPEG at its
+/// own size whatever each segment says, since viewers differ over which one
+/// they follow. One EXIF segment beside an XMP one, which is APP1 too, is
+/// still its own bytes.
+#[test]
+fn a_jpeg_with_two_exif_segments_is_not_handed_back_as_it_is() {
+    use image::metadata::Orientation;
+    let upright = with_exif_orientation(&whole_jpeg_of(12, 20), 1);
+    let turned_first = with_exif_orientation(&upright, 6);
+    assert_eq!(
+        Orientation::from_exif_chunk(&turned_first[12..]),
+        Some(Orientation::Rotate90),
+        "premise: the first EXIF segment, which Chromium follows, turns the page"
+    );
+    assert_eq!(
+        exif_of(&turned_first),
+        (Orientation::NoTransforms, true),
+        "premise: `image` follows the last, which does not"
+    );
+
+    for (what, served) in [
+        ("the 480 rung", thumbnail_at(&turned_first, 480).unwrap()),
+        ("a cover", thumbnail(&turned_first).unwrap()),
+    ] {
+        assert!(
+            served != turned_first,
+            "two EXIF segments at {what}: not the page's own bytes"
+        );
+        assert!(
+            whole_jpeg(&served),
+            "two EXIF segments at {what}: a whole JPEG"
+        );
+        assert_eq!(
+            exif_of(&served),
+            (Orientation::NoTransforms, false),
+            "two EXIF segments at {what}: no EXIF for a viewer to follow"
+        );
+        let decoded = image::load_from_memory(&served).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (12, 20),
+            "two EXIF segments at {what}: at the page's own size"
+        );
+    }
+
+    let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+    let mut beside_xmp = upright[..2].to_vec();
+    beside_xmp.extend_from_slice(b"\xff\xe1");
+    beside_xmp.extend_from_slice(&u16::try_from(xmp.len() + 2).unwrap().to_be_bytes());
+    beside_xmp.extend_from_slice(xmp);
+    beside_xmp.extend_from_slice(&upright[2..]);
+    let mut decoder =
+        image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&beside_xmp)).unwrap();
+    assert!(
+        image::ImageDecoder::xmp_metadata(&mut decoder)
+            .unwrap()
+            .is_some(),
+        "premise: the page carries an XMP segment"
+    );
+    assert_eq!(
+        exif_of(&beside_xmp),
+        (Orientation::NoTransforms, true),
+        "premise: and one EXIF segment, of orientation 1"
+    );
+    assert_the_page(
+        &thumbnail_at(&beside_xmp, 480).unwrap(),
+        &beside_xmp,
+        "one EXIF segment beside an XMP one: a page under the 480 rung",
+    );
+}
+
+/// O147: bytes whose headers the decoder refuses are not drawn as stored, so
+/// a page is handed back whole only when its orientation was read.
+/// `thumbnail_at` asks only after the same bytes have decoded, which no such
+/// bytes do, so this asks `drawn_as_stored` itself.
+#[test]
+fn bytes_whose_headers_cannot_be_read_are_not_drawn_as_stored() {
+    let bare: &[u8] = b"\xff\xd8\xff\xd9";
+    assert!(
+        whole_jpeg(bare),
+        "premise: an SOI and an EOI are a whole JPEG"
+    );
+    assert!(
+        image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bare)).is_err(),
+        "premise: the decoder refuses their headers"
+    );
+    assert!(
+        !drawn_as_stored(bare),
+        "headers that cannot be read: not drawn as stored"
+    );
+}
+
+/// O147: a page within the long edge that is not a whole JPEG is encoded as a
+/// JPEG at its own size: a PNG, for the always-JPEG rule, and a JPEG with
+/// bytes after its EOI, which `cached` would refuse as a hit.
+#[test]
+fn a_page_within_the_long_edge_that_is_not_a_whole_jpeg_is_a_jpeg_at_its_own_size() {
+    let png = page_of(12, 20, image::ImageFormat::Png);
+    assert!(!whole_jpeg(&png), "premise: a PNG is not a JPEG");
+    let mut trailing = whole_jpeg_of(12, 20);
+    trailing.extend_from_slice(&[0, 0]);
+    assert!(
+        trailing.starts_with(b"\xff\xd8\xff") && !whole_jpeg(&trailing),
+        "premise: a JPEG that does not end at its EOI"
+    );
+
+    for (kind, page) in [("png", &png), ("trailing bytes", &trailing)] {
+        let out = thumbnail_at(page, 480).unwrap();
+        assert!(whole_jpeg(&out), "{kind}: a whole JPEG");
+        let decoded = image::load_from_memory(&out).unwrap();
+        assert_eq!(decoded.width(), 12, "{kind}: at the page's own width");
+        assert_eq!(decoded.height(), 20, "{kind}: and its own height");
+    }
+}
+
+/// O147: a tile rung above its page caches the page at its own size under the
+/// rung's name, and serves what it cached: no file named for 480 holds a page
+/// enlarged to 480.
+#[test]
+fn a_tile_rung_above_its_page_caches_the_page_at_its_own_size() {
+    let dir = tempdir_for_test();
+    let png = page_of(12, 20, image::ImageFormat::Png);
+    let jpeg = whole_jpeg_of(12, 20);
+
+    let from_png =
+        cached_or_generated_thumb(dir.path(), "abc", 1, 480, || Ok(png.clone())).unwrap();
+    let from_jpeg =
+        cached_or_generated_thumb(dir.path(), "abc", 2, 480, || Ok(jpeg.clone())).unwrap();
+
+    assert!(
+        std::fs::read(thumb_cache_path(dir.path(), "abc", 1, 480)).unwrap() == from_png,
+        "png: the cached file is what was served"
+    );
+    let decoded = image::load_from_memory(&from_png).unwrap();
+    assert_eq!(decoded.width(), 12, "png: at the page's own width");
+    assert_eq!(decoded.height(), 20, "png: and its own height");
+
+    assert!(
+        std::fs::read(thumb_cache_path(dir.path(), "abc", 2, 480)).unwrap() == from_jpeg,
+        "jpeg: the cached file is what was served"
+    );
+    assert_the_page(&from_jpeg, &jpeg, "jpeg");
+}
+
+/// Asserts that `served` is `page`'s own bytes, and says what came back
+/// instead by its length and long edge rather than every byte.
+#[track_caller]
+fn assert_the_page(served: &[u8], page: &[u8], what: &str) {
+    assert!(
+        served == page,
+        "{what}: must be the page's own {} bytes, got {} bytes with a long edge of {}",
+        page.len(),
+        served.len(),
+        long_edge_of(served)
+    );
+}
+
+/// O129: a cover holds its generation permit while it is made. `at_path` takes
+/// the permit and fetches inside it, so the fetch is held there while a probe
+/// asks for the one permit the test left.
+#[test]
+fn a_cover_holds_its_generation_permit_while_it_is_made() {
+    let dir = tempdir_for_test();
+
+    let early = a_permit_was_free_while_a_generation_was_held(|step| {
+        let cover = cached_or_generated(dir.path(), "abc", || {
+            step.wait_here();
+            Ok(real_page_bytes())
+        })
+        .unwrap();
+        assert!(whole_jpeg(&cover), "the cover is made once it is let go");
+    });
+
+    assert!(
+        !early,
+        "a permit was free while the cover was being made: its guard was dropped as soon as \
+         it was taken"
+    );
+}
+
+/// O129: a reading page holds its generation permit while it is resized. The
+/// resize is held inside the permit, through `page_resized_by`'s seam, and then
+/// runs `resize_to_long_edge`, while a probe asks for the one permit the test
+/// left.
+#[test]
+fn a_reading_page_holds_its_generation_permit_while_it_is_resized() {
+    let dir = tempdir_for_test();
+
+    let early = a_permit_was_free_while_a_generation_was_held(|step| {
+        let fitted = page_resized_by(
+            dir.path(),
+            "abc",
+            3,
+            8,
+            || Ok(real_page_bytes()),
+            |page, long_edge| {
+                step.wait_here();
+                resize_to_long_edge(page, long_edge)
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(fitted, Fitted::Resized(_)),
+            "a 16x16 page is resized to 8 once it is let go"
+        );
+    });
+
+    assert!(
+        !early,
+        "a permit was free while the page was being resized: its guard was dropped as soon \
+         as it was taken"
+    );
 }
