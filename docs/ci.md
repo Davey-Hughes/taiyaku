@@ -116,7 +116,10 @@ message from its PR's title and description with the wrapper the forge serves
 (`wrap-commit.js`) and fails on any difference, and on a commit with no `(#N)`. It
 cannot block a merge — it runs after the commit is on `main` — so a red mark on
 `main` is the signal that a merge bypassed the wrapper. It skips a forced push, whose
-range is not a set of new merges. It is a workflow of its own because `ci.yml` also fires on pull requests, the weekly
+range is not a set of new merges. A shallow clone, or a directory with no repository,
+is an error (exit 2) instead of a skip: either can lack the pushed-from commit after
+an ordinary push, so a skip there would pass a run without reading a commit.
+It is a workflow of its own because `ci.yml` also fires on pull requests, the weekly
 schedule and dispatch, where no commit landed on `main`; a job there would run on those
 triggers too. It carries no `paths:` filter because the check is on the commit message,
 not on the files the commit touches — every push to `main` must be checked.
