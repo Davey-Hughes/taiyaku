@@ -996,7 +996,8 @@ Two workflows guard the message path:
   check on `main` once added to branch protection.
 - `merge-message.yml` runs after every push to `main`, rebuilds each commit's message from its PR
   with the wrapper, and fails on a mismatch or a commit without `(#N)`. It cannot block a merge;
-  a red mark on `main` is the signal. It skips forced pushes.
+  a red mark on `main` is the signal. It skips forced pushes, and fails as a check that could not
+  run in a shallow clone, where an ordinary push can look forced.
 
 Once per clone, so a non-fast-forward `git pull` fails rather than quietly creating a merge commit:
 

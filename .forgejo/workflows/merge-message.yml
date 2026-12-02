@@ -9,7 +9,9 @@
 #
 # A FORCED PUSH IS SKIPPED, not judged: when the pushed-from commit is not an ancestor of the new
 # tip, or this clone cannot find it, the range is a rewrite and not a set of new merges. That holds
-# for a re-run of an old run after `main` has since been rewritten.
+# for a re-run of an old run after `main` has since been rewritten. A shallow clone can lack it
+# after an ordinary push, so a shallow clone, like a directory with no repository, is an error
+# (exit 2) rather than a skip; otherwise such a run would pass without reading a commit.
 #
 # A WORKFLOW OF ITS OWN, NOT A JOB IN ci.yml: `ci.yml` fires on push, pull_request, schedule and
 # dispatch; a job there would run on those triggers too, including schedule runs where no new commit
