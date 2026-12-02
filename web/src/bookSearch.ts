@@ -1,5 +1,5 @@
 import type { Block, Book, Edition } from './book'
-import { characterCut, characterEnd } from './bookNotes'
+import { characterCut, characterCutAfter } from './bookNotes'
 
 /** A hit: UTF-16 offsets into the block's original `text`, never the folded one. */
 export interface Match {
@@ -23,8 +23,25 @@ const KANA_G = /(?=\p{L})[\p{scx=Hiragana}\p{scx=Katakana}]/gu
 const KANJI_G = /(?=\p{L})\p{scx=Han}/gu
 const LETTER_G = /\p{L}/gu
 const SPACE_G = /\s/gu
-// Half-width voicing marks are not \p{M}, yet NFKC composes them with the kana before.
-const JOINS_BASE = /^[\p{M}ﾞﾟ]/u
+// Joins the character before it, beside the combining marks (\p{M}): the
+// half-width voicing marks (ﾞﾟ), which NFKC makes combining ones; and the
+// Hangul vowel and final jamo of both conjoining blocks. NFKC composes modern
+// ones with the consonant or syllable before them (O354). It never composes
+// old ones, U+D7B0 up among them; they join so an old syllable stays one run,
+// which a match lights whole. A leading consonant does not join: it composes
+// with nothing before it, and joined it would take the next syllable's
+// consonant into a match's light. Nor do compatibility jamo (ㅎ), drawn apart.
+const JOINS_BASE = /^[\p{M}ﾞﾟ\u{1160}-\u{11FF}\u{D7B0}-\u{D7FF}]/u
+// The spacing voicing marks (゛゜) are not \p{M} either, and NFKC makes each a
+// space and a combining mark, so the space would part it from its kana. Each is
+// mapped to its combining mark before the fold, which JOINS_BASE then joins
+// (か゛ folds as が does, O355); both are one code unit, so every offset holds.
+const SPACING_VOICING = /[゛゜]/
+const SPACING_VOICING_G = /[゛゜]/g
+const COMBINING_VOICING: Record<string, string> = {
+  ゛: '\u{3099}',
+  ゜: '\u{309A}',
+}
 // Lower case is not case folding: ß lowers to itself though its capital is
 // SS, ς and σ are both Σ lowered, and İ lowers to i and a dot above. ı is
 // taken as i, so a Turkish capital I finds it, as it finds i: dotted and
@@ -52,10 +69,15 @@ function mayUnfold(run: string): boolean {
 }
 
 /**
- * NFKC and case folding, a run at a time: a base and the marks after it fold
- * together (ｶ + ﾞ is ガ), and each folded character maps to where its run began.
+ * NFKC and case folding, a run at a time: a base and what JOINS_BASE joins to
+ * it fold together (ｶ + ﾞ and か + ゛ are ガ and が, ᄒ + ᅡ + ᆫ is 한), and each
+ * folded character maps to where its run began.
  */
-export function fold(text: string): Folded {
+export function fold(original: string): Folded {
+  // Tested first so text with neither mark, nearly all of it, is not copied.
+  const text = SPACING_VOICING.test(original)
+    ? original.replace(SPACING_VOICING_G, (c) => COMBINING_VOICING[c])
+    : original
   let out = ''
   const to: number[] = []
   let i = 0
@@ -233,17 +255,17 @@ export function isJapanese(edition: Edition): boolean {
 
 /**
  * The text around a match, clipped at the block's ends, and a character the
- * clip falls in left out whole (`characterCut`): cut, a kana would lose its
- * voicing mark or a kanji its variation selector, or the mark be drawn alone.
+ * clip falls in left out whole (`characterCut`, `characterCutAfter`): cut, a
+ * kana would lose its voicing mark, a kanji its variation selector or a
+ * syllable spelled in jamo some of its letters, or the mark or a lone letter be
+ * drawn alone.
  */
 export function context(
   text: string,
   m: Match,
   around = 30,
 ): { before: string; match: string; after: string } {
-  const start = Math.max(0, m.start - around)
-  const near = characterCut(text, start)
-  const from = near < start ? characterEnd(text, near) : start
+  const from = characterCutAfter(text, Math.max(0, m.start - around))
   const to = characterCut(text, Math.min(text.length, m.end + around))
   return {
     before: text.slice(from, m.start),
