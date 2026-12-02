@@ -670,8 +670,8 @@ describe('the routes', () => {
  * without being drawn, for the way out to step back to.
  */
 describe('a reader that reports its series — O431', () => {
-  // A screen under the shell saves a preference as it draws, which needs a
-  // storage.
+  // A screen under the shell saves a preference as it draws, and a case that
+  // wants one set stores it first: each case has a fresh store of its own.
   beforeEach(() => {
     vi.stubGlobal('localStorage', fakeStorage())
   })
