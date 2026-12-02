@@ -35080,3 +35080,79 @@ probe reading below; where a figure has no kept probe, it says so.
   just zooms the page, which is ok"; the owner confirmed the same pages). At
   the same check the owner proposed buttons for larger and smaller text in
   the reader's bars, for a touch device: opened as O677.
+
+## O673: no double-tap zoom anywhere (2026-11-29)
+
+The row in `docs/status.md` says what changed. This holds the ruling, why
+the rule sits on every element, and what the owner's iPad showed.
+
+- **The ruling.** The owner, on 2026-11-29 at about 13:22Z: "the way I think
+  I want it to work is that pinch to zoom does the normal iPad zoom which
+  isn't a web page zoom. for a device like an ipad or phone, you will need
+  to go into the reader settings or maybe later an overlay menu button to
+  zoom the text." and "I don't want double tap to zoom anywhere". Asked
+  whether that was the whole app, library pages too, or the reader only, the
+  owner chose the whole app. A button for the text size is O677.
+- **Why every element.** `touch-action: manipulation` takes the double tap's
+  zoom and leaves panning, scrolling and the pinch to the browser. WebKit
+  works a used `touch-action` out down the tree, and sets it back to `auto`
+  at every element whose `overflow-x` or `overflow-y` is `auto` or
+  `scroll`: `computeUsedTouchAction` in WebKit's
+  `Source/WebCore/style/StyleAdjuster.cpp`, read on 2026-11-29, has "if
+  (hasDefaultTouchBehavior) usedTouchAction =
+  ComputedStyle::initialTouchAction()". By that reading a rule on `html`
+  alone would not reach inside `.book-text`, a docked panel or any scrolling
+  list, and iPad Safari would zoom there. A rule on `*, ::before, ::after,
+  ::backdrop` sets `manipulation` on the scroller itself, so its used value
+  is `manipulation` too. `::backdrop` is in the list because a modal
+  dialog's backdrop is a box a finger lands on and `*` does not match it.
+  This rests on the source: neither device check below ran a build with the
+  rule on the root alone.
+- **What it replaced.** Three settings, each on one element: `book.css`'s on
+  `.book-text` (O594) and on `.book-area` (O599), and the inline style on
+  the comic reader's page area (style pass §9.2). O599's build put its rule
+  on `.book-area` rather than on the reader's root so that the bars and the
+  docked panels kept the zoom, which the owner had not ruled on; the ruling
+  reverses that. `.book-scrubber` keeps its own `touch-action: none`.
+- **What holds it.** CI runs no browser project, so what CI holds is
+  `styles/base.css.test.ts`, in the `node` project: `base.css` sets
+  `touch-action` once, to `manipulation`, on `*, ::before, ::after,
+  ::backdrop`, and those pass the file's scope test only while `touch-action`
+  is all they set. The browser tests, in `bookTaps.browser.test.tsx`,
+  `App.browser.test.tsx` and `Shell.browser.test.tsx`, with
+  `bookStyles.browser.test.tsx`'s older one, read the value each element
+  computes; only a local gate runs them. By the build's report
+  (`task-1-report.md`), each of them failed with the rule taken out and with
+  it on `html` alone, `bookTaps`' failed at the docked panel's Close button
+  with `touch-action: auto` added to `.docked-panel`, and the `node` test
+  failed with the rule taken out. A `jsdom` test of the page area's inline
+  style, in `App.test.tsx`, went with the style. The browser tests run in
+  desktop Chromium, which has no double-tap zoom: they read computed values,
+  not a gesture.
+- **The owner's iPad, 2026-11-29, before the rule was built.** Safari
+  (`Version/27.2`), on a logging build of the two pages PR's branch, from
+  13:13 to 13:15Z: 51 `dblclick` events, on the book's text, the room beside
+  it and a comic page, and the visual viewport's scale never changed outside
+  a pinch. This is the check O594 and O599 waited for, for the text and for
+  the room beside a paged column. The log was lost in a reboot before the
+  second check, so these figures stand as they were written down on the day.
+- **The owner's iPad, 2026-12-02, on this PR's build.** Safari
+  (`Version/27.2`); the build was the branch rebased onto the two pages PR
+  (#336), as it stood before `::backdrop` joined the rule, served with a
+  touch logger. Two passes in one page load. 31 `dblclick` events: 12 on a
+  book's text, 14 on a comic page, 3 on the comic reader's top bar and 2 on
+  a library page's empty space. The visual viewport's scale was the same
+  before and after every one. A pinch still zoomed, in a book and on a
+  library page. Every element in the chain of every logged `touchstart`
+  computed `touch-action: manipulation`. After the first pass the owner said
+  "ok seems good"; after the second they asked for the log to be read.
+- **Not double-tapped on the device on this PR's build**: the bottom bar, a
+  docked panel, the settings panel, a modal dialog or its backdrop, the book
+  reader's own bars, and the room beside the text, which was double-tapped
+  on 2026-11-29. The pinch was not tried in a comic: the one gesture the log
+  has there is momentary and left the scale as it was. For those the
+  evidence is not the device: it is the rule, and for the bars, a docked
+  panel and the room a browser test that reads them; no browser test reads
+  the settings panel, a dialog or a backdrop, so for those it is the rule
+  alone. Neither check recorded a double tap that zoomed, so neither shows
+  what iPad Safari did on a bar or a library page before the rule.

@@ -452,6 +452,30 @@ describe('the shell at 1440 px', () => {
   })
 })
 
+describe('no double-tap zoom on a library page (O673)', () => {
+  it('gives a cover, the main that scrolls it, and every element above them up to the root touch-action manipulation, at 1440 px', async () => {
+    const host = await at('/', 1440)
+    const main = need(host, 'main')
+    // WebKit sets the used touch-action back to `auto` at a scroller, so the
+    // cover under it takes `manipulation` only by its own rule.
+    expect(getComputedStyle(main).overflowY).toBe('auto')
+    const up: Element[] = []
+    for (
+      let el: Element | null = need(host, '.grid a .cover-box');
+      el;
+      el = el.parentElement
+    ) {
+      up.push(el)
+    }
+    expect(up).toContain(main)
+    expect(up).toContain(document.body)
+    expect(up.at(-1)).toBe(document.documentElement)
+    expect(up.map((el) => getComputedStyle(el).touchAction)).toEqual(
+      up.map(() => 'manipulation'),
+    )
+  })
+})
+
 describe('the library home at 390 px', () => {
   it('lays out without sideways scroll, with its chips on one line', async () => {
     vi.mocked(library.home).mockResolvedValue({

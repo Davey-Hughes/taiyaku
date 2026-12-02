@@ -6,16 +6,12 @@
 
 /* The reading area: the text and the room a paged column leaves beside it on
  * a wide window, which is the page's too (`readingArea`, `onPage`), so a
- * double tap there is the page's as on the text, and the browser's
- * double-tap zoom is taken away there as it is on the text. A box of its own
- * since touch-action narrows down the tree: on the reader's root it would take
- * the zoom from the bars and the panels as well, which keep theirs. */
+ * double tap there is the page's as on the text. */
 .book-area {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  touch-action: manipulation;
 }
 
 .book-text {
@@ -28,14 +24,6 @@
   font-family: ui-serif, Georgia, serif;
   font-size: var(--book-text-size);
   line-height: var(--book-line-spacing);
-  /* Takes away the browser's double-tap zoom and nothing else: a double tap
-   * on the text peeks, and a phone would zoom the page as well. Paged and
-   * outside compare, a tap on an outer third turns the page at once where
-   * nothing else takes it, so a quick second tap is a tap on the new page
-   * (O596); with a panel open, or on a note's mark or a hidden translation,
-   * the tap waits and the two peek. Pinch and panning, and so scrolling, stay
-   * the browser's, as on the comic reader's page area (style pass §9.2). */
-  touch-action: manipulation;
 }
 
 .book-text[data-typeface="sans"] {

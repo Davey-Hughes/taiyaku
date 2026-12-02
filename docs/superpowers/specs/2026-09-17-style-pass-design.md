@@ -1151,6 +1151,10 @@ The one thing added to the page area's styling is **`touch-action:
 manipulation`**, which removes the browser's double-tap zoom and nothing
 else. Without it a double tap on a phone would turn two pages *and* zoom the
 document; with it, two taps turn two pages, which is what they say.
+*Since 2026-12-02 (O673) `touch-action: manipulation` is on every element, by
+one rule in `base.css`, and the page area sets none of its own: the owner
+ruled on 2026-11-29 that no double tap zooms anywhere in the app; see O673's
+row in `docs/status.md`.*
 
 ### 9.3 O137
 
