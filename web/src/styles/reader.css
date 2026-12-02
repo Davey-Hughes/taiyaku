@@ -28,8 +28,8 @@
    * horizontal swipe that drifts vertically drags the whole document up and
    * down, which reads as the reader coming loose. There is nothing real to
    * scroll: the page area is `overflow: hidden`, and it carries
-   * `touch-action: manipulation` — so the only vertical movement left is the
-   * overscroll this turns off.
+   * `touch-action: manipulation`, as every element does (`base.css`) — so
+   * the only vertical movement left is the overscroll this turns off.
    *
    * Scoped to the reader's own root, so the library and the labeller keep
    * the platform's scrolling, and it lapses the moment the reader unmounts.

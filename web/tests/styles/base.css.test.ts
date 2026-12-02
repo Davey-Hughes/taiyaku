@@ -39,6 +39,26 @@ const DOCUMENT_WIDE = [
 ].flatMap(selectors)
 
 /**
+ * The universal selectors, for O673's `touch-action` alone. Any other
+ * property set on them reaches every element of the reader, which is the
+ * defect a bare element rule is, so a rule on them that declares anything
+ * else strays.
+ */
+const UNIVERSAL = ['*', '::before', '::after', '::backdrop']
+
+/** Whether `body` declares `touch-action` and nothing else. */
+function touchActionOnly(body: string): boolean {
+  const declarations = body
+    .split(';')
+    .map((declaration) => declaration.trim())
+    .filter(Boolean)
+  return (
+    declarations.length > 0 &&
+    declarations.every((declaration) => /^touch-action\s*:/.test(declaration))
+  )
+}
+
+/**
  * `.library` or `.login` itself, under a theme read from `data-theme` on the
  * root: Ink's weight rule (spec 2026-10-18 §3). It sets `font-weight` on the
  * scope element so that everything inside inherits it. Written under
@@ -54,22 +74,40 @@ const THEMED_SCOPE =
 
 /**
  * Every selector this CSS text styles that is neither one of the
- * document-wide selectors nor scoped to `.library`/`.login`.
+ * document-wide selectors, nor a universal one setting `touch-action`
+ * alone, nor scoped to `.library`/`.login`.
  */
 function strays(css: string): string[] {
-  return preludes(css)
-    .flatMap(selectors)
-    .filter(
-      (selector) =>
-        !DOCUMENT_WIDE.includes(selector) &&
-        !selector.startsWith(SCOPE) &&
-        !THEMED_SCOPE.test(selector),
+  return rules(css)
+    .filter(({ prelude }) => !prelude.startsWith('@'))
+    .flatMap(({ prelude, body }) =>
+      selectors(prelude).filter(
+        (selector) =>
+          !DOCUMENT_WIDE.includes(selector) &&
+          !(UNIVERSAL.includes(selector) && touchActionOnly(body)) &&
+          !selector.startsWith(SCOPE) &&
+          !THEMED_SCOPE.test(selector),
+      ),
     )
 }
 
 describe('base.css', () => {
   it('reads its rules at all', () => {
     expect(preludes(baseSource)).toContain('body')
+  })
+
+  // O673. CI runs no browser, so this is what it holds of the rule; the
+  // browser tests read the value each element computes. On every element
+  // and not the root alone: WebKit sets the used value back to `auto` at
+  // each element that scrolls.
+  it('takes the double-tap zoom, and only that, from every element and pseudo-element', () => {
+    const set = rules(baseSource).flatMap(({ prelude, body }) => {
+      const value = body.match(/(?:^|;)\s*touch-action:\s*([^;]+)/)
+      return value ? [{ prelude, value: value[1].trim() }] : []
+    })
+    expect(set).toEqual([
+      { prelude: '*, ::before, ::after, ::backdrop', value: 'manipulation' },
+    ])
   })
 
   it('styles no element outside the screens the style pass has reached', () => {
@@ -100,6 +138,20 @@ describe('base.css', () => {
     ).toEqual(['button'])
     expect(
       strays(':where(.library, .login) :where(h1, h2, h3) { margin: 0; }'),
+    ).toEqual([])
+  })
+
+  it('lets the universal selectors set touch-action and nothing else', () => {
+    expect(strays('* { padding: 0 }')).toEqual(['*'])
+    expect(
+      strays(
+        '*, ::before, ::after, ::backdrop { touch-action: manipulation; margin: 0; }',
+      ),
+    ).toEqual(['*', '::before', '::after', '::backdrop'])
+    expect(
+      strays(
+        '*, ::before, ::after, ::backdrop { touch-action: manipulation; }',
+      ),
     ).toEqual([])
   })
 
