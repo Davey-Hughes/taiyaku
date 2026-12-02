@@ -184,10 +184,87 @@ fn a_match_never_ends_before_a_combining_mark() {
     );
 }
 
+/// 葛 and 葛城 as a dictionary lists them, neither written with a selector.
+const PLAIN_KATSURAGI: &str = r#"{"word":"葛","pos":"noun","senses":[{"glosses":["kudzu"]}]}
+{"word":"葛城","pos":"name","senses":[{"glosses":["Katsuragi"]}]}"#;
+
+fn plain_katsuragi() -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory");
+    import(&conn, PLAIN_KATSURAGI.as_bytes()).expect("imports");
+    conn
+}
+
+#[test]
+fn a_variation_selector_inside_a_word_finds_the_headword_written_without_it() {
+    let conn = plain_katsuragi();
+    let katsuragi = || vec![("葛城".into(), "Katsuragi".into(), None)];
+    for (text, range) in [
+        ("葛\u{E0100}城", "an ideographic variation selector"),
+        ("葛\u{FE00}城", "a standardized variation selector"),
+    ] {
+        let (length, found) = longest_at(&conn, &format!("{text}へ")).expect("looks up");
+        assert_eq!((length, glosses(&found)), (3, katsuragi()), "{range}");
+        assert_eq!(
+            glosses(&lookup(&conn, text).expect("looks up")),
+            katsuragi(),
+            "{range}, from the existing route"
+        );
+    }
+    let eat = || vec![("食べる".into(), "to eat".into(), Some("食べました".into()))];
+    assert_eq!(at("食\u{E0100}べました。"), (6, eat()), "a form");
+    assert_eq!(
+        glosses(&lookup(&built(), "食\u{E0100}べました").expect("looks up")),
+        eat(),
+        "a form, from the existing route"
+    );
+}
+
+#[test]
+fn a_headword_on_disk_with_a_selector_inside_is_found_by_its_own_spelling_first() {
+    let conn = plain_katsuragi();
+    // Filed by hand, not left to `key`: a dictionary already on disk holds
+    // this headword under its spelling with the selector, whatever `key`
+    // would file it under now.
+    conn.execute(
+        "INSERT INTO entry (key, word, pos, glosses) VALUES (?1, ?1, 'name', ?2)",
+        ["葛\u{E0100}城", r#"["Katsuragi, the variant"]"#],
+    )
+    .expect("files the variant");
+    // And a form of it the same way, under its spelling with a selector.
+    conn.execute(
+        "INSERT INTO form (form, lemma) VALUES (?1, ?2)",
+        ["葛\u{FE00}城", "葛\u{E0100}城"],
+    )
+    .expect("files the form");
+    let variant = || {
+        vec![(
+            "葛\u{E0100}城".into(),
+            "Katsuragi, the variant".into(),
+            None,
+        )]
+    };
+    assert_eq!(
+        glosses(&lookup(&conn, "葛\u{E0100}城").expect("looks up")),
+        variant()
+    );
+    let (length, found) = longest_at(&conn, "葛\u{E0100}城へ").expect("looks up");
+    assert_eq!((length, glosses(&found)), (3, variant()));
+    assert_eq!(
+        glosses(&lookup(&conn, "葛\u{FE00}城").expect("looks up")),
+        [(
+            "葛\u{E0100}城".into(),
+            "Katsuragi, the variant".into(),
+            Some("葛\u{FE00}城".into())
+        )],
+        "a form"
+    );
+}
+
 /// Russian as a learner's book prints it, stress marked: each word, and a
-/// shorter word or form its first letters also spell.
+/// shorter word or form its first letters also spell, во the shortest.
 const STRESSED: &str = r#"{"word":"молоко","pos":"noun","senses":[{"glosses":["milk"]}]}
 {"word":"вода","pos":"noun","senses":[{"glosses":["water"]}],"forms":[{"form":"вод","tags":["genitive","plural"]}]}
+{"word":"во","pos":"preposition","senses":[{"glosses":["in"]}]}
 {"word":"говорить","pos":"verb","senses":[{"glosses":["to speak"]}],"forms":[{"form":"говорю","tags":["first-person"]}]}
 {"word":"говор","pos":"noun","senses":[{"glosses":["dialect"]}]}"#;
 
@@ -211,6 +288,21 @@ fn a_stress_mark_after_a_word_does_not_leave_the_shorter_form_inside_it() {
 #[test]
 fn a_stress_mark_after_a_form_does_not_leave_the_shorter_word_inside_it() {
     assert_eq!(stressed("говорю\u{301}"), (7, vec!["говорить".to_string()]));
+}
+
+#[test]
+fn a_stress_mark_inside_a_word_does_not_leave_the_shorter_word_before_it() {
+    assert_eq!(stressed("во\u{301}да"), (5, vec!["вода".to_string()]));
+    assert_eq!(
+        stressed("во\u{300}да"),
+        (5, vec!["вода".to_string()]),
+        "a grave stress mark"
+    );
+    assert_eq!(
+        stressed("гово\u{301}рю"),
+        (7, vec!["говорить".to_string()]),
+        "a form"
+    );
 }
 
 #[test]
@@ -274,12 +366,29 @@ fn a_prefix_stops_at_whitespace() {
 }
 
 #[test]
-fn a_prefix_the_key_would_change_is_skipped() {
-    assert_eq!(at("Говорит").0, 7, "case alone does not make a key differ");
+fn a_prefix_is_read_through_a_stress_mark_but_never_starts_on_a_mark() {
+    assert_eq!(at("Говорит").0, 7, "case alone does not stop a prefix");
+    let speak = || {
+        vec![(
+            "говорить".into(),
+            "to speak, to talk".into(),
+            Some("говорит".into()),
+        )]
+    };
     assert_eq!(
-        at("говори\u{301}т").0,
-        0,
-        "a stress mark is stripped by the key"
+        at("говори\u{301}т"),
+        (8, speak()),
+        "a stress mark inside the form"
+    );
+    assert_eq!(
+        at("\u{301}говорит"),
+        (0, vec![]),
+        "a text that starts on a mark"
+    );
+    assert_eq!(
+        at("\u{E0100}葛"),
+        (0, vec![]),
+        "a text that starts on a selector"
     );
     assert_eq!(at("говорит, да").0, 7);
 }
