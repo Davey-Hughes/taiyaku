@@ -161,7 +161,10 @@ pub fn import(conn: &Connection, lines: impl BufRead) -> Result<Imported, String
 }
 
 /// What `conn` has for `word`: its own entries, then those of each headword
-/// it is a form of, each saying the form it was found by.
+/// it is a form of, each saying the form it was found by. Where the word as
+/// printed finds nothing, it is looked up again without the variation
+/// selectors inside it, so 葛+U+E0100+城 finds 葛城; printed first, as a
+/// dictionary on disk files a headword written with one under that (O362).
 ///
 /// # Errors
 ///
@@ -182,6 +185,15 @@ pub fn lookup(conn: &Connection, word: &str) -> Result<Vec<Found>, String> {
         .map_err(|e| format!("reading forms: {e}"))?;
     for lemma in lemmas {
         found.extend(entries(conn, &lemma, Some(&looked))?);
+    }
+    if found.is_empty() && looked.chars().any(is_variation_selector) {
+        // `plain` holds no selector, so the call below cannot fall back
+        // again: this goes one level deep.
+        let plain: String = looked
+            .chars()
+            .filter(|&c| !is_variation_selector(c))
+            .collect();
+        return lookup(conn, &plain);
     }
     Ok(found)
 }
@@ -224,7 +236,10 @@ fn is_taken_into_match(c: char) -> bool {
 /// char before them, U+FE0E and U+FE0F its text or emoji form for any char,
 /// and U+E0100 to U+E01EF an ideograph's variant. One changes the glyph, not
 /// the word, so `key` trims it at a word's end with the rest of what is not
-/// alphanumeric, and a tap's match takes in those after it.
+/// alphanumeric, a tap's match takes in those after it, and `lookup` reads
+/// through one inside a word. `key` keeps one inside a word because the
+/// dictionaries already on disk are keyed that way, and dropping it there
+/// would leave each headword imported with one under a key no lookup computes.
 fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
@@ -233,7 +248,8 @@ fn is_variation_selector(c: char) -> bool {
 /// `lookup` finds for it, found by trying each prefix from the longest down.
 /// The length takes in the variation selectors and stress marks after the
 /// word, and a prefix any other combining mark then follows is not tried.
-/// Nothing matching gives `(0, [])`.
+/// A selector or stress mark inside a prefix is read through, so во+U+0301+да
+/// finds вода, not во (O362). Nothing matching gives `(0, [])`.
 ///
 /// # Errors
 ///
@@ -259,12 +275,17 @@ pub fn longest_at(conn: &Connection, text: &str) -> Result<(usize, Vec<Found>), 
         {
             continue;
         }
-        let prefix: String = chars[..length].iter().collect();
-        // `lookup` trims and strips stress marks, so a prefix it would answer
-        // under another spelling is not this text's word.
-        if key(&prefix) != prefix.to_lowercase() {
+        // `lookup` trims what is not alphanumeric from a word's ends, so a
+        // prefix that starts or ends on a mark or selector would be answered
+        // as the word without it: まと+U+3099 as まと, or a text that starts on
+        // a mark as the word after it. Only the ends are held to that: inside
+        // the prefix a stress mark or selector is read through and any other
+        // mark is looked up as printed, and a stress mark or selector that
+        // ends it is counted by the shorter prefix's `taken_in`.
+        if !chars[0].is_alphanumeric() || !chars[length - 1].is_alphanumeric() {
             continue;
         }
+        let prefix: String = chars[..length].iter().collect();
         let found = lookup(conn, &prefix)?;
         if !found.is_empty() {
             return Ok((length + taken_in, found));
