@@ -1461,6 +1461,49 @@ describe('The page takes no selection (O430)', () => {
 })
 
 /**
+ * O673: no double-tap zoom anywhere, the comic reader's page and bars
+ * included. WebKit sets the used touch-action back to `auto` at each element
+ * that scrolls, as the page area does in scroll mode, so each element from
+ * the root down must take `manipulation` as its own.
+ */
+describe('No double-tap zoom on the page or the bars (O673)', () => {
+  /** Each computed `touch-action` from `el` up to the document's root. */
+  const touchActions = (el: Element) => {
+    const seen: string[] = []
+    for (let at: Element | null = el; at; at = at.parentElement) {
+      seen.push(getComputedStyle(at).touchAction)
+    }
+    return seen
+  }
+
+  it.each([
+    ['single', 'One page'],
+    ['two', 'Two pages'],
+    ['scroll', 'Scroll through the pages'],
+  ] as const)(
+    'in %s mode, the page area, both bars and every element above each compute touch-action manipulation',
+    async (mode, words) => {
+      localStorage.setItem('taiyaku.prefs.layout', JSON.stringify({ mode }))
+      await readerWithChrome(1280, 800)
+      expect(button(words).getAttribute('aria-pressed')).toBe('true')
+      const seen: Record<string, string[]> = {}
+      const want: Record<string, string[]> = {}
+      for (const part of [
+        '[data-reader-page]',
+        '.reader-top-bar',
+        '.reader-bottom-bar',
+      ]) {
+        const el = document.querySelector(part)
+        if (!el) throw new Error(`no ${part}`)
+        seen[part] = touchActions(el)
+        want[part] = seen[part].map(() => 'manipulation')
+      }
+      expect(seen).toEqual(want)
+    },
+  )
+})
+
+/**
  * `Escape` closes what is open, then takes the bars away while the keyboard
  * holds them (focus a key put in them, or bars a key brought up with no
  * pointer pressed since), and otherwise leaves the reader by its way back

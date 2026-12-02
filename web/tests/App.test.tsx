@@ -3644,13 +3644,6 @@ describe('the pointer on the page', () => {
     await settle()
   })
 
-  it('gives the page area touch-action manipulation', async () => {
-    const host = await open()
-    // Without it a double tap on a phone turns two pages *and* zooms the
-    // document. With it, two taps turn two pages.
-    expect(pageArea(host).style.touchAction).toBe('manipulation')
-  })
-
   // O430, for CI, which runs no browser: `App.browser.test.tsx` has the
   // gesture and the computed value. The reader's root holds the panels, whose
   // text stays selectable, so the rule is on the page area alone.

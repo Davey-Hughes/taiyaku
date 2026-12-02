@@ -28,6 +28,21 @@ body {
   color: var(--on-accent);
 }
 
+/* The owner's ruling (O673): no double-tap zoom anywhere in the app.
+ * `manipulation` takes the double tap's zoom and nothing else, so panning,
+ * scrolling and the pinch stay the browser's. On every element, not the root
+ * alone: WebKit sets the used touch-action back to `auto` at each element
+ * that scrolls. `*` matches no pseudo-element, so generated content and a
+ * modal dialog's backdrop are named beside it. A selector a browser does not
+ * know drops the whole list there, so a newer pseudo-element does not join
+ * this one. `.book-scrubber` takes the pinch too, and its class wins. */
+*,
+::before,
+::after,
+::backdrop {
+  touch-action: manipulation;
+}
+
 /* **Everything below is scoped to `.library` and `.login`, and, deliberately,
  * not the reader**: it is excluded on purpose rather than by omission. The
  * reader's own surfaces are styled in `reader.css`, with inline styles that set

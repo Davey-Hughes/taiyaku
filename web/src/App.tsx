@@ -2903,12 +2903,6 @@ function App({
           flex: '1 1 auto',
           minHeight: 0,
           overflow: mode === 'scroll' ? 'auto' : 'hidden',
-          // The browser's double-tap zoom, and nothing else. Without this a
-          // double tap on a phone turns two pages *and* zooms the document;
-          // with it, two taps turn two pages, which is what they say. Pinch
-          // and scrolling are untouched — `touch-action: none` would take
-          // both, and §9.2 keeps the pinch the browser's.
-          touchAction: 'manipulation',
           // O430: a double click, or two quick turning clicks, would otherwise
           // select a gap's sentence, or in Firefox the page image, and
           // `::selection` tints the page with the accent. Nothing in the comic

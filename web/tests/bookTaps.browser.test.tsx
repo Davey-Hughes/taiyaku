@@ -1575,32 +1575,39 @@ describe('a tap or click on a paged book at a wide window', () => {
     await settled()
   }
 
-  it('at 1920×1080, takes the browser’s double-tap zoom from the room beside the column and from the text, and from nothing over the bars or a docked panel', async () => {
+  it('at 1920×1080, takes only the browser’s double-tap zoom from the words, the room, both bars, a docked panel and every element above them, and the pinch too from the progress line', async () => {
     const { host, text, box, room, y } = await opened(PAGED)
     expect(document.elementFromPoint(box.left / 2, y)).toBe(room)
     await click(box.left + box.width / 2, y)
     await waited()
     expect(barsUp(host)).toBe(true)
-    const top = host.querySelector('.reader-top-bar') as Element
-    const bottom = host.querySelector('.reader-bottom-bar') as Element
-    const everywhere = (el: Element) => touchActions(el).map(() => 'auto')
-    // THE STATE THIS TEST NAMES: a touch's behaviours narrow down the tree,
-    // so the room and the text each take `manipulation` as their own, and
-    // nothing above a bar or a panel takes it.
-    expect(touchActions(room)).toEqual([
-      'manipulation',
-      ...everywhere(room).slice(1),
-    ])
-    expect(getComputedStyle(text).touchAction).toBe('manipulation')
-    expect(touchActions(top)).toEqual(everywhere(top))
-    expect(touchActions(bottom)).toEqual(everywhere(bottom))
+    const top = host.querySelector('.reader-top-bar')
+    const bottom = host.querySelector('.reader-bottom-bar')
+    const words = text.querySelector('[data-block="0"]')
+    /** `manipulation` for `el` and each element above it. */
+    const everywhere = (el: Element | null) => {
+      expect(el).not.toBeNull()
+      return touchActions(el as Element).map(() => 'manipulation')
+    }
+    // THE STATE THIS TEST NAMES: WebKit sets the used touch-action back to
+    // `auto` at each element that scrolls, as the text does, so each element
+    // from the root down takes `manipulation` as its own.
+    expect(touchActions(words as Element)).toEqual(everywhere(words))
+    expect(touchActions(room)).toEqual(everywhere(room))
+    expect(touchActions(top as Element)).toEqual(everywhere(top))
+    expect(touchActions(bottom as Element)).toEqual(everywhere(bottom))
+    // A drag along it seeks, so it takes the pinch as well.
+    const scrubber = bottom?.querySelector('.book-scrubber')
+    expect(scrubber).not.toBeNull()
+    expect(getComputedStyle(scrubber as Element).touchAction).toBe('none')
     await toggleContents()
     const panel = contents() as Element
     expect(panel.classList.contains('docked-panel')).toBe(true)
     expect(host.querySelector('.book-reader')?.getAttribute('data-panel')).toBe(
       'contents',
     )
-    expect(touchActions(panel)).toEqual(everywhere(panel))
+    const close = panel.querySelector('.reader-panel-head button')
+    expect(touchActions(close as Element)).toEqual(everywhere(close))
   })
 
   it('at 1920×1080 with the contents docked, closes them from a click on the room between the column and the panel, turning nothing, and not from one beside the panel', async () => {
