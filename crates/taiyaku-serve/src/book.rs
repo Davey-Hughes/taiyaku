@@ -179,10 +179,11 @@ pub(crate) async fn get_book_image(
     let what = format!("image {index} of `{key}` of `{id}`");
     let sha256 = edition.members[0].sha256.clone();
     let served = tokio::task::spawn_blocking(move || {
-        // Named by the list `read` keeps for the file's hash, the one the
-        // book's `image` numbers were taken from, so an index past it is a
-        // plain 404 rather than a file that would not read, logged as one,
-        // and the archive's pages are not listed and sorted again to find it.
+        // Named by the list `read` keeps for the file's hash and path, the
+        // one the book's `image` numbers were taken from, so an index past it
+        // is a plain 404 rather than a file that would not read, logged as
+        // one, and the archive's pages are not listed and sorted again to
+        // find it.
         let read = read(&sha256, &path)?;
         let Some(name) = read.images.get(index as usize) else {
             return Ok(None);
@@ -371,7 +372,7 @@ fn document(
                         "line": b.line,
                         "sentences": sentences,
                     });
-                    let marks = marks(b, units, &read.numbers);
+                    let marks = marks(b, units, read);
                     if !marks.is_empty() {
                         block["marks"] = marks.into();
                     }
@@ -388,7 +389,7 @@ fn document(
                 .figures
                 .iter()
                 .filter_map(|f| {
-                    let image = *read.numbers.get(&f.src)?;
+                    let image = read.image_number(&f.src)?;
                     let mut sent = serde_json::json!({
                         "before": f.before,
                         "image": image,
@@ -463,14 +464,14 @@ fn with_character_data(
 }
 
 /// `block`'s marks as [`document`] sends them, at `units`, their ranges in
-/// UTF-16 units. An image is numbered by its place in the archive's images,
-/// `numbers` ([`ReadBook`]), and one the archive does not list is left out,
-/// as there is no image to serve for it. A link's fields sit on its mark, and
-/// an image's link in its `link` ([`linked`]).
+/// UTF-16 units. An image is numbered by its place in `read`'s images
+/// ([`ReadBook::image_number`]), as a figure is, and one the archive does not
+/// list is left out, as there is no image to serve for it. A link's fields
+/// sit on its mark, and an image's link in its `link` ([`linked`]).
 fn marks(
     block: &taiyaku_read::Block,
     units: &[[usize; 2]],
-    numbers: &HashMap<String, usize>,
+    read: &ReadBook,
 ) -> Vec<serde_json::Value> {
     use taiyaku_read::MarkKind;
     block
@@ -493,7 +494,7 @@ fn marks(
                     "link"
                 }
                 MarkKind::Image { src, alt, link } => {
-                    sent["image"] = (*numbers.get(src)?).into();
+                    sent["image"] = read.image_number(src)?.into();
                     sent["alt"] = alt.as_str().into();
                     if let Some(link) = link {
                         sent["link"] = linked(serde_json::json!({}), &link.to, link.note);
@@ -531,7 +532,8 @@ const KEPT: usize = 32;
 /// An edition's book as [`taiyaku_read::read_book`] reads it, with each
 /// block's sentences and marks in UTF-16 units ([`utf16_ranges`]), as
 /// [`document`] sends them, and the names of its archive's images, whose
-/// places in that list number an image as [`get_book_image`] serves it.
+/// places in that list number an image as [`get_book_image`] serves it. A
+/// `src` is numbered through [`ReadBook::image_number`].
 struct ReadBook {
     book: taiyaku_read::Book,
     sentences: Vec<Vec<[usize; 2]>>,
@@ -540,19 +542,109 @@ struct ReadBook {
     /// Each name in `images` by its place there, the first where an archive
     /// lists a name twice.
     numbers: HashMap<String, usize>,
+    /// Each distinct name in `numbers` by its ASCII-lowercased form, to its
+    /// number, or to `None` where two distinct names fold alike (O329).
+    folded: HashMap<String, Option<usize>>,
 }
 
-/// The book at `path`, read and split into sentences once for the `sha256`
-/// the scan recorded of its file, as [`aligned`] is cached: a reader asks for
-/// the whole book again after every pin, and reading one unzips and parses
-/// every chapter, while only a new file, which the next scan hashes anew,
-/// changes what it holds.
-fn read(sha256: &str, path: &std::path::Path) -> Result<Arc<ReadBook>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<ReadBook>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Mutex::default);
-    if let Some(read) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(sha256) {
-        return Ok(Arc::clone(read));
+impl ReadBook {
+    /// The number of the image `src` names, a path in the archive as
+    /// [`taiyaku_read::Book`] resolves it: the entry of that exact name, else
+    /// the one entry whose name differs from it only in ASCII letter case, as
+    /// `taiyaku_read`'s `member_entry` folds a name (O329: books name an image
+    /// in one case and file it in the other). `None` where no entry matches,
+    /// or where the folded name is two entries', since picking one could
+    /// show the wrong picture; the design leaves out an image not listed.
+    fn image_number(&self, src: &str) -> Option<usize> {
+        if let Some(&number) = self.numbers.get(src) {
+            return Some(number);
+        }
+        *self.folded.get(&src.to_ascii_lowercase())?
     }
+}
+
+/// One file's place in [`read`]'s cache: empty until the one caller that
+/// fills it has read the book, then that read's result, which every caller
+/// that took the slot meanwhile is handed, a failure included.
+type Slot = Arc<OnceLock<Result<Arc<ReadBook>, String>>>;
+
+/// The book at `path`, read and split into sentences once for that `path`
+/// and the `sha256` the scan recorded of its file: a reader asks for the
+/// whole book again after every pin, and reading one unzips and parses every
+/// chapter, while only a new file, which the next scan hashes anew, changes
+/// what it holds. Requests that miss together, as a book's text and every
+/// image it draws do after a restart or once the cache has emptied at
+/// [`KEPT`], read it once (O334).
+fn read(sha256: &str, path: &std::path::Path) -> Result<Arc<ReadBook>, String> {
+    // Keyed by the path too: two copies of one file share a hash, and a
+    // request for a copy still there must not be handed the error of one gone
+    // since the scan, or [`document`] would close a book that reads.
+    static CACHE: OnceLock<Mutex<HashMap<(String, std::path::PathBuf), Slot>>> = OnceLock::new();
+    read_in(CACHE.get_or_init(Mutex::default), sha256, path)
+}
+
+/// [`read`], into `cache`: the route's is always [`read`]'s own, and a test
+/// can hand it one of the test's own, which no other test's reads fill or
+/// empty, so the books in it when it empties at [`KEPT`] are the test's alone.
+fn read_in(
+    cache: &Mutex<HashMap<(String, std::path::PathBuf), Slot>>,
+    sha256: &str,
+    path: &std::path::Path,
+) -> Result<Arc<ReadBook>, String> {
+    let key = (sha256.to_string(), path.to_path_buf());
+    // The lock is never held while a slot fills, so one book's read holds up
+    // no other book's.
+    let slot = Arc::clone(
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_default(),
+    );
+    if slot.get().is_none() {
+        missed(sha256);
+    }
+    // The first caller fills the slot; the rest wait here and are handed its
+    // result rather than each reading the book.
+    let mut filled = false;
+    let read = slot
+        .get_or_init(|| {
+            filled = true;
+            reading(sha256);
+            read_afresh(path)
+        })
+        .clone();
+    if read.is_err() {
+        // A failure is handed to those waiting rather than tried again by
+        // each in turn, then leaves the map, so the next request reads again:
+        // [`document`] closes a book whose file does not read because a retry
+        // may read it. Only this slot goes, not a newer one put since.
+        failed(sha256);
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&key).is_some_and(|kept| Arc::ptr_eq(kept, &slot)) {
+            held.remove(&key);
+        }
+    } else if filled {
+        // Emptied whole, all but this book, once it holds more than `KEPT`
+        // books that read, a slot still filling or failed not counted, so it
+        // keeps no more books than that and a read that fails empties
+        // nothing. A slot still filling when it goes is filled for those that
+        // took it; the next request for its file reads again.
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let books = held
+            .values()
+            .filter(|kept| matches!(kept.get(), Some(Ok(_))))
+            .count();
+        if books > KEPT && !kept_whole(sha256) {
+            held.retain(|_, kept| Arc::ptr_eq(kept, &slot));
+        }
+    }
+    read
+}
+
+/// The book at `path` read, split and its images listed, as [`read`] keeps
+/// it.
+fn read_afresh(path: &std::path::Path) -> Result<Arc<ReadBook>, String> {
     let book = taiyaku_read::read_book(path)?;
     let sentences = book
         .blocks
@@ -575,19 +667,23 @@ fn read(sha256: &str, path: &std::path::Path) -> Result<Arc<ReadBook>, String> {
     for (number, name) in images.iter().enumerate() {
         numbers.entry(name.clone()).or_insert(number);
     }
-    let read = Arc::new(ReadBook {
+    // From `numbers`' keys, which are distinct, so a name the archive lists
+    // twice is one name here and not ambiguous with itself.
+    let mut folded = HashMap::with_capacity(numbers.len());
+    for (name, &number) in &numbers {
+        folded
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|held: &mut Option<usize>| *held = None)
+            .or_insert(Some(number));
+    }
+    Ok(Arc::new(ReadBook {
         book,
         sentences,
         marks,
         images,
         numbers,
-    });
-    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if held.len() >= KEPT && !kept_whole() {
-        held.clear();
-    }
-    held.insert(sha256.to_string(), Arc::clone(&read));
-    Ok(read)
+        folded,
+    }))
 }
 
 /// The spine document holding block `block` of the book at `path`, its
@@ -610,20 +706,139 @@ pub(crate) fn document_at(
 #[cfg(test)]
 static KEEPING_WHOLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether [`read`] keeps its cache past [`KEPT`]: only while a test holds it
-/// whole, since the tests of one `cargo test` process read books into the one
-/// cache, and a test that asks whether a book was read once would see it read
-/// again whenever another test emptied the cache between its requests.
+/// Whether [`read`] keeps its cache past [`KEPT`] for a read of `sha256`:
+/// only while a test holds it whole, since the tests of one `cargo test`
+/// process read books into the one cache, and a test that asks whether a book
+/// was read once would see it read again whenever another test emptied the
+/// cache between its requests; and even then not for a hash a test lets empty
+/// it (`tests::HeldReads::emptying`), so that test can watch which reads
+/// empty it while no other test's can.
 #[cfg(test)]
-fn kept_whole() -> bool {
+fn kept_whole(sha256: &str) -> bool {
     KEEPING_WHOLE.load(std::sync::atomic::Ordering::SeqCst) > 0
+        && !HELD_READS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sha256)
+            .is_some_and(|read| read.empties)
 }
 
 /// [`read`] empties its cache at [`KEPT`]; only a test holds it whole.
 #[cfg(not(test))]
-const fn kept_whole() -> bool {
+const fn kept_whole(_: &str) -> bool {
     false
 }
+
+/// What a test holds of [`read`]'s reads of one hash (`tests::HeldReads`):
+/// how many callers have found it unread, how many it waits for, how many
+/// reads have begun, how many callers have been handed a failed read, whether
+/// the first of those waits before it takes its slot out ([`failed`]), and
+/// whether its reads empty the cache at [`KEPT`] while a test holds it whole
+/// ([`kept_whole`]).
+#[cfg(test)]
+struct HeldRead {
+    missed: usize,
+    wanted: usize,
+    reads: usize,
+    failures: usize,
+    hold_failure: bool,
+    empties: bool,
+}
+
+/// The hashes tests hold [`read`]'s reads of, and the condition [`reading`]
+/// waits on. Only a hash a test registers is touched, so other tests reading
+/// books in the same process are not held.
+#[cfg(test)]
+static HELD_READS: (
+    Mutex<std::collections::BTreeMap<String, HeldRead>>,
+    std::sync::Condvar,
+) = (
+    Mutex::new(std::collections::BTreeMap::new()),
+    std::sync::Condvar::new(),
+);
+
+/// A caller of [`read`] has found `sha256` unread: counted for a held hash,
+/// so a test can have the read wait until every caller it sends is past the
+/// cache's check, and no timing decides whether they missed together.
+#[cfg(test)]
+fn missed(sha256: &str) {
+    let (held, changed) = &HELD_READS;
+    if let Some(read) = held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(sha256)
+    {
+        read.missed += 1;
+        changed.notify_all();
+    }
+}
+
+/// [`read`] is about to read `sha256`'s file: counted for a held hash, then
+/// waiting while fewer callers have missed it than the test wants, or until
+/// the test lets go ([`wait_while`]).
+#[cfg(test)]
+fn reading(sha256: &str) {
+    let mut reads = HELD_READS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(read) = reads.get_mut(sha256) else {
+        return;
+    };
+    read.reads += 1;
+    wait_while(reads, sha256, |read| read.missed < read.wanted);
+}
+
+/// A caller of [`read`] has been handed a failed read of `sha256` and is
+/// about to take its slot out of the map: counted for a held hash, and the
+/// first such caller waits there while the test holds it ([`wait_while`]),
+/// so a test can have the slot taken out and a newer one put before it looks.
+#[cfg(test)]
+fn failed(sha256: &str) {
+    let mut reads = HELD_READS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(read) = reads.get_mut(sha256) else {
+        return;
+    };
+    read.failures += 1;
+    if read.failures == 1 {
+        wait_while(reads, sha256, |read| read.hold_failure);
+    }
+}
+
+/// Waits on [`HELD_READS`] while `held` is true of `sha256`'s entry, until
+/// the test lets go or drops it. At most 10 s, so a mistake fails a test
+/// rather than hangs it.
+#[cfg(test)]
+fn wait_while(
+    mut reads: std::sync::MutexGuard<'_, std::collections::BTreeMap<String, HeldRead>>,
+    sha256: &str,
+    held: impl Fn(&HeldRead) -> bool,
+) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Some(read) = reads.get(sha256)
+        && held(read)
+    {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        reads = HELD_READS
+            .1
+            .wait_timeout(reads, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// [`read`] counts and holds nothing outside a test.
+#[cfg(not(test))]
+const fn missed(_: &str) {}
+
+/// [`read`] counts and holds nothing outside a test.
+#[cfg(not(test))]
+const fn reading(_: &str) {}
+
+/// [`read`] counts and holds nothing outside a test.
+#[cfg(not(test))]
+const fn failed(_: &str) {}
 
 /// Two books' links, block by block and, inside those, sentence by sentence,
 /// each sentence numbered through its book.
