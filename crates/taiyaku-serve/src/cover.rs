@@ -285,7 +285,17 @@ fn fits_within(page: &[u8], long_edge: u32) -> Result<bool, String> {
     let (width, height) = reader
         .into_dimensions()
         .map_err(|e| format!("fit: unreadable dimensions: {e}"))?;
-    Ok(width.max(height) <= long_edge)
+    Ok(within_long_edge(width, height, long_edge))
+}
+
+/// Whether an image `width` by `height` lies within `long_edge`: the one rule
+/// for "already small enough", which a page equal to the edge meets.
+///
+/// **[`fits_within`] and [`thumbnail_at`] both ask it**, so the reading page
+/// and a tile or cover cannot disagree about a page exactly at the edge, one
+/// handing it back and the other enlarging or re-encoding it (O147).
+fn within_long_edge(width: u32, height: u32, long_edge: u32) -> bool {
+    width.max(height) <= long_edge
 }
 
 /// A page decoded, resized to fit inside `long_edge` and encoded as JPEG.
@@ -369,6 +379,25 @@ pub fn cached_or_generated_page<P: AsRef<[u8]>>(
     long_edge: u32,
     page: impl FnOnce() -> Result<P, String>,
 ) -> Result<Fitted<P>, String> {
+    page_resized_by(dir, sha256, offset, long_edge, page, resize_to_long_edge)
+}
+
+/// `cached_or_generated_page`, with the resize as an argument.
+///
+/// **A seam for one test, and O129 is why.** A permit guard bound to `_` drops
+/// as soon as it is taken, so the resize would run holding none, and a test
+/// sees that only by holding the resize part-way through and asking for the
+/// permit it should still hold. `resize_to_long_edge` takes no closure to hold,
+/// so the resize is passed in here; `at_path` already takes its generation the
+/// same way.
+fn page_resized_by<P: AsRef<[u8]>>(
+    dir: &Path,
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    page: impl FnOnce() -> Result<P, String>,
+    resize: impl FnOnce(&[u8], u32) -> Result<Vec<u8>, String>,
+) -> Result<Fitted<P>, String> {
     let path = page_cache_path(dir, sha256, offset, long_edge);
     if let Some(found) = cached(&path) {
         return Ok(Fitted::Resized(found));
@@ -379,7 +408,7 @@ pub fn cached_or_generated_page<P: AsRef<[u8]>>(
     }
     let bytes = {
         let _permit = GENERATION_LIMIT.acquire();
-        resize_to_long_edge(fetched.as_ref(), long_edge)?
+        resize(fetched.as_ref(), long_edge)?
     };
     if std::fs::create_dir_all(dir).is_ok() {
         // Discarded for `at_path`'s reason: the page was generated and the
@@ -399,9 +428,9 @@ pub fn cached_or_generated_page<P: AsRef<[u8]>>(
 /// `atomic::write` renames the new file over the broken one, so the next
 /// request is a real hit.
 ///
-/// Every file in these caches came out of `encode_jpeg` or `jpeg_of_jxl`, which
-/// only ever make a [`whole_jpeg`], so the check rejects only the shapes a copy
-/// cut off leaves: an empty file, a zero-filled one, and one cut short.
+/// Every file in these caches came out of `encode_jpeg`, `jpeg_of_jxl` or a
+/// page `thumbnail_at` passes on whole, each only ever a [`whole_jpeg`], so the
+/// check rejects only what a cut-off copy leaves: an empty, zeroed or short file.
 ///
 /// A marker check rather than a decode, because the hit is the cheap path.
 /// It runs outside `GENERATION_LIMIT` so that a warm grid stays fully
@@ -530,13 +559,56 @@ pub fn thumbnail(page: &[u8]) -> Result<Vec<u8>, String> {
 /// Split out for the filmstrip, which wants the same decode limits, the same
 /// always-JPEG rule and a different size. One decoder rather than two, so a
 /// change to the limits cannot reach covers and miss tiles.
+///
+/// **A page within `long_edge` is never enlarged (O147)**, by the rule
+/// [`fits_within`] uses: `thumbnail` scales up as readily as down, and what
+/// this returns is cached under `long_edge`'s name for every later request, so
+/// a small page enlarged once would be served blurred from then on.
 pub fn thumbnail_at(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
+    // Decoded first even for a page handed back whole, so that bytes that are
+    // not an image fail as a cover's, not as the page route's "fit".
     let decoded = decode_limited(page, "cover")?;
+    if within_long_edge(decoded.width(), decoded.height(), long_edge) {
+        // A whole JPEG is its own bytes, as the reading page hands back a page
+        // that fits: a re-encode costs quality and gains no pixels. Only a
+        // `whole_jpeg`, for `jpeg_of_jxl`'s reason: bytes after the EOI would be
+        // refused by `cached` and made again on every request; and only one
+        // `drawn_as_stored`, which says why. Anything else is a JPEG at its own
+        // size, for the always-JPEG rule.
+        if whole_jpeg(page) && drawn_as_stored(page) {
+            return Ok(page.to_vec());
+        }
+        return encode_jpeg(decoded, "cover");
+    }
     // `thumbnail`'s own fast sampler, kept for covers and tiles: at 512px and
     // 160px its aliasing is invisible and it is the cheaper of the two. A page
     // a reader actually looks at goes through `resize_to_long_edge` instead,
     // which says why.
     encode_jpeg(decoded.thumbnail(long_edge, long_edge), "cover")
+}
+
+/// Whether a viewer draws `jpeg` as its pixels are stored: it carries one
+/// EXIF segment at most, and no orientation in it other than 1.
+///
+/// [`thumbnail_at`] hands back only such a page whole. An encode writes no
+/// EXIF, so a page a viewer turns or flips, handed back at a size it fits and
+/// resized at a smaller one, would be drawn turned at one size and not at the
+/// other; re-encoded at every size, it is drawn the same way at each.
+fn drawn_as_stored(jpeg: &[u8]) -> bool {
+    // More than one EXIF segment counts as turned, whatever each says: `image`
+    // reads the last and Chromium the first, so a viewer may follow either. A
+    // search of the whole page finds every one, and a match inside another
+    // segment's bytes only re-encodes the page. Bytes whose headers the
+    // decoder refuses count as turned; an orientation `image` cannot parse
+    // reads as 1.
+    let exif_segments = jpeg
+        .windows(10)
+        .filter(|window| window.starts_with(b"\xff\xe1") && window.ends_with(b"Exif\0\0"))
+        .count();
+    exif_segments <= 1
+        && image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg))
+            .and_then(|mut decoder| image::ImageDecoder::orientation(&mut decoder))
+            .is_ok_and(|orientation| orientation == image::metadata::Orientation::NoTransforms)
 }
 
 /// The JPEG of a JPEG XL page, for a client that does not take JPEG XL: from
