@@ -20934,7 +20934,8 @@ the release. `at_path` takes its permit the same way, and was not mutated.
 Seeing it would take a generation held part-way through inside its permit
 while a test counts the permits left. `at_path`'s fetch runs inside its permit
 and could be held so; the page's resize takes no closure to hold. *Filed as
-O129.*
+O129.* *O129 has since closed, on 2026-11-29: its row in `docs/status.md`
+says how a test sees it now.*
 
 ### What the mutation sweep could and could not see
 
@@ -20970,6 +20971,9 @@ existed, returned nothing.
   in for either.
 - **The `let _` survivor** above, measured around the resize. `at_path` takes
   its permit the same way and was not mutated. *Filed as O129 on 2026-09-17.*
+  *O129 has since closed, on 2026-11-29: a test holds a generation part-way
+  through inside its permit, and a guard bound to `_` fails it, at `at_path`
+  and at the reading page's resize.*
 - **Prefetch at `?w=` still spends permits** on a page that needs a resize
   (O110's "What remains"). A page that fits no longer does.
 

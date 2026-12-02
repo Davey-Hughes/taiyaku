@@ -202,6 +202,7 @@ measurement is measuring something other than what this changed.
   claim check on 2026-09-17 and left as written: `at_path` takes its permit
   the same way but was not mutated, and its fetch runs inside the permit, so a
   held fetch closure could show it without timing anything. Filed as O129.)*
+  *O129 has since closed, on 2026-11-29 — see its row in `docs/status.md`.*
 - **Peak memory under load rises**, per §2. Nothing here measures it, and this
   is the guess this document is required to label: the expectation is that two
   permits' worth of queued fetched bytes is small beside `MAX_DECODE_ALLOC`,
