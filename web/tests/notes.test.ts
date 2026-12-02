@@ -14,6 +14,7 @@ import {
   isPoint,
   listPlacement,
   mergeOver,
+  mergeSince,
   newNote,
   NOTHING_OPEN,
   nothingOpen,
@@ -776,6 +777,36 @@ describe('mergeOver', () => {
 
   it('does not lose a note the other device deleted and this one still holds', () => {
     expect(mergeOver([], [note('mine', 'a', 0)])).toHaveLength(1)
+  })
+})
+
+describe('mergeSince', () => {
+  // A change the reader made while a write was out, laid back over the merge
+  // that write came back with (O293). `sent` is what the write carried, built
+  // on the document from before the merge; `mine` is the reader's notes now.
+  it('lays a note added since the write over the merge', () => {
+    const a = note('a', 'a', 0)
+    const merged = [a, note('theirs', 'a', 1)]
+    const got = mergeSince(merged, [a], [a, note('b', 'a', 2)])
+    expect(got.map((n) => n.id)).toEqual(['a', 'theirs', 'b'])
+  })
+
+  it('takes this reader’s copy of a note edited since the write', () => {
+    const a = note('a', 'a', 0)
+    const edited = { ...a, body: 'edited' }
+    const merged = [a, note('theirs', 'a', 1)]
+    const got = mergeSince(merged, [a], [edited])
+    expect(got.map((n) => n.id)).toEqual(['a', 'theirs'])
+    expect(got[0]).toEqual(edited)
+    expect(got[1].body).toBe('note theirs')
+  })
+
+  it('drops a note removed since the write, though the merge still holds it', () => {
+    const a = note('a', 'a', 0)
+    const x = note('x', 'a', 1)
+    const merged = [a, x, note('theirs', 'a', 2)]
+    const got = mergeSince(merged, [a, x], [a])
+    expect(got.map((n) => n.id)).toEqual(['a', 'theirs'])
   })
 })
 
