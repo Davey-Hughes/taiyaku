@@ -733,6 +733,20 @@ export function mergeOver(theirs: Note[], mine: Note[]): Note[] {
 }
 
 /**
+ * A reader's notes changed while a write was out, laid over its merge. `mine`
+ * alone must not be written: built before the merge, it lacks the other
+ * device's notes. Laid by id it would bring back a note deleted meanwhile, so
+ * a note goes only where `sent` held its id and `mine` does not; a note only
+ * the other device holds was never in `sent`, and stays.
+ */
+export function mergeSince(merged: Note[], sent: Note[], mine: Note[]): Note[] {
+  const still = new Set(mine.map((n) => n.id))
+  return sent
+    .filter((n) => !still.has(n.id))
+    .reduce((notes, n) => withoutNote(notes, n.id), mergeOver(merged, mine))
+}
+
+/**
  * A note that says nothing and marks nothing.
  *
  * Pressing `n` and then going off to move another note's box leaves one of
