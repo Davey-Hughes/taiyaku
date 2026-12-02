@@ -267,6 +267,10 @@ taiyaku library proposals
 # an accept
 taiyaku library proposals --accept 3
 taiyaku library proposals --dismiss 4
+
+# the dismissed ones, and take one back
+taiyaku library proposals --dismissed
+taiyaku library proposals --reopen 4
 ```
 
 **The rules and the roots are also reachable over HTTP now**, admin-only, under
