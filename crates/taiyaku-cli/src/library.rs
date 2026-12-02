@@ -1183,18 +1183,18 @@ fn rules(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `taiyaku library proposals [--min-score N] [--accept ID] [--dismiss ID]
-/// [--unaccept ID] [--reopen ID] [--db PATH]`: the surface over
-/// `taiyaku_library::proposals` — [`taiyaku_library::proposals::open`],
+/// `taiyaku library proposals [--min-score N] [--dismissed] [--accept ID]
+/// [--dismiss ID] [--unaccept ID] [--reopen ID] [--db PATH]`: the surface over
+/// `taiyaku_library::proposals` — [`taiyaku_library::proposals::open`], `list`,
 /// [`taiyaku_library::proposals::accept`], [`taiyaku_library::proposals::dismiss`],
 /// [`taiyaku_library::proposals::unaccept`] and
 /// [`taiyaku_library::proposals::reopen`].
 ///
 /// **Listing is the default**, with nothing after it: `library scan` already
 /// raises proposals as a side effect of deriving, so the ordinary use of this
-/// command is "what is in the inbox right now", not an action. `--min-score`
-/// narrows it the same way [`taiyaku_library::proposals::open`]'s own
-/// argument does — §6.1's threshold, not a suppression list.
+/// command is "what is in the inbox right now", not an action. `--dismissed`
+/// lists the dismissed ones instead, whose ids `--reopen` takes; `--min-score`
+/// narrows either listing — §6.1's threshold, not a suppression list.
 ///
 /// **At most one of `--accept`, `--dismiss`, `--unaccept` and `--reopen`.** Each names a
 /// proposal and performs the one action a person asked for; taking more than
@@ -1210,8 +1210,8 @@ fn rules(args: &[String]) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown flag, for more than one of
-/// `--accept`/`--dismiss`/`--unaccept`/`--reopen`, for an id or a `--min-score` that will
+/// Returns an error for an unknown flag, for more than one of `--accept`/`--dismiss`/
+/// `--unaccept`/`--reopen` or any with `--dismissed`, for an id or a `--min-score` that will
 /// not parse as a number, if the database cannot be opened, or whatever the
 /// underlying `taiyaku_library::proposals` call itself returns.
 fn proposals(args: &[String]) -> Result<(), String> {
@@ -1220,6 +1220,7 @@ fn proposals(args: &[String]) -> Result<(), String> {
         args,
         &[
             "--min-score",
+            "--dismissed",
             "--accept",
             "--dismiss",
             "--unaccept",
@@ -1256,6 +1257,16 @@ fn proposals(args: &[String]) -> Result<(), String> {
         return Err(
             "library proposals takes at most one of --accept, --dismiss, --unaccept or \
              --reopen at a time"
+                .to_string(),
+        );
+    }
+    // Refused before the library opens: an action that ran and dropped the
+    // flag would answer a listing request by changing a proposal.
+    let dismissed = flag_present(args, "--dismissed");
+    if dismissed && actions > 0 {
+        return Err(
+            "library proposals --dismissed only lists, so it cannot be given with --accept, \
+             --dismiss, --unaccept or --reopen"
                 .to_string(),
         );
     }
@@ -1314,19 +1325,34 @@ fn proposals(args: &[String]) -> Result<(), String> {
             .map_err(|_| format!("--min-score needs a number, and `{s}` is not one"))?,
         None => 0.0,
     };
-    let open = taiyaku_library::proposals::open(&conn, min_score)
-        .map_err(|e| format!("listing proposals: {e}"))?;
-    if open.is_empty() {
-        println!("no open proposals at or above score {min_score}");
+    let (state, listed) = if dismissed {
+        let filter = taiyaku_library::proposals::Filter {
+            state: Some("dismissed".to_string()),
+            kind: None,
+            min_score,
+        };
+        let listed = taiyaku_library::proposals::list(&conn, &filter)
+            .map_err(|e| format!("listing proposals: {e}"))?;
+        (
+            "dismissed",
+            listed.into_iter().map(|l| l.proposal).collect(),
+        )
+    } else {
+        let open = taiyaku_library::proposals::open(&conn, min_score)
+            .map_err(|e| format!("listing proposals: {e}"))?;
+        ("open", open)
+    };
+    if listed.is_empty() {
+        println!("no {state} proposals at or above score {min_score}");
         return Ok(());
     }
-    for proposal in &open {
+    for proposal in &listed {
         println!("{}", proposal_line(proposal));
     }
     Ok(())
 }
 
-/// One line of `taiyaku library proposals`' default listing: the id and kind
+/// One line of either `taiyaku library proposals` listing: the id and kind
 /// a `--accept`/`--dismiss`/`--unaccept`/`--reopen` call takes, the score
 /// `--min-score` filters on, and `reason` — the human-readable sentence
 /// [`taiyaku_library::proposals::raise`] itself wrote, which already names

@@ -233,8 +233,8 @@ fn print_usage() {
     println!("       taiyaku library user every-library <user> [--db PATH]");
     println!("       taiyaku library rules [--export | --import FILE] [--db PATH]");
     println!(
-        "       taiyaku library proposals [--min-score N] [--accept ID] [--dismiss ID] \
-         [--unaccept ID] [--reopen ID] [--db PATH]"
+        "       taiyaku library proposals [--min-score N] [--dismissed] [--accept ID] \
+         [--dismiss ID] [--unaccept ID] [--reopen ID] [--db PATH]"
     );
     println!(
         "       taiyaku dictionary import <lang> <kaikki.jsonl> --dir DIR  (a language's dictionary for the book reader's lookups)"

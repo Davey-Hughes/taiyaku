@@ -1588,6 +1588,174 @@ fn library_proposals_lists_and_accepts_over_real_stdout() {
     assert_eq!(rules, 1, "the accept must have written a real rule");
 }
 
+/// O125: `--dismissed` lists what `--dismiss` put away, so a terminal can find
+/// the id `--reopen` takes, and lists only those, at the same `--min-score`.
+/// A second series' proposal is accepted, so a filter that let any state but
+/// `open` through would list it. With both dismissed, it lists them in the open
+/// listing's order.
+#[test]
+fn library_proposals_dismissed_lists_the_ids_reopen_takes() {
+    let dir = TempDir::new("cli-proposals-dismissed");
+    for series in ["Go-Toubun no Hanayome", "Kaguya-sama wa Kokurasetai"] {
+        for edition in [series.to_string(), format!("{series} - Full Color Edition")] {
+            let volume = dir.join(&edition).join(format!("{edition} - v01"));
+            std::fs::create_dir_all(&volume).expect("mkdir volume");
+            std::fs::write(volume.join("000.jpg"), b"page").expect("write page");
+        }
+    }
+    let db_dir = TempDir::new("cli-proposals-dismissed-db");
+    let db = db_path(&db_dir);
+
+    let scan_out = taiyaku_output(&[
+        "library",
+        "scan",
+        "--add",
+        dir.to_str().unwrap(),
+        "--db",
+        &db,
+    ]);
+    assert!(scan_out.contains("; 2 proposal(s) raised"), "{scan_out}");
+    let open_listing = taiyaku_stdout(&["library", "proposals", "--db", &db]);
+    let line_naming = |title: &str| {
+        let mut lines = open_listing.lines().filter(|line| line.contains(title));
+        let line = lines.next().expect("a proposal names each series");
+        assert!(lines.next().is_none(), "{open_listing}");
+        line
+    };
+    let open_line = line_naming("Go-Toubun");
+    let id = open_line
+        .split_whitespace()
+        .next()
+        .expect("the listing's first token is the proposal id");
+    let other_id = line_naming("Kaguya")
+        .split_whitespace()
+        .next()
+        .expect("the listing's first token is the proposal id");
+    let accept_out = taiyaku_stdout(&["library", "proposals", "--accept", other_id, "--db", &db]);
+    assert!(accept_out.contains("accepted proposal"), "{accept_out}");
+    // The proposal dismissed below scores 1.0, so `--min-score 1` is its
+    // boundary and 1.5 lies above it.
+    assert!(
+        open_line.starts_with(&format!("{id} [edition-of] score=1.0: ")),
+        "{open_line}"
+    );
+
+    let dismiss_out = taiyaku_stdout(&["library", "proposals", "--dismiss", id, "--db", &db]);
+    assert_eq!(dismiss_out.trim_end(), format!("dismissed proposal {id}"));
+    assert_eq!(
+        taiyaku_stdout(&["library", "proposals", "--db", &db]).trim_end(),
+        "no open proposals at or above score 0",
+        "the default listing stays the open one"
+    );
+
+    let dismissed = |min_score: &str| {
+        taiyaku_stdout(&[
+            "library",
+            "proposals",
+            "--dismissed",
+            "--min-score",
+            min_score,
+            "--db",
+            &db,
+        ])
+    };
+    let listed = taiyaku_stdout(&["library", "proposals", "--dismissed", "--db", &db]);
+    assert_eq!(listed.trim_end(), open_line, "the open listing's own row");
+    assert_eq!(
+        dismissed("1").trim_end(),
+        open_line,
+        "the boundary is inclusive"
+    );
+    assert_eq!(
+        dismissed("1.5").trim_end(),
+        "no dismissed proposals at or above score 1.5"
+    );
+
+    // `Library::open` creates a database at a path that holds none, so a
+    // refusal that came after it would leave one at a mistyped `--db`.
+    let fresh_dir = TempDir::new("cli-proposals-dismissed-fresh");
+    let fresh_db = db_path(&fresh_dir);
+    for action in ["--accept", "--dismiss", "--unaccept", "--reopen"] {
+        let run = taiyaku()
+            .args([
+                "library",
+                "proposals",
+                "--dismissed",
+                action,
+                id,
+                "--db",
+                &db,
+            ])
+            .output()
+            .expect("the binary runs");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(1), "{action}: {stdout}{stderr}");
+        assert!(
+            stderr.lines().any(|line| line
+                == "taiyaku: library proposals --dismissed only lists, so it cannot be given \
+                    with --accept, --dismiss, --unaccept or --reopen"),
+            "{action}: {stderr}"
+        );
+        assert!(stdout.is_empty(), "{action}: {stdout}");
+        assert_eq!(
+            taiyaku_stdout(&["library", "proposals", "--dismissed", "--db", &db]).trim_end(),
+            open_line,
+            "the refused {action} left it dismissed"
+        );
+        let fresh = taiyaku()
+            .args([
+                "library",
+                "proposals",
+                "--dismissed",
+                action,
+                id,
+                "--db",
+                &fresh_db,
+            ])
+            .output()
+            .expect("the binary runs");
+        assert_eq!(fresh.status.code(), Some(1), "{action}");
+        assert!(
+            !Path::new(&fresh_db).exists(),
+            "the refused {action} opened a library at {fresh_db}"
+        );
+    }
+
+    let reopen_out = taiyaku_stdout(&["library", "proposals", "--reopen", id, "--db", &db]);
+    assert_eq!(reopen_out.trim_end(), format!("reopened proposal {id}"));
+    assert_eq!(
+        taiyaku_stdout(&["library", "proposals", "--db", &db]).trim_end(),
+        open_line
+    );
+    assert_eq!(
+        taiyaku_stdout(&["library", "proposals", "--dismissed", "--db", &db]).trim_end(),
+        "no dismissed proposals at or above score 0"
+    );
+
+    // Both dismissed: `proposals::list` orders by score, then id, for the open
+    // listing and the web's Dismissed tab alike, and this listing keeps it.
+    let unaccept_out =
+        taiyaku_stdout(&["library", "proposals", "--unaccept", other_id, "--db", &db]);
+    assert!(
+        unaccept_out.contains("un-accepted proposal"),
+        "{unaccept_out}"
+    );
+    for one in [id, other_id] {
+        taiyaku_stdout(&["library", "proposals", "--dismiss", one, "--db", &db]);
+    }
+    assert_eq!(
+        taiyaku_stdout(&["library", "proposals", "--dismissed", "--db", &db]),
+        open_listing,
+        "both rows, in the open listing's order"
+    );
+    assert!(
+        taiyaku_stdout(&["--help"])
+            .contains("taiyaku library proposals [--min-score N] [--dismissed] [--accept ID]"),
+        "the usage advertises the flag"
+    );
+}
+
 /// A refused `--unaccept` or `--dismiss` **exits 1 with the library's own
 /// sentence** on stderr, and prints no success line.
 ///
