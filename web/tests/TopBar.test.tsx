@@ -263,6 +263,95 @@ describe('TopBar', () => {
     ])
   })
 
+  it('names the two-page switch in words while paged, its hover text saying whether it is on and its key', () => {
+    const bar = (twoPages: boolean) => (
+      <TopBar
+        editionLine="English"
+        layouts={BOOK_LAYOUTS}
+        layoutWords={BOOK_LAYOUT_WORDS}
+        mode="scroll"
+        onMode={vi.fn()}
+        paged
+        onPaged={vi.fn()}
+        twoPages={twoPages}
+        onTwoPages={vi.fn()}
+        twoPagesKey="f"
+        settingsOpen={false}
+        onSettings={vi.fn()}
+        onLeave={vi.fn()}
+      />
+    )
+    const host = mount(bar(false))
+    expect(layoutButtons(host).slice(-2)).toEqual([
+      ['Page turning', 'Page turning: on', 'true'],
+      ['Two pages', 'Two pages: off (f)', 'false'],
+    ])
+    rerender(bar(true))
+    expect(layoutButtons(host).at(-1)).toEqual([
+      'Two pages',
+      'Two pages: on (f)',
+      'true',
+    ])
+  })
+
+  it('draws no two-page switch while the text is not paged', () => {
+    const host = mount(
+      <TopBar
+        {...props({
+          layouts: undefined,
+          paged: false,
+          onPaged: vi.fn(),
+          twoPages: true,
+          onTwoPages: vi.fn(),
+          twoPagesKey: 'f',
+        })}
+      />,
+    )
+    expect(layoutButtons(host)).toEqual([
+      ['Page turning', 'Page turning: off', 'false'],
+    ])
+  })
+
+  it('names no key in the two-page switch’s hover text where it is given none', () => {
+    const host = mount(
+      <TopBar
+        {...props({
+          layouts: undefined,
+          paged: true,
+          onPaged: vi.fn(),
+          twoPages: false,
+          onTwoPages: vi.fn(),
+        })}
+      />,
+    )
+    expect(layoutButtons(host).at(-1)).toEqual([
+      'Two pages',
+      'Two pages: off',
+      'false',
+    ])
+  })
+
+  it('says why the switch does nothing, before its key', () => {
+    const host = mount(
+      <TopBar
+        {...props({
+          layouts: undefined,
+          paged: true,
+          onPaged: vi.fn(),
+          twoPages: true,
+          onTwoPages: vi.fn(),
+          twoPagesIdle: 'not while editions are compared',
+          twoPagesKey: 'f',
+        })}
+      />,
+    )
+    expect(layoutButtons(host).at(-1)).toEqual([
+      'Two pages',
+      'Two pages: on, not while editions are compared (f)',
+      'true',
+    ])
+  })
+
   it('shows ⚙ its name and its key as hover text', () => {
     const host = mount(<TopBar {...props()} />)
     expect(button(host, 'Settings').getAttribute('title')).toBe('Settings (s)')

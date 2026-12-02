@@ -1311,13 +1311,24 @@ What `jsdom` structurally cannot see stays in the `browser` project and stays
 outside the gate: it has no layout engine, so `getBoundingClientRect` returns
 zeroes, and no real `HTMLImageElement.decode()` — the seam the whole page-turn
 mechanism is built on. `check-all.sh` runs those tests locally and names them
-as unmeasured when no Chromium is present.
+as unmeasured when no Playwright browsers are installed. It looks for
+Playwright's cache directory alone, so a cache holding Chromium without WebKit
+and Firefox is not passed over: the run fails at their launch.
 
 The three projects find their files in `web/tests/`, which mirrors `web/src/`,
 and a file's suffix picks its project: `node` runs `*.test.ts`, `jsdom` runs
 `*.test.tsx`, and `browser` runs `*.browser.test.tsx`, with
 `*.scrollbars.browser.test.tsx` in a second Chromium launch that shows
-scrollbars. A test file under `src/` would match none of them and never run,
+scrollbars, and `*.spread.browser.test.tsx`, the two-page tests, in WebKit
+and Firefox as well as the first Chromium launch (spec 2026-11-28 §8):
+WebKit is the iPad's engine, and leaves a multicol box's end padding out of
+what it scrolls, which only a run there sees at a book's end; Firefox is the
+owner's desktop browser (O135), and has neither of the settings WebKit and
+Chromium lay a vertical spread out by (spec 2026-11-28 §6.3), so there those
+files check that a vertical book keeps one page (O644). Only Chromium has
+CDP, so those files take no taps from `tests/support/touch.ts`, which
+drives it. A test file under
+`src/` would match none of them and never run,
 so `tests/srcHoldsNoTests.test.ts` fails while one is there, naming it.
 Coverage measures `src/` alone, so nothing under `tests/` is counted as source.
 

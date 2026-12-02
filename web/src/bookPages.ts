@@ -2,36 +2,63 @@
  * Where a book's text is, measured off the laid-out page: the block at the
  * top, the page a block is on, and the turn of a page. Scrolled, the blocks
  * run down one column; paged (`data-paged`), they run on in screen-high
- * columns, a page each, scrolled sideways. Vertical (`data-vertical`), the
- * blocks run leftward from the right edge, and paged, the pages run down.
+ * columns, scrolled sideways a screen at a time: a page each, or on a spread
+ * (`data-spread`) two side by side. Vertical (`data-vertical`), the blocks
+ * run leftward from the right edge, and paged, the pages run down, or two
+ * side by side run leftward.
  */
 import { type Entry, entryAt } from './book'
 import { paintedBox, pointInSlot } from './notes'
 
-/** How `text` is laid out: set vertically or not, and paged or scrolled. */
+/**
+ * How `text` is laid out: set vertically or not, paged or scrolled, and
+ * paged, as two pages side by side (`data-spread`) or one.
+ */
 export interface Flow {
   vertical: boolean
   paged: boolean
+  spread: boolean
 }
 
 export function flowOf(text: HTMLElement): Flow {
   return {
     vertical: text.dataset.vertical !== undefined,
     paged: text.dataset.paged !== undefined,
+    spread: text.dataset.spread !== undefined,
   }
+}
+
+/**
+ * Whether this browser can set vertical text as two pages: WebKit by laying
+ * its columns along the horizontal axis, Chromium by wrapping a column into
+ * rows of a set height, which needs both properties. Asked of the engine and
+ * never of the user agent; with neither, vertical text keeps its one page.
+ */
+export function canSpreadVertically(): boolean {
+  if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function') {
+    return false
+  }
+  return (
+    CSS.supports('-webkit-column-axis', 'horizontal') ||
+    (CSS.supports('column-wrap', 'wrap') &&
+      CSS.supports('column-height', '1px'))
+  )
 }
 
 /**
  * Whether the reading axis is sideways, leftward or rightward: scrolled
  * vertical text runs on leftward, and horizontal pages are turned sideways.
- * Vertical pages run down, as a scrolled horizontal text does.
+ * Vertical pages run down, as a scrolled horizontal text does, but two side
+ * by side are turned leftward, as a printed book's are.
  */
-const sideways = (flow: Flow) => flow.vertical !== flow.paged
+const sideways = (flow: Flow) =>
+  flow.vertical !== flow.paged || (flow.vertical && flow.spread)
 
 /**
  * Where `rect` starts and ends along the reading axis, in pixels that grow as
- * reading goes on. Vertical scrolled text reads leftward, so its edges are
- * turned about: a box's right edge is its start.
+ * reading goes on. Vertical text read sideways, scrolled or two pages side
+ * by side, reads leftward, so its edges are turned about: a box's right edge
+ * is its start.
  */
 function blockStart(flow: Flow, rect: DOMRect): number {
   if (!sideways(flow)) return rect.top
@@ -45,7 +72,7 @@ function blockEnd(flow: Flow, rect: DOMRect): number {
 
 /**
  * How far `text` is scrolled along its reading axis, never below 0: vertical
- * scrolled text's `scrollLeft` runs from 0 negative.
+ * text read sideways has a `scrollLeft` that runs from 0 negative.
  */
 function progress(text: HTMLElement, flow = flowOf(text)): number {
   if (!sideways(flow)) return text.scrollTop
@@ -67,9 +94,52 @@ export function addProgress(
   else text.scrollBy({ left: flow.vertical ? -by : by })
 }
 
-/** A screen of `text` along its reading axis: paged, a page. */
+/** A screen of `text` along its reading axis: paged, a page, or a spread of two. */
 function pageSize(text: HTMLElement, flow = flowOf(text)): number {
   return sideways(flow) ? text.clientWidth : text.clientHeight
+}
+
+/**
+ * One page of `text` along its reading axis: half a spread, whose gutter is
+ * its two side paddings as one page's column gap is, or else the screen.
+ */
+function pitchOf(text: HTMLElement, flow = flowOf(text)): number {
+  const size = pageSize(text, flow)
+  return flow.spread ? size / 2 : size
+}
+
+/**
+ * The empty pages a spread opens with: one before a cover, which sits alone
+ * on the first spread's front side (`data-cover`'s `::before` in
+ * `book.css`), and none otherwise.
+ */
+function blankBefore(text: HTMLElement): 0 | 1 {
+  return flowOf(text).spread && text.dataset.cover !== undefined ? 1 : 0
+}
+
+/**
+ * The page showing, from 0 at the pitch (`pitchOf`), the blank before a
+ * cover counted: on a spread its first page, or its second where the first
+ * is that blank.
+ */
+function pageShown(text: HTMLElement, flow = flowOf(text)): number {
+  const screen = Math.round(progress(text, flow) / pageSize(text, flow))
+  return flow.spread ? Math.max(2 * screen, blankBefore(text)) : screen
+}
+
+/**
+ * How many pages `text` has. On a spread, up to the page its last child
+ * ends on, less the empty page before a cover: the room `::after` leaves at
+ * the end, so the last spread can be scrolled to, is not a page.
+ */
+function pageCount(text: HTMLElement, flow = flowOf(text)): number {
+  if (!flow.spread) {
+    return Math.max(1, Math.round(extent(text, flow) / pageSize(text, flow)))
+  }
+  const last = text.lastElementChild ?? undefined
+  return (
+    pageHolding(text, last, 'last', pitchOf(text, flow)) + 1 - blankBefore(text)
+  )
 }
 
 /** All of `text` along its reading axis, the length its pages divide. */
@@ -131,8 +201,11 @@ export function resumeBlock(text: HTMLElement | null): number {
   const first = text && topChild(text)
   if (!text || !first || !flowOf(text).paged) return top
   const flow = flowOf(text)
-  const size = pageSize(text, flow)
-  const page = Math.round(progress(text, flow) / size)
+  // On a spread, the page read is its first, as `pageShown` counts it: a
+  // block opening on the second is past it, and saved, a book opened at it
+  // with one page would open a page on.
+  const size = pitchOf(text, flow)
+  const page = pageShown(text, flow)
   const carried = keepsRead(text) ? readOnPage(text, flow, first)?.block : top
   // A page of a row holding only a figure or the other column's words is named
   // by the last block of the column read to open before it in that row: the
@@ -728,22 +801,26 @@ function charRect(words: HTMLElement, at: number): DOMRect | undefined {
 }
 
 /**
- * The page, from 0, that block `block`'s first or last line is on: a page is
+ * The screen, from 0, that block `block`'s first or last line is on: a page,
  * the text's own width, or vertical its own height, since its column gap is
- * its two paddings.
+ * its two paddings, or on a spread the spread of two pages holding it.
  */
 function pageOf(text: HTMLElement, block: number, line: 'first' | 'last') {
   return pageHolding(text, holding(text, block), line)
 }
 
-/** The page child `held` of `text` starts on, or ends on, by `line`. */
+/**
+ * The page child `held` of `text` starts on, or ends on, by `line`, in
+ * screens, or in pages of `unit` where given.
+ */
 function pageHolding(
   text: HTMLElement,
   held: Element | undefined,
   line: 'first' | 'last',
+  unit?: number,
 ) {
   const flow = flowOf(text)
-  const size = pageSize(text, flow)
+  const size = unit ?? pageSize(text, flow)
   if (!held || size <= 0) return 0
   const lines = held.getClientRects()
   const rect =
@@ -754,16 +831,24 @@ function pageHolding(
   return Math.floor(along(text, flow, edge) / size)
 }
 
-/** Where a paged reader is, counted in pages from 1: in the book, and in its chapter. */
+/**
+ * Where a paged reader is, counted in pages from 1: in the book, and in its
+ * chapter. On a spread, `to` is its second page where that is one of the
+ * book's, and the chapter's where it is that chapter's too, so a spread with
+ * an empty page reads as its one page.
+ */
 export interface Pages {
   at: number
+  to?: number
   of: number
-  chapter?: { at: number; of: number }
+  chapter?: { at: number; to?: number; of: number }
 }
 
 /**
  * `text`'s pages, with block `top` at the top, its chapter from its entry's
  * first line to the last line before the next; none when it is not paged.
+ * Counted at the pitch, less the blank before a cover, so a page has the
+ * same number with one page and with two.
  */
 export function pagesOf(
   text: HTMLElement | null,
@@ -772,13 +857,27 @@ export function pagesOf(
 ): Pages | undefined {
   if (!text) return undefined
   const flow = flowOf(text)
-  const size = pageSize(text, flow)
+  const size = pitchOf(text, flow)
   if (!flow.paged || size <= 0) return undefined
-  const at = Math.round(progress(text, flow) / size)
-  const of = Math.max(1, Math.round(extent(text, flow) / size))
+  const blank = blankBefore(text)
+  const of = pageCount(text, flow)
+  const page = pageShown(text, flow)
+  // A spread's first page is an even one, so the page after it is its second,
+  // where that is one of the book's and not the room `::after` leaves. Where
+  // the page showing is odd, it is itself the second, after the blank.
+  const second =
+    flow.spread && page % 2 === 0 && page + 1 - blank < of
+      ? page + 1
+      : undefined
+  const numbered = (p: number) => p - blank + 1
+  const book = {
+    at: numbered(page),
+    ...(second !== undefined && { to: numbered(second) }),
+    of,
+  }
   const reading = entryAt(entries, top)
   const entry = entries[reading]
-  if (!entry) return { at: at + 1, of }
+  if (!entry) return book
   const next = entries[reading + 1]
   // A chapter opens with the pages of figures alone before its heading, a
   // cover, a frontispiece or maps, as the place on one names the heading's
@@ -792,26 +891,46 @@ export function pagesOf(
     opening = opening.previousElementSibling
   }
   const before = opening?.previousElementSibling
-  let first = pageHolding(text, heading, 'first')
+  let first = pageHolding(text, heading, 'first', size)
   if (opening !== heading) {
     first = before
-      ? Math.min(first, pageHolding(text, before, 'last') + 1)
-      : pageHolding(text, opening, 'first')
+      ? Math.min(first, pageHolding(text, before, 'last', size) + 1)
+      : pageHolding(text, opening, 'first', size)
   }
-  const last = next ? pageOf(text, next.block - 1, 'last') : of - 1
+  const last = next
+    ? pageHolding(text, holding(text, next.block - 1), 'last', size)
+    : blank + of - 1
+  // The chapter read can open on the spread's second page, where a placing
+  // names a block of it without turning the page: it is counted from there.
+  const from = Math.max(page, first)
   return {
-    at: at + 1,
-    of,
-    chapter: { at: at - first + 1, of: last - first + 1 },
+    ...book,
+    chapter: {
+      at: from - first + 1,
+      ...(second !== undefined &&
+        second > from &&
+        second <= last && { to: second - first + 1 }),
+      of: last - first + 1,
+    },
   }
 }
 
-/** Turn `by` pages, or scroll `by` screens less a line's worth, so one carries over. */
+/**
+ * Turn `by` pages, or `by` spreads of two, or scroll `by` screens less a
+ * line's worth, so one carries over.
+ */
 export function turn(text: HTMLElement | null, by: number) {
   if (!text) return
   const flow = flowOf(text)
   const size = pageSize(text, flow)
-  if (flow.paged) {
+  if (flow.spread) {
+    // No further than the last spread holding a page: past it is only the
+    // room `::after` leaves. Counted at every turn, since images loading, a
+    // resize or a size step can change it.
+    const last = Math.floor((blankBefore(text) + pageCount(text, flow) - 1) / 2)
+    const spread = Math.round(progress(text, flow) / size) + by
+    setProgress(text, Math.max(0, Math.min(spread, last)) * size, flow)
+  } else if (flow.paged) {
     const page = Math.round(progress(text, flow) / size) + by
     setProgress(text, page * size, flow)
   } else {

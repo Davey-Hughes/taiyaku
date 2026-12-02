@@ -84,6 +84,7 @@ import {
   addProgress,
   anchorOf,
   bringIntoSight,
+  canSpreadVertically,
   keepsRead,
   kept,
   matchShows,
@@ -153,7 +154,11 @@ import {
 } from './module'
 import { BOOK_LAYOUT_WORDS, BOOK_LAYOUTS } from './layouts'
 import { work as workDetail, type WorkDetail } from './library'
-import { bookLayoutModule } from './modules/bookLayout'
+import {
+  bookLayoutModule,
+  TWO_PAGES_INTENT,
+  TWO_PAGES_KEY,
+} from './modules/bookLayout'
 import {
   bookNotesModule,
   bookPinsModule,
@@ -400,6 +405,42 @@ function laysOutAfresh(
  */
 const lookupToggled = (map: Record<string, object>) =>
   changeSlice(map, lookupModule, (p) => ({ ...p, on: p.on !== true }))
+
+/**
+ * The prefs with two pages turned on or off. Anything stored but `true`
+ * reads as off, as the look-up mode's does, so a press turns it on.
+ */
+const twoPagesToggled = (map: Record<string, object>) =>
+  changeSlice(map, bookLayoutModule, (p) => ({
+    ...p,
+    twoPages: p.twoPages !== true,
+  }))
+
+/**
+ * A count of pages as the readout words it: `page 3 of 9`, or a spread's
+ * two, `pages 4–5 of 9`.
+ */
+function pageWords({
+  at,
+  to,
+  of,
+}: {
+  at: number
+  to?: number
+  of: number
+}): string {
+  return to === undefined ? `page ${at} of ${of}` : `pages ${at}–${to} of ${of}`
+}
+
+/**
+ * Whether an edition opens on a cover: its first figure before block 0 is a
+ * page image, the page a fresh open lands on (O573). Two pages set it alone
+ * on its own side.
+ */
+function opensOnCover(figures: Figure[] = []): boolean {
+  const first = figures.find((figure) => figure.before === 0)
+  return first !== undefined && isPageImage(first)
+}
 
 const rootStyle: CSSProperties = {
   display: 'flex',
@@ -689,6 +730,7 @@ export function BookReader({
   const {
     mode,
     paged: pagedPref,
+    twoPages,
     hideTranslation,
   } = sliceFor(prefs, bookLayoutModule)
   const [pages, setPages] = useState<Pages>()
@@ -801,6 +843,15 @@ export function BookReader({
   // a column of vertical text beside a horizontal one cannot.
   const vertical =
     typeset.vertical && japanese === true && !comparing && !interlinear
+  // Two pages side by side are pages, so only paged, and not compared, whose
+  // columns already share the width. Vertical, only where the browser has an
+  // engine setting for it; elsewhere the choice is kept and its switch says
+  // why it does nothing.
+  const spread =
+    pagedPref &&
+    twoPages === true &&
+    !comparing &&
+    (!vertical || canSpreadVertically())
   const [revealed, setRevealed] = useState<ReadonlySet<number>>(new Set())
   // Each sentence's translation, worked out once an edition rather than a
   // sentence at a time, since an interlinear book sets one under every one.
@@ -1390,14 +1441,14 @@ export function BookReader({
     return () => host.removeEventListener('load', keep, true)
   }, [loaded])
 
-  // Vertical turned on or off, a layout or paging switched, or a docked panel
-  // opened or closed where `book.css` sets the text in beside one lays the
-  // text out afresh, so it goes back to the anchor taken before. Not where a
-  // new place came with it, as an edition swap's and a setting's kept anchor
-  // do: that is shown already. A panel's set-in redraws the same boxes at
-  // another width, so of these it alone keeps the anchor's `into`; the rest are
-  // placed `whole`. In the phone layout a panel goes over the text, which is
-  // not laid out again, so nothing is placed again either.
+  // Vertical turned on or off, a layout, paging or two pages switched, or a
+  // docked panel opened or closed where `book.css` sets the text in beside
+  // one lays the text out afresh, so it goes back to the anchor taken before.
+  // Not where a new place came with it, as an edition swap's and a setting's
+  // kept anchor do: that is shown already. A panel's set-in redraws the same
+  // boxes at another width, so of these it alone keeps the anchor's `into`;
+  // the rest are placed `whole`. In the phone layout a panel goes over the
+  // text, which is not laid out again, so nothing is placed again either.
   const setIn = docked && sidebarLayout()
   const setInBefore = useRef(setIn)
   // biome-ignore lint/correctness/useExhaustiveDependencies: the layout's own keys are triggers, not reads: the text they set out is what is laid out again.
@@ -1417,7 +1468,7 @@ export function BookReader({
           relaid: true,
         },
     )
-  }, [place, vertical, mode, pagedPref, setIn])
+  }, [place, vertical, mode, pagedPref, setIn, spread])
 
   // At phone size the look-up's panel goes over the text, on the side of the
   // screen away from its word. Before the sight check below, which measures
@@ -1789,6 +1840,10 @@ export function BookReader({
         else readFromTop(topRead())
       }
       if (own?.intent === LOOKUP_TOGGLE) setPrefs(lookupToggled)
+      // Only while paged, where its switch is drawn to show what it changed.
+      if (own?.intent === TWO_PAGES_INTENT && pagedPref) {
+        setPrefs(twoPagesToggled)
+      }
       if (own?.intent === UNDO_INTENT) notes.undo()
       if (own?.intent === REDO_INTENT) notes.redo()
       if (own?.intent === PIN_INTENT && admin && pinnable) {
@@ -1827,6 +1882,7 @@ export function BookReader({
     steppedFrom,
     vertical,
     resizeText,
+    pagedPref,
   ])
 
   // The route hears once that the text is drawn (`onDrawn`): `book` and
@@ -1863,13 +1919,13 @@ export function BookReader({
   const entry = entries[reading]
   const line = lineAt(edition.blocks, top)
   const position = `${
-    pages ? `page ${pages.at} of ${pages.of}` : `${Math.round(progress * 100)}%`
+    pages ? pageWords(pages) : `${Math.round(progress * 100)}%`
   }${line === undefined ? '' : ` · line ${line}`}`
   const chapter =
     entry &&
     `${entry.lines.at(-1)} · ${
       pages?.chapter
-        ? `page ${pages.chapter.at} of ${pages.chapter.of}`
+        ? pageWords(pages.chapter)
         : `${Math.round(
             through(at, top, entry.block, entries[reading + 1]?.block) * 100,
           )}% of the chapter`
@@ -2413,6 +2469,18 @@ export function BookReader({
           onMode={(to) => change(bookLayoutModule.id, 'mode', to)}
           paged={pagedPref}
           onPaged={() => change(bookLayoutModule.id, 'paged', !pagedPref)}
+          twoPages={twoPages === true}
+          onTwoPages={() =>
+            change(bookLayoutModule.id, 'twoPages', twoPages !== true)
+          }
+          twoPagesIdle={
+            comparing
+              ? 'not while editions are compared'
+              : vertical && !canSpreadVertically()
+                ? 'not for vertical text in this browser'
+                : undefined
+          }
+          twoPagesKey={TWO_PAGES_KEY}
           settingsOpen={panel === 'settings'}
           onSettings={() => toggle('settings')}
           onLeave={onLeave}
@@ -2446,6 +2514,8 @@ export function BookReader({
           data-justify={typeset.justify || undefined}
           data-indent={typeset.indent || undefined}
           data-paged={pagedPref || undefined}
+          data-spread={spread || undefined}
+          data-cover={(spread && opensOnCover(edition.figures)) || undefined}
           data-compared={comparing || undefined}
           data-vertical={vertical || undefined}
           data-upscale={upscale || undefined}
