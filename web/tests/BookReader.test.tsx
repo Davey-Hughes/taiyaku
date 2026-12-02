@@ -3170,6 +3170,25 @@ describe('BookReader', () => {
       ])
     })
 
+    it('takes a tap on the far half of a spacing voicing mark as one on the mark, which begins no word, and not on its kana', async () => {
+      on()
+      // ゛ is drawn as a glyph of its own, so a press on it is on the mark,
+      // though a clip keeps it with its kana (O654).
+      const { host, asked } = await reader(japaneseOf('か゛きの家。'), () =>
+        Response.json({ length: 1, entries: [who] }),
+      )
+      layOutLine(host, 1)
+      const sentence = host.querySelector('[data-block="1"] [data-sentence]')
+      // か is drawn from 0 to 20, ゛ from 20 to 40, き from 40 to 60.
+      touch(host, { on: sentence, x: 15 })
+      await land()
+      touch(host, { on: sentence, x: 35 })
+      await land()
+      touch(host, { on: sentence, x: 45 })
+      await land()
+      expect(asked).toEqual(['ja:at:か゛きの家。', 'ja:at:きの家。'])
+    })
+
     it('finds the character by the older caret call where a browser has only that', async () => {
       on()
       const { host, asked } = await reader(japanese, () =>

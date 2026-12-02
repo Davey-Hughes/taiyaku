@@ -327,9 +327,10 @@ export function excerpt(book: Book, note: Note, length = 80): string {
   const words = note.text ? block.slice(note.text.start, note.text.end) : block
   if (words.length <= length) return words
   // A character is kept whole or left out, never cut before the ellipsis:
-  // one written as two UTF-16 units, as an emoji or a rarer kanji is, and the
-  // marks a font draws as part of it, as a kana's voicing mark or a kanji's
-  // variation selector (`characterCut`), which cut off would change it.
+  // one written as two UTF-16 units, as an emoji or a rarer kanji is, and
+  // what is written after it as part of it, as a kana's voicing mark, combining
+  // or spacing, a kanji's variation selector or a syllable's vowel and final
+  // jamo (`characterCut`), which cut off would change it.
   return `${words.slice(0, characterCut(words, length - 1))}…`
 }
 
@@ -528,36 +529,57 @@ function characterIn(
 const markAt = (text: string, at: number) =>
   /\p{M}/u.test(String.fromCodePoint(text.codePointAt(at) ?? 0))
 
+// What a clip keeps with the character before it, beside the marks: a
+// voicing mark set spacing (゛゜, half-width ﾞﾟ), drawn apart though the kana
+// and it read as one (か゛ is が), and a Hangul vowel or final jamo, which a
+// font draws into the syllable before it. `fold` joins the same, so a clip
+// parts nothing a match lights whole (O654). A press goes by `markAt` alone:
+// ゛ is a glyph of its own, and a press on it is on the mark, not the kana.
+const JOINS_IN_CLIP = /[\p{M}゛゜ﾞﾟ\u{1160}-\u{11FF}\u{D7B0}-\u{D7FF}]/u
+const joinsInClip = (text: string, at: number) =>
+  JOINS_IN_CLIP.test(String.fromCodePoint(text.codePointAt(at) ?? 0))
+
 /**
  * Where the character that ends at UTF-16 offset `at` of `text` starts: a
- * surrogate pair taken whole, and the base under any marks after it, so a
+ * surrogate pair taken whole, and the base under what `joins` it, the
+ * combining marks unless a clip's set is given (`JOINS_IN_CLIP`), so a
  * kanji's variation selector is never taken for a character of its own.
  */
-export function characterStart(text: string, at: number): number {
+export function characterStart(
+  text: string,
+  at: number,
+  joins = markAt,
+): number {
   let from = at
   while (from > 0) {
     const low = text.charCodeAt(from - 1)
     const high = text.charCodeAt(from - 2)
     from -=
       low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff ? 2 : 1
-    if (!markAt(text, from)) break
+    if (!joins(text, from)) break
   }
   return from
 }
 
-/** Where the character that starts at UTF-16 offset `at` of `text` ends, its pair and marks taken with it (`characterStart`). */
-export function characterEnd(text: string, at: number): number {
+/** Where the character that starts at UTF-16 offset `at` of `text` ends, its pair and what `joins` it taken with it (`characterStart`). */
+export function characterEnd(text: string, at: number, joins = markAt): number {
   let to = at
   do {
     to += (text.codePointAt(to) ?? 0) > 0xffff ? 2 : 1
-  } while (to < text.length && markAt(text, to))
+  } while (to < text.length && joins(text, to))
   return to
 }
 
-/** Where to cut `text` at UTF-16 offset `at` or before so as to part no character: `at`, or the start of the character it falls in. */
+/** Where to cut `text` at UTF-16 offset `at` or before so as to part no character, as a clip keeps one (`JOINS_IN_CLIP`): `at`, or the start of the character it falls in. */
 export function characterCut(text: string, at: number): number {
-  const last = characterStart(text, at)
-  return characterEnd(text, last) > at ? last : at
+  const last = characterStart(text, at, joinsInClip)
+  return characterEnd(text, last, joinsInClip) > at ? last : at
+}
+
+/** Where to cut `text` at UTF-16 offset `at` or after so as to part no character (`characterCut`): `at`, or the end of the character it falls in. */
+export function characterCutAfter(text: string, at: number): number {
+  const near = characterCut(text, at)
+  return near < at ? characterEnd(text, near, joinsInClip) : at
 }
 
 const isVertical = (style: CSSStyleDeclaration) =>
