@@ -4,18 +4,38 @@ import type { ReaderModule } from '../module'
 /**
  * How a book is laid out, kept as the page reader's `layout` is: one edition,
  * two compared, or one interlinear, either scrolled or turned page by page;
+ * paged, one page at a time or two side by side as an open book shows them;
  * and whether an interlinear translation waits for a tap, to test oneself.
+ * The settings panel labels a field from its key, so `twoPages` reads as
+ * "two pages", the top bar's name for its switch.
  */
 export interface BookLayoutPrefs {
   mode: BookLayout
   paged: boolean
+  twoPages: boolean
   hideTranslation: boolean
 }
+
+/** f, for facing pages. */
+export const TWO_PAGES_KEY = 'f'
+export const TWO_PAGES_INTENT = 'book-layout:two-pages'
 
 export const bookLayoutModule: ReaderModule<BookLayoutPrefs> = {
   id: 'book-layout',
   label: 'Layout',
-  defaults: { mode: 'scroll', paged: false, hideTranslation: false },
+  defaults: {
+    mode: 'scroll',
+    paged: false,
+    twoPages: false,
+    hideTranslation: false,
+  },
+  keys: [
+    {
+      key: TWO_PAGES_KEY,
+      intent: TWO_PAGES_INTENT,
+      label: 'two pages side by side, while page turning is on',
+    },
+  ],
   options: { mode: [...BOOK_LAYOUTS] },
   optionWords: { mode: BOOK_LAYOUT_WORDS },
 }

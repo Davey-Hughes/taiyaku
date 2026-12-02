@@ -34906,3 +34906,173 @@ O34, in haiyaku's repository. `taiyaku-library` requires it, and
 - **All of `taiyaku-library`** passed under both versions: 1948 passed and
   6 ignored under 0.2.1, as on `main`, and the same under 0.2.2 with the
   test's new marks.
+
+## Two pages: O643 to O646 (2026-11-28)
+
+Spec `docs/superpowers/specs/2026-11-28-book-two-pages-design.md`, plan
+`docs/superpowers/plans/2026-11-28-book-two-pages.md`. The probes ran on
+2026-11-28 under the Playwright in `web/node_modules`, 1.62.1, whose WebKit
+is revision 2336 (WebKit 26.5) and whose Chromium is revision 1234
+(151.0.7922.34); its Firefox, which the two-page tests also run in, is
+revision 1538 (Firefox 153.0). The two probe pages kept,
+`evidence/vprobe/b9_webkit_axis_onepage.html` and `b7_wrap_paged.html`,
+and the build's logs are under `.superpowers/sdd/2026-11-28-book-two-pages/`,
+which is not committed. The plan's "What this plan settles" records each
+probe reading below; where a figure has no kept probe, it says so.
+
+### What the layout rests on
+
+- **WebKit cannot lay a vertical spread out in a box two pages wide.** With
+  `-webkit-column-axis: horizontal` on a `vertical-rl` box two pages wide,
+  each column took the box's whole width as its block length, and 98 text
+  boxes crossed a page edge (WebKit 2336; the plan's settled point 1, whose
+  wide-box probe is not kept). `b9` holds a box one page wide inside a clip
+  two pages wide. The same box with no wrapper, `#c` given `width: 560px;
+  padding-left: 600px; overflow: hidden` and `#w`'s rule dropped, cut no
+  line over 39 pages, showed text in both halves and scrolled to
+  `scrollLeft` −2400 exactly. So WebKit's path keeps `.book-text`'s content
+  box one page wide and draws the second page in its left padding. Chromium's
+  path is `b7`'s, clean in Chromium 1234: the box two pages wide,
+  `column-count: 1`, `column-wrap: wrap`, `column-height` one page and
+  `row-gap` the gutter.
+- **WebKit leaves a multicol box's end padding out of what it scrolls.** With
+  nothing after the last page, WebKit's last spread landed short by the end
+  padding even with an even page count: 24 px in the probe (WebKit 2336; the
+  plan's settled point 2), and 32 px, `--space-6`, in the reader. With the
+  end's `::after` taken out, Task 3's end test failed in WebKit on every
+  count, "the last spread: scrolled 2328, a spread 1180: expected 32 to be
+  less than 1" (`logs/t3-defect-after-t4.log`), and Task 5's vertical one
+  the same at `scrollLeft` −2328 (`logs/t5-defect-D4.log`). Chromium and
+  Firefox failed there only where the pages and a cover's blank came to an
+  odd count, the last turn showing a page again. One-page reading meets the same shortfall in WebKit (O646, below).
+- **One spacer, always there, lands every end.** A trailing `::after` with
+  `break-before: column` and a block size of one and a half pages made the
+  last spread land exactly in all sixteen cases the probe tried: 5 and 6
+  one-page blocks, with and without a cover, in each of the three paths,
+  the horizontal one in both engines (the plan's settled point 2; the
+  scratch page that ran them is not kept). A cover takes a leading
+  `::before` one page long with `break-after: column`. So no page count's
+  parity is measured, and a turn clamps at the last spread that holds a real
+  page, counted again at each turn.
+- **`column-height` takes no percentage in Chromium.** `CSS.supports('column-height',
+  '50%')` was false in Chromium 1234 (the plan's settled point 3), so the
+  vertical paths size a page from the reading area, `.book-area` being an
+  inline-size container while it holds a vertical spread.
+- **`cqi` on vertical text is its vertical axis.** On a `vertical-rl`
+  element `cqi` runs along its inline axis, which is vertical, where
+  `.book-area` is no container, so it fell back to the viewport's height and
+  a 552 px page came out at 352 (the plan's settled point 3; that probe is
+  not kept). `book.css` uses `cqw`. In the reader, with `cqi` put back in
+  Chromium's `column-height`, the vertical every-line test failed in Chromium
+  1234 at all three sizes, with 160, 293 and 122 lines or readings astray
+  (`logs/t5-defect-D1b.log`).
+
+### What the build and its reviews found
+
+- **The chapter count's clamp reaches one page.** `pagesOf` counts a
+  chapter from `max(page, first)`, so a chapter opening on a spread's second
+  page reads from that page and not as "pages 0–1 of K" (Task 4's fix
+  round). The clamp applies to one page too. By reading (the whole-branch
+  review), no one-page path has a page before its chapter's first: `onScroll`
+  passes the top block, whose chapter opens at or before the page, and a
+  placing shows the page holding the place's own character or figure. So
+  one-page numbers are as they were; were a page ever before its chapter's
+  first, it would read "page 1 of K" where it read "page 0 of K". Not
+  measured.
+- **A verse number on the second page against the spine (O645).** Task 3's
+  build measured once, at 18 px: "120" on the second page reached 31.2 px
+  into the 32 px half gutter in WebKit and 29.0 px in Chromium, 0.8 and 3.0
+  px short of the spine (Task 3's report; Firefox not measured). Every term of the number's reach is em-based, and the half
+  gutter is `max(var(--space-6), 1em)`, so the Task 3 review derived the
+  rest from that one measurement, unmeasured: one size step up, 20 px, a
+  three-digit number crosses in both engines; a two-digit one crosses from
+  about 24 px. The crossing lands in
+  the first page's right padding, itself a half gutter and wider than the
+  crossing at every size up to 40 px, so it never meets the first page's
+  text (derived). The spread test proves only "10" at 18 px.
+- **Look-up on WebKit's left page.** In WebKit's path the left page is drawn
+  in `.book-text`'s padding, outside its content box, and no automated tap
+  reaches it, since `bookTaps.browser.test.tsx` runs in Chromium alone. The
+  whole-branch review rebuilt `b9`'s box with no wrapper in WebKit 2336 and
+  asked `caretPositionFromPoint`, which look-up uses, for 40 characters on
+  each page, on spread 0 and on spread 2 (`scrollLeft` −2400): 40 of 40 on
+  each page came back in their own text node at the character's offset,
+  give or take one (`logs/final-review-webkit-hit.mjs.txt`).
+- **Vertical spreads through a rotation, size steps and 40 px text.** The
+  same review's scratch test (`logs/final-review-probe.spread.browser.test.tsx.txt`,
+  run in `logs/final-review-probe.log`: "Tests 26 passed | 7 skipped (33)",
+  Firefox skipping its seven vertical cases) held vertical *Botchan* through
+  landscape, portrait and size steps, each end book after a rotation and a
+  size step, and every spread at 40 px text, where the side padding is
+  `1em`, in Chromium and WebKit, and its horizontal cases in Firefox too.
+  The final fix wave made these cases tests in the two spread files.
+- **Firefox keeps one vertical page (O644).** Firefox 153 has neither
+  `-webkit-column-axis` nor `column-wrap` with `column-height`, so
+  `canSpreadVertically()` is false there: the vertical spread tests skip
+  themselves by it, and the test of one vertical page runs there unstubbed.
+- **Today's one-page vertical tests in WebKit (O646).** Task 1 emptied the
+  WebKit instance's `include` as a watched defect, and Vitest fell back to
+  the project's `include`, so `bookVertical.browser.test.tsx` ran in WebKit,
+  where 6 of its 16 cases failed. Run again through a scratch config
+  (`scratch/vitest.webkit-vertical.config.ts`, not committed;
+  `logs/t7-o646-webkit-vertical.log`), the same six failed. A copy of the
+  file with each failing value logged and then judged another way
+  (`logs/t7-o646-probe.browser.test.tsx.txt`; `logs/t7-o646-webkit-probe.log`,
+  `-2.log` and `-3.log`; `logs/t7-o646-chromium-control.log`) sorts them:
+  - Four come from how the test measures an upright number. `across` reads
+    each digit's place from a one-character `Range`, and WebKit reports a
+    run under `text-combine-upright: all` as one box, the whole run's, at
+    its first character and an all-zero box at its second. The failure
+    screenshots show "12", "20" and the bold "12" drawn upright, side by
+    side. Judged by the run's own box, one em along the line (18 px tall and
+    24 wide at 18 px text), all four pass, every other assertion in them
+    included.
+  - One comes from how the test reads a selection back. WebKit's
+    `Selection.toString()` gives U+FFFC for the upright "7", where the test
+    expects "7"; the reader's own count, `selectionIn`'s range, is
+    `{ start: 6, end: 13 }` as the test expects, and nothing in `web/src`
+    reads `Selection.toString()`. What Safari's own copy puts on the
+    clipboard there was not checked.
+  - One is WebKit's. In the file's 400 by 300 box with the app's stylesheet,
+    paged vertical text scrolls 5968 px, 32 px (the padding) short of 20
+    pages of 300, and at the end the last page's first line starts 64 px
+    below the box's top, against a 32 px padding. Horizontal paged text
+    in the same box does the same: 5968 px, 32 short of 15 pages of 400, the
+    last page's first line 64 px from the left. Chromium, as a control,
+    lands both whole, 6000 and 4800 px with the first line at 32. No line
+    is cut; the last page sits one padding toward the end. It is the end
+    padding that two pages' `::after` covers on a spread. Opened as O646;
+    not checked in the reader itself in WebKit, nor on a device.
+- **A switch to two pages opened a vertical book a spread late in WebKit.**
+  A WebKit smoke of the built app found it before the owner's iPad check,
+  and hand-check fix 1 fixed it (`hand-fix-1-report.md`). After a switch
+  from one page to two, WebKit kept sizing the vertical spread's cover page
+  and end room, the text's `::before` and `::after`, by their pre-switch
+  `100cqb`: the one-page text's content width, 1116 px at 1180 by 820,
+  where a page is 526 px. So *Botchan* switched to two pages on its cover
+  opened with the cover on the second spread's left page,
+  read as "pages 2–3 of 33", and its count ran two pages high until
+  something restyled the text; opened straight on two pages it read "page 1
+  of 31". WebKit's vertical path now sets `--page-block: 100%` on those two
+  pseudo-elements, a percentage their block sizes take in layout, of the
+  content box. The harness's cover test had missed it: it opened straight on
+  two pages, and checked that the cover was inside the left page of
+  whatever spread showed, not that the first spread held it. The vertical
+  cover tests now run both opened on two pages and switched on from the
+  cover, and a test reads the count right after a switch against the same
+  book opened straight on two pages; against the CSS before the fix it
+  failed in 4 of 4 runs in WebKit (`logs/hand-fix-1-r1-red-count-old-css-1.log`
+  to `-4.log`).
+- **The owner's iPad check, 2026-11-29.** On the build of the fix above,
+  the owner checked both directions, the cover, the end, two
+  pages turned on and off mid-book and a rotation, and reported nothing
+  wrong.
+- **The owner's pinch check, 2026-11-30.** A trackpad pinch on the desktop,
+  in Firefox on Linux and in Safari on a MacBook, changed the text size as
+  the reader's size step does: "it zooms the text", which the owner confirmed
+  was the size step. A touch pinch in iPad Safari zoomed the page only,
+  Safari's own zoom (spec §6.10): the text was not laid out again, and the
+  pages were the same after pinching back out ("it doesn't zoom the text it
+  just zooms the page, which is ok"; the owner confirmed the same pages). At
+  the same check the owner proposed buttons for larger and smaller text in
+  the reader's bars, for a touch device: opened as O677.

@@ -274,6 +274,33 @@ describe('Settings', () => {
     ])
   })
 
+  it("draws two pages in the book's Layout section, unchecked by default", () => {
+    const host = mount(
+      <Settings
+        visible
+        modules={[bookLayoutModule] as ReaderModule<unknown>[]}
+        prefs={{}}
+        onChange={vi.fn()}
+        onReset={vi.fn()}
+        onClose={vi.fn()}
+        onAccount={vi.fn()}
+      />,
+    )
+    const section = host.querySelector('section')
+    expect(section?.querySelector('h3')?.textContent).toBe('Layout')
+    expect(
+      [
+        ...(section?.querySelectorAll<HTMLInputElement>(
+          'input[type="checkbox"]',
+        ) ?? []),
+      ].map((box) => [box.closest('label')?.textContent, box.checked]),
+    ).toEqual([
+      ['paged', false],
+      ['two pages', false],
+      ['hide translation', false],
+    ])
+  })
+
   it('seeds every control from prefs when a slice already exists, not from defaults', () => {
     const host = mount(
       <Settings

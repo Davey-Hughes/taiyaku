@@ -1806,12 +1806,205 @@ describe('BookReader', () => {
     expect(switched().getAttribute('aria-pressed')).toBe('true')
     expect(page()).toBe(1)
     expect(localStorage.getItem('taiyaku.prefs.book-layout')).toBe(
-      JSON.stringify({ mode: 'scroll', paged: true, hideTranslation: false }),
+      JSON.stringify({
+        mode: 'scroll',
+        paged: true,
+        twoPages: false,
+        hideTranslation: false,
+      }),
     )
     act(() => switched().click())
     expect(
       host.querySelector<HTMLElement>('.book-text')?.dataset.paged,
     ).toBeUndefined()
+  })
+
+  describe('two pages', () => {
+    /** The stored layout slice. */
+    const savedLayout = () =>
+      JSON.parse(localStorage.getItem('taiyaku.prefs.book-layout') ?? '{}')
+    const spreadIn = (host: HTMLElement) =>
+      host.querySelector<HTMLElement>('.book-text')?.dataset.spread
+
+    it('draws Two pages beside Page turning while paged, and turns two pages on and off from it', async () => {
+      paged()
+      paging([0, 0, 1, 1, 2, 2])
+      const { host } = await opened()
+      touch(host, { x: 300 })
+      const switches = () =>
+        [...host.querySelectorAll('[aria-label="Layout"] button')]
+          .slice(-2)
+          .map((b) => [b.textContent, b.getAttribute('aria-pressed')])
+      expect(switches()).toEqual([
+        ['Page turning', 'true'],
+        ['Two pages', 'false'],
+      ])
+      expect(spreadIn(host)).toBeUndefined()
+      act(() => layoutButton(host, 'Two pages').click())
+      expect(savedLayout()).toEqual({
+        mode: 'scroll',
+        paged: true,
+        twoPages: true,
+        hideTranslation: false,
+      })
+      expect(spreadIn(host)).toBe('true')
+      expect(switches()).toEqual([
+        ['Page turning', 'true'],
+        ['Two pages', 'true'],
+      ])
+      act(() => layoutButton(host, 'Two pages').click())
+      expect(savedLayout()).toEqual({
+        mode: 'scroll',
+        paged: true,
+        twoPages: false,
+        hideTranslation: false,
+      })
+      expect(spreadIn(host)).toBeUndefined()
+    })
+
+    it('sets no two pages scrolled, compared, or vertical where neither engine setting exists, and sets it vertical where one does', async () => {
+      // jsdom has no `scrollTo`, which placing a paged text calls, and no
+      // `CSS.supports`, which says which engine setting a browser has.
+      Element.prototype.scrollTo = vi.fn()
+      const supports = vi.fn((_property: string, _value: string) => false)
+      vi.stubGlobal('CSS', { supports })
+      const japanese = twoEditions(japaneseMarks)
+      /** The reader opened on `edition` of `sent` with two pages on and `layout` and `typeset` as its prefs: its text's `data-spread`, and the two-page switch's hover text, or null where none is drawn. */
+      const spreadWith = async (
+        layout: object,
+        typeset: object = {},
+        edition = 'en',
+        sent: unknown = book,
+      ) => {
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify({ ...layout, twoPages: true }),
+        )
+        localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
+        const { host } = await opened({ edition, slot: 0 }, sent)
+        press('Tab')
+        const button = [
+          ...host.querySelectorAll('[aria-label="Layout"] button'),
+        ].find((b) => b.textContent === 'Two pages')
+        return [spreadIn(host), button?.getAttribute('title') ?? null]
+      }
+      const vertical = () =>
+        spreadWith({ paged: true }, { vertical: true }, 'ja', japanese)
+      expect(await spreadWith({ paged: false })).toEqual([undefined, null])
+      expect(await spreadWith({ paged: true, mode: 'compare' })).toEqual([
+        undefined,
+        'Two pages: on, not while editions are compared (f)',
+      ])
+      expect(await vertical()).toEqual([
+        undefined,
+        'Two pages: on, not for vertical text in this browser (f)',
+      ])
+      // Chromium's setting needs both properties: wrapped columns of no
+      // set height are not pages.
+      supports.mockImplementation((property) => property === 'column-wrap')
+      expect(await vertical()).toEqual([
+        undefined,
+        'Two pages: on, not for vertical text in this browser (f)',
+      ])
+      supports.mockImplementation(
+        (property, value) =>
+          property === '-webkit-column-axis' && value === 'horizontal',
+      )
+      expect(await vertical()).toEqual(['true', 'Two pages: on (f)'])
+      supports.mockImplementation(
+        (property, value) =>
+          (property === 'column-wrap' && value === 'wrap') ||
+          (property === 'column-height' && value === '1px'),
+      )
+      expect(await vertical()).toEqual(['true', 'Two pages: on (f)'])
+    })
+
+    it('turns two pages on and off with f while paged, and leaves it with f while scrolled', async () => {
+      paged()
+      paging([0, 0, 1, 1, 2, 2])
+      const { host } = await opened({ edition: 'en', slot: 3 })
+      vi.mocked(Element.prototype.scrollTo).mockClear()
+      press('f')
+      expect(savedLayout().twoPages).toBe(true)
+      expect(spreadIn(host)).toBe('true')
+      // The key sets no place of its own, so the layout's switch puts the
+      // reader back on the page its anchor is on.
+      expect(Element.prototype.scrollTo).toHaveBeenCalledWith({ left: 600 })
+      press('f')
+      expect(savedLayout().twoPages).toBe(false)
+      expect(spreadIn(host)).toBeUndefined()
+      press('Tab')
+      act(() => layoutButton(host, 'Page turning').click())
+      press('f')
+      expect(savedLayout()).toEqual({
+        mode: 'scroll',
+        paged: false,
+        twoPages: false,
+        hideTranslation: false,
+      })
+    })
+
+    it('marks a cover only where the edition opens on a page image', async () => {
+      // jsdom has no `scrollTo`, which opening the book at its cover calls.
+      Element.prototype.scrollTo = vi.fn()
+      /** `covered` with only its title graphic, an image that is no page of its own, before block 0. */
+      const titled = {
+        ...covered,
+        editions: {
+          ...covered.editions,
+          en: {
+            ...covered.editions.en,
+            figures: [{ before: 0, image: 4, alt: 'the title' }],
+          },
+        },
+      }
+      /**
+       * `covered` with its title graphic before its cover, both before block
+       * 0: its first figure there is no page image, so it opens on no cover.
+       */
+      const titleFirst = {
+        ...covered,
+        editions: {
+          ...covered.editions,
+          en: {
+            ...covered.editions.en,
+            figures: [
+              { before: 0, image: 4, alt: 'the title' },
+              { before: 0, image: 3, alt: 'the cover', page: true },
+            ],
+          },
+        },
+      }
+      const coverOf = async (sent: unknown, twoPages = true) => {
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify({ paged: true, twoPages }),
+        )
+        const { host } = await opened(undefined, sent)
+        return host.querySelector<HTMLElement>('.book-text')?.dataset.cover
+      }
+      expect([
+        await coverOf(covered),
+        await coverOf(titled),
+        await coverOf(titleFirst),
+        await coverOf(plated(true)),
+        await coverOf(covered, false),
+      ]).toEqual(['true', undefined, undefined, undefined, undefined])
+    })
+
+    it("lists f in the book's help under Layout", async () => {
+      const { host } = await opened()
+      press('?')
+      const layout = [
+        ...host.querySelectorAll('[aria-label="Keyboard help"] section'),
+      ].find((section) => section.querySelector('h3')?.textContent === 'Layout')
+      expect(
+        [...(layout?.querySelectorAll('dl > div') ?? [])].map((row) => [
+          row.querySelector('kbd')?.textContent,
+          row.querySelector('dd')?.textContent,
+        ]),
+      ).toEqual([['f', 'two pages side by side, while page turning is on']])
+    })
   })
 
   it('pages two editions compared, a page turning both', async () => {

@@ -53,6 +53,21 @@ const followsInPlace = (event: MouseEvent) =>
   event.button === 0 &&
   !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
 
+/**
+ * The two-page switch's name, kept pressed or not as `PAGED_WORDS` is; the
+ * hover text adds on or off, why it does nothing where it does nothing, and
+ * its key.
+ */
+const TWO_PAGES_WORDS = 'Two pages'
+
+/** An open book: the two-page switch. */
+const TWO_PAGES_ICON = (
+  <>
+    <path d="M12 6.5C9.8 5.2 6.8 4.8 3.5 5.2v13c3.3-.4 6.3 0 8.5 1.3 2.2-1.3 5.2-1.7 8.5-1.3v-13c-3.3-.4-6.3 0-8.5 1.3z" />
+    <path d="M12 6.5v13" />
+  </>
+)
+
 /** A page and the way it turns: the book reader's paged switch. */
 const PAGED_ICON = (
   <>
@@ -110,6 +125,16 @@ export interface TopBarProps<L extends AnyLayout = Mode> {
   /** Whether the text is turned page by page, and its switch, drawn in the layout group, or alone in it. */
   paged?: boolean
   onPaged?: () => void
+  /**
+   * Whether a paged text shows two pages side by side, and its switch, drawn
+   * after the paged switch while paged; why it does nothing now, where it
+   * does nothing, and its key, where it is given one, both said in its hover
+   * text.
+   */
+  twoPages?: boolean
+  onTwoPages?: () => void
+  twoPagesIdle?: string
+  twoPagesKey?: string
   /** Whether the settings panel is open, which ⚙ toggles. */
   settingsOpen: boolean
   onSettings: () => void
@@ -142,6 +167,10 @@ export function TopBar<L extends AnyLayout = Mode>({
   onMode,
   paged,
   onPaged,
+  twoPages,
+  onTwoPages,
+  twoPagesIdle,
+  twoPagesKey,
   settingsOpen,
   onSettings,
   onLeave,
@@ -218,6 +247,21 @@ export function TopBar<L extends AnyLayout = Mode>({
                 {PAGED_ICON}
               </svg>
               <span className="visually-hidden">{PAGED_WORDS}</span>
+            </button>
+          )}
+          {paged && onTwoPages && (
+            <button
+              type="button"
+              aria-pressed={twoPages}
+              title={`${TWO_PAGES_WORDS}: ${twoPages ? 'on' : 'off'}${
+                twoPagesIdle ? `, ${twoPagesIdle}` : ''
+              }${twoPagesKey ? ` (${twoPagesKey})` : ''}`}
+              onClick={onTwoPages}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                {TWO_PAGES_ICON}
+              </svg>
+              <span className="visually-hidden">{TWO_PAGES_WORDS}</span>
             </button>
           )}
         </div>
