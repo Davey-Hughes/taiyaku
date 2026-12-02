@@ -221,10 +221,8 @@ const libraryDetail = (): WorkDetail => ({
 
 /**
  * A storage double like the one `prefs.test.ts` imports from
- * `support/storage.ts`, for the same reason it uses one: the bare
- * `localStorage` `prefs.ts` reads is `globalThis`'s, and under this Node that
- * is not jsdom's — it is Node's own, which is `undefined` unless the process
- * was started with `--localstorage-file`.
+ * `support/storage.ts`, so a case reads back from a store of its own what
+ * `prefs.ts` wrote.
  */
 function fakeStorage(): Storage {
   const map = new Map<string, string>()

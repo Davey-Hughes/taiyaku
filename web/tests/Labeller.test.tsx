@@ -113,9 +113,7 @@ function pressWith(
 }
 
 // The labeller remembers its edition, page and box defaults through
-// `prefs.ts`, and this environment has no `localStorage` of its own — the
-// `jsdom` project leaves it `undefined`, which `prefs.ts` swallows by design.
-// Without a stub these tests would pass while persisting nothing.
+// `prefs.ts`, so these tests read back what it wrote to a store of their own.
 //
 // A fresh one per test, because the labeller writes on every page change: one
 // shared store would leave each test restoring whatever the last one was
