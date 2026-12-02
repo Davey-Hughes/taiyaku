@@ -1,11 +1,10 @@
 /**
  * An in-memory `Storage`, for tests that touch preferences.
  *
- * Neither test environment provides a real one: the `node` project has no DOM
- * at all, and the `jsdom` project — despite the name — leaves `localStorage`
- * `undefined`, which is easy to miss because `prefs.ts` swallows the failure by
- * design. A component that saved and restored through it would pass its
- * tests while persisting nothing unless something asserted the value came back.
+ * The `node` project has no DOM and no working store: Node's own
+ * `localStorage` reads `undefined` there. The `jsdom` project has jsdom's
+ * (`jsdom-storage.ts`), emptied after each test; a test stubs this one in
+ * to hold its own copy or to read what was written to it.
  *
  * Stubbed with `vi.stubGlobal('localStorage', fakeStorage())` and cleared with
  * `vi.unstubAllGlobals()`, which is the shape `prefs.test.ts` uses for its own

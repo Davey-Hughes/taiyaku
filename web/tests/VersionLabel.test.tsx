@@ -86,7 +86,8 @@ function linkIn(host: HTMLElement): HTMLAnchorElement {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  // The shell persists the browse preferences, and jsdom has no storage.
+  // The shell persists the browse preferences, each test to a fresh store,
+  // so none starts from what another saved.
   vi.stubGlobal('localStorage', fakeStorage())
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({

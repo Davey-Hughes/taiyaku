@@ -175,6 +175,10 @@ async function settleWith(
           <MemoryRouter initialEntries={[at]}>
             <Routes>
               <Route path="/series/:id" element={<Series />} />
+              <Route
+                path="/read/gotoubun-v01"
+                element={<p data-testid="reader">gotoubun-v01</p>}
+              />
             </Routes>
           </MemoryRouter>
         </GateContext.Provider>
@@ -1839,12 +1843,11 @@ describe('Series, the alignment panel', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    // No route past `/series/:id` is registered in this harness, so a real
-    // navigation leaves nothing here to render. If a hover or focus
-    // handler had swallowed the click — `stopPropagation` ahead of
-    // react-router's own listener, or a `preventDefault` added here — the
-    // series page would still be showing.
+    // If a hover or focus handler had swallowed the click —
+    // `stopPropagation` ahead of react-router's own listener, or a
+    // `preventDefault` added here — the series page would still be showing.
     expect(host.querySelector('h1')).toBeNull()
+    expect(host.querySelector('[data-testid="reader"]')).not.toBeNull()
   })
 
   it('says so when the detail cannot be read', async () => {

@@ -107,8 +107,13 @@ export default defineConfig({
           environment: 'jsdom',
           // The same flag the `browser` project sets. Without it React says
           // nothing about a state update made outside `act`, so a test making
-          // one passes in silence — see `browser-setup.ts`'s own doc.
-          setupFiles: ['./tests/support/browser-setup.ts'],
+          // one passes in silence — see `browser-setup.ts`'s own doc. The
+          // second gives jsdom's `localStorage` in place of Node's, which reads
+          // `undefined` here.
+          setupFiles: [
+            './tests/support/browser-setup.ts',
+            './tests/support/jsdom-storage.ts',
+          ],
           include: ['tests/**/*.test.tsx'],
           exclude: ['tests/**/*.browser.test.tsx'],
         },
