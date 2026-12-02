@@ -9,15 +9,33 @@ import {
   vi,
 } from 'vitest'
 import { cdp, page, userEvent } from 'vitest/browser'
+import type { Block, Book, Link } from '../src/book'
 import { BookReader } from '../src/BookReader'
 import { topOf } from '../src/bookPages'
 import '../src/index.css'
 import { paintedBox } from '../src/notes'
 import { CLICK_WAIT_MS } from '../src/tapClick'
+import { botchan } from './support/botchan'
 import { mount } from './support/mount'
 import { mouse, pen } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
 import { ringOf } from './support/ring'
+import {
+  expectSpread,
+  LANDSCAPE,
+  opened as openedAt,
+  pagesRead,
+  pressed,
+  SPREAD,
+} from './support/spreadReader'
+import {
+  inside,
+  meets,
+  pageBoxes,
+  type Spot,
+  showing,
+  wordsIn,
+} from './support/spreads'
 import { tapAt } from './support/touch'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
@@ -1616,6 +1634,306 @@ describe('a tap or click on a paged book at a wide window', () => {
     await waited()
     expect(contents()).not.toBeNull()
     expect(pageOf(text)).toBe(1)
+  })
+})
+
+/**
+ * *Botchan*'s paragraphs, a sentence each and without their readings, and an
+ * English edition aligned to them paragraph by paragraph, paragraph N's
+ * `Paragraph N.`, for a double tap to peek at and for compared columns.
+ */
+function botchanInEnglish(): Book {
+  const book = botchan()
+  const paragraphs = book.editions.ja.blocks
+    .filter((block) => !block.heading)
+    .map(
+      ({ text }): Block => ({
+        text,
+        heading: false,
+        sentences: [[0, text.length]],
+      }),
+    )
+  const english = paragraphs.map((_, i): Block => {
+    const text = `Paragraph ${i}.`
+    return { text, heading: false, sentences: [[0, text.length]] }
+  })
+  const rows = paragraphs.map((_, i): Link => [i, i + 1, i, i + 1])
+  return {
+    ...book,
+    editions: {
+      ja: { ...book.editions.ja, blocks: paragraphs },
+      en: { label: 'English', language: 'en', blocks: english },
+    },
+    alignments: [{ to: 'en', links: rows, sentences: rows, pins: [] }],
+  }
+}
+
+/**
+ * Two pages side by side take a tap as one page does (spec 2026-11-28
+ * §6.9): by the reading area's thirds (O598), not by the spread's own box
+ * nor by each page's, so the middle third covers the spine and a band of
+ * each page beside it, and it alone shows the bars, looks a word up and
+ * peeks. An outer third turns a spread at once (O579), the left one forward
+ * where the text is vertical, as a printed book's pages are turned. Compared,
+ * no spread is set, and a tap on an outer third waits as it does on one page
+ * (O591).
+ */
+describe('a finger’s tap on two pages side by side', () => {
+  afterAll(() => vi.unstubAllGlobals())
+
+  /**
+   * The reader on `botchanInEnglish` at an iPad's landscape window, laid out
+   * by `layout` and set by `typeset`, with the look-up mode on where
+   * `lookUp` asks; its text, the reader around it and the reading area's
+   * box, measured with no panel docked. The window and the prefs are put
+   * back after the test.
+   */
+  async function landscape(layout: object, typeset: object, lookUp = false) {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(async () => {
+      for (const id of ['book-layout', 'book-text', 'lookup']) {
+        localStorage.removeItem(`taiyaku.prefs.${id}`)
+      }
+      await page.viewport(...was)
+    })
+    localStorage.setItem('taiyaku.prefs.lookup', JSON.stringify({ on: lookUp }))
+    const text = await openedAt(LANDSCAPE, botchanInEnglish(), layout, typeset)
+    // A dictionary that takes each character asked from for a word of its
+    // own, so a look-up names that word and lights it.
+    const served = fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) =>
+        url.startsWith('/api/dictionary/ja/at/')
+          ? Promise.resolve(Response.json({ length: 1, entries: [] }))
+          : served(url, init),
+      ),
+    )
+    return {
+      text,
+      reader: text.closest('.book-reader') as HTMLElement,
+      area: (text.closest('.book-area') as Element).getBoundingClientRect(),
+    }
+  }
+
+  /**
+   * The screen shown, from 0: a spread, or compared, a page. Vertical text
+   * scrolls leftward, its `scrollLeft` running from 0 negative.
+   */
+  const screenOf = (text: HTMLElement) =>
+    Math.round(Math.abs(text.scrollLeft) / text.clientWidth)
+
+  /** The screen shown as each `pointerup` has bubbled past the reader. */
+  const screensAtUp = (text: HTMLElement) => {
+    const at: number[] = []
+    const heard = () => at.push(screenOf(text))
+    window.addEventListener('pointerup', heard)
+    onTestFinished(() => window.removeEventListener('pointerup', heard))
+    return at
+  }
+
+  /** By default past a tap's wait, and past the time a second tap would be the second of a double. */
+  const waited = (ms = 350) =>
+    act(() => new Promise((done) => setTimeout(done, ms)))
+
+  const barsUp = (reader: HTMLElement) =>
+    reader.querySelector('.reader-top-bar') !== null
+
+  const lookUpTitle = () =>
+    document.querySelector(
+      '[role="dialog"][aria-label="Look up"] .reader-panel-title',
+    )?.textContent
+
+  /** Each look-up asked from a tapped character, decoded. */
+  const lookUpsAsked = () =>
+    vi
+      .mocked(fetch)
+      .mock.calls.map(([url]) => decodeURIComponent(String(url)))
+      .filter((url) => url.startsWith('/api/dictionary/ja/at/'))
+
+  /**
+   * The character of a block's words on the second page of the spread
+   * showing that lies nearest the spine, in the middle half of the page's
+   * height, clear of the bars, and that a look-up starts a word from: where
+   * it is in its block, the character, and the middle of its box.
+   */
+  function besideTheSpine(text: HTMLElement) {
+    const { second, spine } = pageBoxes(text)
+    const middle = new DOMRect(
+      second.left,
+      second.top + second.height / 4,
+      second.width,
+      second.height / 2,
+    )
+    const range = document.createRange()
+    let nearest:
+      | { spot: Spot; character: string; x: number; y: number }
+      | undefined
+    for (const words of text.querySelectorAll('[data-block] > [data-text]')) {
+      const block = words.parentElement?.getAttribute('data-block') ?? ''
+      let at = 0
+      for (const node of wordsIn(text, block)) {
+        range.selectNodeContents(node)
+        if ([...range.getClientRects()].some((rect) => meets(rect, middle))) {
+          for (let i = 0; i < node.length; i++) {
+            range.setStart(node, i)
+            range.setEnd(node, i + 1)
+            const box = range.getClientRects()[0]
+            const character = node.data[i]
+            if (
+              !box ||
+              !inside(box, middle) ||
+              !/^[\p{Alphabetic}\p{N}]/u.test(character)
+            ) {
+              continue
+            }
+            const x = box.left + box.width / 2
+            if (!nearest || Math.abs(x - spine) < Math.abs(nearest.x - spine)) {
+              nearest = {
+                spot: { block, at: at + i },
+                character,
+                x,
+                y: box.top + box.height / 2,
+              }
+            }
+          }
+        }
+        at += node.length
+      }
+    }
+    if (!nearest) throw new Error('no character on the second page')
+    return nearest
+  }
+
+  describe.each([
+    { name: 'horizontal', typeset: {}, vertical: false },
+    { name: 'vertical', typeset: { vertical: true }, vertical: true },
+  ])('$name', ({ typeset, vertical }) => {
+    it('on a spread, turns two pages at once from a finger’s tap on either outer third, leftward when vertical, and shows the bars from the middle', async () => {
+      // Small, so the spread is narrower than the area where it is set
+      // horizontally, and the spread's own thirds are not the area's.
+      const { text, reader, area } = await landscape(SPREAD, {
+        ...typeset,
+        textSize: 12,
+      })
+      expect(text.dataset.spread).toBe('true')
+      expect(text.dataset.vertical).toBe(vertical ? 'true' : undefined)
+      const third = area.width / 3
+      const { first, second } = pageBoxes(text)
+      const y = first.top + first.height / 2
+      const left = area.left + third / 2
+      const right = area.right - third / 2
+      const [on, back] = vertical ? [left, right] : [right, left]
+      const ups = screensAtUp(text)
+      await tapAt(on, y)
+      await tapAt(on, y)
+      await tapAt(back, y)
+      // THE STATE THIS TEST NAMES: each outer third turned a spread of two
+      // pages by the time its `pointerup` had passed the reader.
+      expect(ups).toEqual([1, 2, 1])
+      expect(barsUp(reader)).toBe(false)
+      // Just inside the area's middle third, either side of the spine, on a
+      // page each.
+      const nearLeft = area.left + third + 10
+      const nearRight = area.right - third - 10
+      const [leftPage, rightPage] = vertical ? [second, first] : [first, second]
+      expect(nearLeft).toBeGreaterThan(leftPage.left)
+      expect(nearLeft).toBeLessThan(leftPage.right)
+      expect(nearRight).toBeGreaterThan(rightPage.left)
+      expect(nearRight).toBeLessThan(rightPage.right)
+      if (!vertical) {
+        // There, in the spread's own outer thirds. A vertical spread fills
+        // the area, so its thirds are the area's.
+        const box = text.getBoundingClientRect()
+        expect(nearLeft).toBeLessThan(box.left + box.width / 3)
+        expect(nearRight).toBeGreaterThan(box.right - box.width / 3)
+      }
+      await tapAt(nearLeft, y)
+      await waited()
+      expect(screenOf(text)).toBe(1)
+      expect(barsUp(reader)).toBe(true)
+      await tapAt(nearRight, y)
+      await waited()
+      expect(screenOf(text)).toBe(1)
+      expect(barsUp(reader)).toBe(false)
+      // The spread turned to holds the third and fourth pages.
+      expect(await pagesRead(text)).toEqual([
+        expect.stringMatching(/^pages 3–4 of \d+$/),
+      ])
+    })
+
+    it('on a spread, looks a word on the second page up from the middle third, and peeks at it on a double tap', async () => {
+      const { text, reader, area } = await landscape(SPREAD, typeset, true)
+      expect(text.dataset.spread).toBe('true')
+      await pressed('PageDown')
+      expect(screenOf(text)).toBe(1)
+      const third = area.width / 3
+      // Inside the area's middle third, and in its own page's third beside
+      // the spine, which that page's own thirds would turn back from.
+      const word = besideTheSpine(text)
+      const { second } = pageBoxes(text)
+      expect(word.x).toBeGreaterThan(area.left + third)
+      expect(word.x).toBeLessThan(area.right - third)
+      if (vertical) {
+        expect(word.x).toBeGreaterThan(second.right - second.width / 3)
+      } else {
+        expect(word.x).toBeLessThan(second.left + second.width / 3)
+      }
+      await tapAt(word.x, word.y)
+      await waited()
+      // THE STATE THIS TEST NAMES: the tap looked the word up.
+      expect(lookUpsAsked()).toHaveLength(1)
+      expect(lookUpTitle()).toBe(word.character)
+      expect(reader.dataset.panel).toBe('lookup')
+      expect(barsUp(reader)).toBe(false)
+      // In sight on a whole spread of the two narrower pages the panel docked
+      // beside them leaves.
+      expect(showing(text, word.spot)).toBe(true)
+      expectSpread(text, screenOf(text), 'the spread the look-up shows')
+      await pressed('Escape')
+      await waited()
+      expect(reader.dataset.panel).toBeUndefined()
+      // Found again, the spread having been laid out afresh beside the panel
+      // and again without it.
+      const again = besideTheSpine(text)
+      expect(again.x).toBeGreaterThan(area.left + third)
+      expect(again.x).toBeLessThan(area.right - third)
+      // Stamped 150 ms apart and sent further apart than any double tap, so
+      // only the stamps make them one, however fast this machine is.
+      const stamp = Date.now() / 1000
+      await tapAt(again.x, again.y, stamp)
+      await waited(700)
+      await tapAt(again.x, again.y, stamp + 0.15)
+      await waited(400)
+      expect(lookUpsAsked()).toHaveLength(2)
+      expect(lookUpTitle()).toBeUndefined()
+      const peek = reader.querySelector('.book-peek')
+      expect(peek?.closest('[data-block]')?.getAttribute('data-block')).toBe(
+        again.spot.block,
+      )
+      expect(peek?.textContent).toBe(`Paragraph ${again.spot.block}.`)
+    })
+
+    it('compared, two pages on, a tap on an outer third waits as before and no spread is set', async () => {
+      const { text, reader, area } = await landscape(
+        { mode: 'compare', paged: true, twoPages: true },
+        typeset,
+      )
+      expect(text.dataset.compared).toBe('true')
+      // THE STATE THIS TEST NAMES: no spread, and compared columns are never
+      // set vertically.
+      expect(text.dataset.spread).toBeUndefined()
+      expect(text.dataset.vertical).toBeUndefined()
+      expect(text.scrollWidth).toBeGreaterThan(2 * text.clientWidth)
+      const box = text.getBoundingClientRect()
+      const ups = screensAtUp(text)
+      await tapAt(area.right - area.width / 6, box.top + box.height / 2)
+      // Not turned at its `pointerup`, but after the wait.
+      expect(ups).toEqual([0])
+      await waited()
+      expect(screenOf(text)).toBe(1)
+      expect(barsUp(reader)).toBe(false)
+    })
   })
 })
 

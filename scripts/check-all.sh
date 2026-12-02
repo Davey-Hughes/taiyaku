@@ -8,9 +8,10 @@
 #   scripts/check-all.sh --corpus-debug  # corpus checks in debug — see "Two profiles" below
 #
 # The `web` job additionally runs a small **browser** test project that CI does
-# not: it needs a downloaded Chromium, which CI's `web` job has no cache for and
+# not: it needs downloaded browsers, which CI's `web` job has no cache for and
 # would fetch on every run. It covers what no Node environment can — real layout
-# and a real image decode — and is named as unmeasured when the browser is absent.
+# and a real image decode — and is named as unmeasured when no Playwright
+# browsers are installed.
 #
 # The point of this file is that the local gate and the CI gate cannot drift: CI's five jobs are
 # reproduced here in the same order with the same flags. When a job changes there, change it here.
@@ -512,7 +513,7 @@ else
     # this reader has shipped in the page area was visual. See
     # `web/tests/PageView.browser.test.tsx`.
     if [ ! -d "${HOME}/.cache/ms-playwright" ]; then
-      note_skip "the browser tests (no Chromium — run \`pnpm -C web exec playwright install chromium\`)"
+      note_skip "the browser tests (no Playwright browsers — run \`pnpm -C web exec playwright install chromium webkit firefox\`)"
     else
       run pnpm -C web run test:browser
     fi

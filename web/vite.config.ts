@@ -31,6 +31,16 @@ const licenceAllow = [licenceFile, `${licenceFile}?raw`]
 // `browser` project's `instances`.
 const SHOWN_SCROLLBARS = 'tests/**/*.scrollbars.browser.test.tsx'
 
+// The two-page tests, run in WebKit and Firefox as well as Chromium (spec
+// 2026-11-28 §8). WebKit is the iPad's engine, and leaves a multicol box's
+// end padding out of what it scrolls, which only a run there sees at a
+// book's end. Firefox is the owner's desktop browser (O135), and has neither
+// of the settings WebKit and Chromium lay a vertical spread out by (spec
+// §6.3), so the run there checks that a vertical book keeps one page
+// (O644). Only Chromium has CDP, so these files never import
+// `tests/support/touch.ts`, whose taps drive it.
+const TWO_PAGES = 'tests/**/*.spread.browser.test.tsx'
+
 // The reader is served from Vite in development and talks to `taiyaku serve`
 // on another port. Proxying rather than enabling CORS on the server: CORS
 // would be a production-facing change made for a development convenience, and
@@ -115,18 +125,19 @@ export default defineConfig({
             // `browser.provider` outright.
             provider: playwright(),
             headless: true,
-            // **Two launches of one Chromium.** Playwright starts headless
-            // Chromium with `--hide-scrollbars`, so a scrollbar there takes
-            // no width, and a layout that a scrollbar's width decides cannot
-            // be seen. The files matching `SHOWN_SCROLLBARS` run only in the
-            // second launch, which leaves that flag out; every other file
-            // runs only in the first. `--project browser` runs both, so
-            // `test:browser` and `scripts/check-all.sh` do. An instance's
-            // `exclude` replaces the project's rather than adding to it, so
-            // Vitest's own defaults are named again.
+            // **Two launches of one Chromium, then WebKit and Firefox**, all
+            // run by `--project browser`, so by `test:browser` and
+            // `scripts/check-all.sh`. Playwright starts headless Chromium with
+            // `--hide-scrollbars`, so a scrollbar there takes no width, and a
+            // layout that a scrollbar's width decides cannot be seen: the
+            // files matching `SHOWN_SCROLLBARS` run only in the second
+            // launch, which leaves that flag out, and every other file in the
+            // first.
             instances: [
               {
                 browser: 'chromium',
+                // An instance's `exclude` replaces the project's rather than
+                // adding to it, so Vitest's own defaults are named again.
                 exclude: [...defaultExclude, SHOWN_SCROLLBARS],
               },
               {
@@ -136,6 +147,18 @@ export default defineConfig({
                 provider: playwright({
                   launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] },
                 }),
+              },
+              // The two-page files alone run in WebKit and Firefox too, for
+              // the reasons `TWO_PAGES`'s comment gives.
+              {
+                browser: 'webkit',
+                name: 'browser (webkit, two pages)',
+                include: [TWO_PAGES],
+              },
+              {
+                browser: 'firefox',
+                name: 'browser (firefox, two pages)',
+                include: [TWO_PAGES],
               },
             ],
           },

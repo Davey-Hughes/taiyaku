@@ -129,6 +129,119 @@
   );
 }
 
+/* Two pages side by side (`data-spread`), each as wide as one page alone,
+ * capped at the reading area, where they narrow together. The gutter is the
+ * column gap, the two side paddings, so a page is exactly half the box and a
+ * spread its whole width (`pitchOf`, `turn` in `bookPages.ts`).
+ * `--page-block` is a page's block size, its height or vertical its width,
+ * which a page image and the empty pages below take; WebKit's vertical path
+ * sets it again on the empty pages, where a container unit goes stale. */
+.book-text[data-paged][data-spread] {
+  --page-block: 100cqb;
+  /* The spine: a shading down the middle of the gutter in the ink's own
+   * colour, so it shows on either ground. Drawn on the box, not the text, so
+   * it stays put as the pages turn, and by longhands, so the paper's
+   * `background` shorthand, of lower specificity, keeps its colour and does
+   * not take the spine away. */
+  background-image: linear-gradient(
+    to right,
+    transparent,
+    color-mix(in srgb, currentColor 5%, transparent) 38%,
+    color-mix(in srgb, currentColor 12%, transparent) 50%,
+    color-mix(in srgb, currentColor 5%, transparent) 62%,
+    transparent
+  );
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: calc(2 * max(var(--space-6), 1em)) 100%;
+}
+
+.book-text[data-paged][data-spread]:not([data-vertical]) {
+  width: min(100%, calc(2 * (var(--book-column-width) + 2 * var(--space-6))));
+  column-count: 2;
+}
+
+/* A cover sits alone on the front side of the first spread: an empty page
+ * before it, so the pages after it pair from the next spread (`blankBefore`). */
+.book-text[data-spread][data-cover]::before {
+  content: "";
+  display: block;
+  block-size: var(--page-block);
+  break-after: column;
+}
+
+/* Room after the last page, always there, so the last spread can be scrolled
+ * to whole: an odd count's second page empty, and in WebKit an even count's
+ * too, which leaves the end padding out of the scrollable overflow. Turns
+ * stop at the last spread holding a page (`turn`), so it is never shown on
+ * its own. */
+.book-text[data-spread]::after {
+  content: "";
+  display: block;
+  break-before: column;
+  block-size: calc(1.5 * var(--page-block));
+}
+
+/* Vertical, the two pages sit side by side and are read right to left, each
+ * as high as one vertical page and half the reading area wide, less the
+ * room beside a docked panel (`--spread-width`). WebKit and Chromium each
+ * set them by their own setting (`canSpreadVertically` in `bookPages.ts`),
+ * both sized from the area: `.book-area` is an inline-size container while
+ * it holds one, so `cqw` in the text's own rules is the area's width. Never
+ * `cqi`: on vertical text it is the height, an axis no container measures,
+ * and falls back to the viewport's. */
+.book-area:has(> .book-text[data-vertical][data-spread]) {
+  container-type: inline-size;
+}
+
+.book-text[data-paged][data-spread][data-vertical] {
+  --spread-width: calc(100cqw - var(--beside-panel, 0px));
+  --spread-pad: max(var(--space-6), 1em);
+  width: var(--spread-width);
+  padding-right: var(--spread-pad);
+}
+
+/* WebKit lays a vertical text's columns along the horizontal axis, a page
+ * each and as wide as its content box: a content box two pages wide would
+ * make each column that wide. So the content box is one page, the right
+ * one, and the left padding holds the gutter, the left page and its
+ * padding, where the next column is drawn. */
+@supports (-webkit-column-axis: horizontal) {
+  .book-text[data-paged][data-spread][data-vertical] {
+    -webkit-column-axis: horizontal;
+    padding-left: calc(var(--spread-width) / 2 + var(--spread-pad));
+  }
+
+  /* WebKit styles the text's own `::before` and `::after` before it lays the
+   * text out, and nothing in a switch from one page to two styles them again:
+   * a container unit there keeps the size the text had as one page until
+   * something else does, so the cover's empty page and the room at the end
+   * come out over two pages long and the book opens a spread late. Their page
+   * is a percentage, taken in layout, of the content box, which is one page. */
+  .book-text[data-paged][data-spread][data-vertical]::before,
+  .book-text[data-paged][data-spread][data-vertical]::after {
+    --page-block: 100%;
+  }
+}
+
+/* Chromium wraps the one column into rows a page wide, `column-height`,
+ * which takes no percentage, set leftward with the gutter between. A page is
+ * then half the content box less the gutter, which the page images and the
+ * empty pages take from `--page-block`, resolved where they use it. */
+/* biome-ignore-start lint/correctness/noUnknownProperty: Chromium's column wrap is newer than the linter's list of properties. */
+@supports (column-wrap: wrap) and
+  (column-height: 1px) and
+  (not (-webkit-column-axis: horizontal)) {
+  .book-text[data-paged][data-spread][data-vertical] {
+    --page-block: calc((100cqw - 2 * var(--spread-pad)) / 2);
+    padding-left: var(--spread-pad);
+    column-wrap: wrap;
+    column-height: calc(var(--spread-width) / 2 - 2 * var(--spread-pad));
+    row-gap: calc(2 * var(--spread-pad));
+  }
+}
+/* biome-ignore-end lint/correctness/noUnknownProperty: Chromium's column wrap is newer than the linter's list of properties. */
+
 /* A verse line's printed number, in the margin as a book sets it: outside
  * the column, so the line's own words keep their place. */
 .book-text [data-line] {
@@ -226,8 +339,11 @@
   break-inside: avoid;
 }
 
+/* No longer than a page along the block axis (`--page-block`): on a
+ * vertical spread in Chromium the text's own block size is both pages and
+ * the gutter, so `100cqb` alone would let a picture cross the spine. */
 .book-text[data-paged] .book-figure img {
-  max-block-size: 100cqb;
+  max-block-size: var(--page-block, 100cqb);
 }
 
 /* A page of the book's own, a cover or a full-page illustration
@@ -240,7 +356,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  block-size: 100cqb;
+  block-size: var(--page-block, 100cqb);
   margin-block: 0;
 }
 

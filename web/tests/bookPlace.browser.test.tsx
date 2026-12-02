@@ -24,6 +24,7 @@ import '../src/index.css'
 import { deferred } from './support/async'
 import { typeInto } from './support/input'
 import { mount, rerender } from './support/mount'
+import { speaksNothing } from './support/speech'
 import { tapAt } from './support/touch'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
@@ -1451,7 +1452,7 @@ describe('the keys that act at the top of the page, on a later page of a merged 
 
   for (const view of [SET_IN, PHONE]) {
     it(`reads aloud on r from the sentence the page starts with, not the row's first, ${view.name}`, async () => {
-      speaksNothing()
+      const spoken = speaksNothing()
       const { at } = await inBlockTwo(view)
       const [from, to] = blockTwo.sentences.find(([, end]) => end > at) ?? []
       await pressed('r')
@@ -1493,7 +1494,7 @@ describe('r reading alone and paged, on a page that starts past a block’s firs
     [blocks.length - 1, 'the edition’s last block'],
   ] as const) {
     it(`reads from the sentence the page starts with, not the first of its block, in ${where}`, async () => {
-      speaksNothing()
+      const spoken = speaksNothing()
       const host = await opened(SET_IN, 'en', block, alone, {}, sentencedMerged)
       const text = textOf(host)
       const [, firstEnd] = blocks[block].sentences[0]
@@ -3732,7 +3733,7 @@ describe('the look-up’s own scroll, with no match gone to', () => {
   }
 
   it('saves the page reading aloud turns to, paged, with the panel open', async () => {
-    speaksNothing()
+    const spoken = speaksNothing()
     lookUpOn()
     const host = await opened(SET_IN, 'en', 2, PAGED, {}, uneven)
     const text = textOf(host)
@@ -3923,42 +3924,6 @@ function answersAt() {
   dictionaryAt = { length: 2, entries: [] }
   onTestFinished(() => {
     dictionaryAt = undefined
-  })
-}
-
-/** The utterances asked for by a speech engine that speaks nothing, each started and ended when a test says. */
-let spoken: SpeechSynthesisUtterance[] = []
-
-/** That speech engine, with an English voice, for this test. */
-function speaksNothing() {
-  const real = {
-    synthesis: globalThis.speechSynthesis,
-    utterance: globalThis.SpeechSynthesisUtterance,
-  }
-  spoken = []
-  vi.stubGlobal('speechSynthesis', {
-    getVoices: () => [{ lang: 'en-GB', name: 'Daniel' }],
-    speak: (u: SpeechSynthesisUtterance) => spoken.push(u),
-    cancel: () => {},
-  })
-  vi.stubGlobal(
-    'SpeechSynthesisUtterance',
-    class {
-      lang = ''
-      rate = 1
-      voice: unknown = null
-      onstart?: (event: Event) => void
-      onend?: (event: Event) => void
-      onerror?: (event: Event) => void
-      readonly text: string
-      constructor(text: string) {
-        this.text = text
-      }
-    },
-  )
-  onTestFinished(() => {
-    vi.stubGlobal('speechSynthesis', real.synthesis)
-    vi.stubGlobal('SpeechSynthesisUtterance', real.utterance)
   })
 }
 
