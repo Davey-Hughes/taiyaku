@@ -36,6 +36,47 @@ describe('fold', () => {
     expect(fold('AbC').text).toBe('abc')
     expect(fold('e\u0301x')).toEqual({ text: 'éx', to: [0, 2, 3] })
   })
+  it('composes a kana with a spacing voicing mark after it, as with a combining one', () => {
+    expect(fold('か゛')).toEqual({ text: 'が', to: [0, 2] })
+    expect(fold('カ゛')).toEqual({ text: 'ガ', to: [0, 2] })
+    expect(fold('は゜')).toEqual({ text: 'ぱ', to: [0, 2] })
+  })
+  it('joins a spacing voicing mark to a kana with no voiced form, as a combining one joins', () => {
+    expect(fold('あ゛')).toEqual({ text: 'あ\u{3099}', to: [0, 0, 2] })
+  })
+  it('joins a spacing voicing mark to a character that is not kana, as a combining one joins', () => {
+    expect(fold('a゛')).toEqual({ text: 'a\u{3099}', to: [0, 0, 2] })
+    expect(fold('字゜')).toEqual({ text: '字\u{309A}', to: [0, 0, 2] })
+  })
+  it('composes Hangul written in jamo into the syllable', () => {
+    expect(fold('\u1112\u1161')).toEqual({ text: '하', to: [0, 2] })
+    expect(fold('\u1112\u1161\u11AB')).toEqual({ text: '한', to: [0, 3] })
+    expect(fold('\uD558\u11AB')).toEqual({ text: '한', to: [0, 2] })
+  })
+  it('keeps an old vowel jamo with the consonant before it', () => {
+    expect(fold('\u1100\uD7B0')).toEqual({
+      text: '\u1100\uD7B0',
+      to: [0, 0, 2],
+    })
+  })
+  it('keeps an old final jamo with the syllable before it', () => {
+    expect(fold('\uAC00\uD7CB')).toEqual({
+      text: '\uAC00\uD7CB',
+      to: [0, 0, 2],
+    })
+  })
+  it('starts a run at a leading consonant jamo, so one syllable’s light never takes the next one’s consonant', () => {
+    expect(fold('\uAC00\u1102')).toEqual({
+      text: '\uAC00\u1102',
+      to: [0, 1, 2],
+    })
+  })
+  it('keeps compatibility jamo apart, as they are drawn', () => {
+    expect(fold('\u314E\u314F')).toEqual({
+      text: '\u1112\u1161',
+      to: [0, 1, 2],
+    })
+  })
 })
 
 // Processor time this thread spent, not time on the clock: on a loaded
@@ -60,6 +101,37 @@ describe('searchBook', () => {
     expect(find('ｶﾞｲﾄﾞ', 'ガ')).toEqual([
       { edition: 'en', block: 0, start: 0, end: 2 },
     ])
+  })
+  it('finds a kana typed with a spacing voicing mark in text with the voiced kana, and back', () => {
+    expect(find('がき', 'か゛')).toEqual([
+      { edition: 'en', block: 0, start: 0, end: 1 },
+    ])
+    expect(find('か゛き', 'が')).toEqual([
+      { edition: 'en', block: 0, start: 0, end: 2 },
+    ])
+    expect(find('ぱち', 'は゜')).toEqual([
+      { edition: 'en', block: 0, start: 0, end: 1 },
+    ])
+    expect(find('は゜ち', 'ぱ')).toEqual([
+      { edition: 'en', block: 0, start: 0, end: 2 },
+    ])
+  })
+  it('lights a kana with no voiced form whole with the spacing voicing mark after it', () => {
+    expect(find('あ゛', 'あ')).toEqual([
+      { edition: 'en', block: 0, start: 0, end: 2 },
+    ])
+  })
+  it('finds Hangul typed as jamo in precomposed text, and back', () => {
+    expect(find('한국', '\u1112\u1161\u11AB')).toEqual([
+      { edition: 'en', block: 0, start: 0, end: 1 },
+    ])
+    expect(find('\u1112\u1161\u11AB\uAD6D', '한')).toEqual([
+      { edition: 'en', block: 0, start: 0, end: 3 },
+    ])
+  })
+  it('finds a syllable spelled in jamo only whole, as in precomposed text', () => {
+    expect(find('\u1112\u1161\u11AB', '\u1112\u1161')).toEqual([])
+    expect(find('한', '하')).toEqual([])
   })
   it('ignores case', () => {
     expect(find('Harry', 'harry')).toHaveLength(1)
@@ -394,5 +466,39 @@ describe('context', () => {
     expect(context(back, behind, 3).before).toBe('飾')
     expect(context(back, behind, 2).before).toBe('飾')
     expect(context(back, behind, 4).before).toBe('葛󠄀飾')
+  })
+  it('never parts a kana from the spacing voicing mark written after it at the clip', () => {
+    // か and ゛ read as one が, which a search lights whole (O355): a clip
+    // between them leaves the か out of `after` with its mark, and the mark
+    // out of `before`, as for a combining mark. So too ｶ and the half-width ﾞ.
+    const at = { edition: 'ja', block: 0, start: 0, end: 2 }
+    const ahead = 'abいいか゛き'
+    expect(context(ahead, at, 3).after).toBe('いい')
+    expect(context(ahead, at, 4).after).toBe('いいか゛')
+    const behind = { edition: 'ja', block: 0, start: 4, end: 6 }
+    const back = 'は゜いいab'
+    expect(context(back, behind, 3).before).toBe('いい')
+    expect(context(back, behind, 4).before).toBe('は゜いい')
+    expect(context('abｲｲｶﾞｷ', at, 3).after).toBe('ｲｲ')
+    expect(context('ﾊﾟｲｲab', behind, 3).before).toBe('ｲｲ')
+  })
+  it('never parts a syllable spelled in jamo at the clip', () => {
+    // ᄒ, ᅡ and ᆫ are drawn as one 한, which a search lights whole (O354): a
+    // clip after its first or second letter leaves the syllable out whole.
+    const han = '\u{1112}\u{1161}\u{11AB}'
+    const at = { edition: 'ko', block: 0, start: 0, end: 2 }
+    const ahead = `ab국어${han}다`
+    expect(context(ahead, at, 3).after).toBe('국어')
+    expect(context(ahead, at, 4).after).toBe('국어')
+    expect(context(ahead, at, 5).after).toBe(`국어${han}`)
+    const behind = { edition: 'ko', block: 0, start: 5, end: 7 }
+    const back = `${han}국어ab`
+    expect(context(back, behind, 3).before).toBe('국어')
+    expect(context(back, behind, 4).before).toBe('국어')
+    expect(context(back, behind, 5).before).toBe(`${han}국어`)
+    // An old vowel or final, which NFKC never composes, stays with its
+    // syllable too.
+    expect(context('ab국어\u{1100}\u{D7B0}다', at, 3).after).toBe('국어')
+    expect(context('ab국어가\u{D7CB}다', at, 3).after).toBe('국어')
   })
 })

@@ -378,6 +378,27 @@ describe('what a note marks', () => {
     expect(excerpt(ja, on)).toBe(`${'あ'.repeat(77)}…`)
     expect(excerpt(ja, on, 81)).toBe(`${'あ'.repeat(77)}葛\u{e0100}…`)
   })
+
+  it('never cuts a kana from the spacing voicing mark written after it', () => {
+    // か and ゛ read as one が: with the mark the cut's last unit, the か is
+    // left out with it, as with a combining mark. So too ｶ and the half-width ﾞ.
+    const [ja, on] = japanese(`${'あ'.repeat(78)}か゛${'い'.repeat(20)}`)
+    expect(excerpt(ja, on)).toBe(`${'あ'.repeat(78)}…`)
+    // One unit longer, the cut falls after the mark, and both are kept.
+    expect(excerpt(ja, on, 81)).toBe(`${'あ'.repeat(78)}か゛…`)
+    const [half, onHalf] = japanese(`${'ｱ'.repeat(78)}ｶﾞ${'ｲ'.repeat(20)}`)
+    expect(excerpt(half, onHalf)).toBe(`${'ｱ'.repeat(78)}…`)
+  })
+
+  it('never cuts a syllable spelled in jamo into its letters', () => {
+    // ᄒ, ᅡ and ᆫ are drawn as one 한: cut after its first or second letter,
+    // the syllable is left out whole.
+    const han = '\u{1112}\u{1161}\u{11AB}'
+    const [ko, on] = japanese(`${'あ'.repeat(77)}${han}${'い'.repeat(20)}`)
+    expect(excerpt(ko, on, 79)).toBe(`${'あ'.repeat(77)}…`)
+    expect(excerpt(ko, on)).toBe(`${'あ'.repeat(77)}…`)
+    expect(excerpt(ko, on, 81)).toBe(`${'あ'.repeat(77)}${han}…`)
+  })
 })
 
 describe('words for Anki', () => {
@@ -637,5 +658,12 @@ describe('a whole character of a text', () => {
     expect(characterEnd('\u{20BB7}野', 0)).toBe(2)
     expect(characterEnd('葛\u{E0100}飾', 0)).toBe(3)
     expect(characterEnd('cafe\u{301} noir', 3)).toBe(5)
+  })
+
+  it('takes a spacing voicing mark as a character of its own, as a press can be on it alone', () => {
+    // ゛ is drawn apart from its kana, so a press on it is on the mark, which
+    // begins no word; only a clip keeps it with the kana (`characterCut`).
+    expect(characterStart('か゛き', 2)).toBe(1)
+    expect(characterEnd('か゛き', 0)).toBe(1)
   })
 })
