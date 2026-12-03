@@ -238,6 +238,36 @@ fn a_members_digest_is_the_hash_of_its_content() {
         got, "ce663f7c43b7eb8989b012dfa7c8183eb4e052b8ac0f178b87132354b02b8d72",
         "sha256 over the pages' bytes in reading order, joined"
     );
+
+    let dir = TempDir::new("digest-natural");
+    std::fs::write(dir.join("10.jpg"), b"tenth page").unwrap();
+    std::fs::write(dir.join("2.jpg"), b"second page ").unwrap();
+    std::fs::write(dir.join("notes.txt"), b"not a page").unwrap();
+    let got = member_digest(&dir).unwrap();
+    assert_eq!(
+        got, "3faade3f03e7555923d6f1ff175aa1c31d4cef893ea5ef6e45b409205ac0b1de",
+        "sha256 of `second page tenth page`: 2.jpg, then 10.jpg, and no notes.txt"
+    );
+
+    let empty = TempDir::new("digest-empty");
+    let got = member_digest(&empty).unwrap();
+    assert_eq!(
+        got, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 of nothing, for a folder with no pages"
+    );
+
+    // A page that lists but cannot be read back: a link to nothing.
+    #[cfg(unix)]
+    {
+        let broken = TempDir::new("digest-broken");
+        std::fs::write(broken.join("1.jpg"), b"a page").unwrap();
+        std::os::unix::fs::symlink(broken.join("gone"), broken.join("2.jpg")).unwrap();
+        let error = member_digest(&broken).unwrap_err();
+        assert!(
+            error.starts_with(&format!("{}: ", broken.join("2.jpg").display())),
+            "names the page it could not read, then why: {error}"
+        );
+    }
 }
 
 /// Write a cbz whose entries are stored in the order given.
