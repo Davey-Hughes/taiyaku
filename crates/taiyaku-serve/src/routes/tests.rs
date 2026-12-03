@@ -3737,6 +3737,266 @@ async fn a_run_of_text_is_taken_on_what_the_scan_read_as_a_book() {
     }
 }
 
+/// The `ETag` and body a notes read answers at `uri`.
+async fn notes_at(app: &axum::Router, uri: &str) -> (String, String) {
+    let response = app
+        .clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let tag = response.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (tag, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// A notes write of `body` at `uri` under `tag`: its status and body.
+async fn put_notes_at(
+    app: &axum::Router,
+    uri: &str,
+    tag: &str,
+    body: String,
+) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, tag)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// One note on block 0 of a book's edition `raw`, marking `start..end`.
+fn a_run(id: &str, body: &str, start: u32, end: u32) -> String {
+    a_run_in(id, body, 0, start, end)
+}
+
+/// One note on block `slot` of a book's edition `raw`, marking `start..end`.
+fn a_run_in(id: &str, body: &str, slot: u32, start: u32, end: u32) -> String {
+    format!(
+        r#"{{"id":"{id}","edition":"raw","slot":{slot},"body":"{body}",
+             "text":{{"start":{start},"end":{end}}},
+             "created":"2026-08-05T10:00:00Z","updated":"2026-08-05T10:00:00Z"}}"#
+    )
+}
+
+/// A run of `A😀B` may end at 4, its length in UTF-16 units, where its
+/// characters number 3; a new or moved run that marks nothing or ends past
+/// the block is refused, and the stored document and its tag are as they were.
+#[tokio::test]
+async fn a_run_of_text_ends_within_its_block_counted_in_utf16_units() {
+    let tmp = crate::test_support::Fixture::new("notes-run-bounds");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["A😀B"]);
+    let app = build_router(state);
+    let uri = format!("/api/works/{slug}/notes");
+    let doc = |notes: &[String]| format!(r#"{{"work":"{slug}","notes":[{}]}}"#, notes.join(","));
+
+    let (tag, _) = notes_at(&app, &uri).await;
+    let whole = a_run("01J8", "b", 0, 4);
+    let (status, body) = put_notes_at(&app, &uri, &tag, doc(std::slice::from_ref(&whole))).await;
+    assert_eq!(status, StatusCode::OK, "a run to the block's end: {body}");
+
+    let before = notes_at(&app, &uri).await;
+    let refused = [
+        (
+            "a new empty run",
+            doc(&[whole.clone(), a_run("01J9", "c", 2, 2)]),
+        ),
+        (
+            "a new run past the end",
+            doc(&[whole.clone(), a_run("01J9", "c", 3, 5)]),
+        ),
+        ("a run moved to empty", doc(&[a_run("01J8", "b", 4, 4)])),
+        ("a run moved past the end", doc(&[a_run("01J8", "b", 1, 5)])),
+    ];
+    for (what, sent) in refused {
+        let (status, body) = put_notes_at(&app, &uri, &before.0, sent).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
+        assert!(body.contains("4 units long"), "{what}: {body}");
+        assert_eq!(
+            notes_at(&app, &uri).await,
+            before,
+            "{what} left the notes as they were"
+        );
+    }
+}
+
+/// A run stored before its check, empty or past its block, is not measured
+/// again while its anchor holds: echoed, or with its words edited, it is
+/// written as it was, and only moving it is measured.
+#[tokio::test]
+async fn a_run_of_text_stored_before_its_check_stays_editable() {
+    let tmp = crate::test_support::Fixture::new("notes-run-legacy");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["A😀B"]);
+    let work = state.works.snapshot()[0].clone();
+    let held = |id: &str, start, end| crate::notes::Note {
+        text: Some(taiyaku_library::TextRange { start, end }),
+        id: id.into(),
+        edition: "raw".into(),
+        slot: 0,
+        region: None,
+        color: None,
+        body: "kept".into(),
+        created: "2026-08-05T10:00:00Z".into(),
+        updated: "2026-08-05T10:00:00Z".into(),
+        stale: false,
+        at: None,
+    };
+    crate::notes::store(
+        &state.library,
+        &work,
+        1,
+        &crate::notes::Notes {
+            taiyaku_notes: taiyaku_library::NOTES_VERSION,
+            work: slug.clone(),
+            notes: vec![held("01J8", 2, 9), held("01J9", 1, 1)],
+        },
+        &work.sidecar(),
+        crate::works::Mint::of(&state.works),
+    )
+    .unwrap();
+    let app = build_router(state);
+    let uri = format!("/api/works/{slug}/notes");
+    type Run = (String, String, Option<(u32, u32)>);
+    let runs = |body: &str| -> Vec<Run> {
+        let notes: crate::notes::Notes = serde_json::from_str(body).unwrap();
+        notes
+            .notes
+            .into_iter()
+            .map(|n| (n.id, n.body, n.text.map(|t| (t.start, t.end))))
+            .collect()
+    };
+
+    let (tag, read) = notes_at(&app, &uri).await;
+    let (status, echoed) = put_notes_at(&app, &uri, &tag, read.clone()).await;
+    assert_eq!(status, StatusCode::OK, "an echo: {echoed}");
+    assert_eq!(runs(&echoed), runs(&read));
+
+    let (tag, read) = notes_at(&app, &uri).await;
+    let edited = read.replacen("\"kept\"", "\"edited\"", 2);
+    let (status, written) = put_notes_at(&app, &uri, &tag, edited).await;
+    assert_eq!(status, StatusCode::OK, "an edit of its words: {written}");
+    assert_eq!(
+        runs(&written),
+        vec![
+            ("01J8".to_string(), "edited".to_string(), Some((2, 9))),
+            ("01J9".to_string(), "edited".to_string(), Some((1, 1))),
+        ]
+    );
+
+    let before = notes_at(&app, &uri).await;
+    let moved = before.1.replacen("\"end\": 9", "\"end\": 10", 1);
+    assert_ne!(moved, before.1, "the body names the run as written");
+    let (status, body) = put_notes_at(&app, &uri, &before.0, moved).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a move: {body}");
+    assert!(body.contains("4 units long"), "a move: {body}");
+    assert_eq!(notes_at(&app, &uri).await, before);
+}
+
+/// A run is measured against the block it names: on a book of `Hi.` and a
+/// longer second paragraph, a run to 20 is taken on block 1 and refused on
+/// block 0, whose text is 3 units long.
+#[tokio::test]
+async fn a_run_of_text_is_measured_against_its_own_block() {
+    let tmp = crate::test_support::Fixture::new("notes-run-block");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["Hi.", "A longer second paragraph."]);
+    let app = build_router(state);
+    let uri = format!("/api/works/{slug}/notes");
+    let doc = |notes: &[String]| format!(r#"{{"work":"{slug}","notes":[{}]}}"#, notes.join(","));
+
+    let (tag, _) = notes_at(&app, &uri).await;
+    let second = a_run_in("01J8", "b", 1, 0, 20);
+    let (status, body) = put_notes_at(&app, &uri, &tag, doc(std::slice::from_ref(&second))).await;
+    assert_eq!(status, StatusCode::OK, "a run within block 1: {body}");
+
+    let before = notes_at(&app, &uri).await;
+    let sent = doc(&[second, a_run_in("01J9", "c", 0, 0, 20)]);
+    let (status, body) = put_notes_at(&app, &uri, &before.0, sent).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a run past block 0: {body}"
+    );
+    assert!(
+        body.contains("of block 0 of") && body.contains("3 units long"),
+        "a run past block 0: {body}"
+    );
+    assert_eq!(notes_at(&app, &uri).await, before);
+}
+
+/// A run on a book whose file is gone, or there and not an EPUB, with the
+/// book's read cache empty as after a restart, is stored unmeasured, and so is
+/// the edit of another note sent with it: refusing it would lose that edit,
+/// and every later save, which sends the run again.
+#[tokio::test]
+async fn a_run_of_text_on_a_book_that_does_not_read_is_kept_unmeasured() {
+    for (paragraph, spoil) in [
+        ("Gone from here.", None),
+        ("Spoilt here.", Some(b"not a zip".as_slice())),
+    ] {
+        let tmp = crate::test_support::Fixture::new("notes-run-unread");
+        let (state, slug) = crate::test_support::one_book(&tmp, &[paragraph]);
+        let app = build_router(state);
+        let uri = format!("/api/works/{slug}/notes");
+        let doc =
+            |notes: &[String]| format!(r#"{{"work":"{slug}","notes":[{}]}}"#, notes.join(","));
+        // No run, so the book is not read and its cache stays empty.
+        let page_note = |body: &str| {
+            format!(
+                r#"{{"id":"01J7","edition":"raw","slot":0,"body":"{body}",
+                     "created":"2026-08-05T10:00:00Z","updated":"2026-08-05T10:00:00Z"}}"#
+            )
+        };
+        let (tag, _) = notes_at(&app, &uri).await;
+        let (status, body) = put_notes_at(&app, &uri, &tag, doc(&[page_note("first")])).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{paragraph} a note with no run: {body}"
+        );
+
+        let file = tmp.join("tree/Book/Book v01.epub");
+        match spoil {
+            Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let (tag, _) = notes_at(&app, &uri).await;
+        let sent = doc(&[page_note("edited"), a_run("01J8", "b", 0, 1)]);
+        let (status, body) = put_notes_at(&app, &uri, &tag, sent).await;
+        assert_eq!(status, StatusCode::OK, "{paragraph} {body}");
+
+        let stored: crate::notes::Notes =
+            serde_json::from_str(&notes_at(&app, &uri).await.1).unwrap();
+        let stored: Vec<_> = stored
+            .notes
+            .into_iter()
+            .map(|n| (n.id, n.body, n.text.map(|t| (t.start, t.end))))
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                ("01J7".to_string(), "edited".to_string(), None),
+                ("01J8".to_string(), "b".to_string(), Some((0, 1))),
+            ],
+            "{paragraph}"
+        );
+    }
+}
+
 /// The three answers `If-Match` has, on the one route where getting them
 /// wrong loses prose a person typed: no header at all is 428 (you have not
 /// entered a race), a stale one is 412 (you lost it), a current one writes.
