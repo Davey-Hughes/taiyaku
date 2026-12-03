@@ -702,6 +702,39 @@ pub(crate) fn document_at(
         .map(|block| block.id.document.clone()))
 }
 
+/// The length in UTF-16 code units of block `block` of `work`'s book edition
+/// `key`, as `sidecar` holds it, read through [`read`]'s cache; `None` where
+/// the book has no such block. `Err` where `sidecar` has no edition `key`,
+/// the edition is not one file, or its file does not read.
+pub(crate) fn block_units(
+    work: &crate::Work,
+    sidecar: &Sidecar,
+    key: &str,
+    block: u32,
+) -> Result<Option<usize>, String> {
+    let edition = sidecar
+        .editions
+        .get(key)
+        .ok_or_else(|| format!("work `{}` has no edition `{key}`", work.id))?;
+    let paths = crate::download::member_paths(work, edition);
+    let [path] = paths.as_slice() else {
+        return Err(format!(
+            "work `{}`'s book edition `{key}` is not one file",
+            work.id
+        ));
+    };
+    let read = read(&edition.members[0].sha256, path).map_err(|why| {
+        format!(
+            "work `{}`'s book edition `{key}` did not read: {why}",
+            work.id
+        )
+    })?;
+    Ok(usize::try_from(block)
+        .ok()
+        .and_then(|block| read.book.blocks.get(block))
+        .map(|block| block.text.encode_utf16().count()))
+}
+
 /// How many tests hold [`read`]'s cache whole (`tests::KeptWhole`).
 #[cfg(test)]
 static KEEPING_WHOLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

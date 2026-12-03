@@ -594,6 +594,36 @@ pub(crate) fn misnamed(dir: &std::path::Path) -> (std::sync::Arc<ServeState>, St
     (std::sync::Arc::new(state), slugs.0, slugs.1)
 }
 
+/// A library of one reflowable EPUB, `Book/Book v01.epub`, whose blocks are
+/// `paragraphs`, one each, scanned and derived. Answers the state and the
+/// book's slug.
+///
+/// # Panics
+///
+/// Panics if the tree cannot be written, or the scan or derive fails.
+pub(crate) fn one_book(
+    dir: &std::path::Path,
+    paragraphs: &[&str],
+) -> (std::sync::Arc<ServeState>, String) {
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("Book")).expect("creates the series directory");
+    taiyaku_read::test_support::epub(&tree.join("Book"), "Book v01.epub", paragraphs);
+    let library = library();
+    let slug = {
+        let conn = library.conn();
+        let root = taiyaku_library::scan::add_root(&conn, &tree).expect("adds the root");
+        taiyaku_library::scan::scan_root(&conn, &root).expect("scans the tree");
+        taiyaku_library::derive::derive(&conn).expect("derives the library");
+        conn.query_row("SELECT slug FROM work", [], |row| row.get(0))
+            .expect("the book's one work")
+    };
+    let works = crate::works::from_library(&library).expect("projects the scanned works");
+    let mut state = state(dir);
+    state.library = library;
+    state.works = crate::Works::fixed(works);
+    (std::sync::Arc::new(state), slug)
+}
+
 /// The shared fixture plus a second edition and a solved edge between
 /// them, which is the minimum a correction needs to address.
 ///
