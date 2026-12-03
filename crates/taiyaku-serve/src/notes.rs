@@ -63,8 +63,14 @@ pub fn validate(notes: &Notes, work: &Work, stored: &Notes) -> Result<(), Invali
         &work.sidecar(),
         stored,
         &std::collections::HashSet::new(),
+        &mut |_, _| Ok(None),
     )
 }
+
+/// The length, in UTF-16 code units, of block `block` of the book edition
+/// keyed by the first argument, or `None` where the book has no such block;
+/// `Err` where the book does not read.
+pub type BlockUnits<'a> = dyn FnMut(&str, u32) -> Result<Option<usize>, String> + 'a;
 
 /// Everything that has to be true of a notes document before it replaces one.
 ///
@@ -95,12 +101,15 @@ pub fn validate(notes: &Notes, work: &Work, stored: &Notes) -> Result<(), Invali
 /// Returns `Invalid::Refused` (a 400's shape) if `notes.work` does not match
 /// `work`, if two notes in the document share an `id`, if a note's colour
 /// is not lowercase ASCII letters, digits and dashes of at most 24
-/// characters, or if a note's region strays outside `0..1` of its slot by
-/// more than floating-point slack.
+/// characters, if a note's region strays outside `0..1` of its slot by
+/// more than floating-point slack, or if a new or moved run of text marks
+/// nothing or runs past its block, as `units` measures it (O291). A run
+/// `units` cannot measure, its book unread, is not refused.
 ///
 /// Returns `Invalid::Missing` (a 404's shape) if a note's anchor — its
 /// `edition` and `slot` — is new or has moved, and names an edition `sidecar`
-/// does not have, or a slot at or past that edition's slot count. An anchor
+/// does not have, or a slot at or past that edition's slot count, or if a
+/// new or moved run of text names a block its book does not have. An anchor
 /// already present, unmoved, in `stored` is exempt from that edition/slot
 /// check, which is what keeps a re-solve that invalidates an untouched
 /// note's anchor from refusing every write on the work thereafter.
@@ -110,6 +119,7 @@ pub fn validate_against(
     sidecar: &taiyaku_core::Sidecar,
     stored: &Notes,
     books: &std::collections::HashSet<String>,
+    units: &mut BlockUnits<'_>,
 ) -> Result<(), Invalid> {
     if notes.work != work {
         return Err(Invalid::Refused(format!(
@@ -204,6 +214,54 @@ pub fn validate_against(
                 )));
             }
         }
+
+        // Last, so a note's cheaper faults are named first and a book is read
+        // only for a run that is otherwise sound; skipped for an unmoved
+        // anchor, as a run stored before this check must stay editable.
+        if let Some(text) = note.text
+            && !unchanged
+        {
+            within_its_block(note, text, units)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a run that marks nothing or ends past its block's text, counted in
+/// UTF-16 code units as the browser counts it.
+///
+/// A run on a book that does not read is kept unmeasured and the read logged:
+/// the fault is the server's, and refusing would fail the whole write, other
+/// notes' edits with it, and every later save, as the client sends the run
+/// again with each.
+fn within_its_block(
+    note: &Note,
+    text: taiyaku_library::TextRange,
+    units: &mut BlockUnits<'_>,
+) -> Result<(), Invalid> {
+    let length = match units(&note.edition, note.slot) {
+        Ok(Some(length)) => length,
+        Ok(None) => {
+            return Err(Invalid::Missing(format!(
+                "note `{}` names block {} of `{}`, which its book does not have",
+                note.id, note.slot, note.edition
+            )));
+        }
+        Err(why) => {
+            eprintln!(
+                "taiyaku: note `{}`'s run of text {}..{} is kept unmeasured: {why}",
+                note.id, text.start, text.end
+            );
+            return Ok(());
+        }
+    };
+    let ends_within = usize::try_from(text.end).is_ok_and(|end| end <= length);
+    if text.start >= text.end || !ends_within {
+        return Err(Invalid::Refused(format!(
+            "note `{}` marks the run of text {}..{} of block {} of `{}`, whose text is {length} \
+             units long; a run marks at least one unit and ends within its block",
+            note.id, text.start, text.end, note.slot, note.edition
+        )));
     }
     Ok(())
 }

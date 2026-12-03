@@ -320,8 +320,9 @@ fn on(edition: &str, slot: u32, region: Option<Region>) -> Notes {
     }
 }
 
-/// A run of text starts at or before its end, an empty run being a caret, is
-/// not also a region, and is on a book's text, never on a page.
+/// A new run of text marks at least one unit of its block and ends within it,
+/// is not also a region, and is on a book's text, never on a page; an unmoved
+/// run is not measured again (O291).
 #[test]
 fn a_run_of_text_must_be_a_run_on_a_book_and_not_a_region_too() {
     let tmp = crate::test_support::Fixture::new("notes-text");
@@ -329,10 +330,21 @@ fn a_run_of_text_must_be_a_run_on_a_book_and_not_a_region_too() {
     let mut book = (*work.sidecar()).clone();
     book.editions.get_mut("raw").unwrap().members.truncate(1);
     let books = std::collections::HashSet::from(["raw".to_string()]);
-    let marking = |start, end, region| {
+    let ran = |start, end, region| {
         let mut doc = on("raw", 0, region);
         doc.notes[0].text = Some(taiyaku_library::TextRange { start, end });
-        validate_against(&doc, "t", &book, &empty("t"), &books)
+        doc
+    };
+    let nine_units = |_: &str, _: u32| Ok(Some(9));
+    let marking = |start, end, region| {
+        validate_against(
+            &ran(start, end, region),
+            "t",
+            &book,
+            &empty("t"),
+            &books,
+            &mut { nine_units },
+        )
     };
     let mut on_a_page = on("raw", 0, None);
     on_a_page.notes[0].text = Some(taiyaku_library::TextRange { start: 3, end: 9 });
@@ -350,13 +362,45 @@ fn a_run_of_text_must_be_a_run_on_a_book_and_not_a_region_too() {
         h: 0.5,
     };
     assert!(marking(3, 9, None).is_ok());
-    assert!(marking(4, 4, None).is_ok());
+    assert!(marking(0, 1, None).is_ok());
     for refused in [marking(9, 3, None), marking(3, 9, Some(region))] {
         assert!(
             matches!(&refused, Err(Invalid::Refused(why)) if why.contains("is not a run")),
             "{refused:?}"
         );
     }
+    for refused in [
+        marking(4, 4, None),
+        marking(9, 9, None),
+        marking(3, 10, None),
+    ] {
+        assert!(
+            matches!(&refused, Err(Invalid::Refused(why)) if why.contains("9 units long")),
+            "{refused:?}"
+        );
+    }
+    let held = ran(4, 4, None);
+    let mut reads = 0;
+    let mut counted = |_: &str, _: u32| {
+        reads += 1;
+        Ok(Some(9))
+    };
+    assert!(
+        validate_against(&held, "t", &book, &held, &books, &mut counted).is_ok(),
+        "an unmoved empty run is kept"
+    );
+    assert_eq!(reads, 0, "an unmoved run's book is not read");
+    let unread = |_: &str, _: u32| Err("no".to_string());
+    let moved = ran(4, 5, None);
+    assert!(
+        validate_against(&moved, "t", &book, &held, &books, &mut { unread }).is_ok(),
+        "a moved run on a book that does not read is kept unmeasured"
+    );
+    let no_block = |_: &str, _: u32| Ok(None);
+    assert!(matches!(
+        validate_against(&moved, "t", &book, &held, &books, &mut { no_block }),
+        Err(Invalid::Missing(_))
+    ));
 }
 
 /// Every refusal, and the one acceptance that proves the guard is not

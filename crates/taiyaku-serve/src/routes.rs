@@ -1516,12 +1516,14 @@ async fn put_notes(
         // `notes::validate_against`.
         let books =
             crate::book::books_of(&state.library.conn(), &found).map_err(NoNotes::Failed)?;
+        let visible = view.visible_editions_in_full();
         crate::notes::validate_against(
             &merged,
             &found.id,
-            &view.visible_editions_in_full(),
+            &visible,
             &current,
             &books,
+            &mut |key, block| crate::book::block_units(&found, &visible, key, block),
         )?;
 
         crate::notes::store(
