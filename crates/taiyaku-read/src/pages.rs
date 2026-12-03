@@ -660,7 +660,9 @@ fn entry_page(
 ///
 /// Over the file for an archive, and over every page in order for a directory —
 /// a directory has no single file to hash, and hashing the pages is what
-/// actually identifies the content.
+/// actually identifies the content. A directory's pages are read and hashed
+/// one at a time, each released before the next is read, so hashing a folder
+/// holds one page's bytes and its list of paths at once, whatever its size.
 ///
 /// # Errors
 ///
@@ -675,8 +677,9 @@ pub fn member_digest(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     if path.is_dir() {
-        for page in read_directory(path)? {
-            hasher.update(&page.bytes);
+        for page in directory_page_paths(path)? {
+            let bytes = std::fs::read(&page).map_err(|e| format!("{}: {e}", page.display()))?;
+            hasher.update(&bytes);
         }
     } else {
         hasher.update(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
