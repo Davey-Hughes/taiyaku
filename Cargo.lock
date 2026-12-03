@@ -2711,6 +2711,7 @@ dependencies = [
  "pkg-config",
  "roxmltree",
  "sha2",
+ "taiyaku-read",
  "zip",
 ]
 

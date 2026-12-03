@@ -887,8 +887,8 @@ impl Reading<'_> {
         }
         // Hashing holds a file's whole bytes in memory, so one as large as a
         // large page hashes alone, as a large page decodes alone. A folder is
-        // held whole too, every page at once, and its recorded size is its
-        // directory's, which bounds nothing: a folder always hashes alone.
+        // hashed one page at a time, but its recorded size is its directory's,
+        // which bounds none of its pages: a folder always hashes alone.
         let size = if unit.folder {
             usize::MAX
         } else {
