@@ -144,7 +144,7 @@ import { useGate } from './gate'
 import { TAP_HOLD, TAP_SLOP } from './gestures'
 import { Help } from './Help'
 import { usePrefsMap } from './hooks'
-import { controlKind, inPanel, type Intent } from './keys'
+import { controlKind, inPanel, type Intent, type ReaderBinding } from './keys'
 import {
   buildRegistry,
   changeSlice,
@@ -364,6 +364,31 @@ function readLeftward(key: string, intent: Intent): Intent {
   if (intent.kind !== 'step') return intent
   if (key !== 'ArrowLeft' && key !== 'ArrowRight') return intent
   return { kind: 'step', by: intent.by === 1 ? -1 : 1 }
+}
+
+/**
+ * `BOOK_KEYS` as Help lists them. In vertical text each step key sits in the
+ * row of the step `readLeftward` makes of it, so a row's words say what its
+ * keys do there.
+ */
+function helpKeys(vertical: boolean): ReaderBinding[] {
+  if (!vertical) return BOOK_KEYS
+  const stepping = BOOK_KEYS.flatMap((b) =>
+    b.keys.map((key, at) => {
+      const intent = b.resolve(key, [])
+      const read = intent && readLeftward(key, intent)
+      return { key, at, by: read?.kind === 'step' ? read.by : undefined }
+    }),
+  )
+  return BOOK_KEYS.map((b) => {
+    const intent = b.resolve(b.keys[0] ?? '', [])
+    if (intent?.kind !== 'step') return b
+    const keys = stepping
+      .filter((s) => s.by === intent.by)
+      .sort((x, y) => x.at - y.at)
+      .map((s) => s.key)
+    return { ...b, keys }
+  })
 }
 
 const registry = buildRegistry([
@@ -2028,11 +2053,12 @@ export function BookReader({
     go(counterpart(book, to, place.edition, block))
   }
   // A footnote's reference opens the note beside it; any other in-book link
-  // goes to its block.
-  const follow = (link: HTMLElement) => {
+  // goes to its block. `leaving` runs only for a link that leads somewhere.
+  const follow = (link: HTMLElement, leaving?: () => void) => {
     const to = link.dataset.linkEdition
     const block = Number(link.dataset.linkBlock)
     if (!to || !book.editions[to]?.blocks[block]) return
+    leaving?.()
     if (link.dataset.linkNote === undefined) {
       jump(to, block)
       return
@@ -2829,7 +2855,7 @@ export function BookReader({
       <Help
         visible={panel === 'help'}
         modules={enabledModules(registry.all(), prefs)}
-        bindings={BOOK_KEYS}
+        bindings={helpKeys(vertical)}
         putsSeriesUnder={putsSeriesUnder}
         onClose={() => setPanel(undefined)}
       />
@@ -2864,6 +2890,8 @@ export function BookReader({
       )}
       {footnote && (
         <BookFootnote
+          // A note opened from another is a dialog of its own.
+          key={`${footnote.edition}:${footnote.block}`}
           block={book.editions[footnote.edition].blocks[footnote.block]}
           work={work}
           edition={footnote.edition}
@@ -2875,6 +2903,7 @@ export function BookReader({
             setFootnote(undefined)
             jump(footnote.edition, footnote.block)
           }}
+          onFollow={(link) => follow(link, () => setFootnote(undefined))}
           onClose={() => setFootnote(undefined)}
         />
       )}

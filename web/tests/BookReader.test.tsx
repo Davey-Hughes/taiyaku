@@ -6080,6 +6080,43 @@ describe('vertical Japanese', () => {
     expect(text()?.dataset.vertical).toBe('true')
   })
 
+  const NEXT = 'the next page or screen'
+  const BEFORE = 'the page or screen before'
+
+  it.each([
+    ['horizontal', 'ja', false, {}, undefined],
+    ['horizontal, not Japanese', 'en', true, {}, undefined],
+    ['horizontal, compared', 'ja', true, { mode: 'compare' }, undefined],
+    ['horizontal, interlinear', 'ja', true, { mode: 'interlinear' }, undefined],
+    ['vertical, scrolled', 'ja', true, {}, 'true'],
+    ['vertical, paged', 'ja', true, { paged: true }, 'true'],
+  ])(
+    'lists in Help the arrow each step takes, %s, Page Down and Up as ever',
+    async (_, edition, vertical, layout, drawn) => {
+      expect(await verticalOn(edition, vertical, layout)).toBe(drawn)
+      press('?')
+      const steps = [
+        ...document.querySelectorAll('[aria-label="Keyboard help"] dl > div'),
+      ]
+        .map((row) => [
+          row.querySelector('kbd')?.textContent,
+          row.querySelector('dd')?.textContent,
+        ])
+        .filter(([, does]) => does === NEXT || does === BEFORE)
+      expect(steps).toEqual(
+        drawn
+          ? [
+              ['← / PageDown', NEXT],
+              ['→ / PageUp', BEFORE],
+            ]
+          : [
+              ['→ / PageDown', NEXT],
+              ['← / PageUp', BEFORE],
+            ],
+      )
+    },
+  )
+
   /** The vertical reader, `layout` its layout, its text a screen 500 px wide that records `scrollBy`. */
   async function verticalText(layout: object = {}) {
     await verticalOn('ja', true, layout)
@@ -6760,6 +6797,53 @@ const linkingOn = {
   },
 }
 
+/** `linked` with its footnote, English's block 5, linking to block 3. */
+const linkingFromNote = {
+  ...linked,
+  editions: {
+    ...linked.editions,
+    en: {
+      ...linked.editions.en,
+      blocks: linked.editions.en.blocks.map((block, i) =>
+        i === 5
+          ? {
+              ...block,
+              marks: [
+                { kind: 'italic', start: 0, end: 4 },
+                { kind: 'link', start: 0, end: 4, block: 3, note: false },
+              ],
+            }
+          : block,
+      ),
+    },
+  },
+}
+
+/**
+ * `linked` with its footnote, English's block 5, holding a reference to a
+ * note in block 2, and a link to a block English does not have.
+ */
+const noteInNote = {
+  ...linked,
+  editions: {
+    ...linked.editions,
+    en: {
+      ...linked.editions.en,
+      blocks: linked.editions.en.blocks.map((block, i) =>
+        i === 5
+          ? {
+              ...block,
+              marks: [
+                { kind: 'link', start: 0, end: 2, block: 2, note: true },
+                { kind: 'link', start: 2, end: 4, block: 99, note: false },
+              ],
+            }
+          : block,
+      ),
+    },
+  },
+}
+
 /** The link drawn in block `block` of the text read. */
 const linkIn = (host: HTMLElement, block: number) =>
   host.querySelector<HTMLElement>(`.book-text [data-block="${block}"] a`)
@@ -6837,6 +6921,64 @@ describe('a book’s links', () => {
     expect(backButton(host)).toBeDefined()
     act(() => backButton(host)?.click())
     expect(scrolledTo().at(-1)).toBe('1')
+    expect(backButton(host)).toBeUndefined()
+  })
+
+  it.each([
+    ['a click', (on: HTMLElement) => on.click()],
+    [
+      'Enter',
+      (on: HTMLElement) =>
+        on.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+    ],
+  ])(
+    'follows an in-book link in a footnote’s note on %s, closing the popup, and Back returns to where the reader was',
+    async (_, follow) => {
+      const { host } = await opened(undefined, linkingFromNote)
+      scrolledPast(1)
+      touch(host, { on: linkIn(host, 1) })
+      const inNote =
+        footnote(host)?.querySelector<HTMLElement>('a[data-link-block]')
+      expect(inNote?.dataset.linkBlock).toBe('3')
+      act(() => {
+        if (inNote) follow(inNote)
+      })
+      expect(footnote(host)).toBeNull()
+      expect(scrolledTo().at(-1)).toBe('3')
+      act(() => backButton(host)?.click())
+      expect(scrolledTo().at(-1)).toBe('1')
+      expect(backButton(host)).toBeUndefined()
+    },
+  )
+
+  it('opens the note a reference in a footnote’s note names in the popup’s place, and keeps the popup on a link to no block', async () => {
+    const { host } = await opened(undefined, noteInNote)
+    touch(host, { on: linkIn(host, 1) })
+    const links = () => [
+      ...(footnote(host)?.querySelectorAll<HTMLElement>('a[data-link-block]') ??
+        []),
+    ]
+    const before = scrolledTo().length
+    act(() => links()[1]?.click())
+    expect(footnote(host)?.open).toBe(true)
+    expect(
+      footnote(host)?.querySelector('.book-footnote-text')?.textContent,
+    ).toBe('Done.')
+    const first = footnote(host)
+    act(() => links()[0]?.click())
+    expect(host.querySelectorAll('dialog.book-footnote')).toHaveLength(1)
+    expect(footnote(host)).not.toBe(first)
+    expect(footnote(host)?.open).toBe(true)
+    expect(
+      footnote(host)?.querySelector('.book-footnote-text')?.textContent,
+    ).toBe('Nobody.')
+    expect(scrolledTo()).toHaveLength(before)
     expect(backButton(host)).toBeUndefined()
   })
 

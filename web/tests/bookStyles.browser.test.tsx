@@ -29,6 +29,7 @@ function footnote(page?: string): HTMLElement {
         furigana
         page={page}
         onGo={() => {}}
+        onFollow={() => {}}
         onClose={() => {}}
       />
     </div>,
@@ -443,6 +444,7 @@ describe('book.css on a note card opened from a tall reference', () => {
             furigana
             near={near}
             onGo={() => {}}
+            onFollow={() => {}}
             onClose={() => {}}
           />
         </div>,
