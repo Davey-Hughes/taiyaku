@@ -1,9 +1,10 @@
 /**
  * A footnote opened from its reference: the note's block, drawn with its
- * marks, and a way to go to it in the text.
+ * marks and its links, and a way to go to it in the text.
  */
 import {
   type CSSProperties,
+  type SyntheticEvent,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -29,7 +30,8 @@ const CARD_HEIGHT = 0.45
  * below. A modal `<dialog>` over the whole screen, outside the text, so a tap
  * beside the note lands on the dialog itself and closes it rather than
  * reaching the text's taps; Escape closes it too, the reader's key handler or
- * the browser's close request.
+ * the browser's close request. A click or Enter on an in-book link in the
+ * note is `onFollow`'s, since the text's own taps and keys never see it here.
  */
 export function BookFootnote({
   block,
@@ -40,6 +42,7 @@ export function BookFootnote({
   page,
   near,
   onGo,
+  onFollow,
   onClose,
 }: {
   block: Block
@@ -50,6 +53,7 @@ export function BookFootnote({
   page?: string
   near?: { left: number; right: number; top: number; bottom: number }
   onGo: () => void
+  onFollow: (link: HTMLElement) => void
   onClose: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -86,6 +90,15 @@ export function BookFootnote({
     } else if (fitsOver) placed.bottom = screen - near.top + 4
   }
   const byReference = placed.top !== undefined || placed.bottom !== undefined
+  // A web link carries no block and is left to the browser.
+  const follow = (event: SyntheticEvent) => {
+    const link = (event.target as Element).closest<HTMLElement>(
+      '[data-link-block]',
+    )
+    if (!link) return
+    event.preventDefault()
+    onFollow(link)
+  }
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: the click is a tap beside the note; a keyboard closes it with Escape, the dialog's own cancel
     <dialog
@@ -110,7 +123,13 @@ export function BookFootnote({
         data-placed={byReference || undefined}
         style={placed}
       >
-        <p className="book-footnote-text">
+        <p
+          className="book-footnote-text"
+          onClick={follow}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') follow(event)
+          }}
+        >
           <Runs
             runs={pieces(block.text, [], [], block.marks).flatMap(
               (p) => p.runs,

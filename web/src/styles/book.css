@@ -432,9 +432,8 @@
 }
 
 /* An image set in a link is the link's: a tap follows the link rather than
- * opening the image full size, so it shows the link's pointer, not zoom. In a
- * note's card an in-book link does nothing yet (O331), and the image there
- * opens no full size either. */
+ * opening the image full size, in the text and in a note's card alike, so it
+ * shows the link's pointer, not zoom. */
 .book-text a[data-link] img,
 .book-footnote a[data-link] img {
   cursor: pointer;
