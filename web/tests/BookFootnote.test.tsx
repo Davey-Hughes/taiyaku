@@ -12,12 +12,14 @@ const note: Block = {
   marks: [
     { kind: 'ruby', start: 3, end: 4, reading: 'ぼっ' },
     { kind: 'italic', start: 3, end: 7 },
-    { kind: 'link', start: 0, end: 2, block: 4, note: false },
+    { kind: 'link', start: 0, end: 7, block: 4, note: false },
+    { kind: 'link', start: 13, end: 18, url: 'https://x.org/', note: false },
   ],
 }
 
 function opened(over: Partial<Parameters<typeof BookFootnote>[0]> = {}) {
   const onGo = vi.fn()
+  const onFollow = vi.fn()
   const onClose = vi.fn()
   const host = mount(
     <BookFootnote
@@ -26,12 +28,13 @@ function opened(over: Partial<Parameters<typeof BookFootnote>[0]> = {}) {
       edition="ja"
       furigana
       onGo={onGo}
+      onFollow={onFollow}
       onClose={onClose}
       {...over}
     />,
   )
   const dialog = host.querySelector('dialog.book-footnote') as HTMLDialogElement
-  return { host, dialog, onGo, onClose }
+  return { host, dialog, onGo, onFollow, onClose }
 }
 
 /** A press and release on `on`, and the click it makes there. */
@@ -72,6 +75,51 @@ describe('BookFootnote', () => {
     )
     act(() => go?.click())
     expect(onGo).toHaveBeenCalledOnce()
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('follows an in-book link in the note once on a click, on its marked words, or on Enter, and leaves a web link to the browser', () => {
+    const { dialog, onFollow, onGo, onClose } = opened()
+    const link = dialog.querySelector('a[data-link-block]') as HTMLElement
+    const click = (on: Element) => {
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true })
+      act(() => {
+        on.dispatchEvent(event)
+      })
+      return event
+    }
+    const enter = (on: Element) => {
+      const event = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+      })
+      act(() => {
+        on.dispatchEvent(event)
+      })
+      return event
+    }
+    // A click with no press before it, as a keyboard or a screen reader sends.
+    expect(click(link).defaultPrevented).toBe(true)
+    expect(onFollow).toHaveBeenCalledOnce()
+    expect(onFollow.mock.calls[0][0].dataset).toMatchObject({
+      linkBlock: '4',
+      linkEdition: 'ja',
+    })
+    const marked = dialog.querySelector('a[data-link-block] i') as Element
+    click(marked)
+    expect(onFollow).toHaveBeenCalledTimes(2)
+    expect(onFollow).toHaveBeenLastCalledWith(marked.closest('a'))
+    expect(enter(link).defaultPrevented).toBe(true)
+    expect(onFollow).toHaveBeenCalledTimes(3)
+    expect(onFollow).toHaveBeenLastCalledWith(link)
+    const web = dialog.querySelector('a[href]') as HTMLAnchorElement
+    expect(web.getAttribute('href')).toBe('https://x.org/')
+    expect(click(web).defaultPrevented).toBe(false)
+    expect(enter(web).defaultPrevented).toBe(false)
+    click(dialog.querySelector('.book-footnote-text') as Element)
+    expect(onFollow).toHaveBeenCalledTimes(3)
+    expect(onGo).not.toHaveBeenCalled()
     expect(onClose).not.toHaveBeenCalled()
   })
 

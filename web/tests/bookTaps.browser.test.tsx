@@ -129,6 +129,36 @@ const plated = {
   },
 }
 
+/** `book` with a link to the fourth block in the first block's words and in its note. */
+const noteLinked = {
+  ...book,
+  editions: {
+    en: {
+      ...book.editions.en,
+      blocks: book.editions.en.blocks.map((block, i) =>
+        i === 0
+          ? {
+              ...block,
+              marks: [
+                { kind: 'link', start: 6, end: 7, block: 5, note: true },
+                { kind: 'link', start: 8, end: 13, block: 3, note: false },
+              ],
+            }
+          : i === 5
+            ? {
+                text: 'Done, see three.',
+                heading: false,
+                sentences: [[0, 16]],
+                marks: [
+                  { kind: 'link', start: 6, end: 15, block: 3, note: false },
+                ],
+              }
+            : block,
+      ),
+    },
+  },
+}
+
 /** The book reader over the whole screen, as the app's route draws it, its images loaded. */
 async function reader(
   drawn: object = book,
@@ -270,6 +300,48 @@ describe('a finger’s tap on the book’s text', () => {
     await tapAt(beside.x, beside.y)
     await settled()
     expect(note()).toBeNull()
+  })
+
+  it('follows an in-book link in a note its tap opened on a tap, closing the note, to where that link in the text goes, and Back returns', async () => {
+    const host = await reader(noteLinked)
+    const text = host.querySelector('.book-text') as HTMLElement
+    const note = () =>
+      host.querySelector<HTMLDialogElement>('dialog.book-footnote')
+    const at = () => [topOf(text).block, Math.round(text.scrollTop)]
+    const start = at()
+    const reference = middleOf(
+      host.querySelector('[data-block="0"] a[data-link-note]') as Element,
+    )
+    await tapAt(reference.x, reference.y)
+    await settled()
+    expect(note()?.open).toBe(true)
+    const link = note()?.querySelector('a[data-link-block="3"]') as Element
+    const on = middleOf(link)
+    expect(document.elementFromPoint(on.x, on.y)?.closest('a')).toBe(link)
+    const { aimed } = clicks()
+    await tapAt(on.x, on.y)
+    await settled()
+    expect(aimed.map((target) => (target as Element).closest('a'))).toEqual([
+      link,
+    ])
+    // THE STATE THIS TEST NAMES: the tap's click followed the note's link.
+    expect(note()).toBeNull()
+    const landed = at()
+    expect(landed[0]).toBe(3)
+    act(() => backIn(host)?.click())
+    await settled()
+    expect(at()).toEqual(start)
+    // From the keyboard: the bars the jump brought up can cover the text's
+    // first line, and Escape would leave the book rather than take them away.
+    act(() => {
+      host
+        .querySelector('[data-block="0"] a[data-link-block="3"]')
+        ?.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+        )
+    })
+    await settled()
+    expect(at()).toEqual(landed)
   })
 
   it('keeps open the image its tap on a figure opened, and a tap beside the image closes it', async () => {

@@ -725,12 +725,12 @@ export function blockAt(at: number[], fraction: number): number {
 export const BOOK_KEYS: ReaderBinding[] = [
   {
     keys: ['ArrowRight', 'PageDown'],
-    label: 'the next page, or a screen down',
+    label: 'the next page or screen',
     resolve: () => ({ kind: 'step', by: 1 }),
   },
   {
     keys: ['ArrowLeft', 'PageUp'],
-    label: 'the page before, or a screen up',
+    label: 'the page or screen before',
     resolve: () => ({ kind: 'step', by: -1 }),
   },
   {
