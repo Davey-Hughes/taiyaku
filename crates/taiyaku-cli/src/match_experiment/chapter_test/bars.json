@@ -1,0 +1,22 @@
+{
+  "chapter_in_volume": 0.9,
+  "chapter_in_volume_pair": [
+    "Chapters/Go-Toubun no Hanayome - Fan Translated/Go-Toubun no Hanayome - Fan Translated - c068.5.cbz",
+    "Raw/Go-Toubun no Hanayome/Go-Toubun no Hanayome - v03.cbz",
+    0.75
+  ],
+  "copy": 0.5666666666666667,
+  "copy_pair": [
+    "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v5 c50.5.cbz",
+    "Chapters/Go-Toubun no Hanayome - Fan Translated/Go-Toubun no Hanayome - Fan Translated - c050.5.cbz",
+    0.4166666666666667
+  ],
+  "gap": 0.15,
+  "link_numbers": 2,
+  "wrong_placements": 0,
+  "members_sha256": "670ccfeaa6be5ac1221cbe205e148c172bfd62f9326433e85ae5621e250dddc7",
+  "pairs_sha256": "e6e3492bdae47b86ca16d074e949c6cde25a28ee259a81be9fa8ea674dfb962b",
+  "names_sha256": "fafb96c2b2014b90d001454e1a7cc8af517972f3c4e96e814a5abe9e89d49a8e",
+  "dev_scores_sha256": "6a14f82638babb5b49d1eb0843dcc87b8d83863beae07a8b03f5d71e80c0fa80",
+  "dev_verdicts_sha256": "00f736b5524b70b856663abeb7cdbb2cebca50da9fd8a8c78d37c3770309cabc"
+}

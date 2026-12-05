@@ -26,7 +26,7 @@ const COLUMNS: &str = "a\tb\tsource\tlabel\tvolume\tchapter\tpack\ta_slots\tb_sl
 /// One row of the first measurement's `scores.tsv`. `class` is the volume
 /// rule's cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Pr1Row {
+pub(in crate::match_experiment) struct Pr1Row {
     pub a: String,
     pub b: String,
     pub label: String,
@@ -48,7 +48,11 @@ impl Pr1Row {
     }
 }
 
-pub(super) fn number<T: FromStr>(pair: &str, column: &str, text: &str) -> Result<T, String>
+pub(in crate::match_experiment) fn number<T: FromStr>(
+    pair: &str,
+    column: &str,
+    text: &str,
+) -> Result<T, String>
 where
     T::Err: Display,
 {
@@ -107,7 +111,7 @@ fn read_row(line: &str) -> Result<Pr1Row, String> {
 }
 
 /// Every row of such a `scores.tsv`, the stamp and the header first.
-pub(super) fn read_pr1(text: &str) -> Result<Vec<Pr1Row>, String> {
+pub(in crate::match_experiment) fn read_pr1(text: &str) -> Result<Vec<Pr1Row>, String> {
     let mut lines = text.lines();
     if !lines.next().is_some_and(|stamp| stamp.starts_with("# ")) {
         return Err("the table does not open with a run's stamp".to_owned());
@@ -197,7 +201,7 @@ pub(super) fn read_frozen(text: &str) -> Result<FrozenBar, String> {
     serde_json::from_str(text).map_err(|e| format!("bar.json: {e}"))
 }
 
-pub(super) fn sha256_hex(text: &str) -> String {
+pub(in crate::match_experiment) fn sha256_hex(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");

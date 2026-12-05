@@ -33,7 +33,11 @@ pub(super) fn pairs() -> Vec<(String, String)> {
 }
 
 /// What in a fresh score differs from the row it repeats, with both values.
-pub(super) fn differs(row: &Pr1Row, f: &PairFeatures, runs: usize) -> Option<String> {
+pub(in crate::match_experiment) fn differs(
+    row: &Pr1Row,
+    f: &PairFeatures,
+    runs: usize,
+) -> Option<String> {
     let fields = [
         ("V", row.v_cell.clone(), format!("{:.6}", f.volume)),
         ("a_slots", row.a_slots.to_string(), f.a_slots.to_string()),
@@ -56,7 +60,7 @@ pub(super) fn differs(row: &Pr1Row, f: &PairFeatures, runs: usize) -> Option<Str
 
 /// The one scored row for a pair, written either way round: it is oriented by
 /// slot count, which the sample's order knows nothing of.
-pub(super) fn find<'r>(
+pub(in crate::match_experiment) fn find<'r>(
     a: &str,
     b: &str,
     dev: &'r [Pr1Row],
@@ -89,7 +93,7 @@ pub(super) fn holds_the_pair(sample: &[(String, String)], pair: &Pr1Row) -> Resu
 /// The `need`ed members' prints, by manifest position. A cache hit is refused:
 /// an entry written by earlier code would reproduce that code's scores and
 /// hide the very change the control is here to catch.
-pub(super) fn fresh_prints(
+pub(in crate::match_experiment) fn fresh_prints(
     cache: &Path,
     library: &Path,
     m: &Manifest,
@@ -114,7 +118,7 @@ pub(super) fn fresh_prints(
 
 /// A directory no run has written to. `create_dir` refuses one that exists,
 /// so two runs can never share entries.
-fn new_cache(ev: &Path) -> Result<PathBuf, String> {
+pub(in crate::match_experiment) fn new_cache(ev: &Path) -> Result<PathBuf, String> {
     let secs = (SystemTime::now().duration_since(UNIX_EPOCH))
         .map_err(|e| format!("the clock: {e}"))?
         .as_secs();

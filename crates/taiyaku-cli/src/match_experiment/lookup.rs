@@ -395,7 +395,7 @@ pub(super) fn lookup_txt(stamp: &str, cost: &Cost) -> String {
 }
 
 /// P2's share, in percent, of chapter queries a holding member must lead.
-const P2_PERCENT: usize = 90;
+pub(super) const P2_PERCENT: usize = 90;
 
 /// Whether `hits` of `n` is at least `percent`. No queries reach nothing,
 /// since a prediction nothing tested has not been shown to hold.

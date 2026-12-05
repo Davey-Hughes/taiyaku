@@ -13,7 +13,7 @@ use super::super::manifest::{ARCHIVES, DirRow, Kind, Manifest, Member, Split, dr
 
 /// One volume of the test, as `members.json` holds it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct TestMember {
+pub(in crate::match_experiment) struct TestMember {
     /// Relative to the library root.
     pub path: String,
     pub series: String,
@@ -45,7 +45,7 @@ const fn row(dir: &'static str, series: &'static str, edition: &'static str) -> 
 /// The directories under test, named exactly as they are on disk: the colour
 /// Hunter × Hunter directory's name ends in a space, and trimmed it finds
 /// nothing.
-pub(super) const ROWS: [DirRow; 11] = [
+pub(in crate::match_experiment) const ROWS: [DirRow; 11] = [
     row("Raw/Tongari Boushi no Atelier", "tongari", "raw"),
     row("Volumes/Tongari Boushi no Atelier", "tongari", "en"),
     row("Raw/RuriDragon", "ruridragon", "raw"),
@@ -133,7 +133,7 @@ pub(super) fn draft(library: &Path) -> Result<Vec<TestMember>, String> {
 }
 
 /// The members the test runs on.
-pub(super) fn committed() -> Vec<TestMember> {
+pub(in crate::match_experiment) fn committed() -> Vec<TestMember> {
     serde_json::from_str(include_str!("members.json")).expect("members.json parses")
 }
 
@@ -207,7 +207,7 @@ pub(super) fn all_pairs(n: usize) -> Vec<(usize, usize)> {
 }
 
 /// The members as the scoring code takes them.
-pub(super) fn to_manifest(members: &[TestMember]) -> Manifest {
+pub(in crate::match_experiment) fn to_manifest(members: &[TestMember]) -> Manifest {
     let members = (members.iter())
         .map(|m| Member {
             path: m.path.clone(),

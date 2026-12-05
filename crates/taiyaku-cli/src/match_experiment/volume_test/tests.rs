@@ -1346,7 +1346,7 @@ impl ScratchRepo {
     /// The facts as the harness asks for them, from the package's directory.
     fn facts(&self) -> GitFacts {
         let package = self.0.path().join("crates/taiyaku-cli");
-        git_facts(|args| Self::output(&package, args))
+        git_facts(|args| Self::output(&package, args), BAR_FILE)
     }
 
     fn later(&self) -> Vec<String> {

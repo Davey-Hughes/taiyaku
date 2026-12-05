@@ -634,7 +634,7 @@ fn unclassified(m: &Member) -> bool {
     }
 }
 
-fn stem(name: &str) -> &str {
+pub(in crate::match_experiment) fn stem(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, ext)) if ARCHIVES.contains(&ext.to_ascii_lowercase().as_str()) => stem,
         _ => name,
@@ -643,7 +643,7 @@ fn stem(name: &str) -> &str {
 
 /// `name` with every parenthesised group blanked, so that a `(2023)` year or a
 /// `(2003-2018)` run never reads as a number.
-fn without_parens(name: &str) -> String {
+pub(in crate::match_experiment) fn without_parens(name: &str) -> String {
     let mut depth = 0_u32;
     (name.chars())
         .map(|c| {
@@ -672,15 +672,15 @@ fn first<T>(text: &str, at: fn(&[u8], usize) -> Option<T>) -> Option<T> {
 
 /// A marker letter starts a token only after a non-alphanumeric byte, so the
 /// `v` in `Dev01` or the `c` in `Dc5` is part of a word, not a marker.
-fn starts_token(b: &[u8], i: usize) -> bool {
+pub(in crate::match_experiment) fn starts_token(b: &[u8], i: usize) -> bool {
     i == 0 || !b[i - 1].is_ascii_alphanumeric()
 }
 
-fn ends_token(b: &[u8], i: usize) -> bool {
+pub(in crate::match_experiment) fn ends_token(b: &[u8], i: usize) -> bool {
     b.get(i).is_none_or(|c| !c.is_ascii_alphanumeric())
 }
 
-fn digits_end(b: &[u8], i: usize) -> usize {
+pub(in crate::match_experiment) fn digits_end(b: &[u8], i: usize) -> usize {
     i + b[i..].iter().take_while(|c| c.is_ascii_digit()).count()
 }
 
@@ -776,7 +776,7 @@ pub(super) fn is_omnibus_name(dir_and_file: &str) -> bool {
             .any(|w| lower.contains(w))
 }
 
-fn volume_like(kind: Kind) -> bool {
+pub(super) fn volume_like(kind: Kind) -> bool {
     matches!(kind, Kind::Volume | Kind::Collected)
 }
 

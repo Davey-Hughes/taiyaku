@@ -225,10 +225,10 @@ impl Freeze {
 
 /// What git says of the checkout, each answer `None` where git could not give it.
 #[derive(Debug, Clone, Default)]
-pub(super) struct GitFacts {
-    /// `bar.json` as HEAD commits it.
+pub(in crate::match_experiment) struct GitFacts {
+    /// The bar file as HEAD commits it.
     pub committed: Option<String>,
-    /// The commits touching `bar.json`.
+    /// The commits touching the bar file.
     pub touching: Option<String>,
     /// The hash and time of the commit that froze it.
     pub commit: Option<String>,
@@ -238,12 +238,16 @@ pub(super) struct GitFacts {
     pub later: Option<String>,
 }
 
-/// Asks `ask`, which runs git in this package's directory, for the facts. The
-/// paths are given from the repository's top for that reason. `-m` keeps a merge
-/// from hiding what it or its side branch brought in, and `--no-renames` keeps a
-/// file moved onto the verdicts from reading as the verdicts alone.
-pub(super) fn git_facts(ask: impl Fn(&[&str]) -> Option<String>) -> GitFacts {
-    let touching = ask(&["log", "--format=%H", "--", BAR_FILE]);
+/// Asks `ask`, which runs git in this package's directory, for the facts about
+/// `bar_file`, a path from this package. The other paths are given from the
+/// repository's top for that reason. `-m` keeps a merge from hiding what it or
+/// its side branch brought in, and `--no-renames` keeps a file moved onto the
+/// verdicts from reading as the verdicts alone.
+pub(in crate::match_experiment) fn git_facts(
+    ask: impl Fn(&[&str]) -> Option<String>,
+    bar_file: &str,
+) -> GitFacts {
+    let touching = ask(&["log", "--format=%H", "--", bar_file]);
     let freeze = (touching.as_deref().map(str::trim))
         .filter(|commits| !commits.is_empty() && !commits.contains('\n'));
     let later = freeze.and_then(|freeze| {
@@ -261,8 +265,8 @@ pub(super) fn git_facts(ask: impl Fn(&[&str]) -> Option<String>) -> GitFacts {
         ])
     });
     GitFacts {
-        committed: ask(&["show", &format!("HEAD:./{BAR_FILE}")]),
-        commit: ask(&["log", "-1", "--format=%h %ct", "--", BAR_FILE]),
+        committed: ask(&["show", &format!("HEAD:./{bar_file}")]),
+        commit: ask(&["log", "-1", "--format=%h %ct", "--", bar_file]),
         status: ask(&["status", "--porcelain", "--untracked-files=normal"]),
         touching,
         later,
@@ -283,7 +287,10 @@ fn derived_by_the_rule(text: &str, freeze: &Freeze) -> Result<(), String> {
 
 /// Refuses code committed since the freeze, `allowed` paths apart: the bar's
 /// meaning rests on the scoring and judging code it was frozen with.
-fn no_code_since_the_freeze(later: Option<&str>, allowed: &[&str]) -> Result<(), String> {
+pub(in crate::match_experiment) fn no_code_since_the_freeze(
+    later: Option<&str>,
+    allowed: &[&str],
+) -> Result<(), String> {
     let Some(later) = later else {
         return Err("git could not list the commits since the freeze".to_owned());
     };
@@ -302,7 +309,7 @@ fn no_code_since_the_freeze(later: Option<&str>, allowed: &[&str]) -> Result<(),
 
 /// Refuses uncommitted changes anywhere in the repository. The stamp looks only
 /// at this module, and the code that fingerprints and aligns lives outside it.
-fn all_committed(status: Option<&str>) -> Result<(), String> {
+pub(in crate::match_experiment) fn all_committed(status: Option<&str>) -> Result<(), String> {
     match status.map(str::trim) {
         None => Err("git could not say whether the checkout is committed".to_owned()),
         Some("") => Ok(()),

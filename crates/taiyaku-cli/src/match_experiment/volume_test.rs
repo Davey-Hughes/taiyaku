@@ -12,17 +12,17 @@ use std::path::{Path, PathBuf};
 use super::manifest::Adjudication;
 use super::{Log, git, material, refuse_unusable, stamp};
 
-mod bar;
-mod control;
-mod members;
+pub(in crate::match_experiment) mod bar;
+pub(in crate::match_experiment) mod control;
+pub(in crate::match_experiment) mod members;
 mod reproduce;
-mod run;
+pub(in crate::match_experiment) mod run;
 mod tests;
 mod unread;
 
 /// The first measurement's evidence directory. It must be set once the library
 /// is, since a run that skipped what it holds would look like one that passed.
-fn pr1_evidence() -> PathBuf {
+pub(in crate::match_experiment) fn pr1_evidence() -> PathBuf {
     let Ok(pr1) = std::env::var("TAIYAKU_MATCH_PR1_EVIDENCE") else {
         panic!("TAIYAKU_MATCH_LIBRARY is set but TAIYAKU_MATCH_PR1_EVIDENCE is not");
     };
@@ -63,7 +63,8 @@ fn committed_bar() -> bar::FrozenBar {
     let file = bar_path();
     let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
     let freeze = freeze_inputs(&pr1_evidence());
-    run::finished_bar(&text, &freeze, &run::git_facts(git)).unwrap_or_else(|why| panic!("{why}"))
+    run::finished_bar(&text, &freeze, &run::git_facts(git, run::BAR_FILE))
+        .unwrap_or_else(|why| panic!("{why}"))
 }
 
 /// Drafts the members from names alone into the committed `members.json`,
@@ -142,7 +143,7 @@ fn score_volume_test() {
         &material,
         compiled.as_deref(),
         &freeze_inputs(&pr1),
-        &run::git_facts(git),
+        &run::git_facts(git, run::BAR_FILE),
         &stamp("score_volume_test"),
         &verdicts(),
         |log| control::run(&material.library, &material.evidence, &pr1, log),
