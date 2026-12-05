@@ -23,7 +23,7 @@ const book: Book = {
       blocks: [
         { text: 'CHAPTER ONE', heading: true, sentences: [[0, 11]] },
         {
-          text: 'Mr. and Mrs. Dursley were proud to say.',
+          text: 'Dr. and Mrs. Velloby kept bees at home.',
           heading: false,
           sentences: [[0, 39]],
         },
@@ -34,8 +34,8 @@ const book: Book = {
       language: 'ko',
       blocks: [
         { text: '1장', heading: true, sentences: [[0, 2]] },
-        { text: '더즐리 부부는', heading: false, sentences: [[0, 7]] },
-        { text: '자랑했다.', heading: false, sentences: [[0, 5]] },
+        { text: '벨로비 부부는', heading: false, sentences: [[0, 7]] },
+        { text: '집에서 벌을 쳤다.', heading: false, sentences: [[0, 10]] },
       ],
     },
   },
@@ -87,7 +87,7 @@ describe('the notes an edition shows', () => {
 })
 
 describe('a block cut by its highlights', () => {
-  const text = 'Mr. and Mrs. Dursley'
+  const text = 'Dr. and Mrs. Velloby'
 
   it('is one run with none', () => {
     expect(segments(text, [])).toEqual([{ text }])
@@ -101,9 +101,9 @@ describe('a block cut by its highlights', () => {
       created: '2026-11-15T11:00:00.000Z',
     })
     expect(segments(text, [newer, older])).toEqual([
-      { text: 'Mr. ', note: older },
+      { text: 'Dr. ', note: older },
       { text: 'and Mrs.', note: newer },
-      { text: ' Dursley' },
+      { text: ' Velloby' },
     ])
   })
 
@@ -111,8 +111,8 @@ describe('a block cut by its highlights', () => {
     const whole = note({ id: 'p' })
     const past = note({ id: 'x', text: { start: 13, end: 99 } })
     expect(segments(text, [whole, past])).toEqual([
-      { text: 'Mr. and Mrs. ' },
-      { text: 'Dursley', note: past },
+      { text: 'Dr. and Mrs. ' },
+      { text: 'Velloby', note: past },
     ])
   })
 })
@@ -330,9 +330,9 @@ describe('a new note', () => {
 describe('what a note marks', () => {
   it('is its highlighted words, or its block’s opening, cut to a length', () => {
     expect(excerpt(book, note({ text: { start: 4, end: 20 } }))).toBe(
-      'and Mrs. Dursley',
+      'and Mrs. Velloby',
     )
-    expect(excerpt(book, note({}), 12)).toBe('Mr. and Mrs…')
+    expect(excerpt(book, note({}), 12)).toBe('Dr. and Mrs…')
     expect(excerpt(book, note({ edition: 'gone' }))).toBe('')
   })
 
@@ -406,13 +406,13 @@ describe('words for Anki', () => {
     const word = note({
       id: 'w',
       text: { start: 13, end: 20 },
-      body: 'Dursley [name]: a surname',
+      body: 'Velloby [name]: a surname',
     })
     const bare = note({ id: 'b', text: { start: 0, end: 3 } })
     const paragraph = note({ id: 'p' })
     expect(ankiCsv(book, [word, bare, paragraph]).split('\n')).toEqual([
-      'Dursley,Dursley [name]: a surname<br><i>Mr. and Mrs. Dursley were proud to say.</i>',
-      'Mr.,<i>Mr. and Mrs. Dursley were proud to say.</i>',
+      'Velloby,Velloby [name]: a surname<br><i>Dr. and Mrs. Velloby kept bees at home.</i>',
+      'Dr.,<i>Dr. and Mrs. Velloby kept bees at home.</i>',
     ])
   })
 
@@ -426,7 +426,7 @@ describe('words for Anki', () => {
           blocks: [
             book.editions.en.blocks[0],
             {
-              text: 'They were proud. They were normal.',
+              text: 'They kept hives. They sold it all.',
               heading: false,
               sentences: [
                 [0, 16],
@@ -438,24 +438,24 @@ describe('words for Anki', () => {
       },
     }
     const word = note({ id: 'w', text: { start: 10, end: 15 } })
-    expect(ankiCsv(two, [word])).toBe('proud,<i>They were proud.</i>')
+    expect(ankiCsv(two, [word])).toBe('hives,<i>They kept hives.</i>')
   })
 
   it('quotes a field holding a comma or a quote', () => {
     const word = note({
       id: 'q',
       text: { start: 0, end: 7 },
-      body: 'a "title", said before a name',
+      body: 'a "pair", said of two names',
     })
     expect(ankiCsv(book, [word])).toBe(
-      'Mr. and,"a ""title"", said before a name<br><i>Mr. and Mrs. Dursley were proud to say.</i>"',
+      'Dr. and,"a ""pair"", said of two names<br><i>Dr. and Mrs. Velloby kept bees at home.</i>"',
     )
   })
 
   it('quotes a field holding a carriage return', () => {
     const word = note({ id: 'r', text: { start: 0, end: 3 }, body: 'a\rb' })
     expect(ankiCsv(book, [word])).toBe(
-      'Mr.,"a\rb<br><i>Mr. and Mrs. Dursley were proud to say.</i>"',
+      'Dr.,"a\rb<br><i>Dr. and Mrs. Velloby kept bees at home.</i>"',
     )
   })
 

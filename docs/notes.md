@@ -26802,9 +26802,9 @@ and a `ko`.
 - The series page linked each volume to `/book/…`, and the first
   `GET /api/works/{work}/book` for volume 1 answered in 1.2 s, alignment
   included: 3,248 English blocks, 3,629 Korean, 3,230 links.
-- In the browser, English block 45 ("At half past eight, Mr. Dursley picked
-  up his briefcase…") at the top, Space showed Korean block 48 ("8시 30분에
-  더즐리 씨는 서류가방을 집어 들고…") at the top, and Space again English 45.
+- In the browser, English block 45 at the top, Space showed Korean block 48,
+  which opens with the same words in Korean, at the top, and Space again
+  English 45.
 - Scrolled to English block 115 and reloaded, the reader opened at 115.
 
 Not yet right: an edition's label is its key (`en`, `ko`) until a person

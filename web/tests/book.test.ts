@@ -229,15 +229,15 @@ describe("a book's contents", () => {
     heading('CONTENTS'),
     para('x'),
     heading('CHAPTER ONE'),
-    heading('THE BOY WHO LIVED'),
-    para('Mr. and Mrs. Dursley'),
+    heading('THE HIVES BY THE HARBOUR'),
+    para('Dr. and Mrs. Velloby'),
     heading('CHAPTER TWO'),
   ]
 
   it('takes each run of headings as one entry, at its first block', () => {
     expect(contents(blocks)).toEqual([
       { block: 0, lines: ['CONTENTS'] },
-      { block: 2, lines: ['CHAPTER ONE', 'THE BOY WHO LIVED'] },
+      { block: 2, lines: ['CHAPTER ONE', 'THE HIVES BY THE HARBOUR'] },
       { block: 5, lines: ['CHAPTER TWO'] },
     ])
   })
