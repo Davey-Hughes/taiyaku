@@ -966,3 +966,129 @@ describe('the two-page test material', () => {
     expect(b.top, 'alongside its base').toBeLessThan(r.bottom)
   })
 })
+
+/**
+ * The character of a block's own words, not a reading, inside `region` and
+ * nearest its middle, that a press there reaches and a word can begin on:
+ * the character and the middle of its box.
+ */
+function characterIn(text: HTMLElement, region: DOMRect) {
+  const range = document.createRange()
+  const [mx, my] = [
+    region.left + region.width / 2,
+    region.top + region.height / 2,
+  ]
+  let nearest: { character: string; x: number; y: number } | undefined
+  const off = (x: number, y: number) => Math.hypot(x - mx, y - my)
+  for (const words of text.querySelectorAll('[data-block] > [data-text]')) {
+    const walker = document.createTreeWalker(words, NodeFilter.SHOW_TEXT)
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const own = node as Text
+      if (own.parentElement?.closest('rt')) continue
+      range.selectNodeContents(own)
+      if (![...range.getClientRects()].some((rect) => meets(rect, region))) {
+        continue
+      }
+      for (let i = 0; i < own.length; i++) {
+        range.setStart(own, i)
+        range.setEnd(own, i + 1)
+        const box = range.getClientRects()[0]
+        const character = own.data[i]
+        if (
+          !box ||
+          !inside(box, region) ||
+          !/^[\p{Alphabetic}\p{N}]/u.test(character)
+        ) {
+          continue
+        }
+        const x = box.left + box.width / 2
+        const y = box.top + box.height / 2
+        if (!text.contains(document.elementFromPoint(x, y))) continue
+        if (!nearest || off(x, y) < off(nearest.x, nearest.y)) {
+          nearest = { character, x, y }
+        }
+      }
+    }
+  }
+  if (!nearest) throw new Error(`no character in ${at(region)}`)
+  return nearest
+}
+
+/**
+ * A tap on a word is read by the engine's own caret at the point, and
+ * WebKit's is the iPad's. Made by events here, since a real touch needs the
+ * CDP only Chromium has.
+ */
+describe('a tap on a word with the look-up mode on', () => {
+  it('looks a word up from a tap in either outer third of a spread, turning no spread, in this engine', async () => {
+    localStorage.setItem('taiyaku.prefs.lookup', JSON.stringify({ on: true }))
+    onTestFinished(() => localStorage.removeItem('taiyaku.prefs.lookup'))
+    const text = await opened(LANDSCAPE, botchan(), SPREAD, {})
+    // A dictionary that takes each character asked from for a word of its
+    // own, so a look-up is asked from the character tapped.
+    const served = fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) =>
+        url.startsWith('/api/dictionary/ja/at/')
+          ? Promise.resolve(Response.json({ length: 1, entries: [] }))
+          : served(url, init),
+      ),
+    )
+    const asked = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.map(([url]) => decodeURIComponent(String(url)))
+        .filter((url) => url.startsWith('/api/dictionary/ja/at/'))
+    // A spread on, so that a turn either way would move the text.
+    await pressed('PageDown')
+    const scrolledAtUp: number[] = []
+    const heard = () => scrolledAtUp.push(Math.abs(text.scrollLeft))
+    window.addEventListener('pointerup', heard)
+    onTestFinished(() => window.removeEventListener('pointerup', heard))
+    const area = (text.closest('.book-area') as Element).getBoundingClientRect()
+    const third = area.width / 3
+    for (const [side, left] of [
+      ['left', area.left],
+      ['right', area.right - third],
+    ] as const) {
+      const { first } = pageBoxes(text)
+      const word = characterIn(
+        text,
+        new DOMRect(
+          left,
+          first.top + first.height / 4,
+          third,
+          first.height / 2,
+        ),
+      )
+      const target = document.elementFromPoint(word.x, word.y) as Element
+      const tap = {
+        pointerType: 'touch',
+        isPrimary: true,
+        clientX: word.x,
+        clientY: word.y,
+        bubbles: true,
+      }
+      const before = asked().length
+      const scrolled = Math.abs(text.scrollLeft)
+      expect(scrolled, side).toBeGreaterThan(0)
+      for (const type of ['pointerdown', 'pointerup']) {
+        await act(async () => {
+          target.dispatchEvent(new PointerEvent(type, tap))
+        })
+      }
+      await settled()
+      // THE STATE THIS TEST NAMES: looked up from the character tapped, and
+      // no spread turned at the tap.
+      expect(asked(), side).toHaveLength(before + 1)
+      expect(asked()[before], side).toMatch(
+        new RegExp(`^/api/dictionary/ja/at/${word.character}`),
+      )
+      expect(scrolledAtUp.at(-1), side).toBe(scrolled)
+      await pressed('Escape')
+      // Past the time the next tap would be this one's second.
+      await act(() => new Promise((done) => setTimeout(done, 350)))
+    }
+  })
+})
