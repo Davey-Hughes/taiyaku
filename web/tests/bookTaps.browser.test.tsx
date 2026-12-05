@@ -29,6 +29,7 @@ import {
   SPREAD,
 } from './support/spreadReader'
 import {
+  boxAt,
   inside,
   meets,
   pageBoxes,
@@ -1087,10 +1088,18 @@ const pagesAtUp = (text: HTMLElement) => {
   return at
 }
 
+/** The reader's dictionary requests since `fetch` was last stubbed, decoded. */
+const dictionaryAsked = () =>
+  vi
+    .mocked(fetch)
+    .mock.calls.map(([url]) => decodeURIComponent(String(url)))
+    .filter((url) => url.startsWith('/api/dictionary/'))
+
 /**
  * A tap or click on a paged book's outer third turns the page at its
  * `pointerup`, before the browser sends the press's mouse events and click,
- * each to whatever is drawn there by then.
+ * each to whatever is drawn there by then; with the look-up mode on, one on
+ * a word looks it up instead.
  */
 describe('a tap or click on a paged book’s outer third', () => {
   // Each block opens a page, so what a turn draws under the point is known.
@@ -1332,6 +1341,90 @@ describe('a tap or click on a paged book’s outer third', () => {
     await settled()
     // THE STATE THIS TEST NAMES: Space reached the reader.
     expect(textOf(host).lang).toBe('fr')
+  })
+
+  it('with the look-up mode on, looks a word up from a mouse’s click on it in the right third, turning no page, and a drag there still selects', async () => {
+    localStorage.setItem('taiyaku.prefs.lookup', JSON.stringify({ on: true }))
+    onTestFinished(() => localStorage.removeItem('taiyaku.prefs.lookup'))
+    const host = await reader(edged(false))
+    // A dictionary that knows no word, which the panel says.
+    const served = fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) =>
+        url.startsWith('/api/dictionary/')
+          ? Promise.resolve(Response.json([]))
+          : served(url, init),
+      ),
+    )
+    const text = textOf(host)
+    const box = text.getBoundingClientRect()
+    const lines = (
+      host.querySelector('.book-text [data-block="0"]') as Element
+    ).getBoundingClientRect()
+    const rightThird = (top: number, bottom: number) =>
+      new DOMRect(
+        box.left + (box.width * 2) / 3,
+        top,
+        box.width / 3,
+        bottom - top,
+      )
+    const toolbar = () =>
+      document.querySelector('[role="toolbar"][aria-label="Selection"]')
+    // On the first line, whose right third is letters: an English word takes
+    // in no digit (`wordAt`), so a digit there is no word.
+    const opening = boxAt(text, { block: '0', at: 0 }) as DOMRect
+    const word = nearestCharacter(
+      text,
+      rightThird(opening.top, opening.bottom),
+      box.left + (box.width * 5) / 6,
+    )
+    expect(word.character).toMatch(/^\p{L}$/u)
+    await act(async () => {
+      await mouse.moveTo(word.x, word.y)
+      await mouse.press()
+      await mouse.release()
+    })
+    await settled()
+    // THE STATE THIS TEST NAMES: the click looked up and lit the word it was
+    // on, turning no page.
+    const lit = window.getSelection()?.toString() ?? ''
+    expect(lit).toContain(word.character)
+    expect(dictionaryAsked()).toEqual([`/api/dictionary/en/${lit}`])
+    expect(pageOf(text)).toBe(0)
+    expect(toolbar()).toBeNull()
+    // Another word's first letter, on a later line, so the press starts a
+    // selection of its own rather than dragging the word lit.
+    const letters = wordsIn(text, '0')
+      .map((node) => node.data)
+      .join('')
+    const later = rightThird(opening.bottom, lines.bottom)
+    const first = [...letters.matchAll(/(?<![\p{L}\p{N}])\p{L}/gu)]
+      .map((m) => boxAt(text, { block: '0', at: m.index ?? 0 }))
+      .find(
+        (b) =>
+          b !== undefined &&
+          inside(b, later) &&
+          reached(text, b.left + b.width / 2, b.top + b.height / 2),
+      )
+    if (!first) throw new Error('no word begins on a later line there')
+    // On whole pixels: from a press on a fraction of one, Chromium's drag here
+    // moves a caret and selects nothing.
+    const from = {
+      x: Math.round(first.left + first.width / 2),
+      y: Math.round(first.top + first.height / 2),
+    }
+    await act(async () => {
+      await mouse.moveTo(from.x, from.y)
+      await mouse.press()
+      await mouse.along(from.x, from.y, 0, -60)
+      await mouse.release()
+    })
+    await settled()
+    expect(window.getSelection()?.toString()).not.toBe('')
+    expect(toolbar()).not.toBeNull()
+    expect(dictionaryAsked()).toHaveLength(1)
+    expect(pageOf(text)).toBe(0)
   })
 })
 
@@ -1748,14 +1841,77 @@ function botchanInEnglish(): Book {
 }
 
 /**
+ * The character of a block's words shown inside `region` that lies nearest
+ * `x` across and that a look-up starts a word from: where it is in its
+ * block, the character, and the middle of its box. One no press reaches is
+ * passed over, unless `passCovered` is false, when the nearest being such a
+ * one is an error.
+ */
+function nearestCharacter(
+  text: HTMLElement,
+  region: DOMRect,
+  x: number,
+  passCovered = true,
+): { spot: Spot; character: string; x: number; y: number } {
+  const range = document.createRange()
+  let nearest:
+    | { spot: Spot; character: string; x: number; y: number }
+    | undefined
+  for (const words of text.querySelectorAll('[data-block] > [data-text]')) {
+    const block = words.parentElement?.getAttribute('data-block') ?? ''
+    let at = 0
+    for (const node of wordsIn(text, block)) {
+      range.selectNodeContents(node)
+      if ([...range.getClientRects()].some((rect) => meets(rect, region))) {
+        for (let i = 0; i < node.length; i++) {
+          range.setStart(node, i)
+          range.setEnd(node, i + 1)
+          const box = range.getClientRects()[0]
+          const character = node.data[i]
+          if (
+            !box ||
+            !inside(box, region) ||
+            !/^[\p{Alphabetic}\p{N}]/u.test(character)
+          ) {
+            continue
+          }
+          const middle = box.left + box.width / 2
+          const across = box.top + box.height / 2
+          // Laid out on a page beside the one shown, or under a panel, it
+          // has a box but no press reaches it.
+          if (passCovered && !reached(text, middle, across)) continue
+          if (!nearest || Math.abs(middle - x) < Math.abs(nearest.x - x)) {
+            nearest = {
+              spot: { block, at: at + i },
+              character,
+              x: middle,
+              y: across,
+            }
+          }
+        }
+      }
+      at += node.length
+    }
+  }
+  if (!nearest) throw new Error('no character in the region')
+  if (!reached(text, nearest.x, nearest.y)) {
+    throw new Error(`no press reaches ${nearest.character}, the nearest`)
+  }
+  return nearest
+}
+
+/** Whether a press at `x`, `y` lands on `text`. */
+const reached = (text: HTMLElement, x: number, y: number): boolean =>
+  text.contains(document.elementFromPoint(x, y))
+
+/**
  * Two pages side by side take a tap as one page does (spec 2026-11-28
  * §6.9): by the reading area's thirds (O598), not by the spread's own box
- * nor by each page's, so the middle third covers the spine and a band of
- * each page beside it, and it alone shows the bars, looks a word up and
- * peeks. An outer third turns a spread at once (O579), the left one forward
- * where the text is vertical, as a printed book's pages are turned. Compared,
- * no spread is set, and a tap on an outer third waits as it does on one page
- * (O591).
+ * nor by each page's. A tap on no word shows the bars from the middle third,
+ * which covers the spine and a band of each page, and turns a spread at once
+ * from an outer one (O579), the left forward where the text is vertical, as
+ * a printed book's are. With the look-up mode on, a word anywhere is looked
+ * up (O682). Compared, no spread is set and an outer third waits (O591).
  */
 describe('a finger’s tap on two pages side by side', () => {
   afterAll(() => vi.unstubAllGlobals())
@@ -1825,63 +1981,29 @@ describe('a finger’s tap on two pages side by side', () => {
 
   /** Each look-up asked from a tapped character, decoded. */
   const lookUpsAsked = () =>
-    vi
-      .mocked(fetch)
-      .mock.calls.map(([url]) => decodeURIComponent(String(url)))
-      .filter((url) => url.startsWith('/api/dictionary/ja/at/'))
+    dictionaryAsked().filter((url) => url.startsWith('/api/dictionary/ja/at/'))
 
   /**
    * The character of a block's words on the second page of the spread
    * showing that lies nearest the spine, in the middle half of the page's
    * height, clear of the bars, and that a look-up starts a word from: where
-   * it is in its block, the character, and the middle of its box.
+   * it is in its block, the character, and the middle of its box. One no
+   * press reaches there is an error, not passed over: the tests press beside
+   * the spine, and a character further out is not what they hold.
    */
   function besideTheSpine(text: HTMLElement) {
     const { second, spine } = pageBoxes(text)
-    const middle = new DOMRect(
-      second.left,
-      second.top + second.height / 4,
-      second.width,
-      second.height / 2,
+    return nearestCharacter(
+      text,
+      new DOMRect(
+        second.left,
+        second.top + second.height / 4,
+        second.width,
+        second.height / 2,
+      ),
+      spine,
+      false,
     )
-    const range = document.createRange()
-    let nearest:
-      | { spot: Spot; character: string; x: number; y: number }
-      | undefined
-    for (const words of text.querySelectorAll('[data-block] > [data-text]')) {
-      const block = words.parentElement?.getAttribute('data-block') ?? ''
-      let at = 0
-      for (const node of wordsIn(text, block)) {
-        range.selectNodeContents(node)
-        if ([...range.getClientRects()].some((rect) => meets(rect, middle))) {
-          for (let i = 0; i < node.length; i++) {
-            range.setStart(node, i)
-            range.setEnd(node, i + 1)
-            const box = range.getClientRects()[0]
-            const character = node.data[i]
-            if (
-              !box ||
-              !inside(box, middle) ||
-              !/^[\p{Alphabetic}\p{N}]/u.test(character)
-            ) {
-              continue
-            }
-            const x = box.left + box.width / 2
-            if (!nearest || Math.abs(x - spine) < Math.abs(nearest.x - spine)) {
-              nearest = {
-                spot: { block, at: at + i },
-                character,
-                x,
-                y: box.top + box.height / 2,
-              }
-            }
-          }
-        }
-        at += node.length
-      }
-    }
-    if (!nearest) throw new Error('no character on the second page')
-    return nearest
   }
 
   describe.each([
@@ -1993,6 +2115,92 @@ describe('a finger’s tap on two pages side by side', () => {
       expect(peek?.textContent).toBe(`Paragraph ${again.spot.block}.`)
     })
 
+    it('on a spread with the look-up mode on, looks a word up from a tap in either outer third and peeks on a double tap there, turning no spread, and turns from a tap on no word at the area’s edge', async () => {
+      const { text, reader, area } = await landscape(SPREAD, typeset, true)
+      expect(text.dataset.spread).toBe('true')
+      // A spread on, so that a turn either way would move the text.
+      await pressed('PageDown')
+      expect(screenOf(text)).toBe(1)
+      const third = area.width / 3
+      const [back, on] = vertical
+        ? [area.right - third, area.left]
+        : [area.left, area.right - third]
+      const wordIn = (left: number) => {
+        const { first } = pageBoxes(text)
+        return nearestCharacter(
+          text,
+          new DOMRect(
+            left,
+            first.top + first.height / 4,
+            third,
+            first.height / 2,
+          ),
+          left + third / 2,
+        )
+      }
+      const ups = screensAtUp(text)
+      // A look-up docks its panel at its tap's `pointerup` and sets the text
+      // in beside it, on spreads of its own; a turn leaves it undocked.
+      const docked: boolean[] = []
+      const heard = () => docked.push(reader.dataset.panel === 'lookup')
+      window.addEventListener('pointerup', heard)
+      onTestFinished(() => window.removeEventListener('pointerup', heard))
+      for (const left of [back, on]) {
+        const word = wordIn(left)
+        const asked = lookUpsAsked().length
+        await tapAt(word.x, word.y)
+        await waited()
+        // THE STATE THIS TEST NAMES: the word looked up at its tap's
+        // `pointerup`, turning no spread, and brought into sight.
+        expect(docked.at(-1)).toBe(true)
+        expect(lookUpsAsked()).toHaveLength(asked + 1)
+        expect(lookUpsAsked().at(-1)).toMatch(
+          new RegExp(`^/api/dictionary/ja/at/${word.character}`),
+        )
+        expect(lookUpTitle()).toBe(word.character)
+        expect(reader.dataset.panel).toBe('lookup')
+        expect(barsUp(reader)).toBe(false)
+        expect(showing(text, word.spot)).toBe(true)
+        expectSpread(text, screenOf(text), 'the spread the look-up shows')
+        await pressed('Escape')
+        await waited()
+      }
+      const again = wordIn(on)
+      const asked = lookUpsAsked().length
+      const at = docked.length
+      // Stamped 150 ms apart and sent further apart than any double tap, as
+      // in the middle third.
+      const stamp = Date.now() / 1000
+      await tapAt(again.x, again.y, stamp)
+      await waited(700)
+      await tapAt(again.x, again.y, stamp + 0.15)
+      await waited(400)
+      // The second `pointerup` the reader takes as a double tap's, and it
+      // goes no further.
+      expect(docked.slice(at)).toEqual([true])
+      expect(lookUpsAsked()).toHaveLength(asked + 1)
+      expect(lookUpTitle()).toBeUndefined()
+      const peek = reader.querySelector('.book-peek')
+      expect(peek?.closest('[data-block]')?.getAttribute('data-block')).toBe(
+        again.spot.block,
+      )
+      expect(peek?.textContent).toBe(`Paragraph ${again.spot.block}.`)
+      const { first } = pageBoxes(text)
+      const y = first.top + first.height / 2
+      const edges = vertical
+        ? [area.left + 4, area.right - 4]
+        : [area.right - 4, area.left + 4]
+      for (const x of edges) {
+        const hit = document.elementFromPoint(x, y)
+        expect(hit === text || hit?.matches('.book-area')).toBe(true)
+      }
+      const looked = lookUpsAsked().length
+      const screen = screenOf(text)
+      for (const x of edges) await tapAt(x, y)
+      expect(ups.slice(-2)).toEqual([screen + 1, screen])
+      expect(lookUpsAsked()).toHaveLength(looked)
+    })
+
     it('compared, two pages on, a tap on an outer third waits as before and no spread is set', async () => {
       const { text, reader, area } = await landscape(
         { mode: 'compare', paged: true, twoPages: true },
@@ -2014,14 +2222,36 @@ describe('a finger’s tap on two pages side by side', () => {
       expect(barsUp(reader)).toBe(false)
     })
   })
+
+  it('on a vertical spread with the look-up mode on, turns at once from a finger’s tap on the room above or below the pages in an outer third, looking nothing up', async () => {
+    const { text, area } = await landscape(SPREAD, { vertical: true }, true)
+    expect(text.dataset.spread).toBe('true')
+    await pressed('PageDown')
+    const box = text.getBoundingClientRect()
+    const third = area.width / 3
+    const taps = [
+      [area.left + third / 2, (area.top + box.top) / 2],
+      [area.right - third / 2, (box.bottom + area.bottom) / 2],
+    ] as const
+    for (const [x, y] of taps) {
+      expect(document.elementFromPoint(x, y)?.matches('.book-area')).toBe(true)
+    }
+    const ups = screensAtUp(text)
+    for (const [x, y] of taps) await tapAt(x, y)
+    // THE STATE THIS TEST NAMES: a spread on from the left third, back from
+    // the right.
+    expect(ups).toEqual([2, 1])
+    expect(lookUpsAsked()).toEqual([])
+  })
 })
 
 /**
- * A paged book's cover, a page image, takes a tap as a page of words does:
- * an outer third turns the page at the tap's `pointerup`, and the middle
- * third shows or hides the bars after the wait a double tap needs, unless the
- * tap is on the picture of a cover set in a link, which follows the link. The
- * third a point is in is `pageTurnedBy`'s for the link as for the turn.
+ * A paged book's cover, a page image, takes a tap as a page of words takes
+ * one on no word, the look-up mode on or off: an outer third turns the page
+ * at the tap's `pointerup`, and the middle third shows or hides the bars after
+ * the wait a double tap needs, unless the tap is on the picture of a cover set
+ * in a link, which follows the link. The third a point is in is
+ * `pageTurnedBy`'s for the link as for the turn.
  */
 describe('a tap on a paged book’s cover, as on a page of words', () => {
   afterAll(() => vi.unstubAllGlobals())
@@ -2048,12 +2278,19 @@ describe('a tap on a paged book’s cover, as on a page of words', () => {
     act(() => new Promise((done) => setTimeout(done, ms)))
 
   it.each([
-    ['unlinked', false],
-    ['set in a web link', true],
+    ['unlinked', 'off', false],
+    ['unlinked', 'on', false],
+    ['set in a web link', 'off', true],
+    ['set in a web link', 'on', true],
   ] as const)(
-    'turns the page from a finger’s tap on an outer third of a cover %s at once, taking its click from the link the next page drew there and leaving that link unfocused',
-    async (_, linked) => {
+    'turns the page from a finger’s tap on an outer third of a cover %s at once, look-up %s, taking its click from the link the next page drew there and leaving that link unfocused',
+    async (_, mode, linked) => {
       pagedWith(true)
+      localStorage.setItem(
+        'taiyaku.prefs.lookup',
+        JSON.stringify({ on: mode === 'on' }),
+      )
+      onTestFinished(() => localStorage.removeItem('taiyaku.prefs.lookup'))
       const host = await reader(coverOverLinks(linked))
       const text = textOf(host)
       const p = outerRightOf(host)
@@ -2075,6 +2312,7 @@ describe('a tap on a paged book’s cover, as on a page of words', () => {
       expect(document.activeElement).toBe(document.body)
       await pause(300)
       expect([pageOf(text), barsUp(host), full(host)]).toEqual([1, false, null])
+      expect(dictionaryAsked()).toEqual([])
     },
   )
 

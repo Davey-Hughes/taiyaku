@@ -811,7 +811,7 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
   })
 
   it.each(['left', 'right'] as const)(
-    'goes with the look-up at a press on a marked name in the reading area’s %s third, drawing no card for it and turning no page',
+    'looks up a marked name pressed in the reading area’s %s third with the look-up open, drawing its card and turning no page',
     async (side) => {
       const asked: string[] = []
       const { host, text } = await openBook({
@@ -831,7 +831,7 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
           [0, 1, 2].map((nth) => wordsIn(host, n, 'Ned Reed', nth)),
         )
         .map((range) => range.getBoundingClientRect())
-      // A name in the middle third, where a press on a paged text looks up.
+      // A name in the middle third, where a press off it would turn no page.
       const name = names.find(
         (box) =>
           box.left > screen.left + screen.width * 0.4 &&
@@ -867,10 +867,10 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
       const place = scrolledTo(text)
       expect(place[0]).toBeGreaterThan(0)
       await press(pointer, at)
-      // Asked for the first press alone: no card was looked up for this one.
-      expect(asked).toHaveLength(1)
+      expect(asked).toHaveLength(2)
+      await cardsDrawn()
       expect(scrolledTo(text)).toEqual(place)
-      expect(panelEl()).toBeNull()
+      expect(panelEl()).not.toBeNull()
     },
   )
 })
@@ -983,7 +983,7 @@ describe('the marks under an open look-up', () => {
         )
         .map((block) => block.dataset.block ?? '')
     const marked = () => marks('book-mention').map((mark) => mark.split(':')[0])
-    // A name in the middle third, where a press on a paged text looks up.
+    // A name in the middle third, where a press off it would turn no page.
     const name = [0, 1, 2, 3]
       .flatMap((n) => [0, 1, 2].map((nth) => wordsIn(host, n, 'Ned Reed', nth)))
       .map((range) => range.getBoundingClientRect())

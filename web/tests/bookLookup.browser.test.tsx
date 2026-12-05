@@ -867,7 +867,7 @@ describe('the click a tap leaves behind', () => {
 })
 
 describe('a paged text with the look-up mode on', () => {
-  it('turns the page from its outer thirds, over the words there, and looks up only from the middle', async () => {
+  it('looks a word up from either outer third and the middle, turning no page, and turns from a tap on no word at the reading area’s edge', async () => {
     await windowOf(800, 600)
     const { host, asked } = await openReader(kanjiBook, {
       prefs: { 'book-layout': { mode: 'scroll', paged: true } },
@@ -883,17 +883,30 @@ describe('a paged text with the look-up mode on', () => {
         top: box.top + box.height / 2,
         bottom: box.top + box.height / 2 + 40,
       })
-    await tapThenWait(...third(0.8))
+    const got: [number, string | undefined, number][] = []
+    for (const f of [0.8, 0.1, 0.45]) {
+      const before = asked.length
+      await tapThenWait(...third(f))
+      got.push([asked.length - before, lookUpTitle(), text.scrollLeft])
+      await closeLookUp()
+    }
+    expect(got).toEqual([
+      [1, '猫', 0],
+      [1, '猫', 0],
+      [1, '猫', 0],
+    ])
+    const area = host.querySelector('.book-area') as Element
+    const edge = area.getBoundingClientRect()
+    const y = box.top + box.height / 2
+    const [right, left] = [edge.right - 4, edge.left + 4]
+    for (const x of [right, left]) {
+      expect(document.elementFromPoint(x, y)).toBe(area)
+    }
+    await tapThenWait(right, y)
     await expect.poll(() => text.scrollLeft).toBe(text.clientWidth)
-    expect(asked).toEqual([])
-    await tapThenWait(...third(0.1))
+    await tapThenWait(left, y)
     await expect.poll(() => text.scrollLeft).toBe(0)
-    expect(asked).toEqual([])
-    expect(lookUpTitle()).toBeUndefined()
-    await tapThenWait(...third(0.45))
-    expect(asked).toHaveLength(1)
-    expect(lookUpTitle()).toBe('猫')
-    expect(text.scrollLeft).toBe(0)
+    expect(asked).toHaveLength(3)
   })
 })
 
@@ -1023,8 +1036,8 @@ const glossedPage = {
 }
 
 /**
- * A glossed character in the middle third of `text`, where a paged text looks
- * up, with the two after it below it in the same column.
+ * A glossed character in the middle third of `text`, where no tap turns the
+ * page, with the two after it below it in the same column.
  */
 function glossedInMiddle(host: HTMLElement, text: HTMLElement) {
   const box = text.getBoundingClientRect()
@@ -1118,7 +1131,7 @@ describe.each([
 })
 
 describe('a paged vertical text with the look-up mode on', () => {
-  it('turns on from its left third and back from its right, over the words there, and looks up only from the middle', async () => {
+  it('looks a word up from either outer third and the middle of a vertical page, turning no page, and turns on from a tap on no word at its left edge and back at its right', async () => {
     await windowOf(800, 600)
     const { host, asked } = await openReader(kanjiBook, {
       prefs: verticalPrefs(true),
@@ -1134,17 +1147,31 @@ describe('a paged vertical text with the look-up mode on', () => {
         top: box.top + box.height / 2,
         bottom: box.top + box.height / 2 + 40,
       })
-    await tapThenWait(...third(0.1))
+    const got: [number, string | undefined, number][] = []
+    for (const f of [0.8, 0.1, 0.45]) {
+      const before = asked.length
+      await tapThenWait(...third(f))
+      got.push([asked.length - before, lookUpTitle(), text.scrollTop])
+      await closeLookUp()
+    }
+    expect(got).toEqual([
+      [1, '猫', 0],
+      [1, '猫', 0],
+      [1, '猫', 0],
+    ])
+    const area = host.querySelector('.book-area') as Element
+    const edge = area.getBoundingClientRect()
+    const y = box.top + box.height / 2
+    const [left, right] = [edge.left + 4, edge.right - 4]
+    for (const x of [left, right]) {
+      expect([text, area]).toContain(document.elementFromPoint(x, y))
+      expect(offsetAtPoint(text, x, y)).toBeUndefined()
+    }
+    await tapThenWait(left, y)
     await expect.poll(() => text.scrollTop).toBeGreaterThan(0)
-    expect(asked).toEqual([])
-    await tapThenWait(...third(0.8))
+    await tapThenWait(right, y)
     await expect.poll(() => text.scrollTop).toBe(0)
-    expect(asked).toEqual([])
-    expect(lookUpTitle()).toBeUndefined()
-    await tapThenWait(...third(0.45))
-    expect(asked).toHaveLength(1)
-    expect(lookUpTitle()).toBe('猫')
-    expect(text.scrollTop).toBe(0)
+    expect(asked).toHaveLength(3)
   })
 })
 
@@ -1221,7 +1248,7 @@ describe('a paged book at a wide window', () => {
     expect(reader.dataset.panel).toBeUndefined()
   })
 
-  it('with the look-up docked at 1920×1080, looks up from the reading area’s middle third, in the window’s and the column’s left thirds, and not from beside the panel', async () => {
+  it('with the look-up docked at 1920×1080, looks up a word in the column’s left third, and nothing from beside the panel', async () => {
     await windowOf(1920, 1080)
     const { host, asked } = await openReader(kanjiBook, {
       prefs: { 'book-layout': { mode: 'scroll', paged: true } },
@@ -1259,8 +1286,8 @@ describe('a paged book at a wide window', () => {
       bottom: middle + 40,
     })
     await tapThenWait(...at)
-    // THE STATE THIS TEST NAMES: the area's middle third looks up, though the
-    // window's and the column's left thirds would turn the page.
+    // THE STATE THIS TEST NAMES: a word in the column's left third is looked
+    // up with the panel docked, and below, beside the panel, nothing is.
     expect(asked).toHaveLength(2)
     expect(reader.dataset.panel).toBe('lookup')
     const beside = { x: (panel.right + window.innerWidth) / 2, y: middle }
@@ -1602,7 +1629,8 @@ function wordBox(host: HTMLElement, n: number, at: number, length = 2) {
 
 /**
  * Every two characters of the long book wholly on screen and on one line, no
- * full stop among them: paged, only in the middle third, where a tap looks up.
+ * full stop among them: paged, only in the middle third, where no tap turns
+ * the page.
  */
 function spotsInSight(host: HTMLElement, text: HTMLElement, paged: boolean) {
   const screen = text.getBoundingClientRect()
@@ -2339,7 +2367,7 @@ describe('a look-up that opens under the finger', () => {
       ),
     ].find((b) => b.textContent === 'Save word') as HTMLElement
 
-  /** A point on a character in the middle third, where a paged text looks up. */
+  /** A point on a character in the middle third, where no tap turns the page. */
   const inMiddle = (text: HTMLElement, top: number, height: number) => {
     const box = text.getBoundingClientRect()
     return characterIn(
@@ -2375,7 +2403,7 @@ describe('a look-up that opens under the finger', () => {
   /**
    * Where the panel `firstTap` opens will be over a character at phone width,
    * learnt by opening it once. Scrolled, on Save word itself. Paged, under the
-   * panel in the middle third, since a tap on the outer thirds turns the page.
+   * panel in the middle third, where no tap turns the page.
    */
   const pointOnPanel = async (text: HTMLElement, { paged }: Flow) => {
     await tapThenWait(...firstTap(text))
@@ -2957,7 +2985,7 @@ describe('an answer that lands after the reader has moved on', () => {
   ] as const
   type Case = (typeof CASES)[number]
 
-  /** A letter drawn mid-screen, in the middle third a paged text looks up from. */
+  /** A letter mid-screen, in the middle third, where no tap turns the page. */
   const letterInMiddle = (host: HTMLElement, text: HTMLElement) => {
     const screen = text.getBoundingClientRect()
     for (const held of host.querySelectorAll<HTMLElement>('[data-block]')) {

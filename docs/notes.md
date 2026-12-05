@@ -35739,3 +35739,84 @@ the rule sits on every element, and what the owner's iPad showed.
   the settings panel, a dialog or a backdrop, so for those it is the rule
   alone. Neither check recorded a double tap that zoomed, so neither shows
   what iPad Safari did on a bar or a library page before the rule.
+
+## O682: a tap on a word looks it up anywhere (2026-12-04)
+
+The row in `docs/status.md` says what changed. This holds why the long press
+went, O641's answer and what holds the rule.
+
+- **What was built.** One condition: `onPointerUp`'s look-up condition
+  drops `pageTurnedBy(text.current, event.clientX) === 0`, so with the mode
+  on a tap on a word looks it up in any third, and the thirds decide only a
+  tap on no word. With the term gone a tap on the room beside a paged column
+  reached `lookUpTapped`, which found there a character of the page next to
+  it, laid out under the room and clipped; `lookUpTapped` now refuses a
+  target outside the text (O684).
+- **Why no long press.** A long press that looked a word up, and a long click
+  on a computer, were built on the branch `long-press-lookup`, never merged.
+  The owner tried that build on 2026-12-04. In Firefox on a computer: "a long
+  click doesn't do anything different from a short click, and also it's easy
+  to still turn the page which is annoying". On the iPad: "sometimes the
+  iPad's normal long press menu draws over it", and then: "maybe we should
+  just make the look up words thing a mode on all devices and no long press
+  functionality". The owner ruled for one rule on every device, decided by
+  the mode, with swipe to turn pages after it (O683); the design's "Why"
+  holds these words
+  (`docs/superpowers/specs/2026-12-04-lookup-tap-anywhere-design.md`). The
+  iPad's touch log is
+  `.superpowers/sdd/longpress-lookup-evidence/device.jsonl`, git-ignored and
+  on this machine only.
+- **O641, as the owner answered.** On 2026-11-27 the owner ruled to keep
+  this: with a look-up open, a press on a marked name in a paged book's outer
+  third closes the look-up and looks nothing up. The new rule reverses it.
+  The plan recommended that, with a look-up open, a tap on a word near the
+  left or right edge look that word up, and a tap on no word there only close
+  the look-up, and on 2026-12-05 the owner said yes to that recommendation.
+  `bookCharacters.browser.test.tsx`'s four tests of O641 now hold the press
+  on a marked name, and `BookReader.test.tsx`'s `jsdom` test of a word
+  tapped in an outer third with a look-up open holds the tap on no word.
+- **What holds it.** CI runs the `node` and `jsdom` projects only. In
+  `jsdom`, `BookReader.test.tsx` holds the rule on one page and two, in
+  vertical text, with a look-up open, for a double tap and a highlighted
+  word, with the mode off, compared and on a linked page image, and O684's
+  two taps beside the column. The `browser` project, which only a local gate
+  runs, holds it in Chromium by real touches and a real mouse
+  (`bookLookup.browser.test.tsx`, `bookTaps.browser.test.tsx`,
+  `bookCharacters.browser.test.tsx`), and on a spread in each engine
+  (`bookTwoPages.spread.browser.test.tsx`). By the build's reports, each test
+  that looks a word up in an outer third failed with the `pageTurnedBy` term
+  put back.
+- **Each engine.** `bookTwoPages.spread.browser.test.tsx`'s test of a tap on
+  a word in either outer third of a spread passes in Chromium, WebKit and
+  Firefox, and failed in all three with the term put back. Its taps are
+  pointer events made in the page, since a real touch needs the CDP only
+  Chromium has, so they reach no browser's own selection or callout; the
+  device check is what holds those.
+- **The device check.** On 2026-12-05 the owner tried this branch's build on a
+  test server: on the owner's iPad, in Safari, the English book, horizontal,
+  and the vertical Japanese test book, with Vertical on; in Firefox on Linux,
+  the English book. The touch log
+  (`.superpowers/sdd/lookup-tap-anywhere-evidence/device.jsonl`, git-ignored
+  and on this machine only) records each tap's point and target but not the
+  layout, neither whether the book was paged nor whether it showed one page or
+  two, so its taps are placed here by the reader's thirds, `readingArea`'s, as
+  they stand paged at the logged window sizes, with the look-up open or closed
+  as it was at each tap, measured on the test server. With the mode on, a tap
+  on a word looked it up on the iPad in the English book's middle and right
+  thirds and in the vertical book's left third and middle, and a click on a
+  word looked it up in Firefox in each third; with a look-up open, a word in
+  an outer third replaced it in both browsers, as O641's answer has it. With
+  the mode off, taps and clicks on the text looked nothing up, on the iPad in
+  each third and in Firefox in the middle and right thirds. In Firefox a drag
+  still selected, its release closing an open look-up and looking nothing up,
+  and the selection bar's button then looked the selection up. The owner:
+  "seems good overall", and "for firefox it seems fine". Not seen: a tap on no
+  word in an outer third with the mode on, in either browser; a word looked up
+  in the English book's left third on the iPad, or in the vertical book's
+  right third; and whether a look-up leaves Safari's selection handles, which
+  the owner did not report. In the vertical book nothing was lit, since the
+  test server had no Japanese dictionary and a Japanese look-up lights its
+  word only once the dictionary answers, as on `main`. On the iPad three taps
+  on a word with a look-up open looked nothing up, Safari sending no
+  `pointerup` for them (O775, older than this branch), and the owner found the
+  text's reflow as the panel opens confusing (O685).

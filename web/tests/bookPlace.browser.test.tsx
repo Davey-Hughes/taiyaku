@@ -3523,7 +3523,7 @@ function lookUpOn() {
 /**
  * Every lower-case word of four letters or more but the mark, drawn whole on
  * the screen and topmost there, in reading order; paged, only those in the
- * middle third, since a tap in either outer third turns the page.
+ * middle third, where a tap that missed one would turn no page.
  */
 function wordsInSight(text: HTMLElement): Range[] {
   const screen = text.getBoundingClientRect()
@@ -3927,7 +3927,7 @@ function answersAt() {
   })
 }
 
-/** Two-character runs of Japanese drawn whole in one column on the screen and topmost there, but the mark's; paged, only those in the middle third. */
+/** Two-character runs of Japanese drawn whole in one column on the screen and topmost there, but the mark's; paged, only those in the middle third, as `wordsInSight`'s. */
 function runsInSight(text: HTMLElement): Range[] {
   const screen = text.getBoundingClientRect()
   const paged = text.dataset.paged !== undefined

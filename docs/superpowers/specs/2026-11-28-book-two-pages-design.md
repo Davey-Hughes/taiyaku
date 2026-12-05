@@ -64,6 +64,10 @@ lands, then deleted) and said "looks great".
   answered "a"). In the same message: "on a touch device a long press should
   work for looking up words", and next: "on desktop maybe a long click should
   also be the trigger". That is its own piece of work (§4).
+  *Note, 2026-12-04: the thirds still decide a tap on no word, but with the
+  look-up mode on a tap on a word looks it up in any third, on either page;
+  the long press was built on a branch, dropped by the owner and replaced by
+  that tap (O682, `2026-12-04-lookup-tap-anywhere-design.md`).*
 
 Played back to the owner as my calls (~04:06Z) and not objected to: a wide
 picture fits one page; compare is left out; #314's thirds are kept; an
@@ -90,6 +94,10 @@ Non-goals:
 - A long press that looks a word up on a touch device, and a long click on
   a desktop. The owner wants both (2026-11-28), for one page as well; they
   are designed and built on their own.
+  *Note, 2026-12-04: both were built on a branch and dropped by the owner
+  after trying them; with the look-up mode on, a tap or a click on a word
+  looks it up in any third instead (O682,
+  `2026-12-04-lookup-tap-anywhere-design.md`).*
 
 Anti-goals, failures even if everything else works:
 
@@ -214,6 +222,11 @@ the reading area, an outer third turns a spread at once, vertical text flips
 them, and the turning keys turn a spread. The middle third covers the spine
 and a band of each page beside it, and it alone shows or hides the bars,
 looks a word up and takes the double-tap peek, as it does with one page.
+
+*Note, 2026-12-04: with the look-up mode on, a tap on a word in either outer
+third looks it up too, and a double tap on one there peeks (O682); the middle
+third alone still shows or hides the bars, and an outer third still turns a
+spread from a tap on no word (`2026-12-04-lookup-tap-anywhere-design.md`).*
 
 ### 6.10 A pinch never re-lays the pages
 
