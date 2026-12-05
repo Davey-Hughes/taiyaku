@@ -2111,8 +2111,11 @@ export function BookReader({
   // only the server's answer can select, and any other language by the run of
   // letters tapped, Korean's taking in the digits written onto it, since 10년
   // is not the 년 that stands alone. Whether it looked anything up, so a tap
-  // off a word, on a note's mark or on an aside keeps its usual meaning.
+  // off a word, on a note's mark or on an aside keeps its usual meaning. One
+  // beside the text is off every word, though the page next to it lies there
+  // under the text's clip, its characters laid out but not drawn.
   const lookUpTapped = (target: Element, x: number, y: number): boolean => {
+    if (!text.current?.contains(target)) return false
     if (target.closest('.book-note-mark')) return false
     if (target.closest('[data-aside]:not(rt)')) return false
     const point = text.current && offsetAtPoint(text.current, x, y)
@@ -2276,8 +2279,8 @@ export function BookReader({
       }}
       // The page's presses, on the text and on the room beside it inside the
       // reading area (`onPage`): on a wide window a paged column leaves room
-      // either side, which is read by the area's thirds as the words are. A
-      // press on a bar or a panel is its own.
+      // either side, read by the area's thirds as a tap on no word is. A press
+      // on a bar or a panel is its own.
       onPointerDown={(event) => {
         if (!onPage(text.current, event.target, event.clientX)) return
         setSelected(undefined)
@@ -2306,8 +2309,8 @@ export function BookReader({
         }
         setFound((f) => (f?.drawn ? { match: f.match, drawn: false } : f))
         const target = event.target as Element
-        // A page image fills its page, so a tap on it is the page's, as it
-        // would be over words: its outer thirds turn the page, and its middle
+        // A page image fills its page, so a tap on it is the page's, as one
+        // on no word is: its outer thirds turn the page, and its middle
         // shows or hides the bars. It opens nothing, its page already sizing
         // it as the comic reader sizes a page, and only its picture follows a
         // link it is set in (`onPageLink`). Scrolled or compared, it is
@@ -2387,11 +2390,11 @@ export function BookReader({
         const double = last && event.timeStamp - last.at < DOUBLE_TAP_MS
         // A look-up acts at once, so it is the first of a double tap as a
         // link is not: the reader takes the second before it comes here.
-        // In pages the outer thirds turn them, so only the middle looks up.
+        // With the mode on a word is looked up wherever it is (O682): an
+        // outer third turns the page, below, only on a tap on no word.
         if (
           !double &&
           lookupOn &&
-          pageTurnedBy(text.current, event.clientX) === 0 &&
           lookUpTapped(target, event.clientX, event.clientY)
         ) {
           lastTap.current = {
@@ -2439,8 +2442,9 @@ export function BookReader({
         // a double tap either: a second quick tap there is a tap of its own
         // on the new page, turning it again unless what the turn drew under
         // the point takes a tap, such as a link or a figure (O596), and a
-        // peek is a double tap in the middle third. Compared, it waits, so
-        // a sentence double-tapped in any column lights what each has for it.
+        // peek is a double tap in the middle third, or on a word anywhere
+        // with the look-up mode on. Compared, it waits, so a sentence
+        // double-tapped in any column lights what each has for it.
         if (page !== 0 && !comparing && !panel && !noted && !hiddenLine) {
           lastTap.current = undefined
           window.clearTimeout(tapWait.current)

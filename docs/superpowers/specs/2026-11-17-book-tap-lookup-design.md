@@ -34,7 +34,9 @@ A learner reading in another language looks words up constantly. Today that take
 
 1. **A look-up mode toggled from the bars or `l`: chosen** by the user on 2026-11-17. The reader is unchanged unless the mode is chosen, and it works alike on a phone and a desktop.
 2. **A long press on a word.** On a phone a long press starts the native text selection used for highlights, so the two would fight.
+   *Note, 2026-12-04: a long press, and a long click on a computer, that looked a word up were built on a branch and dropped by the owner after trying them that day; with the mode on a tap on a word now looks it up in any third (O682, `2026-12-04-lookup-tap-anywhere-design.md`).*
 3. **Every tap on a word looks it up.** It changes the reader for everyone, and leaves page turning by tap only on empty space.
+   *Note, 2026-12-04: inside the mode, this is what a tap now does (O682): a tap on a word looks it up in any third, and a paged book turns from a tap on no word; with the mode off nothing changed (`2026-12-04-lookup-tap-anywhere-design.md`).*
 
 There is one sensible way to find the word: the server matches the longest prefix against the dictionary (below). The browser's `Intl.Segmenter` splits Japanese words but knows no inflection-to-headword link, and would disagree with the dictionary's own words.
 
@@ -93,6 +95,10 @@ There is one sensible way to find the word: the server matches the longest prefi
     what each edition has for it (O591). Since 2026-11-27 (O598) the outer
     thirds are the reading area's, so the room either side of a paged column,
     where it lies in an outer third, turns the page in the same way.*
+    *Note, 2026-12-04: with the look-up mode on, a word claims the tap in any
+    third (O682), so a double tap on a word in an outer third closes the
+    look-up and peeks, as in the middle third; a tap on no word there turns
+    the page at once as above (`2026-12-04-lookup-tap-anywhere-design.md`).*
 - **Finding the word:**
   - Convert the tap point to a character offset in the block's own text through `document.caretPositionFromPoint` (or `caretRangeFromPoint`) and the `wordNodes` count `selectionIn` uses, so offsets are block-text offsets.
   - Japanese edition (`Edition.language` starts with `ja`): send the next 16 characters to `/at`, and the word is `[at, at + length)`. `length` 0 means "Not in the dictionary" for the tapped character alone.
@@ -134,6 +140,7 @@ Where this section and the design above disagree, this section is what was built
 
 - **The route** is `GET /api/dictionary/{lang}/at/{text}`, the text a path segment and not `?text=`. A route ending in `/at` would take the word "at" from the existing `/api/dictionary/{lang}/{word}`.
 - **Paged text:** a tap in either outer third of the reading area, the reader's width less a docked panel's room (since 2026-11-27, O598), turns the page, and only its middle third looks up (`pageTurnedBy`). A word in an outer third is looked up only by selecting it (O361).
+  *Note, 2026-12-04: with the mode on a tap on a word now looks it up in any third, and the outer thirds turn the page only from a tap on no word; O361 is closed (O682, `2026-12-04-lookup-tap-anywhere-design.md`).*
 - **The prefix rule:** a prefix stops before a character `ends_word` names, one that is not alphanumeric, a diacritic (U+0300 to U+036F), a kana voicing mark or a variation selector. That is whitespace, punctuation and non-alphabetic symbols, and also other non-alphabetic marks and format characters such as a zero-width space. The reader's `beginsWord` keeps to the same rule.
 - **The length** is not always the prefix's own: it takes in the variation selectors and the stress marks U+0300 and U+0301 after the word, and a prefix that another diacritic or voicing mark follows is not tried. A selector or stress mark inside a word is read through (O362, since 2026-11-29), so the rule under 4 above that skips a prefix whose `key()` differs from its own lower case changed: a prefix is skipped only where it starts or ends on a mark or selector, which `key()` would trim, not where `key()` would strip a stress mark inside it, so во+U+0301+да finds вода. `key()` is unchanged, since dictionaries on disk are keyed by it; where a word with a selector inside finds nothing as printed, `lookup` looks it up again without its selectors, so 葛+U+E0100+城 finds 葛城.
 - **A tap on a character:** a tap counts only where it is on a character, within its box along the line and, across the line, in its glyph or the leading beside it, read along the text's own axes, so vertical text is covered, and a tap on a ruby's reading counts as its base. A tap on a character's far half counts as that character, and a tap on no character keeps its usual meaning.

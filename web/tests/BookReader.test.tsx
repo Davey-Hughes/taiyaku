@@ -2870,23 +2870,255 @@ describe('BookReader', () => {
       expect(window.getSelection()?.isCollapsed).toBe(true)
     })
 
-    it('turns the page on a tap in a paged text’s outer thirds, looking up only from the middle', async () => {
+    it.each([
+      ['one page', {}, undefined],
+      ['two pages', { twoPages: true }, 'true'],
+    ])(
+      'looks a word up from either outer third and the middle of a paged text on %s, turning no page',
+      async (_, extra, spread) => {
+        on()
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify({ mode: 'scroll', paged: true, ...extra }),
+        )
+        // The words run onto a second page, so a spread has one to turn to.
+        const page = paging([0, [0, 1]])
+        const { host, asked } = await reader(sentenced, () =>
+          Response.json([who]),
+        )
+        expect(
+          host.querySelector<HTMLElement>('.book-text')?.dataset.spread,
+        ).toBe(spread)
+        await tapOn(host, 1, 13, 500)
+        expect(page()).toBe(0)
+        expect(asked).toEqual(['en:Nobody'])
+        expect(lookUpTitle()).toBe('Nobody')
+        expect(selectedText()).toBe('Nobody')
+        expect(bars(host)).toBe(false)
+        press('Escape')
+        await tapOn(host, 1, 0, 100)
+        expect(page()).toBe(0)
+        expect(asked).toEqual(['en:Nobody', 'en:Who'])
+        expect(lookUpTitle()).toBe('Who')
+        press('Escape')
+        await tapOn(host, 1, 13, 300)
+        expect(asked).toHaveLength(3)
+        expect(page()).toBe(0)
+      },
+    )
+
+    it('turns the page at once from a tap on no word in either outer third with the mode on, and shows the bars from the middle', async () => {
+      on()
+      paged()
+      const page = paging([0, 0, 1])
+      const { host, asked } = await reader(sentenced)
+      const sentence = host.querySelector('[data-block="1"] [data-sentence]')
+      caretOn(host, 1, 10)
+      touch(host, { on: sentence, x: 500 }, false)
+      expect(page()).toBe(1)
+      touch(host, { on: sentence, x: 100 }, false)
+      expect(page()).toBe(0)
+      expect(bars(host)).toBe(false)
+      touch(host, { on: sentence, x: 300 })
+      expect(bars(host)).toBe(true)
+      expect(page()).toBe(0)
+      await land()
+      expect(asked).toEqual([])
+    })
+
+    it('turns the page at once from a tap beside a paged column in either outer third with the mode on, looking up nothing under it', async () => {
       on()
       paged()
       const page = paging([0, 0, 1])
       const { host, asked } = await reader(sentenced, () =>
         Response.json([who]),
       )
-      await tapOn(host, 1, 13, 500)
+      const beside = host.querySelector('.book-area')
+      expect(beside).toBe(host.querySelector('.book-text')?.parentElement)
+      // A word under the point, as the next page's, clipped, lies there.
+      caretOn(host, 1, 13)
+      touch(host, { on: beside, x: 500 }, false)
       expect(page()).toBe(1)
-      await tapOn(host, 1, 13, 100)
+      touch(host, { on: beside, x: 100 }, false)
       expect(page()).toBe(0)
+      await land()
       expect(asked).toEqual([])
       expect(panel()).toBeNull()
-      await tapOn(host, 1, 13, 300)
+    })
+
+    it('shows the bars from a tap beside a paged column in the middle third with the mode on, looking up nothing under it', async () => {
+      on()
+      paged()
+      const page = paging([0, 0, 1])
+      const { host, asked } = await reader(sentenced, () =>
+        Response.json([who]),
+      )
+      const beside = host.querySelector('.book-area')
+      expect(beside).toBe(host.querySelector('.book-text')?.parentElement)
+      caretOn(host, 1, 13)
+      touch(host, { on: beside, x: 300 })
+      expect(bars(host)).toBe(true)
       expect(page()).toBe(0)
-      expect(asked).toEqual(['en:Nobody'])
+      await land()
+      expect(asked).toEqual([])
+      expect(panel()).toBeNull()
+    })
+
+    it('looks a word up from either outer third of a paged vertical text, turning no page, and turns on from a tap on no word in its left third', async () => {
+      on()
+      localStorage.setItem(
+        'taiyaku.prefs.book-text',
+        JSON.stringify({ vertical: true }),
+      )
+      paged()
+      paging([0, [0, 1]])
+      // Paged vertical text's pages run down, each the text's height, which
+      // `paging` leaves at 0: the pages turned to are the `top`s scrolled to.
+      vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(
+        function (this: Element) {
+          return this.classList.contains('book-text') ? 800 : 0
+        },
+      )
+      const turns = () =>
+        vi
+          .mocked(Element.prototype.scrollTo)
+          .mock.calls.map(([to]) => (to as ScrollToOptions).top)
+          .filter((top) => top)
+      const { host, asked } = await reader(japanese, () =>
+        Response.json({ length: 2, entries: [who] }),
+      )
+      expect(
+        host.querySelector<HTMLElement>('.book-text')?.dataset.vertical,
+      ).toBe('true')
+      await tapOn(host, 1, 3, 100)
+      expect(asked).toEqual(['ja:at:猫である。名前はまだ無い。'])
+      expect(lookUpTitle()).toBe('猫で')
+      expect(turns()).toEqual([])
+      press('Escape')
+      await tapOn(host, 1, 0, 500)
+      expect(asked.at(-1)).toBe('ja:at:吾輩は猫である。名前はまだ無い。')
+      expect(lookUpTitle()).toBe('吾輩')
+      expect(turns()).toEqual([])
+      press('Escape')
+      caretOn(host, 1, 7)
+      const sentence = host.querySelector('[data-block="1"] [data-sentence]')
+      touch(host, { on: sentence, x: 100 }, false)
+      expect(turns()).toEqual([800])
+      await land()
+      expect(asked).toHaveLength(2)
+    })
+
+    it('looks up a word tapped in an outer third with a look-up open, replacing it, and closes it from a tap on no word there, turning no page', async () => {
+      on()
+      paged()
+      const page = paging([0, 0, 1])
+      const { host, asked } = await reader(sentenced, () =>
+        Response.json([who]),
+      )
+      await tapOn(host, 1, 13, 300)
+      const sentence = host.querySelector('[data-block="1"] [data-sentence]')
+      // Below the look-up's box, which `paging` lays over the first line.
+      caretOn(host, 1, 0)
+      touch(host, { on: sentence, x: 500, y: 200 })
+      await land()
+      expect(asked).toEqual(['en:Nobody', 'en:Who'])
+      expect(lookUpTitle()).toBe('Who')
+      expect(selectedText()).toBe('Who')
+      expect(page()).toBe(0)
+      caretOn(host, 1, 10)
+      touch(host, { on: sentence, x: 500, y: 200 })
+      expect(panel()).toBeNull()
+      expect(page()).toBe(0)
+      await land()
+      expect(asked).toHaveLength(2)
+    })
+
+    it('closes the look-up and peeks on a double tap on a word in an outer third of a paged text, turning no page', async () => {
+      on()
+      paged()
+      const page = paging([0, 0, 1])
+      const { host } = await reader(sentenced, () => Response.json([who]))
+      caretOn(host, 1, 13)
+      const at = later()
+      const sentence = host.querySelector('[data-block="1"] [data-sentence]')
+      touch(host, { on: sentence, x: 500, at }, false)
+      await land()
       expect(panel()).not.toBeNull()
+      expect(page()).toBe(0)
+      touch(host, { on: sentence, x: 500, at: at + 150 })
+      await land()
+      expect(panel()).toBeNull()
+      expect(window.getSelection()?.isCollapsed).toBe(true)
+      expect(peeked(host)?.[0]).toBe('1')
+      expect(bars(host)).toBe(false)
+      expect(page()).toBe(0)
+    })
+
+    it('looks up a highlighted word in an outer third of a paged text, and opens its note from the mark beside it', async () => {
+      on()
+      paged()
+      const page = paging([0, 0, 1])
+      const { host, asked } = await reader(sentenced, () => Response.json([]), [
+        highlightOn('en', 1, 0, 3),
+        note({ id: 'p', edition: 'en', slot: 1, body: 'a mark' }),
+      ])
+      caretOn(host, 1, 1)
+      touch(
+        host,
+        { on: host.querySelector('[data-block="1"] mark'), x: 500 },
+        false,
+      )
+      await land()
+      expect(asked).toEqual(['en:Who'])
+      expect(page()).toBe(0)
+      // Below the look-up's box, which `paging` lays over the first line.
+      touch(host, {
+        on: host.querySelector('.book-note-mark'),
+        x: 500,
+        y: 200,
+      })
+      expect(
+        host.querySelector('[role="dialog"][aria-label="Note"]'),
+      ).not.toBeNull()
+      await land()
+      expect(asked).toEqual(['en:Who'])
+      expect(page()).toBe(0)
+    })
+
+    it('turns the page from a tap on a word in an outer third with the mode off, looking nothing up', async () => {
+      paged()
+      const page = paging([0, 0, 1])
+      const { host, asked } = await reader(sentenced, () =>
+        Response.json([who]),
+      )
+      caretOn(host, 1, 13)
+      const sentence = host.querySelector('[data-block="1"] [data-sentence]')
+      touch(host, { on: sentence, x: 500 }, false)
+      expect(page()).toBe(1)
+      await land()
+      expect(asked).toEqual([])
+      expect(panel()).toBeNull()
+    })
+
+    it('still waits on a tap on an outer third compared and paged with the mode on, turning after the wait and looking nothing up', async () => {
+      on()
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ mode: 'compare', paged: true }),
+      )
+      const page = paging([0, 0, 0])
+      const { host, asked } = await reader(sentenced)
+      const second = host.querySelector(
+        '[data-pick="left:1"] [data-sentence="2"]',
+      )
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      touch(host, { on: second, x: 500 }, false)
+      expect(page()).toBe(0)
+      act(() => vi.advanceTimersByTime(200))
+      expect(page()).toBe(1)
+      vi.useRealTimers()
+      await land()
+      expect(asked).toEqual([])
     })
 
     it('looks a word up from any third of a scrolled text', async () => {
@@ -6493,6 +6725,30 @@ describe('a book’s images between blocks', () => {
     expect(clicked()).toBe('followed')
     expect(page()).toBe(0)
     expect(host.querySelector('dialog.book-figure-full')).toBeNull()
+  })
+
+  it('with the look-up mode on, turns the page at once from a tap on a linked page image’s outer thirds and leaves one on its middle to the link, looking nothing up', async () => {
+    paged()
+    localStorage.setItem('taiyaku.prefs.lookup', JSON.stringify({ on: true }))
+    const page = paging([0, 0, 1, 1, 2, 2])
+    const { host, fetch } = await opened(undefined, linkedCover)
+    const cover = host.querySelector('[data-page-image] img') as Element
+    drawnInto(cover, [600, 800])
+    const clicked = () => clickAfter(cover)
+    touch(host, { on: cover, x: 500 }, false)
+    expect(page()).toBe(1)
+    expect(clicked()).toBe('taken')
+    touch(host, { on: cover, x: 100 }, false)
+    expect(page()).toBe(0)
+    touch(host, { on: cover, x: 300, by: 'mouse' })
+    expect(clicked()).toBe('followed')
+    expect(page()).toBe(0)
+    await land()
+    expect(
+      fetch.mock.calls.some(([url]) =>
+        String(url).startsWith('/api/dictionary/'),
+      ),
+    ).toBe(false)
   })
 
   it('shows or hides the bars from a tap on a paged page image’s middle third, on its picture or beside it, and opens nothing', async () => {
