@@ -270,6 +270,114 @@ fn a_members_digest_is_the_hash_of_its_content() {
     }
 }
 
+/// What the fingerprint pass's large-page lock rests on (O686): each page
+/// comes to the guard opened and sized, with none of its bytes read, and is
+/// read whole before the guard returns. The guard here rewrites the page in
+/// place before it reads, which the open file sees, and again after, which it
+/// must not; so the digest is the rewritten bytes' only if the read happens
+/// inside the guard, and the size each page brings is the one it had before.
+#[test]
+fn a_guarded_digest_reads_each_page_inside_its_guard() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+
+    let rewrite = |page: &Path, bytes: &[u8]| {
+        // Truncated and written through, so the file the digest opened, which
+        // this does not replace, holds the new bytes.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(page)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+    };
+    let dir = TempDir::new("digest-guarded");
+    std::fs::write(dir.join("10.jpg"), b"tenth page").unwrap();
+    std::fs::write(dir.join("2.jpg"), b"second page ").unwrap();
+    std::fs::write(dir.join("notes.txt"), b"not a page").unwrap();
+    let mut seen = Vec::new();
+    let got = member_digest_guarded(&dir, &mut |page, size, read| {
+        let name = page.file_name().unwrap().to_string_lossy().into_owned();
+        rewrite(page, format!("inside {name} ").as_bytes());
+        read()?;
+        rewrite(page, b"after the guard");
+        seen.push((name, size));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        seen,
+        [
+            ("2.jpg".to_owned(), Some(12)),
+            ("10.jpg".to_owned(), Some(10)),
+        ],
+        "each page once, in reading order, with its size before the guard"
+    );
+    let want: String = Sha256::digest(b"inside 2.jpg inside 10.jpg ")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        got, want,
+        "the bytes the pages held inside their guards, and none from after"
+    );
+
+    // The digest is `member_digest`'s, whose test above pins the pages, their
+    // order and the bytes: the same folder through both.
+    let dir = TempDir::new("digest-guarded-same");
+    std::fs::write(dir.join("10.jpg"), b"tenth page").unwrap();
+    std::fs::write(dir.join("2.jpg"), b"second page ").unwrap();
+    assert_eq!(
+        member_digest_guarded(&dir, &mut |_, _, read| read()).unwrap(),
+        member_digest(&dir).unwrap(),
+        "a guard that only reads gives member_digest's digest"
+    );
+
+    // What the guard returns is the page's result, and a page it does not
+    // read is not left out of the digest unremarked.
+    let refused = member_digest_guarded(&dir, &mut |_, _, _| Err("refused".to_owned()));
+    assert_eq!(refused, Err("refused".to_owned()), "the guard's error");
+    let unread = member_digest_guarded(&dir, &mut |_, _, _| Ok(())).unwrap_err();
+    assert!(
+        unread.starts_with(&format!("{}: ", dir.join("2.jpg").display())),
+        "names the page its guard did not read: {unread}"
+    );
+    let twice = member_digest_guarded(&dir, &mut |_, _, read| {
+        read()?;
+        read()
+    })
+    .unwrap_err();
+    assert!(
+        twice.starts_with(&format!("{}: ", dir.join("2.jpg").display())),
+        "names the page its guard read twice: {twice}"
+    );
+
+    // A single file is read whole, with no call to the guard.
+    let file = dir.join("10.jpg");
+    let mut called = false;
+    let got = member_digest_guarded(&file, &mut |_, _, read| {
+        called = true;
+        read()
+    })
+    .unwrap();
+    assert!(!called, "a file's digest takes no page guard");
+    assert_eq!(got, member_digest(&file).unwrap(), "the file's digest");
+
+    // A folder with no pages calls no guard and hashes to the digest of nothing.
+    let empty = TempDir::new("digest-guarded-empty");
+    let mut called = false;
+    let got = member_digest_guarded(&empty, &mut |_, _, read| {
+        called = true;
+        read()
+    })
+    .unwrap();
+    assert!(!called, "no page, no guard");
+    assert_eq!(
+        got, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sha256 of nothing"
+    );
+}
+
 /// Write a cbz whose entries are stored in the order given.
 fn cbz(dir: &Path, name: &str, entries: &[&str]) -> PathBuf {
     use std::io::Write;

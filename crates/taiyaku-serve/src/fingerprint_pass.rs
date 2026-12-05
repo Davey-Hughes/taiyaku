@@ -37,7 +37,8 @@ pub(crate) struct PassSettings {
     pub(crate) quiet: Duration,
     /// How often a waiting worker looks again.
     pub(crate) poll: Duration,
-    /// The page size from which decodes run one at a time across the workers.
+    /// The size from which a page's decode, a file's hash or a folder page's
+    /// hash runs one at a time across the workers.
     pub(crate) large_page_bytes: usize,
     /// Asked before each walked page is read, with the file and the page's
     /// index: once for each page of each file read.
@@ -52,9 +53,23 @@ pub(crate) struct PassSettings {
     #[cfg(test)]
     pub(crate) before_hashing: Option<FileHook>,
     /// Asked with a file the pass has just hashed, before its stamp is taken
-    /// again, and while a large file still hashes alone.
+    /// again, and while a large file still hashes alone; a folder's hash holds
+    /// no lock here, its large pages having each held it in turn.
     #[cfg(test)]
     pub(crate) after_hashing: Option<FileHook>,
+    /// Asked with each page of a folder being hashed, opened and sized, under
+    /// the large-page lock where its size takes it there, before any of its
+    /// bytes are read.
+    #[cfg(test)]
+    pub(crate) before_page_read: Option<FileHook>,
+    /// Asked with each page of a folder being hashed once its bytes are
+    /// hashed and dropped, still under whatever lock its size took.
+    #[cfg(test)]
+    pub(crate) after_page_read: Option<FileHook>,
+    /// Counted up while a worker waits for the large-page lock, and down once
+    /// it holds it, so a test can see a worker blocked there.
+    #[cfg(test)]
+    pub(crate) lock_waiters: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Asked with a file whose read has ended in a row, before the row waits
     /// for the job lock.
     #[cfg(test)]
@@ -82,7 +97,9 @@ pub(crate) type PageHook = Arc<dyn Fn(&Path, usize) + Send + Sync>;
 pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
 /// What [`PassSettings::before_hashing`], [`PassSettings::after_hashing`],
-/// [`PassSettings::after_read`] and [`PassSettings::after_passing_over`] call.
+/// [`PassSettings::before_page_read`], [`PassSettings::after_page_read`],
+/// [`PassSettings::after_read`] and
+/// [`PassSettings::after_passing_over`] call.
 #[cfg(test)]
 pub(crate) type FileHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
@@ -102,6 +119,12 @@ impl Default for PassSettings {
             before_hashing: None,
             #[cfg(test)]
             after_hashing: None,
+            #[cfg(test)]
+            before_page_read: None,
+            #[cfg(test)]
+            after_page_read: None,
+            #[cfg(test)]
+            lock_waiters: None,
             #[cfg(test)]
             after_read: None,
             #[cfg(test)]
@@ -154,6 +177,26 @@ impl PassSettings {
 
     #[cfg(not(test))]
     fn hashed(&self, _: &std::path::Path) {}
+
+    #[cfg(test)]
+    fn reading_page(&self, page: &Path) {
+        if let Some(hook) = &self.before_page_read {
+            hook(page);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn reading_page(&self, _: &std::path::Path) {}
+
+    #[cfg(test)]
+    fn read_page(&self, page: &Path) {
+        if let Some(hook) = &self.after_page_read {
+            hook(page);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn read_page(&self, _: &std::path::Path) {}
 
     #[cfg(test)]
     fn read_ended(&self, path: &Path) {
@@ -363,6 +406,8 @@ fn coordinate(state: &Arc<ServeState>) {
     }
     let build = about::this_build();
     let large = LargePages::new(settings.large_page_bytes);
+    #[cfg(test)]
+    let large = large.counting(settings.lock_waiters.clone());
     // By the stamp each unit was listed with, so one that stayed due after a
     // read was attempted (it changed with no scan since, or its store refused
     // it) is tried once a pass however often it is listed, while one a scan
@@ -887,25 +932,38 @@ impl Reading<'_> {
         }
         // Hashing holds a file's whole bytes in memory, so one as large as a
         // large page hashes alone, as a large page decodes alone. A folder is
-        // hashed one page at a time, but its recorded size is its directory's,
-        // which bounds none of its pages: a folder always hashes alone.
-        let size = if unit.folder {
-            usize::MAX
-        } else {
-            usize::try_from(unit.size).unwrap_or(usize::MAX)
+        // hashed one page at a time, and its recorded size is its directory's,
+        // which bounds none of its pages: so each of its pages as large as a
+        // large page hashes alone instead, by the size its opened file gives
+        // before any of its bytes are read, and holds the lock until they are
+        // hashed and dropped. Its other pages hash beside whatever holds it.
+        let hash = || {
+            self.settings.hashing(&unit.path);
+            let digest = if unit.folder {
+                taiyaku_read::member_digest_guarded(&unit.path, &mut |page, size, read| {
+                    self.large.run(page_size(size), || {
+                        self.settings.reading_page(page);
+                        let read = read();
+                        self.settings.read_page(page);
+                        read
+                    })
+                })
+            } else {
+                taiyaku_read::member_digest(&unit.path)
+            };
+            if digest.is_ok() {
+                self.settings.hashed(&unit.path);
+            }
+            digest
         };
-        let digest = self
-            .large
-            .run(size, || {
-                self.settings.hashing(&unit.path);
-                let digest = taiyaku_read::member_digest(&unit.path);
-                if digest.is_ok() {
-                    self.settings.hashed(&unit.path);
-                }
-                digest
-            })
-            .map_err(|why| say(&why))
-            .ok()?;
+        let digest = if unit.folder {
+            hash()
+        } else {
+            self.large
+                .run(usize::try_from(unit.size).unwrap_or(usize::MAX), hash)
+        }
+        .map_err(|why| say(&why))
+        .ok()?;
         // Bytes that moved while they were hashed give a digest of neither
         // content, which no entry may be given.
         if fingerprints::stamp_of(&unit.path) != stamp {
@@ -961,6 +1019,13 @@ impl Drop for Stopping<'_, '_> {
         }
         self.reading.settings.stopped();
     }
+}
+
+/// The size by which a folder's page is held to the large-page lock: its own,
+/// or, where its file could not say, one that takes the lock.
+fn page_size(size: Option<u64>) -> usize {
+    size.and_then(|size| usize::try_from(size).ok())
+        .unwrap_or(usize::MAX)
 }
 
 /// `what` on stderr, as the pass's. Not `eprintln!`, which panics when

@@ -2408,29 +2408,40 @@ fn the_closing_drop_waits_for_the_job_lock() {
     );
 }
 
-/// Two workers and three chapters, which no derive hashes, listed in this
-/// order: an archive at the large-page size, whose hash holds the lock in its
-/// hook until the test lets it go; a small archive, whose hook waits until the
-/// lock is held; and a folder, whose recorded size is its directory's, below
-/// the large-page size. So the folder is taken once the small archive is
-/// stored, with the lock held.
-#[test]
-fn a_folder_is_hashed_alone_whatever_its_size() {
-    let small = "Kaguya/Kaguya - c001.cbz";
-    let (fixture, library, root) = scanned("pass-folder-hashes-alone", &[small]);
-    let (big, folder) = ("Big/Big - c001.cbz", "Nana/Nana - c001");
+/// The small chapter in [`lock_fixture`].
+const SMALL: &str = "Kaguya/Kaguya - c001.cbz";
+/// The chapter at the large-page size in [`lock_fixture`].
+const BIG: &str = "Big/Big - c001.cbz";
+/// The folder chapter in [`lock_fixture`].
+const FOLDER: &str = "Nana/Nana - c001";
+
+/// A library holding [`SMALL`], a cbz of three pages; [`BIG`], a cbz whose
+/// size is the large-page size this returns; and [`FOLDER`], a folder whose
+/// pages `pages` writes, given that size: three chapters no derive hashes,
+/// each due with no digest, listed in `order`.
+fn lock_fixture(
+    tag: &str,
+    pages: impl FnOnce(&Path, usize),
+    order: [&str; 3],
+) -> (Fixture, Arc<Library>, scan::Root, usize) {
+    let (fixture, library, root) = scanned(tag, &[SMALL]);
     let big_dir = root.path.join("Big");
     std::fs::create_dir_all(&big_dir).expect("makes its directory");
-    cbz_pages(&big_dir, "Big - c001.cbz", 200, 50);
-    test_support::write_pages(&root.path.join(folder), 3);
+    let big = cbz_pages(&big_dir, "Big - c001.cbz", 200, 50);
+    let threshold =
+        usize::try_from(std::fs::metadata(&big).expect("the big chapter").len()).expect("a size");
+    let folder = root.path.join(FOLDER);
+    std::fs::create_dir_all(&folder).expect("makes the folder");
+    pages(&folder, threshold);
     {
         let conn = library.conn();
         scan::scan_root(&conn, &root).expect("walks the new chapters");
         derive::derive(&conn).expect("derives");
-        for (rel_path, second) in [(big, "03"), (small, "02"), (folder, "01")] {
+        // The newest seen is listed first.
+        for (second, rel_path) in order.iter().rev().enumerate() {
             conn.execute(
                 "UPDATE scan_entry SET first_seen = ?3 WHERE root_id = ?1 AND rel_path = ?2",
-                rusqlite::params![root.id, rel_path, format!("2026-11-17 10:00:{second}")],
+                rusqlite::params![root.id, rel_path, format!("2026-11-17 10:00:0{second}")],
             )
             .expect("dates the entry");
         }
@@ -2441,7 +2452,7 @@ fn a_folder_is_hashed_alone_whatever_its_size() {
         due.iter()
             .map(|unit| unit.rel_path.as_str())
             .collect::<Vec<_>>(),
-        [big, small, folder],
+        order,
         "the fixture: the listing's order"
     );
     for unit in &due {
@@ -2450,66 +2461,369 @@ fn a_folder_is_hashed_alone_whatever_its_size() {
             "the fixture: {} has no digest",
             unit.rel_path
         );
+        let recorded = usize::try_from(unit.size).expect("a size");
+        assert_eq!(
+            recorded >= threshold,
+            unit.rel_path == BIG,
+            "the fixture: only the big chapter is recorded at the large-page size, \
+             {} at {recorded} of {threshold}",
+            unit.rel_path
+        );
     }
-    let size_of = |n: usize| usize::try_from(due[n].size).expect("a size");
-    let threshold = size_of(0);
-    assert!(
-        size_of(1) < threshold && size_of(2) < threshold,
-        "the fixture: the small archive and the folder are recorded below the large-page size"
+    (fixture, library, root, threshold)
+}
+
+/// A page of `size` bytes, as a page of a folder's: no image, which the pass
+/// stores as unreadable, but a page the digest reads.
+fn page_of(folder: &Path, name: &str, size: usize) {
+    std::fs::write(folder.join(name), vec![b'p'; size]).expect("writes a page");
+}
+
+/// The file names of the pages recorded in `read`, in the order read.
+fn names(read: &Walked) -> Vec<String> {
+    read.lock()
+        .expect("one recorder")
+        .iter()
+        .map(|page| {
+            page.file_name()
+                .expect("a page's name")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+/// `settings` recording each folder page as it is about to be read, then
+/// asking `then` with it.
+fn recording_pages(
+    settings: PassSettings,
+    then: impl Fn(&Path) + Send + Sync + 'static,
+) -> (PassSettings, Walked) {
+    let read: Walked = Arc::default();
+    let settings = PassSettings {
+        before_page_read: Some(Arc::new({
+            let read = Arc::clone(&read);
+            move |page: &Path| {
+                read.lock().expect("one recorder").push(page.to_owned());
+                then(page);
+            }
+        })),
+        ..settings
+    };
+    (settings, read)
+}
+
+/// Two workers. The big chapter's hash holds the large-page lock in its hook
+/// until the test lets it go, and the folder, of three pages under the
+/// large-page size, starts once it does: so the folder is hashed, read and
+/// stored while the lock is held, with no page of it waiting for the lock.
+#[test]
+fn a_folder_of_small_pages_hashes_while_the_large_page_lock_is_held() {
+    let (fixture, library, root, threshold) = lock_fixture(
+        "pass-small-folder-beside-the-lock",
+        |folder, threshold| {
+            for (n, name) in ["1.jpg", "2.jpg", "10.jpg"].into_iter().enumerate() {
+                page_of(folder, name, 100 + n);
+            }
+            assert!(threshold > 200, "the fixture: its pages are small");
+        },
+        [BIG, FOLDER, SMALL],
     );
     let (hold, arrived, release) = gate();
     let holding = Arc::new(AtomicBool::new(false));
-    let hashed: Walked = Arc::default();
-    let settings = PassSettings {
-        workers: 2,
-        large_page_bytes: threshold,
-        after_hashing: Some(Arc::new({
-            let (hashed, holding) = (Arc::clone(&hashed), Arc::clone(&holding));
-            let (big, small) = (root.path.join(big), root.path.join(small));
-            move |path: &Path| {
-                hashed.lock().expect("one recorder").push(path.to_owned());
-                if path == big.as_path() {
-                    holding.store(true, SeqCst);
-                    hold();
-                } else if path == small.as_path() {
+    let waiters = Arc::new(AtomicUsize::new(0));
+    let (settings, read) = recording_pages(
+        PassSettings {
+            workers: 2,
+            large_page_bytes: threshold,
+            lock_waiters: Some(Arc::clone(&waiters)),
+            after_hashing: Some(Arc::new({
+                let (holding, big) = (Arc::clone(&holding), root.path.join(BIG));
+                move |path: &Path| {
+                    if path == big.as_path() {
+                        holding.store(true, SeqCst);
+                        hold();
+                    }
+                }
+            })),
+            ..polling()
+        },
+        {
+            let (holding, first) = (Arc::clone(&holding), root.path.join(FOLDER).join("1.jpg"));
+            move |page: &Path| {
+                if page == first.as_path() {
                     until("the big chapter's hash holds the lock", || {
                         holding.load(SeqCst)
                     });
                 }
             }
-        })),
-        ..polling()
-    };
+        },
+    );
     let state = state_of(Arc::clone(&library), &fixture, settings);
-    let was_hashed = |rel_path: &str| {
-        hashed
-            .lock()
-            .expect("one recorder")
-            .contains(&root.path.join(rel_path))
-    };
 
     kick(&state);
     arrived
         .recv_timeout(SETTLE)
         .expect("the big chapter's hash holds the lock");
-    until("the small chapter is stored", || {
-        row_of(&library, &root, small).is_some()
+    until("the folder is stored while the lock is held", || {
+        row_of(&library, &root, FOLDER).is_some()
     });
-    std::thread::sleep(POLL * 4);
 
-    assert!(
-        !was_hashed(folder),
-        "the folder is hashed while the lock is held"
+    assert_eq!(
+        names(&read),
+        ["1.jpg", "2.jpg", "10.jpg"],
+        "the folder's pages, each read once in reading order"
     );
+    assert_eq!(waiters.load(SeqCst), 0, "no worker waits for the lock");
     release.send(()).expect("the worker waits for the word");
     assert!(state.fingerprints.settle(SETTLE), "the pass ends");
-    for rel_path in [big, small, folder] {
-        assert!(was_hashed(rel_path), "{rel_path} was hashed");
+    for rel_path in [BIG, FOLDER, SMALL] {
         assert!(
             row_of(&library, &root, rel_path).is_some(),
             "{rel_path} has a digest and a row"
         );
     }
+}
+
+/// Two workers. The big chapter's hash holds the large-page lock in its hook
+/// until the test lets it go, and the folder starts once it does: its first
+/// page, under the large-page size, is read, and its second, at that size
+/// exactly, waits for the lock with none of its bytes read, since the page
+/// hook runs inside the lock and before the read. The worker is seen blocked
+/// on the lock by its count of waiters, not by a wait for nothing to happen.
+#[test]
+fn a_folders_page_at_the_large_page_size_waits_for_the_lock_before_it_is_read() {
+    let (fixture, library, root, threshold) = lock_fixture(
+        "pass-large-folder-page-waits",
+        |folder, threshold| {
+            page_of(folder, "1.jpg", 100);
+            page_of(folder, "2.jpg", threshold);
+            page_of(folder, "10.jpg", 101);
+        },
+        [BIG, FOLDER, SMALL],
+    );
+    let (hold, arrived, release) = gate();
+    let holding = Arc::new(AtomicBool::new(false));
+    let waiters = Arc::new(AtomicUsize::new(0));
+    let (settings, read) = recording_pages(
+        PassSettings {
+            workers: 2,
+            large_page_bytes: threshold,
+            lock_waiters: Some(Arc::clone(&waiters)),
+            after_hashing: Some(Arc::new({
+                let (holding, big) = (Arc::clone(&holding), root.path.join(BIG));
+                move |path: &Path| {
+                    if path == big.as_path() {
+                        holding.store(true, SeqCst);
+                        hold();
+                    }
+                }
+            })),
+            ..polling()
+        },
+        {
+            let (holding, first) = (Arc::clone(&holding), root.path.join(FOLDER).join("1.jpg"));
+            move |page: &Path| {
+                if page == first.as_path() {
+                    until("the big chapter's hash holds the lock", || {
+                        holding.load(SeqCst)
+                    });
+                }
+            }
+        },
+    );
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kick(&state);
+    arrived
+        .recv_timeout(SETTLE)
+        .expect("the big chapter's hash holds the lock");
+    until("a worker waits for the lock", || waiters.load(SeqCst) == 1);
+    // Overwritten in place at its length while its worker waits, which leaves
+    // the folder's stamp (its directory's) as it was: a hash that read the
+    // page before taking the lock has the old bytes, which the walk's digest
+    // check refuses, so the folder stores no row.
+    {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path.join(FOLDER).join("2.jpg"))
+            .expect("opens the waiting page")
+            .write_all(&vec![b'q'; threshold])
+            .expect("overwrites it");
+    }
+
+    assert_eq!(
+        names(&read),
+        ["1.jpg"],
+        "the small first page is read, and the large second is not while the lock is held"
+    );
+    assert!(
+        row_of(&library, &root, FOLDER).is_none(),
+        "the folder is not stored"
+    );
+    release.send(()).expect("the worker waits for the word");
+    assert!(state.fingerprints.settle(SETTLE), "the pass ends");
+    assert_eq!(
+        names(&read),
+        ["1.jpg", "2.jpg", "10.jpg"],
+        "the rest once the lock is let go"
+    );
+    for rel_path in [BIG, FOLDER, SMALL] {
+        assert!(
+            row_of(&library, &root, rel_path).is_some(),
+            "{rel_path} has a digest and a row"
+        );
+    }
+}
+
+/// Two workers. The folder's first page is at the large-page size and its
+/// second under it. The small chapter's hook waits until the folder's first
+/// page is being read under the lock, so its worker takes the big chapter
+/// next, whose hash needs the lock. Once the folder's first page is hashed and
+/// dropped, its hook waits to see that worker blocked on the lock, so the lock
+/// was held through the hash; the folder's second page then waits, before it
+/// is read, for the big chapter's hash to end. It ends only if the lock was let
+/// go between the folder's two pages, while the folder's hash went on.
+#[test]
+fn a_folders_hash_lets_the_large_page_lock_go_between_its_pages() {
+    let (fixture, library, root, threshold) = lock_fixture(
+        "pass-folder-lock-between-pages",
+        |folder, threshold| {
+            page_of(folder, "1.jpg", threshold);
+            page_of(folder, "2.jpg", 100);
+        },
+        [FOLDER, SMALL, BIG],
+    );
+    let big_hashed = Arc::new(AtomicBool::new(false));
+    let held_through = Arc::new(AtomicBool::new(false));
+    let between = Arc::new(AtomicBool::new(false));
+    let reached = Arc::new(AtomicBool::new(false));
+    let waiters = Arc::new(AtomicUsize::new(0));
+    let read_slot: Arc<OnceLock<Walked>> = Arc::default();
+    let hashed_as: Arc<OnceLock<String>> = Arc::default();
+    let (settings, read) = recording_pages(
+        PassSettings {
+            workers: 2,
+            large_page_bytes: threshold,
+            lock_waiters: Some(Arc::clone(&waiters)),
+            after_page_read: Some(Arc::new({
+                let (held_through, waiters) = (Arc::clone(&held_through), Arc::clone(&waiters));
+                let (folder, hashed_as) = (root.path.join(FOLDER), Arc::clone(&hashed_as));
+                let first = folder.join("1.jpg");
+                move |page: &Path| {
+                    if page == first.as_path() {
+                        let deadline = Instant::now() + SETTLE / 4;
+                        while waiters.load(SeqCst) == 0 && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        held_through.store(waiters.load(SeqCst) == 1, SeqCst);
+                        // Overwritten in place at its length once it is hashed, with the
+                        // lock still held, which leaves the folder's stamp (its
+                        // directory's) as it was: a hash that read the page after the
+                        // lock was let go has the new bytes, not the digest taken here.
+                        // The walk reads the new bytes, so the folder stores no row.
+                        let _ = hashed_as
+                            .set(taiyaku_read::member_digest(&folder).expect("hashes the folder"));
+                        {
+                            use std::io::Write as _;
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(page)
+                                .expect("opens the hashed page")
+                                .write_all(&vec![b'q'; threshold])
+                                .expect("overwrites it");
+                        }
+                    }
+                }
+            })),
+            after_hashing: Some(Arc::new({
+                let (big_hashed, read_slot) = (Arc::clone(&big_hashed), Arc::clone(&read_slot));
+                let (big, small) = (root.path.join(BIG), root.path.join(SMALL));
+                move |path: &Path| {
+                    if path == big.as_path() {
+                        big_hashed.store(true, SeqCst);
+                    } else if path == small.as_path() {
+                        let read = read_slot.get().expect("the recorder");
+                        until("the folder's large page is read", || {
+                            names(read).first().map(String::as_str) == Some("1.jpg")
+                        });
+                    }
+                }
+            })),
+            ..polling()
+        },
+        {
+            let (big_hashed, between, reached) = (
+                Arc::clone(&big_hashed),
+                Arc::clone(&between),
+                Arc::clone(&reached),
+            );
+            let second = root.path.join(FOLDER).join("2.jpg");
+            move |page: &Path| {
+                if page == second.as_path() {
+                    // Not `until`, whose panic would end this worker rather
+                    // than the test: the test reads what was seen. Each of the
+                    // two waits takes a quarter of the settle at most, so the
+                    // test waits for them to end and then says what they saw,
+                    // rather than timing out on the pass.
+                    let deadline = Instant::now() + SETTLE / 4;
+                    while !big_hashed.load(SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    between.store(big_hashed.load(SeqCst), SeqCst);
+                    reached.store(true, SeqCst);
+                }
+            }
+        },
+    );
+    read_slot.set(Arc::clone(&read)).expect("set once");
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kick(&state);
+    until("the folder's second page is reached", || {
+        reached.load(SeqCst)
+    });
+
+    assert!(
+        held_through.load(SeqCst),
+        "the big chapter's worker waits for the lock once the folder's large page is hashed"
+    );
+    assert!(
+        between.load(SeqCst),
+        "the big chapter is hashed under the lock between the folder's large page and its next"
+    );
+    assert!(state.fingerprints.settle(SETTLE), "the pass ends");
+    assert_eq!(
+        names(&read),
+        ["1.jpg", "2.jpg"],
+        "the folder's pages, in order"
+    );
+    assert_eq!(
+        digest_at(&library, root.id, FOLDER),
+        hashed_as.get().cloned(),
+        "the folder's digest is of its large page's bytes from before the lock was let go"
+    );
+    for rel_path in [BIG, SMALL] {
+        assert!(
+            row_of(&library, &root, rel_path).is_some(),
+            "{rel_path} has a digest and a row"
+        );
+    }
+}
+
+/// A folder's page whose opened file gives no size is held to the lock as one
+/// of any size would be. No test can make an opened file's metadata fail, so
+/// what is pinned is the size `digest_of` hands the lock for such a page.
+#[test]
+fn a_page_of_unknown_size_takes_the_large_page_lock() {
+    assert_eq!(page_size(None), usize::MAX, "no size takes the lock");
+    assert_eq!(page_size(Some(0)), 0, "a size is its own");
+    assert_eq!(
+        page_size(Some(fingerprint::LARGE_PAGE_BYTES as u64)),
+        fingerprint::LARGE_PAGE_BYTES,
+        "a size is its own"
+    );
 }
 
 /// One worker. The coordinator is held once its listing shows a job, before
