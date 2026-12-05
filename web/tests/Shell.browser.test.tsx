@@ -116,6 +116,7 @@ const work = (
   pages: 180,
   editions,
   opens: editions[0]?.key ?? 'raw',
+  unread: true,
 })
 
 /** Twenty series, so the home screen is taller than a phone. */
@@ -124,13 +125,14 @@ const SERIES = Array.from({ length: 20 }, (_, i) =>
 )
 
 /** Six half-read volumes with long titles, more than a phone's width holds. */
-const CONTINUING = Array.from({ length: 6 }, (_, i) =>
-  work(
+const CONTINUING = Array.from({ length: 6 }, (_, i) => ({
+  ...work(
     i + 1,
     `Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunousen - Full Color Edition v0${i + 1}`,
     [edition('raw', 'Raw')],
   ),
-)
+  unread: false,
+}))
 
 /**
  * Five editions whose labels are real ones — a label is generated per volume

@@ -151,6 +151,7 @@ const volume = (n: number): library.WorkCard => ({
     },
   ],
   opens: 'raw',
+  unread: true,
 })
 
 /**

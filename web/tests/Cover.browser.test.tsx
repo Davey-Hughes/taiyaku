@@ -74,6 +74,7 @@ const work = (id: number, title: string, cover: string) => ({
     { key: 'raw', label: 'Raw', members: 1, pages: 180, missing: 0, cover },
   ],
   opens: 'raw',
+  unread: true,
 })
 
 // Titles of one length, so each pair's titles take the same lines.

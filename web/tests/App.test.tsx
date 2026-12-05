@@ -215,6 +215,7 @@ const libraryDetail = (): WorkDetail => ({
     },
   ],
   opens: 'raw',
+  unread: true,
   series: null,
   alignments: [],
 })

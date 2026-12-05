@@ -7,6 +7,7 @@ import {
   coverSizeAt,
   coverSizeOf,
   coverSizeScale,
+  keepsApart,
   putsSeriesUnder,
 } from '../src/browseModule'
 import { fieldsOf } from '../src/settingsPanel'
@@ -18,6 +19,7 @@ describe('the browse module', () => {
       editionSelector: true,
       panel: 'button',
       coverSize: 144,
+      seriesAndBooks: 'together',
       continueStrip: true,
       alwaysShowAligned: false,
       backFromReading: 'seriesPage',
@@ -35,6 +37,7 @@ describe('the browse module', () => {
       ['editionSelector', 'boolean'],
       ['panel', 'select'],
       ['coverSize', 'slider'],
+      ['seriesAndBooks', 'select'],
       ['continueStrip', 'boolean'],
       ['alwaysShowAligned', 'boolean'],
       ['backFromReading', 'select'],
@@ -58,6 +61,7 @@ describe('the browse module', () => {
     const options = (key: string) => fields.find((f) => f.key === key)?.options
     expect(options('layout')).toEqual(['grid', 'table'])
     expect(options('panel')).toEqual(['off', 'button', 'on-select'])
+    expect(options('seriesAndBooks')).toEqual(['together', 'apart'])
     expect(options('backFromReading')).toEqual([
       'seriesPage',
       'whereYouCameFrom',
@@ -65,6 +69,7 @@ describe('the browse module', () => {
     expect(Object.keys(browseModule.options ?? {})).toEqual([
       'layout',
       'panel',
+      'seriesAndBooks',
       'backFromReading',
     ])
   })
@@ -117,5 +122,23 @@ describe('the way back from a reader (O431)', () => {
     ).toEqual([false, true, true, true, true])
     const { backFromReading: _dropped, ...missing } = browseModule.defaults
     expect(putsSeriesUnder(missing as BrowsePrefs)).toBe(true)
+  })
+})
+
+describe('series and books on the library page', () => {
+  it('reads any stored arrangement but apart as together', () => {
+    // Cast, as `loadBrowsePrefs` lets any stored value through.
+    const apart = (seriesAndBooks: unknown) =>
+      keepsApart({
+        ...browseModule.defaults,
+        seriesAndBooks: seriesAndBooks as BrowsePrefs['seriesAndBooks'],
+      })
+    expect(['apart', 'together', 'sideways'].map(apart)).toEqual([
+      true,
+      false,
+      false,
+    ])
+    const { seriesAndBooks: _dropped, ...missing } = browseModule.defaults
+    expect(keepsApart(missing as BrowsePrefs)).toBe(false)
   })
 })

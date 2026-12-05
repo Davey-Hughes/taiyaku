@@ -133,6 +133,7 @@ const volume = (n: number, book = false): library.WorkCard => ({
     },
   ],
   opens: 'raw',
+  unread: true,
 })
 
 const card = (id: number, title: string): library.SeriesCard => ({

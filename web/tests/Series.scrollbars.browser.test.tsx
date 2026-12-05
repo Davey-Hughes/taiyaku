@@ -48,6 +48,7 @@ const work = (id: number): library.WorkCard => ({
     },
   ],
   opens: 'raw',
+  unread: true,
 })
 
 /** The series `oneSeries` answers with `count` volumes. */

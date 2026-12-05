@@ -40,6 +40,8 @@ export type Detail =
       alignments: AlignmentCard[]
       editions: EditionCard[]
       kept_apart: KeptApart[]
+      /** In no series: the panel calls it a book, and a volume otherwise. */
+      book: boolean
     }
   | { error: string }
 
@@ -49,6 +51,7 @@ function detailOf(w: WorkDetail): Detail {
     alignments: w.alignments,
     editions: w.editions,
     kept_apart: w.kept_apart ?? [],
+    book: w.series === null,
   }
 }
 

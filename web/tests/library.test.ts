@@ -8,13 +8,15 @@ import {
   grid,
   home,
   libraryParam,
-  matchesChip,
   oneSeries,
   readerPath,
   search,
   type SeriesCard,
-  sorted,
+  sortedTiles,
   status,
+  type Tile,
+  tileMatchesChip,
+  tilesOf,
   unreadable,
   withView,
   work,
@@ -41,6 +43,7 @@ const workCard = (over: Partial<WorkCard> = {}): WorkCard => ({
   pages: 180,
   editions: [edition()],
   opens: 'raw',
+  unread: true,
   ...over,
 })
 
@@ -55,6 +58,28 @@ const card = (over: Partial<SeriesCard> = {}): SeriesCard => ({
   cover: '/api/works/a-series-v01/raw/pages/0/thumb?v=c0ffee-0-1',
   ...over,
 })
+
+const seriesTile = (over: Partial<SeriesCard> = {}): Tile => ({
+  kind: 'series',
+  series: card(over),
+})
+
+const bookTile = (over: Partial<WorkCard> = {}): Tile => ({
+  kind: 'book',
+  work: workCard(over),
+})
+
+/** Each tile as its kind and its series' or work's id. */
+const idsOf = (tiles: readonly Tile[]) =>
+  tiles.map((t) =>
+    t.kind === 'series' ? `series ${t.series.id}` : `book ${t.work.id}`,
+  )
+
+/** Each tile as its kind and its title. */
+const titlesOf = (tiles: readonly Tile[]) =>
+  tiles.map((t) =>
+    t.kind === 'series' ? `series ${t.series.title}` : `book ${t.work.title}`,
+  )
 
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), {
@@ -161,24 +186,94 @@ describe('the browse client', () => {
     await expect(status()).rejects.toThrow(/500/)
   })
 
-  it('multi-edition means some work here has a second edition', () => {
-    expect(matchesChip(card({ works: 3, editions: 3 }), 'multi')).toBe(false)
-    expect(matchesChip(card({ works: 3, editions: 4 }), 'multi')).toBe(true)
+  it("tilesOf lists the series in the answer's order, then its works in no series in theirs", () => {
+    const tiles = tilesOf({
+      series: [card({ id: 2 }), card({ id: 1 })],
+      unfiled: [workCard({ id: 9 }), workCard({ id: 4 })],
+    })
+    expect(idsOf(tiles)).toEqual(['series 2', 'series 1', 'book 9', 'book 4'])
   })
 
-  it('unread means nothing here has been started', () => {
-    expect(matchesChip(card({ works: 3, unread: 3 }), 'unread')).toBe(true)
-    expect(matchesChip(card({ works: 3, unread: 2 }), 'unread')).toBe(false)
+  it('the multi-edition chip keeps a series with more editions than works and a book with more than one', () => {
+    expect(
+      tileMatchesChip(seriesTile({ works: 3, editions: 3 }), 'multi'),
+    ).toBe(false)
+    expect(
+      tileMatchesChip(seriesTile({ works: 3, editions: 4 }), 'multi'),
+    ).toBe(true)
+    expect(tileMatchesChip(bookTile({ editions: [edition()] }), 'multi')).toBe(
+      false,
+    )
+    expect(
+      tileMatchesChip(
+        bookTile({ editions: [edition(), edition({ key: 'en' })] }),
+        'multi',
+      ),
+    ).toBe(true)
   })
 
-  it('all keeps everything', () => {
-    expect(matchesChip(card({ works: 3, unread: 0 }), 'all')).toBe(true)
+  it('the unread chip keeps a series nothing of which is started and a book not started', () => {
+    expect(tileMatchesChip(seriesTile({ works: 3, unread: 3 }), 'unread')).toBe(
+      true,
+    )
+    expect(tileMatchesChip(seriesTile({ works: 3, unread: 2 }), 'unread')).toBe(
+      false,
+    )
+    expect(tileMatchesChip(bookTile({ unread: true }), 'unread')).toBe(true)
+    expect(tileMatchesChip(bookTile({ unread: false }), 'unread')).toBe(false)
   })
 
-  it('sorts by added, highest first, without mutating its input', () => {
-    const input = [card({ id: 1, added: 5 }), card({ id: 2, added: 9 })]
-    expect(sorted(input, 'added').map((s) => s.id)).toEqual([2, 1])
-    expect(input.map((s) => s.id)).toEqual([1, 2])
+  it('all keeps every tile', () => {
+    // Each is one the other two chips drop: started, and in one edition.
+    expect(tileMatchesChip(seriesTile({ works: 3, unread: 0 }), 'all')).toBe(
+      true,
+    )
+    expect(tileMatchesChip(bookTile({ unread: false }), 'all')).toBe(true)
+  })
+
+  it('sorts series and books together by title, a series before a book of the same title', () => {
+    const tiles = tilesOf({
+      series: [
+        card({ id: 1, title: 'Mushishi' }),
+        card({ id: 2, title: 'Bone' }),
+      ],
+      unfiled: [
+        workCard({ id: 3, title: 'Akira' }),
+        workCard({ id: 4, title: 'Mushishi' }),
+      ],
+    })
+    expect(titlesOf(sortedTiles(tiles, 'title'))).toEqual([
+      'book Akira',
+      'series Bone',
+      'series Mushishi',
+      'book Mushishi',
+    ])
+  })
+
+  it('sorts series and books together by the newest work each holds', () => {
+    const tiles = tilesOf({
+      series: [card({ id: 1, added: 40 }), card({ id: 2, added: 30 })],
+      unfiled: [workCard({ id: 50 }), workCard({ id: 35 })],
+    })
+    expect(idsOf(sortedTiles(tiles, 'added'))).toEqual([
+      'book 50',
+      'series 1',
+      'book 35',
+      'series 2',
+    ])
+  })
+
+  it("returns a sorted copy, leaving the caller's list as it was", () => {
+    const tiles = tilesOf({
+      series: [card({ id: 1, added: 5 }), card({ id: 2, added: 9 })],
+      unfiled: [workCard({ id: 7 })],
+    })
+    expect(idsOf(sortedTiles(tiles, 'added'))).toEqual([
+      'series 2',
+      'book 7',
+      'series 1',
+    ])
+    expect(idsOf(tiles)).toEqual(['series 1', 'series 2', 'book 7'])
   })
 
   it('sorts by title with a locale comparison rather than code points', () => {
@@ -189,11 +284,11 @@ describe('the browse client', () => {
     // order puts capital `B` (0x42) ahead of lowercase `a` (0x61), so
     // `'Banana' < 'apple'` — the wrong answer — while `localeCompare` gives
     // the alphabetical one, `'apple'` first.
-    const input = [
-      card({ id: 1, title: 'Banana' }),
-      card({ id: 2, title: 'apple' }),
+    const tiles = [
+      seriesTile({ id: 1, title: 'Banana' }),
+      seriesTile({ id: 2, title: 'apple' }),
     ]
-    expect(sorted(input, 'title').map((s) => s.id)).toEqual([2, 1])
+    expect(idsOf(sortedTiles(tiles, 'title'))).toEqual(['series 2', 'series 1'])
   })
 
   describe('readerPath', () => {

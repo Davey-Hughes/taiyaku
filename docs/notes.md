@@ -35820,3 +35820,184 @@ went, O641's answer and what holds the rule.
   on a word with a look-up open looked nothing up, Safari sending no
   `pointerup` for them (O775, older than this branch), and the owner found the
   text's reflow as the panel opens confusing (O685).
+
+## Books with no series, PR 1: the library page (2026-12-05)
+
+The library page draws a work in no series as a book beside the series: the
+first of the three PRs of
+`docs/superpowers/specs/2026-12-02-books-with-no-series-design.md`, which
+the owner approved on 2026-12-02. `docs/status.md` says what is built and,
+as O701, what closed; O702 to O708 and O721 to O725 are the follow-ups it
+filed. The plan is
+`docs/superpowers/plans/2026-12-02-books-no-series-1-library-page.md`; the
+logs of its runs and its mutation notes are under
+`.superpowers/sdd/books-no-series-1-evidence/`, which is not committed.
+Until PR 2, the scan rule, only a hand import makes a work in no series, so
+a scanned library's page draws its series as stacks and no book.
+
+### What the page draws
+
+- One list of tiles from `/api/library/series`' answer (`library.ts`'s
+  `tilesOf`): each series, then each work in no series, a book.
+- A series is a stack: its cover with stacked edges, its title, and
+  "N volumes" or "1 volume". A book is drawn as a series page draws a
+  volume, by the same component (`VolumeTile.tsx`): its cover, which opens
+  the reader, its title, and "Book", or "N editions" where this caller sees
+  more than one; its `i` opens the panel a volume has, whose words call it
+  a book, and its cover and its ↓ are the edition its reader opens.
+- Together, the default, draws one grid in the page's sort. Apart draws two
+  sections headed Series and Books, each in that sort. The choice is
+  "Series and books" in the Library page's View, after Cover size, kept per
+  browser like the other View choices.
+- The chips and the sort reach books. Multi-edition keeps a series with
+  more editions than works and a book with a second edition; Unread keeps a
+  series nothing of which is started and a book not started. Added puts the
+  newest first, a series by its newest work and a book by its own. Search
+  hits are drawn in title order, together or apart as chosen.
+- ⇄ marks an aligned work, and a mark of two sheets one in several
+  editions, in one slot, ⇄ winning, at the cover's top-right on a book, a
+  volume and a series alike. A book's editions mark is the icon alone,
+  since its line says "N editions"; a volume's carries its count; a
+  series' ⇄ carries the count of its aligned works. The series page's
+  table draws no editions mark: it has a page-count column for each
+  edition.
+- Where every pointer can hover, the library grid's marks wait for one as
+  a series page's do: a pointer over a tile, or keyboard focus among the
+  tiles, shows every mark in the grid, and Apart's two lists show theirs
+  as one. They show at once and hide after a 150 ms beat. "Always show
+  aligned", one choice for both pages and in each page's View, keeps them
+  shown, and any coarse pointer shows them always.
+- The Continue strip is as it was. Every work any route sends carries
+  `unread`.
+
+### The decisions the design left to the builder
+
+- **D1.** `WorkCard` gains `unread`, read from the positions `works_of`
+  already reads (`opens_by_work`): no `progress` row for this reader in any
+  edition, `SeriesCard.unread`'s rule, sent on every work answer.
+- **D2.** Added: a series by its newest work, a book by its own work id,
+  newest first; a title tie keeps the answer's order, a series before a book
+  of the same title.
+- **D3.** Multi-edition and "N editions" count the editions this caller
+  sees, as a series' chip does.
+- **D4.** A book's cover and its ↓ are the edition its reader opens
+  (`opens`), as a Continue card's cover is; the series page keeps its own
+  rule.
+- **D5.** Search hits follow the arrangement, in title order, since a search
+  takes no sort.
+- **D6.** Apart draws no section, heading included, for a kind with no
+  tile; with no tile at all the page's empty state stands.
+- **D7.** One tile component: the series page's grid tile moved to
+  `VolumeTile.tsx` unchanged, so a book's `i`, panel and ↓ are a volume's
+  in every panel mode, and an unreadable book keeps its `i` and panel.
+- **D8.** The preference is `seriesAndBooks`, `'together'` or `'apart'`,
+  default `'together'`; a stored value that is neither reads as Together.
+- **D9.** The scan line's "More series appear as they are read." and the
+  empty states keep their words until PR 2.
+- **D10.** `SeriesGrid` keeps its name and takes tiles: a rename would touch
+  every test that mounts it for no behaviour.
+
+### The prototype's rounds
+
+The owner settled the tiles on a prototype server in six rounds from
+2026-12-02 to 2026-12-04 (Pacific days): four over a copy of the Books
+library, then two over a copy of the manga test library.
+
+1. 2026-12-02: the stack drawing approved. Asked about a "Literature"
+   series in the copy: it is the copy's, made by seeded rule 1 over all of
+   Books, and gone under PR 2.
+2. 2026-12-02: asked for the multi-edition arrow on books "the same way
+   manga has them"; ⇄ means aligned, and the copy held no alignment. The
+   owner's ruling, asked: a second mark for "several editions", in every
+   library, ⇄ kept for aligned. Built: a pill as ⇄'s
+   holding an icon of two sheets.
+3. 2026-12-03: "if the two different marks can't show up at the same time
+   they should occupy the same place". Built: the one slot above, ⇄ where
+   the work (on a series, any of its works) is aligned, else the editions
+   mark; a book's pill the icon alone, a volume's with its count; no mark in
+   the series page's table. Two alignment rows were added to the copy by
+   hand (below), so that the owner could see ⇄ on books.
+4. 2026-12-03: "the color and shape of these symbols [should be] both the
+   same". Measured: the pills already matched, while the icon's strokes were
+   twice ⇄'s weight and its box narrower, so on a book the editions pill was
+   22.19 px wide against ⇄'s 25.20. Changed: the icon's box is 1em wide, ⇄'s
+   advance, and its strokes are 0.05em of `currentColor`, drawn as an inset
+   shadow, since Chromium widens a border under 1px to 1px; the editions
+   pill then measured 25.19 px.
+
+Approved after round 4, the owner's "ok this is good" (2026-12-03), on the
+Books copy.
+
+5. 2026-12-04: the manga copy served again, with the web build made from a
+   clean export of the approved commit. The owner: "in this example there's
+   nothing to see" for the editions mark and the table layout, since the
+   copy holds 1896 works, 1896 editions and no alignment. Staged by hand in
+   the copy, as round 3 did: a second edition, "English" (key
+   `en/official/en`, its members copied from the raw edition, the same
+   files), on Dungeon Meshi v1 to v3 and Koe no Katachi v1 and v2, and one
+   hand alignment on Dungeon Meshi v2. The owner did not find Koe no
+   Katachi: each of its works is missing in the copy, so the series is not
+   listed, and its two editions were staged again on Bocchi the Rock! v1
+   and v2. The owner's verdict: "on the library page, the aligned marker
+   should be in the same spot as in the series page, which is top right
+   corner". The slot holds both marks (round 3), so both moved, and a
+   series' mark sits top-right on the library page as a volume's does on
+   its series page.
+6. 2026-12-04: on the same copy, the owner saw the marks shown on Dungeon
+   Meshi's series page with the pointer over empty space beside the
+   covers, and asked for the series page's reveal on the library page.
+   The show rule keyed on the list's `:hover`, and the list, a grid of
+   `auto-fill` columns spread by `space-between`, takes in its column and
+   row gaps and the empty tracks of a short last row, where no cover is.
+   Main has the same rule for ⇄ since O416 (`library.css`'s
+   `.volumes:is(:hover, :has(:focus-visible), [data-aligned="always"])
+   .cover-box .aligned`), with the list laid the same way; read from main's
+   source, not run against a build of main. Built: the pointer half of the
+   rule keys on a hovered tile (`:has(> li:hover)`), keyboard focus and
+   "Always show aligned" kept; the marks show at once and hide after a
+   150 ms beat, so a pointer crossing a gap between two tiles does not
+   blink them, and under reduced motion keep the beat and drop the fade;
+   the library grid's marks, a series stack's and a book's, wait the same
+   way, shown always where any pointer is coarse; and the library's View
+   offers "Always show aligned", one preference for both pages.
+
+Approved after round 6, the owner's "yes it looks better" (2026-12-04),
+on the manga copy. The owner was told the same yes was taken for the
+three questions asked with it: the 150 ms beat stays; with
+series and books apart, a pointer over a tile in either list, or keyboard
+focus among either's tiles, shows the marks in both (the prototype showed
+each list's alone; the page-wide reveal was built after that look, and the
+build of the pre-merge look below carries it); and the Split question in a
+book's panel and in a volume's ends "unless it matches another book or
+volume."
+
+Looked at before merge, on 2026-12-04: both copies served from one build
+of the branch, round 6 in it. The owner: "yes seems pretty good, it can be
+merged once it's reviewed and ci passes when the coordinator gives this a
+slot".
+
+### The copies served
+
+- **Books:** a `.backup` of the ebook check's scratch database
+  (`/home/davey/temp/ebook-check/scratch-dbs/clean.db`, read with
+  `?immutable=1`), every directory paused. By hand, as PR 2's rule would,
+  `series_id` was cleared on 189 works with no volume whose files sit alone
+  in their directory, from 193 of the 197 directories holding exactly one
+  EPUB; the other four are Inferno in Mandelbaum's translation, whose other
+  edition sits in a directory of three books, and three files the scan
+  admitted with no digest. Seven directory-named series lost works
+  (Literature 215 to 65, Programming Books 16 to 0, Poetry 9 to 2, Science
+  & Nonfiction 11 to 3, Game Art & Companions 6 to 0, Miscellaneous 1 to 0,
+  Light Novels 4 to 3), and no numbered series lost one. Round 3's two
+  alignment rows: Anna Karenina, a book, and Harry Potter's first volume,
+  English to Chinese.
+- **Manga:** a plain copy of the local test library's database
+  (`/home/davey/temp/manga-test/library.db`, never opened in place),
+  migrated by the CLI's password call, every directory paused; first served
+  on 2026-12-03, then again for rounds 5 and 6.
+- **Checked on them:** round 4's pill and icon values were read with
+  `getComputedStyle` from the running prototype, and its pixels from
+  headless Chromium captures. The originals were not written:
+  `find /home/davey/temp/manga-test /home/davey/temp/ebook-check/Books
+  /home/davey/temp/ebook-check/scratch-dbs -newermt '2026-12-02 08:38'`, the
+  marker's time, printed nothing on 2026-12-04.

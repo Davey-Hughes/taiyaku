@@ -223,6 +223,10 @@ pub struct WorkCard {
     /// Always a key of one of `editions` while the grant shows the hub. See
     /// [`opens_by_work`].
     pub opens: String,
+    /// Whether the calling reader holds no `progress` row on this work in
+    /// **any** edition: [`SeriesCard::unread`]'s question asked of one work,
+    /// so the `Unread` chip can ask it of a work in no series.
+    pub unread: bool,
 }
 
 /// One edition pair's alignment, as §3's panel shows it.
@@ -1104,6 +1108,7 @@ fn works_of(
         .map(|(id, slug, title, volume, hub, aligned)| {
             let editions = editions.remove(&id).unwrap_or_default();
             let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
+            let unread = !positions.contains_key(&id);
             // **O84.** `restore`'s rule, server-side: the stored position's
             // edition when the grant still shows it, the hub otherwise.
             let named = positions
@@ -1133,6 +1138,7 @@ fn works_of(
                 aligned,
                 pages,
                 opens,
+                unread,
             }
         })
         .collect())
