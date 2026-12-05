@@ -42,6 +42,7 @@ const work = (id: number, title: string): library.WorkCard => ({
     },
   ],
   opens: 'raw',
+  unread: true,
 })
 
 /** Ten volumes: two rows at 1280 px, so the first panel lies over a tile. */

@@ -77,6 +77,7 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
         // always the hub — see `browse::WorkCard::opens`. `library.ts`'s
         // `unreadable` asks about this edition rather than about all of them.
         "opens": w.opens,
+        "unread": w.unread,
         "editions": w.editions.iter().map(|e| serde_json::json!({
             "key": e.key,
             "label": e.label,

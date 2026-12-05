@@ -27,9 +27,7 @@ import { Link, useParams, useSearchParams } from 'react-router'
 import { useBack } from './back'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import { useGate } from './gate'
-import { Cover } from './Cover'
 import {
-  type EditionCard,
   firstScreenCovers,
   readerPath,
   type SeriesCard,
@@ -42,12 +40,12 @@ import { seriesPageRead } from './pageReads'
 import { useReseat } from './reseat'
 import { useKeptScroll } from './scrollKeeper'
 import { PageLoading } from './settingsLayout'
-import { layPanel } from './tilePanel'
 import { useDocumentTitle } from './title'
 import { usePage } from './usePage'
 import { ViewMenu } from './ViewMenu'
 import { useVolumePanel } from './volumePanel'
-import { VolumePanel } from './VolumePanel'
+import { followTile, tileFocusTarget } from './volumeTile'
+import { VolumeTile } from './VolumeTile'
 
 /** What this page's View panel offers: the preferences that act here. */
 const SERIES_VIEW: readonly (keyof BrowsePrefs)[] = [
@@ -79,10 +77,10 @@ interface Loaded {
  */
 // `unreadable` (O62) lives in `library.ts`, not here: `Table` below and the
 // grid both apply it, since `browseModule` makes the grid the default layout,
-// and `Library.tsx`'s Continue strip and `SeriesGrid.tsx`'s unfiled works need
-// the identical guard. That is why it is a shared pure function rather than a
-// fourth copy. See its doc comment in `library.ts` for which edition it
-// asks about.
+// the grid through `VolumeTile`, which draws the library grid's books too,
+// and `Library.tsx`'s Continue strip needs the identical guard. That is why
+// it is a shared pure function rather than a copy in each. See its doc
+// comment in `library.ts` for which edition it asks about.
 
 function editionColumns(works: WorkCard[]): { key: string; label: string }[] {
   const seen = new Map<string, string>()
@@ -249,38 +247,6 @@ function Table({
   )
 }
 
-/**
- * The cover, and the alignment mark on it — the part of a grid tile shared by
- * a readable volume (inside a `<Link>`) and an unreadable one (inside a plain
- * `<span>`, below). Factored out rather than written twice: a copy in each
- * branch would drift. With no `shown`, the volume lacks the chosen edition and
- * is drawn dimmed, over the cover of the edition it leads with.
- */
-function VolumeCover({
-  w,
-  shown,
-  eager,
-}: {
-  w: WorkCard
-  shown: EditionCard | undefined
-  eager: boolean
-}) {
-  return (
-    <span className="cover-box">
-      <Cover
-        src={(shown ?? w.editions[0])?.cover ?? null}
-        title={w.title}
-        eager={eager}
-      />
-      {w.aligned && (
-        <span className="aligned" title="has an aligned edition">
-          ⇄
-        </span>
-      )}
-    </span>
-  )
-}
-
 export function Series() {
   const prefs = useBrowsePrefs()
   const { layout, editionSelector, panel, alwaysShowAligned } = prefs
@@ -328,48 +294,12 @@ export function Series() {
     setParams(next, { replace: true })
   }
 
-  // The open panel lies over the rows below its tile (O283), laid from the
-  // tile's width and place and the gap its grid lays the columns apart by,
-  // and laid again when either's width changes. The tile's width follows
-  // the cover size, and in the phone layout the page area's too, as a filled
-  // column; beside the sidebar it is the size, so only the grid, which fills
-  // the area (`main` has no `max-width`), follows a window or sidebar that
-  // changes the area, and the gap and the tile's column follow the grid.
-  const follow = (panelBox: HTMLElement, tile: HTMLElement) => {
-    layPanel(panelBox, tile)
-    // jsdom has no observer and lays nothing out to follow.
-    if (typeof ResizeObserver === 'undefined') return
-    const resized = new ResizeObserver(() => {
-      layPanel(panelBox, tile)
-    })
-    resized.observe(tile)
-    if (tile.parentElement !== null) resized.observe(tile.parentElement)
-    return () => {
-      resized.disconnect()
-    }
-  }
-
-  /**
-   * Where an Escape's close sends focus back to in `tile`: its `i`, or in
-   * `on-select` mode, which has none, its link, its corner ↓, or the box an
-   * unreadable volume is drawn in, which takes focus without being a Tab
-   * stop.
-   */
-  const backTo = (tile: HTMLElement) =>
-    panel === 'button'
-      ? tile.querySelector<HTMLElement>(':scope > .tile-body > .panel-open')
-      : (tile.querySelector<HTMLElement>(':scope > .tile-body > a:not(.get)') ??
-        tile.querySelector<HTMLElement>(':scope > .tile-body > a.get') ??
-        tile.querySelector<HTMLElement>(
-          ':scope > .tile-body > .tile-unreadable',
-        ))
-
   const volumePanel = useVolumePanel({
     mode: panel,
     works: loaded?.works,
-    follow,
+    follow: followTile,
     laidFor: layout,
-    backTo,
+    backTo: (tile) => tileFocusTarget(panel, tile),
   })
 
   // **Both attachments are grid-only, by decision rather than accident.** The
@@ -473,131 +403,14 @@ export function Series() {
                   chosen === 'all'
                     ? w.editions[0]
                     : w.editions.find((e) => e.key === chosen)
-                // One download per tile (O283): at the foot of the open panel
-                // where the tile has `i`, and otherwise on the cover's corner
-                // in `i`'s place, so a reader with the panel off keeps one.
-                // An `on-select` panel does not repeat it.
-                const download = mayDownload &&
-                  shown &&
-                  shown.missing === 0 && (
-                    // Outside the tile's link wherever it is placed: a nested
-                    // anchor is invalid HTML, and browsers reparent it.
-                    // `shown.missing === 0` asks of the edition this tile
-                    // shows, which can be the broken one of a readable volume,
-                    // and files not on disk are not offered. `download` is
-                    // bare: the server's `Content-Disposition` carries an
-                    // ASCII `filename=` and an RFC 6266 `filename*=`, which a
-                    // value here would override with a guess.
-                    <a
-                      className="get"
-                      href={editionDownload(w.slug, shown.key)}
-                      download
-                      aria-label={`download ${w.title} — ${shown.label}`}
-                    >
-                      {panel === 'button' ? '↓ Download' : '↓'}
-                    </a>
-                  )
-                // **`onFocusCapture`, plus `onMouseEnter`.** Hover and focus
-                // both, because "select" with a mouse and "select" with a
-                // keyboard are the same intent and only one of them is a click;
-                // a click still navigates, since nothing here calls
-                // `preventDefault`. Capture rather than bubble: React maps
-                // either to the bubbling native `focusin`, so the two are
-                // interchangeable here — this `<li>` sits on that event's path
-                // regardless of phase. Capture is kept anyway because it is the
-                // phase a later bubble-phase `stopPropagation` — added to some
-                // interactive child the panel grows — cannot defeat; that is a
-                // guard against a bug that does not exist yet, not a
-                // description of one that does.
                 return (
-                  <li
+                  <VolumeTile
                     key={w.slug}
-                    ref={
-                      volumePanel.open === w.slug ? volumePanel.tile : undefined
-                    }
-                    className={shown ? undefined : 'without'}
-                    onFocusCapture={
-                      panel === 'on-select'
-                        ? () => {
-                            volumePanel.focused(w.slug)
-                          }
-                        : undefined
-                    }
-                    onMouseEnter={
-                      panel === 'on-select'
-                        ? () => {
-                            volumePanel.pointed(w.slug)
-                          }
-                        : undefined
-                    }
-                  >
-                    {/* Everything the tile draws but its panel, as the one
-                        element a glide moves (`reseat.ts`): the tile stays
-                        where layout puts it, for the browser to hold the page
-                        by. The open panel stays out of it, under the tile's
-                        laid box and above every cover. */}
-                    <div className="tile-body">
-                      {unreadable(w) ? (
-                        // **O62 — the link is the treatment, not a badge.** This
-                        // is the grid, the *default* layout
-                        // (`browseModule.defaults.layout` is `'grid'`), so the
-                        // guard `Table` carries has to be applied here too. Same
-                        // rule as `Table`'s cell: a work whose members are gone
-                        // must not offer a link that fails at the first page, and
-                        // the volume keeps its name — withholding that too would
-                        // read as a library that has lost the work rather than
-                        // one that cannot open it.
-                        <span
-                          className="tile-unreadable"
-                          tabIndex={panel === 'on-select' ? -1 : undefined}
-                        >
-                          <VolumeCover
-                            w={w}
-                            shown={shown}
-                            eager={i < firstScreen}
-                          />
-                          <span className="title">{w.title}</span>{' '}
-                          <span className="unreadable">
-                            files missing — cannot be opened
-                          </span>
-                        </span>
-                      ) : (
-                        <Link to={readerPath(w)}>
-                          <VolumeCover
-                            w={w}
-                            shown={shown}
-                            eager={i < firstScreen}
-                          />
-                          <span className="title">{w.title}</span>
-                        </Link>
-                      )}
-                      {panel !== 'button' && download}
-                      {panel === 'button' && (
-                        <button
-                          type="button"
-                          className="panel-open"
-                          aria-expanded={volumePanel.open === w.slug}
-                          aria-label={`details for ${w.title}`}
-                          onClick={(event) => {
-                            volumePanel.toggle(w.slug, event.currentTarget)
-                          }}
-                        >
-                          i
-                        </button>
-                      )}
-                    </div>
-                    {volumePanel.open === w.slug && (
-                      // The drawn panel, placed absolutely by `library.css`
-                      // under its tile and over the rows below, so nothing
-                      // moves as it opens; `follow` above sets its left and
-                      // width. In `button` mode ↓ Download is its foot.
-                      <VolumePanel
-                        state={volumePanel}
-                        work={w}
-                        foot={panel === 'button' && download}
-                      />
-                    )}
-                  </li>
+                    w={w}
+                    shown={shown}
+                    eager={i < firstScreen}
+                    state={volumePanel}
+                  />
                 )
               })}
             </ul>

@@ -63,6 +63,7 @@ const inProgress: library.WorkCard = {
     },
   ],
   opens: 'raw',
+  unread: false,
 }
 
 beforeEach(() => {

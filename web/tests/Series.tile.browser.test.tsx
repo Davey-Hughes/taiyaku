@@ -52,6 +52,7 @@ const work = (
   pages: 180,
   editions: [edition()],
   opens: 'raw',
+  unread: true,
   ...over,
 })
 
@@ -76,22 +77,25 @@ const READER: Me = {
   can_stamp: false,
 }
 
+/** The series the page reads, its works `works`. */
+const kagami = (works: library.WorkCard[]) => ({
+  series: {
+    id: 7,
+    title: 'Kagami no Kuni no Harisugawa',
+    works: works.length,
+    editions: works.reduce((n, w) => n + w.editions.length, 0),
+    aligned: works.filter((w) => w.aligned).length,
+    added: 1,
+    unread: works.length,
+    cover: null,
+    titles: [],
+  },
+  works,
+})
+
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.mocked(library.oneSeries).mockResolvedValue({
-    series: {
-      id: 7,
-      title: 'Kagami no Kuni no Harisugawa',
-      works: WORKS.length,
-      editions: WORKS.length,
-      aligned: 2,
-      added: 1,
-      unread: 4,
-      cover: null,
-      titles: [],
-    },
-    works: WORKS,
-  })
+  vi.mocked(library.oneSeries).mockResolvedValue(kagami(WORKS))
   vi.mocked(library.work).mockImplementation(async (slug) => ({
     ...(WORKS.find((w) => w.slug === slug) as library.WorkCard),
     series: null,
@@ -171,9 +175,14 @@ const getOf = (tile: Element) => {
   return get
 }
 
-/** Every ⇄ on the page's volume covers, in the tiles' order. */
+/**
+ * Every mark on the page's volume covers, ⇄ and the editions mark, in the
+ * tiles' order.
+ */
 const marksIn = (host: Element) => [
-  ...host.querySelectorAll<HTMLElement>('.volumes .cover-box .aligned'),
+  ...host.querySelectorAll<HTMLElement>(
+    '.volumes .cover-box :is(.aligned, .multi-edition)',
+  ),
 ]
 
 /** Each of `els`' opacity once its fade has run, one entry per element. */
@@ -193,27 +202,6 @@ async function clickAt(el: Element) {
   await real(() => mouse.press())
   await real(() => mouse.release())
 }
-
-/** One series' tile in the library grid, its cover carrying "⇄ 2". */
-const libraryGrid = () =>
-  mount(
-    <div className="library">
-      <div className="sidebar-column" />
-      <main>
-        <ul className="grid">
-          <li>
-            <a href="#series">
-              <span className="cover-box">
-                <span className="cover-missing" />
-                <span className="aligned">⇄ 2</span>
-              </span>
-              <span className="title">A series</span>
-            </a>
-          </li>
-        </ul>
-      </main>
-    </div>,
-  )
 
 /** `box` sits 0.25rem in from the bottom-right corner of `cover`. */
 const inBottomRight = (box: DOMRect, cover: DOMRect) => {
@@ -262,13 +250,6 @@ describe('a volume tile’s controls on its cover (O283)', () => {
     expect(mark.top).toBeCloseTo(cover.top + 4, 0)
     expect(mark.right).toBeCloseTo(cover.right - 4, 0)
     expect(overlapOf(areaOf(mark), areaOf(rect(iOf(tiles[0]))))).toBe(0)
-
-    // The library grid's ⇄ stays at its cover's bottom-right.
-    const grid = libraryGrid()
-    const gridCover = rect(grid.querySelector('.grid .cover-box'))
-    const gridMark = rect(grid.querySelector('.grid .aligned'))
-    expect(gridMark.bottom).toBeCloseTo(gridCover.bottom - 4, 0)
-    expect(gridMark.right).toBeCloseTo(gridCover.right - 4, 0)
   })
 
   it.each([
@@ -515,12 +496,101 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
       'has an aligned edition',
       'has an aligned edition',
     ])
+    // Opacity alone hides it: a hidden element would leave the accessible
+    // tree with its name, and go at once rather than fade after the beat.
+    expect(marks.map((mark) => settled(mark).visibility)).toEqual([
+      'visible',
+      'visible',
+    ])
 
     await pointAt(linkOf(tiles[0]))
     expect(opacities(marks)).toEqual(['1', '1'])
+    expect(marks.map((mark) => settled(mark).pointerEvents)).toEqual([
+      'auto',
+      'auto',
+    ])
 
     await pointAt(heading)
     expect(opacities(marks)).toEqual(['0', '0'])
+  })
+
+  /**
+   * The list's box takes in its gaps and the empty tracks of a short last
+   * row, where no cover is: a pointer there is over no tile.
+   */
+  it.each(['the empty tracks of a short last row', 'a column gap'] as const)(
+    'shows no mark once the mouse has gone from a tile to %s, in the list but in no tile',
+    async (spot) => {
+      onTestFinished(pointerRulesAs('mouse'))
+      const { host, tiles } = await drawn({ width: 1280, panel: 'button' })
+      const list = host.querySelector('.volumes') as HTMLElement
+      const marks = marksIn(host)
+      const row = coverOf(tiles[0])
+      const y = row.top + row.height / 2
+      const x =
+        spot === 'a column gap'
+          ? (rect(tiles[0]).right + rect(tiles[1]).left) / 2
+          : rect(list).right - 2
+      // The fixture tells: the last row is short, so the list runs on past
+      // its last tile; the spot is the list's own, in no tile; and the
+      // pointer on a tile shows the marks.
+      expect(rect(list).right - rect(tiles[3]).right).toBeGreaterThan(144)
+      expect(document.elementFromPoint(x, y)).toBe(list)
+      await pointAt(linkOf(tiles[0]))
+      expect(opacities(marks)).toEqual(['1', '1'])
+
+      await real(() => mouse.moveTo(x, y))
+      expect(
+        {
+          opacity: opacities(marks),
+          pointer: marks.map((mark) => settled(mark).pointerEvents),
+        },
+        'the beat and the fade run',
+      ).toEqual({ opacity: ['0', '0'], pointer: ['none', 'none'] })
+    },
+  )
+
+  /**
+   * Read from the computed style rather than timed, so a loaded machine
+   * cannot make it pass or fail: shown at once, hidden after the beat.
+   */
+  it('hides the marks after a 150 ms beat and shows them at once, the beat kept and the fade dropped under reduced motion', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const { host, tiles, heading } = await drawn({
+      width: 1280,
+      panel: 'button',
+    })
+    const marks = marksIn(host)
+    const timing = () =>
+      marks.map((mark) => {
+        const style = getComputedStyle(mark)
+        return [style.transitionDuration, style.transitionDelay]
+      })
+    expect(timing(), 'hidden').toEqual([
+      ['0.12s', '0.15s'],
+      ['0.12s', '0.15s'],
+    ])
+    await pointAt(linkOf(tiles[0]))
+    expect(timing(), 'shown').toEqual([
+      ['0.12s', '0s'],
+      ['0.12s', '0s'],
+    ])
+    await pointAt(heading)
+    const asks = (value: string) =>
+      cdp().send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value }],
+      })
+    onTestFinished(async () => {
+      await asks('')
+    })
+    await asks('reduce')
+    expect(window.matchMedia('(prefers-reduced-motion: reduce)').matches).toBe(
+      true,
+    )
+    expect(timing(), 'hidden, reduced motion').toEqual([
+      ['0s', '0.15s'],
+      ['0s', '0.15s'],
+    ])
   })
 
   it('shows every ⇄ on the page while keyboard focus is in the list', async () => {
@@ -532,6 +602,10 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
     await real(() => userEvent.keyboard('{Tab}'))
     expect(document.activeElement).toBe(iOf(tiles[0]))
     expect(opacities(marks)).toEqual(['1', '1'])
+    expect(marks.map((mark) => settled(mark).pointerEvents)).toEqual([
+      'auto',
+      'auto',
+    ])
   })
 
   it('keeps every ⇄ shown while View’s Always show aligned is ticked, by real clicks', async () => {
@@ -550,6 +624,10 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
     expect(box.checked).toBe(true)
     await pointAt(heading)
     expect(opacities(marksIn(host))).toEqual(['1', '1'])
+    expect(marksIn(host).map((mark) => settled(mark).pointerEvents)).toEqual([
+      'auto',
+      'auto',
+    ])
     await expect.poll(() => storedBrowse().alwaysShowAligned).toBe(true)
 
     await clickAt(box)
@@ -558,7 +636,7 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
     expect(opacities(marksIn(host))).toEqual(['0', '0'])
   })
 
-  it('leaves the library grid’s ⇄ and the series table’s shown, the pointer off them', async () => {
+  it('leaves the series table’s ⇄ shown, the pointer off it', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const table = await seriesPage({
       width: 1280,
@@ -571,15 +649,11 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
       () => table.querySelector('.editions .aligned') !== null,
       1000,
     )
-    const grid = libraryGrid()
-    const marks = [
-      grid.querySelector('.grid .aligned'),
-      table.querySelector('.editions .aligned'),
-    ].map((mark) => {
-      if (mark === null) throw new Error('a mark is not drawn')
-      return mark
-    })
-    expect(opacities(marks)).toEqual(['1', '1'])
+    const mark = table.querySelector('.editions .aligned') as HTMLElement
+    expect([settled(mark).opacity, settled(mark).pointerEvents]).toEqual([
+      '1',
+      'auto',
+    ])
   })
 
   it.each([
@@ -595,6 +669,117 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
       expect(opacities(marks)).toEqual(['1', '1'])
     },
   )
+})
+
+/**
+ * `WORKS` with the third volume, which is not aligned, in two editions, so
+ * its cover carries the editions mark where the first and last carry ⇄.
+ */
+const SEVERAL = WORKS.map((w) =>
+  w.id === 3
+    ? {
+        ...w,
+        editions: [edition(), { ...edition(), key: 'en', label: 'English' }],
+      }
+    : w,
+)
+
+/** Every editions mark on the page's volume covers, in the tiles' order. */
+const editionsIn = (host: Element) => [
+  ...host.querySelectorAll<HTMLElement>('.volumes .cover-box .multi-edition'),
+]
+
+/**
+ * The editions mark shares ⇄'s place on the cover and its fade: the two
+ * never show together, so either is where the other would be, and waits as
+ * it would.
+ */
+describe('the editions mark on a volume’s cover', () => {
+  beforeEach(() => {
+    vi.mocked(library.oneSeries).mockResolvedValue(kagami(SEVERAL))
+  })
+
+  it('draws the editions mark at the cover’s top-right, as ⇄, its count on the icon’s line', async () => {
+    onTestFinished(pointerRulesAs('phone'))
+    const { host, tiles } = await drawn({ width: 390, panel: 'button' })
+    const [mark] = editionsIn(host)
+    // The fixture tells: the third volume carries it, with its count.
+    expect(mark.closest('.volumes > li')).toBe(tiles[2])
+    expect(mark.textContent).toBe(' 2')
+    const cover = coverOf(tiles[2])
+    const box = rect(mark)
+    expect({
+      top: Math.round(box.top - cover.top),
+      right: Math.round(cover.right - box.right),
+    }).toEqual({ top: 4, right: 4 })
+    expect(box.height, 'one line, as ⇄’s pill').toBeCloseTo(
+      rect(marksIn(host)[0]).height,
+      0,
+    )
+  })
+
+  it('waits with ⇄: unseen, named and taking no pointer at rest, shown while the mouse is over the list', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const { host, tiles } = await drawn({ width: 1280, panel: 'button' })
+    const marks = editionsIn(host)
+    expect(marks.map((mark) => mark.title)).toEqual(['2 editions'])
+    expect(opacities(marks), 'at rest').toEqual(['0'])
+    expect(marks.map((mark) => settled(mark).pointerEvents)).toEqual(['none'])
+    await pointAt(linkOf(tiles[0]))
+    expect(opacities(marks), 'the mouse over a tile').toEqual(['1'])
+    expect(marks.map((mark) => settled(mark).pointerEvents)).toEqual(['auto'])
+  })
+
+  it('shows every mark, ⇄ and the editions mark, while the mouse is over one tile’s title, and none at rest', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const { host, tiles } = await drawn({ width: 1280, panel: 'button' })
+    const marks = marksIn(host)
+    // The fixture tells: ⇄ on the first and last volumes, the editions mark
+    // on the third, none on the second, whose title is pointed at.
+    expect(
+      marks.map((mark) => [mark.className, mark.closest('.volumes > li')]),
+    ).toEqual([
+      ['aligned', tiles[0]],
+      ['multi-edition', tiles[2]],
+      ['aligned', tiles[3]],
+    ])
+    const state = () => ({
+      opacity: opacities(marks),
+      pointer: marks.map((mark) => settled(mark).pointerEvents),
+    })
+    expect(state(), 'at rest').toEqual({
+      opacity: ['0', '0', '0'],
+      pointer: ['none', 'none', 'none'],
+    })
+
+    await pointAt(tiles[1].querySelector('.title') as Element)
+    expect(state(), 'the mouse over a title').toEqual({
+      opacity: ['1', '1', '1'],
+      pointer: ['auto', 'auto', 'auto'],
+    })
+  })
+
+  it('fades the editions mark over 120 ms, as ⇄, and not under reduced motion', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const { host } = await drawn({ width: 1280, panel: 'button' })
+    const fades = () =>
+      [marksIn(host)[0], editionsIn(host)[0]].map(
+        (el) => getComputedStyle(el).transitionDuration,
+      )
+    expect(fades()).toEqual(['0.12s', '0.12s'])
+    const asks = (value: string) =>
+      cdp().send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value }],
+      })
+    onTestFinished(async () => {
+      await asks('')
+    })
+    await asks('reduce')
+    expect(window.matchMedia('(prefers-reduced-motion: reduce)').matches).toBe(
+      true,
+    )
+    expect(fades()).toEqual(['0s', '0s'])
+  })
 })
 
 describe('i and ↓ after a press, where every pointer hovers (O420)', () => {

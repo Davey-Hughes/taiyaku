@@ -9,7 +9,15 @@ import {
   useNavigate,
   useNavigationType,
 } from 'react-router'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
 import type { Me } from '../src/api'
 import {
   BrowseControlsContext,
@@ -25,11 +33,14 @@ import * as matches from '../src/matches'
 import * as metadata from '../src/metadata'
 import { invalidateLibraryViews } from '../src/pageReads'
 import { PHONE_LAYOUT_PARTS } from '../src/phoneLayout'
+import { NAMESPACE } from '../src/prefs'
 import { SCAN_POLL_MS } from '../src/config'
 import type { ScanFeed } from '../src/scanFeed'
 import { SEARCH_BOX_ID } from '../src/searchHits'
 import { STATUS_FAILED, StatusContext } from '../src/shell'
+import { Shell } from '../src/Shell'
 import { Sidebar } from '../src/Sidebar'
+import { ABOUT } from './support/about'
 import { deferred, flush, land } from './support/async'
 import { emptyDerive } from './support/derive'
 import { FirstCommit } from './support/firstCommit'
@@ -103,6 +114,7 @@ const work = (over: Partial<library.WorkCard> = {}): library.WorkCard => ({
     },
   ],
   opens: 'raw',
+  unread: true,
   ...over,
 })
 
@@ -145,14 +157,17 @@ const showAt = async (
   path: string,
   status: LibraryStatus = defaultStatus,
   who?: Me,
+  prefs: Partial<BrowsePrefs> = {},
 ) => {
   let host!: HTMLElement
   const screen = (
-    <MemoryRouter initialEntries={[path]}>
-      <StatusContext.Provider value={status}>
-        <Library />
-      </StatusContext.Provider>
-    </MemoryRouter>
+    <BrowsePrefsContext value={{ ...browseModule.defaults, ...prefs }}>
+      <MemoryRouter initialEntries={[path]}>
+        <StatusContext.Provider value={status}>
+          <Library />
+        </StatusContext.Provider>
+      </MemoryRouter>
+    </BrowsePrefsContext>
   )
   await act(async () => {
     host = mount(
@@ -190,6 +205,39 @@ const nothingToRead = [
   'Nothing to read yet',
   'The scans so far found no series or volume to read.',
 ]
+
+/** Each grid list's titles in the order drawn: one list together, one a section apart. */
+const gridTitles = (host: HTMLElement) =>
+  [...host.querySelectorAll('ul.grid')].map((list) =>
+    [...list.querySelectorAll(':scope > li')].map(
+      (li) => li.querySelector('.title')?.textContent,
+    ),
+  )
+
+/** Each section the grid draws apart, by its heading, with its titles. */
+const sectionsOf = (host: HTMLElement) =>
+  [...host.querySelectorAll('section.grid-section')].map((section) => ({
+    name: section.querySelector(':scope > h2')?.textContent,
+    titles: [...section.querySelectorAll(':scope > ul.grid > li')].map(
+      (li) => li.querySelector('.title')?.textContent,
+    ),
+  }))
+
+/** A second edition of `w`, English beside its raw. */
+const withEnglish = (w: library.WorkCard): library.WorkCard => ({
+  ...w,
+  editions: [
+    ...w.editions,
+    {
+      key: 'en',
+      label: 'English',
+      members: 1,
+      pages: 180,
+      missing: 0,
+      cover: coverOf(w.slug, 'en'),
+    },
+  ],
+})
 
 describe('the library screen', () => {
   beforeEach(() => {
@@ -381,6 +429,30 @@ describe('the library screen', () => {
     })
     expect(host.textContent).toContain('Double')
     expect(host.textContent).not.toContain('Single')
+  })
+
+  it('the multi-edition chip keeps a book with a second edition and drops one with one', async () => {
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [],
+      unfiled: [
+        work({ id: 4, slug: 'one-edition', title: 'One Edition' }),
+        withEnglish(
+          work({ id: 5, slug: 'two-editions', title: 'Two Editions' }),
+        ),
+      ],
+    })
+    expect(gridTitles(await showAt('/?show=multi'))).toEqual([['Two Editions']])
+  })
+
+  it('the unread chip keeps a book not started and drops one started', async () => {
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [],
+      unfiled: [
+        work({ id: 4, slug: 'begun', title: 'Begun', unread: false }),
+        work({ id: 5, slug: 'fresh', title: 'Fresh', unread: true }),
+      ],
+    })
+    expect(gridTitles(await showAt('/?show=unread'))).toEqual([['Fresh']])
   })
 
   it('the continue strip links to what was being read', async () => {
@@ -2169,11 +2241,110 @@ describe('the library screen', () => {
       added?.click()
       await Promise.resolve()
     })
-    // Highest `added` first, per `sorted()`'s own rule — the reverse of the
-    // title order above, which is what proves the click reordered the grid
+    // Highest `added` first, per `sortedTiles()`'s own rule — the reverse of
+    // the title order above, which is what proves the click reordered the grid
     // rather than only flipping `aria-pressed`.
     expect(added?.getAttribute('aria-pressed')).toBe('true')
     expect(hrefs()).toEqual(['/series/2', '/series/1'])
+  })
+
+  describe('books among the series', () => {
+    /**
+     * Two series and a book whose title order, Added order and the answer's
+     * order all differ: the book is newer than Alpha's newest volume and
+     * older than Gamma's.
+     */
+    beforeEach(() => {
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [
+          series({ id: 1, title: 'Alpha', added: 10 }),
+          series({ id: 2, title: 'Gamma', added: 30 }),
+        ],
+        unfiled: [work({ id: 20, slug: 'beta', title: 'Beta' })],
+      })
+    })
+
+    it('Added puts a book among the series by the newest work each holds', async () => {
+      expect(gridTitles(await showAt('/?sort=added'))).toEqual([
+        ['Gamma', 'Beta', 'Alpha'],
+      ])
+    })
+
+    it('title order puts books among the series, together', async () => {
+      expect(gridTitles(await show())).toEqual([['Alpha', 'Beta', 'Gamma']])
+    })
+  })
+
+  it('apart, the grid draws Series then Books, each in the page’s sort', async () => {
+    // Each kind's answer is in title order, which Added reverses.
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [
+        series({ id: 1, title: 'Alpha', added: 10 }),
+        series({ id: 2, title: 'Gamma', added: 30 }),
+      ],
+      unfiled: [
+        work({ id: 5, slug: 'beta', title: 'Beta' }),
+        work({ id: 20, slug: 'delta', title: 'Delta' }),
+      ],
+    })
+    const host = await showAt('/?sort=added', defaultStatus, undefined, {
+      seriesAndBooks: 'apart',
+    })
+    expect(sectionsOf(host)).toEqual([
+      { name: 'Series', titles: ['Gamma', 'Alpha'] },
+      { name: 'Books', titles: ['Delta', 'Beta'] },
+    ])
+  })
+
+  it('apart leaves out a section a chip empties, and draws the no-match state when both are empty', async () => {
+    const fresh = series({ id: 1, title: 'Fresh Series', works: 3, unread: 3 })
+    const begun = series({ id: 2, title: 'Begun Series', works: 3, unread: 2 })
+    const freshBook = work({ id: 4, slug: 'fresh-book', title: 'Fresh Book' })
+    const begunBook = work({
+      id: 5,
+      slug: 'begun-book',
+      title: 'Begun Book',
+      unread: false,
+    })
+    /** Every heading, the grid's titles and the empty state, under Unread. */
+    const unreadOf = async (answer: library.Grid) => {
+      vi.mocked(library.grid).mockResolvedValue(answer)
+      const host = await showAt('/?show=unread', defaultStatus, undefined, {
+        seriesAndBooks: 'apart',
+      })
+      // A mount after the first draws the answer kept from it, then the
+      // read it sends.
+      await land()
+      return {
+        headings: [...host.querySelectorAll('h2')].map((h) => h.textContent),
+        titles: gridTitles(host),
+        said: said(host),
+      }
+    }
+    expect(
+      await unreadOf({ series: [fresh, begun], unfiled: [begunBook] }),
+      'every book started',
+    ).toEqual({
+      headings: ['Series'],
+      titles: [['Fresh Series']],
+      said: [undefined],
+    })
+    expect(
+      await unreadOf({ series: [begun], unfiled: [freshBook, begunBook] }),
+      'every series started',
+    ).toEqual({
+      headings: ['Books'],
+      titles: [['Fresh Book']],
+      said: [undefined],
+    })
+    expect(
+      await unreadOf({ series: [begun], unfiled: [begunBook] }),
+      'every tile started',
+    ).toEqual({
+      headings: ['Nothing here'],
+      titles: [],
+      said: ['Nothing here', 'No series match this filter.'],
+    })
   })
 
   it('draws each continue card from the edition its reader will open', async () => {
@@ -2459,6 +2630,17 @@ describe('the library page’s View panel — spec §2', () => {
     return panel
   }
 
+  /** The select in `panel` whose label's words are `words`. */
+  const selectLabelled = (panel: HTMLElement, words: string) => {
+    const control = [...panel.querySelectorAll('label')].find(
+      (label) => (label.querySelector('span') ?? label).textContent === words,
+    )?.control
+    if (!(control instanceof HTMLSelectElement)) {
+      throw new Error(`no select labelled ${words}`)
+    }
+    return control
+  }
+
   it('draws the search box, then View, in the top row — spec §2', async () => {
     const host = await mountWithView()
     expect(
@@ -2468,7 +2650,7 @@ describe('the library page’s View panel — spec §2', () => {
     ).toEqual(['visually-hidden', 'search-box', 'view-menu'])
   })
 
-  it('holds Continue strip, Back from reading, Panel, Cover size and Reset, in sentence case', async () => {
+  it('holds Continue strip, Back from reading, Panel, Cover size, Series and books, Always show aligned and Reset, in sentence case', async () => {
     const panel = openView(await mountWithView())
     // `control`, as the slider's label names its range by `for`.
     expect(
@@ -2485,10 +2667,71 @@ describe('the library page’s View panel — spec §2', () => {
       ['Back from reading', 'SELECT', ['Series page', 'Where you came from']],
       ['Panel', 'SELECT', ['Off', 'Button', 'On-select']],
       ['Cover size', 'range', []],
+      ['Series and books', 'SELECT', ['Together', 'Apart']],
+      ['Always show aligned', 'checkbox', []],
     ])
+    expect(
+      selectLabelled(panel, 'Series and books').selectedOptions[0]?.textContent,
+    ).toBe('Together')
     expect(
       [...panel.querySelectorAll('button')].map((b) => b.textContent),
     ).toEqual(['Reset'])
+  })
+
+  it('choosing Apart in View draws the grid in two sections and keeps the choice', async () => {
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [series({ id: 1, title: 'Alpha' })],
+      unfiled: [work({ id: 4, slug: 'beta', title: 'Beta' })],
+    })
+    // The shell's own reads: the status, and the build its sidebar names.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input)
+        const body =
+          url === '/api/library/status'
+            ? defaultStatus
+            : url === '/api/about'
+              ? ABOUT
+              : undefined
+        if (body === undefined) {
+          return Promise.reject(new Error(`unexpected ${url}`))
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(body), {
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+      }),
+    )
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(
+        <MemoryRouter>
+          <Shell>
+            <Library />
+          </Shell>
+        </MemoryRouter>,
+      )
+    })
+    await land()
+    const choice = selectLabelled(openView(host), 'Series and books')
+    await flush(() => {
+      choice.value = 'apart'
+      choice.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(sectionsOf(host)).toEqual([
+      { name: 'Series', titles: ['Alpha'] },
+      { name: 'Books', titles: ['Beta'] },
+    ])
+    expect(
+      JSON.parse(
+        localStorage.getItem(`${NAMESPACE}.${browseModule.id}`) ?? '{}',
+      ).seriesAndBooks,
+    ).toBe('apart')
   })
 
   it('closes when the page navigates, the page staying', async () => {
@@ -3322,6 +3565,87 @@ describe('the Continue row’s panel — O417', () => {
     expect(panelOf(host), 'still open under its card').not.toBeNull()
   })
 
+  describe('beside a book in the grid', () => {
+    const lamp = work({ id: 31, slug: 'lamp-alone', title: 'Lamp Alone' })
+    beforeEach(() => {
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [lamp] })
+    })
+
+    const lampTile = (host: HTMLElement) =>
+      need(
+        [...host.querySelectorAll('ul.grid > li')].find(
+          (li) => li.querySelector('a[href$="/lamp-alone"]') !== null,
+        ),
+        'the book’s tile',
+      )
+    const lampI = (host: HTMLElement) =>
+      need(
+        lampTile(host).querySelector<HTMLButtonElement>('.panel-open'),
+        'the book’s i',
+      )
+    /** Where each panel drawn lies: the row's section, or a grid tile by its title. */
+    const panelsDrawn = (host: HTMLElement) =>
+      [...host.querySelectorAll('.tile-panel')].map((panel) => {
+        const parent = panel.parentElement
+        if (parent?.matches('section.continue')) return 'Continue'
+        if (parent?.matches('ul.grid > li')) {
+          return parent.querySelector('.title')?.textContent
+        }
+        return parent?.tagName
+      })
+
+    it('a book’s panel and a Continue card’s are never drawn together', async () => {
+      const host = await row('button')
+      await pressI(host, 2)
+      need(panelOf(host), 'the card’s panel')
+      // Pressed as a keyboard presses it: focus arrives, then the click.
+      const i = lampI(host)
+      await focusOn(i)
+      await flush(() => {
+        i.click()
+      })
+      await land()
+      expect(panelsDrawn(host)).toEqual(['Lamp Alone'])
+    })
+
+    it('reads the grid again after a title saved in a book’s panel, and the tile draws the new title', async () => {
+      const host = await row('button', who({ admin: true }))
+      await flush(() => {
+        lampI(host).click()
+      })
+      await land()
+      vi.mocked(metadata.patchWork).mockResolvedValueOnce({
+        taiyaku_library: 1,
+        updated: '2026-11-22T00:00:00Z',
+        title: 'Lamp, Alone Again',
+        persisted: true,
+      })
+      vi.mocked(library.grid).mockClear()
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [],
+        unfiled: [{ ...lamp, title: 'Lamp, Alone Again' }],
+      })
+      const panel = need(
+        lampTile(host).querySelector('.tile-panel'),
+        'the book’s panel',
+      )
+      await typeInto(
+        need(
+          panel.querySelector<HTMLTextAreaElement>('textarea[name="title"]'),
+          'Title field',
+        ),
+        'Lamp, Alone Again',
+      )
+      await submit(need(panel.querySelector('.metadata-editor'), 'form'))
+      await land()
+      expect(vi.mocked(library.grid)).toHaveBeenCalledTimes(1)
+      expect(gridTitles(host)).toEqual([['Lamp, Alone Again']])
+      expect(panelsDrawn(host), 'still open in its tile').toEqual([
+        'Lamp, Alone Again',
+      ])
+    })
+  })
+
   describe('a Split answered in its panel', () => {
     /** Heron's own read: its English joined to it by content, pair 7. */
     const heronMarked = (): library.WorkDetail => ({
@@ -4095,6 +4419,35 @@ describe('the search bar — spec §2', () => {
     expect(host.querySelector('.search-hits .grid .title')?.textContent).toBe(
       '五等分の花嫁',
     )
+  })
+
+  it('a search draws its hits in title order, books among series, together, and in two sections apart', async () => {
+    vi.mocked(library.search).mockResolvedValue({
+      series: [series({ id: 7, title: 'Bone' })],
+      unfiled: [work({ id: 9, slug: 'akira', title: 'Akira' })],
+      query: 'o',
+    })
+    expect(gridTitles(await viewAt('/?q=o'))).toEqual([['Akira', 'Bone']])
+    // A search keeps the address's other parameters, a sort among them, and
+    // still draws its hits in title order, where Added would draw Bone first.
+    expect(gridTitles(await viewAt('/?sort=added&q=o'))).toEqual([
+      ['Akira', 'Bone'],
+    ])
+    let apart!: HTMLElement
+    await act(async () => {
+      apart = mount(
+        <BrowsePrefsContext
+          value={{ ...browseModule.defaults, seriesAndBooks: 'apart' }}
+        >
+          {tree('/?q=o', twoLibraries)}
+        </BrowsePrefsContext>,
+      )
+    })
+    await settle()
+    expect(sectionsOf(apart)).toEqual([
+      { name: 'Series', titles: ['Bone'] },
+      { name: 'Books', titles: ['Akira'] },
+    ])
   })
 
   it('runs the query in the URL on arrival, so a search can be a link', async () => {

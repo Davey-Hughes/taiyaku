@@ -48,7 +48,10 @@ function AlignmentPanel({
   state,
 }: {
   editionCount: number
-  state: { alignments: AlignmentCard[] } | { error: string } | undefined
+  state:
+    | { alignments: AlignmentCard[]; book: boolean }
+    | { error: string }
+    | undefined
 }) {
   if (state === undefined)
     return (
@@ -67,7 +70,7 @@ function AlignmentPanel({
       <div className="alignment-panel">
         <p>
           {editionCount < 2
-            ? 'This volume has one edition, so there is nothing to pair it with.'
+            ? `This ${state.book ? 'book' : 'volume'} has one edition, so there is nothing to pair it with.`
             : 'No alignment recorded.'}
         </p>
       </div>
@@ -162,12 +165,15 @@ function MatchMarks({
   slug,
   editions,
   kept,
+  book,
   onAnswer,
   focusPanel,
 }: {
   slug: string
   editions: EditionCard[]
   kept: KeptApart[]
+  /** Whether the work is in no series, so the question calls it a book. */
+  book: boolean
   onAnswer: (to: Landing) => Promise<void>
   focusPanel: () => void
 }) {
@@ -192,6 +198,7 @@ function MatchMarks({
   }, [asking])
   const marked = editions.filter((e): e is Marked => e.matched != null)
   if (marked.length === 0 && kept.length === 0) return null
+  const noun = book ? 'book' : 'volume'
 
   const send = (what: string, press: () => Promise<Landing>) => {
     if (sending.current) return
@@ -246,11 +253,11 @@ function MatchMarks({
               <div
                 className="split-confirm"
                 role="group"
-                aria-label={`Split ${e.key} off this volume`}
+                aria-label={`Split ${e.key} off this ${noun}`}
               >
                 <p>
-                  Split {e.key} off this volume? Its file goes back to where its
-                  own name puts it, unless it matches another volume.
+                  Split {e.key} off this {noun}? Its file goes back to where its
+                  own name puts it, unless it matches another book or volume.
                 </p>
                 <div className="split-actions">
                   <HeldButton
@@ -398,6 +405,7 @@ export function VolumePanel({
               slug={w.slug}
               editions={known.editions}
               kept={known.kept_apart}
+              book={known.book}
               onAnswer={(to) => state.rereadAfterMatch(w.slug, to)}
               focusPanel={state.focusPanel}
             />

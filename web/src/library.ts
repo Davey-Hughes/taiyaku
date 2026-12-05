@@ -7,9 +7,9 @@
  * reads a series. They share `getJson`, so the 401 rule is one rule.
  *
  * The chip and sort helpers are here rather than in a component because
- * §7 declines a `?sort=` round trip, which makes "which series does this chip
- * keep" a pure function over data the browser already holds — and a pure
- * function is the part worth testing.
+ * §7 declines a `?sort=` round trip, which makes "which series and books does
+ * this chip keep" a pure function over data the browser already holds — and a
+ * pure function is the part worth testing.
  */
 import { getJson } from './api'
 import type { SeriesTitle } from './metadata'
@@ -91,6 +91,12 @@ export interface WorkCard {
    * `editions` whenever the grant shows that edition; see `unreadable`.
    */
   opens: string
+  /**
+   * Whether this reader holds no position on the work in any edition: the
+   * Unread chip's question for a work, as `SeriesCard.unread` counts it for
+   * a series.
+   */
+  unread: boolean
 }
 
 export interface WorkDetail extends WorkCard {
@@ -317,13 +323,13 @@ export function readerPath(w: WorkCard): string {
  * Whether nothing this caller can see of `w` can still be opened — O62,
  * spec C1 §8's last empty state.
  *
- * **Here, not on a component**, for the same reason `matchesChip` and
- * `sorted` are below: every reader link in the browse screens is offered
+ * **Here, not on a component**, for the same reason `tileMatchesChip` and
+ * `sortedTiles` are below: every reader link in the browse screens is offered
  * from a `WorkCard` a caller already holds, so this is a pure function over
  * data already in memory rather than a fetch, and it is shared because these
- * places need to agree on it — `Series.tsx`'s grid and table, the
- * per-edition download beside each, `Library.tsx`'s Continue strip, and
- * `SeriesGrid.tsx`'s unfiled works. A copy in each would drift the moment one
+ * places need to agree on it — `VolumeTile` (volumes and books alike) and
+ * `Series.tsx`'s table, the per-edition download beside each, and
+ * `Library.tsx`'s Continue strip. A copy in each would drift the moment one
  * of them "simplified" the guard below without touching its siblings.
  *
  * **The edition that opens, not every edition — O84.** Asking
@@ -350,20 +356,40 @@ export function unreadable(w: WorkCard): boolean {
   return opening !== undefined && opening.missing > 0
 }
 
+/** A grid's tile: a series, or a work in no series (a book). */
+export type Tile =
+  | { kind: 'series'; series: SeriesCard }
+  | { kind: 'book'; work: WorkCard }
+
+/**
+ * A grid's series in the answer's order, then its works in no series in
+ * theirs: a sort's ties keep this order, a series before a same-titled book.
+ */
+export function tilesOf(grid: Grid): Tile[] {
+  return [
+    ...grid.series.map((series): Tile => ({ kind: 'series', series })),
+    ...grid.unfiled.map((work): Tile => ({ kind: 'book', work })),
+  ]
+}
+
 /** The grid's filter chips — §2. */
 export type Chip = 'all' | 'multi' | 'unread'
 
 /**
- * Whether a chip keeps this series.
- *
- * `multi` is `editions > works` **exactly**, not approximately: a work with no
- * edition is not counted at all, so the two counts differ if and only if some
- * work here has a second edition.
- *
- * `unread` is `unread === works` — nothing here started. `unread > 0` was the
- * alternative and leaves a 14-volume series in the chip forever after volume 1.
+ * Whether a chip keeps this tile. A series' `multi` is `editions > works`
+ * **exactly**: a work with no edition is not counted, so the two differ if and
+ * only if some work here has a second edition. Its `unread` is
+ * `unread === works`, nothing started: `unread > 0` would keep a 14-volume
+ * series in the chip after volume 1. A book's `multi` asks for a second
+ * edition this caller sees, and its `unread` is the work's own.
  */
-export function matchesChip(series: SeriesCard, chip: Chip): boolean {
+export function tileMatchesChip(tile: Tile, chip: Chip): boolean {
+  if (tile.kind === 'book') {
+    if (chip === 'multi') return tile.work.editions.length > 1
+    if (chip === 'unread') return tile.work.unread
+    return true
+  }
+  const { series } = tile
   if (chip === 'multi') return series.editions > series.works
   if (chip === 'unread') return series.unread === series.works
   return true
@@ -371,10 +397,21 @@ export function matchesChip(series: SeriesCard, chip: Chip): boolean {
 
 export type Sort = 'title' | 'added'
 
-/** A sorted copy — never the caller's array reordered under it. */
-export function sorted(series: SeriesCard[], sort: Sort): SeriesCard[] {
-  return [...series].sort((a, b) =>
-    sort === 'added' ? b.added - a.added : a.title.localeCompare(b.title),
+const titleOf = (tile: Tile) =>
+  tile.kind === 'series' ? tile.series.title : tile.work.title
+
+const addedOf = (tile: Tile) =>
+  tile.kind === 'series' ? tile.series.added : tile.work.id
+
+/**
+ * A sorted copy, never the caller's array reordered under it. `added` is
+ * newest first, by a series' newest work id or a book's own; ties keep order.
+ */
+export function sortedTiles(tiles: readonly Tile[], sort: Sort): Tile[] {
+  return [...tiles].sort((a, b) =>
+    sort === 'added'
+      ? addedOf(b) - addedOf(a)
+      : titleOf(a).localeCompare(titleOf(b)),
   )
 }
 

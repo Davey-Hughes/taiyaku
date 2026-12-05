@@ -150,8 +150,10 @@ vi.mock('../src/library', async (importOriginal) => ({
   home: vi.fn().mockResolvedValue({ continuing: [], added: [], read: [] }),
   grid: vi.fn().mockResolvedValue({ series: [], unfiled: [] }),
   status: vi.fn().mockResolvedValue({ libraries: [] }),
-  matchesChip: () => true,
-  sorted: (s: unknown[]) => s,
+  // The real tiles of a grid, a pure function too.
+  tilesOf: (await importOriginal<typeof import('../src/library')>()).tilesOf,
+  tileMatchesChip: () => true,
+  sortedTiles: (t: unknown[]) => t,
   // `/series/:id` is wired to `Series`, which fetches `oneSeries` on mount — a
   // route this file exercises (`/series/1`, below). Its own behaviour is
   // `Series.test.tsx`'s job; this fixture only has to resolve so the route

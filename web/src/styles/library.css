@@ -46,8 +46,10 @@
  * heading with a hairline after it. The row scrolls sideways inside itself,
  * so the page never does. `.tile-unreadable` is the same card with no link,
  * for a work whose files have left the disk — O62, applied here because the
- * reader may be mid-read when the files go. */
-.continue h2 {
+ * reader may be mid-read when the files go. The library grid's Series and
+ * Books, kept apart, are headed the same way. */
+.continue h2,
+.grid-section > h2 {
   display: flex;
   align-items: center;
   gap: var(--space-3);
@@ -55,7 +57,8 @@
   font-size: var(--text-h3);
 }
 
-.continue h2::after {
+.continue h2::after,
+.grid-section > h2::after {
   content: "";
   flex: 1;
   height: 1px;
@@ -256,6 +259,10 @@
   gap: var(--tile-gap);
 }
 
+.grid-section + .grid-section {
+  margin-top: var(--space-5);
+}
+
 /* What moves a cover to its new column (`reseat.ts`) is its tile's content,
  * never the tile, and it scales about its top-left corner, the point the
  * move's translation places. The browser holds the page by an element it
@@ -279,7 +286,7 @@
 
 /* `.tile-unreadable` alongside `a`, not instead of it: O62's grid and
  * unfiled-work tiles render the identical cover/title box whether or not the
- * volume is still readable — see `Series.tsx`'s `VolumeCover` and
+ * volume is still readable — see `VolumeTile.tsx`'s `VolumeCover` and
  * `SeriesGrid.tsx` — and the only difference is whether it sits inside a
  * `<Link>` or a plain `<span>`. `color: inherit` is the rule here rather than
  * `--accent`, so this needs no separate colour: the readable case already
@@ -349,14 +356,13 @@
 }
 
 /* Titles in the title face; `anywhere` so a long file name breaks rather
- * than widening its column. A volume's arm names the tile's own title, in
- * its link or its `tile-unreadable` box: an open volume draws the metadata
- * editor in the same tile, and its Title field, `label.field.title`, is a
- * form field drawn as the rest of the form. The Continue row's arm keeps to
- * the list for the same reason: the open card's panel is in the row's
+ * than widening its column. A tile's arm names the tile's own title, in its
+ * link or its `tile-unreadable` box: an open volume or book draws the
+ * metadata editor in the same tile, and its Title field, `label.field.title`,
+ * is a form field drawn as the rest of the form. The Continue row's arm keeps
+ * to the list for the same reason: the open card's panel is in the row's
  * section. `:where()` keeps both arms at the specificity of the first. */
-.grid .title,
-.volumes :where(a, .tile-unreadable) > .title,
+:is(.grid, .volumes) :where(a, .tile-unreadable) > .title,
 .continue > :where(ul) .title {
   font-family: var(--font-title);
   font-size: var(--text-ui);
@@ -408,10 +414,26 @@
   display: block;
 }
 
-.cover-box .aligned {
+/* A series' cover as the top of a stack, two sheets' edges behind it. Drawn
+ * by shadows alone, so its tile lays out as a book's does: the columns, the
+ * first screen's count and an open panel's place are laid from that box. */
+.cover-stack {
+  box-shadow:
+    3px -3px 0 -1px var(--surface),
+    3px -3px 0 0 var(--line-strong),
+    6px -6px 0 -1px var(--surface),
+    6px -6px 0 0 var(--line);
+}
+
+/* ⇄, or the editions mark where there is no ⇄, in one place on every cover:
+ * the top-right, leaving the bottom-right to `i`, or to ↓ in its place
+ * (O283). Where every pointer can hover it waits for one, as they do
+ * (below, O416). */
+.cover-box .aligned,
+.cover-box .multi-edition {
   position: absolute;
+  top: 0.25rem;
   right: 0.25rem;
-  bottom: 0.25rem;
   padding: 0.1rem 0.35rem;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-control);
@@ -421,14 +443,38 @@
   line-height: 1.4;
 }
 
-/* On a volume's cover ⇄ takes the top-right, leaving the bottom-right to
- * `i`, or to ↓ in its place (O283), and waits for a pointer as they do
- * (below, O416). A series' tile in the library grid has no control on its
- * cover, and keeps its mark where it was and always shown, as the series
- * table does. */
-.volumes .cover-box .aligned {
-  top: 0.25rem;
-  bottom: auto;
+/* Two offset sheets at a cover's 2:3, drawn rather than a glyph: the UI font
+ * lacks or misdraws many symbols (O179). Drawn as ⇄'s kin, since the two
+ * share a place: ⇄'s advance for its box, its ink's height and its stroke,
+ * in the text's colour. The stroke is an inset shadow because Chromium widens
+ * a border under 1px to 1px. The back sheet is clipped where the front
+ * covers it, so the icon needs no fill of its own. */
+.multi-edition .sheets {
+  position: relative;
+  display: inline-block;
+  width: 1em;
+  height: 0.8em;
+}
+
+.multi-edition .sheets::before,
+.multi-edition .sheets::after {
+  content: "";
+  position: absolute;
+  width: 0.4em;
+  height: 0.6em;
+  border-radius: 1px;
+  box-shadow: inset 0 0 0 0.05em currentColor;
+}
+
+.multi-edition .sheets::before {
+  top: 0;
+  right: 0.2em;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 0.2em 100%, 0.2em 0.2em, 0 0.2em);
+}
+
+.multi-edition .sheets::after {
+  bottom: 0;
+  left: 0.2em;
 }
 
 /* §3's preset B, in a box that scrolls sideways (spec 2026-09-17 §7.2). The
@@ -560,7 +606,7 @@
  * no layout, so `Series.test.tsx` passes either way and only a browser sees
  * it. */
 .continue a.get,
-.volumes a.get {
+:is(.volumes, .grid) a.get {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -585,10 +631,10 @@
   font-size: var(--text-ui);
 }
 
-/* `.volumes .panel-open` ends the list: `index.css.test.ts` reads this
- * rule by the selector before its brace. */
+/* `:is(.volumes, .grid) .panel-open` ends the list: `index.css.test.ts`
+ * reads this rule by the selector before its brace. */
 .continue .panel-open,
-.volumes .panel-open {
+:is(.volumes, .grid) .panel-open {
   min-width: 24px;
   min-height: 24px;
   border: 1px solid var(--line-strong);
@@ -601,12 +647,12 @@
 }
 
 /* The boxes the open panel, and `i` and the corner ↓, are placed in: the
- * tile, and its body, which a glide moves with the cover (`Series.tsx`).
+ * tile, and its body, which a glide moves with the cover (`VolumeTile.tsx`).
  * `> li`: the alignment panel draws a list of its own. On the Continue row,
  * the section, which the open card's panel is laid in (`tilePanel.ts`), and
  * the card, which holds its `i`. */
-.volumes > li,
-.volumes > li > .tile-body,
+:is(.volumes, .grid) > li,
+:is(.volumes, .grid) > li > .tile-body,
 .continue,
 .continue > ul > li {
   position: relative;
@@ -620,7 +666,7 @@
  * is its minimum, border included and no padding, so the ↓, a glyph wider
  * than `i`, is drawn at `i`'s size. A Continue card's `i` takes the same
  * corner, the card being its cover's width too (O417). */
-.volumes > li > .tile-body > :is(.panel-open, a.get),
+:is(.volumes, .grid) > li > .tile-body > :is(.panel-open, a.get),
 .continue > ul > li > .panel-open {
   position: absolute;
   top: 0;
@@ -640,7 +686,7 @@
  * and its finger would tap a control it cannot see and land on the cover's
  * link. A Continue card's `i` waits the same way (O417). */
 @media (hover: hover) and (not (any-pointer: coarse)) {
-  .volumes > li > .tile-body > :is(.panel-open, a.get),
+  :is(.volumes, .grid) > li > .tile-body > :is(.panel-open, a.get),
   .continue > ul > li > .panel-open {
     opacity: 0;
     pointer-events: none;
@@ -650,38 +696,60 @@
   .continue > ul > li:hover > .panel-open,
   .continue > ul > li:has(:focus-visible) > .panel-open,
   .continue > ul > li > .panel-open[aria-expanded="true"],
-  .volumes > li:hover > .tile-body > :is(.panel-open, a.get),
-  .volumes > li:has(:focus-visible) > .tile-body > :is(.panel-open, a.get),
-  .volumes > li > .tile-body > .panel-open[aria-expanded="true"] {
+  :is(.volumes, .grid) > li:hover > .tile-body > :is(.panel-open, a.get),
+  :is(.volumes, .grid)
+    > li:has(:focus-visible)
+    > .tile-body
+    > :is(.panel-open, a.get),
+  :is(.volumes, .grid) > li > .tile-body > .panel-open[aria-expanded="true"] {
     opacity: 1;
     pointer-events: auto;
   }
 
-  /* ⇄ waits the same way for the whole list: a pointer over the list, its
-   * gaps included, or keyboard focus among the volumes, shows every ⇄ on the
-   * page at once, so which volumes are aligned reads across the grid (O416).
-   * View's "Always show aligned" keeps them shown (`data-aligned`). Opacity
-   * keeps each mark's title in the accessible tree. */
-  .volumes .cover-box .aligned {
+  /* The marks on the covers wait for the whole list, on a series page and
+   * in the library's grid alike: a pointer over a tile, or keyboard focus
+   * among the tiles, shows every mark in the list, so which volumes are
+   * aligned reads across the grid (O416). They hide after a beat, so a
+   * pointer crossing the gap between two tiles does not blink them. View's
+   * "Always show aligned" keeps them shown (`data-aligned`). Opacity keeps
+   * each mark's title in the accessible tree. */
+  :is(.volumes, .grid) .cover-box :is(.aligned, .multi-edition) {
     opacity: 0;
     pointer-events: none;
-    transition: opacity 120ms;
+    transition: opacity 120ms 150ms;
   }
 
-  .volumes:is(:hover, :has(:focus-visible), [data-aligned="always"])
+  /* Over a tile, not over the list: the list's box takes in its gaps and
+   * the empty tracks of a short last row, where no cover is. Kept apart,
+   * the library's Series and Books are one page of tiles in two lists, and
+   * show their marks as one list does (`.grid-apart`). */
+  :is(.volumes, .grid):is(
+      :has(> li:hover),
+      :has(:focus-visible),
+      [data-aligned="always"]
+    )
     .cover-box
-    .aligned {
+    :is(.aligned, .multi-edition),
+  .grid-apart:is(:has(.grid > li:hover), :has(.grid :focus-visible))
+    .cover-box
+    :is(.aligned, .multi-edition) {
     opacity: 1;
     pointer-events: auto;
+    transition-delay: 0s;
   }
 }
 
-/* No fade where the system asks for less motion. */
+/* No fade where the system asks for less motion. The marks keep their beat
+ * before hiding, then go at once: with no beat they would blink between two
+ * tiles. */
 @media (prefers-reduced-motion: reduce) {
-  .volumes > li > .tile-body > :is(.panel-open, a.get),
-  .continue > ul > li > .panel-open,
-  .volumes .cover-box .aligned {
+  :is(.volumes, .grid) > li > .tile-body > :is(.panel-open, a.get),
+  .continue > ul > li > .panel-open {
     transition: none;
+  }
+
+  :is(.volumes, .grid) .cover-box :is(.aligned, .multi-edition) {
+    transition-duration: 0s;
   }
 }
 
@@ -733,7 +801,7 @@
  * mounts, before its panel is laid, and would be fitted at the tile's
  * width. Beside the sidebar the columns are laid wider apart than this gap
  * (O285's spread), which the measured width then takes in. */
-.volumes > li > .tile-panel {
+:is(.volumes, .grid) > li > .tile-panel {
   width: calc(200% + var(--tile-gap));
 }
 
@@ -1090,8 +1158,8 @@
 
   .continue a.get,
   .continue .panel-open,
-  .volumes a.get,
-  .volumes .panel-open {
+  :is(.volumes, .grid) a.get,
+  :is(.volumes, .grid) .panel-open {
     min-width: 44px;
     min-height: 44px;
   }

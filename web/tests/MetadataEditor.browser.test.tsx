@@ -76,7 +76,7 @@ describe('the Series page’s title field, after the Rules screen hoisted .field
 /**
  * An open volume draws the editor inside its tile, `.library` > `main` >
  * `ul.volumes` > `li`, beside the tile's own `span.title` in its link in
- * `.tile-body`, as `Series.tsx` draws it, and the editor's Title field is
+ * `.tile-body`, as `VolumeTile.tsx` draws it, and the editor's Title field is
  * `label.field.title`: a rule for the tile's title that named any `.title`
  * in `.volumes` would draw the field in the title face too. The label and
  * the box are held to the form's own face: the label inherits it, and the

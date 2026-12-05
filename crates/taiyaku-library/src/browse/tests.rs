@@ -367,6 +367,78 @@ fn an_imported_work_is_unfiled_rather_than_a_series_of_its_own() {
     );
 }
 
+/// A work in no series answers the `Unread` chip itself, as a series answers
+/// it through `SeriesCard::unread`: no position for **this** reader, so one
+/// reader's position leaves the work unread for another.
+#[test]
+fn a_work_in_no_series_is_unread_until_its_reader_has_a_position() {
+    let (library, _en_id, _raw_id, _en, _raw) = two_root_library();
+    import_a_work(&library, "Imported", "/x/taiyaku.json");
+    let conn = library.conn();
+    let unread_for = |user_id: i64| -> Vec<bool> {
+        unfiled(&conn, &Access::Every, user_id, None)
+            .expect("lists unfiled")
+            .iter()
+            .map(|w| w.unread)
+            .collect()
+    };
+    assert_eq!(unread_for(1), [true], "no reader has a position yet");
+
+    let work_id = unfiled(&conn, &Access::Every, 1, None).expect("lists unfiled")[0].id;
+    state::put_progress(
+        &conn,
+        work_id,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 0,
+        },
+    )
+    .expect("reader 1 opens the work");
+    assert_eq!(unread_for(1), [false], "reader 1 has started it");
+    assert_eq!(unread_for(2), [true], "reader 2 has not");
+}
+
+/// A position in an edition the grant hides still marks the work read, as
+/// it marks its series read: a work's `unread` and `SeriesCard::unread` both
+/// ask for a position in **any** edition, so the Unread chip judges a book and
+/// a series alike under every grant.
+#[test]
+fn a_position_in_an_edition_the_grant_hides_still_marks_the_work_read() {
+    let (library, en_id, _raw_id, _en, _raw) = two_root_library();
+    // `work_ids` before `library.conn()` — see the comment in
+    // `one_position_leaves_the_rest_of_the_series_unread`.
+    let ids = work_ids(&library);
+    let conn = library.conn();
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw', 0, '2026-12-04T00:00:00Z')",
+        [ids[0]],
+    )
+    .expect("a position in the raw edition");
+    let series_id: i64 = conn
+        .query_row("SELECT id FROM series LIMIT 1", [], |row| row.get(0))
+        .expect("the series");
+
+    let (card, works) = one_series(&conn, &Access::roots(vec![en_id]), 1, series_id, None)
+        .expect("reads")
+        .expect("visible through the English root");
+    let work = works.first().expect("the series' one work");
+    assert_eq!(
+        work.editions
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect::<Vec<_>>(),
+        ["en"],
+        "the fixture tells: the grant hides the edition the position is in"
+    );
+    assert_eq!(
+        card.unread, 0,
+        "the series counts the hidden edition's position"
+    );
+    assert!(!work.unread, "and so does its work");
+}
+
 /// O64. Contrast `an_imported_work_is_unfiled_rather_than_a_series_of_its_own`
 /// directly above: a member genuinely new to the document has no held row and
 /// correctly gets `root_id` NULL, but a member `two_root_library`'s own scan

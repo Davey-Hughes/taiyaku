@@ -48,9 +48,10 @@ import {
   type HomeLists,
   type LibraryStatus,
   libraryParam,
-  matchesChip,
   readerPath,
-  sorted,
+  sortedTiles,
+  tileMatchesChip,
+  tilesOf,
   unreadable,
   type View,
   viewIn,
@@ -90,6 +91,8 @@ const LIBRARY_VIEW: readonly (keyof BrowsePrefs)[] = [
   'backFromReading',
   'panel',
   'coverSize',
+  'seriesAndBooks',
+  'alwaysShowAligned',
 ]
 
 const CHIPS: { id: Chip; label: string }[] = [
@@ -645,12 +648,23 @@ export function Library() {
       </a>
     )
 
-  const visible = gridData
-    ? sorted(
-        gridData.series.filter((s) => matchesChip(s, chip)),
-        sort,
-      )
-    : []
+  // Each the same array until what it is made from changes, as a new one
+  // lays an open panel in the grid again. A search takes no sort, so its
+  // hits are in title order.
+  const visible = useMemo(
+    () =>
+      gridData === undefined
+        ? []
+        : sortedTiles(
+            tilesOf(gridData).filter((t) => tileMatchesChip(t, chip)),
+            sort,
+          ),
+    [gridData, chip, sort],
+  )
+  const hitTiles = useMemo(
+    () => (hits === undefined ? [] : sortedTiles(tilesOf(hits), 'title')),
+    [hits],
+  )
 
   return (
     <>
@@ -683,11 +697,7 @@ export function Library() {
           ) : (
             <>
               <ScanLine status={status} library={narrowed} />
-              <SeriesGrid
-                series={hits.series}
-                unfiled={hits.unfiled}
-                library={narrowed}
-              />
+              <SeriesGrid tiles={hitTiles} library={narrowed} />
             </>
           )}
         </div>
@@ -823,10 +833,7 @@ export function Library() {
             <EmptyState kind="no-library" />
           ) : !ready ? (
             <PageLoading drawn={loadingDrawn} />
-          ) : gridData &&
-            status &&
-            visible.length === 0 &&
-            gridData.unfiled.length === 0 ? (
+          ) : gridData && status && visible.length === 0 ? (
             <EmptyView
               status={status}
               library={library}
@@ -835,11 +842,7 @@ export function Library() {
           ) : (
             <>
               <ScanLine status={status} library={library} />
-              <SeriesGrid
-                series={visible}
-                unfiled={gridData?.unfiled ?? []}
-                library={narrowed}
-              />
+              <SeriesGrid tiles={visible} library={narrowed} />
             </>
           )}
         </>

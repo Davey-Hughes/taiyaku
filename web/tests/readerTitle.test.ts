@@ -28,6 +28,7 @@ const detail = (over: Partial<WorkDetail> = {}): WorkDetail => ({
     },
   ],
   opens: 'raw',
+  unread: true,
   series: null,
   alignments: [],
   ...over,
