@@ -637,8 +637,16 @@ therefore skipped by design — is not a stale copy of anything the database
 holds, and `--in-place` leaves it exactly where it is and names it rather than
 overwriting or deleting it. That is also what keeps the documented recovery for
 a malformed sibling real: fixing the file and importing it again is only a
-recovery if the file is still there to fix. Nothing about the *format* changes;
-what changes is that a
+recovery if the file is still there to fix. Notes and progress are held per
+reader, and `library export --in-place` writes one reader's, the lowest
+account id's, since `--in-place --user` is refused. So where the rows held a
+`<stem>.notes.json` or `<stem>.progress.json` but that account holds no state
+for it now and another reader does, `--in-place` keeps that file too and names
+it among the files it kept, rather than writing the account's empty notes over
+it or removing it for want of a position. The note printed beside it names the
+readers whose state this run did not export, and `--dir DIR --user NAME`
+exports a reader's state somewhere of its own. Nothing about the *format*
+changes; what changes is that a
 `taiyaku.json` on disk is now one of two copies, and knowing which is newer is
 the reader's to track.
 
