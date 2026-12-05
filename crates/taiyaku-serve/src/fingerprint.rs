@@ -20,10 +20,10 @@ pub const VERSION: u32 = 1;
 /// Hash grid edge. 16 gives the 256 bits `PageHash` carries.
 const GRID: u32 = 16;
 
-/// At or above this encoded size a page decodes on its own: in the server one
-/// at a time across the store, every fingerprint worker sharing one lock
-/// (`fingerprint_pass`'s `LargePages`), and in the CLI outside its parallel
-/// batch.
+/// At or above this encoded size, a page's decode, a file's hash or a folder
+/// page's hash runs on its own: in the server one at a time across the store,
+/// every fingerprint worker sharing one lock (`fingerprint_pass`'s
+/// `LargePages`), and in the CLI, for a decode, outside its parallel batch.
 ///
 /// Archival scans exist whose pages decode to hundreds of megabytes each
 /// (`docs/notes.md`, "Art books cannot be aligned, and the solver does not say
