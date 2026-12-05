@@ -1980,3 +1980,392 @@ fn one_books_read_does_not_hold_up_anothers() {
         assert!(reading_a.join().expect("A's read does not panic").is_ok());
     });
 }
+
+/// While one is held, [`aligned`]'s alignments of pairs whose first file is
+/// its hash are counted, and one waits until `wanted` callers have found it
+/// unaligned ([`aligning`]); a `wanted` its callers never reach holds it
+/// until [`HeldAlignments::release`], or 10 s at most. Dropped, it lets go.
+struct HeldAlignments(String);
+
+impl HeldAlignments {
+    fn of(a_sha: &str, wanted: usize) -> Self {
+        HELD_ALIGNMENTS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                a_sha.to_string(),
+                HeldAlignment {
+                    missed: 0,
+                    wanted,
+                    alignments: 0,
+                    panics: 0,
+                },
+            );
+        Self(a_sha.to_string())
+    }
+
+    fn counted(&self, count: impl Fn(&HeldAlignment) -> usize) -> usize {
+        HELD_ALIGNMENTS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.0)
+            .map_or(0, count)
+    }
+
+    /// How many callers have found a pair unaligned.
+    fn missed(&self) -> usize {
+        self.counted(|held| held.missed)
+    }
+
+    /// How many alignments have begun.
+    fn alignments(&self) -> usize {
+        self.counted(|held| held.alignments)
+    }
+
+    /// Has the next alignment panic once it is let go.
+    fn panic_once(&self) {
+        if let Some(alignment) = HELD_ALIGNMENTS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.0)
+        {
+            alignment.panics = 1;
+        }
+    }
+
+    /// Lets an alignment held waiting go on.
+    fn release(&self) {
+        let (held, changed) = &HELD_ALIGNMENTS;
+        if let Some(alignment) = held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.0)
+        {
+            alignment.wanted = 0;
+        }
+        changed.notify_all();
+    }
+}
+
+impl Drop for HeldAlignments {
+    fn drop(&mut self) {
+        let (held, changed) = &HELD_ALIGNMENTS;
+        held.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+        changed.notify_all();
+    }
+}
+
+/// A book's blocks, one paragraph for each of `texts`.
+fn blocks(texts: &[&str]) -> Vec<taiyaku_read::Block> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(ordinal, text)| taiyaku_read::Block {
+            id: taiyaku_read::BlockId {
+                document: "text.xhtml".into(),
+                ordinal,
+            },
+            kind: taiyaku_read::BlockKind::Paragraph,
+            text: (*text).to_string(),
+            line: None,
+            marks: Vec::new(),
+        })
+        .collect()
+}
+
+/// Waits, at most 10 s, until `done` holds, else fails saying `never`.
+fn wait_until(done: impl Fn() -> bool, never: &str) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < until, "{never}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn requests_for_one_alignment_that_miss_together_align_it_once() {
+    let cache = Mutex::default();
+    let (en, fr) = (blocks(&["One.", "Two."]), blocks(&["Un.", "Deux."]));
+    let align = || aligned_in(&cache, ("together-en", &en), ("together-fr", &fr), &[]);
+    let (held, first, second) = std::thread::scope(|scope| {
+        // Taken inside the scope, so a failure lets the held alignment go
+        // before the scope joins its threads.
+        // Held until released: three callers are wanted, and two come.
+        let held = HeldAlignments::of("together-en", 3);
+        let first = scope.spawn(align);
+        wait_until(|| held.alignments() == 1, "the first alignment never began");
+        let second = scope.spawn(align);
+        // Let go only once the second request has missed, so a request that
+        // looks at the slot again after its miss still finds it empty.
+        wait_until(|| held.missed() == 2, "the second request never missed");
+        held.release();
+        (
+            held,
+            first.join().expect("an alignment does not panic"),
+            second.join().expect("an alignment does not panic"),
+        )
+    });
+
+    assert_eq!(held.missed(), 2, "both requests missed");
+    assert_eq!(
+        held.alignments(),
+        1,
+        "two requests that missed together align once"
+    );
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "each is handed the one alignment"
+    );
+    assert_eq!(first.blocks.len(), 2, "{:?}", first.blocks);
+    assert!(
+        Arc::ptr_eq(&align(), &first),
+        "a later request is handed it too"
+    );
+    assert_eq!(
+        (held.missed(), held.alignments()),
+        (2, 1),
+        "a later request finds it aligned"
+    );
+}
+
+#[test]
+fn one_pairs_alignment_does_not_hold_up_anothers() {
+    let cache = Mutex::default();
+    let (en, fr) = (blocks(&["Held while it aligns."]), blocks(&["Tenu."]));
+    let (de, it) = (blocks(&["Aligned beside it."]), blocks(&["Accanto."]));
+    std::thread::scope(|scope| {
+        // Dropped before the scope joins its threads, a failure included, so
+        // the held alignment is let go and the run does not wait on it.
+        let held = HeldAlignments::of("apart-en", 2);
+        let first = scope.spawn(|| aligned_in(&cache, ("apart-en", &en), ("apart-fr", &fr), &[]));
+        wait_until(|| held.alignments() == 1, "the first alignment never began");
+
+        let (sent, got) = std::sync::mpsc::channel();
+        let (cache, de, it) = (&cache, &de, &it);
+        // A send after the test gave up goes nowhere, and is no failure of
+        // its own.
+        scope.spawn(move || {
+            let _ = sent.send(aligned_in(cache, ("apart-de", de), ("apart-it", it), &[]));
+        });
+        let other = got
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("another pair is aligned while the first is held");
+        assert_eq!(other.blocks.len(), 1, "{:?}", other.blocks);
+
+        held.release();
+        first.join().expect("an alignment does not panic");
+        assert_eq!(held.alignments(), 1);
+    });
+}
+
+#[test]
+fn an_alignment_still_running_stays_in_the_cache_while_others_empty_it() {
+    let cache = Mutex::default();
+    let (en, fr) = (
+        blocks(&["Aligned while others pass."]),
+        blocks(&["Aligné."]),
+    );
+    let align = || aligned_in(&cache, ("running-en", &en), ("running-fr", &fr), &[]);
+    std::thread::scope(|scope| {
+        // Held until released: three callers are wanted, and two come.
+        let held = HeldAlignments::of("running-en", 3);
+        let first = scope.spawn(align);
+        wait_until(|| held.alignments() == 1, "the first alignment never began");
+
+        // Enough other pairs to cross `KEPT` while the first is running.
+        for n in 0..=KEPT {
+            aligned_in(
+                &cache,
+                (&format!("passing-{n}"), &en),
+                ("running-fr", &fr),
+                &[],
+            );
+        }
+        let (finished, running) = {
+            let cached = cache.lock().unwrap();
+            let finished = cached.values().filter(|kept| kept.get().is_some()).count();
+            let key = (
+                "running-en".to_string(),
+                "running-fr".to_string(),
+                Vec::new(),
+            );
+            (
+                finished,
+                cached.get(&key).is_some_and(|kept| kept.get().is_none()),
+            )
+        };
+
+        let second = scope.spawn(align);
+        wait_until(|| held.missed() == 2, "the second request never missed");
+        held.release();
+        let first = first.join().expect("an alignment does not panic");
+        let second = second.join().expect("an alignment does not panic");
+
+        assert_eq!(
+            held.alignments(),
+            1,
+            "a request after the cache emptied waits on the alignment still running"
+        );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "each is handed the one alignment"
+        );
+        assert!(running, "the alignment still running is in the cache");
+        assert_eq!(
+            finished, 1,
+            "past KEPT, only the newest finished alignment stays"
+        );
+    });
+}
+
+#[test]
+fn an_empty_slot_a_panicked_alignment_leaves_goes_when_the_cache_empties() {
+    let cache = Mutex::default();
+    let (en, fr) = (blocks(&["Panics while it aligns."]), blocks(&["Panique."]));
+    let key = ("orphan-en".to_string(), "orphan-fr".to_string(), Vec::new());
+    let held = HeldAlignments::of("orphan-en", 0);
+    held.panic_once();
+    let panicked = std::thread::scope(|scope| {
+        scope
+            .spawn(|| aligned_in(&cache, ("orphan-en", &en), ("orphan-fr", &fr), &[]))
+            .join()
+    });
+    assert!(panicked.is_err(), "the alignment panics");
+    assert!(
+        cache
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|kept| kept.get().is_none() && Arc::strong_count(kept) == 1),
+        "the panic leaves an empty slot no request holds"
+    );
+
+    // Enough other pairs to cross `KEPT`.
+    for n in 0..=KEPT {
+        aligned_in(
+            &cache,
+            (&format!("orphan-passing-{n}"), &en),
+            ("orphan-fr", &fr),
+            &[],
+        );
+    }
+    assert!(
+        !cache.lock().unwrap().contains_key(&key),
+        "an empty slot no request holds goes when the cache empties"
+    );
+}
+
+#[test]
+fn an_alignment_is_kept_apart_by_its_second_file() {
+    let cache = Mutex::default();
+    let en = blocks(&["One.", "Two.", "Three."]);
+    let fr = blocks(&["Un et deux.", "Trois."]);
+    let de = blocks(&["Eins.", "Zwei.", "Drei."]);
+    let (en, fr, de) = (
+        ("partner-en", en.as_slice()),
+        ("partner-fr", fr.as_slice()),
+        ("partner-de", de.as_slice()),
+    );
+    let held = HeldAlignments::of("partner-en", 0);
+
+    let to_fr = aligned_in(&cache, en, fr, &[]);
+    let to_de = aligned_in(&cache, en, de, &[]);
+    assert_eq!(
+        held.alignments(),
+        2,
+        "the first file with another second file is aligned on its own"
+    );
+    let ends = |found: &Found| found.blocks.last().map(|l| (l.a.end, l.b.end));
+    assert_eq!(ends(&to_fr), Some((3, 2)), "{:?}", to_fr.blocks);
+    assert_eq!(ends(&to_de), Some((3, 3)), "{:?}", to_de.blocks);
+
+    assert!(Arc::ptr_eq(&aligned_in(&cache, en, fr, &[]), &to_fr));
+    assert!(Arc::ptr_eq(&aligned_in(&cache, en, de, &[]), &to_de));
+    assert_eq!(held.alignments(), 2, "each key is aligned once");
+}
+
+#[test]
+fn an_alignment_is_kept_apart_by_its_pins_and_by_which_file_comes_first() {
+    let cache = Mutex::default();
+    let en = blocks(&["One.", "Two.", "Three."]);
+    let fr = blocks(&["Un et deux.", "Trois."]);
+    let (en, fr) = (("keys-en", en.as_slice()), ("keys-fr", fr.as_slice()));
+    let (en_held, fr_held) = (
+        HeldAlignments::of("keys-en", 0),
+        HeldAlignments::of("keys-fr", 0),
+    );
+
+    let plain = aligned_in(&cache, en, fr, &[]);
+    let pinned = aligned_in(&cache, en, fr, &[(1, 1)]);
+    let reversed = aligned_in(&cache, fr, en, &[]);
+    assert_eq!(en_held.alignments(), 2, "other pins align the pair again");
+    assert_eq!(
+        fr_held.alignments(),
+        1,
+        "the pair the other way round is aligned on its own"
+    );
+    let ends = |found: &Found| found.blocks.last().map(|l| (l.a.end, l.b.end));
+    assert_eq!(ends(&plain), Some((3, 2)), "{:?}", plain.blocks);
+    assert_eq!(ends(&reversed), Some((2, 3)), "{:?}", reversed.blocks);
+    assert!(
+        pinned
+            .blocks
+            .iter()
+            .any(|l| l.a.start == 1 && l.b.start == 1),
+        "{:?}",
+        pinned.blocks
+    );
+
+    assert!(Arc::ptr_eq(&aligned_in(&cache, en, fr, &[]), &plain));
+    assert!(Arc::ptr_eq(&aligned_in(&cache, en, fr, &[(1, 1)]), &pinned));
+    assert!(Arc::ptr_eq(&aligned_in(&cache, fr, en, &[]), &reversed));
+    assert_eq!(
+        (en_held.alignments(), fr_held.alignments()),
+        (2, 1),
+        "each key is aligned once"
+    );
+}
+
+#[tokio::test]
+async fn two_book_requests_that_miss_an_alignment_together_align_it_once() {
+    let tmp = crate::test_support::Fixture::new("book-aligned-together");
+    let state = shelf(
+        &tmp,
+        &[
+            ("en", &["Aligned once for two requests."]),
+            ("fr", &["Aligné une fois pour deux requêtes."]),
+        ],
+    );
+    // Held until released: three callers are wanted, and two come.
+    let held = HeldAlignments::of(&crate::test_support::sha256_of(&tmp.join("en.epub")), 3);
+
+    // Well inside the hold's 10 s, so requests that could not miss together
+    // fail here rather than align once after it.
+    let (one, two, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(get(&state, reader()), get(&state, reader()), async {
+            // Let go only once both requests have missed, so a request that
+            // looks at the slot again after its miss still finds it empty.
+            while held.missed() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            held.release();
+        })
+    })
+    .await
+    .expect("the two requests miss the alignment together");
+    let (one, two) = (json_of(one).await, json_of(two).await);
+
+    assert_eq!(one["alignments"][0]["to"], "fr");
+    assert_eq!(one["alignments"], two["alignments"]);
+    assert_eq!(held.missed(), 2, "both requests missed");
+    assert_eq!(
+        held.alignments(),
+        1,
+        "two requests that missed together align once"
+    );
+}
