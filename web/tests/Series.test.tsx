@@ -116,6 +116,7 @@ const work = (over: Partial<library.WorkCard> = {}): library.WorkCard => ({
   pages: 180,
   editions: [edition({ cover: coverOf(over.slug ?? 'gotoubun-v01', 'raw') })],
   opens: 'raw',
+  unread: true,
   ...over,
 })
 
@@ -289,6 +290,75 @@ describe('Series, grid layout', () => {
       (li) => li.querySelector('.aligned') !== null,
     )
     expect(alignedLi?.querySelector('.cover-box .aligned')).not.toBeNull()
+  })
+
+  /**
+   * A volume's tile has no line under its title to say how many editions it
+   * has, so its mark carries the count; the mark's title speaks for it.
+   */
+  it('marks a volume in several editions with the icon and its count, ⇄ taking the place where the volume is aligned, readable or not', async () => {
+    const two = (missing = 0) => [
+      edition({ missing }),
+      edition({ key: 'en', label: 'Manga' }),
+    ]
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [
+        work({ editions: two() }),
+        work({
+          id: 2,
+          slug: 'gotoubun-v03',
+          title: 'Go-Toubun no Hanayome v03',
+          volume: 3,
+          aligned: true,
+          editions: two(),
+        }),
+        work({
+          id: 3,
+          slug: 'gotoubun-v08',
+          title: 'Go-Toubun no Hanayome v08',
+          volume: 8,
+        }),
+        work({
+          id: 4,
+          slug: 'gotoubun-v09',
+          title: 'Go-Toubun no Hanayome v09',
+          volume: 9,
+          editions: two(2),
+        }),
+      ],
+    })
+    const host = await settle()
+    const tiles = [...host.querySelectorAll('.volumes > li')]
+    // The fixture tells: the last volume draws no link.
+    expect(
+      tiles.map((li) => li.querySelector('.tile-unreadable') !== null),
+    ).toEqual([false, false, false, true])
+    expect(
+      tiles.map((li) =>
+        [
+          ...li.querySelectorAll(
+            '.cover-box > .aligned, .cover-box > .multi-edition',
+          ),
+        ].map((mark) =>
+          mark.classList.contains('aligned')
+            ? { aligned: mark.textContent }
+            : {
+                editions: mark.getAttribute('title'),
+                icon: mark.querySelector(':scope > .sheets') !== null,
+                count: mark.textContent,
+                unspoken: [
+                  ...mark.querySelectorAll('[aria-hidden="true"]'),
+                ].map((part) => part.textContent),
+              },
+        ),
+      ),
+    ).toEqual([
+      [{ editions: '2 editions', icon: true, count: ' 2', unspoken: [' 2'] }],
+      [{ aligned: '⇄' }],
+      [],
+      [{ editions: '2 editions', icon: true, count: ' 2', unspoken: [' 2'] }],
+    ])
   })
 
   it('links each volume into the reader by its slug', async () => {
@@ -1069,6 +1139,28 @@ describe('Series, table layout', () => {
     expect(marked).toEqual([false, true])
   })
 
+  /**
+   * A row has a page count in a column per edition, which says what the
+   * editions mark would, so the table draws ⇄ alone.
+   */
+  it('draws no editions mark in a row', async () => {
+    const host = await settleWith({ layout: 'table' })
+    const rows = [...host.querySelectorAll('.editions tbody tr')]
+    // The fixture tells: the first volume is in two editions and not aligned.
+    expect(
+      rows.map((tr) => ({
+        pages: tr.querySelectorAll('td.pages').length,
+        aligned: tr.querySelector('.aligned') !== null,
+      })),
+    ).toEqual([
+      { pages: 2, aligned: false },
+      { pages: 1, aligned: true },
+    ])
+    expect(
+      rows.map((tr) => tr.querySelector('.multi-edition') !== null),
+    ).toEqual([false, false])
+  })
+
   it('draws no grid when it is drawing a table', async () => {
     const host = await settleWith({ layout: 'table' })
     expect(host.querySelector('.volumes')).toBeNull()
@@ -1313,14 +1405,14 @@ describe('Series, the edition selector', () => {
   /**
    * `Cover.tsx` remembers a failed cover *by `src`* rather than as a
    * boolean, so a series whose cover URL changes is retried rather than left
-   * broken for the life of the page. `Series.tsx` feeds the shown edition's
-   * `cover` into a `Cover` kept mounted across an edition change by the
-   * `<li key={w.slug}>` above it, so here the URL changes under a live
-   * `Cover` instance, and the discriminating mutation (`if (failed === src)`
-   * → `if (failed !== undefined)`) leaves the placeholder up forever once any
-   * cover has ever failed, regardless of a later `src` change — so this test
-   * must check both directions: the placeholder appears on failure, and a
-   * *different* URL clears it again.
+   * broken for the life of the page. `Series.tsx` hands `VolumeTile.tsx` the
+   * shown edition, whose `cover` feeds a `Cover` kept mounted across an
+   * edition change by the `<VolumeTile key={w.slug}>` around it, so here
+   * the URL changes under a live `Cover` instance, and the discriminating
+   * mutation (`if (failed === src)` → `if (failed !== undefined)`) leaves
+   * the placeholder up forever once any cover has ever failed, regardless of
+   * a later `src` change — so this test must check both directions: the
+   * placeholder appears on failure, and a *different* URL clears it again.
    */
   it('retries a volume cover under a new edition’s URL rather than leaving it broken forever', async () => {
     const host = await settleWith({ editionSelector: true })
@@ -1990,13 +2082,37 @@ describe('Series, the alignment panel', () => {
     })
     vi.mocked(library.work).mockResolvedValue({
       ...work({ editions: [edition()] }),
-      series: null,
+      series: { id: 7, title: 'Go-Toubun no Hanayome' },
       alignments: [],
     })
     const host = await settleWith({ panel: 'button' })
     await open(host)
-    const text = host.querySelector('.alignment-panel')?.textContent
-    expect(text).toContain('one edition')
+    // A work in a series is a volume; `SeriesGrid.test.tsx` holds a book's.
+    expect(host.querySelector('.alignment-panel')?.textContent).toBe(
+      'This volume has one edition, so there is nothing to pair it with.',
+    )
+  })
+
+  /**
+   * A series' work with no volume number, an extra or an art book, is still
+   * one of its volumes: the noun follows the series, never the number.
+   */
+  it('calls a work in a series a volume though it has no volume number', async () => {
+    const extra = work({ volume: null, editions: [edition()] })
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [extra],
+    })
+    vi.mocked(library.work).mockResolvedValue({
+      ...extra,
+      series: { id: 7, title: 'Go-Toubun no Hanayome' },
+      alignments: [],
+    })
+    const host = await settleWith({ panel: 'button' })
+    await open(host)
+    expect(host.querySelector('.alignment-panel')?.textContent).toBe(
+      'This volume has one edition, so there is nothing to pair it with.',
+    )
   })
 
   /**
@@ -2058,7 +2174,7 @@ describe('Series, a volume’s content matches', () => {
     over: Partial<library.WorkDetail> = {},
   ): library.WorkDetail => ({
     ...work({ editions: markedEditions() }),
-    series: null,
+    series: { id: 7, title: 'Go-Toubun no Hanayome' },
     alignments: [],
     kept_apart: [],
     ...over,
@@ -2259,7 +2375,7 @@ describe('Series, a volume’s content matches', () => {
       'en-fan',
     )
     expect(question?.querySelector('p')?.textContent).toBe(
-      'Split en-fan off this volume? Its file goes back to where its own name puts it, unless it matches another volume.',
+      'Split en-fan off this volume? Its file goes back to where its own name puts it, unless it matches another book or volume.',
     )
     expect(
       [...(question?.querySelectorAll('button') ?? [])].map((b) => [

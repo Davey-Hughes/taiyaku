@@ -93,6 +93,14 @@ export function readsSeriesUnder(): boolean {
   )
 }
 
+/**
+ * Whether the library page draws Series then Books: for `'apart'` alone, so a
+ * stored value that is neither reads as the default, as in `putsSeriesUnder`.
+ */
+export function keepsApart(prefs: BrowsePrefs): boolean {
+  return prefs.seriesAndBooks === 'apart'
+}
+
 export interface BrowsePrefs {
   /** §3's two presentations. */
   layout: 'grid' | 'table'
@@ -111,12 +119,19 @@ export interface BrowsePrefs {
    * series page's volumes alike (O285).
    */
   coverSize: number
+  /**
+   * The library page's series and books: one grid in the page's order, or
+   * Series then Books, each in it.
+   */
+  seriesAndBooks: 'together' | 'apart'
   /** Whether the library screen opens on what you were reading. */
   continueStrip: boolean
   /**
-   * Whether ⇄ stays shown on every volume's cover in the Series grid where
-   * every pointer can hover, rather than waiting for the volumes to be
-   * hovered or to hold keyboard focus (`library.css`).
+   * Whether the marks on the covers, ⇄ and the editions mark, stay shown in
+   * a series page's grid and the library's where every pointer can hover,
+   * rather than waiting for a tile to be hovered or for keyboard focus among
+   * the tiles (`library.css`). One choice for both pages, offered in each
+   * one's View.
    */
   alwaysShowAligned: boolean
   /**
@@ -137,6 +152,7 @@ export const browseModule: ReaderModule<BrowsePrefs> = {
     editionSelector: true,
     panel: 'button',
     coverSize: COVER_DEFAULT,
+    seriesAndBooks: 'together',
     continueStrip: true,
     alwaysShowAligned: false,
     backFromReading: 'seriesPage',
@@ -144,6 +160,7 @@ export const browseModule: ReaderModule<BrowsePrefs> = {
   options: {
     layout: ['grid', 'table'],
     panel: ['off', 'button', 'on-select'],
+    seriesAndBooks: ['together', 'apart'],
     backFromReading: ['seriesPage', 'whereYouCameFrom'],
   },
   // A slider rather than a number box: a few px is judged by eye, and the

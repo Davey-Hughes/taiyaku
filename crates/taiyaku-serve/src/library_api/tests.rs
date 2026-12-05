@@ -89,6 +89,48 @@ async fn the_grid_carries_an_imported_work_in_the_unfiled_bucket() {
     );
 }
 
+/// Every work a library route sends says whether this reader has started it,
+/// so the `Unread` chip can ask it of a work in no series as it asks a
+/// series' `unread`.
+#[tokio::test]
+async fn every_work_answer_says_whether_it_is_unread() {
+    let (series_router, series_state, _series_fixture) =
+        test_support::router_over_a_scanned_work_in_a_series();
+    let series_id: i64 = series_state
+        .library
+        .conn()
+        .query_row("SELECT id FROM series", [], |row| row.get(0))
+        .expect("the one series");
+    let page = get_json(&series_router, &format!("/api/library/series/{series_id}")).await;
+    let works = page["works"].as_array().expect("works");
+    assert!(!works.is_empty(), "the series page lists its work: {page}");
+    for work in works {
+        assert!(work["unread"].is_boolean(), "a series page's work: {work}");
+    }
+
+    let (router, state, _fixture) = test_support::router_over_a_library().await;
+    let grid = get_json(&router, "/api/library/series").await;
+    assert_eq!(
+        grid["unfiled"][0]["unread"], true,
+        "no position yet: {grid}"
+    );
+
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+             SELECT 1, id, 'raw', 3, '2026-12-02T00:00:00Z' FROM work LIMIT 1",
+            [],
+        )
+        .expect("records a position");
+    }
+    let grid = get_json(&router, "/api/library/series").await;
+    assert_eq!(
+        grid["unfiled"][0]["unread"], false,
+        "the reader has started it: {grid}"
+    );
+}
+
 /// An imported work is filed in no series, and the answer says so with
 /// `null` rather than by leaving the key out, which the client's type does not
 /// allow (spec C1 §5.4).
@@ -1725,6 +1767,7 @@ fn a_cover_with_no_page_zero_is_null() {
         aligned: false,
         pages: 2,
         opens: "en".into(),
+        unread: true,
     };
     let editions = &super::work_json(&work)["editions"];
     assert_eq!(editions[0]["cover"], serde_json::Value::Null);

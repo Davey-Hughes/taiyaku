@@ -144,6 +144,7 @@ const SERIES_PAGE = {
         },
       ],
       opens: 'raw',
+      unread: true,
     }),
   ),
 }

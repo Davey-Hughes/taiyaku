@@ -65,6 +65,7 @@ const work = (
     },
   ],
   opens: 'raw',
+  unread: true,
   ...over,
 })
 
@@ -1205,7 +1206,7 @@ describe('a volume’s content matches, pressed with a real mouse', () => {
             ? [edition('fr', { id: together ? 10 : 9, score: 0.91 })]
             : []),
         ],
-        series: null,
+        series: { id: 7, title: 'Kagami no Kuni no Harisugawa' },
         alignments: [],
         kept_apart: [
           ...(undone

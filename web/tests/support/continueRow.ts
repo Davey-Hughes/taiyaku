@@ -41,6 +41,7 @@ export const inProgress = (count: number): WorkCard[] =>
         },
       ],
       opens: 'raw',
+      unread: false,
     }
   })
 

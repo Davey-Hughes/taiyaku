@@ -157,6 +157,7 @@ const volume = (n: number, book = false): library.WorkCard => ({
     },
   ],
   opens: 'raw',
+  unread: true,
 })
 
 /** Series enough that the grid is far taller than the window at either width. */
@@ -498,10 +499,11 @@ describe.each([1280, 390])('Back at %i px', (width) => {
         left: at(far),
         word: 'Search',
         back: ['/?q=kaguya', 'kaguya', at(far), -1, 0],
+        // A search's hits are drawn in title order, books among series.
         titles: [
           ...hits.series.map((s) => s.title),
           ...hits.unfiled.map((w) => w.title),
-        ],
+        ].sort((a, b) => a.localeCompare(b)),
       },
       true,
     ])
@@ -2193,7 +2195,9 @@ describe('The reader’s way back with no series known, after a reload, from the
         scroller.scrollTop = y
         await idle()
         const left = scrolled(host)
-        await userEvent.click(need(host, tile))
+        // Pressed on its cover's top: a press with no point first scrolls
+        // the whole link into view, and its foot lies past the view's.
+        await userEvent.click(need(host, tile), { position: { x: 10, y: 10 } })
         await answered(host)
         const opened = [here(), idx(), beneath()]
         const entries = history.length

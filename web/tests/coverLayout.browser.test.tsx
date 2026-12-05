@@ -67,6 +67,7 @@ const work = (id: number): library.WorkCard => ({
     },
   ],
   opens: 'raw',
+  unread: true,
 })
 
 /** A reader who may download and may not edit. */
