@@ -45,6 +45,7 @@ import { Login } from './Login'
 import { emptyReads } from './reads'
 import { resetScanFeed } from './scanFeed'
 import { forgetScroll } from './scrollKeeper'
+import { forgetNotesWrites } from './useBookNotes'
 
 export interface GateProps {
   children: ReactNode
@@ -90,12 +91,14 @@ export function Gate({ children }: GateProps) {
   }, [])
 
   // The one sign-out path, a 401's included: emptied here, so an answer still
-  // in flight for the account signing out is dropped when it lands.
+  // in flight for the account signing out is dropped when it lands, and a
+  // book's notes write it left queued never goes under the next account.
   const signOut = useCallback(() => {
     emptyReads()
     resetScanFeed()
     forgetScroll()
     forgetBack()
+    forgetNotesWrites()
     setWho(null)
   }, [])
 
