@@ -817,7 +817,9 @@ fn reading(sha256: &str) {
         return;
     };
     read.reads += 1;
-    wait_while(reads, sha256, |read| read.missed < read.wanted);
+    wait_while(&HELD_READS.1, reads, sha256, |read| {
+        read.missed < read.wanted
+    });
 }
 
 /// A caller of [`read`] has been handed a failed read of `sha256` and is
@@ -832,30 +834,30 @@ fn failed(sha256: &str) {
     };
     read.failures += 1;
     if read.failures == 1 {
-        wait_while(reads, sha256, |read| read.hold_failure);
+        wait_while(&HELD_READS.1, reads, sha256, |read| read.hold_failure);
     }
 }
 
-/// Waits on [`HELD_READS`] while `held` is true of `sha256`'s entry, until
-/// the test lets go or drops it. At most 10 s, so a mistake fails a test
-/// rather than hangs it.
+/// Waits on `changed`, [`HELD_READS`]'s or [`HELD_ALIGNMENTS`]'s, while
+/// `held` is true of `key`'s entry, until the test lets go or drops it. At
+/// most 10 s, so a mistake fails a test rather than hangs it.
 #[cfg(test)]
-fn wait_while(
-    mut reads: std::sync::MutexGuard<'_, std::collections::BTreeMap<String, HeldRead>>,
-    sha256: &str,
-    held: impl Fn(&HeldRead) -> bool,
+fn wait_while<T>(
+    changed: &std::sync::Condvar,
+    mut entries: std::sync::MutexGuard<'_, std::collections::BTreeMap<String, T>>,
+    key: &str,
+    held: impl Fn(&T) -> bool,
 ) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while let Some(read) = reads.get(sha256)
-        && held(read)
+    while let Some(entry) = entries.get(key)
+        && held(entry)
     {
         let left = until.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return;
         }
-        reads = HELD_READS
-            .1
-            .wait_timeout(reads, left)
+        entries = changed
+            .wait_timeout(entries, left)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
@@ -880,25 +882,81 @@ struct Found {
     sentences: Vec<BlockLink>,
 }
 
-/// Alignments by the `sha256`s of the two files aligned and the pins between
-/// them.
-type Aligned = HashMap<(String, String, Vec<(usize, usize)>), Arc<Found>>;
+/// What [`aligned`] keys an alignment by: the `sha256`s of the two files in
+/// the order aligned, then the pins between them.
+type AlignedKey = (String, String, Vec<(usize, usize)>);
+
+/// One alignment's place in [`aligned`]'s cache: empty until the one caller
+/// that fills it has aligned the pair, then that alignment, which every
+/// caller that took the slot meanwhile is handed.
+type AlignedSlot = Arc<OnceLock<Arc<Found>>>;
+
+/// Alignments by [`AlignedKey`], each in its slot.
+type Aligned = HashMap<AlignedKey, AlignedSlot>;
 
 /// The alignment of two books through `pins`, cached by their files'
 /// `sha256`s and the pins, since aligning a pair is slow (`docs/notes.md`,
 /// "Books: Harry Potter read in the browser, end to end") and its answer
-/// changes only with them.
+/// changes only with them. Requests that miss together align it once (O680).
 fn aligned(
+    a: (&str, &[taiyaku_read::Block]),
+    b: (&str, &[taiyaku_read::Block]),
+    pins: &[(usize, usize)],
+) -> Arc<Found> {
+    static CACHE: OnceLock<Mutex<Aligned>> = OnceLock::new();
+    aligned_in(CACHE.get_or_init(Mutex::default), a, b, pins)
+}
+
+/// [`aligned`], into `cache`: the route's is always [`aligned`]'s own, and a
+/// test can hand it one no other test's alignments fill or empty.
+fn aligned_in(
+    cache: &Mutex<Aligned>,
     (a_sha, a): (&str, &[taiyaku_read::Block]),
     (b_sha, b): (&str, &[taiyaku_read::Block]),
     pins: &[(usize, usize)],
 ) -> Arc<Found> {
-    static CACHE: OnceLock<Mutex<Aligned>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Mutex::default);
     let key = (a_sha.to_string(), b_sha.to_string(), pins.to_vec());
-    if let Some(links) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Arc::clone(links);
+    // The lock is never held while a slot fills, so one pair's alignment
+    // holds up no other pair's.
+    let slot = Arc::clone(
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default(),
+    );
+    if slot.get().is_none() {
+        missed_alignment(a_sha);
     }
+    let mut filled = false;
+    let found = Arc::clone(slot.get_or_init(|| {
+        filled = true;
+        aligning(a_sha);
+        align_afresh(a, b, pins)
+    }));
+    if filled {
+        // Emptied of every finished alignment but this one once it holds
+        // more than `KEPT`. A slot still filling stays, so a request for its
+        // pair waits on it rather than aligning the pair again; an empty one
+        // no caller holds, left by an alignment that panicked, goes.
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let done = held.values().filter(|kept| kept.get().is_some()).count();
+        if done > KEPT {
+            held.retain(|_, kept| {
+                (kept.get().is_none() && Arc::strong_count(kept) > 1) || Arc::ptr_eq(kept, &slot)
+            });
+        }
+    }
+    found
+}
+
+/// `a`'s and `b`'s blocks aligned through `pins`, then their sentences
+/// inside those links, as [`aligned`] keeps them.
+fn align_afresh(
+    a: &[taiyaku_read::Block],
+    b: &[taiyaku_read::Block],
+    pins: &[(usize, usize)],
+) -> Arc<Found> {
     let texts = |blocks: &[taiyaku_read::Block]| -> Vec<String> {
         blocks.iter().map(|b| b.text.clone()).collect()
     };
@@ -918,14 +976,82 @@ fn aligned(
             .collect()
     };
     let sentences = taiyaku_core::align_sentences(&split(&a), &split(&b), &blocks);
-    let links = Arc::new(Found { blocks, sentences });
-    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if held.len() >= KEPT {
-        held.clear();
-    }
-    held.insert(key, Arc::clone(&links));
-    links
+    Arc::new(Found { blocks, sentences })
 }
+
+/// What a test holds of [`aligned`]'s alignments of pairs whose first file
+/// is one hash (`tests::HeldAlignments`): how many callers have found one
+/// unaligned, how many it waits for, how many alignments have begun, and how
+/// many more are to panic once let go.
+#[cfg(test)]
+struct HeldAlignment {
+    missed: usize,
+    wanted: usize,
+    alignments: usize,
+    panics: usize,
+}
+
+/// The first hashes tests hold [`aligned`]'s alignments of, and the
+/// condition [`aligning`] waits on. Only a hash a test registers is touched.
+#[cfg(test)]
+static HELD_ALIGNMENTS: (
+    Mutex<std::collections::BTreeMap<String, HeldAlignment>>,
+    std::sync::Condvar,
+) = (
+    Mutex::new(std::collections::BTreeMap::new()),
+    std::sync::Condvar::new(),
+);
+
+/// A caller of [`aligned`] has found a pair whose first file is `a_sha`
+/// unaligned: counted for a held hash, as [`missed`] counts a read.
+#[cfg(test)]
+fn missed_alignment(a_sha: &str) {
+    let (held, changed) = &HELD_ALIGNMENTS;
+    if let Some(alignment) = held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(a_sha)
+    {
+        alignment.missed += 1;
+        changed.notify_all();
+    }
+}
+
+/// [`aligned`] is about to align a pair whose first file is `a_sha`:
+/// counted for a held hash, then waiting while fewer callers have missed it
+/// than the test wants, or until the test lets go ([`wait_while`]), then
+/// panicking if the test asked for a panic, so it can watch what becomes of
+/// the slot an alignment that panics leaves.
+#[cfg(test)]
+fn aligning(a_sha: &str) {
+    let (held, changed) = &HELD_ALIGNMENTS;
+    let mut alignments = held.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(alignment) = alignments.get_mut(a_sha) else {
+        return;
+    };
+    alignment.alignments += 1;
+    changed.notify_all();
+    wait_while(changed, alignments, a_sha, |alignment| {
+        alignment.missed < alignment.wanted
+    });
+    let mut alignments = held.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(alignment) = alignments.get_mut(a_sha)
+        && alignment.panics > 0
+    {
+        alignment.panics -= 1;
+        // Let go first, so the panic poisons no lock another test takes.
+        drop(alignments);
+        panic!("a test has this alignment panic");
+    }
+}
+
+/// [`aligned`] counts and holds nothing outside a test.
+#[cfg(not(test))]
+const fn missed_alignment(_: &str) {}
+
+/// [`aligned`] counts and holds nothing outside a test.
+#[cfg(not(test))]
+const fn aligning(_: &str) {}
 
 /// `ranges` of `text`'s bytes as the browser counts the same text: in UTF-16
 /// code units, which is how a note's run of text is counted too.
