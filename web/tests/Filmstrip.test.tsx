@@ -1172,6 +1172,52 @@ describe('windowing', () => {
     expect(current?.querySelector('img')?.getAttribute('alt')).toBe('page 16')
     expect(scrolledTo.at(-1)).toBe(current)
   })
+
+  // O181: the retry waits for the render that applies a turn's reset, and
+  // that render has to come even when the reset ends where it began. Here a
+  // scroll has built the window around tile 61 already, focus sits on another
+  // tile of the strip, and the turn's focus follow sets the scrolled-to tile
+  // straight back to 61. Left waiting for some later, unrelated render, the
+  // retry would centre the rail there, under whatever the reader has done to
+  // it since.
+  it('centres no more after a turn whose reset leaves the window where it was', () => {
+    const host = mount(<Filmstrip {...longProps({ currentIndex: 60 })} />)
+    const rail = host.firstElementChild as HTMLElement
+    const tile = (group: number) =>
+      rail.querySelector<HTMLElement>(`button[data-group="${group}"]`)
+    const alts = () =>
+      Array.from(host.querySelectorAll('img')).map((i) => i.alt)
+    act(() => tile(55)?.focus())
+
+    // fraction = 922 / (2000 - 200) = 0.512, which `focusAtFraction` over
+    // 120 one-unit tiles puts at index 61; `stripWindow(61, 120, 16)` is
+    // pages 46..78, where the mount's window was 45..77.
+    Object.defineProperty(rail, 'scrollWidth', {
+      value: 2000,
+      configurable: true,
+    })
+    Object.defineProperty(rail, 'clientWidth', {
+      value: 200,
+      configurable: true,
+    })
+    rail.getBoundingClientRect = () => rect(0, 400)
+    rail.scrollLeft = 922
+    act(() => {
+      rail.dispatchEvent(new Event('scroll'))
+    })
+    expect(alts()).toContain('page 78')
+    expect(alts()).not.toContain('page 45')
+    expect(document.activeElement).toBe(tile(55))
+
+    rerender(<Filmstrip {...longProps({ currentIndex: 61 })} />)
+    expect(document.activeElement).toBe(tile(61))
+
+    // Renders that change nothing, as the reading-time readout's ticks are.
+    scrolledTo.length = 0
+    for (let i = 0; i < 3; i++)
+      rerender(<Filmstrip {...longProps({ currentIndex: 61 })} />)
+    expect(scrolledTo).toEqual([])
+  })
 })
 
 describe('the strip as one stop (spec 2026-09-26 §3.2)', () => {
