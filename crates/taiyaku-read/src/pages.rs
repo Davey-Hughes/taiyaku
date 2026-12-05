@@ -664,6 +664,8 @@ fn entry_page(
 /// one at a time, each released before the next is read, so hashing a folder
 /// holds one page's bytes and its list of paths at once, whatever its size.
 ///
+/// [`member_digest_guarded`] with a guard that only reads.
+///
 /// # Errors
 ///
 /// For a directory, returns an error if it, or a directory nested under it,
@@ -674,12 +676,60 @@ fn entry_page(
 /// `read_member`'s emptiness check. For a single file, returns an error if
 /// it cannot be read.
 pub fn member_digest(path: &Path) -> Result<String, String> {
+    member_digest_guarded(path, &mut |_, _, read| read())
+}
+
+/// What [`member_digest_guarded`] runs each of a folder's pages through: the
+/// page's path, its size as the opened file gives it (`None` where the file
+/// cannot say), and the read that takes its bytes, hashes them and drops them,
+/// to be called once: a second call is an error. What the guard returns is the
+/// page's result.
+pub type PageGuard<'a> = dyn FnMut(&Path, Option<u64>, &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>
+    + 'a;
+
+/// [`member_digest`], with each of a folder's pages read inside `guard`.
+///
+/// Each page is opened, and its size taken from the open file, before `guard`
+/// is called; its bytes are read, hashed and dropped inside the read `guard`
+/// is handed, so whatever `guard` holds around that read is held from before
+/// the page's first byte is read until its buffer is gone, and let go before
+/// the next page is opened. The pages, their order, the digest and the errors
+/// are [`member_digest`]'s. A single file is read whole, with no call to
+/// `guard`: a caller that bounds a file's hash bounds the whole call.
+///
+/// # Errors
+///
+/// As [`member_digest`], and whatever `guard` returns for a page; a page
+/// `guard` returns from without reading is an error, since its bytes would be
+/// missing from the digest.
+pub fn member_digest_guarded(path: &Path, guard: &mut PageGuard<'_>) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     if path.is_dir() {
         for page in directory_page_paths(path)? {
-            let bytes = std::fs::read(&page).map_err(|e| format!("{}: {e}", page.display()))?;
-            hasher.update(&bytes);
+            let failed = |e: std::io::Error| format!("{}: {e}", page.display());
+            let mut file = File::open(&page).map_err(failed)?;
+            let size = file.metadata().ok().map(|meta| meta.len());
+            let mut read = false;
+            guard(&page, size, &mut || {
+                if read {
+                    return Err(format!("{}: read twice by its guard", page.display()));
+                }
+                let mut bytes = Vec::new();
+                // Sized from the size the file gave, as `std::fs::read` sizes
+                // its buffer.
+                if let Some(size) = size.and_then(|size| usize::try_from(size).ok()) {
+                    let _ = bytes.try_reserve_exact(size);
+                }
+                file.read_to_end(&mut bytes).map_err(failed)?;
+                hasher.update(&bytes);
+                drop(bytes);
+                read = true;
+                Ok(())
+            })?;
+            if !read {
+                return Err(format!("{}: its guard did not read it", page.display()));
+            }
         }
     } else {
         hasher.update(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);

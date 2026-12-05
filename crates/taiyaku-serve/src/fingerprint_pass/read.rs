@@ -261,15 +261,20 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// One decode at a time, across every worker sharing this, for a page at or
-/// above the threshold; smaller pages decode side by side.
+/// One at a time, across every worker sharing this, for work holding bytes at
+/// or above the threshold: a page's decode, a file's hash, or the hash of one
+/// of a folder's pages; smaller work runs side by side.
 ///
-/// A page that large decodes to a buffer far past an ordinary page's, and
-/// several at once could take memory that one at a time does not. The CLI's
-/// `partition_by_size` keeps the same rule for its batches.
+/// A page that large decodes to a buffer far past an ordinary page's, and a
+/// file or page that large is held whole while it is hashed, so several at
+/// once could take memory that one at a time does not. The CLI's
+/// `partition_by_size` keeps the same rule for its decodes.
 pub(crate) struct LargePages {
     threshold: usize,
     lock: Mutex<()>,
+    /// Counted up while a caller waits for the lock, and down once it holds it.
+    #[cfg(test)]
+    waiting: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl LargePages {
@@ -277,7 +282,18 @@ impl LargePages {
         Self {
             threshold,
             lock: Mutex::new(()),
+            #[cfg(test)]
+            waiting: None,
         }
+    }
+
+    /// These pages, counting their waiters on `waiting`.
+    #[cfg(test)]
+    pub(crate) fn counting(
+        self,
+        waiting: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
+        Self { waiting, ..self }
     }
 
     /// `f`, under the lock when `size` is at or above the threshold.
@@ -288,7 +304,15 @@ impl LargePages {
         if size < self.threshold {
             return f();
         }
+        #[cfg(test)]
+        if let Some(waiting) = &self.waiting {
+            waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let _alone = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some(waiting) = &self.waiting {
+            waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
         f()
     }
 }
