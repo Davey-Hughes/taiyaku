@@ -422,6 +422,15 @@ export function Filmstrip({
   // attempt is not enough.
   const pendingRecentre = useRef(false)
 
+  // Counts the centring effect's resets of `scrolledTo`, which a flick or
+  // focus on the strip sets, and the count whose render the retry effect
+  // waits for (O181). `scrolledTo` cannot mark that render: the focus
+  // follow's `focusin` sets it again before it, and a reset that ends where
+  // it began renders nothing at all. The count moves only here, so the render
+  // that shows the awaited count is the reset's.
+  const [resets, setResets] = useState(0)
+  const resetsAwaited = useRef(0)
+
   // Stops a glide that a let-go drag has left carrying the rail on. The drag's
   // effect further down puts its own in here.
   const stopGlide = useRef(() => {})
@@ -458,6 +467,10 @@ export function Filmstrip({
     // call's own comment.
     const resetPending = scrolledTo !== undefined
     setScrolledTo(undefined)
+    if (resetPending) {
+      resetsAwaited.current += 1
+      setResets(resetsAwaited.current)
+    }
     pendingRecentre.current = true
     // Usually succeeds immediately: the ordinary case is a window that
     // already contains the new focus, because nothing has scrolled the rail
@@ -479,15 +492,12 @@ export function Filmstrip({
     // rebuild has actually landed.
     //
     // Leaving the flag set when this attempt *succeeds* matters too,
-    // whenever `resetPending` is true. `recenter()` can find a ref and scroll
-    // to it against the stale window — the new current tile can simply
-    // already have been inside it — but the reset this same call scheduled has
-    // not rebuilt the window yet, so the tile has only landed to the accuracy
-    // of the stale window's spacer arithmetic, not the rebuilt one's.
-    // Clearing the flag here would stop the retry effect below from ever
-    // correcting that. In the ordinary case `resetPending` is already false
-    // (nothing had scrolled the rail away since the last render), so this
-    // changes nothing there — the flag clears on this first success.
+    // whenever `resetPending` is true. `recenter()` can find the new current
+    // tile in the stale window, but the rebuilt window stands each tile it
+    // leaves out as spacer at nominal width, so where one of those drew wider
+    // the tiles after it move by the difference once the reset lands. The
+    // retry effect below centres again on that render. In the ordinary case
+    // `resetPending` is false, so the flag clears on this first success.
     if (recenter() && !resetPending) pendingRecentre.current = false
     // A tile's `minWidth` floor gives it its full nominal width before its
     // image has decoded, so a tile's on-screen position does not depend on
@@ -535,6 +545,9 @@ export function Filmstrip({
   // and the chrome being shown, since `visible` is among those dependencies.
   useEffect(() => {
     if (!pendingRecentre.current) return
+    // Until the reset's render, the window is still the one the effect above
+    // has already tried to centre against.
+    if (resets !== resetsAwaited.current) return
     if (recenter()) pendingRecentre.current = false
   })
 
