@@ -575,7 +575,8 @@ export async function progressSaved(): Promise<void> {
  * holds open, as a half-open connection can, must not keep the reader from
  * opening or a view on its wait. It stays under `scanFeed.ts`'s
  * `SCAN_END_HOLD_MS`, so a held save alone delays a scan's end by this and a
- * round trip, rather than holding it to that cap.
+ * round trip, rather than holding it to that cap. A book opened again waits as
+ * long for its notes writes still out.
  */
 export const OPENING_SAVE_WAIT_MS = 2000
 
@@ -613,8 +614,14 @@ export interface FetchedNotes {
  * its first write. So there is no "nothing recorded" case to handle here:
  * there is always a document and always a tag.
  */
-export async function getNotes(work: string): Promise<FetchedNotes> {
-  const res = await request(`/api/works/${seg(work)}/notes`)
+export async function getNotes(
+  work: string,
+  signal?: AbortSignal,
+): Promise<FetchedNotes> {
+  const res = await request(
+    `/api/works/${seg(work)}/notes`,
+    signal && { signal },
+  )
   if (!res.ok)
     throw new Error(`reading notes: ${res.status} ${await res.text()}`)
   return {
@@ -649,11 +656,13 @@ export async function putNotes(
   work: string,
   etag: string,
   doc: NotesDoc,
+  signal?: AbortSignal,
 ): Promise<FetchedNotes> {
   const res = await request(`/api/works/${seg(work)}/notes`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json', 'if-match': etag },
     body: JSON.stringify(doc),
+    signal,
   })
   if (!res.ok)
     throw new Error(`writing notes: ${res.status} ${await res.text()}`)
