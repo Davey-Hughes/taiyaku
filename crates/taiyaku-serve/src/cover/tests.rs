@@ -1,5 +1,7 @@
 use super::*;
-use crate::test_support::jxl_fixture;
+use crate::test_support::{
+    Mark, drawn_marks, jxl_fixture, marked_jpeg, marks_of, with_exif_orientation,
+};
 use std::sync::atomic::Ordering;
 
 /// A pixel channel value synthesized for a fixture image below.
@@ -1391,7 +1393,7 @@ fn the_jpeg_of_a_jpeg_xl_page_is_encoded_above_the_cover_quality() {
         !decoded.color().has_alpha(),
         "the fixture: lossless.jxl has no alpha, so both encode the same pixels"
     );
-    let at_cover_quality = encode_jpeg(decoded, "test").expect("encodes").len();
+    let at_cover_quality = encode_jpeg(decoded, None, "test").expect("encodes").len();
     let dir = tempdir_for_test();
 
     let made = cached_or_generated_jxl_jpeg(dir.path(), "abc", 0, page)
@@ -1588,22 +1590,6 @@ fn a_whole_jpeg_within_the_long_edge_is_handed_back_as_it_is() {
     assert_eq!(long_edge_of(&narrowed), 19, "to the request");
 }
 
-/// `jpeg` with an EXIF segment after its SOI whose one entry is the
-/// orientation tag, set to `orientation`: 1 draws the page as stored, 6
-/// turns it a quarter clockwise.
-fn with_exif_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
-    // APP1, 34 bytes; little-endian TIFF with its one IFD at 8; one entry,
-    // tag 0x0112 a single SHORT; its value padded to four bytes; no next IFD.
-    let mut exif = b"\xff\xe1\x00\x22".to_vec();
-    exif.extend_from_slice(b"Exif\0\0II\x2a\0\x08\0\0\0");
-    exif.extend_from_slice(&[1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0]);
-    exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
-    let mut tagged = jpeg[..2].to_vec();
-    tagged.extend_from_slice(&exif);
-    tagged.extend_from_slice(&jpeg[2..]);
-    tagged
-}
-
 /// How a viewer that honours EXIF draws `jpeg`, and whether it carries EXIF.
 fn exif_of(jpeg: &[u8]) -> (image::metadata::Orientation, bool) {
     let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).unwrap();
@@ -1614,14 +1600,14 @@ fn exif_of(jpeg: &[u8]) -> (image::metadata::Orientation, bool) {
     (drawn, carries_exif)
 }
 
-/// O147: a whole JPEG within the long edge comes back as its own bytes only
-/// when a viewer draws it as stored, its EXIF orientation 1 or absent. One
-/// whose orientation turns it is a JPEG at its own size, as at a size it is
-/// resized to, so every tile and the cover of one page are drawn the same way.
+/// O147 and O679: a whole JPEG within the long edge comes back as its own
+/// bytes only when a viewer draws it as stored, its EXIF orientation 1 or
+/// absent. One that orientation 6 turns is turned as a viewer turns it, at its
+/// own size and shrunk, with no EXIF left to turn it a second time.
 #[test]
 fn a_whole_jpeg_is_handed_back_as_it_is_only_when_drawn_as_stored() {
     use image::metadata::Orientation;
-    let untagged = whole_jpeg_of(12, 20);
+    let untagged = marked_jpeg(96, 160);
     let upright = with_exif_orientation(&untagged, 1);
     let turned = with_exif_orientation(&untagged, 6);
     assert_eq!(
@@ -1640,8 +1626,13 @@ fn a_whole_jpeg_is_handed_back_as_it_is_only_when_drawn_as_stored() {
         "premise: orientation 6 turns the page"
     );
     assert!(
-        whole_jpeg(&upright) && whole_jpeg(&turned),
-        "premise: both tagged pages are whole JPEGs"
+        whole_jpeg(&untagged) && whole_jpeg(&upright) && whole_jpeg(&turned),
+        "premise: all three pages are whole JPEGs"
+    );
+    assert_eq!(
+        marks_of(&untagged),
+        [Mark::Red, Mark::Green, Mark::Blue, Mark::White],
+        "premise: the page's quarters as stored"
     );
 
     for (kind, page) in [("no tag", &untagged), ("orientation 1", &upright)] {
@@ -1657,10 +1648,23 @@ fn a_whole_jpeg_is_handed_back_as_it_is_only_when_drawn_as_stored() {
         );
     }
 
-    for (what, served) in [
-        ("the 480 rung", thumbnail_at(&turned, 480).unwrap()),
-        ("its own long edge", thumbnail_at(&turned, 20).unwrap()),
-        ("a cover", thumbnail(&turned).unwrap()),
+    for (what, served, size) in [
+        (
+            "the 480 rung",
+            thumbnail_at(&turned, 480).unwrap(),
+            (160, 96),
+        ),
+        (
+            "its own long edge",
+            thumbnail_at(&turned, 160).unwrap(),
+            (160, 96),
+        ),
+        ("a cover", thumbnail(&turned).unwrap(), (160, 96)),
+        (
+            "a tile shrunk to 80",
+            thumbnail_at(&turned, 80).unwrap(),
+            (80, 48),
+        ),
     ] {
         assert!(
             served != turned,
@@ -1668,21 +1672,265 @@ fn a_whole_jpeg_is_handed_back_as_it_is_only_when_drawn_as_stored() {
         );
         assert!(whole_jpeg(&served), "orientation 6 at {what}: a whole JPEG");
         assert_eq!(
-            exif_of(&served).0,
-            Orientation::NoTransforms,
-            "orientation 6 at {what}: drawn as stored"
+            exif_of(&served),
+            (Orientation::NoTransforms, false),
+            "orientation 6 at {what}: no EXIF to turn it again"
         );
         let decoded = image::load_from_memory(&served).unwrap();
         assert_eq!(
             (decoded.width(), decoded.height()),
-            (12, 20),
-            "orientation 6 at {what}: at the page's own size"
+            size,
+            "orientation 6 at {what}: the page's size, turned"
+        );
+        assert_eq!(
+            marks_of(&served),
+            drawn_marks(6),
+            "orientation 6 at {what}: the corners where a viewer draws them"
         );
     }
+}
+
+/// O679: each EXIF orientation is applied once, to a tile that fits and to
+/// one that is shrunk: a mirror (2 and 4) keeps the page's size, a quarter
+/// turn (5 to 8) swaps it, and the corners land where a viewer draws them.
+#[test]
+fn every_exif_orientation_is_drawn_as_a_viewer_draws_it() {
+    use image::metadata::Orientation;
+    let page = marked_jpeg(96, 160);
+    for orientation in 1..=8 {
+        let tagged = with_exif_orientation(&page, orientation);
+        for (long_edge, stored) in [(480, (96, 160)), (80, (48, 80))] {
+            let served = thumbnail_at(&tagged, long_edge).unwrap();
+            let what = format!("orientation {orientation} at {long_edge}");
+            let decoded = image::load_from_memory(&served).unwrap();
+            let size = if orientation >= 5 {
+                (stored.1, stored.0)
+            } else {
+                stored
+            };
+            assert_eq!((decoded.width(), decoded.height()), size, "{what}: size");
+            assert_eq!(marks_of(&served), drawn_marks(orientation), "{what}");
+            assert_eq!(
+                exif_of(&served).0,
+                Orientation::NoTransforms,
+                "{what}: drawn as it is stored"
+            );
+        }
+    }
+}
+
+/// O679: a reading page resized to a long edge is drawn as a viewer draws the
+/// page, mirrored or turned, with no EXIF; one that fits is still the page's
+/// own bytes, its EXIF with them, for the viewer to apply.
+#[test]
+fn a_resized_reading_page_is_drawn_as_a_viewer_draws_the_page() {
+    use image::metadata::Orientation;
+    let dir = tempdir_for_test();
+    for (orientation, size) in [(2, (48, 80)), (6, (80, 48))] {
+        let page = with_exif_orientation(&marked_jpeg(96, 160), orientation);
+        let sha = format!("o{orientation}");
+        let Fitted::Resized(resized) =
+            cached_or_generated_page(dir.path(), &sha, 0, 80, || Ok(page.clone())).unwrap()
+        else {
+            panic!("orientation {orientation}: a page over 80 is resized");
+        };
+        let decoded = image::load_from_memory(&resized).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            size,
+            "orientation {orientation}: resized"
+        );
+        assert_eq!(
+            marks_of(&resized),
+            drawn_marks(orientation),
+            "orientation {orientation}: resized"
+        );
+        assert_eq!(
+            exif_of(&resized),
+            (Orientation::NoTransforms, false),
+            "orientation {orientation}: resized, no EXIF"
+        );
+        assert_eq!(
+            cached_or_generated_page(dir.path(), &sha, 0, 160, || Ok(page.clone())).unwrap(),
+            Fitted::Original(page.clone()),
+            "orientation {orientation}: a page that fits is its own bytes"
+        );
+    }
+}
+
+/// O679: EXIF that cannot be read without guessing turns nothing and refuses
+/// nothing. An orientation outside 1 to 8 or a TIFF that does not parse reads
+/// as stored; two EXIF segments are applied in neither order, since viewers
+/// differ over which they follow.
+#[test]
+fn exif_that_cannot_be_read_turns_nothing_and_refuses_nothing() {
+    use image::metadata::Orientation;
+    let page = marked_jpeg(96, 160);
+    let mut garbled = page[..2].to_vec();
+    garbled.extend_from_slice(b"\xff\xe1\x00\x0eExif\0\0XXXXXX");
+    garbled.extend_from_slice(&page[2..]);
+    let six_then_one = with_exif_orientation(&with_exif_orientation(&page, 1), 6);
+    let one_then_six = with_exif_orientation(&with_exif_orientation(&page, 6), 1);
     assert_eq!(
-        exif_of(&thumbnail_at(&turned, 19).unwrap()).0,
-        Orientation::NoTransforms,
-        "orientation 6 resized to 19: drawn as stored, as at every larger size"
+        exif_of(&one_then_six).0,
+        Orientation::Rotate90,
+        "premise: `image` follows the last segment, which turns the page"
+    );
+    let dir = tempdir_for_test();
+    for (kind, tagged) in [
+        ("orientation 0", with_exif_orientation(&page, 0)),
+        ("orientation 9", with_exif_orientation(&page, 9)),
+        ("a TIFF that does not parse", garbled),
+        ("6, then 1", six_then_one),
+        ("1, then 6", one_then_six),
+    ] {
+        for (long_edge, size) in [(480, (96, 160)), (80, (48, 80))] {
+            let served = thumbnail_at(&tagged, long_edge)
+                .unwrap_or_else(|e| panic!("{kind} at {long_edge}: {e}"));
+            let decoded = image::load_from_memory(&served).unwrap();
+            assert_eq!(
+                (decoded.width(), decoded.height()),
+                size,
+                "{kind} at {long_edge}"
+            );
+            assert_eq!(marks_of(&served), drawn_marks(1), "{kind} at {long_edge}");
+        }
+        let Fitted::Resized(resized) =
+            cached_or_generated_page(dir.path(), kind, 0, 80, || Ok(tagged.clone()))
+                .unwrap_or_else(|e| panic!("{kind}, a reading page: {e}"))
+        else {
+            panic!("{kind}: a page over 80 is resized");
+        };
+        assert_eq!(marks_of(&resized), drawn_marks(1), "{kind}, a reading page");
+    }
+}
+
+/// O679: only the EXIF segments in a JPEG's headers decide how it is turned.
+/// An image appended after the EOI, as a multi-picture file carries one, with
+/// an EXIF segment of its own, leaves the first image's orientation applied;
+/// a file holding one is still never handed back whole.
+#[test]
+fn only_exif_in_the_headers_decides_the_orientation() {
+    let appended = with_exif_orientation(&whole_jpeg_of(12, 20), 1);
+    for orientation in [6, 1] {
+        let mut file = with_exif_orientation(&marked_jpeg(96, 160), orientation);
+        file.extend_from_slice(&appended);
+        assert!(whole_jpeg(&file), "premise: it ends at the appended EOI");
+        assert_eq!(
+            header_exif_segments(&file),
+            Some(1),
+            "premise: one EXIF segment before the first scan"
+        );
+        for (long_edge, stored) in [(480, (96, 160)), (80, (48, 80))] {
+            let what = format!("orientation {orientation} at {long_edge}");
+            let served = thumbnail_at(&file, long_edge).unwrap();
+            assert!(served != file, "{what}: not the file's own bytes");
+            let decoded = image::load_from_memory(&served).unwrap();
+            let size = if orientation == 6 {
+                (stored.1, stored.0)
+            } else {
+                stored
+            };
+            assert_eq!((decoded.width(), decoded.height()), size, "{what}");
+            assert_eq!(marks_of(&served), drawn_marks(orientation), "{what}");
+        }
+    }
+}
+
+/// O679: stray bytes between a JPEG's header segments, a stuffed 0xFF 0x00
+/// and 0xFF fill bytes among them, which a decoder skips on its way to the
+/// next marker, do not hide the page's orientation: a tile that fits, a
+/// shrunk one and a resized reading page are drawn turned, as a viewer draws
+/// the page. Stray bytes that run to the end of the file end the walk with
+/// nothing counted.
+#[test]
+fn a_jpeg_with_stray_bytes_between_its_header_segments_is_drawn_by_its_orientation() {
+    use image::metadata::Orientation;
+    let tagged = with_exif_orientation(&marked_jpeg(96, 160), 6);
+    let dir = tempdir_for_test();
+    for (stray, what) in [
+        (&[0, 0][..], "0x00 0x00"),
+        (&[0xff, 0][..], "a stuffed 0xFF 0x00"),
+        (&[0xff, 0xff, 0xff][..], "0xFF fill bytes"),
+    ] {
+        // After the SOI and the EXIF segment, before the encoder's own segments.
+        let mut page = tagged[..38].to_vec();
+        page.extend_from_slice(stray);
+        page.extend_from_slice(&tagged[38..]);
+        assert_eq!(
+            exif_of(&page).0,
+            Orientation::Rotate90,
+            "premise: the decoder skips {what} and reads orientation 6"
+        );
+
+        for (long_edge, size) in [(480, (160, 96)), (80, (80, 48))] {
+            let served = thumbnail_at(&page, long_edge).unwrap();
+            let decoded = image::load_from_memory(&served).unwrap();
+            assert_eq!(
+                (decoded.width(), decoded.height()),
+                size,
+                "{what}: a tile at {long_edge}: the page's size, turned"
+            );
+            assert_eq!(
+                marks_of(&served),
+                drawn_marks(6),
+                "{what}: a tile at {long_edge}"
+            );
+        }
+        let Fitted::Resized(resized) =
+            cached_or_generated_page(dir.path(), what, 0, 80, || Ok(page.clone())).unwrap()
+        else {
+            panic!("{what}: a page over 80 is resized");
+        };
+        assert_eq!(
+            marks_of(&resized),
+            drawn_marks(6),
+            "{what}: a resized reading page"
+        );
+    }
+
+    let mut unended = tagged[..38].to_vec();
+    unended.extend_from_slice(&[0, 0, 0]);
+    assert_eq!(
+        header_exif_segments(&unended),
+        None,
+        "stray bytes to the end of the file: no marker to walk to"
+    );
+}
+
+/// O679: a cover, a tile or a reading page cached under the format version it
+/// was made at before orientation was applied (1 for covers and tiles, 2 for
+/// reading pages) is never served again: the turned page is made afresh. A
+/// library cover's address, which a browser keeps for good, changes too.
+#[test]
+fn a_rendering_cached_before_orientation_was_applied_is_not_served() {
+    let dir = tempdir_for_test();
+    let (dir, sha) = (dir.path(), "turned");
+    let unturned = marked_jpeg(48, 80);
+    std::fs::create_dir_all(dir).unwrap();
+    for old in [
+        keyed_path(dir, sha, LONG_EDGE, 1),
+        thumb_keyed_path(dir, sha, 0, 80, 1),
+        dir.join(format!("{}.jpg", page_key_at(sha, 0, 80, 2))),
+    ] {
+        std::fs::write(old, &unturned).unwrap();
+    }
+    let page = with_exif_orientation(&marked_jpeg(96, 160), 6);
+
+    let cover = cached_or_generated(dir, sha, || Ok(page.clone())).unwrap();
+    assert_eq!(marks_of(&cover), drawn_marks(6), "the cover");
+    let tile = cached_or_generated_thumb(dir, sha, 0, 80, || Ok(page.clone())).unwrap();
+    assert_eq!(marks_of(&tile), drawn_marks(6), "the tile");
+    let Fitted::Resized(reading) =
+        cached_or_generated_page(dir, sha, 0, 80, || Ok(page.clone())).unwrap()
+    else {
+        panic!("a page over 80 is resized");
+    };
+    assert_eq!(marks_of(&reading), drawn_marks(6), "the reading page");
+    assert_ne!(
+        cover_version(sha, 0),
+        cover_version_at(sha, 0, 2, JXL_JPEG_VERSION),
+        "a library cover's address"
     );
 }
 
@@ -1757,12 +2005,12 @@ fn a_jpeg_with_two_exif_segments_is_not_handed_back_as_it_is() {
     );
 }
 
-/// O147: bytes whose headers the decoder refuses are not drawn as stored, so
-/// a page is handed back whole only when its orientation was read.
+/// O147: bytes whose headers the decoder refuses have no orientation, so a
+/// page is handed back whole only when its orientation was read.
 /// `thumbnail_at` asks only after the same bytes have decoded, which no such
-/// bytes do, so this asks `drawn_as_stored` itself.
+/// bytes do, so this asks `exif_orientation` and `drawn_as_stored` themselves.
 #[test]
-fn bytes_whose_headers_cannot_be_read_are_not_drawn_as_stored() {
+fn bytes_whose_headers_cannot_be_read_have_no_orientation() {
     let bare: &[u8] = b"\xff\xd8\xff\xd9";
     assert!(
         whole_jpeg(bare),
@@ -1772,9 +2020,14 @@ fn bytes_whose_headers_cannot_be_read_are_not_drawn_as_stored() {
         image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bare)).is_err(),
         "premise: the decoder refuses their headers"
     );
+    assert_eq!(
+        exif_orientation(bare),
+        None,
+        "headers that cannot be read: no orientation"
+    );
     assert!(
-        !drawn_as_stored(bare),
-        "headers that cannot be read: not drawn as stored"
+        !drawn_as_stored(bare, None),
+        "no orientation: not drawn as stored, so never handed back whole"
     );
 }
 

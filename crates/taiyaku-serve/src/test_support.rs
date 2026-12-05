@@ -1009,6 +1009,120 @@ pub(crate) fn colour_of(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// The colour of one quarter of a [`marked_jpeg`], as stored or as drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    Red,
+    Green,
+    Blue,
+    White,
+}
+
+impl Mark {
+    fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Red => [220, 40, 40],
+            Self::Green => [40, 190, 40],
+            Self::Blue => [40, 40, 220],
+            Self::White => [240, 240, 240],
+        }
+    }
+}
+
+/// A JPEG `width` by `height` whose quarters are red, green, blue and white,
+/// top left, top right, bottom left and bottom right as stored (O679). Four
+/// colours tell all eight orientations apart, and quarters this large keep
+/// their colour through a resize and a JPEG encode.
+pub(crate) fn marked_jpeg(width: u32, height: u32) -> Vec<u8> {
+    let page = image::RgbImage::from_fn(width, height, |x, y| {
+        let mark = match (x < width / 2, y < height / 2) {
+            (true, true) => Mark::Red,
+            (false, true) => Mark::Green,
+            (true, false) => Mark::Blue,
+            (false, false) => Mark::White,
+        };
+        image::Rgb(mark.rgb())
+    });
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(page)
+        .write_to(&mut encoded, image::ImageFormat::Jpeg)
+        .unwrap();
+    encoded.into_inner()
+}
+
+/// The marks of a decoded image's quarters, top left, top right, bottom left
+/// and bottom right, read from a 2x2 mean at each quarter's centre.
+///
+/// # Panics
+///
+/// Panics when a centre is more than 48 off every mark in some channel: more
+/// than JPEG's drift, so not a quarter of a [`marked_jpeg`].
+pub(crate) fn marks_of(bytes: &[u8]) -> [Mark; 4] {
+    let image = image::load_from_memory(bytes)
+        .expect("a decodable image")
+        .to_rgb8();
+    let (width, height) = image.dimensions();
+    let at = |x: u32, y: u32| {
+        let mut sums = [0_u32; 3];
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            for (sum, value) in sums.iter_mut().zip(image.get_pixel(x + dx, y + dy).0) {
+                *sum += u32::from(value);
+            }
+        }
+        let mean = sums.map(|sum| sum / 4);
+        [Mark::Red, Mark::Green, Mark::Blue, Mark::White]
+            .into_iter()
+            .find(|mark| {
+                mark.rgb()
+                    .iter()
+                    .zip(mean)
+                    .all(|(&want, got)| u32::from(want).abs_diff(got) <= 48)
+            })
+            .unwrap_or_else(|| panic!("({x}, {y}) is {mean:?}, no mark"))
+    };
+    let (left, right) = (width / 4, width * 3 / 4);
+    let (top, bottom) = (height / 4, height * 3 / 4);
+    [
+        at(left, top),
+        at(right, top),
+        at(left, bottom),
+        at(right, bottom),
+    ]
+}
+
+/// How a viewer draws a [`marked_jpeg`] carrying EXIF `orientation`: its
+/// quarters as [`marks_of`] lists them. Written out from the EXIF definitions
+/// rather than computed, so it does not share a mistake with the code.
+pub(crate) fn drawn_marks(orientation: u8) -> [Mark; 4] {
+    use Mark::{Blue as B, Green as G, Red as R, White as W};
+    match orientation {
+        2 => [G, R, W, B],
+        3 => [W, B, G, R],
+        4 => [B, W, R, G],
+        5 => [R, B, G, W],
+        6 => [B, R, W, G],
+        7 => [W, G, B, R],
+        8 => [G, W, R, B],
+        _ => [R, G, B, W],
+    }
+}
+
+/// `jpeg` with an EXIF segment after its SOI whose one entry is the
+/// orientation tag, set to `orientation`: 1 draws the page as stored, 6
+/// turns it a quarter clockwise.
+pub(crate) fn with_exif_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+    // APP1, 34 bytes; little-endian TIFF with its one IFD at 8; one entry,
+    // tag 0x0112 a single SHORT; its value padded to four bytes; no next IFD.
+    let mut exif = b"\xff\xe1\x00\x22".to_vec();
+    exif.extend_from_slice(b"Exif\0\0II\x2a\0\x08\0\0\0");
+    exif.extend_from_slice(&[1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0]);
+    exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+    let mut tagged = jpeg[..2].to_vec();
+    tagged.extend_from_slice(&exif);
+    tagged.extend_from_slice(&jpeg[2..]);
+    tagged
+}
+
 /// The fixture work, but with its `"raw"` edition renamed to a
 /// caller-chosen key — for tests about the key itself, such as OPDS
 /// percent-encoding one that is not URL-safe. The archives on disk are
