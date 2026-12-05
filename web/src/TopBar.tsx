@@ -1,6 +1,6 @@
 import type { CSSProperties, MouseEvent, ReactNode } from 'react'
 import { Link } from 'react-router'
-import type { AnyLayout } from './layouts'
+import { type AnyLayout, PAGED_WORDS } from './layouts'
 import { TOGGLE_KEY as SETTINGS_KEY } from './modules/settings'
 import type { Mode } from './pairing'
 
@@ -35,15 +35,6 @@ const ICONS: Record<AnyLayout, ReactNode> = {
   ),
   interlinear: <path d="M4 6h16M7 9.5h10M4 14h16M7 17.5h10" />,
 }
-
-/**
- * The paged switch's name. It stays the same pressed or not, as a toggle's
- * must, `aria-pressed` saying which; the hover text adds on or off, which the
- * lit icon shows only to a reader who knows what it stands for. A noun, so
- * "Page turning: off" reads as a state, where a verb's "Turn pages: off" reads
- * as the command to switch it off.
- */
-const PAGED_WORDS = 'Page turning'
 
 /**
  * Whether a click on a link follows it in this tab: the main button, with no
