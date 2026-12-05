@@ -1,5 +1,5 @@
 import { act } from 'react'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page } from 'vitest/browser'
 // Required, for the reason `Filmstrip.browser.test.tsx` gives at its own
 // import: the reader's custom properties, the line's height and the mark's
@@ -8,7 +8,12 @@ import '../src/index.css'
 import type { ChromeProps } from '../src/Chrome'
 import { rerender } from './support/mount'
 import { mouse } from './support/mouse'
-import { areaOf, overlapOf, pointerRulesAs } from './support/pointer'
+import {
+  areaOf,
+  type Device,
+  overlapOf,
+  pointerRulesAs,
+} from './support/pointer'
 import {
   BARELY,
   centre,
@@ -759,40 +764,90 @@ describe('O425: Help at the readout row’s end', () => {
   )
 
   /**
-   * Where Help is drawn under a finger, a trackpad is there too, and so is
-   * the progress line's grip, which takes the top of the row under it,
-   * Help's included.
+   * Where Help is drawn, so is the progress line's grip, since both ask for
+   * a fine pointer, and the grip reaches into the top of the row under it.
+   * Help takes the press in its own box, its top included (O432), and beside
+   * it the grip keeps the row's top. Both reading directions: right to left,
+   * the line is mirrored and draws in a stacking context of its own.
    */
-  it('is 44 px under a finger, inside a row grown to hold it, and takes a press below the progress line’s grip', async () => {
-    onTestFinished(pointerRulesAs('tablet with trackpad'))
+  const takesItsWholeBox = async (
+    device: Device,
+    size: number,
+    reading: 'ltr' | 'rtl',
+  ) => {
+    onTestFinished(pointerRulesAs(device))
     await page.viewport(390, 844)
-    const row = readoutOf(inReader({ ...LONGEST, onHelp: () => {} }))
+    const onHelp = vi.fn()
+    const row = readoutOf(inReader({ ...LONGEST, reading, onHelp }))
     const help = helpOf(row)
     const box = help.getBoundingClientRect()
-    expect(box.width).toBeGreaterThanOrEqual(44)
-    expect(box.height).toBeGreaterThanOrEqual(44)
+    expect(box.width).toBeGreaterThanOrEqual(size)
+    expect(box.height).toBeGreaterThanOrEqual(size)
     const bar = row.closest('.reader-bottom-bar') as HTMLElement
-    const grip = (
-      bar.querySelector('.reader-progress-grip') as HTMLElement
-    ).getBoundingClientRect()
-    // The fixture tells: the grip is drawn, and reaches past Help's top.
-    expect(grip.bottom).toBeGreaterThan(box.top)
-    // A press a pixel inside each edge, the top's below the grip, and at the
-    // middle, lands on Help. Hit tested point by point rather than walked
-    // out (`pressArea`): the bar's bottom is the window's, where a walk
-    // cannot go past.
-    const middle = { x: box.left + box.width / 2, y: box.top + box.height / 2 }
+    const gripElement = bar.querySelector(
+      '.reader-progress-grip',
+    ) as HTMLElement
+    const grip = gripElement.getBoundingClientRect()
+    // A pixel inside Help's top, as the other edges are pressed a pixel
+    // inside theirs, and one just above it, each on a whole row: between
+    // two rows the browser's answer leans upward.
+    const top = Math.ceil(box.top) + 1
+    const above = Math.floor(box.top) - 1
+    // THE FIXTURE TELLS: the grip is drawn over both rows, so it would take
+    // a press inside Help's top were Help not over it.
+    expect(grip.top).toBeLessThanOrEqual(above)
+    expect(grip.bottom).toBeGreaterThanOrEqual(top + 1)
+    // A press a pixel inside each edge, and at the middle, lands on Help.
+    // Hit tested point by point rather than walked out (`pressArea`): the
+    // bar's bottom is the window's, where a walk cannot go past.
+    const middle = {
+      x: box.left + box.width / 2,
+      y: box.top + box.height / 2,
+    }
     const reached = [
       [middle.x, middle.y],
-      [middle.x, grip.bottom + 1],
+      [middle.x, top],
       [middle.x, box.bottom - 1],
       [box.left + 1, middle.y],
       [box.right - 1, middle.y],
     ].map(([x, y]) => document.elementFromPoint(x, y) === help)
     expect(reached).toEqual([true, true, true, true, true])
+    // THE CONTROL: on the same row away from Help, just before it and over
+    // the readout's text, and on the row just above Help's top, the grip
+    // still takes the press, so Help's reaches no further than its box.
+    const line = lineOf(bar)
+    expect(
+      [
+        [box.left - 2, top],
+        [centre(line.getBoundingClientRect()), top],
+        [middle.x, above],
+      ].map(([x, y]) => document.elementFromPoint(x, y) === gripElement),
+    ).toEqual([true, true, true])
+    // A real click there opens Help.
+    await act(async () => {
+      await mouse.moveTo(middle.x, top)
+      await mouse.press()
+      await mouse.release()
+      await frame()
+    })
+    expect(onHelp).toHaveBeenCalledOnce()
     const rowBox = row.getBoundingClientRect()
     expect(box.top).toBeGreaterThanOrEqual(rowBox.top)
     expect(box.bottom).toBeLessThanOrEqual(rowBox.bottom)
-    expect(rowBox.height).toBe(44)
-  })
+    expect(rowBox.height).toBe(size)
+  }
+
+  for (const reading of ['ltr', 'rtl'] as const) {
+    it(`is 44 px under a finger, inside a row grown to hold it, and takes a press on its whole box, the progress line’s grip beside it, ${reading}`, async () => {
+      await takesItsWholeBox('tablet with trackpad', 44, reading)
+    })
+  }
+
+  // Under a mouse alone the row is 32 px and the grip reaches as far into
+  // it, so a press there over Help opens Help rather than holding the line.
+  for (const reading of ['ltr', 'rtl'] as const) {
+    it(`is 32 px under a mouse alone, and takes a press on its whole box there too, the progress line’s grip beside it, ${reading}`, async () => {
+      await takesItsWholeBox('mouse', 32, reading)
+    })
+  }
 })

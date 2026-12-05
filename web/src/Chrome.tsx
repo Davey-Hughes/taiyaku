@@ -76,11 +76,11 @@ const markStyle: CSSProperties = {
 // Where a mouse can take hold of the progress line (O286): the line, and
 // `LINE_GRIP_PX` above and below it, since a 2 px line is too thin to aim
 // at. It draws nothing: what is seen there is the line, its fill and the
-// mark. Above the line is the rail's own 6 px padding under the tiles, and
-// below it the readout row's room above its centred text: 4 px takes
-// neither a tile nor any of the row's text. Last of the line's children and
-// positioned, so it lies over the mark and takes the press wherever it
-// lands. `styles/reader.css` draws it only where some pointer is fine.
+// mark. Above the line is the rail's 6 px padding under the tiles, below it
+// the readout row's room above its centred text: 4 px takes no tile and no
+// text. Last of the line's children and positioned, so it lies over the mark
+// and takes its press; Help, positioned after it, keeps the press in its own
+// box (O432). `styles/reader.css` draws it only where some pointer is fine.
 const LINE_GRIP_PX = 4
 const gripStyle: CSSProperties = {
   position: 'absolute',

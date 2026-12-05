@@ -375,11 +375,9 @@
 /* The line drawn thicker while it is awake or held, so it is easier to take
  * (O286), under the press band's condition, so the band never takes a press
  * on a line that cannot wake. Drawn and not laid out, so nothing else on the
- * bar moves: two shadows, and the fill and the mark placed absolutely. The
- * mark stands at most 3 px past the line, inside the band's 4, so a press on
- * its edge takes it and not the rail's drag, which runs the strip the other
- * way. Only the thickness eases, so the mark never lags the pointer, and on
- * the main thread: a compositor's `scaleY` would stretch its round ends. */
+ * bar moves: two shadows, and the fill and the mark placed absolutely. Only
+ * the thickness eases, so the mark never lags the pointer, and on the main
+ * thread: a compositor's `scaleY` would stretch its round ends. */
 @media (any-pointer: fine) {
   .reader-progress {
     --grow: 0;
@@ -406,6 +404,10 @@
       0;
   }
 
+  /* The mark stands at most 3 px past the line, inside the band's
+   * `LINE_GRIP_PX`, so a press on its edge takes it and not the rail's drag,
+   * which runs the strip the other way; below the line over Help's box, Help
+   * takes that press instead (O432). */
   .reader-progress-shown {
     top: calc(-1px - var(--grow) * 2px);
     bottom: calc(-1px - var(--grow) * 2px);
@@ -438,6 +440,12 @@
  * Undrawn, the row lays out as if it were not there, and the ring does not
  * stop on it (`focus.ts`). */
 .reader-help {
+  /* Positioned, so it is drawn after the progress line's grip, which reaches
+   * `LINE_GRIP_PX` into the row (`Chrome.tsx`'s `gripStyle`), and takes a
+   * press on its whole box, its top included (O432); beside it the grip keeps
+   * the row's top. No `z-index`, so it opens no stacking context. The book's
+   * bar has no grip, and the same rule changes no press there. */
+  position: relative;
   display: none;
   place-items: center;
   flex: none;
