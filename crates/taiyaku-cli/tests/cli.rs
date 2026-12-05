@@ -1855,8 +1855,200 @@ fn library_proposals_dismissed_lists_the_ids_reopen_takes() {
         "both rows, in the open listing's order"
     );
     assert!(
-        taiyaku_stdout(&["--help"])
-            .contains("taiyaku library proposals [--min-score N] [--dismissed] [--accept ID]"),
+        taiyaku_stdout(&["--help"]).contains(
+            "taiyaku library proposals [--min-score N] [--dismissed | --accepted] [--accept ID]"
+        ),
+        "the usage advertises the flag"
+    );
+}
+
+/// O689: `--accepted` lists what `--accept` decided, so a terminal can find the
+/// id `--unaccept` takes, and lists only those, at the same `--min-score`. Two
+/// accepted proposals score 2.0 and 1.0, either side of `--min-score 2`, the
+/// weaker with the lower id, beside one left open and one dismissed, which the
+/// other two listings keep.
+#[test]
+fn library_proposals_accepted_lists_the_ids_unaccept_takes() {
+    let dir = TempDir::new("cli-proposals-accepted");
+    // Each page names its volume, so no two volumes share a content key and
+    // each series holds its own works; Kaguya-sama's base holds one more.
+    for (series, volumes) in [
+        ("Dandadan", 1),
+        ("Go-Toubun no Hanayome", 1),
+        ("Kaguya-sama wa Kokurasetai", 2),
+        ("Spy x Family", 1),
+    ] {
+        for (edition, count) in [
+            (series.to_string(), volumes),
+            (format!("{series} - Full Color Edition"), 1),
+        ] {
+            for n in 1..=count {
+                let name = format!("{edition} - v{n:02}");
+                let volume = dir.join(&edition).join(&name);
+                std::fs::create_dir_all(&volume).expect("mkdir volume");
+                std::fs::write(volume.join("000.jpg"), name).expect("write page");
+            }
+        }
+    }
+    let db_dir = TempDir::new("cli-proposals-accepted-db");
+    let db = db_path(&db_dir);
+    let proposals = |extra: &[&str]| {
+        let mut args = vec!["library", "proposals"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--db", db.as_str()]);
+        taiyaku_stdout(&args)
+    };
+
+    let scan_out = taiyaku_output(&[
+        "library",
+        "scan",
+        "--add",
+        dir.to_str().unwrap(),
+        "--db",
+        &db,
+    ]);
+    assert!(scan_out.contains("; 4 proposal(s) raised"), "{scan_out}");
+    let open_listing = proposals(&[]);
+    let line_naming = |title: &str| {
+        let mut lines = open_listing.lines().filter(|line| line.contains(title));
+        let line = lines.next().expect("a proposal names each series");
+        assert!(lines.next().is_none(), "{open_listing}");
+        line
+    };
+    let id_of = |line: &str| {
+        line.split_whitespace()
+            .next()
+            .expect("the listing's first token is the proposal id")
+            .to_string()
+    };
+    let strong = line_naming("Spy x Family");
+    let weak = line_naming("Kaguya");
+    let dismissed = line_naming("Go-Toubun");
+    let left_open = line_naming("Dandadan");
+    let (strong_id, weak_id) = (id_of(strong), id_of(weak));
+    // Both match the vocabulary; only the strong one's volume counts agree.
+    assert!(
+        strong.starts_with(&format!("{strong_id} [edition-of] score=2.0: ")),
+        "{strong}"
+    );
+    assert!(
+        weak.starts_with(&format!("{weak_id} [edition-of] score=1.0: ")),
+        "{weak}"
+    );
+    assert!(
+        weak_id.parse::<i64>().unwrap() < strong_id.parse::<i64>().unwrap(),
+        "so score order is not id order"
+    );
+
+    for id in [strong_id.as_str(), weak_id.as_str()] {
+        let out = proposals(&["--accept", id]);
+        assert!(
+            out.starts_with(&format!("accepted proposal {id}: ")),
+            "{out}"
+        );
+    }
+    proposals(&["--dismiss", id_of(dismissed).as_str()]);
+
+    assert_eq!(
+        proposals(&["--accepted"]),
+        format!("{strong}\n{weak}\n"),
+        "the open listing's own rows, highest score first, and nothing else"
+    );
+    assert_eq!(
+        proposals(&["--accepted", "--min-score", "2"]),
+        format!("{strong}\n"),
+        "the boundary is inclusive, and the weak one falls below it"
+    );
+    assert_eq!(
+        proposals(&["--accepted", "--min-score", "2.5"]),
+        "no accepted proposals at or above score 2.5\n"
+    );
+    assert_eq!(
+        proposals(&[]),
+        format!("{left_open}\n"),
+        "the default stays open"
+    );
+    assert_eq!(
+        proposals(&["--dismissed"]),
+        format!("{dismissed}\n"),
+        "dismissed stays dismissed"
+    );
+
+    // `Library::open` creates a database at a path that holds none, so a
+    // refusal that came after it would leave one at a mistyped `--db`.
+    let fresh_dir = TempDir::new("cli-proposals-accepted-fresh");
+    let fresh_db = db_path(&fresh_dir);
+    let both = "taiyaku: library proposals takes at most one of --dismissed or --accepted \
+                at a time";
+    let only_lists = "taiyaku: library proposals --accepted only lists, so it cannot be given with \
+                      --accept, --dismiss, --unaccept or --reopen";
+    // Each action names a proposal it could act on, so without the refusal it
+    // would change one rather than meet the library's own refusal.
+    let (open_id, dismissed_id) = (id_of(left_open), id_of(dismissed));
+    let mut refused: Vec<(Vec<&str>, &str)> = vec![(vec!["--dismissed", "--accepted"], both)];
+    for (action, id) in [
+        ("--accept", &open_id),
+        ("--dismiss", &open_id),
+        ("--unaccept", &strong_id),
+        ("--reopen", &dismissed_id),
+    ] {
+        refused.push((vec!["--accepted", action, id.as_str()], only_lists));
+    }
+    for (flags, expected) in &refused {
+        for path in [db.as_str(), fresh_db.as_str()] {
+            let run = taiyaku()
+                .args(["library", "proposals"])
+                .args(flags)
+                .args(["--db", path])
+                .output()
+                .expect("the binary runs");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(run.status.code(), Some(1), "{flags:?}: {stdout}{stderr}");
+            assert!(
+                stderr.lines().any(|line| line == *expected),
+                "{flags:?}: {stderr}"
+            );
+            assert!(stdout.is_empty(), "{flags:?}: {stdout}");
+        }
+        assert!(
+            !Path::new(&fresh_db).exists(),
+            "the refused {flags:?} opened a library at {fresh_db}"
+        );
+        let listings: [(&[&str], String); 3] = [
+            (&["--accepted"], format!("{strong}\n{weak}\n")),
+            (&[], format!("{left_open}\n")),
+            (&["--dismissed"], format!("{dismissed}\n")),
+        ];
+        for (listing, rows) in listings {
+            assert_eq!(
+                proposals(listing),
+                rows,
+                "the refused {flags:?} changed no proposal"
+            );
+        }
+    }
+
+    let unaccept_out = proposals(&["--unaccept", strong_id.as_str()]);
+    assert_eq!(
+        unaccept_out,
+        format!("un-accepted proposal {strong_id}, and removed the rule it had written\n")
+    );
+    assert_eq!(proposals(&["--accepted"]), format!("{weak}\n"));
+    assert!(
+        proposals(&[]).lines().any(|line| line == strong),
+        "un-accepting reopened it"
+    );
+    proposals(&["--unaccept", weak_id.as_str()]);
+    assert_eq!(
+        proposals(&["--accepted"]),
+        "no accepted proposals at or above score 0\n"
+    );
+    assert_eq!(proposals(&["--dismissed"]), format!("{dismissed}\n"));
+    assert!(
+        taiyaku_stdout(&["--help"]).contains(
+            "taiyaku library proposals [--min-score N] [--dismissed | --accepted] [--accept ID]"
+        ),
         "the usage advertises the flag"
     );
 }
