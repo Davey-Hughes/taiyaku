@@ -170,6 +170,7 @@ export function Settings({
             mod.options,
             mod.sliders,
             mod.optionWords,
+            mod.fieldLabels,
           )
           if (fields.length === 0) return null
           const modulePrefs = (prefs[mod.id] ?? mod.defaults) as Record<

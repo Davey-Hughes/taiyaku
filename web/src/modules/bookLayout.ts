@@ -1,4 +1,9 @@
-import { BOOK_LAYOUT_WORDS, BOOK_LAYOUTS, type BookLayout } from '../layouts'
+import {
+  BOOK_LAYOUT_WORDS,
+  BOOK_LAYOUTS,
+  type BookLayout,
+  PAGED_WORDS,
+} from '../layouts'
 import type { ReaderModule } from '../module'
 
 /**
@@ -7,7 +12,8 @@ import type { ReaderModule } from '../module'
  * paged, one page at a time or two side by side as an open book shows them;
  * and whether an interlinear translation waits for a tap, to test oneself.
  * The settings panel labels a field from its key, so `twoPages` reads as
- * "two pages", the top bar's name for its switch.
+ * "two pages", the top bar's name for its switch. `paged` would read as
+ * "paged", so it declares the top bar's name, `PAGED_WORDS` (O603).
  */
 export interface BookLayoutPrefs {
   mode: BookLayout
@@ -38,4 +44,5 @@ export const bookLayoutModule: ReaderModule<BookLayoutPrefs> = {
   ],
   options: { mode: [...BOOK_LAYOUTS] },
   optionWords: { mode: BOOK_LAYOUT_WORDS },
+  fieldLabels: { paged: PAGED_WORDS },
 }

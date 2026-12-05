@@ -36,7 +36,8 @@ export function FieldControl({
   /**
    * "Edition selector" and "On-select" rather than "edition selector" and
    * "on-select": the library's View panels write their words as sentences.
-   * The reader's panel passes nothing and keeps the lowercase it has.
+   * The reader's panel passes nothing and keeps the lowercase it has; a name
+   * the module declares (`Field.label`) is shown as written in either.
    */
   sentenceCase?: boolean
 }) {
@@ -44,7 +45,9 @@ export function FieldControl({
     const text = humanize(key)
     return sentenceCase ? text.charAt(0).toUpperCase() + text.slice(1) : text
   }
-  const label = word(field.key)
+  // A declared name is shown as its module wrote it, in either panel; only a
+  // name made from the key takes the panel's case.
+  const label = field.label ?? word(field.key)
   const { scale, initial } = field
   if (field.kind === 'slider' && scale && initial !== undefined) {
     return (

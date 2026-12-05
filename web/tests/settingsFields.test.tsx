@@ -110,6 +110,65 @@ describe('FieldControl', () => {
     ])
   })
 
+  it('names a field by its declared label as written in either panel, its choices still in the panel’s case', () => {
+    const shown = (sentenceCase: boolean) => {
+      const host = mount(
+        <div>
+          <FieldControl
+            field={{ key: 'paged', kind: 'boolean', label: 'Page turning' }}
+            value={false}
+            onChange={() => {}}
+            sentenceCase={sentenceCase}
+          />
+          <FieldControl
+            field={{
+              key: 'mode',
+              kind: 'select',
+              label: 'Reading mode',
+              options: ['single', 'two'],
+              words: { two: 'Two pages' },
+            }}
+            value="two"
+            onChange={() => {}}
+            sentenceCase={sentenceCase}
+          />
+          <FieldControl
+            field={{ ...DELAY, label: 'wait before showing' }}
+            value={100}
+            onChange={() => {}}
+            sentenceCase={sentenceCase}
+          />
+          <FieldControl
+            field={{ key: 'twoPages', kind: 'boolean' }}
+            value={false}
+            onChange={() => {}}
+            sentenceCase={sentenceCase}
+          />
+        </div>,
+      )
+      // A slider's label holds its name alone, with no span.
+      return [...host.querySelectorAll('label')].map((label) => [
+        label.querySelector(':scope > span')?.textContent ?? label.textContent,
+        [...label.querySelectorAll('option')].map((o) => o.textContent),
+      ])
+    }
+    // A declared label is shown verbatim, a slider's too, and a lowercase one
+    // stays lowercase in View's panel; a field with none keeps its key's words
+    // in the panel's case, and option words are unchanged by a label.
+    expect(shown(false)).toEqual([
+      ['Page turning', []],
+      ['Reading mode', ['single', 'two pages']],
+      ['wait before showing', []],
+      ['two pages', []],
+    ])
+    expect(shown(true)).toEqual([
+      ['Page turning', []],
+      ['Reading mode', ['Single', 'Two pages']],
+      ['wait before showing', []],
+      ['Two pages', []],
+    ])
+  })
+
   it('summarises an object rather than inventing a control for it', () => {
     const host = mount(
       <FieldControl
