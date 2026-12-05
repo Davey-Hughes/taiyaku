@@ -41,9 +41,11 @@ pub struct Exported {
     /// `<stem>.library.json`, `<stem>.progress.json` and `<stem>.truth.json`,
     /// the three whose state has a meaningful absence.
     pub removed: Vec<PathBuf>,
-    /// The sibling documents left exactly as they were, because this library
-    /// has never had their content or because a newer taiyaku wrote them: see
-    /// [`work`]'s "What an export will not touch". Written first, then stale,
+    /// The sibling documents left exactly as they were: because this library
+    /// has never had their content, because a newer taiyaku wrote them, or,
+    /// for notes and progress, because only another reader holds state for
+    /// them. The list carries no reason, and a caller should not invent one:
+    /// see [`work`]'s "What an export will not touch". Written first, then stale,
     /// each group in the same fixed order. Empty for a `--dir` export, which
     /// is writing somewhere the caller named rather than over a reader's own
     /// files.
@@ -185,30 +187,29 @@ pub struct Exported {
 /// # What an export will not touch
 ///
 /// **Only a sibling document this library has had the content of.** Writing
-/// over a file and taking one away are the same claim — that the database is
-/// the current copy of that document — and it is only true where the database
-/// ever had it: read into rows on an import, or written out of them by an
-/// export like this one. `migrate::absorbed` is that fact; where it is false
-/// and a file is there, it is left alone and listed in [`Exported::kept`].
+/// over a file and taking one away both claim that the database is the current
+/// copy of that document, true only where it ever had it: read into rows on an
+/// import, or written out of them by an export like this one. That is
+/// `migrate::absorbed`, narrowed to `user_id` for notes and progress by
+/// `migrate::absorbed_for`; where it is false, a file there is left alone and
+/// listed in [`Exported::kept`], which carries no reason. Five shapes reach it:
 ///
-/// Four shapes reach [`Exported::kept`]:
-///
-/// - a sibling **restored from a backup or copied back from another machine**
-///   after the first import. `migrate` records every document as settled on
-///   that first pass, including the ones with no file at all, so a file that
-///   turns up later is never read. `taiyaku serve <sidecar>...` imports every
-///   path on every start, so the marker is there once a work is first served.
-/// - a **malformed** sibling, which records nothing at all, so that fixing it
-///   and importing again works — the recovery path `migrate`'s own doc and
-///   design §4.3 both promise.
-/// - a sibling **left unread because the rows already held state** for that
-///   document. The rows win, which is what makes this a migration rather than
-///   a sync; that is not a reason to destroy a file nothing has read.
+/// - a sibling **restored from a backup or copied in** after the first import,
+///   which settled the document, so it is never read.
+/// - a **malformed** sibling, which records nothing, so fixing it and
+///   importing again works (`migrate`'s doc, design §4.3).
+/// - a sibling **left unread because the rows already held state**: the rows
+///   win, but that is no reason to destroy a file nothing has read.
 /// - a sibling, the sidecar included, that **a newer taiyaku wrote**, absorbed
 ///   or not: rewriting or removing it would lose what this build cannot read.
+/// - a notes or progress sibling **this library had, whose state only another
+///   reader holds now** (O268): writing `user_id`'s empty notes over it, or
+///   removing it for want of a position, may lose that reader's state.
+///   [`Exported::other_users`] names them, for the work and not for any path.
 ///
-/// The escape from all four is the same and is the reader's to take: move
-/// the file aside, and the next export writes a fresh one from the rows.
+/// Moving the file aside and exporting again writes what the rows hold for
+/// `user_id`: no file where they hold nothing, except notes, written empty.
+/// For the fifth shape, a `--dir` export as that reader writes their state.
 ///
 /// **Writing one claims it**, so an export is not one-shot: the document that
 /// lands is this library's from then on, which is also what stops the next

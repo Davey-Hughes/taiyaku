@@ -1434,29 +1434,15 @@ fn export_targets(
                 for path in &exported.removed {
                     println!("removed {} (no longer any state for it)", path.display());
                 }
-                // The third outcome, and the one a person has to be able to
-                // act on: a sibling document this library has never had the
-                // content of, or one a newer taiyaku wrote, so neither
-                // overwritten nor taken away. See `export::work`'s "What an
-                // export will not touch" for the four shapes and the way out.
-                //
-                // **It cannot promise "a fresh one".** A document with no state
-                // behind it is not written at all — the rule `export::work`
-                // applies to all of them but `taiyaku.notes.json`,
-                // `taiyaku.library.json` included — and an empty database side
-                // is a state that produces a `kept` in the first place. So
-                // moving the file aside can leave the reader with nothing,
-                // where "a fresh one" would promise a skeleton to fill in.
-                // What it can honestly say is what the export would put
-                // there, including when that is nothing.
+                // The third outcome: a sibling document left exactly as it was.
+                // One neutral line for every such path, because `kept` carries
+                // no reason and the reasons differ (O268): never read, malformed,
+                // unread beside rows that held state, written by a newer taiyaku,
+                // or a notes or progress file whose state only another reader
+                // holds. The way out differs too, so the line offers none; see
+                // `export::work`'s "What an export will not touch".
                 for path in &exported.kept {
-                    println!(
-                        "kept {} (this library has never read it, or a newer taiyaku \
-                         wrote it, so it was not overwritten; move it aside and export \
-                         again to replace it with what this library holds — which is no \
-                         file at all where it holds nothing)",
-                        path.display()
-                    );
+                    println!("kept {} (left unchanged)", path.display());
                 }
                 // The fourth outcome, and the one nothing else here can say:
                 // a sidecar carries one reader's notes and position, so an
@@ -1464,13 +1450,14 @@ fn export_targets(
                 // Not an error and not a refusal — one set per file is the
                 // format, not a fault — but it is a difference between
                 // "exported" and "exported everything", and a person reading
-                // the terminal is entitled to know which they got (§5.1).
+                // the terminal is entitled to know which they got (§5.1). It
+                // names what this run did not export: a kept file may hold it.
                 if !exported.other_users.is_empty() {
                     println!(
-                        "note: {} other reader(s) hold notes or a position for `{slug}` \
-                         and are not in these files: {}. A sidecar carries one reader's \
-                         state; `--dir DIR --user NAME` exports theirs somewhere of its \
-                         own (not --in-place, which would write over these)",
+                        "note: {} other reader(s) hold notes or a position for `{slug}`, \
+                         and this run did not export their state: {}. A sidecar carries \
+                         one reader's state; `--dir DIR --user NAME` exports theirs \
+                         somewhere of its own (--in-place takes no --user)",
                         exported.other_users.len(),
                         exported.other_users.join(", ")
                     );

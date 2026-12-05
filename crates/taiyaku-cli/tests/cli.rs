@@ -1396,18 +1396,123 @@ fn export_reports_wrote_removed_kept_and_the_summary_line_on_real_stdout() {
         "the empty library.json must be reported removed: {out}"
     );
     assert!(
-        out.contains(&format!(
-            "kept {} (this library has never read it, or a newer taiyaku \
-             wrote it, so it was not overwritten; move it aside and export \
-             again to replace it with what this library holds — which is no \
-             file at all where it holds nothing)",
-            truth_json.display()
-        )),
+        out.contains(&format!("kept {} (left unchanged)\n", truth_json.display())),
         "the unabsorbed truth.json must be reported kept: {out}"
     );
     assert!(
         out.contains("exported 2 document(s) across 1 work(s)"),
         "the summary line must count the two documents actually written: {out}"
+    );
+}
+
+/// **O268: an in-place export keeps a notes and a progress file that this
+/// library absorbed but only another reader now holds state for.** The export
+/// uses the lowest account id (`--in-place --user` is refused), which
+/// holds neither here, so `migrate::absorbed_for` answers `false` for both.
+/// The files are imported, which marks both absorbed, and the rows are then
+/// moved by SQL to a second account in this isolated database. Each kept path
+/// gets the same neutral line, and the other-reader note says what this run
+/// did not export without giving a reason for any path.
+#[test]
+fn export_in_place_keeps_another_readers_absorbed_notes_and_progress_and_says_so_neutrally() {
+    let dir = TempDir::new("cli-export-other-reader");
+    // Canonicalised for the reason the reporting test above gives.
+    let dir = dir
+        .canonicalize()
+        .expect("canonicalises the fixture directory");
+    let sidecar = dir.join("taiyaku.json");
+    std::fs::write(
+        &sidecar,
+        r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
+             "editions":{"raw":{"label":"R","members":[
+               {"path":"raw/v01.cbz","sha256":"ee92","pages":10}]}},
+             "hub":"raw","alignments":[]}"#,
+    )
+    .expect("writing the fixture");
+    let notes_json = dir.join("taiyaku.notes.json");
+    let notes_bytes = br#"{"taiyaku_notes":1,"work":"t","notes":[{"id":"01HBOBBB","edition":"raw","slot":0,"body":"bobs-note","created":"2026-08-14T10:00:00Z","updated":"2026-08-14T10:00:00Z"}]}"#;
+    std::fs::write(&notes_json, notes_bytes).expect("writing the notes sibling");
+    let progress_json = dir.join("taiyaku.progress.json");
+    let progress_bytes = br#"{"taiyaku_progress":1,"positions":[{"edition":"raw","slot":4,"updated":"2026-08-27 09:00:00"}]}"#;
+    std::fs::write(&progress_json, progress_bytes).expect("writing the progress sibling");
+
+    let db_dir = TempDir::new("cli-export-other-reader");
+    let db = db_path(&db_dir);
+
+    let imported = taiyaku_output(&["library", "import", sidecar.to_str().unwrap(), "--db", &db]);
+    assert!(
+        imported.contains("notes=migrated:1") && imported.contains("progress=migrated"),
+        "both siblings must be absorbed, or this test is about the never-read \
+         shape instead: {imported}"
+    );
+
+    // The lowest account, the one an in-place export uses, then holds neither
+    // document's state, and bob holds both.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open the same database taiyaku wrote");
+        let lowest: i64 = conn
+            .query_row("SELECT MIN(id) FROM user", [], |row| row.get(0))
+            .expect("the seeded account");
+        conn.execute(
+            "INSERT INTO user (name, password_hash, role) VALUES ('bob', '!', 'user')",
+            [],
+        )
+        .expect("adds bob");
+        let bob = conn.last_insert_rowid();
+        assert!(bob > lowest, "bob must not be the account the export uses");
+        let notes = conn
+            .execute(
+                "UPDATE note SET user_id = ?1 WHERE user_id = ?2",
+                [bob, lowest],
+            )
+            .expect("moves the notes");
+        let positions = conn
+            .execute(
+                "UPDATE progress SET user_id = ?1 WHERE user_id = ?2",
+                [bob, lowest],
+            )
+            .expect("moves the position");
+        assert_eq!((notes, positions), (1, 1), "one note and one position move");
+    }
+
+    let out = taiyaku_stdout(&["library", "export", "t", "--in-place", "--db", &db]);
+
+    for path in [&notes_json, &progress_json] {
+        assert!(
+            out.contains(&format!("kept {} (left unchanged)\n", path.display())),
+            "{} must be listed as kept, with no reason the export cannot know: {out}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read(&notes_json).expect("reads the notes"),
+        notes_bytes,
+        "bob's notes must be left byte for byte"
+    );
+    assert_eq!(
+        std::fs::read(&progress_json).expect("reads the progress"),
+        progress_bytes,
+        "bob's position must be left byte for byte"
+    );
+    assert!(
+        out.contains(
+            "note: 1 other reader(s) hold notes or a position for `t`, and this run \
+             did not export their state: bob."
+        ),
+        "the other-reader note must say bob's state was not exported by this run: {out}"
+    );
+    assert!(
+        out.contains(
+            "bob. A sidecar carries one reader's state; `--dir DIR --user NAME` exports \
+             theirs somewhere of its own (--in-place takes no --user)\n"
+        ),
+        "the note's last sentence must give `--dir --user` as the way to bob's state \
+         and say --in-place takes no --user: {out}"
+    );
+    assert!(
+        out.contains(&format!("wrote {}", sidecar.display()))
+            && out.contains("exported 1 document(s) across 1 work(s)"),
+        "only the sidecar itself is written: {out}"
     );
 }
 
