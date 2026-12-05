@@ -1,5 +1,6 @@
 import { act } from 'react'
 import { describe, expect, it, vi } from 'vitest'
+import { PAGED_WORDS } from '../src/layouts'
 import type { ReaderModule } from '../src/module'
 import { bookLayoutModule } from '../src/modules/bookLayout'
 import { fitModule } from '../src/modules/fit'
@@ -274,7 +275,7 @@ describe('Settings', () => {
     ])
   })
 
-  it("draws two pages in the book's Layout section, unchecked by default", () => {
+  it("draws Page turning and two pages in the book's Layout section, unchecked by default", () => {
     const host = mount(
       <Settings
         visible
@@ -295,10 +296,38 @@ describe('Settings', () => {
         ) ?? []),
       ].map((box) => [box.closest('label')?.textContent, box.checked]),
     ).toEqual([
-      ['paged', false],
+      ['Page turning', false],
       ['two pages', false],
       ['hide translation', false],
     ])
+  })
+
+  it('names the book’s paged switch by the top bar’s word for it, keeping a saved setting and storing a change under paged', () => {
+    const onChange = vi.fn()
+    const host = mount(
+      <Settings
+        visible
+        modules={[bookLayoutModule] as ReaderModule<unknown>[]}
+        prefs={{ 'book-layout': { ...bookLayoutModule.defaults, paged: true } }}
+        onChange={onChange}
+        onReset={vi.fn()}
+        onClose={vi.fn()}
+        onAccount={vi.fn()}
+      />,
+    )
+    // Found by its name alone, the top bar's `PAGED_WORDS`: a name of the
+    // settings panel's own fails here once it differs from the switch's.
+    const named = [
+      ...host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ].filter((box) =>
+      [...(box.labels ?? [])].some((l) => l.textContent === PAGED_WORDS),
+    )
+    expect(named).toHaveLength(1)
+    const [box] = named
+    expect(box.checked).toBe(true)
+    act(() => box.click())
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(onChange).toHaveBeenCalledWith('book-layout', 'paged', false)
   })
 
   it('seeds every control from prefs when a slice already exists, not from defaults', () => {

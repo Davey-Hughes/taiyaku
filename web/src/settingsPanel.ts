@@ -40,6 +40,8 @@ export interface Field {
   kind: FieldKind
   /** The values a `'select'` field may take, in the order the module declared them. */
   options?: string[]
+  /** The name the field is shown by, where its module declares one (`ReaderModule.fieldLabels`). */
+  label?: string
   /** A `'select'`'s words for its values, where its module declares any (`ReaderModule.optionWords`). */
   words?: Record<string, string>
   /** A `'slider'`'s scale, as its module declared it. */
@@ -84,9 +86,13 @@ export function fieldsOf<P extends object>(
   options: Record<string, string[]> = {},
   sliders: Record<string, SliderScale> = {},
   words: Record<string, Record<string, string>> = {},
+  labels: Record<string, string> = {},
 ): Field[] {
   return Object.entries(defaults).map(([key, value]) => {
     const kind = fieldKind(value)
+    // A declared name goes with a field of any kind. Own keys only, as for
+    // words: an inherited `toString` is no name.
+    const named = Object.hasOwn(labels, key) ? { label: labels[key] } : {}
     // A string with declared values is a choice, not free text. Only strings:
     // options against a boolean or a number would be a module contradicting
     // its own default's type, and inferring from the *value* is what keeps
@@ -97,12 +103,19 @@ export function fieldsOf<P extends object>(
         kind: 'select',
         options: options[key],
         ...(Object.hasOwn(words, key) ? { words: words[key] } : {}),
+        ...named,
       }
     // A number with a declared scale is a slider, by the same rule. Own keys
     // only: an inherited `toString` is no scale.
     if (kind === 'number' && Object.hasOwn(sliders, key))
-      return { key, kind: 'slider', scale: sliders[key], initial: value }
-    return { key, kind }
+      return {
+        key,
+        kind: 'slider',
+        scale: sliders[key],
+        initial: value,
+        ...named,
+      }
+    return { key, kind, ...named }
   })
 }
 
@@ -193,7 +206,8 @@ export function optionWord(field: Field, option: string): string {
  * a lookup table would be exactly the kind of per-module knowledge the
  * generated panel exists to avoid, one entry added by hand for every key
  * every module ever declares. A single-word key such as `ms` or `animate`
- * passes through with nothing to split.
+ * passes through with nothing to split. A module whose key is not the name
+ * to show declares the name itself (`ReaderModule.fieldLabels`).
  */
 export function humanize(key: string): string {
   return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase()

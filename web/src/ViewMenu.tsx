@@ -57,6 +57,7 @@ export function ViewMenu({ keys }: { keys: readonly (keyof BrowsePrefs)[] }) {
     browseModule.options,
     browseModule.sliders,
     browseModule.optionWords,
+    browseModule.fieldLabels,
   )
   const shown = keys.flatMap((key) => fields.filter((f) => f.key === key))
   return (

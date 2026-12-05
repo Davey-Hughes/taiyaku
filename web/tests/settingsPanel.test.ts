@@ -71,6 +71,49 @@ describe('fieldsOf', () => {
       { key: 'filter', kind: 'select', options: ['smooth', 'crisp'] },
     ])
   })
+
+  it('carries the label a module declares for a field of any kind, none for a field it declares none for, and no inherited key', () => {
+    expect(
+      fieldsOf(
+        {
+          paged: false,
+          mode: 'two',
+          delay: 100,
+          count: 3,
+          name: 'x',
+          toString: 'x',
+        },
+        { mode: ['single', 'two'] },
+        { delay: MS_SCALE },
+        { mode: { two: 'Two pages' } },
+        {
+          paged: 'Page turning',
+          mode: 'Reading mode',
+          delay: 'Wait before showing',
+          count: 'How many',
+        },
+      ),
+    ).toEqual([
+      { key: 'paged', kind: 'boolean', label: 'Page turning' },
+      {
+        key: 'mode',
+        kind: 'select',
+        options: ['single', 'two'],
+        words: { two: 'Two pages' },
+        label: 'Reading mode',
+      },
+      {
+        key: 'delay',
+        kind: 'slider',
+        scale: MS_SCALE,
+        initial: 100,
+        label: 'Wait before showing',
+      },
+      { key: 'count', kind: 'number', label: 'How many' },
+      { key: 'name', kind: 'string' },
+      { key: 'toString', kind: 'string' },
+    ])
+  })
 })
 
 describe('optionWord', () => {

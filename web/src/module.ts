@@ -64,6 +64,14 @@ export interface ReaderModule<P> {
    */
   optionWords?: Record<string, Record<string, string>>
   /**
+   * The name a field is shown by, as written, keyed by one of this module's
+   * preferences; a field with none is named from its key (`humanize`) in its
+   * panel's case. Only what is shown, as `optionWords` is: the preference
+   * keeps its key. For a setting a reader knows by another name, as
+   * `book-layout`'s `paged` is the top bar's Page turning (O603).
+   */
+  fieldLabels?: Partial<Record<keyof P & string, string>>
+  /**
    * The scale a `number` preference is drawn on, keyed by preference name —
    * which turns its control from a number box into a slider, for a value
    * judged by eye as it changes. Its default must sit at the scale's middle

@@ -49,3 +49,13 @@ export const BOOK_LAYOUT_WORDS: Record<BookLayout, string> = {
   compare: 'Compare editions',
   interlinear: 'Each sentence over its translation',
 }
+
+/**
+ * The paged switch's name. It stays the same pressed or not, as a toggle's
+ * must, `aria-pressed` saying which; the hover text adds on or off, which the
+ * lit icon shows only to a reader who knows what it stands for. A noun, so
+ * "Page turning: off" reads as a state, where a verb's "Turn pages: off" reads
+ * as the command to switch it off. The settings panel names `book-layout`'s
+ * `paged` by it too (`fieldLabels`), so the two cannot differ (O603).
+ */
+export const PAGED_WORDS = 'Page turning'

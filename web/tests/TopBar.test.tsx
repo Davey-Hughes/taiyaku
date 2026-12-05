@@ -8,6 +8,7 @@ import {
   PAGE_LAYOUT_WORDS,
   PAGE_LAYOUTS,
   PAGE_LAYOUTS_COMPARED,
+  PAGED_WORDS,
 } from '../src/layouts'
 import { TopBar, type TopBarProps } from '../src/TopBar'
 
@@ -260,6 +261,19 @@ describe('TopBar', () => {
     )
     expect(layoutButtons(host)).toEqual([
       ['Page turning', 'Page turning: off', 'false'],
+    ])
+  })
+
+  it('names the paged switch by `PAGED_WORDS`, the settings panel’s name for its checkbox', () => {
+    // A word of the top bar's own fails here once it differs from the one the
+    // settings panel reads.
+    const host = mount(
+      <TopBar
+        {...props({ layouts: undefined, paged: false, onPaged: vi.fn() })}
+      />,
+    )
+    expect(layoutButtons(host)).toEqual([
+      [PAGED_WORDS, `${PAGED_WORDS}: off`, 'false'],
     ])
   })
 
