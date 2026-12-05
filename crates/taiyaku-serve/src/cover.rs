@@ -96,7 +96,7 @@ const _: () = {
 /// `LONG_EDGE` is folded into the cache path separately, since it is the
 /// parameter most likely to move on its own (a higher-DPI target screen);
 /// this covers everything else about how a cover is produced.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// Where a cover for this member is cached.
 ///
@@ -235,7 +235,7 @@ pub fn jxl_jpeg_cache_path(dir: &Path, sha256: &str, offset: u32) -> PathBuf {
 /// `FORMAT_VERSION`'s counterpart for reading-sized pages, versioned separately
 /// so a change to how a *page* is produced does not throw away every cover and
 /// tile in a large library, or the reverse.
-const PAGE_FORMAT_VERSION: u32 = 2;
+const PAGE_FORMAT_VERSION: u32 = 3;
 
 /// The largest long edge this server will resize to.
 ///
@@ -305,7 +305,8 @@ fn within_long_edge(width: u32, height: u32, long_edge: u32) -> bool {
 /// enlarge it.
 ///
 /// Always JPEG, for `thumbnail_at`'s reason: one declared content type rather
-/// than whatever the archive happened to hold.
+/// than whatever the archive happened to hold. Drawn by the page's EXIF
+/// orientation, for [`exif_orientation`]'s reason.
 fn resize_to_long_edge(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
     // **Not `thumbnail`'s sampler, and the filter is the reason.** `image`
     // documents it as "a fast integer algorithm where each source pixel
@@ -318,13 +319,14 @@ fn resize_to_long_edge(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
     // `CatmullRom` rather than `Lanczos3`: both cost the same here, and Lanczos
     // rings on high-contrast edges — every panel border and every letter on the
     // page. A little softness is a better failure than haloed ink.
+    let orientation = exif_orientation(page);
     let decoded = decode_limited(page, "fit")?;
     let scaled = decoded.resize(
         long_edge,
         long_edge,
         image::imageops::FilterType::CatmullRom,
     );
-    encode_jpeg(scaled, "fit")
+    encode_jpeg(scaled, orientation, "fit")
 }
 
 /// A reading-sized page, or the page itself when it already fits.
@@ -530,14 +532,23 @@ fn decode_limited(page: &[u8], what: &str) -> Result<image::DynamicImage, String
         .map_err(|e| format!("{what}: undecodable page: {e}"))
 }
 
-/// Encode as JPEG, whatever came in, any transparent ground laid on white by
-/// [`onto_white`] first.
+/// Encode as JPEG, whatever came in, drawn by the page's `orientation` and any
+/// transparent ground laid on white by [`onto_white`] first. **The one place a
+/// JPEG's EXIF orientation is applied (O679)**, after any shrink, which a
+/// square box makes either way up; `None` is drawn as stored. No EXIF is kept.
 ///
 /// Always JPEG: an OPDS entry declares one type per link and a client is
 /// entitled to believe it, so emitting whatever the page happened to be would
 /// make that declaration a guess. The reading-page route declares the same for
 /// the same reason.
-fn encode_jpeg(image: image::DynamicImage, what: &str) -> Result<Vec<u8>, String> {
+fn encode_jpeg(
+    mut image: image::DynamicImage,
+    orientation: Option<image::metadata::Orientation>,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
     let mut out = std::io::Cursor::new(Vec::new());
     onto_white(image)
         .write_to(&mut out, image::ImageFormat::Jpeg)
@@ -565,6 +576,9 @@ pub fn thumbnail(page: &[u8]) -> Result<Vec<u8>, String> {
 /// this returns is cached under `long_edge`'s name for every later request, so
 /// a small page enlarged once would be served blurred from then on.
 pub fn thumbnail_at(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
+    // Read before the decode, so the header parse's copy of the page is gone
+    // by the time the decoded image is in memory.
+    let orientation = exif_orientation(page);
     // Decoded first even for a page handed back whole, so that bytes that are
     // not an image fail as a cover's, not as the page route's "fit".
     let decoded = decode_limited(page, "cover")?;
@@ -575,40 +589,87 @@ pub fn thumbnail_at(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
         // refused by `cached` and made again on every request; and only one
         // `drawn_as_stored`, which says why. Anything else is a JPEG at its own
         // size, for the always-JPEG rule.
-        if whole_jpeg(page) && drawn_as_stored(page) {
+        if whole_jpeg(page) && drawn_as_stored(page, orientation) {
             return Ok(page.to_vec());
         }
-        return encode_jpeg(decoded, "cover");
+        return encode_jpeg(decoded, orientation, "cover");
     }
     // `thumbnail`'s own fast sampler, kept for covers and tiles: at 512px and
     // 160px its aliasing is invisible and it is the cheaper of the two. A page
     // a reader actually looks at goes through `resize_to_long_edge` instead,
     // which says why.
-    encode_jpeg(decoded.thumbnail(long_edge, long_edge), "cover")
+    encode_jpeg(
+        decoded.thumbnail(long_edge, long_edge),
+        orientation,
+        "cover",
+    )
 }
 
-/// Whether a viewer draws `jpeg` as its pixels are stored: it carries one
-/// EXIF segment at most, and no orientation in it other than 1.
+/// How a viewer draws `page`, by its EXIF orientation: `None` where that
+/// cannot be told without guessing, which a generator draws as stored.
 ///
-/// [`thumbnail_at`] hands back only such a page whole. An encode writes no
-/// EXIF, so a page a viewer turns or flips, handed back at a size it fits and
-/// resized at a smaller one, would be drawn turned at one size and not at the
-/// other; re-encoded at every size, it is drawn the same way at each.
-fn drawn_as_stored(jpeg: &[u8]) -> bool {
-    // More than one EXIF segment counts as turned, whatever each says: `image`
-    // reads the last and Chromium the first, so a viewer may follow either. A
-    // search of the whole page finds every one, and a match inside another
-    // segment's bytes only re-encodes the page. Bytes whose headers the
-    // decoder refuses count as turned; an orientation `image` cannot parse
-    // reads as 1.
-    let exif_segments = jpeg
+/// Only a JPEG's EXIF is read. An encode writes no EXIF, so a page a viewer
+/// turns or flips, handed back at a size it fits and resized at a smaller one,
+/// would be drawn turned at one size and not at the other; turned by its
+/// orientation at every size, it is drawn the same way at each.
+fn exif_orientation(page: &[u8]) -> Option<image::metadata::Orientation> {
+    // Two EXIF segments in the headers are `None`, whatever each says: `image`
+    // reads the last and Chromium the first, so a viewer may follow either.
+    // Headers the decoder refuses are `None`; an orientation `image` cannot
+    // parse reads as 1.
+    if !page.starts_with(b"\xff\xd8\xff") || header_exif_segments(page)? > 1 {
+        return None;
+    }
+    image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(page))
+        .and_then(|mut decoder| image::ImageDecoder::orientation(&mut decoder))
+        .ok()
+}
+
+/// How many EXIF segments a JPEG's headers hold, walked marker by marker from
+/// its SOI to its first scan, where a decoder stops reading them: one in
+/// another segment's bytes, or in an image appended after the EOI, is not a
+/// header a viewer turns by. `None` where the markers cannot be walked.
+fn header_exif_segments(jpeg: &[u8]) -> Option<usize> {
+    let (mut at, mut count) = (2, 0);
+    loop {
+        // A decoder skips stray bytes on its way to the next marker, and reads
+        // the segments after them; so does the walk.
+        while *jpeg.get(at)? != 0xff {
+            at += 1;
+        }
+        let marker = *jpeg.get(at + 1)?;
+        match marker {
+            0xff => at += 1,
+            0xda | 0xd9 => return Some(count),
+            // 0x00 after 0xFF is a stuffed byte, no marker, and the rest have
+            // no length.
+            0x00 | 0x01 | 0xd0..=0xd7 => at += 2,
+            _ => {
+                let length =
+                    usize::from(u16::from_be_bytes([*jpeg.get(at + 2)?, *jpeg.get(at + 3)?]));
+                if length < 2 {
+                    return None;
+                }
+                let body = jpeg.get(at + 4..at + 2 + length)?;
+                if marker == 0xe1 && body.starts_with(b"Exif\0\0") {
+                    count += 1;
+                }
+                at += 2 + length;
+            }
+        }
+    }
+}
+
+/// Whether `page`, whose orientation `exif_orientation` read, is drawn as
+/// stored, and so may be handed back whole: it reads as 1 and holds one EXIF
+/// segment at most anywhere in its bytes. The search past the headers is the
+/// stricter one, so a page with any doubt is re-encoded rather than trusted.
+fn drawn_as_stored(page: &[u8], orientation: Option<image::metadata::Orientation>) -> bool {
+    let exif_segments = page
         .windows(10)
         .filter(|window| window.starts_with(b"\xff\xe1") && window.ends_with(b"Exif\0\0"))
         .count();
-    exif_segments <= 1
-        && image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg))
-            .and_then(|mut decoder| image::ImageDecoder::orientation(&mut decoder))
-            .is_ok_and(|orientation| orientation == image::metadata::Orientation::NoTransforms)
+    exif_segments <= 1 && orientation == Some(image::metadata::Orientation::NoTransforms)
 }
 
 /// The JPEG of a JPEG XL page, for a client that does not take JPEG XL: from

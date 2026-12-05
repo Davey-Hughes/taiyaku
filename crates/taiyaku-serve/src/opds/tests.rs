@@ -2985,3 +2985,63 @@ mod jpeg_xl_by_what_the_client_accepts {
         }
     }
 }
+
+/// O679: an OPDS client draws a JPEG page by its EXIF orientation, so the
+/// cover the server makes of it is turned the same way, while the page stream
+/// is still the archive's own bytes, EXIF and all.
+mod a_turned_jpeg_page {
+    use crate::test_support::{drawn_marks, marked_jpeg, marks_of, with_exif_orientation};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    async fn fetch(router: &axum::Router, uri: &str) -> (StatusCode, String, Vec<u8>) {
+        let response = router
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let content_type = response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+            .await
+            .unwrap();
+        (status, content_type, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn its_cover_is_turned_and_its_page_is_its_own_bytes() {
+        for (orientation, landscape) in [(6, true), (2, false)] {
+            let page = with_exif_orientation(&marked_jpeg(384, 640), orientation);
+            let (router, _state, _fixture) = crate::test_support::router_over_a_scanned_cbz_holding(
+                "turned-opds",
+                &[("000.jpg", &page)],
+            );
+            let what = format!("orientation {orientation}");
+
+            let (status, content_type, cover) =
+                fetch(&router, "/opds/v1.2/works/scanned-v01/raw/cover").await;
+            assert_eq!(status, StatusCode::OK, "{what}: the cover");
+            assert_eq!(content_type, "image/jpeg", "{what}: the cover");
+            let decoded = image::load_from_memory(&cover).unwrap();
+            let size = if landscape { (512, 307) } else { (307, 512) };
+            assert_eq!(
+                (decoded.width(), decoded.height()),
+                size,
+                "{what}: the cover"
+            );
+            assert_eq!(marks_of(&cover), drawn_marks(orientation), "{what}");
+
+            let (status, _, streamed) =
+                fetch(&router, "/opds/v1.2/works/scanned-v01/raw/pages/0").await;
+            assert_eq!(status, StatusCode::OK, "{what}: the page");
+            assert!(
+                streamed == page,
+                "{what}: the page stream is the archive's bytes"
+            );
+        }
+    }
+}
