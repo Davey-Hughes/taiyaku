@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { GateContext, type Gated } from '../src/gate'
 import { fakeResolver, whole } from './support/fixtures'
+import { focused } from './support/focused'
 import '../src/index.css'
 import { mount } from './support/mount'
 
@@ -87,6 +88,30 @@ const administrator: Gated = {
   signOut: () => {},
 }
 
+/** The volume's details, its English edition `english` pages long. */
+const volume = (english: number) => {
+  const edition = (key: string, label: string, pages: number) => ({
+    key,
+    label,
+    members: 1,
+    pages,
+    missing: 0,
+    cover: `/api/works/${WORK}/${key}/pages/0/thumb?v=c0ffee-0-1`,
+  })
+  return {
+    id: 1,
+    slug: WORK,
+    title: 'Volume One',
+    volume: 1,
+    aligned: true,
+    pages: PAGES,
+    editions: [edition('raw', 'Raw', PAGES), edition('en', 'English', english)],
+    opens: 'raw',
+    alignments: [],
+    series: null,
+  }
+}
+
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
@@ -105,26 +130,7 @@ beforeEach(() => {
     can_download: true,
     can_stream: true,
   })
-  const edition = (key: string, label: string) => ({
-    key,
-    label,
-    members: 1,
-    pages: PAGES,
-    missing: 0,
-    cover: `/api/works/${WORK}/${key}/pages/0/thumb?v=c0ffee-0-1`,
-  })
-  ports.workDetail.mockResolvedValue({
-    id: 1,
-    slug: WORK,
-    title: 'Volume One',
-    volume: 1,
-    aligned: true,
-    pages: PAGES,
-    editions: [edition('raw', 'Raw'), edition('en', 'English')],
-    opens: 'raw',
-    alignments: [],
-    series: null,
-  })
+  ports.workDetail.mockResolvedValue(volume(PAGES))
   const pairs: Record<string, number> = {}
   for (let i = 0; i < PAGES; i++) {
     pairs[`raw|en|${i}`] = i
@@ -136,10 +142,10 @@ beforeEach(() => {
 })
 
 /**
- * The reader at 1440×900 in two-page mode, read `reading`, on `slot` of
- * `raw`, with `breaks` stored as the reader's own, and keyboard focus on its
- * page: until something in the test frame has focus, a real key goes to the
- * frame.
+ * The reader at 1440×900 in two-page mode unless a test has stored another
+ * layout, read `reading`, on `slot` of `raw`, with `breaks` stored as the
+ * reader's own, and keyboard focus on its page: until something in the test
+ * frame has focus, a real key goes to the frame.
  */
 async function reader(reading: 'ltr' | 'rtl', slot: number, breaks?: number[]) {
   ports.getSidecarWithEtag.mockResolvedValue({
@@ -203,6 +209,95 @@ async function reads(expected: string, step: string) {
 }
 
 const stored = () => JSON.parse(localStorage.getItem(REGROUP) ?? '{}').breaks
+
+/**
+ * The edition each cell of the page area draws, read off its image's route,
+ * `/api/works/<work>/<edition>/pages/<index>`: a raw page and an English page
+ * can share their alt text.
+ */
+function editionsOnScreen(): string[] {
+  const area = document.querySelector('[data-reader-page]') as HTMLElement
+  return [
+    ...new Set(
+      [...area.querySelectorAll('img')].map(
+        (img) =>
+          /\/api\/works\/[^/]+\/([^/]+)\/pages\//.exec(
+            img.getAttribute('src') ?? '',
+          )?.[1] ?? '?',
+      ),
+    ),
+  ]
+}
+
+/**
+ * `reads`, and every cell drawn from `edition`. Both waited for together: a
+ * cell takes its alt text at once and its image only once that has decoded
+ * (`PageView`'s `presentWhenDecoded`), so the route can trail the words.
+ */
+async function readsIn(edition: string, expected: string, step: string) {
+  const seen = () => ({ cells: onScreen(), editions: editionsOnScreen() })
+  const want = { cells: expected, editions: [edition] }
+  const deadline = performance.now() + 2000
+  while (
+    (seen().cells !== expected || seen().editions.join() !== edition) &&
+    performance.now() < deadline
+  ) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  expect(seen(), step).toEqual(want)
+}
+
+/** Up to two seconds for `condition` to hold. */
+async function until(condition: () => boolean) {
+  const deadline = performance.now() + 2000
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error('condition never held')
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
+/** Up to two seconds for the top bar's button whose words are `text`. */
+async function button(text: string): Promise<HTMLButtonElement> {
+  const find = () =>
+    [...document.querySelectorAll('button')].find((b) => b.textContent === text)
+  const deadline = performance.now() + 2000
+  while (find() === undefined && performance.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  const found = find()
+  if (!found) throw new Error(`no ${text} button`)
+  return found
+}
+
+/** How many reading positions have been sent so far. */
+const sent = () => ports.putProgress.mock.calls.length
+
+/**
+ * Up to two seconds for one reading position, `expected`, to be sent after
+ * the first `since`, and then nothing more: progress is written 400 ms after
+ * the move that set it, so a write of an earlier step would land here too.
+ */
+async function saves(
+  since: number,
+  expected: { edition: string; slot: number },
+  step: string,
+) {
+  const deadline = performance.now() + 2000
+  while (sent() === since && performance.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await new Promise((r) => setTimeout(r, 100))
+  expect(
+    ports.putProgress.mock.calls.slice(since).map(([, at]) => at),
+    step,
+  ).toEqual([expect.objectContaining(expected)])
+}
+
+/** Past the 400 ms a move waits to be written, and nothing sent after `since`. */
+async function savesNothing(since: number, step: string) {
+  await new Promise((r) => setTimeout(r, 600))
+  expect(ports.putProgress.mock.calls.slice(since), step).toEqual([])
+}
 
 /**
  * Real keys, outside `act`, as a reader presses them: the pairing changes on
@@ -282,6 +377,84 @@ describe('b realigns two-page pairs from the pair on screen, with real keys (O42
       await userEvent.keyboard('b')
       await reads('page 5 | page 6', 'b again')
       expect(stored(), 'b again').toEqual({ [WORK]: { raw: [] } })
+    })
+  })
+
+  /**
+   * O433: the second of those three ways. One page at slot 5 is the
+   * precondition that names the slot, since the pair drawn after the switch
+   * looks the same from either of its slots.
+   */
+  it('from a pair’s second slot, after a switch to two pages, b stands the pair’s first page alone, and b again undoes it', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'single' }),
+    )
+    await reader('ltr', 5)
+    await outsideAct(async () => {
+      await reads('page 6', 'start, one page at slot 5')
+      // Tab puts the bars up, and the Layout control is in the top bar. Keys
+      // reach it, not a click: a pointer press ends the keyboard's hold on
+      // the bars (`focus.ts`'s `useKeyboardBars`), and Escape would then
+      // leave the reader rather than put focus back on the page.
+      await userEvent.tab()
+      const two = await button('Two pages')
+      for (let i = 0; i < 30 && focused() !== 'Two pages'; i++) {
+        await userEvent.tab()
+      }
+      expect(focused(), 'Tab reaches Two pages').toBe('Two pages')
+      await userEvent.keyboard('{Enter}')
+      await until(() => two.getAttribute('aria-pressed') === 'true')
+      await userEvent.keyboard('{Escape}')
+      await reads('page 5 | page 6', 'two pages, on the pair at slots 4 and 5')
+      expect(focused(), 'Escape leaves focus on the page').toBe('page')
+      // Still slot 5: the switch moved nothing.
+      await savesNothing(0, 'the switch')
+      await userEvent.keyboard('b')
+      await reads('page 5 | (page 5)', 'b')
+      expect(stored(), 'b').toEqual({ [WORK]: { raw: [5] } })
+      await saves(0, { edition: 'raw', slot: 4 }, 'b')
+      await userEvent.keyboard('b')
+      await reads('page 5 | page 6', 'b again')
+      expect(stored(), 'b again').toEqual({ [WORK]: { raw: [] } })
+      await savesNothing(1, 'b again')
+    })
+  })
+
+  /**
+   * O433: the third. Here a swap keeps the pairs (`alignedPairs.ts`), so it
+   * leaves the reader on a second slot only from one: raw slot 5, restored,
+   * the second of `(4, 5)`. English has three pages ahead, so that is English
+   * slot 8, the second of `(7, 8)`, and slot 5 is in another English pair,
+   * where a press read from the authority's slot would break. The press makes
+   * English the reading authority (`navigate`), where the swap alone moved
+   * nothing.
+   */
+  it('from a pair’s second slot, after a swap, b stands the swapped-to edition’s first page alone there, and b again undoes it', async () => {
+    const english = PAGES + 3
+    ports.workDetail.mockResolvedValue(volume(english))
+    const pairs: Record<string, number> = {}
+    for (let i = 0; i < PAGES; i++) {
+      pairs[`raw|en|${i}`] = i + 3
+      pairs[`en|raw|${i + 3}`] = i
+    }
+    ports.wasmResolver.mockImplementation(async () =>
+      fakeResolver({ raw: whole(PAGES), en: whole(english) }, pairs),
+    )
+    await reader('ltr', 5)
+    await outsideAct(async () => {
+      await readsIn('raw', 'page 5 | page 6', 'start, raw slots 4 and 5')
+      await userEvent.keyboard(' ')
+      await readsIn('en', 'page 8 | page 9', 'Space, English slots 7 and 8')
+      await savesNothing(0, 'a swap is no move')
+      await userEvent.keyboard('b')
+      await readsIn('en', 'page 8 | (page 8)', 'b')
+      expect(stored(), 'b').toEqual({ [WORK]: { en: [8] } })
+      await saves(0, { edition: 'en', slot: 7 }, 'b')
+      await userEvent.keyboard('b')
+      await readsIn('en', 'page 8 | page 9', 'b again')
+      expect(stored(), 'b again').toEqual({ [WORK]: { en: [] } })
+      await savesNothing(1, 'b again')
     })
   })
 
