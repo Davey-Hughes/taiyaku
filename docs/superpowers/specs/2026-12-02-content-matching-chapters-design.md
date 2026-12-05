@@ -1,0 +1,900 @@
+# Content matching PR 5: loose chapters
+
+2026-12-02. Status: for the owner's review. The fifth PR of
+`2026-11-15-edition-matching-by-content-design.md` (the parent design: §4
+`:171-216`, Delivery item 5 `:283`), delivered as five PRs, 5a to 5e (Delivery).
+It builds on PR 3, `2026-11-19-content-matching-volume-joins-design.md`
+(merged), and on PR 4, whose two designs the owner approved on 2026-11-22 and
+neither of which has merged: copies
+(`2026-11-22-content-matching-copies-design.md` on branch `content-copies`) and
+pack cuts (`2026-11-22-content-matching-pack-cuts-design.md` on branch
+`content-packs`).
+
+Sources: R1 is `~/.local/state/agents/taiyaku/chapters/recon-chapters.md` and R2
+is `recon-fingerprints.md` beside it, both read on main 5dc805a6; every citation
+taken from them was re-checked on that commit. "NAS listing" is the owner's NAS,
+listed read-only on 2026-12-02. Code paths are under
+`crates/taiyaku-library/src/` unless they name their crate.
+
+Markers: "owner, <date>" is the owner's ruling, not to be asked again.
+"Controller's call" was put to the owner by the controller on 2026-12-02 and
+drew no objection. "Controller's call, builder check" is the controller's
+answer to a question a builder check raised on 2026-12-02, not yet put to the
+owner. "New here" is a call made in this document. Each builder-check call and
+each new-here call is listed under "Calls made in this document" for the owner
+to check.
+
+## Why
+
+The owner is moving their manga off Komga onto the NAS taiyaku (owner,
+2026-11-15). `Manga/Chapters` is held out of the NAS library for now, because a
+loose chapter makes nothing a reader can open: a file whose name gives a chapter
+and no volume is counted and dropped (`derive.rs:1929-1934`), and the
+`attach-chapters` proposal it raises refuses to be accepted
+(`proposals.rs:653-655`). Content matching does not reach it either, since only
+the sole member of an edition in a work with a volume takes part
+(`matches.rs:174-181`).
+
+Much of that folder is filled by Tachidesk (Suwayomi), which downloads new
+chapters by itself. The owner, 2026-12-02: "I want it to be a good experience
+when new chapters are added without me explicitly checking on it", and "in
+general all the Manga/Chapters should be handled well". Hand fixing now and then
+is acceptable, "however in general when things are added to the library (either
+by me or by a file just appearing that gets scanned like via Tachidesk), it
+should be sorted into the libraries properly", and "for matching up these loose
+chapters with existing chapters/volumes, the fingerprinting needs to work well".
+
+### The material
+
+From the NAS listing. Tachidesk's folder is
+`/mnt/user/media 1/Manga/Chapters/Tachidesk/`, holding `mangas/` and
+`thumbnails/`. Its files sit at
+`mangas/<Source (EN)>/<Title>/<Scanlator>_<Chapter name>.cbz`: 636 CBZ files and
+no image folders, 8 series from 3 sources. It sits under `Manga/Chapters` as a
+Komga compromise; the owner will move it into a directory of its own in the
+Manga library (owner, 2026-12-02; §2, Delivery).
+
+| Source | Title | Files | Chapter numbers | Volumes held in `Manga/Volumes` |
+| --- | --- | --- | --- | --- |
+| Comix (EN) | RuriDragon | 156 | 63 distinct, 0–51; 51 of them in 2 or more copies | RuriDragon v01–v03 |
+| Comix (EN) | Witch Hat Atelier | 11 | 96–99, each in more than one copy | Tongari Boushi no Atelier v01–v14 |
+| MangaDex (EN) | Kobayashi-san Chi no Maid Dragon - Iruru wa Koi toka Wakarimasen! | 18 | 1–17, names carry `Vol.` | none |
+| MangaDex (EN) | Miss Kobayashi's Dragon Maid | 58 | 142–195 | Kobayashi-san Chi no Meidoragon v01–v17 |
+| Mangakakalot (EN) | Chainsaw Man | 57 | 176–232 | Chainsaw Man v01–v20 |
+| Mangakakalot (EN) | Dandadan | 168 | 0–246, two files with no number | Dandadan v01–v17 |
+| Mangakakalot (EN) | Sousou No Frieren | 30 | 118–147 | Sousou no Frieren v01–v14 |
+| Mangakakalot (EN) | Spy X Family | 138 | 0.1–136 | Spy × Family v01–v15 |
+
+Names look like `MangaPlus_Chapter 10_ Put It to Use.cbz`,
+`VIZ Media_Chapter 8_ Chapter 8 - Volume 2 (1r0n).cbz`,
+`_a_nonymous_Vol.1 Ch.1 - Iruru and Taketo.cbz`,
+`www.mangakakalot.gg_Chapter 0.1.cbz`, Frieren's `Chapter 118.cbz` with no
+scanlator, and Dandadan's numberless `www.mangakakalot.gg_(1r0n).cbz` and
+`(1r0n) f.cbz`. Some MangaDex Kobayashi names carry a volume:
+`Vol.18 Ch.170.5 - Volume 18 Afterword`. RuriDragon's copies come from
+MangaPlus, VIZ Media and others; Witch Hat's from K Manga, UToon and Unknown.
+Most of these chapters already sit inside volumes the owner holds: Dandadan
+0–246 against 17 volumes, Spy X Family 0.1–136 against 15.
+
+The rest of `Manga/Chapters` has tidier names (`One Piece - c1134 (2024).cbz`,
+`Sousou no Frieren - Fan Translated - c001.cbz`,
+`Kaguya-sama wo Kataritai - v01 c001.cbz`,
+`Grand Blue Dreaming - c065_extra (2020).cbz`), among them `Sousou no Frieren`
+(c138–c147), `Sousou no Frieren - Fan Translated` (c001–c140), `Spy × Family`
+(c098.1–c125) and `Tongari Boushi no Atelier` (c082–c095). So Frieren's chapters
+138–140 sit in three places. Several folder names differ from their volumes':
+`Megami Cafe no Terrace` against `Megami no Cafe Terrace`,
+`Kobayashi-san cno Meidoragon - Fan Translated` against
+`Kobayashi-san Chi no Meidoragon`, and Tachidesk's `Spy X Family` against
+`Spy × Family`.
+
+The local test library `/home/davey/temp/manga-test` holds `Chapters/` with 10
+of these series, copied 2026-11-15 (parent design `:295-303`), and no Tachidesk
+files.
+
+## What the owner asked for
+
+Owner, 2026-12-02, unless dated:
+
+- "volumes will be had where volumes are available, and loose chapters appear
+  after that, which goes along with how you'd be reading".
+- One series per title inside a library, whatever folder or source the files
+  came from: Tachidesk's `Spy X Family` and the volumes' `Spy × Family` become
+  one series.
+- "for something like RuriDragon, I'm imagining inside a Library there's one
+  series for RuriDragon, it starts with Volumes that have the chapters matched
+  with all those, and then for the chapters that have no volumes, all those
+  chapters that match together get into a single chapter entry and are listed
+  after the volumes". The owner confirmed this sketch:
+
+```
+RuriDragon
+  Volume 1
+  Volume 2
+  Volume 3
+  Chapters after volume 3, up to 51   <- grows as Tachidesk adds chapters;
+                                         shrinks when volume 4 arrives
+```
+
+- "continue should show a new chapter that was added in a series you've read up
+  to that point".
+- Standing since 2026-11-15: chapters newer than any volume form one "latest
+  chapters" item after the last volume, which grows as chapters arrive, and
+  chapters move into a volume once one collects them (parent `:44-46`).
+  High-confidence content matches apply by themselves and can be split off;
+  low-confidence ones are suggestions (parent `:38-42`). Of duplicate copies the
+  best is shown and the rest kept as spares, with a per-library setting for
+  "each copy its own edition" (parent `:47-49`); spares are admin-only (owner,
+  2026-11-22; copies design `:37`).
+
+## Goals
+
+1. Every loose chapter in a library can be read in one of three places: inside
+   the volume that holds it, as another edition of that volume; as an item of
+   its own right after the volume it follows, for an extra or chapter range that
+   no volume holds (owner, 2026-12-02; §6); or in its series' chapter entry,
+   listed after the last volume.
+2. A chapter that arrives later, from Tachidesk or by hand, is placed by the
+   next scan and match pass with no admin action, once its title is linked to
+   its volumes (controller's call 5).
+3. A volume that arrives after its chapters takes them out of the chapter entry.
+4. A chapter held in several copies is read once.
+5. A reader's place and notes follow a chapter when it moves, and chapters read
+   before their volume arrived count as read in that volume (controller's call
+   4).
+6. Continue brings a series back when a chapter arrives past the point the
+   reader had finished, and shows the next volume already in the library when
+   the reader finishes one (owner, 2026-12-02).
+7. Tachidesk's folders are understood without a rule per source or per title.
+
+## Non-goals
+
+- A "Recently added" row under Continue, and a setting to turn the Continue and
+  Recently added rows off: a separate task the owner asked for on 2026-12-02.
+  The server already returns the newest works as `home.added`
+  (`browse.rs:1626-1634`) and the web draws only Continue
+  (`web/src/Library.tsx:702-704`). Continue can already be turned off by the
+  browse module's `continueStrip` checkbox (`web/src/browseModule.ts:114-115`),
+  which O132 asks to widen.
+- Outside metadata: MangaDex volume lists, ComicInfo.xml (Approaches).
+- Comic issues inside collected editions. PR 1's chapter rule covered issues too
+  (`docs/notes.md:27878-27880`); this PR places manga chapters only.
+- Readers switching between copies of a chapter (owner, 2026-11-22: spares are
+  admin-only).
+- Align suggestions on the Proposals screen, which are PR 3's follow-up. Chapter
+  pairs under the bar are stored for it.
+- A page index faster than brute force (PR 3 design `:37`).
+
+## Anti-goals
+
+- A chapter no reader can reach. Reading one twice beats missing one
+  (controller's call 3).
+- An extra that no volume prints, tucked into a volume by its number, where
+  nobody will find it.
+- A reading position or note lost because a chapter moved.
+- A Split that a later scan reverses.
+- A derive that gives a different library for the same inputs, or writes on a
+  re-run where nothing changed (PR 3 design `:46-47`).
+- A bar chosen or moved after a held-out page has been scored (volume test
+  design `:21`).
+
+## Constraints
+
+What main does today (5dc805a6), and what this design must live with:
+
+- **A loose chapter makes no member.** Derive neither hashes nor stages it
+  (`derive.rs:1863`, `:1929-1934`); the scan report counts its parent directory
+  as "Unattached chapter directories" (`derive.rs:1153`;
+  `web/src/ScanReport.tsx:342-344`;
+  `crates/taiyaku-cli/src/library.rs:927-931`). The test
+  `a_chapter_organised_directory_produces_members_and_no_work`
+  (`derive/tests.rs:182`) is named for members the code does not make (R1 §1).
+- **Loose chapters are fingerprinted already.** PR 2's pass reads every claimed
+  unit of a library with matching on, loose chapters included, and finds their
+  digests itself (`fingerprints.rs:146-151`; `fingerprints/tests.rs:131-137`).
+- **The server scores V only** (`taiyaku-serve/src/volume_match.rs:96-131`). C,
+  the score PR 1 built for chapters, exists only in the CLI's test-only
+  `match_experiment` (`crates/taiyaku-cli/src/main.rs:72-73`;
+  `match_experiment/features.rs:28-61`). V divides by the longer side, so a
+  chapter's V against its volume is at most its slots over the volume's, under
+  the floor of 0.6 below which no pair is stored (`matches.rs:24`).
+- **Each file is looked up once**, against its 3 leaders (`volume_match.rs:134`,
+  `:158-192`; `matches.rs:220-224`; O392). A chapter asking for its volume is
+  the direction PR 1 measured: a member holding the chapter led 543 of 556 dev
+  chapter queries and 309 of 314 held-out ones (`docs/notes.md:28195-28196`,
+  `:28361-28362`). A volume that arrives after its chapters cannot name them all
+  among 3 leaders, and the chapters are not asked again.
+- **Names.** The chapter reading takes the first marked number in a name
+  (`taiyaku-read/src/naming.rs:216`), so `C4 Scans_Ch. 12` reads as chapter 4
+  (R1 §2); `Ch.  7` with two spaces is no chapter (O49). A name giving a volume
+  and a chapter (`Vol.18 Ch.170.5`) groups with that volume
+  (`derive.rs:1300-1302`), so one MangaDex chapter makes an edition of volume 18
+  (R1 case b). Rule 1 names the series after the first folder under the root
+  (`schema/003_scanner.sql:130`), so Tachidesk's files take the source
+  (`Comix (EN)`) or `Tachidesk` as their series, depending on where the root
+  sits; rule 4 can take a series out of a chapter title holding " v"
+  (`003_scanner.sql:133`; R1 §2).
+- **Series order.** A series lists its works by `w.volume, w.id`
+  (`browse.rs:1227`), and its cover falls back in the same order
+  (`browse.rs:622`). SQLite sorts NULL first, so a work with no volume lists
+  before volume 1 and can stand as the series cover.
+- **A volume-less work's identity.** It is found again only through a file path
+  in its hub edition (`derive.rs:3250-3270`), and its key hashes the hub
+  edition's members (`derive.rs:2327-2331`). A volume work has an address of its
+  own, its series and volume (`derive.rs:3210-3229`).
+- **Reader state** is kept per user, work and edition key, and a position or
+  note names its page by member digest, copy, page and half (`state.rs:33-42`).
+  `fold::move_edition` moves a whole edition's state (`fold.rs:1967-1979`) and
+  `fold::absorb` a whole work's (`fold.rs:1715`). Nothing moves the state of
+  part of an edition.
+- **Continue.** `browse::home` lists works holding a progress row of this reader
+  with `completed_at` NULL, newest first (`browse.rs:1599-1609`). `put_progress`
+  leaves `completed_at` alone (`state.rs:217-219`), and no other code outside
+  tests writes it (`fold.rs` only copies it), so a finished volume never leaves
+  Continue. A work with no progress row never enters it. The schema says read
+  status is derived, "read is slot at the last slot"
+  (`schema/001_initial.sql:205-209`), but `home` does not derive it, and nothing
+  computes a series' next unread work (R2 §4).
+- **The gate on chapter matches.** PR 1 found no chapter bar
+  (`docs/notes.md:28151-28155`), and until a rule passes, every content match is
+  a suggestion (owner, 2026-11-17; O340, `docs/status.md:2016`).
+- **Hand wins** only by a rule's literal `set_series` or an admin's hand title,
+  volume or series (owner, 2026-11-19; PR 3 design `:171-179`).
+- **One library.** A pair applies only where one library with matching on
+  reaches both files (PR 3 design `:114-116`), though derive groups works across
+  libraries (`derive.rs:1304-1307`). The Tachidesk directory must therefore
+  belong to the library that holds the volumes: the owner moves it into a
+  directory of its own in the Manga library (owner, 2026-12-02; §2).
+- **Cost.** PR 1's NAS timing read `Manga/Chapters`, 24.8 GB, in 0.08 h and
+  fingerprinted it in 0.12 h at 4 threads (`docs/notes.md:28436`). The lookup
+  compares a file's slots with every informative slot of the files sharing a
+  library, by brute force (`volume_match.rs:158-182`).
+- **PR 4.** The copies PR brings the spare record, the copy pick and the
+  per-library setting this design reuses, and its migrations come before this
+  design's. Main deploys to the NAS on every merge (PR 3 design `:65-66`).
+
+## Approaches
+
+The owner chose between two ways of placing a chapter on 2026-12-02. Both need
+the groundwork in "Rulings and calls".
+
+- **A. The pages place every chapter.** Each chapter goes into the volume its
+  pages match, and whatever matches nothing goes into the chapter entry. Simple,
+  but every miss lands out of order: an unmatched Dandadan chapter 45 makes the
+  entry read "chapters 45, 147–246", and those misses are the hand fixes the
+  owner wants to avoid.
+- **B. The pages set anchors and chapter numbers fill the gaps. Chosen by the
+  owner, 2026-12-02.** The pages place every chapter they are sure of. A chapter
+  they miss goes where its number falls: 45, between 44 and 46 that both sit in
+  volume 6, goes into volume 6. The chapter entry starts after the last chapter
+  the pages placed. The risk is an extra such as 100.5 that no volume printed:
+  tucked into a volume by its number, it vanishes from reading. So fractional
+  and extra chapters go by their pages only. One that nothing matches is an item
+  of its own right after the volume it follows, or sits in the chapter entry
+  past the last volume (owner, 2026-12-02; §6). B needs only a sure match near
+  the end of each volume, since a chapter between two volumes' anchors is scored
+  against both (§4).
+
+Dropped (controller's call): outside metadata and names alone. The owner wants
+fingerprinting, outside data needs the network, and many sources carry no volume
+numbers. Volume markers in names (MangaDex `Vol.18 Ch.170.5`, VIZ
+`Chapter 8 - Volume 2`) serve as hints only.
+
+These are this document's A and B; the parent design's A, B and C (`:107-121`)
+chose how candidates are found.
+
+## Rulings and calls
+
+Owner (do not re-ask): match by content, high confidence automatic but separable
+(2026-11-15); content finds the candidates and names break ties (2026-11-15);
+one latest-chapters item after the last volume (2026-11-15); the best copy
+shown, the rest spares, with a per-library setting (2026-11-15); matches in
+their own table (2026-11-16); until a rule passes, every content match is a
+suggestion (2026-11-17); hand wins only by a literal `set_series` or an admin's
+hand edit (2026-11-19); spares are admin-only (2026-11-22); and on 2026-12-02
+approach B, the RuriDragon shape, one series per title in a library, new
+chapters sorted with nobody checking, and Continue showing a new chapter. At
+about 13:15Z the same day the owner answered this document's three open
+questions: Tachidesk moves into a directory of its own with one edition key (§2,
+Delivery); an extra no volume's pages take is an item of its own right after the
+volume it follows, or sits in the chapter entry past the last volume, and a
+chapter with no number goes at the entry's end (§6); and Continue shows the next
+volume already in the library when a reader finishes one (§8).
+
+The owner's words of 2026-12-02 also settle three questions a builder check
+raised: a volume's own file is always the copy shown for that volume ("volumes
+will be had where volumes are available"; §4); copies link two directories of
+chapters into one series, anchored or not (one series per title in a library;
+§4); and a series with no volume held is one chapter entry, whatever volume
+markers its names carry ("for the chapters that have no volumes, all those
+chapters that match together get into a single chapter entry"; §6).
+
+Controller's calls, told 2026-12-02, no objection:
+
+1. A chapter a volume already holds joins that volume as another edition (parent
+   `:176-180`), out of the reading order but switchable.
+2. Several copies of one chapter: one shown, the rest kept as spares, as
+   duplicate volume copies are.
+3. When taiyaku cannot tell whether a volume holds a chapter, it shows the
+   chapter: reading one twice beats missing one.
+4. When a new volume collects chapters already read, they count as read in that
+   volume.
+5. Linking a Tachidesk title to its volumes happens once per series; after that,
+   new chapters need nothing from the owner.
+
+Groundwork either approach needs, told to the owner on the same day and part of
+this design:
+
+1. Measure first, on the owner's real files including Tachidesk's (PR 5a).
+2. A new volume re-checks its series' chapters (§3).
+3. Progress moves with a chapter into its volume (§7).
+4. Continue brings a series back when a new chapter arrives (§8).
+5. Tachidesk's `Source/Title` folder layout is read, so a new source needs no
+   setting up (§2).
+
+## Design
+
+### 1. What a chapter is
+
+- A file or image folder whose name gives a chapter number is a chapter,
+  whatever volume number its name also gives. That volume number is a hint
+  (controller's call, under "Approaches"): it ranks lookup candidates and breaks
+  a tie in §4, and never makes a volume's work. It joins one only in a library
+  with matching off, where names place chapters as on main (§4). This ends R1's
+  case (b), where `Vol.18 Ch.170.5` made an edition of volume 18 out of one
+  chapter.
+- A chapter inside a folder the rules read as a volume (`Series - v01/c001/`)
+  stays part of that volume's member, as today (`derive.rs:1820-1856`).
+- **An extra** is a chapter whose number has a fractional part (`100.5`, `0.1`)
+  or whose name marks it extra (`c065_extra`, which today reads as chapter 65).
+  The builder settles the marking words and checks them against the NAS listing.
+- **A numberless chapter** is a file in a Tachidesk title folder (§2) whose name
+  gives no number, as Dandadan's two. Elsewhere a file with neither a volume nor
+  a chapter stays its own book, as today.
+- **A chapter range** (`c182-228`, `c001-010`) is never read as its first
+  chapter and never placed by its number (controller's call, builder check,
+  revised after the owner's 2026-12-02 ruling on extras). Its pages may place it
+  inside a volume as they place any chapter (§4 step 1). When they do not, it
+  goes where an extra the pages put in no volume goes (§6): an item of its own
+  right after the volume its first number follows, or, past the last volume, in
+  the chapter entry at its first number's place. Main reads such a name as its
+  first chapter (`naming.rs:216`) and counts and drops it as a chapter with no
+  volume (`derive.rs:1929-1934`), so today the 19 One Piece Cover Stories files
+  in the test library's `Volumes/` cannot be read. Under this rule they can, and
+  goal 1 has no exception.
+- An admin's hand chapter number, kept by digest (`member.chapter_declared` and
+  its source: `librarydoc.rs:12-14`, `:196-205`), wins over the name. Once 5c
+  makes loose chapters members, this existing edit reaches them and fixes a
+  misread such as `C4 Scans`.
+
+### 2. Tachidesk's layout (groundwork 5)
+
+- Wherever it sits under a root, a path `mangas/<Source (LANG)>/<Title>/<file>`
+  is read as Tachidesk's. The series is `<Title>`, every file is a chapter (§1),
+  and a series taken from the file name does not replace the title. The language
+  tag gives the edition's language where no rule set one.
+- It is a seeded rule, so it shows in the rule editor and an admin can change it
+  (new here). A rule that reads a series from a path never holds a file against
+  content (owner, 2026-11-19), so content can still move `Spy X Family` into
+  `Spy × Family`.
+- `thumbnails/` beside `mangas/` is not read (new here). A folder of images is a
+  book today (R1 case c), and an admin could exclude it with the root's exclude
+  globs (O92), but the point of the layout is that nobody has to.
+- A new source folder or title folder needs no rule and no admin action. The
+  reading works whether the folder stays under `Manga/Chapters` or moves to its
+  own directory.
+- **One edition key for the whole Tachidesk directory** (owner, 2026-12-02).
+  Tachidesk moves out of `Manga/Chapters` into a directory of its own in the
+  Manga library, such as `Manga/Tachidesk`, where the seeded rule reads it.
+  Every file there takes that directory's key, whatever its source or scanlator,
+  so official publishers (MangaPlus, VIZ Media, K Manga) and fan scanlations
+  share one key. In a volume its chapters form one edition a reader can switch
+  to (§4); in the chapter entry the best copy of each chapter shows (§5). The
+  seeded rule sets no key or kind: the owner sets the key, kind and language
+  when adding the directory, on its row on the library page
+  (`web/src/RootRow.tsx:285-308`). Suggested: key `en-web`, kind `fan`, language
+  `en` (controller's call, not yet put to the owner). Moving the folder is an
+  owner step at deployment (Delivery).
+
+### 3. Matching chapters (groundwork 2)
+
+The match pass finds and stores chapter pairs; derive decides what they do (§4),
+as with volumes.
+
+- **Taking part.** A loose chapter takes part beside the volumes, with its
+  fingerprint, where a library with matching on reaches it (PR 3 design
+  `:108-116`).
+- **Score.** C, PR 1's containment score: the slots in paired runs of at least 4
+  over the chapter's slots, times the same over the stretch of the volume those
+  runs cover (`match_experiment/features.rs:10`, `:28-61`). The server's copy is
+  held equal to the CLI's by a test, as PR 3's V is (`docs/status.md:417`). The
+  pack-cuts design scores packs with C too (`:132-133` on `content-packs`);
+  whichever of the two lands first brings it.
+- **Chapter in volume.** A chapter asks and volumes answer. A stored pair keeps
+  C, the runs, and the page range of the volume the chapter covers (`page_runs`,
+  `volume_match.rs:222`): the chapter-to-volume map of parent `:176-180`.
+- **Chapter against chapter.** Two chapters are copies only when their numbers
+  are equal and their pages match at 5a's copy bar. Pages alone will not do: two
+  different Bisque Doll extras, `c023.5` and `c055.5`, lined up page for page at
+  V 1.0 (`docs/notes.md:28313-28319`), and PR 1 scored no chapter from two
+  scanlators (`docs/notes.md:27905-27911`).
+- **A new volume re-checks.** When the pass indexes new volumes, every chapter
+  without an anchor (§4) in a library they share is checked against them. Which
+  side asks is the builder's choice from 5a's figures: the chapter, the
+  direction P2 measured, or the volume with more leaders than 3, if 5a shows
+  that finds every chapter it holds. The check cannot pick chapters by series
+  name, since `Spy X Family`'s chapters sit in another series until they are
+  placed.
+- **Bars.** 5a's, frozen. Pairs from a floor up are kept for suggestions, as PR
+  3 keeps V from 0.6.
+
+### 4. Placement (approach B)
+
+Every derive places every chapter from the stored pairs, the rules and the
+chapters' numbers. A chapter an admin put in a volume by hand (§9) stays there,
+and the steps below place the rest. In order:
+
+1. **Anchor.** A chapter whose best pair reaches 5a's chapter-in-volume bar goes
+   into that volume. Best means highest C: fan `c072` cleared PR 1's exploratory
+   line against v09 and scores 0.91 against v10, whose contents page lists it
+   (`docs/notes.md:28273-28276`). A split pair never anchors.
+2. **Copy.** A chapter with no anchor whose copy (§5) in another directory has
+   one goes into the same volume (new here).
+3. **Number, inside a volume.** A chapter that is neither an extra nor a chapter
+   range goes into a volume when the nearest anchored chapters below and above
+   it in number, from its own directory, both sit in that volume. Numbers are
+   compared within one directory, because two sources can number one series
+   differently. A Tachidesk title folder is one directory here, all its
+   scanlator prefixes together, since it sits under one Tachidesk source and
+   one source numbers a title one way (controller's call, builder check).
+4. **Number, between two volumes.** Where those two anchors sit in two held
+   volumes with no whole volume number between them, the chapter is inside one
+   of the two, so it is held either way. It is scored against both volumes at
+   placement time, not only through stored pairs, which keep nothing under their
+   floor (§3; V's is 0.6, `matches.rs:24`), and joins the one it scores higher
+   against; its volume hint breaks a tie, and it joins the earlier only when
+   neither volume can be scored (controller's call, builder check). A chapter
+   under 8 slots counts as unscored here, since it goes by its number only
+   (step 5).
+5. **Extras, ranges, numberless and short chapters.** An extra, a chapter range
+   or a numberless chapter goes by its pages only (owner, approach B; for a
+   range, §1). One the pages put in no volume goes where §6 lists it (owner,
+   2026-12-02): an extra or range as an item of its own right after the volume
+   it follows, or in the chapter entry; a numberless chapter at the entry's end.
+   A chapter under 8 slots never anchors, since a short side always aligns
+   (`docs/notes.md:27881-27882`); it goes by its number only.
+6. **Everything else goes to the chapter entry** (§6): a chapter below the first
+   anchor, or above the last anchor; one whose nearest anchors sit in two
+   volumes with a volume missing between them; and every chapter of a series
+   with no anchor.
+
+Steps 3 and 4 place by number, and 5e ships them only if 5a's line 6 passes its
+own bar (controller's call, builder check). If it fails, a chapter the pages do
+not place goes to the chapter entry, approach A's behaviour, and the owner is
+told.
+
+**With matching off**, nothing anchors and names place a chapter as on main
+(controller's call, builder check): a `vN cM` chapter joins volume N by its name
+where volume N is held (`derive.rs:1300-1302`), as "Into a volume" below
+describes. Every other chapter goes to the chapter entry in number order,
+including a `vN cM` chapter whose volume is not held (§6; Conflicts 2), except
+that an extra, range or numberless chapter goes where §6 lists it.
+
+What a placement does:
+
+- **Into a volume.** The chapters placed in one volume under one edition key
+  form an edition of that volume's work, in number order, with their alignment
+  stored so ⇄ lights (controller's call 1; parent `:176-180`). The Tachidesk
+  directory is one key, so its chapters in a volume are one edition, whichever
+  source folder they came from (owner, 2026-12-02; §2). A volume's own file is
+  always the copy shown for that volume, and its hub stays its hub (owner,
+  2026-12-02: "volumes will be had where volumes are available"). Chapters never
+  compete with it for PR 4's pick, whatever their key or page height. Under a
+  key of their own they are an edition a reader can switch to. Where their key
+  already holds a whole copy of the volume (a fan directory holding both volumes
+  and chapters), they are spares of that copy, where PR 4 would have ranked them
+  against it by page height (copies design `:84-88`, `:122-130`; Conflicts 2).
+- **Series.** A placed chapter takes its volume's series, and a directory
+  follows its placed chapters as PR 3's directories follow their joined volumes
+  (parent `:197-204`; PR 3 design `:194-207`): its other chapters move to that
+  series, where steps 3 to 6 place them. That is how Tachidesk's `Spy X Family`
+  becomes `Spy × Family`; the series keeps the volumes' name (PR 3 design
+  `:98-100`).
+- **Copies link series.** Two directories holding copies of one another's
+  chapters (§5) are one series, even where neither has an anchor (owner,
+  2026-12-02: one series per title inside a library, whatever folder or source
+  the files came from). 5a's copy rule sets how much evidence that takes
+  (line 3).
+- **Hand wins.** A chapter whose series a rule's literal `set_series` or an
+  admin set stays in that series, and is placed inside it like any other (new
+  here). A chapter an admin put in a volume stays in it (§9).
+- **Linking by hand.** Where no chapter of a title lies inside a held volume,
+  in its own directory or in one its copies link it to, content has nothing to
+  tie the title to its volumes (Tachidesk's Kobayashi chapters 142–195 against
+  volumes 1–17 may be such a case). The owner links it once with a rule giving
+  the title folder a literal series, which the rule editor writes today; every
+  later chapter in that folder follows the rule (new here: the durable form of
+  controller's call 5). A hand series set on the entry is not the link: the next
+  chapter's series is read from its path again, so it would not find that entry
+  (read, not run).
+
+### 5. Copies of a chapter (controller's call 2)
+
+- Chapters with one number whose pages match at 5a's copy bar are copies. PR 4's
+  pick shows one (an admin's pick, then taller pages, more pages, name order:
+  copies design `:122-130`) and keeps the others as spares beside it, seen only
+  by an admin.
+- Inside a volume, copies are found within one edition key, as PR 4 finds them;
+  copies under another key are another edition. The Tachidesk directory is one
+  key (§2), so RuriDragon's copies of one chapter, from MangaPlus, VIZ Media and
+  others, compete for one pick. None is ever shown in place of the volume's own
+  file (§4).
+- In the chapter entry a number is read once, whichever directory holds it (new
+  here): Frieren's 138–140, held in three folders, show one copy.
+- Two chapters with one number whose pages do not match are both shown
+  (controller's call 3). Chapters with different numbers are never copies,
+  however well their pages match.
+
+### 6. The chapter entry
+
+- One per series, listed after the last volume (owner, 2026-11-15 and
+  2026-12-02). It holds every chapter §4 put in no volume, except an extra or
+  range listed between volumes (below), in number order, each number once (§5).
+- It grows as chapters arrive, shrinks as a volume collects them, and goes when
+  it is empty (parent `:182-184`).
+- **It lists after the last volume and never stands as the series cover while a
+  volume can** (new here, for the cover). Both orders put a work with no volume
+  first today (Constraints).
+- **It keeps its work row** however its chapters change, so positions and notes
+  stay on it. Found by a path in its hub edition, an entry whose chapters all
+  changed in one derive would get a new row; it needs an address of its own, as
+  a volume has (Constraints).
+- **Its title names its range**, as in the owner's sketch, "Chapters after
+  volume 3, up to 51". Chapters from a stretch whose volume is not held land
+  here too (parent `:211-216`), so the range can have a gap. The wording is the
+  builder's, tried by the owner on a live server.
+- A series with no volume held is one chapter entry, whatever volume markers
+  its names carry (owner, 2026-12-02: "for the chapters that have no volumes,
+  all those chapters that match together get into a single chapter entry"):
+  Tachidesk's Iruru, 17 chapters named from `Vol.1 Ch.1`, is one entry. The
+  library grid lists it, since the grid lists only series holding a work
+  (`browse.rs:734-736`).
+- **An extra no volume takes is an item of its own** (owner, 2026-12-02), listed
+  right after the volume it follows: Volume 14 · Extra 100.5 · Volume 15. The
+  volume it follows holds the nearest chapter below the extra in number from its
+  own directory, the comparison §4 step 3 makes. Past the last volume, where
+  that chapter sits in the chapter entry or no chapter of its directory sits in
+  a volume, the extra sits in the entry at its number's place (owner,
+  2026-12-02). A chapter range goes the same way by its first number (§1).
+- An extra with no chapter of its directory below it goes right before the
+  volume holding its nearest chapter above, or into the entry where that chapter
+  is in the entry (new here): Spy X Family's 0.1, if no volume prints it, reads
+  before volume 1.
+- **A chapter with no number at all goes at the end of the chapter entry**
+  (owner, 2026-12-02), as Dandadan's two do when no volume's pages take them.
+- **Series order.** The series page lists the volumes in number order, each
+  followed by the items of the extras that follow it, in number order, and then
+  the chapter entry. An extra's item, like the entry, never stands as the series
+  cover while a volume can, and keeps its work row through re-derives with an
+  address of its own, so positions and notes stay on it. `w.volume, w.id` cannot
+  say "after volume 14" (Constraints), so the series needs an order of its own,
+  whose form is the builder's. 5c builds it for the entry; 5e adds the items
+  between volumes, since only placement tells which volume an extra follows.
+  Until 5e every extra and range sits in the entry at its number's place.
+
+### 7. Reading state follows a chapter (controller's call 4; groundwork 3)
+
+- When a derive moves a chapter from one work to another (from the entry into a
+  volume or an extra's item, between two series' entries after a follow, back
+  again on a Split), each reader's position and notes on it move to the same
+  page of the same file on the new work, under the same edition key. No row is
+  deleted; a row that cannot move waits on its old work, as the pack-cuts design
+  keeps them (`:209-212` on `content-packs`).
+- A reader whose position on the entry lay past the chapters a new volume
+  collected counts that volume as read. A position inside a collected chapter
+  moves with the chapter (above), and ⇄ reaches the volume's own page from
+  there.
+- Anchors are never rewritten (copies design `:202-203`).
+
+### 8. Continue (owner, 2026-12-02; groundwork 4)
+
+- **Finished is derived**, as the schema says
+  (`schema/001_initial.sql:205-209`): an item is finished for a reader whose
+  position is at its end. A finished item leaves Continue. An entry that grows
+  past a finished position is unfinished again, and comes back.
+- **A series comes back.** For each series whose furthest item a reader has read
+  is finished, Continue also shows the next unfinished item after it in series
+  order (§6), if one exists: a volume, an extra's item or the chapter entry. It
+  opens at the first page the reader has not read. It sorts by the later of when
+  that item arrived and the reader's last read in the series (new here).
+- **The next volume shows too** (owner, 2026-12-02): a reader who finishes a
+  volume whose next volume is already in the library sees that volume in
+  Continue, the same way a series comes back when a new chapter arrives.
+- `completed_at` keeps the meaning the schema gives it, "finished once and now
+  re-reading" (`schema/001_initial.sql:206-207`).
+
+### 9. Split, hand fixes, and what an admin sees
+
+- On a volume's panel, a chapter edition lists each chapter with how it was
+  placed: by its pages with its C, by its number between two named chapters, or
+  by hand. Every placement by pages or by number has Split, "not in this
+  volume" (controller's call, builder check): a derive runs at once, and the
+  chapter is never placed in that volume again, by its pages or its number (new
+  here). Splitting a placement by pages sets its pair to `split`, as PR 3 does.
+  A placement by number may have no pair, so its split is kept as a hand
+  placement is (below). Undo works as PR 3's (PR 3 design `:228-237`).
+- **Put in a volume** (5e, admin only; controller's call, builder check). An
+  admin puts a chapter into a volume they choose: the fix for a chapter whose
+  number is wrong, and for an extra with a whole number that the extra-marking
+  words miss. The placement is kept by the chapter's member digest, as a hand
+  chapter number is (§1), with the volume named by its series and volume number,
+  the address a volume's work is found by (`derive.rs:3210-3229`). Derive reads
+  it as an input before pages and numbers, so a re-derive keeps it and nothing
+  they find moves it: a hand edit wins, as it does over PR 3's joins (owner,
+  2026-11-19; PR 3 design `:171-179`). Undo removes it and runs a derive.
+- The spares of a chapter are listed and picked as PR 4 lists copies.
+- A chapter's number can be set by hand (§1); a title is linked by a rule (§4).
+- The scan report's "Unattached chapter directories" gives way to what a derive
+  did: chapters placed by pages, by number and by hand, kept in an entry, held
+  as spares, and extras and ranges listed between volumes (§6).
+- `attach-chapters` is retired, as the parent ruled (`:256-259`): it is no
+  longer raised (`proposals.rs:2783`) and its refusal goes
+  (`proposals.rs:57-66`, `:653-655`). That narrows O189.
+- The owner decides UI by trying it: a PR with a screen prototypes it on a live
+  server with a copy of the test library before its tests are written (PR 3
+  design `:249-250`).
+
+## PR 5a: measure first (groundwork 1)
+
+No product change. It takes the volume test's shape
+(`2026-11-18-content-matching-volume-test-design.md`): each bar is computed and
+committed before any held-out file is fingerprinted, a held-out pass that
+depends on relabels is reported as "passes after N relabels"
+(`docs/notes.md:27969-27973`), and no bar moves after a held-out score.
+
+- **Material.** Dev: the chapters PR 1 scored. Held out: series whose chapters
+  no measurement has scored but for ten the 2026-08-13 credit survey aligned,
+  from Tachidesk and `Manga/Chapters`; the 5a design
+  names them and the owner confirms them, as on 2026-11-18. 5a copies,
+  read-only, the Chapters series the test library lacks into its `Chapters/`,
+  and the Tachidesk folder into a directory of its own with one edition key, as
+  the owner will lay it out on the NAS (§2).
+- **Truth.** As PR 1 took it: names that give the volume, and printed contents
+  pages (`docs/notes.md:27774-27785`). The 5a design says where Tachidesk
+  chapters get theirs.
+- **What it scores**, each on its own line:
+  1. A chapter in its volume, against the same chapter in the neighbouring
+     volumes and in other series' volumes: the chapter-in-volume rule on C, with
+     §4's highest-C choice. PR 1's exploratory line (0.6102,
+     `docs/notes.md:28216-28219`) was set after the dev scores and informs this
+     rule only.
+  2. Chapters after the last held volume, against every volume: the false
+     anchors B would make.
+  3. One chapter from two scanlators or sources, a positive class PR 1 had none
+     of, against different chapters of one series, .5 extras and remade
+     one-shots included: the copy rule, number check and all. PR 1's highest
+     chapter-against-chapter negatives reached C 0.8667 on dev and V 1.0 held
+     out (`docs/notes.md:28135-28140`, `:28313-28319`). The same rule decides
+     when copies link two directories into one series (§4).
+  4. Chapters under 8 slots, extras and chapter ranges: reported; never
+     automatic unless a rule covers them.
+  5. The lookup both ways: a chapter's volume among its leaders, and a volume
+     that arrives after its chapters finding each of them by §3's re-check.
+  6. Approach B itself, with a bar of its own frozen with the others
+     (controller's call, builder check): for each held volume, how far its last
+     anchor lies from its last chapter, how many chapters B places by number,
+     and how many of those land where the truth puts them. The chapters between
+     two volumes' anchors, which §4 step 4 scores against both, are counted on
+     their own.
+  7. The parser over every name in the material: the number, extra mark, chapter
+     range and volume hint read from each, listed for the owner (§1).
+- **Outcome.** A rule that passes may apply automatically from 5e on. If the
+  chapter-in-volume rule fails, anchors stay suggestions and placement comes
+  back to the owner before 5e is planned. If the copy rule fails, chapters with
+  one number are all shown (controller's call 3) and copies link no series. If
+  line 6 fails, 5e places no chapter by number: a chapter the pages do not place
+  goes to the chapter entry, as under approach A, and the owner is told (§4).
+- **Delivers** the harness changes under
+  `crates/taiyaku-cli/src/match_experiment/`, the frozen bars in a new file
+  beside PR 1's `bars.json` and O340's `volume_test/bar.json`, the result in
+  `docs/notes.md`, and its rows in `docs/status.md`.
+
+## Delivery
+
+Five PRs in this order. 5b onward merges after the copies PR, which brings the
+spare record and the pick. Each leaves main working, and each is small enough
+for one session (project `CLAUDE.md`: one session per PR). The owner keeps
+`Manga/Chapters` out of the NAS library until 5e merges (new here).
+
+Moving Tachidesk is an owner step at deployment (owner, 2026-12-02): once
+taiyaku's Manga library is set up, the owner moves the folder into a directory
+of its own such as `Manga/Tachidesk`, points Tachidesk's download path there,
+and adds the directory to the Manga library with its key, kind and language
+(§2). Komga reads the same folders, so the move takes those chapters out of
+Komga, which the owner accepts: "that is ok to do once taiyaku's manga library
+is set up". The new directory stays out of the NAS library until 5e, as
+`Manga/Chapters` does, so the move waits for 5e too: made sooner, it would leave
+Tachidesk's chapters in neither Komga nor taiyaku (new here).
+
+1. **5a: measurement** (above). Needs nothing merged and can start now.
+2. **5b: chapters in the match pass** (§3): chapters take part, the server's C,
+   chapter pairs stored with their page ranges, copy pairs, the re-check on new
+   volumes. It applies nothing, so main reads as before; the pass's time and
+   resident memory on the test library are measured.
+3. **5c: the chapter entry** (§1, §2, §5, §6 short of its items between volumes,
+   §4's rule for matching off, and §9's report and the retirement of
+   `attach-chapters`): loose chapters become readable. Nothing is placed in a
+   volume by pages or numbers yet, so in a library with matching on every
+   chapter of a series goes to its entry, and a series with volumes shows
+   chapters its volumes also hold. That is the safe side of controller's call 3.
+   In a library with matching off, a `vN cM` chapter joins held volume N by its
+   name, never in place of the volume's file. Every extra and chapter range sits
+   in the entry at its number's place and every numberless chapter at its end,
+   and the series order lists the entry after the last volume (§6).
+4. **5d: reading** (§7, §8): reader state follows a chapter between works, and
+   Continue, including the next volume already in the library when a reader
+   finishes one (owner, 2026-12-02).
+5. **5e: placement** (§4, §6's items between volumes, and §9's chapter lines,
+   Split and hand placement): anchors, numbers if 5a's line 6 passed,
+   directories following and copies linking series, the entry losing what
+   volumes hold, extras and ranges the pages put in no volume listed after the
+   volume they follow, volumes counting as read.
+
+The controller suggested three build PRs: matching; placement with copies, the
+entry and Tachidesk's layout; then progress and Continue. Two things in the code
+change that. Placement with the entry is more than one PR's work. And placement
+moves single chapters between works, which needs §7 in place first, since
+nothing in the code moves the reader state of part of an edition
+(`fold.rs:1967-1979`, `:1715`). With the entry first and placement last, the
+owner can read Tachidesk's chapters on a scratch server from 5c on.
+
+## Checks that prove it
+
+- Each rule of §1 to §9 has a derive test on fixtures where right and wrong
+  differ, each watched failing with its defect applied by hand: an extra tucked
+  in by its number, copies across two numbers, the entry before volume 1 or as
+  the cover, a position left on the old work, chapters with taller pages shown
+  in place of a volume's file, a chapter range read as its first chapter or
+  placed by its number, an unplaced extra or range after the wrong volume or in
+  the entry when a held volume follows it, an extra's item as the cover, a
+  numberless chapter anywhere but the entry's end, two Tachidesk sources'
+  chapters in one volume split into two editions, a chapter between two volumes
+  sent to the one it scores lower against, a hand placement lost on a re-derive.
+- A derive run twice writes nothing the second time, and the rule-editor preview
+  shows placements without keeping them (PR 3 design `:280-281`).
+- For 5c and 5e, real material: a copy of the test library with 5a's Tachidesk
+  copy, served and scanned. A prediction written before the run says, per
+  series, which chapters go into which volume and how, which extras and ranges
+  stand between volumes, what the entry holds and which copy shows, and where
+  the 19 One Piece Cover Stories ranges land. Every difference is explained
+  before merge.
+- For 5d, in a browser: a position on a chapter survives its move into a volume
+  and a Split back, Continue shows a series again when its entry grows past a
+  finished reader, and finishing a volume puts the next volume already in the
+  library in Continue.
+- The usual gates, a whole-branch review and a mutation sweep for each PR.
+
+## Left to the builder
+
+- The storage shape for chapter pairs and placements, and the migrations,
+  numbered after PR 4's.
+- How the chapter entry and an extra's item are works and editions: their
+  addresses, their keys, and how the entry reads each number once across
+  directories.
+- The storage of §6's series order.
+- The bars and floors, which 5a sets.
+- UI wording: the entry's title, the panel's placement lines, the report's
+  counts.
+- The words that mark an extra, and the exact Tachidesk pattern, each checked
+  against the NAS listing.
+- Which side asks in §3's re-check, from 5a's figures.
+- How near its end a position counts as finished, and across which editions.
+- Where §4 step 4's placement-time score is computed, so that a derive still
+  gives one library for one set of inputs.
+- Whether hand placements and splits by number also ride in the library
+  document, as a hand chapter number does (`librarydoc.rs:12-14`).
+- Which name a series takes when copies link two directories whose names differ
+  and neither has an anchor.
+
+## Calls made in this document
+
+For the owner to check:
+
+1. §1: a name carrying a chapter range is never read as its first chapter nor
+   placed by its number; its pages may place it in a volume, and when they do
+   not it goes where an extra no volume takes goes, by its first number (§6;
+   controller's call, builder check, revised after the owner's 2026-12-02 ruling
+   on extras).
+2. §2: Tachidesk's layout is a seeded rule an admin can edit, and its
+   `thumbnails/` folder is not read.
+3. §2: the Tachidesk directory's suggested key `en-web`, kind `fan` and language
+   `en` (controller's call, not yet put to the owner).
+4. §4: chapter numbers are compared within one directory, and a Tachidesk title
+   folder is one directory, all its scanlator prefixes together (controller's
+   call, builder check).
+5. §4: a chapter with no anchor goes where its copy in another directory went.
+6. §4: a chapter numbered below the first anchor goes to the chapter entry,
+   volume 1 included (owner, 2026-12-03, after 5a's dev run).
+7. §4: a chapter between two adjacent held volumes is scored against both at
+   placement time and joins the higher; its volume hint breaks a tie, and the
+   earlier wins only when neither can be scored (controller's call, builder
+   check). Open for the owner before 5e (O765): a scored tie with no hint, which
+   5a's harness gave to the earlier volume, and a chapter scored against only
+   one of the two, which it sent by its hint, then to the earlier.
+8. §4: placement by number ships in 5e only if 5a's line 6 passes a bar of its
+   own; if it fails, a chapter the pages do not place goes to the entry
+   (controller's call, builder check).
+9. §4: with matching off, a `vN cM` chapter joins held volume N by its name, as
+   on main, and every other chapter goes to the entry, save an extra, range or
+   numberless chapter, which goes where §6 lists it (controller's call, builder
+   check).
+10. §4: a chapter held by hand keeps its series and is placed inside it.
+11. §4: a title with no chapter inside a held volume, in its own directory or in
+    one its copies link it to, is linked by a rule giving its folder a literal
+    series.
+12. §5: in the entry a chapter number is read once across directories.
+13. §6: neither the entry nor an extra's item stands as the series cover while a
+    volume can.
+14. §6: an extra with no chapter of its directory below it goes right before the
+    volume holding its nearest chapter above.
+15. §8: a series that comes back sorts by the later of when its next item
+    arrived and the reader's last read in the series.
+16. §9: every placement, by pages or by number, has Split (controller's call,
+    builder check), and a split chapter is never placed in that volume again, by
+    its number either.
+17. §9: an admin can put a chapter into a volume by hand, kept by the chapter's
+    digest and winning over pages and numbers (controller's call, builder
+    check).
+18. Delivery: five PRs in this order; `Manga/Chapters` stays out of the NAS
+    library until 5e, and the owner's move of Tachidesk into its own directory
+    waits for 5e too.
+
+## Conflicts with earlier rulings
+
+1. **Parent design §4, last bullet** (`:211-216`; the controller's reading of
+   ruling 3, approved with the parent design on 2026-11-16): "Content is what
+   says a chapter is in no volume", since "past the last volume" cannot be read
+   from numbers. Approach B (owner, 2026-12-02) lets a chapter's number place it
+   between two anchors the pages set. B came later and was chosen knowing this,
+   so it governs PR 5; the bullet should not be applied to it. B changes no
+   score or bar, so the rulings that names only break ties (2026-11-15) and
+   never boost a score (2026-11-16) stand: numbers act only where content left a
+   chapter unplaced, which the parent's own "when content has nothing"
+   (`:205-210`) allows.
+2. **Copies design §1** (`:84-88`; approved 2026-11-22, not merged): within one
+   series, volume and key, the entries with a chapter number together form one
+   copy of that volume. §1 here makes a chapter's volume number a hint only, so
+   from 5c a `Vol.N Ch.M` file no longer groups with volume N by its name in a
+   library with matching on. Where volume N is held and the pages agree, or
+   matching is off, the file joins volume N but is never the copy shown: that is
+   always the volume's own file (owner, 2026-12-02: "volumes will be had where
+   volumes are available"; §4). Under the volume file's key it is a spare, where
+   the copies design would rank a copy made of chapters against that file by
+   page height (`:122-130`). Where volume N is not held, the file goes to the
+   chapter entry instead of making volume N's work, as
+   `Kaguya-sama wo Kataritai - v01 c001.cbz` does today (R1 case b), and
+   derive's `Chaptered - v03 - c9` fixtures change (`derive/tests.rs:41-42`).
+   The copies PR should merge as designed; 5c then changes this behaviour, and a
+   series with no volume held shows one chapter entry (§6).
+
+Checked, with no conflict: scanner spec §7
+(`2026-08-14-library-scanner-design.md:282-291`) was already reversed by the
+parent (`:256-259`), and 5c renames the test that still carries its words. O340
+and the 2026-11-17 ruling gate automatic placement on 5a. O392 narrows for
+chapters by §3's re-check. O189 narrows when `attach-chapters` goes. O49 stays
+open; 5a's parser list shows any name it touches. No row, open or closed, rules
+on when `completed_at` is written or which works Continue lists; the closed
+Continue rows (O285, O288, O301, O303, O304, O417) settle its layout.
+
+## Open questions for the owner
+
+None left. The owner answered all three on 2026-12-02 at about 13:15Z, and
+"Rulings and calls" records the answers:
+
+- Tachidesk's edition key and directory: §2's last bullet, §4's "Into a volume",
+  §5, and the Delivery note on the move.
+- An extra or numberless chapter that no volume's pages take: §6, §4 step 5, and
+  §1's chapter range, whose call was revised to follow this answer.
+- Continue after finishing a volume whose next volume is already held: §8, goal
+  6 and 5d.
+

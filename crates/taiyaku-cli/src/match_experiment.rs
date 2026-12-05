@@ -55,6 +55,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use taiyaku_core::PageHash;
 
+mod chapter_test;
 mod features;
 mod held_out;
 mod lookup;

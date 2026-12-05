@@ -28780,6 +28780,589 @@ below the bar would not be among those matches. What PR 3 does with such
 a pair is not decided here, because PR 3's matching is designed after
 this result. O340 stays open: the owner has still to rule on pack cuts.
 
+## Content matching PR 5a: the chapters test (2026-12-02)
+
+The design is
+`docs/superpowers/specs/2026-12-02-content-matching-chapters-test-design.md`,
+under the PR 5 design
+`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
+and the plan
+`docs/superpowers/plans/2026-12-02-content-matching-chapters-test.md`.
+The harness is `taiyaku-cli`'s `#[cfg(test)]` module
+`match_experiment::chapter_test`, and its evidence is in
+`.superpowers/sdd/content-chapters-test-evidence/`, which git ignores.
+"§N" is a section of the PR 5 design.
+
+### Pre-registered before this measurement fingerprinted any held-out file
+
+This subsection was committed with the frozen bars,
+`crates/taiyaku-cli/src/match_experiment/chapter_test/bars.json`, before
+this measurement fingerprinted, scored or indexed any member of a
+held-out series. Nothing in it changes once the held-out run begins.
+
+**What is measured, and why.** PR 5 puts a loose chapter into a volume
+when its pages match (an anchor), fills the gaps between anchors by
+chapter number (approach B), and treats two chapters of one number whose
+pages match as copies, which can also join two folders into one series.
+No rule for chapters has passed a test yet: PR 1's chapter rule found no
+bar, and PR 1 set its chapter-in-volume line after reading the dev
+scores. This measurement sets each bar on series already scored, freezes
+it here, and tests it on the held-out series, whose earlier reads are
+disclosed below. It decides whether 5e may apply each of three things
+automatically: the chapter-in-volume rule, the copy rule, and approach
+B's placement by number. It also gives 5b the lookup's figures and 5c a
+list of every name as §1 reads it. The score is C, PR 1's containment
+score, with the side with fewer slots as A; V is reported beside it.
+
+**The material.** Dev has three parts. First, every manga member PR 1
+scored, from both of its splits, with PR 1's truth and the owner's
+verdicts, except Chainsaw Man's and Dandadan's volumes, which move to
+held out with their series. Second, the volumes O340 scored of
+Hunter × Hunter, Parasyte and Yu Yu Hakusho, which have no chapters.
+Third, Tachidesk's `MangaDex (EN)/Miss Kobayashi's Dragon Maid`: 58
+chapters, numbered 142 to 195. That folder cannot be held out, because
+PR 1 scored its series' fan chapters as dev, and it gives dev its only
+copies. The members PR 5a adds are `chapter_test/members.json`, drafted
+from directory names without opening an archive. Line 7 counts 2020 dev
+members and 1432 held out. The held-out series are the eleven below,
+with the chapter folders the design's table names. A pair is held out
+when either member is (`manifest::split_of`).
+
+| Series | Chapters | Volumes held | Inside a held volume | In no held volume | Unlabelled |
+| --- | --- | --- | --- | --- | --- |
+| Chainsaw Man | 57 | v01–v20; Digital Colored Comics v01–v11 | 11 | 46 | 0 |
+| Dandadan | 168 | v01–v17 | 45 | 99 | 24 |
+| RuriDragon | 156 | v01–v03; raw v01–v03, v05 | 96 | 45 | 15 |
+| Tongari Boushi no Atelier | 25 | v01–v14; raw v01–v13, v16 | 6 | 19 | 0 |
+| Sousou no Frieren | 186 | v01–v14 | 157 | 23 | 6 |
+| Spy × Family | 162 | v01–v15 | 19 | 43 | 100 |
+| Grand Blue Dreaming | 20 | v01–v21 | 0 | 15 | 5 |
+| Maoujou de Oyasumi | 56 | v01–v30 | 13 | 42 | 1 |
+| Ore dake Level Up na Ken | 200 | v01–v13; Side Stories v14–v15 | 0 | 0 | 200 |
+| Iruru wa Koi toka Wakarimasen! | 18 | none | 0 | 18 | 0 |
+| Kaguya-sama wo Kataritai | 206 | none | 0 | 206 | 0 |
+
+**Earlier reads, disclosed.**
+
+- Chainsaw Man's and Dandadan's volumes were PR 1 dev members: other
+  series' chapters were scored against them, never their own.
+- Tongari's and RuriDragon's volumes were O340's test series, scored on
+  V, with O340's disclosures: Tongari's early alignment work and
+  RuriDragon's raws repacked as zip ("Edition matching by content: the
+  volume-against-volume test (2026-11-18)", above).
+- For the truth, `truth_extract` decoded the first 12 pages of the
+  held-out volumes `truth::SHEET_VOLUMES` names into images, and their
+  contents pages were transcribed from those images and put to the owner
+  on the truth sheet. Nothing was fingerprinted or scored from them.
+- The credit survey of 2026-08-13 ("Fourteen fan editions, and the four
+  signals that did not survive them", above) aligned ten of the held-out
+  chapter files, the same files by name and size, against the v01 this
+  test holds for their series. Frieren's fan c001 to c007 were aligned
+  against VIZ Media's v01, and the survey records that alignment as
+  sound. Ore dake's Flame Scans c001 to c003 were aligned against Yen
+  Press's v01; that alignment was refused, with 0 whole pairings. People
+  viewed nine of those chapters' pages and judged them credit pages: a
+  staff banner, a patron list and a recruiting card in each chapter.
+  They also viewed three of the chapters' story panels, which the size
+  rule flagged at its 0.80 area threshold and which are not credit
+  pages. The survey names no Frieren page that a person viewed. The
+  survey set no bar or rule of this test, whose bars come from dev
+  alone. Both series stay counted in the held-out result.
+- Otherwise this measurement read a held-out file only by a directory
+  listing, for its name, and by the copy from the NAS into the test
+  library, which decodes nothing.
+
+The report gives Chainsaw Man, Dandadan, Tongari and RuriDragon on lines
+of their own, marked disclosed, and leaves them out of its "every series
+but the four disclosed" row; Frieren and Ore dake stay in that row. Four
+lines print a row for each series: line 1's chapters anchored right,
+line 2's chapters with a wrong pair at or above the bar, line 5's P2,
+and line 6's chapters placed by number that landed right. For each of
+those four, the result also gives the held-out figure without Frieren
+and Ore dake, over all series and over every series but the four
+disclosed, worked from the report's rows. The result says all of this
+again.
+
+**The truth.** Dev keeps PR 1's truth and verdicts; the Tachidesk
+Kobayashi folder takes its truth as a held-out folder does. A held-out
+chapter's truth comes from the printed contents pages of its series'
+held volumes, every range of which the owner confirmed on 2026-12-02: a
+whole number inside a range is in that volume, and one past the last
+held volume's range is after it. A name that gives a volume sets the
+truth where the contents page agrees or no page was transcribed, and a
+disagreement goes to the owner. A volume past the last held one puts the
+chapter after it, and a volume not held, with later ones held, puts it
+in no held volume. A whole chapter between the ranges of two held
+volumes, with the one volume between them not held, is in that volume
+and so in no held volume. A series with no volume held has every chapter
+in no held volume, whatever its names say. Fractional and zero chapters
+stay unlabelled. Ore dake's volumes print arc chapters while its files
+are web episodes, so no printed range gives a file's number, and its
+chapters take truth only from the owner's verdicts (the controller's
+ruling of 2026-12-02, which the owner confirmed). The table's last three
+columns are what `the_chapter_members_are_consistent` prints. A chapter
+inside a held volume is one of line 1's positives, and a chapter in no
+held volume is one of line 2's.
+
+**The pair families.** A pair is scored once, whatever families put it
+there (`chapter_test/pairs.rs`, `Family`).
+
+- Own volumes: each chapter, chapter range, numberless chapter or extra
+  against every volume, pack and omnibus of its own series, in every
+  edition, and against its 3 lookup leaders.
+- Every volume: each chapter the truth puts in no held volume, against
+  every volume, pack and omnibus in the material.
+- Same number: every two chapters that read one number and one extra
+  mark, of any series.
+- Same series: every two chapters of one series.
+
+A dev chapter against a held-out volume is a held-out pair. The dev
+run's lookup index held dev members only; the held-out run's holds every
+member.
+
+**Each line's bar and pass rule.** The gap is `rule::GAP`, 0.15. A
+rule's bar is the highest C among the dev negatives it covers, plus the
+gap; a bar above 1 means no bar fits, and the rule then fails. The
+harness computes each bar, and no code or test holds its value. A line
+passes only if it passes on both dev and held out. Lines 4, 5 and 7 are
+reported and have no bar.
+
+- Lines 1 and 2, the chapter-in-volume rule. It covers pairs whose A is
+  a chapter, chapter range, numberless chapter or extra of 8 slots or
+  more (`rule::MIN_CHAPTER_SLOTS`) and whose B is a volume, pack or
+  omnibus. With the chapter as B, C measures how much of the volume lies
+  in the chapter, so such a pair is outside the rule. The negatives are
+  `ChapterNotIn`, `OtherSeries` and `CoverStories`, after the owner's
+  dev verdicts. A chapter anchors in its highest-C member when that
+  score reaches the bar (§4). Line 1 fails on a chapter anchored outside
+  its volume, or whose top score a right member and a wrong one share; a
+  wrong pair at or above the bar that the chapter's own volume outscores
+  is reported, not failed. Line 2 fails on any pair at or above the bar
+  of a chapter the truth puts in no held volume. An anchor the truth
+  does not label goes to the owner, and "not inside" fails. The rule
+  passes when both lines pass, and is untested if held out has no
+  negative.
+- Line 3, the copy rule. It covers two chapters of 8 slots or more. The
+  number check passes two chapters that read one number and one extra
+  mark; a chapter range or a numberless chapter never passes it, and
+  `c089` and `c089_extra` differ. The bar is the highest C of any dev
+  pair that passes the number check and is not a copy, plus the gap. Two
+  folders are one series when copies at or above the bar cover at least
+  2 different numbers (`bars::LINK_NUMBERS`). The rule fails on a wrong
+  pair that passes the number check at or above the bar, or on a link
+  between two series' folders. An unlabelled pair at or above the bar
+  goes to the owner. The rule is untested if held out has no wrong pair
+  that passes the number check.
+- Line 4 lists each chapter under 8 slots, extra, range and numberless
+  chapter with its best pair with the chapter as A, whether that pair
+  reaches the chapter-in-volume bar, its truth, and where §4 step 5
+  sends it. A chapter under 8 slots is never automatic.
+- Line 5, the lookup. P2: of the chapters of 8 slots or more inside a
+  held volume, how many have such a volume among their 3 leaders, read
+  against PR 1's 90%. And for each held volume, where each chapter its
+  truth puts in it ranks among the volume's leaders, beside how many
+  chapter files it holds.
+- Line 6, approach B. The harness places each folder's chapters by §4
+  steps 1 to 6; a Tachidesk title folder counts as one folder. Anchors
+  use the frozen chapter-in-volume bar and step 2 the frozen copy rule,
+  and the anchors and step 4's scores read only pairs where the chapter
+  is A. In step 4 a volume's score is the chapter's best over that
+  volume's editions, and a chapter under 8 slots counts as unscored. A
+  chapter numbered below the first anchor goes to the chapter entry,
+  volume 1 included. One chapter placed by number (steps 3 and 4) in a
+  volume its truth puts it outside fails the line
+  (`bars::WRONG_PLACEMENTS`, 0). An unlabelled chapter placed by number
+  goes to the owner. The line is untested if held out places no chapter
+  by number, or if the chapter-in-volume rule has no bar.
+- Line 7, the parser: every member's name with §1's reading beside
+  main's `chapter_number` and `volume_number_marked`, differences
+  marked, committed as `chapter_test/names.tsv`.
+
+**The owner's rounds.** As in PR 1, a round holds at most 40 pairs,
+"can't tell" and no answer count as different, a labelled negative is
+relabelled only on "same drawings", and every relabel is counted.
+Labelled negatives at or above 0.5 are shown as well. A held-out pass
+that needs a relabel is reported as "passes after N relabels". Each
+verdict is committed to `chapter_test/verdicts.json` and the saved
+scores are judged again, while `held-out/report-first.txt` keeps what
+the held-out run said before the owner ruled on any held-out pair.
+
+**The control.** The dev run opened with it: the ten pairs of
+`chapter_test/control_pairs.json`, which PR 1 scored and which hold no
+member of a held-out series, were fingerprinted again in a cache of
+their own and compared with PR 1's rows. Any difference would have
+stopped the run. Its log reads `control: 10 of 10 pairs reproduced`, and
+then `held-out members printed: 0`.
+
+**The owner's dev rounds.** Round 1 put 8 pairs, all labelled negatives.
+The owner called two of them inside, and both were relabelled: Kaguya
+fan v4 c31 against the colour edition's v01-03, and Kobayashi fan v14
+c124 against raw v12-13s. The other six were called not inside. Round 2
+put 5 unlabelled pairs: Bocchi fan v1 c0 against v01, not inside;
+Go-Toubun fan c000 against v01, inside; Go-Toubun fan c068.5 against raw
+v03, not inside; Bisque Doll fan c015.1 against the Semi-Colored v02,
+inside; and Zelda raw ch01-15 against v01-05b, inside. A third round
+found no pair awaiting the owner. `verdicts.json` holds these 13
+verdicts.
+
+**How the chapter bar rests on those verdicts.** The bar stands on
+Go-Toubun fan c068.5 against raw v03, which was unlabelled until the
+owner called it not inside in round 2. Round 1's relabels decided
+whether there is a bar at all. Kobayashi fan v14 c124 against raw
+v12-13s scores C 0.928571, with the chapter as A and inside the rule.
+Had the owner called it not inside, it would have been the highest dev
+negative, the bar would have been above 1, and the rule would have had
+no bar. The Kaguya pair round 1 relabelled scores higher still, so the
+same holds for it.
+
+**Dev's result, from `dev/report.txt`.**
+
+- Lines 1 and 2: the bar is 0.9000, Go-Toubun fan c068.5 against raw v03
+  at C 0.75 plus the gap. Line 1 anchored 612 of its 890 positives
+  right, and 4 of 5 extras and ranges. Line 2 found a wrong pair at or
+  above the bar for 0 of its 222 chapters, and for 0 of 17 extras and
+  ranges. Dev passes after 2 relabels.
+- Line 3: the bar is 0.5667, Kaguya fan v5 c50.5 against Go-Toubun fan
+  c050.5 at C 0.416667 plus the gap. 21 of 21 copies reach it, and they
+  link one pair of folders: Kobayashi's fan chapters and Tachidesk's
+  Miss Kobayashi's Dragon Maid, one series. Dev passes.
+- Line 4 lists 31 chapters under 8 slots, 96 extras, 20 ranges and 0
+  numberless chapters.
+- Line 5: P2 is 838 of 884 (94.8%), which holds against 90%.
+- Line 6: 144 of 144 chapters placed by number landed right. Dev passes.
+- Line 7: main reads 60 of the 2020 dev names differently, and 25 of the
+  1432 held-out names; 0 dev chapters and 2 held-out chapters read no
+  number.
+
+**Changed after the dev result.** Before the change, line 6 failed on
+dev: 147 of 148 chapters placed by number landed right
+(`dev/report-before-volume-one-change.txt`). The one wrong placement was
+Bocchi fan v1 c0, which the rule "a chapter numbered below volume 1's
+first anchor goes into volume 1" (§4 step 3, a controller's call) put
+into v01, and which the owner called not inside in round 2. The owner
+dropped that rule after seeing this result, on 2026-12-03 at about
+08:41Z: a chapter numbered below volume 1's first anchor now goes to the
+chapter entry, as below any other volume's first anchor, and the PR 5
+design says so. The rule's other three dev placements were right, and
+those chapters now go to the entry too, so line 6 dev reads 144 of 144
+and passes. The rule was changed after the dev result was known. No
+held-out file had been fingerprinted or scored by this measurement.
+
+The controller ruled at the same time, and the same fix carried it out,
+that line 4 takes each chapter's best pair from the pairs with the
+chapter as A, as lines 1, 2 and 6 read, because line 4 compares that
+pair with the chapter-in-volume bar. Line 5 compares nothing with a bar,
+so it stays as the design defines it, on either side. No dev figure on
+lines 4 and 5 moved.
+
+**A known limit.** A chapter that is A against one volume and B against
+its neighbour, because it has more slots than the neighbour, anchors in
+the volume where it is A when that pair reaches the bar, even where its
+C against the neighbour is higher. Anchors read only the pairs the
+frozen bar covers. The held-out result may show this as a failure on
+line 1 or line 6, and reports it if it does.
+
+**What each result decides.** In the PR 5 design's words: "A rule that
+passes may apply automatically from 5e on. If the chapter-in-volume rule
+fails, anchors stay suggestions and placement comes back to the owner
+before 5e is planned. If the copy rule fails, chapters with one number
+are all shown (controller's call 3) and copies link no series. If line 6
+fails, 5e places no chapter by number: a chapter the pages do not place
+goes to the chapter entry, as under approach A, and the owner is told
+(§4)."
+
+**What will not be adjusted once the held-out run begins.** The bars,
+the gap, the link count and the wrong placements allowed, all in
+`bars.json`; the score; the members, the names and the truth; the pair
+families; and the code. A low score is reported, never adjusted, and no
+bar moves after a held-out score. No name or solver verdict rescues a
+pair; the copy rule's number check is part of the rule. No held-out
+series is dropped and no hard wrong pair is left out. PR 1's `bars.json`
+and `manifest.json`, and O340's `volume_test/bar.json` and
+`volume_test/members.json`, do not change. The held-out run scores once.
+It refuses to start unless one commit holds `bars.json` and the dev
+scores and verdicts derive it; and it refuses an uncommitted change, a
+commit since the freeze that touches a file under `crates/` other than
+`verdicts.json`, or `Cargo.toml` or `Cargo.lock`, a verdict on a
+held-out pair before it, a held-out split already scored, a fingerprint
+cache entry for any held-out member, and a held-out archive it cannot
+list. A member that cannot be read stops the run with no report, and the
+run cannot be repeated after that.
+
+### The result
+
+Written on 2026-12-05 from `held-out/report.txt`, judged again after the
+owner's held-out round, from `held-out/report-first.txt`, which the run
+wrote before that round, and from the logs, all in the evidence
+directory named above. The pre-registration above has not changed since
+the held-out run began.
+
+**The earlier reads, as disclosed.** As the pre-registration sets out
+above, Chainsaw Man's and Dandadan's volumes were PR 1 dev members,
+against which other series' chapters were scored, never their own, and
+Tongari's and RuriDragon's volumes were O340's test series, scored on V,
+with O340's disclosures: Tongari's early alignment work and RuriDragon's
+raws repacked as zip. These four are the series marked "(disclosed)"
+below, on rows of their own and left out of "every series but the four
+disclosed". Before the freeze, `truth_extract` decoded the first 12
+pages of the held-out volumes `truth::SHEET_VOLUMES` names into images
+for the truth sheet, and nothing was fingerprinted or scored from them.
+The credit survey of 2026-08-13 aligned ten of the held-out chapter
+files against their series' v01: Frieren's fan c001 to c007, an
+alignment it records as sound, and Ore dake's Flame Scans c001 to c003,
+refused with 0 whole pairings. People viewed nine of those chapters'
+pages, which they judged credit pages, and three of their story panels,
+and the survey names no Frieren page that a person viewed. Frieren and
+Ore dake stay counted, and the four lines that print a row per series
+are given without them below. Otherwise, before the freeze, this
+measurement read a held-out file only by a directory listing, for its
+name, and by the copy from the NAS.
+
+**The copy.** The fourteen directories the held-out series needed, 1,418
+files, were copied read-only from the NAS into the test library on
+2026-12-02, and each directory's listing matched the NAS's by path and
+size (`copy/check.txt`, `copy/counts.txt`). On the NAS every file had
+the same size, mtime and ctime after the copy as before, and no file
+arrived during it: each `copy/before-*.tsv` equals its
+`copy/after-*.tsv`, and `copy/added-during-copy.txt` is empty. In the
+test library, `library.db` and its `-wal` and `-shm` files did not
+change (`copy/library-before.txt`, `copy/library-after.txt`), and every
+path whose ctime changed lies in the fourteen destinations or is a
+directory above them (`copy/local-cnewer.txt`).
+
+**The control.** As pre-registered, the dev run opened with the control
+and logged `control: 10 of 10 pairs reproduced`, then
+`held-out members printed: 0` (`logs/score_chapter_dev.log`).
+
+**The order.** The commit that froze `bars.json` and holds the
+pre-registration was authored at 2026-12-04T15:04:37Z on the branch
+before its squash merge (`logs/freeze-commit.txt`). Four commits then
+corrected the pre-registration's wording and touched nothing else, the
+last authored at 2026-12-04T15:37:36Z on the branch before its squash
+merge. The held-out run's log is stamped 2026-12-04T15:50:25Z
+(`logs/score_chapter_held_out.log`). Its preflight found `bars.json` in
+one commit, committed at the freeze's time, listed 1432 held-out
+archives and logged `held-out cache hits: 0`. The one commit since the
+run that touches `crates/` holds the owner's held-out verdicts in
+`verdicts.json` alone, and no other commit since the freeze touches
+`crates/`.
+
+**The run.** It exited 0 (`logs/score_chapter_held_out.exit`), printed
+all 1432 held-out members and found none unreadable. `library.db` and
+its `-wal` and `-shm` files had the same size and access, modify and
+change times after the run as before (`logs/library-before-run.txt`,
+`logs/library-after-run.txt`), and `find -newer` and `find -cnewer` over
+the test library, against a file touched before the run started, listed
+nothing (`logs/isolation-newer.txt`, `logs/isolation-cnewer.txt`).
+
+**One dev member was fingerprinted again.** The run answered 2019 of the
+2020 dev members from the dev run's fingerprint cache, whose key is a
+member archive's SHA-256 (`cache::member_pages`). The one it
+fingerprinted again is `Volumes/Yu Yu Hakusho/Yu Yu Hakusho - v09.cbz`,
+an O340 dev volume. The run wrote one cache entry besides its held-out
+archives', between the entries of Tongari v14, the last held-out member
+before Yu Yu Hakusho in the run's order, and Grand Blue c065_extra, the
+first after it. That entry's 190 page prints equal those of the dev
+run's entry for v09, under another SHA-256. The file's bytes hash today
+to the dev run's key, its mtime (2026-05-01T08:49Z) and ctime
+(2026-11-19T00:25Z) are older than the dev run, and no path in the test
+library has an mtime or ctime after 2026-12-03T02:40Z, before the dev
+run began (`logs/task11-checks.txt`, 2026-12-05). So no dev file in the
+test library, which other sessions share, changed after 2026-12-03. The
+hash the run took of v09 in that one read differs from the file's, the
+kernel log holds no read error at that time, and why is not known. Its
+prints equal the dev run's, so no score that reads them differs.
+
+**The verdicts,** as `held-out/report.txt` states them:
+
+```
+verdict: the chapter-in-volume rule, lines 1 and 2: passes (dev passes after 2 relabels, held out passes)
+verdict: the copy rule, line 3: passes (dev passes, held out passes)
+verdict: approach B, line 6: fails (dev passes, held out fails)
+```
+
+`held-out/report-first.txt` gave the same three outcomes, with 32 pairs
+awaiting the owner on lines 1 and 2 and 4 on line 3. The owner
+relabelled no held-out pair, and a second round found no pair awaiting
+the owner (`logs/chapter_held_out_sheets-round2.log`).
+
+**The owner's held-out round.** Round 1 put those 36 pairs on one sheet.
+On 2026-12-05 the owner called pairs 1 to 6 and 8 to 12, each labelled
+as a pair of two series, not inside, and every other pair inside, with a
+note that most of the Spy × Family content seemed to be the same few
+images. Two sets were put to the owner again:
+
+- Pairs 13 to 16, Spy × Family c112.1, c112.2, c123.1 and c123.2 against
+  the Mangakakalot copies of those numbers, asked "Same book, the same
+  drawings?". The sheet showed them labelled `ChapterNotIn`, since its
+  writer prints a pair's label by names whichever rule asks (`run.rs`;
+  O769), while line 3 held them `Unlabelled`, as two chapters of one
+  fractional number in one series (`pairs::copy_class`). The owner
+  answered "inside" and, asked again, "same". A "same" on an unlabelled
+  pair makes a positive and is no relabel, since a relabel is a negative
+  made positive (`judge.rs`'s `Tally::count`), so the four added four
+  copies at or above the bar and no relabel.
+
+- Pairs 17 to 34 are 18 archives in Tachidesk's Mangakakalot
+  `Spy X Family`: Chapter 1.4, 1.6, 1.8, 2.3, 2.5, 2.7, 2.9, 3.1, 3.4,
+  3.5, 3.8, 3.9, 4.2, 4.3, 4.6, 4.7, 5.1 and 17.1. Each holds one of
+  v04's two extras, lining up with v04's pages 162 to 169 or 172 to 180
+  (`held-out/to-judge-1.json`). Shown this, the owner kept "inside"
+  (`verdicts.json`). The 18 are 18 of the 21 positives line 1 gained in
+  the round, all anchored right, 18 of the 20 extras and ranges it
+  anchors right, and the 18 chapter files line 5 lists in v04. They
+  repeat two extras' pages; they are not 18 extras (O768).
+
+**Lines 1 and 2.** The bar is 0.9000. Line 1 anchored 181 of its 368
+held-out positives right, against 160 of 347 before the round, and all
+20 of its extras and ranges. It had no failure, and it reported no wrong
+pair that the chapter's own volume outscores. Line 2 found a wrong pair
+at or above the bar for none of its held-out chapters, nor for any of
+the 222 dev chapters scored against held-out volumes. By series:
+
+| Series | Line 1: anchored right | Line 2: a wrong pair at or above the bar |
+| --- | --- | --- |
+| Chainsaw Man (disclosed) | 8 of 11 | 0 of 46 |
+| Dandadan (disclosed) | 25 of 46 | 0 of 99 |
+| Tongari Boushi no Atelier (disclosed) | 6 of 6 | 0 of 19 |
+| RuriDragon (disclosed) | 91 of 96 | 0 of 45 |
+| Sousou no Frieren | 16 of 157 | 0 of 23 |
+| Grand Blue Dreaming | none | 0 of 15 |
+| Kaguya-sama wo Kataritai | none | 0 of 2 |
+| Iruru wa Koi toka Wakarimasen! | none | 0 of 17 |
+| Maoujou de Oyasumi | 0 of 13 | 0 of 42 |
+| Spy × Family | 35 of 39 | 0 of 41 |
+| Every series but the four disclosed | 51 of 209 | 0 of 140 |
+| All held out | 181 of 368 | 0 of 349 |
+
+Ore dake has no row: its chapters take truth only from the owner's
+verdicts, and no pair of them was put to the owner.
+
+**Line 3.** The bar is 0.5667. 163 of 201 held-out copies reach it,
+against 159 of 197 before the round, and no wrong pair does. The copies
+link three pairs of folders, each within one series:
+`Chapters/Sousou no Frieren` with
+`Chapters/Sousou no Frieren - Fan Translated` and with Tachidesk's
+Mangakakalot `Sousou No Frieren`, and `Chapters/Spy × Family` with
+Tachidesk's Mangakakalot `Spy X Family`. Below the bar, Frieren fan c118
+to c140 score C 0 against their Mangakakalot copies, all but c131, and
+so do the official `Chapters/Sousou no Frieren` c138, c139 and c140
+against theirs, and RuriDragon's MangaPlus, Official and VIZ copies of
+one chapter wherever the report lists them (O767).
+
+**Two Frieren pairs, looked at.** After the result, on 2026-12-05, the
+controller set the pages of two Frieren pairs side by side
+(`look/frieren-fan-c029-vs-viz-v04-p0-53.png`,
+`look/frieren-fan-c120-vs-mangakakalot-c120.png`), and `file` read every
+page of the four archives (`logs/task11-look.txt`). By eye, fan c029 and
+"Chapter 29: Ideal Adult" in VIZ Media's v04 are the same drawings with
+different English lettering; the fan chapter's 18 pages are 1114x1600,
+and 188 of the volume's 189 pages are 1500x2250, a different proportion.
+By eye, Tachidesk's Mangakakalot `Chapter 120.cbz` holds the art of fan
+c120 cut into WebP strips: 57 of its 59 images come in 19 runs of three,
+1500, 1500 and 200 pixels high and 2227 or 2228 wide, which together
+have the proportion of the fan chapter's 19 JPEG pages of 1200x1724. Why
+the prints miss pages lettered or cut like these is not established, and
+RuriDragon's copies have not been looked at (O767). The PR 5 design
+holds the server's C equal to the CLI's (§3), so 5b would score pairs
+like these as this test did.
+
+**Line 4,** as reported: held out lists 256 chapters under 8 slots, 162
+extras, 0 ranges and 2 numberless chapters, each with its best pair, its
+truth and where step 5 sends it.
+
+**Line 5.** P2 is 124 of 347 on held out (35.7%), which fails against PR
+1's 90%, where dev's 838 of 884 holds. By series: Chainsaw Man 11 of 11,
+Dandadan 32 of 45, Tongari Boushi no Atelier 6 of 6 and RuriDragon 26 of
+96, all disclosed; Sousou no Frieren 27 of 157, Maoujou de Oyasumi 4 of
+13 and Spy × Family 18 of 19; every series but the four disclosed, 49 of
+189. 35 held-out volumes hold a chapter file and 143 hold none, and the
+report ranks each volume's chapters among its leaders (O766).
+
+**Line 6.** 51 of 54 held-out chapters placed by number landed right,
+which fails at 0 wrong placements: Chainsaw Man 3 of 3, Dandadan 10 of
+10 and RuriDragon 5 of 5, all disclosed, and Tongari Boushi no Atelier
+none; Sousou no Frieren 29 of 32 and Spy × Family 4 of 4; every series
+but the four disclosed, 33 of 36. By volume, where a chapter was placed
+by number:
+
+| Folder | Volume | Placed by number | Right |
+| --- | --- | --- | --- |
+| `Chapters/Sousou no Frieren - Fan Translated` | v01 | 1 | 1 |
+| | v02 | 7 | 7 |
+| | v03 | 11 | 8 |
+| | v04 | 6 | 6 |
+| | v05 | 4 | 4 |
+| | v08 | 3 | 3 |
+| Tachidesk's Comix `RuriDragon` | v03 | 1 | 1 |
+| | v05 | 4 | 4 |
+| Tachidesk's Mangakakalot `Chainsaw Man` | v20 | 3 | 3 |
+| Tachidesk's Mangakakalot `Dandadan` | v13 | 1 | 1 |
+| | v14 | 2 | 2 |
+| | v15 | 2 | 2 |
+| | v17 | 5 | 5 |
+| Tachidesk's Mangakakalot `Spy X Family` | v15 | 4 | 4 |
+
+The three wrong are Frieren fan c029, c032 and c035, each placed in v03
+at C 0.000000. The fan folder's last anchor in v03 is c020 and its first
+in v04 is c036, and step 4 placed every chapter between them: c021 to
+c027, c029, c032 and c035 in v03, and c028, c030, c031, c033 and c034 in
+v04. The truth ends v03 at chapter 27, so the three are v04's. Each
+scores C 0 against both volumes (`held-out/scores.tsv`), and a fan file
+names no volume, so step 4 took the earlier volume (`place.rs`). Taking
+the earlier volume at a tie with no hint is a pre-flight ruling of the
+controller's on 2026-12-02, which read §4 as silent there and was never
+put to the owner; the PR 5 design's §4 step 4 and the plan give the
+earlier volume only when neither volume can be scored. Read after the
+result from the run's scores, with nothing scored again: held out, step
+4 placed 18 chapters, the 15 above, fan c037 in v04, and Tachidesk's
+Mangakakalot `Dandadan` c112 and c120 in v14 (`held-out/report.txt`).
+The 13 whose two volumes scored differently all landed right. The other
+5, fan c023, c029, c032, c035 and c037, scored C 0 against both with no
+hint and went to the earlier volume: c023 and c037 right, and the three
+wrong. The verdict stands, and which tie rule 5e takes is the owner's to
+decide (O765). No line-6 pair awaited the owner, so the owner has made
+no ruling on the three. Of the 102 held-out extras and ranges of 8 slots
+or more, 20 went into a volume, and step 5 put 62 in an item beside one
+and 20 in the chapter entry.
+
+**Line 7.** Main reads 25 of the 1432 held-out names differently, and 2
+held-out chapters read no number, against 60 of 2020 dev names and 0 dev
+chapters.
+
+**Without Frieren and Ore dake.** Both stay counted, as the owner ruled
+before the run, and the pre-registration promised these figures beside
+them. Ore dake has no row on lines 1, 2, 5 or 6, so each figure is a
+report row less Frieren's row on the same line. Over all held out, line
+1 reads 165 of 211 (181 of 368 less 16 of 157), line 2 0 of 326 (0 of
+349 less 0 of 23), P2 97 of 190 (124 of 347 less 27 of 157), which still
+fails against 90%, and line 6 22 of 22 (51 of 54 less 29 of 32), which
+would pass. Over every series but the four disclosed, line 1 reads 35 of
+52, line 2 0 of 117, P2 22 of 32, which still fails, and line 6 4 of 4.
+
+**Why dev's line 1 counts 890 positives and its P2 884.** P2 reads the
+members' truth alone (`judge.rs`'s line 5), while line 1 also counts a
+chapter that an owner's verdict, PR 1's or this test's, put in a volume;
+the six such dev chapters are Go-Toubun fan c000, Kobayashi fan v15
+c141.5 and c141.6, Bisque Doll fan c015.1 and c090.5, and Zelda raw
+ch01-15, none of which the truth puts in a volume
+(`logs/task11-checks.txt`).
+
+**The known limit.** No held-out chapter has more slots than a volume of
+its own series, so none is B against its own volumes
+(`held-out/scores.tsv`, `logs/task11-checks.txt`), and the mixed-side
+anchoring named above had no case to show: line 1 has no failure, and
+the three line-6 failures have the chapter as A against both volumes.
+
+**What the result decides.** In the PR 5 design's words, "A rule that
+passes may apply automatically from 5e on": the chapter-in-volume rule
+and the copy rule both may, at their frozen bars. Line 6 failed, so "5e
+places no chapter by number: a chapter the pages do not place goes to
+the chapter entry, as under approach A, and the owner is told (§4)." The
+three failures came from step 4's tie rule, which is open for the owner
+before 5e (line 6 above; O765). The owner decides what 5b to 5e do with
+these figures; the rows the result leaves are O765 to O769.
+
 ## O303 to O308: the fade, the glide, the phone layout by height and the place across the swap (2026-11-16)
 
 The spec is `docs/superpowers/specs/2026-11-16-resize-polish-design.md`
