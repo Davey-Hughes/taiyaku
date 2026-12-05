@@ -1,7 +1,16 @@
 import { act } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { Account } from '../src/Account'
+import { getJson, OPENING_SAVE_WAIT_MS } from '../src/api'
+import { Gate } from '../src/Gate'
+import { useGate } from '../src/gate'
 import type { Note } from '../src/notes'
-import { type BookNotes, useBookNotes } from '../src/useBookNotes'
+import {
+  type BookNotes,
+  forgetNotesWrites,
+  NOTES_ANSWER_MS,
+  useBookNotes,
+} from '../src/useBookNotes'
 import { deferred, land } from './support/async'
 import { mount, rerender } from './support/mount'
 
@@ -61,10 +70,21 @@ function probe(work: string) {
   return {
     last: () => last as BookNotes,
     switchTo: (to: string) => rerender(<Probe work={to} />),
+    /** Close this work's reader and open `to`'s, as `Routes.tsx`'s key does. */
+    reopenAt: (to: string) => rerender(<Probe key={to} work={to} />),
   }
 }
 
+/**
+ * Answers held and never released. The hook's writes for a work queue behind
+ * one another across mounts, so one left held would hold every later test's
+ * read of the same work.
+ */
+const stillHeld: (() => void)[] = []
+
 afterEach(() => {
+  forgetNotesWrites()
+  for (const release of stillHeld.splice(0)) release()
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })
@@ -90,6 +110,17 @@ describe('useBookNotes', () => {
     expect(hook.last().notes.map((n) => n.body)).toEqual(['of b'])
   })
 
+  it('is not ready for a work switched to until its own notes are read', async () => {
+    const server = notesServer()
+    const hook = probe('a')
+    await server.read('a', [note('of a')])
+    expect(hook.last().ready).toBe(true)
+    hook.switchTo('b')
+    expect(hook.last().ready).toBe(false)
+    await server.read('b', [note('of b')])
+    expect(hook.last().ready).toBe(true)
+  })
+
   it('says nothing of a read that failed for a work switched away from', async () => {
     const server = notesServer()
     const hook = probe('a')
@@ -100,66 +131,152 @@ describe('useBookNotes', () => {
 })
 
 /**
- * A conditional server for one work, as `notesWrite.test.ts`'s `server` is:
- * a PUT lands only against the tag in force, so a write meets another
+ * `until`, or the request's abort, which rejects as `fetch` does: with the
+ * signal's reason, or with `why` where an engine gives its own error.
+ */
+function unless<T>(
+  until: Promise<T>,
+  signal?: AbortSignal | null,
+  why?: unknown,
+) {
+  return new Promise<T>((resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(why ?? signal.reason))
+    void until.then(resolve)
+  })
+}
+
+/** A request that never answers unless it is given up. */
+const unanswered = (signal?: AbortSignal | null, why?: unknown) =>
+  unless(new Promise<Response>(() => undefined), signal, why)
+
+/**
+ * A conditional server, as `notesWrite.test.ts`'s `server` is: a PUT lands
+ * only against the tag in force for its work, so a write meets another
  * device's as the reader's does, with a 412 and a re-read.
  *
- * `elsewhere` is the other device's write. `hold` makes the next PUT that
- * would land hold its answer until the test releases it, so a change can be
- * made while the merged write is out; the write itself lands at once, as a
- * server's does before its answer reaches a slow client.
+ * `w` holds `notes`; `others` names any other work's. `elsewhere` is the other
+ * device's write. `hold` makes the next PUT that would land hold its answer
+ * until the test releases it, so a change can be made while the write is
+ * out; the write itself lands at once, as a server's does before its answer
+ * reaches a slow client.
  */
 function conditional(
   notes: Note[],
   // A write's answer is read back, as the server's is, so it can differ.
   readBack: (notes: Note[]) => Note[] = (stored) => stored,
+  others: Record<string, Note[]> = {},
 ) {
-  let doc = { work: 'w', notes }
-  let tag = '"1"'
+  const works = new Map<string, { notes: Note[]; tag: string }>(
+    [['w', notes] as const, ...Object.entries(others)].map(([work, n]) => [
+      work,
+      { notes: n, tag: '"1"' },
+    ]),
+  )
+  const of = (work: string) => {
+    const held = works.get(work)
+    if (!held) throw new Error(`no notes for ${work}`)
+    return held
+  }
   let minted = 0
-  const puts: { etag: string; notes: Note[] }[] = []
+  const puts: { work: string; etag: string; notes: Note[] }[] = []
+  const gets: string[] = []
   const held: ReturnType<typeof deferred<void>>[] = []
-  const answer = (ifMatch: string, body: { work: string; notes: Note[] }) => {
-    if (ifMatch !== tag) {
+  // How the next PUT goes wrong, if it does.
+  let wrong: 'fails' | 'untagged' | 'lost' | 'unreadable' | undefined
+  // How many PUTs had been sent when the session was ended, if it was.
+  let endedAfter: number | undefined
+  const read = (work: string) => ({
+    work,
+    notes: readBack(of(work).notes),
+  })
+  const answer = (work: string, ifMatch: string, body: { notes: Note[] }) => {
+    const stored = of(work)
+    if (ifMatch !== stored.tag) {
       return new Response('these notes have changed since you read them', {
         status: 412,
       })
     }
-    doc = body
-    tag = `"mine-${++minted}"`
-    return Response.json(read(), { headers: { etag: tag } })
+    stored.notes = body.notes
+    stored.tag = `"mine-${++minted}"`
+    return Response.json(read(work), { headers: { etag: stored.tag } })
   }
-  const read = () => ({ ...doc, notes: readBack(doc.notes) })
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (_url: string, init?: RequestInit) => {
+    vi.fn(async (url: string, init?: RequestInit) => {
+      // The account panel's own reads, and its Sign out.
+      if (!url.startsWith('/api/works/')) {
+        if (init?.method === 'DELETE') {
+          endedAfter = puts.length
+          return new Response(null, { status: 204 })
+        }
+        return url === '/api/keys' || url === '/api/sessions'
+          ? Response.json([])
+          : new Response(null, { status: 404 })
+      }
+      const work = decodeURIComponent(url.split('/')[3] ?? '')
       if (init?.method !== 'PUT') {
-        return Response.json(read(), { headers: { etag: tag } })
+        gets.push(work)
+        return Response.json(read(work), { headers: { etag: of(work).tag } })
       }
       const ifMatch = (init.headers as Record<string, string>)['if-match']
       const body = JSON.parse(String(init.body))
-      puts.push({ etag: ifMatch, notes: body.notes })
-      const wait = ifMatch === tag ? held.shift() : undefined
-      const landed = answer(ifMatch, body)
-      if (wait) await wait.promise
+      puts.push({ work, etag: ifMatch, notes: body.notes })
+      const lands = ifMatch === of(work).tag
+      const going = lands ? wrong : undefined
+      if (lands) wrong = undefined
+      if (going === 'fails') return new Response('no', { status: 500 })
+      if (going === 'lost') {
+        return unanswered(
+          init.signal,
+          new DOMException('The operation was aborted.', 'AbortError'),
+        )
+      }
+      if (going === 'untagged') {
+        answer(work, ifMatch, body)
+        return Response.json(read(work))
+      }
+      if (going === 'unreadable') {
+        answer(work, ifMatch, body)
+        return Response.json(null, { headers: { etag: of(work).tag } })
+      }
+      const wait = ifMatch === of(work).tag ? held.shift() : undefined
+      const landed = answer(work, ifMatch, body)
+      if (wait) await unless(wait.promise, init.signal)
       return landed
     }),
   )
   return {
     puts,
+    get endedAfter() {
+      return endedAfter
+    },
+    /** How many reads `work`'s notes have had. */
+    gets: (work: string) => gets.filter((w) => w === work).length,
     get etag() {
-      return tag
+      return of('w').tag
     },
     get notes() {
-      return doc.notes
+      return of('w').notes
+    },
+    etagOf: (work: string) => of(work).tag,
+    notesOf: (work: string) => of(work).notes,
+    /**
+     * The next PUT that would land is refused with a 500, lands with no
+     * `ETag`, never reaches the server and goes unanswered, or lands and
+     * answers no document.
+     */
+    goWrong(how: 'fails' | 'untagged' | 'lost' | 'unreadable') {
+      wrong = how
     },
     elsewhere(next: Note[]) {
-      doc = { work: 'w', notes: next }
-      tag = `"elsewhere-${++minted}"`
+      const stored = of('w')
+      stored.notes = next
+      stored.tag = `"elsewhere-${++minted}"`
     },
     hold() {
       const gate = deferred<void>()
       held.push(gate)
+      stillHeld.push(() => gate.resolve())
       const release = async () => {
         gate.resolve()
         await land()
@@ -191,6 +308,84 @@ describe('useBookNotes, writes that land', () => {
     act(() => hook.last().change([...hook.last().notes, note('B')]))
     await waitOut()
     expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"mine-1"'])
+    expect(ids(server.notes)).toEqual(['kept', 'A', 'B'])
+    expect(hook.last().notice).toBeUndefined()
+  })
+
+  it('holds a change made while a write is out until that write answers, and sends it against the tag it landed with (O657)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    const release = server.hold()
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    await waitOut()
+    expect(server.puts).toHaveLength(1)
+    await release()
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"mine-1"'])
+    expect(ids(server.puts[1].notes)).toEqual(['kept', 'A', 'B'])
+    expect(ids(server.notes)).toEqual(['kept', 'A', 'B'])
+    expect(hook.last().notice).toBeUndefined()
+    act(() => hook.last().change([...hook.last().notes, note('C')]))
+    await waitOut()
+    expect(server.puts.map((p) => p.etag)).toEqual([
+      '"1"',
+      '"mine-1"',
+      '"mine-2"',
+    ])
+    expect(ids(server.notes)).toEqual(['kept', 'A', 'B', 'C'])
+    expect(hook.last().notice).toBeUndefined()
+  })
+
+  it('holds a third change while the second write is out, and sends it against the tag that write landed with (O657)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    const first = server.hold()
+    const second = server.hold()
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    await waitOut()
+    await first()
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"mine-1"'])
+    act(() => hook.last().change([...hook.last().notes, note('C')]))
+    await waitOut()
+    expect(server.puts).toHaveLength(2)
+    await second()
+    expect(server.puts.map((p) => p.etag)).toEqual([
+      '"1"',
+      '"mine-1"',
+      '"mine-2"',
+    ])
+    expect(ids(server.notes)).toEqual(['kept', 'A', 'B', 'C'])
+    expect(hook.last().notice).toBeUndefined()
+  })
+
+  it('sends the changes made while a write is out as one write, of the notes they end at (O657)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    const release = server.hold()
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('C')]))
+    await waitOut()
+    act(() => hook.last().undo())
+    await waitOut()
+    expect(ids(hook.last().notes)).toEqual(['kept', 'A', 'B'])
+    expect(server.puts).toHaveLength(1)
+    await release()
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"mine-1"'])
+    expect(ids(server.puts[1].notes)).toEqual(['kept', 'A', 'B'])
+    await waitOut(750)
+    expect(server.puts).toHaveLength(2)
     expect(ids(server.notes)).toEqual(['kept', 'A', 'B'])
     expect(hook.last().notice).toBeUndefined()
   })
@@ -278,27 +473,64 @@ describe('useBookNotes, a change made while a merged write is out (O293)', () =>
     expect(ids(server.puts[2].notes)).toEqual(['kept', 'other', 'A'])
   })
 
-  it('writes nothing after the book is closed with a merged write out, over the other device’s notes', async () => {
-    const { server, hook, release } = await mergedWriteOut()
-    act(() => hook.last().change([...hook.last().notes, note('B')]))
-    // Closing the book sends B at once, against the tag read first; it meets
-    // the held write's notes, re-reads and lands its own merge, whose answer
-    // is held too. The first answer then comes back before the second.
-    const releaseSecond = server.hold()
-    rerender(null)
+  it('holds a deletion whose write falls due while a merged write is out until the merge answers, and keeps the note deleted (O657)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept'), note('X')])
+    const hook = probe('w')
     await land()
+    server.elsewhere([note('kept'), note('X'), note('other')])
+    act(() => hook.last().change([note('kept'), note('X'), note('A')]))
+    const release = server.hold()
+    await waitOut()
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"elsewhere-1"'])
+    act(() => hook.last().change(hook.last().notes.filter((n) => n.id !== 'X')))
+    await waitOut()
+    // The 412, the re-read and the merge are one write: the deletion's
+    // waits for the merge's answer.
+    expect(server.puts).toHaveLength(2)
+    await release()
     expect(server.puts.map((p) => p.etag)).toEqual([
       '"1"',
       '"elsewhere-1"',
-      '"1"',
       '"mine-2"',
     ])
+    expect(ids(server.puts[2].notes)).toEqual(['kept', 'other', 'A'])
+    expect(ids(server.notes)).toEqual(['kept', 'other', 'A'])
+    expect(ids(hook.last().notes)).toEqual(['kept', 'other', 'A'])
+    // The other device did write, and the deletion's write landing after
+    // the merge does not take that down.
+    expect(hook.last().notice).toContain('kept on top')
+    await waitOut(750)
+    expect(server.puts).toHaveLength(3)
+  })
+
+  it('sends a change still in its 700 ms once the book closes, after the merged write out answers, against that write’s tag (O657)', async () => {
+    const { server, hook, release } = await mergedWriteOut()
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    rerender(null)
+    await land()
+    expect(server.puts).toHaveLength(2)
+    // No time passes: closing made the change due, and it goes as the
+    // merged write answers.
     await release()
-    await releaseSecond()
+    expect(server.puts.map((p) => p.etag)).toEqual([
+      '"1"',
+      '"elsewhere-1"',
+      '"mine-2"',
+    ])
+    expect(ids(server.puts[2].notes)).toEqual(['kept', 'other', 'A', 'B'])
     expect(ids(server.notes)).toEqual(['kept', 'other', 'A', 'B'])
     await waitOut(750)
-    expect(ids(server.notes)).toEqual(['kept', 'other', 'A', 'B'])
-    expect(server.puts).toHaveLength(4)
+    expect(server.puts).toHaveLength(3)
+  })
+
+  it('sends nothing more once the book closes with a merged write out and no change waiting', async () => {
+    const { server, release } = await mergedWriteOut()
+    rerender(null)
+    await release()
+    await waitOut(750)
+    expect(server.puts).toHaveLength(2)
+    expect(ids(server.notes)).toEqual(['kept', 'other', 'A'])
   })
 
   it('writes nothing more after a merged write when nothing changed while it was out', async () => {
@@ -374,5 +606,521 @@ describe('useBookNotes, a merged answer taken in and not yet drawn (O658)', () =
     expect(server.puts[2].etag).toBe('"mine-2"')
     expect(ids(server.puts[2].notes)).toEqual(['kept', 'other'])
     expect(ids(server.notes)).toEqual(['kept', 'other'])
+  })
+})
+
+describe('useBookNotes, a write out for a work left (O657)', () => {
+  it('keeps a merged write out for one work, and the change it leaves waiting, from the work switched to', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')], undefined, { b: [note('b0')] })
+    const hook = probe('w')
+    await land()
+    server.elsewhere([note('kept'), note('other')])
+    act(() => hook.last().change([note('kept'), note('A')]))
+    const release = server.hold()
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('A2')]))
+    hook.switchTo('b')
+    await land()
+    expect(ids(hook.last().notes)).toEqual(['b0'])
+    act(() => hook.last().change([...hook.last().notes, note('B1')]))
+    await waitOut()
+    const of = (work: string) => server.puts.filter((p) => p.work === work)
+    expect(of('b').map((p) => p.etag)).toEqual(['"1"'])
+    const bTag = server.etagOf('b')
+    await release()
+    // The work left goes on: its change waiting goes once its merge answers,
+    // against the merge's tag.
+    expect(of('w').map((p) => p.etag)).toEqual([
+      '"1"',
+      '"elsewhere-1"',
+      '"mine-2"',
+    ])
+    expect(ids(server.notesOf('w'))).toEqual(['kept', 'other', 'A', 'A2'])
+    // And none of it reaches the work drawn.
+    expect(ids(hook.last().notes)).toEqual(['b0', 'B1'])
+    expect(hook.last().notice).toBeUndefined()
+    act(() => hook.last().change([...hook.last().notes, note('B2')]))
+    await waitOut()
+    expect(of('b').map((p) => p.etag)).toEqual(['"1"', bTag])
+    expect(ids(server.notesOf('b'))).toEqual(['b0', 'B1', 'B2'])
+    expect(hook.last().notice).toBeUndefined()
+  })
+
+  it('reads a work opened again only once the closed reader’s writes for it have answered', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')], undefined, { b: [note('b0')] })
+    const hook = probe('w')
+    await land()
+    expect(server.gets('w')).toBe(1)
+    const release = server.hold()
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('A2')]))
+    hook.reopenAt('b')
+    await land()
+    expect(ids(hook.last().notes)).toEqual(['b0'])
+    hook.reopenAt('w')
+    await land()
+    // Its write is held, and the change the close made due waits behind it:
+    // no read yet, and so nothing to edit.
+    expect(server.gets('w')).toBe(1)
+    expect(hook.last().ready).toBe(false)
+    await release()
+    await land()
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"mine-1"'])
+    expect(server.gets('w')).toBe(2)
+    expect(hook.last().ready).toBe(true)
+    expect(ids(hook.last().notes)).toEqual(['kept', 'A', 'A2'])
+    act(() => hook.last().change([...hook.last().notes, note('C')]))
+    await waitOut()
+    expect(server.puts.map((p) => p.etag)).toEqual([
+      '"1"',
+      '"mine-1"',
+      '"mine-2"',
+    ])
+    expect(ids(server.notes)).toEqual(['kept', 'A', 'A2', 'C'])
+    expect(hook.last().notice).toBeUndefined()
+  })
+
+  it('ends a failed write’s turn without trying it again, and sends the next change against the tag in force', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    server.goWrong('fails')
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    expect(hook.last().notice).toContain('500')
+    await waitOut(2100)
+    expect(server.puts).toHaveLength(1)
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    await waitOut()
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"1"'])
+    expect(ids(server.notes)).toEqual(['kept', 'A', 'B'])
+    expect(hook.last().notice).toBeUndefined()
+  })
+
+  it('ends the turn of a write that throws where nothing foresaw it, and sends the next change', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const logged = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined)
+    onTestFinished(() => logged.mockRestore())
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    server.elsewhere([note('kept'), note('other')])
+    server.goWrong('unreadable')
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    // The merge landed and answered no document, which its arm cannot read.
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"elsewhere-1"'])
+    expect(logged).toHaveBeenCalledWith(expect.any(TypeError))
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    await waitOut()
+    expect(server.puts.map((p) => p.etag)).toEqual([
+      '"1"',
+      '"elsewhere-1"',
+      '"1"',
+      '"mine-2"',
+    ])
+    expect(ids(server.notes)).toEqual(['kept', 'other', 'A', 'B'])
+  })
+
+  it('refuses a change once a write came back with no tag, and holds no later read behind the refusal', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')], undefined, { b: [note('b0')] })
+    const hook = probe('w')
+    await land()
+    server.goWrong('untagged')
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    await waitOut()
+    expect(server.puts).toHaveLength(1)
+    expect(hook.last().notice).toContain('not being saved')
+    hook.reopenAt('b')
+    await land()
+    hook.reopenAt('w')
+    await land()
+    expect(server.gets('w')).toBe(2)
+    expect(hook.last().ready).toBe(true)
+    expect(ids(hook.last().notes)).toEqual(['kept', 'A'])
+  })
+})
+
+/**
+ * One work's notes for two accounts behind one session cookie, as a tab
+ * reaches them: `/api/me` and the notes route answer as whoever is signed
+ * in, a 401 when no one is, and the sign-in form signs `B` in. A PUT lands
+ * only against that account's own tag; `hold` holds the next one's answer,
+ * landed or refused, and `elsewhere` is another device's write.
+ */
+function twoAccounts() {
+  let who: 'A' | 'B' | null = 'A'
+  const stored = {
+    A: { notes: [note('kept')], tag: '"a0"' },
+    B: { notes: [note('b0')], tag: '"b0"' },
+  }
+  let minted = 0
+  const held: ReturnType<typeof deferred<void>>[] = []
+  const sent: string[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (url === '/api/session' && method === 'POST') {
+        who = 'B'
+        return new Response(null, { status: 204 })
+      }
+      if (who === null) return new Response('', { status: 401 })
+      if (url === '/api/me') {
+        return Response.json({
+          user_id: who === 'A' ? 1 : 2,
+          admin: false,
+          can_download: false,
+          can_stream: false,
+          can_stamp: false,
+        })
+      }
+      const mine = stored[who]
+      const read = () =>
+        Response.json(
+          { work: 'w', notes: mine.notes },
+          { headers: { etag: mine.tag } },
+        )
+      if (method !== 'PUT') {
+        sent.push(`${who} GET`)
+        return read()
+      }
+      const ifMatch = new Headers(init?.headers).get('if-match')
+      sent.push(`${who} PUT ${ifMatch}`)
+      const lands = ifMatch === mine.tag
+      if (lands) {
+        mine.notes = JSON.parse(String(init?.body)).notes
+        mine.tag = `"${who.toLowerCase()}${++minted}"`
+      }
+      const answer = lands
+        ? read()
+        : new Response('these notes have changed since you read them', {
+            status: 412,
+          })
+      await held.shift()?.promise
+      return answer
+    }),
+  )
+  return {
+    /** Each request the notes route was sent, as the account it went under. */
+    sent,
+    notesOf: (account: 'A' | 'B') => ids(stored[account].notes),
+    /** The session ends at the server: signed out, or expired. */
+    end() {
+      who = null
+    },
+    elsewhere(account: 'A' | 'B', notes: Note[]) {
+      stored[account] = { notes, tag: `"${account.toLowerCase()}-else"` }
+    },
+    hold() {
+      const gate = deferred<void>()
+      held.push(gate)
+      stillHeld.push(() => gate.resolve())
+      return async () => {
+        gate.resolve()
+        await land()
+        await land()
+      }
+    },
+  }
+}
+
+/**
+ * A book's notes under the sign-in gate, as the reader holds them. `close`
+ * leaves the book for another screen, as Account is reached, while signed in.
+ */
+function gatedReader() {
+  let last: BookNotes | undefined
+  let gate: ReturnType<typeof useGate>
+  function Reader() {
+    last = useBookNotes('w')
+    return null
+  }
+  function Shell({ open }: { open: boolean }) {
+    gate = useGate()
+    return open ? <Reader /> : null
+  }
+  const at = (open: boolean) => (
+    <Gate>
+      <Shell open={open} />
+    </Gate>
+  )
+  const host = mount(at(true))
+  return {
+    host,
+    last: () => last as BookNotes,
+    signOut: () => gate?.signOut(),
+    close: () => rerender(at(false)),
+    open: () => rerender(at(true)),
+  }
+}
+
+type GatedReader = ReturnType<typeof gatedReader>
+
+/** Sign in again through the gate's form, which `twoAccounts` signs `B` in. */
+async function signInAgain(reader: GatedReader) {
+  const form = reader.host.querySelector('form')
+  if (!form) throw new Error('no sign-in form once signed out')
+  await act(async () => {
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await Promise.resolve()
+  })
+  await land()
+}
+
+describe('useBookNotes, a write as its account signs out', () => {
+  it.each([
+    ['signs out in the book', false, (reader: GatedReader) => reader.signOut()],
+    [
+      'meets a 401 in the book',
+      false,
+      () => void getJson('/api/library/status').catch(() => undefined),
+    ],
+    [
+      'signs out after leaving the book',
+      true,
+      (reader: GatedReader) => reader.signOut(),
+    ],
+  ])(
+    'sends nothing for the account that %s under the next account’s session',
+    async (_, leaves, end) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const server = twoAccounts()
+      const reader = gatedReader()
+      await land()
+      await land()
+      expect(ids(reader.last().notes)).toEqual(['kept'])
+      const release = server.hold()
+      act(() => reader.last().change([note('kept'), note('A1')]))
+      await waitOut()
+      act(() => reader.last().change([...reader.last().notes, note('A2')]))
+      // Leaving first queues A2's write behind A1's while A is signed in.
+      if (leaves) reader.close()
+      server.end()
+      await act(async () => {
+        end(reader)
+        await Promise.resolve()
+      })
+      await land()
+      await signInAgain(reader)
+      if (leaves) reader.open()
+      await land()
+      // B's read goes at once, waiting on nothing A left.
+      const signedIn = {
+        ready: reader.last().ready,
+        notes: ids(reader.last().notes),
+      }
+      await release()
+      await waitOut(750)
+      expect(server.sent).toEqual(['A GET', 'A PUT "a0"', 'B GET'])
+      expect(server.notesOf('B')).toEqual(['b0'])
+      expect(server.notesOf('A')).toEqual(['kept', 'A1'])
+      expect(signedIn).toEqual({ ready: true, notes: ['b0'] })
+    },
+  )
+
+  it('sends no re-read or retry of a write still out under the next account’s session', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = twoAccounts()
+    const reader = gatedReader()
+    await land()
+    await land()
+    // Another device writes A's notes, so A's write meets a 412, whose
+    // answer is held until B has signed in.
+    server.elsewhere('A', [note('kept'), note('other')])
+    const release = server.hold()
+    act(() => reader.last().change([note('kept'), note('A1')]))
+    await waitOut()
+    server.end()
+    await act(async () => {
+      reader.signOut()
+      await Promise.resolve()
+    })
+    await land()
+    await signInAgain(reader)
+    await land()
+    await release()
+    await waitOut(750)
+    expect(server.sent).toEqual(['A GET', 'A PUT "a0"', 'B GET'])
+    expect(server.notesOf('B')).toEqual(['b0'])
+    expect(server.notesOf('A')).toEqual(['kept', 'other'])
+  })
+})
+
+describe('useBookNotes, a write queued as Sign out is pressed', () => {
+  it('sends Sign out’s request at once, and drops the write queued behind the one still out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    const release = server.hold()
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    rerender(null)
+    // What the panel's `onSignedOut` reaches: `Gate.tsx`'s `signOut`.
+    const signedOut = vi.fn(forgetNotesWrites)
+    const panel = mount(
+      <Account visible onClose={() => undefined} onSignedOut={signedOut} />,
+    )
+    await land()
+    const button = [...panel.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Sign out'),
+    )
+    if (!button) throw new Error('no Sign out')
+    act(() => button.click())
+    expect(server.endedAfter).toBe(1)
+    await land()
+    expect(signedOut).toHaveBeenCalledOnce()
+    await release()
+    await waitOut(750)
+    expect(server.puts).toHaveLength(1)
+    expect(ids(server.notes)).toEqual(['kept', 'A'])
+  })
+})
+
+describe('useBookNotes, a notes request that goes unanswered', () => {
+  it.each([
+    ['reached the server', 'held', ['"1"', '"1"', '"mine-1"'], 'kept on top'],
+    ['never reached it', 'lost', ['"1"', '"1"'], undefined],
+  ] as const)(
+    'gives up a write that %s once NOTES_ANSWER_MS passes with no answer, and the change made since reaches the server',
+    async (_, how, etags, notice) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const server = conditional([note('kept')])
+      const hook = probe('w')
+      await land()
+      if (how === 'held') server.hold()
+      else server.goWrong('lost')
+      act(() => hook.last().change([note('kept'), note('A')]))
+      await waitOut()
+      act(() => hook.last().change([...hook.last().notes, note('B')]))
+      await waitOut()
+      // The write went at 700 ms, and 1400 ms have passed.
+      act(() => vi.advanceTimersByTime(NOTES_ANSWER_MS - 701))
+      await land()
+      expect(server.puts).toHaveLength(1)
+      act(() => vi.advanceTimersByTime(1))
+      await land()
+      await land()
+      expect(server.puts.map((p) => p.etag)).toEqual(etags)
+      expect(ids(server.notes)).toEqual(['kept', 'A', 'B'])
+      expect(ids(hook.last().notes)).toEqual(['kept', 'A', 'B'])
+      if (notice) expect(hook.last().notice).toContain(notice)
+      else expect(hook.last().notice).toBeUndefined()
+    },
+  )
+
+  it.each([
+    [
+      'reached the server',
+      'held',
+      ['"1"', '"1"', '"elsewhere-2"'],
+      ['kept', 'A', 'other', 'B'],
+    ],
+    [
+      'never reached it',
+      'lost',
+      ['"1"', '"1"', '"elsewhere-1"'],
+      ['kept', 'other', 'A', 'B'],
+    ],
+  ] as const)(
+    'keeps a note another device wrote while a write that %s was out, once that write is given up, and tells of it',
+    async (_, how, etags, merged) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const server = conditional([note('kept')])
+      const hook = probe('w')
+      await land()
+      if (how === 'held') server.hold()
+      else server.goWrong('lost')
+      act(() => hook.last().change([note('kept'), note('A')]))
+      await waitOut()
+      server.elsewhere([...server.notes, note('other')])
+      act(() => hook.last().change([...hook.last().notes, note('B')]))
+      await waitOut()
+      act(() => vi.advanceTimersByTime(NOTES_ANSWER_MS))
+      await land()
+      await land()
+      expect(ids(server.notes)).toEqual(merged)
+      expect(hook.last().notice).toContain('kept on top')
+      expect(ids(hook.last().notes)).toEqual(merged)
+      // The write after the given-up one goes against the tag from before
+      // it, so the other device's write is met as a 412 and merged.
+      expect(server.puts.map((p) => p.etag)).toEqual(etags)
+    },
+  )
+
+  it('tells the reader of a write given up with nothing queued behind it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    server.goWrong('lost')
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => vi.advanceTimersByTime(NOTES_ANSWER_MS))
+    await land()
+    expect(hook.last().notice).toBe(
+      `writing notes: no answer in ${NOTES_ANSWER_MS / 1000} s`,
+    )
+    expect(server.puts).toHaveLength(1)
+  })
+
+  it('says a book’s notes could not be read once the read goes NOTES_ANSWER_MS with no answer', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_: string, init?: RequestInit) => unanswered(init?.signal)),
+    )
+    const hook = probe('w')
+    await land()
+    act(() => vi.advanceTimersByTime(NOTES_ANSWER_MS - 1))
+    await land()
+    expect(hook.last().notice).toBeUndefined()
+    act(() => vi.advanceTimersByTime(1))
+    await land()
+    expect(hook.last().notice).toBe(
+      `These notes could not be read: Error: reading notes: no answer in ${NOTES_ANSWER_MS / 1000} s`,
+    )
+    expect(hook.last().ready).toBe(false)
+  })
+
+  it('reads a work opened again at OPENING_SAVE_WAIT_MS though the closed reader’s write is still out, and once only', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept')], undefined, { b: [note('b0')] })
+    const hook = probe('w')
+    await land()
+    const release = server.hold()
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    hook.reopenAt('b')
+    await land()
+    hook.reopenAt('w')
+    await land()
+    act(() => vi.advanceTimersByTime(OPENING_SAVE_WAIT_MS - 1))
+    await land()
+    expect(server.gets('w')).toBe(1)
+    expect(hook.last().ready).toBe(false)
+    act(() => vi.advanceTimersByTime(1))
+    await land()
+    expect(server.gets('w')).toBe(2)
+    expect(hook.last().ready).toBe(true)
+    expect(ids(hook.last().notes)).toEqual(['kept', 'A'])
+    await release()
+    expect(server.gets('w')).toBe(2)
+    act(() => hook.last().change([...hook.last().notes, note('C')]))
+    await waitOut()
+    expect(server.puts.map((p) => p.etag)).toEqual(['"1"', '"mine-1"'])
+    expect(ids(server.notes)).toEqual(['kept', 'A', 'C'])
+    expect(hook.last().notice).toBeUndefined()
   })
 })
