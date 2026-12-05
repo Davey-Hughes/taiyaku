@@ -24358,7 +24358,8 @@ reports left the window at tiles 36 to 68 with tile 61 still inside it, so
 that the first attempt does find a tile: with M3 applied the rail landed at
 `scrollLeft` 5866 and the tile at 669 to 770, the unmutated figures. Those
 are the lane's and were not run again. Why the guard changes nothing there
-is not established.
+is not established. *It is since, in "O181: centring after a flicked
+window is rebuilt" below.*
 
 **Counts**, each against `main`: `node` 1,428 and `jsdom` 1,227, unchanged;
 browser 173 to 175, the two new cases.
@@ -36001,3 +36002,113 @@ slot".
   `find /home/davey/temp/manga-test /home/davey/temp/ebook-check/Books
   /home/davey/temp/ebook-check/scratch-dbs -newermt '2026-12-02 08:38'`, the
   marker's time, printed nothing on 2026-12-04.
+
+## O181: centring after a flicked window is rebuilt (2026-12-04)
+
+**What it was.** On `main`, when the reader had flicked the rail and then
+turned to a tile the flicked window already held, that tile landed off
+centre by about the width another tile had drawn past its nominal floor,
+where the window rebuilt around the new current tile leaves that other tile
+out. The trace below came first, from a lane on a machine that could not
+obtain Chromium; the browser case it wrote then ran here, and is committed
+as `web/tests/Filmstrip.recentre.browser.test.tsx`.
+
+**The retry effect cleared the flag in the same commit.** The centring
+effect and the retry effect are both passive effects of `Filmstrip`,
+declared in that order, so on a turn they run one after the other in the
+commit that changes `currentIndex`, before the render that
+`setScrolledTo(undefined)` schedules. On `main`, when the turn lands on a
+tile the flicked window holds, the centring effect's first attempt finds it,
+and the guard leaves `pendingRecentre` set; the retry effect then runs at
+once, against the same DOM, finds the same tile, scrolls to it again and
+clears the flag. The render that rebuilds the window comes after both and
+finds the flag cleared, so nothing centres against the rebuilt window, with
+the guard or without it. The only difference the guard makes there is a
+second `scrollIntoView` on the same tile in the same layout.
+
+**The trace.** A scratch jsdom case, not committed, on a copy of
+`Filmstrip.test.tsx`'s 120-tile fixture and its O146 stubbing: mounted on
+tile 60 (tiles 44 to 76), flicked to a scroll fraction of 750 of 2000 − 200
+(tiles 34 to 66, holding 44 and 61), then turned to 61 by a rerender, with
+`scrollIntoView` replaced by a recorder of the tiles the rail held as it was
+called. A recorder fires no scroll event, so no attempt is followed by the
+rail's own rebuild. The lane's review checked the same order again without
+`act` and with the turn made by a click.
+
+| `Filmstrip.tsx` | centring attempts on the turn | tiles held after |
+|---|---|---|
+| as on `main` | 61 against 34 to 66, twice | 45 to 77 |
+| `&& !resetPending` removed | 61 against 34 to 66, once | 45 to 77 |
+| retry clears only once `scrolledTo` is `undefined` | 61 against 34 to 66, twice, then 61 against 45 to 77 | 45 to 77 |
+| with the correction below | 61 against 34 to 66, once, then 61 against 45 to 77 | 45 to 77 |
+
+`Filmstrip.test.tsx` passed all 238 cases it then held under each of the
+first three rows.
+
+**In Chromium.** The new file's first four cases mount 120 tiles on tile
+60, serve tile 44 a 320 by 160 PNG, flick the rail half a nominal tile at a
+time until the window is rebuilt still holding 44 and 61 with 44 on screen,
+wait for tile 44 to decode and draw wider than nominal, turn to 61 by a
+rerender with focus off the strip, and hold 61's centre to within 2 px of
+the rail's, at 1440×900 and at 390×844, left to right and right to left. As
+on `main` all four fail. Left to right, 61 lands 213.5 px left of centre
+at 1440×900, where tile 44 draws 324 px against a nominal 111, and 130.9 px
+left at 390×844, where it draws 196 against 68; right to left it lands
+212.5 and 130.9 px right of centre. At 1440×900 left to right, both
+attempts centre 61 to within 0.5 px against the flicked window (35 to 67);
+the rebuild to 45 to 77 then stands tile 44 as spacer at its nominal width,
+and `scrollLeft` stays at 6694, where the attempts left it: Chromium's
+scroll anchoring does not move it. With `&& !resetPending` removed the
+left-to-right readings are the same, from one attempt each, so the guard
+moves nothing. Where every tile stands at nominal width there is nothing to
+correct, which is why O146's lane saw no difference: its in-window flick put
+61 at 669 to 770 in a rail from 0 to 1440 ("O146 and O181" above).
+
+**The correction.** The centring effect counts each reset of `scrolledTo`,
+which a flick or focus on the strip sets, in a ref (`resetsAwaited`) and in
+state (`resets`) set together, and the retry effect does nothing until a
+render shows the awaited count: until then the window is still the one the
+centring effect has already tried to centre against. On that render it
+centres again and clears `pendingRecentre`. The guard stays, and now
+matters: without it the centring effect clears the flag on its success
+against the earlier window, and the retry never comes.
+With the correction 61 lands 0.5 px from centre at 1440×900 and 0.1 px at
+390×844 left to right, the right-to-left cases pass too, and O146's two
+cases pass.
+
+**Why a count, and not `scrolledTo`.** The trace's third row cleared the
+flag only once `scrolledTo` was `undefined`, and the lane's review found its
+defect: a turn made with focus on the strip moves focus to the new current
+tile, whose `focusin` sets `scrolledTo` again before the reset renders, so
+the flag never clears and the retry centres the current tile on every later
+render that holds it. No flick is needed for that: `Tab` puts focus on the
+current tile, the strip's one stop, and its `focusin` sets `scrolledTo` too,
+so a turn made from there resets. The new file's case "leaves the rail
+where a later flick puts it" focuses tile 60, turns to 61, then flicks half
+a nominal tile at a time until the window is rebuilt, and asserts that the
+rail stays where the flick put it. With that retry it does not:
+`scrollLeft` reads 6481 against the 5596 the flick wrote. With the count it
+stays.
+
+**The focus path on `main`.** That reset leaves the new current tile off
+centre on `main` as a flick's does. The file's last case mounts on tile 47
+so that tile 44 draws wide, turns to 60 with focus off the strip, brings
+focus to tile 60 with Shift+Tab from a button after the strip, and turns to
+61, with no flick. On `main` 61 lands 213.5 px left of centre at
+1440×900, as the window goes from 44 to 76 to 45 to 77, and the same with a
+count that skips the resets focus causes (`&& !followFocus.current` added
+to the count's condition). With the count it lands within 2 px.
+
+**Why not the next commit.** A reset whose batch ends with `scrolledTo` back
+where it was renders nothing: a scroll has already built the window around
+the new current tile, focus sits on another tile of the strip, and the focus
+follow sets `scrolledTo` back to the new one. A retry that waits only for
+the commit after the turn's then waits for some later render, made for some
+other reason, and centres the rail there. In jsdom that version centred the
+current tile again on the first of three later renders, and the count on
+none: `Filmstrip.test.tsx`'s "centres no more after a turn whose reset
+leaves the window where it was" holds it.
+
+**Not covered.** A click on tile 61 is another path: the press focuses the
+tile, and the window is rebuilt around it before the click turns the page.
+No case drives it.
