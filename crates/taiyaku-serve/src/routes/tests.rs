@@ -13551,3 +13551,120 @@ mod an_admin_store_fault_sends_no_statement {
         );
     }
 }
+
+/// O679: what the reader and a library grid are sent for a JPEG page whose
+/// EXIF turns it. A rendering the server makes is drawn as a viewer draws the
+/// page; a page that fits is still the archive's own bytes, EXIF and all.
+mod a_turned_jpeg_page {
+    use super::*;
+    use crate::test_support::{drawn_marks, marked_jpeg, marks_of, with_exif_orientation};
+
+    const PAGE: &str = "/api/works/scanned-v01/raw/pages/0";
+    const TILE: &str = "/api/works/scanned-v01/raw/pages/0/thumb";
+
+    /// A 384 by 640 page of four marked quarters, carrying orientation 6, and
+    /// a router over one archive holding it.
+    fn turned() -> (Vec<u8>, axum::Router, crate::test_support::Fixture) {
+        let page = with_exif_orientation(&marked_jpeg(384, 640), 6);
+        let (router, _state, fixture) = crate::test_support::router_over_a_scanned_cbz_holding(
+            "turned-jpeg",
+            &[("000.jpg", &page)],
+        );
+        (page, router, fixture)
+    }
+
+    async fn fetch(
+        router: &axum::Router,
+        uri: &str,
+        if_none_match: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::get(uri);
+        if let Some(tag) = if_none_match {
+            request = request.header(header::IF_NONE_MATCH, tag);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+            .await
+            .unwrap();
+        (status, headers, body.to_vec())
+    }
+
+    /// `bytes` decoded: its width and height.
+    fn size_of(bytes: &[u8]) -> (u32, u32) {
+        let image = image::load_from_memory(bytes).expect("an image");
+        (image.width(), image.height())
+    }
+
+    /// Resized reading pages, filmstrip tiles and library covers: each is
+    /// turned, landscape and at its long edge, and carries no EXIF.
+    #[tokio::test]
+    async fn every_rendering_the_server_makes_is_drawn_turned() {
+        let (_page, router, _fixture) = turned();
+        for (uri, long_edge) in [
+            (format!("{PAGE}?w=320"), 320),
+            (TILE.to_owned(), crate::cover::THUMB_LONG_EDGE),
+            (format!("{TILE}?w=480"), 480),
+            (format!("{TILE}?w=256"), 256),
+        ] {
+            let (status, headers, body) = fetch(&router, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg", "{uri}");
+            let (width, height) = size_of(&body);
+            assert_eq!(width, long_edge, "{uri}: turned, its width the long edge");
+            assert!(height < width, "{uri}: {width} by {height}");
+            assert_eq!(marks_of(&body), drawn_marks(6), "{uri}");
+            let mut decoder =
+                image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&body)).unwrap();
+            assert!(
+                image::ImageDecoder::exif_metadata(&mut decoder)
+                    .unwrap()
+                    .is_none(),
+                "{uri}: no EXIF"
+            );
+        }
+    }
+
+    /// The page in full, and at a reading size or a cover size it fits, is
+    /// the archive's own bytes, which carry the orientation for the browser.
+    #[tokio::test]
+    async fn a_page_that_fits_is_still_the_archive_s_own_bytes() {
+        let (page, router, _fixture) = turned();
+        for uri in [
+            PAGE.to_owned(),
+            format!("{PAGE}?w=640"),
+            format!("{TILE}?w=768"),
+        ] {
+            let (status, _, body) = fetch(&router, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                body == page,
+                "{uri}: the archive's own {} bytes",
+                page.len()
+            );
+        }
+    }
+
+    /// A resized page's tag from format version 2, which drew it unturned,
+    /// does not validate: the browser holding it gets the turned page.
+    #[tokio::test]
+    async fn a_tag_from_before_orientation_was_applied_gets_the_turned_page() {
+        let (_page, router, _fixture) = turned();
+        let uri = format!("{PAGE}?w=320");
+        let (_, headers, _) = fetch(&router, &uri, None).await;
+        let tag = headers[header::ETAG].to_str().unwrap().to_owned();
+        let at = tag.find("-r320v").expect("a resized page's tag") + "-r320v".len();
+        let digits = tag[at..].chars().take_while(char::is_ascii_digit).count();
+        let old = format!("{}2{}", &tag[..at], &tag[at + digits..]);
+
+        let (status, headers, body) = fetch(&router, &uri, Some(&old)).await;
+        assert_eq!(status, StatusCode::OK, "{old} named the unturned page");
+        assert_ne!(headers[header::ETAG], old.as_str());
+        assert_eq!(marks_of(&body), drawn_marks(6));
+    }
+}
