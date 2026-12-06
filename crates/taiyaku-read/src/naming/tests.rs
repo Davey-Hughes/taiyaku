@@ -305,3 +305,205 @@ fn a_kanji_marker_needs_its_counter_and_the_counter_decides_which_number_it_is()
     assert_eq!(volume_number_marked("第7"), None);
     assert_eq!(chapter_number("第7"), None);
 }
+
+/// Each fixture is a name from a real release: a range written straight
+/// after its marker, with or without the release's letter suffix, and with
+/// an `_` or a space before the marker.
+#[test]
+fn a_range_reads_its_first_and_last_volume() {
+    for (name, range) in [
+        ("Oshinoko v01-03", (1.0, 3.0)),
+        ("Kobayashi v12-13s", (12.0, 13.0)),
+        ("Kobayashi _v01-07A", (1.0, 7.0)),
+        ("Kaguya-sama_Zunousen_color_v01-10b", (1.0, 10.0)),
+        ("Oshinoko v06-07s fix", (6.0, 7.0)),
+    ] {
+        assert_eq!(volume_range_marked(name), Some(range), "{name}");
+    }
+}
+
+/// Names that look like ranges and are not keep the volume they read today
+/// and no range: a chapter after a spaced dash, a last volume that is not
+/// larger (`v01-01` separates `>` from `>=`), a span of years, and a dash
+/// before a chapter marker.
+#[test]
+fn names_that_are_not_ranges() {
+    for (name, volume) in [
+        ("Oshinoko v13A", 13.0),
+        ("Foo v03-01", 3.0),
+        ("Foo v01-01", 1.0),
+        ("Series - v01 - 003", 1.0),
+        ("Series v01 (2019-2020)", 1.0),
+        ("Foo v01-c03", 1.0),
+    ] {
+        assert_eq!(volume_range_marked(name), None, "{name}");
+        assert_eq!(volume_number_marked(name), Some(volume), "{name}");
+    }
+}
+
+/// A number ends before a point no digit follows, so `number_at` answers
+/// the index just past its digits, where a range's `-` and its word's end
+/// are looked for: `v01.-03` is no range, and a range's last number ends at
+/// the point before a release's `.v2`.
+#[test]
+fn a_number_ends_before_a_point_no_digit_follows() {
+    let at = |name: &str| number_at(&name.chars().collect::<Vec<_>>(), 0);
+    assert_eq!(
+        [at("001.cbz"), at("12."), at("1.5x")],
+        [Some((1.0, 3)), Some((12.0, 2)), Some((1.5, 3))],
+        "001.cbz, 12. and 1.5x"
+    );
+    assert_eq!(
+        [
+            volume_range_marked("Foo v01.-03"),
+            volume_range_marked("Foo v01-03.v2"),
+        ],
+        [None, Some((1.0, 3.0))],
+        "Foo v01.-03 and Foo v01-03.v2"
+    );
+}
+
+/// The built-in volume rule files a range under its first volume, so the
+/// two readers must agree on it.
+#[test]
+fn a_range_keeps_its_first_volume() {
+    assert_eq!(volume_number_marked("Oshinoko v01-03"), Some(1.0));
+}
+
+#[test]
+fn a_part_reads_its_number() {
+    for (name, part) in [
+        ("Foo v01 part1", 1.0),
+        ("Foo v01 part 2", 2.0),
+        ("Foo v01 pt3", 3.0),
+        ("Foo v01 pt. 4", 4.0),
+        ("Foo v01 (2 of 3)", 2.0),
+    ] {
+        assert_eq!(part_number(name), Some(part), "{name}");
+    }
+}
+
+/// `Rampart3` and `Counterpart 2` end in `part`, `Concept2` and
+/// `Script 3` in `pt`: each marker needs its own word start, or a word
+/// that ends in one reads as a part.
+#[test]
+fn a_part_starts_a_word() {
+    for name in [
+        "Counterpart 2",
+        "Rampart3",
+        "Foo apartment 3",
+        "Concept2",
+        "Script 3",
+    ] {
+        assert_eq!(part_number(name), None, "{name}");
+    }
+}
+
+/// A series title can name a part of its own; a part of a volume follows
+/// the volume's number. With no volume marker, the whole name is read.
+#[test]
+fn a_part_follows_its_volume() {
+    let title = "JoJo's Bizarre Adventure Part 4 - Diamond is Unbreakable";
+    assert_eq!(part_number(&format!("{title} v01")), None);
+    assert_eq!(part_number(&format!("{title} v01 part 2")), Some(2.0));
+    assert_eq!(part_number("Foo part 3"), Some(3.0));
+}
+
+/// A part follows its volume's number across separators alone: a space,
+/// `-`, `_`, `.` and `,`, and a `第N巻`'s counter closes the volume's
+/// marker. One separator may stand between the marker and its number.
+#[test]
+fn a_part_follows_its_volume_across_separators() {
+    for (name, part) in [
+        ("Foo v01 - Part 1", 1.0),
+        ("Foo_v01_pt.5", 5.0),
+        ("Foo v01.pt3", 3.0),
+        ("Foo v01, part 2", 2.0),
+        ("Foo v01 part.1", 1.0),
+        ("Foo v01 - (2 of 3)", 2.0),
+        ("第1巻 part 2", 2.0),
+    ] {
+        assert_eq!(part_number(name), Some(part), "{name}");
+    }
+}
+
+/// A title between the volume's number and a part's marker names an arc,
+/// not a part of the volume: the NAS listing's four Zelda names and the
+/// ruling's own spelling read their volume and no part, and so does a count
+/// of parts after a title.
+#[test]
+fn a_title_between_the_volume_and_a_part_is_no_part() {
+    for (name, volume) in [
+        (
+            "The Legend of Zelda - v01 - Ocarina of Time - Part 1 (2008).cbz",
+            1.0,
+        ),
+        (
+            "The Legend of Zelda - v02 - Ocarina of Time - Part 2 (2008).cbz",
+            2.0,
+        ),
+        (
+            "The Legend of Zelda - v06 - Four Swords - Part 1 (2009).cbz",
+            6.0,
+        ),
+        (
+            "The Legend of Zelda - v07 - Four Swords - Part 2 (2009).cbz",
+            7.0,
+        ),
+        ("Zelda no Densetsu v01 - Ocarina of Time - Part 1", 1.0),
+        ("Foo v01 - Bar (1 of 2)", 1.0),
+    ] {
+        assert_eq!(
+            (volume_number_marked(name), part_number(name)),
+            (Some(volume), None),
+            "{name}"
+        );
+    }
+}
+
+/// `(N of M)` is a part only of two or more, and only within its count:
+/// `(1 of 1)` is the whole volume. `(1 of 2)` and `(2 of 2)` hold each
+/// bound at its edge.
+#[test]
+fn a_count_of_parts_needs_two_and_holds_its_part() {
+    for (name, part) in [
+        ("Foo v01 (1 of 1)", None),
+        ("Foo v01 (3 of 2)", None),
+        ("Foo v01 (1 of 2)", Some(1.0)),
+        ("Foo v01 (2 of 2)", Some(2.0)),
+    ] {
+        assert_eq!(part_number(name), part, "{name}");
+    }
+}
+
+/// Not a check: run by hand over a library listing (`find <root> -printf
+/// '%P\n'`) to see every real name a range or a part answers for, since
+/// the fixtures above cannot hold every spelling a library uses.
+#[test]
+#[ignore = "reads the listing TAIYAKU_NAME_LISTING names"]
+fn names_in_a_listing() {
+    let listing = std::env::var("TAIYAKU_NAME_LISTING")
+        .expect("TAIYAKU_NAME_LISTING names a listing, one path per line");
+    let report =
+        std::env::var("TAIYAKU_NAME_REPORT").expect("TAIYAKU_NAME_REPORT names the TSV to write");
+    let paths = std::fs::read(&listing).expect("the listing reads");
+    let paths = String::from_utf8_lossy(&paths);
+    let shown = |number: Option<f64>| number.map_or_else(String::new, |n| n.to_string());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = String::from("name\tvolume\trange\tpart\n");
+    for path in paths.lines() {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if !seen.insert(name) {
+            continue;
+        }
+        let (range, part) = (volume_range_marked(name), part_number(name));
+        if range.is_none() && part.is_none() {
+            continue;
+        }
+        let range = range.map_or_else(String::new, |(first, last)| format!("{first}-{last}"));
+        let volume = shown(volume_number_marked(name));
+        let part = shown(part);
+        rows += &format!("{name}\t{volume}\t{range}\t{part}\n");
+    }
+    std::fs::write(&report, rows).expect("the report writes");
+}

@@ -35,6 +35,12 @@ testdata/
 !crates/taiyaku-read/fixtures/rar/*.manifest
 !crates/taiyaku-read/fixtures/rar/make.sh
 
+# taiyaku-read's page-height fixtures: one generated gradient page per page
+# format, made by their make.sh. Its images are re-admitted one by one under
+# "images" below.
+!crates/taiyaku-read/fixtures/page-heights/
+!crates/taiyaku-read/fixtures/page-heights/make.sh
+
 # The JPEG XL decoder's fixtures: drawn from fixed seeds by the make.sh beside
 # them, never taken from a published page, so there is nothing copyrighted to
 # keep out. Its images are re-admitted one by one under "images" below.
@@ -263,3 +269,14 @@ web/.vitest-attachments/
 !crates/taiyaku-serve/fixtures/jxl/recompressed.jxl
 !crates/taiyaku-serve/fixtures/jxl/trailing.jpg
 !crates/taiyaku-serve/fixtures/jxl/trailing.jxl
+#
+# taiyaku-read's page-height pages, one per page format, drawn by
+# crates/taiyaku-read/fixtures/page-heights/make.sh: no published page.
+!crates/taiyaku-read/fixtures/page-heights/page.avif
+!crates/taiyaku-read/fixtures/page-heights/page.bmp
+!crates/taiyaku-read/fixtures/page-heights/page.gif
+!crates/taiyaku-read/fixtures/page-heights/page.jpg
+!crates/taiyaku-read/fixtures/page-heights/page.jxl
+!crates/taiyaku-read/fixtures/page-heights/page.png
+!crates/taiyaku-read/fixtures/page-heights/page.tif
+!crates/taiyaku-read/fixtures/page-heights/page.webp

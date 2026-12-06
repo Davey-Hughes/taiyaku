@@ -30,7 +30,7 @@ use crate::works::{self, Mint, NoRow, Work};
 /// touching `progress` at all: `works::find_row` never creates a row.
 ///
 /// Each slot is in `numbered`, the document the reader's view was numbered
-/// from (O244), and each `at` the page its row names, found or not (O240).
+/// from (O244), and each `at` the page its row names, found or not (O240), if it names no spare.
 ///
 /// # Errors
 ///
@@ -48,7 +48,14 @@ pub fn load(
     let Some(work_id) = works::find_row(&conn, work)? else {
         return Ok(Vec::new());
     };
-    state::progress_anchored_in(&conn, work_id, user_id, Numbering::Document(numbered))
+    let spares = state::spare_digests_of(&conn, work_id)?;
+    let mut positions =
+        state::progress_anchored_in(&conn, work_id, user_id, Numbering::Document(numbered))?;
+    // A spare's digest is sent to no reader.
+    for position in &mut positions {
+        crate::view::withhold_spare(&mut position.at, numbered, &spares);
+    }
+    Ok(positions)
 }
 
 /// Record where the reader got to, unless a save of theirs on this work that

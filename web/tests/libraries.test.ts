@@ -13,6 +13,7 @@ import {
   pagesGoneSentence,
   removeLibrary,
   renameLibrary,
+  setEachCopyAnEdition,
   setMatchByContent,
   startLibraryScan,
   unlinkCost,
@@ -96,6 +97,20 @@ describe('the libraries client', () => {
       'PATCH',
       '/api/library/libraries/3',
       { match_by_content: false },
+    ],
+    [
+      'setEachCopyAnEdition, on',
+      () => setEachCopyAnEdition(3, true),
+      'PATCH',
+      '/api/library/libraries/3',
+      { each_copy_an_edition: true },
+    ],
+    [
+      'setEachCopyAnEdition, off',
+      () => setEachCopyAnEdition(3, false),
+      'PATCH',
+      '/api/library/libraries/3',
+      { each_copy_an_edition: false },
     ],
     [
       'addDir',

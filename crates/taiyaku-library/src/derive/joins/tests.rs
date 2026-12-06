@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use rusqlite::Connection;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use taiyaku_core::{
     Alignment, PageRange, Quality, RunEntry, Slot, SlotSpan, SolverInfo, Source, Verdict,
 };
 
-use super::{Applicable, Edge, Joins, applicable, apply};
+use super::{Applicable, Edge, Joins, applicable, apply, drop_solver_alignment, ordered};
 use crate::account::Access;
 use crate::derive::tests::commits_during;
 use crate::derive::{self, DeriveReport, Group, GroupKey};
@@ -71,11 +72,13 @@ impl Shelf {
     }
 }
 
-/// Each group this derive's files and rules make, as derive makes them.
+/// Each group this derive's files and rules make, as derive makes them: its
+/// copies picked, as they reach the joins.
 pub(in crate::derive) fn groups(conn: &Connection) -> BTreeMap<GroupKey, Group> {
     let (engine, _complaints) = Engine::load(conn).expect("loads the rules");
     let roots = scan::roots(conn).expect("lists the directories");
     let frozen = scan::paused(conn).expect("reads the pauses");
+    let mut report = DeriveReport::default();
     let Ok(Outcome::Done(grouped)) = derive::grouped(
         conn,
         &engine,
@@ -83,11 +86,20 @@ pub(in crate::derive) fn groups(conn: &Connection) -> BTreeMap<GroupKey, Group> 
         &frozen,
         &Unwatched,
         derive::Mode::Full,
-        &mut DeriveReport::default(),
+        &mut report,
     ) else {
         panic!("groups the files");
     };
-    grouped.groups
+    derive::copy_sets::pick(
+        conn,
+        grouped.groups,
+        &frozen,
+        &Unwatched,
+        derive::Mode::Full,
+        &mut report,
+    )
+    .expect("picks the copies")
+    .groups
 }
 
 fn applying(conn: &Connection, groups: &BTreeMap<GroupKey, Group>) -> Applicable {
@@ -141,7 +153,7 @@ pub(in crate::derive) fn pair(conn: &Connection, one: &str, two: &str, v: f64) -
 
 /// The group of volume `volume` of `series`.
 fn volume(series: &str, volume: f64) -> GroupKey {
-    (series.to_owned(), Some(volume.to_bits()), None)
+    (series.to_owned(), Some(volume.to_bits()), None, None)
 }
 
 /// An edge as [`applicable`] answers one: each side's `(group, key)`, the
@@ -157,6 +169,20 @@ fn edge(pair: i64, v: f64, one: (&str, GroupKey, &str), two: (&str, GroupKey, &s
         v,
         at: [(a.1, a.2.to_owned()), (b.1, b.2.to_owned())],
     }
+}
+
+/// The digests of the spares edition `key` of `group` holds, in order.
+fn spares_at(groups: &BTreeMap<GroupKey, Group>, group: &GroupKey, key: &str) -> Vec<String> {
+    groups
+        .get(group)
+        .and_then(|group| group.editions.get(key))
+        .map_or_else(Vec::new, |files| {
+            files
+                .iter()
+                .flat_map(|file| &file.spares)
+                .map(|spare| spare.candidate.sha256.clone())
+                .collect()
+        })
 }
 
 /// How many files edition `key` of `group` holds, none where there is no
@@ -729,8 +755,8 @@ fn a_pair_no_library_reaches_on_both_sides_applies_nothing() {
     );
 }
 
-/// Volume 1's raw shares its edition with another file and volume 2's was
-/// read in part; volume 3's pair applies.
+/// Volume 1's raw shares its edition with another file (its chapters c001 and
+/// c002) and volume 2's was read in part; volume 3's pair applies.
 #[test]
 fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
     let shelf = Shelf::new("joins-no-part");
@@ -753,8 +779,8 @@ fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
         "Manga",
         RAW,
         &[
-            "Oshinoko/v01/Oshinoko v01 a.cbz",
-            "Oshinoko/v01/Oshinoko v01 b.cbz",
+            "Oshinoko/v01/Oshinoko v01 c001.cbz",
+            "Oshinoko/v01/Oshinoko v01 c002.cbz",
             "Oshinoko/v02/Oshinoko v02.cbz",
             "Oshinoko/v03/Oshinoko v03.cbz",
         ],
@@ -768,7 +794,7 @@ fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
     .iter()
     .map(|file| digest(&conn, &volumes, file))
     .collect();
-    let shared = digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 a.cbz");
+    let shared = digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 c001.cbz");
     let partial = digest(&conn, &raw, "Oshinoko/v02/Oshinoko v02.cbz");
     let whole = digest(&conn, &raw, "Oshinoko/v03/Oshinoko v03.cbz");
     for file in en.iter().chain([&shared, &whole]) {
@@ -776,7 +802,7 @@ fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
     }
     read(
         &conn,
-        &digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 b.cbz"),
+        &digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 c002.cbz"),
         "whole",
     );
     read(&conn, &partial, "partial");
@@ -804,10 +830,11 @@ fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
     );
 }
 
-/// A one-shot with no volume, and bytes a directory holds twice under two
-/// names, take no part; volume 2's pair applies.
+/// A one-shot with no volume takes no part. Bytes a directory holds twice
+/// under two names are one file and its spare, so that file takes part as a
+/// lone file does: volume 1's pair applies beside volume 2's.
 #[test]
-fn a_volume_less_file_or_bytes_held_twice_take_no_part() {
+fn a_volume_less_file_takes_no_part_and_bytes_held_twice_take_part_once() {
     let shelf = Shelf::new("joins-alone");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
@@ -856,38 +883,45 @@ fn a_volume_less_file_or_bytes_held_twice_take_no_part() {
         read(&conn, file, "whole");
     }
     pair(&conn, &oneshot, &oneshot_jp, 0.95);
-    pair(&conn, &en1, &twice, 0.95);
+    let first = pair(&conn, &en1, &twice, 0.95);
     let applies = pair(&conn, &en2, &ja2, 0.95);
     let made = groups(&conn);
-    for (group, why) in [
-        (volume("Oshinoko", 1.0), "volume 1's raw"),
-        (volume("Twice", 5.0), "its twin"),
-    ] {
-        assert_eq!(
-            members(&made, &group, "ja"),
-            1,
-            "{why} is a group's only file"
-        );
-    }
+    assert_eq!(
+        (
+            members(&made, &volume("Oshinoko", 1.0), "ja"),
+            spares_at(&made, &volume("Oshinoko", 1.0), "ja"),
+            members(&made, &volume("Twice", 5.0), "ja"),
+        ),
+        (1, vec![twice.clone()], 0),
+        "the fixture: volume 1's raw is one file, its twin its spare and no group"
+    );
 
     let found = applying(&conn, &made);
 
     assert_eq!(
         found.edges,
-        [edge(
-            applies,
-            0.95,
-            (&en2, volume("Oshi", 2.0), "en"),
-            (&ja2, volume("Oshinoko", 2.0), "ja"),
-        )],
-        "only volume 2's pair applies"
+        [
+            edge(
+                first,
+                0.95,
+                (&en1, volume("Oshi", 1.0), "en"),
+                (&twice, volume("Oshinoko", 1.0), "ja"),
+            ),
+            edge(
+                applies,
+                0.95,
+                (&en2, volume("Oshi", 2.0), "en"),
+                (&ja2, volume("Oshinoko", 2.0), "ja"),
+            )
+        ],
+        "volumes 1 and 2 apply, the one-shot does not"
     );
     assert!(found.together.is_empty(), "nothing is together: {found:?}");
 }
 
 /// What [`apply`] makes of this derive's groups and the stored pairs.
 fn joined(conn: &Connection) -> (BTreeMap<GroupKey, Group>, Joins) {
-    apply(conn, groups(conn), &mut DeriveReport::default()).expect("applies the pairs")
+    apply(conn, groups(conn), &[], &mut DeriveReport::default()).expect("applies the pairs")
 }
 
 /// Each work holding `digest`, by id.
@@ -1124,7 +1158,7 @@ fn hosting(label: &str, older: &[&str], one: Side<'_>, two: Side<'_>) -> Hosted 
         moved: joins
             .moved
             .iter()
-            .map(|(file, (host, _, _))| (series_of(file), host.clone()))
+            .map(|(file, (host, ..))| (series_of(file), host.clone()))
             .collect(),
         series: sides.map(|(_, series, _)| {
             conn.query_row(
@@ -2413,6 +2447,59 @@ fn raw_volumes_past_the_last_english_one_follow_their_directory() {
     );
 }
 
+/// Where work `id` sits: its series, volume and the range's end.
+fn ranged_at(conn: &Connection, id: i64) -> (String, Option<f64>, Option<f64>) {
+    conn.query_row(
+        "SELECT s.sort_title, w.volume, w.volume_end FROM work w
+           JOIN series s ON s.id = w.series_id WHERE w.id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap_or_else(|e| panic!("where work {id} sits: {e}"))
+}
+
+/// Raws 1 to 3 joined to English 1 to 3, with the raws' `v04-05` beside
+/// them: the range follows its directory into the English series as a range,
+/// on its own work beside English 4. A follower that dropped its end would
+/// take English 4's address, find it held and stay where its name puts it.
+#[test]
+fn a_range_follows_its_directory_as_a_range() {
+    let shelf = Shelf::new("joins-follow-range");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let range = "Oshinoko/Oshinoko v04-05.cbz".to_owned();
+    let raws: Vec<String> = (1..=3).map(oshinoko).chain([range.clone()]).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3, 4].map(oshi), &raws);
+    let ranged = holder(&conn, &digest(&conn, &shelved.raw, &range));
+    assert_eq!(
+        ranged_at(&conn, ranged),
+        ("Oshinoko".to_owned(), Some(4.0), Some(5.0)),
+        "the fixture: the range where its name puts it"
+    );
+    shelved.pair_volumes(&conn, &[1, 2, 3]);
+
+    let report = derive::derive(&conn).expect("derives the joins");
+
+    assert_eq!(
+        (
+            holder(&conn, &digest(&conn, &shelved.raw, &range)),
+            ranged_at(&conn, ranged)
+        ),
+        (ranged, ("Oshi".to_owned(), Some(4.0), Some(5.0))),
+        "the range on its work, in the English series, still volumes 4 to 5"
+    );
+    assert_ne!(
+        holder(&conn, &shelved.en(&conn, 4)),
+        ranged,
+        "English 4 on a work of its own"
+    );
+    assert_eq!(
+        (report.joined, report.followed),
+        (3, 1),
+        "three joined, the range followed: {report:?}"
+    );
+}
+
 /// Raw 2 has no pair though English 2 is there, so the series holds volume
 /// 2 and raw 2 stays where its name puts it; raw 4 shows the directory
 /// follows.
@@ -2545,8 +2632,8 @@ fn a_work_follows_only_when_every_file_follows() {
     );
 }
 
-/// Raw 4 in two copies under one key, which takes no part in matching,
-/// still follows with its directory.
+/// Raw 4 in two copies under one key: its edition shows `(2)`, first by
+/// name, and holds the other as a spare, which follows with it.
 #[test]
 fn a_volume_held_in_two_copies_still_follows() {
     let shelf = Shelf::new("joins-follow-copies");
@@ -2556,29 +2643,31 @@ fn a_volume_held_in_two_copies_still_follows() {
     let mut raws: Vec<String> = (1..=4).map(oshinoko).collect();
     raws.push(copy.clone());
     let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
-    let copied = digest(&conn, &shelved.raw, &copy);
-    let fourth = holder(&conn, &shelved.ja(&conn, 4));
+    let (shown, spare) = (digest(&conn, &shelved.raw, &copy), shelved.ja(&conn, 4));
+    let fourth = holder(&conn, &shown);
     assert_eq!(
         (
-            holder(&conn, &copied),
-            members(&groups(&conn), &volume("Oshinoko", 4.0), "ja")
+            holders(&conn, &spare),
+            members(&groups(&conn), &volume("Oshinoko", 4.0), "ja"),
+            spares_at(&groups(&conn), &volume("Oshinoko", 4.0), "ja")
         ),
-        (fourth, 2),
-        "the fixture: both copies are one edition of raw 4's work"
+        (vec![], 1, vec![spare.clone()]),
+        "the fixture: raw 4's one edition shows (2) and holds the other as its spare"
     );
     shelved.pair_volumes(&conn, &[1, 2, 3]);
+    let (after, _) = joined(&conn);
 
     let report = derive::derive(&conn).expect("derives");
 
     assert_eq!(
         (
-            holder(&conn, &shelved.ja(&conn, 4)),
-            holder(&conn, &copied),
+            holder(&conn, &shown),
             work(&conn, fourth),
-            report.followed
+            report.followed,
+            spares_at(&after, &volume("Oshi", 4.0), "ja")
         ),
-        (fourth, fourth, raw_at("Oshi", 4), 1),
-        "both copies follow on their work"
+        (fourth, raw_at("Oshi", 4), 1, vec![spare]),
+        "raw 4 follows on its work, its spare with it"
     );
 }
 
@@ -6567,4 +6656,3228 @@ fn drawn_stores_keep_every_rule_of_a_join() {
     }
     eprintln!("drew {} stores\n{told}", seeds.len());
     assert!(failed.is_empty(), "drawn stores broke a rule:\n{told}");
+}
+
+// --- Spares go with their editions (copies spec §1) ---------------------------
+
+/// Each spare row in the store: its work, its edition's key and its digest.
+fn spared(conn: &Connection) -> Vec<(i64, String, String)> {
+    conn.prepare(
+        "SELECT e.work_id, e.key, s.sha256 FROM spare s JOIN edition e ON e.id = s.edition_id
+          ORDER BY e.work_id, e.key, s.sha256",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    })
+    .expect("reads the spares")
+}
+
+/// Of the files at `rel_paths` under `root`, copies of one volume, the
+/// digest the member holds and the digests no member holds.
+fn shown_and_spares(conn: &Connection, root: &Root, rel_paths: &[String]) -> (String, Vec<String>) {
+    let (shown, spares): (Vec<String>, Vec<String>) = rel_paths
+        .iter()
+        .map(|file| digest(conn, root, file))
+        .partition(|digest| !holders(conn, digest).is_empty());
+    assert_eq!(shown.len(), 1, "one copy of {rel_paths:?} shows");
+    (shown[0].clone(), spares)
+}
+
+/// Raw 1 and raw 4 each in two copies under one key. Raw 1's edition joins
+/// English 1's work and raw 4's follows into the English series: each spare
+/// row ends on the work its edition landed on, under the key it moved with,
+/// and none stays behind.
+#[test]
+fn a_spare_goes_where_its_edition_goes() {
+    let shelf = Shelf::new("joins-spare-goes");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let again = |n: u32| format!("Oshinoko/Oshinoko v{n:02} (2).cbz");
+    let mut raws: Vec<String> = (1..=4).map(oshinoko).collect();
+    raws.extend([again(1), again(4)]);
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let (shown1, spare1) = shown_and_spares(&conn, &shelved.raw, &[oshinoko(1), again(1)]);
+    let (shown4, spare4) = shown_and_spares(&conn, &shelved.raw, &[oshinoko(4), again(4)]);
+    let (first, fourth) = (holder(&conn, &shown1), holder(&conn, &shown4));
+    assert_eq!(
+        spared(&conn),
+        [
+            (first, "ja".to_owned(), spare1[0].clone()),
+            (fourth, "ja".to_owned(), spare4[0].clone())
+        ],
+        "the fixture: each raw's spare on its own work"
+    );
+    assert_eq!(
+        (reasons(&conn, first), reasons(&conn, fourth)),
+        (
+            vec![reason("ja", Some("name"))],
+            vec![reason("ja", Some("name"))]
+        ),
+        "the fixture: each raw's copies tie but for their names"
+    );
+    pair(&conn, &shelved.en(&conn, 1), &shown1, 0.95);
+    shelved.pair_volumes(&conn, &[2, 3]);
+
+    let report = derive::derive(&conn).expect("derives");
+
+    let english = holder(&conn, &shelved.en(&conn, 1));
+    assert_eq!(
+        (
+            holder(&conn, &shown1),
+            holder(&conn, &shown4),
+            work(&conn, fourth),
+            report.followed
+        ),
+        (english, fourth, raw_at("Oshi", 4), 1),
+        "the fixture: raw 1 joined English 1, and raw 4 followed on its work"
+    );
+    let mut expected = vec![
+        (english, "ja".to_owned(), spare1[0].clone()),
+        (fourth, "ja".to_owned(), spare4[0].clone()),
+    ];
+    expected.sort();
+    assert_eq!(spared(&conn), expected, "each spare where its edition went");
+    assert_eq!(
+        (reasons(&conn, english), reasons(&conn, fourth)),
+        (
+            vec![reason("en", None), reason("ja", Some("name"))],
+            vec![reason("ja", Some("name"))]
+        ),
+        "and why it shows its copy"
+    );
+}
+
+/// Each edition of work `id` with why it shows its copy, by key.
+fn reasons(conn: &Connection, id: i64) -> Vec<(String, Option<String>)> {
+    conn.prepare("SELECT key, shown_by FROM edition WHERE work_id = ?1 ORDER BY key")
+        .and_then(|mut stmt| {
+            stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .unwrap_or_else(|e| panic!("the reasons of work {id}: {e}"))
+}
+
+fn reason(key: &str, by: Option<&str>) -> (String, Option<String>) {
+    (key.to_owned(), by.map(str::to_owned))
+}
+
+/// The Oshinoko raw, whose copy of more pages shows, shares a work with a
+/// scanlation under the Oshi work's key, so the raw joins Oshi and the
+/// scanlation stays. Left behind, the scanlation hosts the Kaguya raw, one
+/// copy arriving under the key the Oshinoko raw left. The raw's reason goes
+/// with it, and none is left behind for the Kaguya raw to take.
+#[test]
+fn a_reason_goes_with_its_edition_and_none_stays_for_its_key() {
+    let shelf = Shelf::new("joins-reason-moves");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (file, longer, kaguya) = (
+        "Oshinoko/v01/Oshinoko v01.cbz",
+        "Oshinoko/v01/Oshinoko v01 (2).cbz",
+        "Kaguya/v01/Kaguya v01.cbz",
+    );
+    let english = "Oshi/v01/Oshi v01.cbz";
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english]);
+    write_archive(&shelf.path("Raw", longer), 4);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[file]);
+    let scans = shelf.directory(&conn, "Scans", "Manga", EN_SCANS, &[file]);
+    let others = shelf.directory(&conn, "Other raws", "Manga", RAW, &[kaguya]);
+    derive::derive(&conn).expect("derives");
+    let en = digest(&conn, &volumes, english);
+    let shown = digest(&conn, &raw, longer);
+    let scanned = digest(&conn, &scans, file);
+    let guest = digest(&conn, &others, kaguya);
+    for file in [&en, &shown, &scanned, &guest] {
+        read(&conn, file, "whole");
+    }
+    let old = holder(&conn, &shown);
+    assert_eq!(
+        (holder(&conn, &scanned), reasons(&conn, old)),
+        (old, vec![reason("en", None), reason("ja", Some("pages"))]),
+        "the fixture: the raw shows its copy of more pages, beside the scanlation"
+    );
+    pair(&conn, &en, &shown, 0.97);
+    pair(&conn, &scanned, &guest, 0.95);
+
+    derive::derive(&conn).expect("derives the joins");
+
+    let host = holder(&conn, &en);
+    assert_eq!(
+        (
+            holder(&conn, &shown),
+            holder(&conn, &scanned),
+            holder(&conn, &guest)
+        ),
+        (host, old, old),
+        "the fixture: the raw joined Oshi, and the Kaguya raw the scanlation under its key"
+    );
+    assert_eq!(
+        (reasons(&conn, host), reasons(&conn, old)),
+        (
+            vec![reason("en", None), reason("ja", Some("pages"))],
+            vec![reason("en", None), reason("ja", None)]
+        ),
+        "the raw's reason went with it, and the Kaguya raw has none"
+    );
+}
+
+/// Raws 1 and 3 join Oshi and raw 2 joins Oshi Alt, raw 2 holding two spares
+/// beside it: counted, its spares would give Oshi Alt three to Oshi's two.
+/// By the shown copies alone Oshi leads, and raw 4 follows into it.
+#[test]
+fn a_spare_casts_no_vote_in_a_follow() {
+    let shelf = Shelf::new("joins-spare-no-vote");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let alt = "Oshi Alt/v02/Oshi Alt v02.cbz".to_owned();
+    let copies = [
+        oshinoko(2),
+        "Oshinoko/Oshinoko v02 (2).cbz".to_owned(),
+        "Oshinoko/Oshinoko v02 (3).cbz".to_owned(),
+    ];
+    let mut raws: Vec<String> = (1..=4).map(oshinoko).collect();
+    raws.extend(copies[1..].iter().cloned());
+    let shelved = shelved(&shelf, &conn, &[oshi(1), oshi(3), alt.clone()], &raws);
+    let other = digest(&conn, &shelved.volumes, &alt);
+    let (shown2, spares2) = shown_and_spares(&conn, &shelved.raw, &copies);
+    assert_eq!(spares2.len(), 2, "the fixture: raw 2 holds two spares");
+    let fourth = holder(&conn, &shelved.ja(&conn, 4));
+    shelved.pair_volumes(&conn, &[1, 3]);
+    pair(&conn, &other, &shown2, 0.95);
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (
+            holder(&conn, &shown2),
+            holder(&conn, &shelved.ja(&conn, 1)),
+            holder(&conn, &shelved.ja(&conn, 3))
+        ),
+        (
+            holder(&conn, &other),
+            holder(&conn, &shelved.en(&conn, 1)),
+            holder(&conn, &shelved.en(&conn, 3))
+        ),
+        "the fixture: raw 2 joined Oshi Alt, raws 1 and 3 Oshi"
+    );
+    assert_eq!(
+        (
+            holder(&conn, &shelved.ja(&conn, 4)),
+            work(&conn, fourth),
+            report.followed
+        ),
+        (fourth, raw_at("Oshi", 4), 1),
+        "raw 4 follows into Oshi, which two shown copies lead"
+    );
+}
+
+/// Raw 1 in two copies, both read whole: only the copy its edition shows
+/// takes part in matching, as the match pass reads members.
+#[test]
+fn a_spare_takes_no_part() {
+    let shelf = Shelf::new("joins-spare-no-part");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let copies = [oshinoko(1), "Oshinoko/Oshinoko v01 (2).cbz".to_owned()];
+    shelved(&shelf, &conn, &[], &copies);
+    // Read from the derive's groups rather than the members, so a spare
+    // written as a member shows here, in what the match pass reads.
+    let made = groups(&conn);
+    let raw = volume("Oshinoko", 1.0);
+    let shown = made[&raw].editions["ja"][0].sha256.clone();
+    assert_eq!(
+        (
+            members(&made, &raw, "ja"),
+            spares_at(&made, &raw, "ja").len()
+        ),
+        (1, 1),
+        "the fixture: raw 1 shows one copy and holds the other as its spare"
+    );
+
+    let taking_part = matches::participants(&conn, 1).expect("lists the participants");
+
+    assert_eq!(
+        taking_part
+            .iter()
+            .map(|p| p.sha256.as_str())
+            .collect::<Vec<_>>(),
+        [shown.as_str()],
+        "the shown copy alone"
+    );
+}
+
+/// A file of `candidate`'s bytes at `rel_path` under its directory.
+fn bytes_again(candidate: &derive::Candidate, rel_path: &str) -> derive::Candidate {
+    derive::Candidate {
+        path: candidate.path.replace(&candidate.rel_path, rel_path),
+        rel_path: rel_path.to_owned(),
+        root_id: candidate.root_id,
+        sha256: candidate.sha256.clone(),
+        pages: candidate.pages,
+        format: candidate.format,
+        chapter: None,
+        part: None,
+        title: None,
+        kind: candidate.kind.clone(),
+        language: candidate.language.clone(),
+        copies: Vec::new(),
+        spares: Vec::new(),
+        frozen: false,
+        held_by_rule: false,
+        joined_by: None,
+    }
+}
+
+/// Bytes two groups hold take no part: a pair names a file by its digest,
+/// so it cannot say which of the two would move. `place` files a digest
+/// once, so no derive makes such groups, and they are built by hand here, as
+/// a caller cutting candidates of its own could build them: the raw's file
+/// again as the only file of a second volume's edition.
+#[test]
+fn bytes_two_groups_hold_take_no_part() {
+    let shelf = Shelf::new("joins-bytes-twice");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    english_and_raw(&shelf, &conn);
+    let mut made = groups(&conn);
+    assert_eq!(
+        applying(&conn, &made).edges.len(),
+        1,
+        "the fixture: the pair applies"
+    );
+    let twin = bytes_again(
+        &made[&volume("Oshinoko", 1.0)].editions["ja"][0],
+        "Twice/v05/Twice v05.cbz",
+    );
+    made.insert(
+        volume("Twice", 5.0),
+        Group {
+            series: "Twice".to_owned(),
+            volume: Some(5.0),
+            through: None,
+            editions: BTreeMap::from([("ja".to_owned(), vec![twin])]),
+            shown_by: BTreeMap::new(),
+            copy_of: BTreeMap::new(),
+            automatic: BTreeMap::new(),
+            hub_hint: None,
+        },
+    );
+
+    let found = applying(&conn, &made);
+
+    assert!(
+        found.edges.is_empty() && found.together.is_empty(),
+        "the raw's bytes, held twice, take no part: {found:?}"
+    );
+}
+
+// --- A content link belongs to its copy set (copies spec §3, §4) ------------
+
+/// The raw's two copies of volume 1, three pages each: `v01` shows by its
+/// name and `v01b` is its spare.
+const RAW_V01: &str = "Oshinoko/v01/Oshinoko v01.cbz";
+const RAW_V01B: &str = "Oshinoko/v01/Oshinoko v01b.cbz";
+
+/// What [`linked_through_v01`] makes: the three digests, the pair and the
+/// English work, and the raw's directory.
+struct LinkedSet {
+    en: String,
+    v01: String,
+    v01b: String,
+    pair: i64,
+    english: i64,
+    raw: Root,
+}
+
+/// English volume 1, in a directory of its own, and the raw's two copies of
+/// it, every file read whole; `v01` paired with the English volume at 0.95,
+/// and derived, so the raw's set joins the English work, where reader 1 then
+/// has a place and a note on the raw.
+fn linked_through_v01(shelf: &Shelf, conn: &Connection) -> LinkedSet {
+    linked_through_v01_in(shelf, conn, true)
+}
+
+/// [`linked_through_v01`], its files written into `shelf` only when `write`,
+/// so a second store reads the first one's bytes.
+fn linked_through_v01_in(shelf: &Shelf, conn: &Connection, write: bool) -> LinkedSet {
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let files = |files: &[&'static str]| if write { files.to_vec() } else { Vec::new() };
+    let volumes = shelf.directory(conn, "Volumes", "Manga", VOLUMES, &files(&[english_file]));
+    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &files(&[RAW_V01, RAW_V01B]));
+    derive::derive(conn).expect("derives");
+    let en = digest(conn, &volumes, english_file);
+    let (v01, v01b) = (digest(conn, &raw, RAW_V01), digest(conn, &raw, RAW_V01B));
+    for file in [&en, &v01, &v01b] {
+        read(conn, file, "whole");
+    }
+    let id = pair(conn, &en, &v01, 0.95);
+    derive::derive(conn).expect("derives the join");
+    let english = holder(conn, &en);
+    reader(conn);
+    place(conn, english, "ja", 2);
+    note(conn, english, "ja", RAW_NOTE, "on the raw");
+    LinkedSet {
+        en,
+        v01,
+        v01b,
+        pair: id,
+        english,
+        raw,
+    }
+}
+
+/// An edition as [`sets_on`] reads one: its key, its members' digests in
+/// member order, the pair that joined it, why it shows its copy, and each
+/// spare's digest, how it was found and its pair, in pick order.
+type SetRow = (
+    String,
+    Vec<String>,
+    Option<i64>,
+    Option<String>,
+    Vec<(String, String, Option<i64>)>,
+);
+
+/// Each edition of work `work`, by key.
+fn sets_on(conn: &Connection, work: i64) -> Vec<SetRow> {
+    let editions: Vec<(i64, String, Option<i64>, Option<String>)> = conn
+        .prepare("SELECT id, key, joined_by, shown_by FROM edition WHERE work_id = ?1 ORDER BY key")
+        .and_then(|mut stmt| {
+            stmt.query_map([work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .unwrap_or_else(|e| panic!("the editions of work {work}: {e}"));
+    editions
+        .into_iter()
+        .map(|(id, key, joined_by, shown_by)| {
+            let members: Vec<String> = conn
+                .prepare("SELECT sha256 FROM member WHERE edition_id = ?1 ORDER BY ordinal")
+                .and_then(|mut stmt| stmt.query_map([id], |r| r.get(0))?.collect())
+                .expect("reads the members");
+            let spares: Vec<(String, String, Option<i64>)> = conn
+                .prepare(
+                    "SELECT sha256, how, pair_id FROM spare WHERE edition_id = ?1
+                      ORDER BY ordinal, path",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect()
+                })
+                .expect("reads the spares");
+            (key, members, joined_by, shown_by, spares)
+        })
+        .collect()
+}
+
+/// An edition as [`sets_on`] reads one.
+fn set_row(
+    key: &str,
+    members: &[&str],
+    joined_by: Option<i64>,
+    shown_by: Option<&str>,
+    spares: &[(&str, &str, Option<i64>)],
+) -> SetRow {
+    (
+        key.to_owned(),
+        members.iter().map(|&member| member.to_owned()).collect(),
+        joined_by,
+        shown_by.map(str::to_owned),
+        spares
+            .iter()
+            .map(|&(digest, how, pair)| (digest.to_owned(), how.to_owned(), pair))
+            .collect(),
+    )
+}
+
+impl LinkedSet {
+    /// The English work's editions as the join left them: `v01` shown by
+    /// its name, joined by its pair, and `v01b` its spare by name.
+    fn as_joined(&self) -> Vec<SetRow> {
+        vec![
+            set_row("en", &[&self.en], None, None, &[]),
+            set_row(
+                "ja",
+                &[&self.v01],
+                Some(self.pair),
+                Some("name"),
+                &[(&self.v01b, "name", None)],
+            ),
+        ]
+    }
+
+    /// The English work's editions once `v01b` is picked: `v01b` shown by
+    /// the pick, `v01` its spare by the pair that found it.
+    fn as_picked(&self) -> Vec<SetRow> {
+        vec![
+            set_row("en", &[&self.en], None, None, &[]),
+            set_row(
+                "ja",
+                &[&self.v01b],
+                Some(self.pair),
+                Some("pick"),
+                &[(&self.v01, "content", Some(self.pair))],
+            ),
+        ]
+    }
+
+    /// An admin's pick of `v01b`, dropping any pick of `v01`.
+    fn pick_v01b(&self, conn: &Connection) {
+        crate::copies::put_pick(conn, &self.v01b, None, std::slice::from_ref(&self.v01))
+            .expect("picks v01b");
+    }
+}
+
+/// Copies spec §3 and §4: a content link belongs to its copy set. The raw's
+/// set joined English volume 1 through `v01`, and an admin shows `v01b`,
+/// which no pair names: the set stays on the English work, `v01b` shown by
+/// the pick and `v01` its spare by the pair that found it; the work keeps its
+/// id, series, volume and hub, the reader's place and note stay as they were,
+/// and no other work holds the raw. Linked through its shown copy alone, the
+/// set would leave for a work of its own in the raw's series, and the
+/// reader's rows with it.
+#[test]
+fn a_pick_of_a_copy_no_pair_names_keeps_its_set_on_the_work_it_joined() {
+    let shelf = Shelf::new("joins-pick-keeps-link");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let set = linked_through_v01(&shelf, &conn);
+    assert_eq!(
+        sets_on(&conn, set.english),
+        set.as_joined(),
+        "the fixture: the raw's set on the English work, joined through v01"
+    );
+    let was = work(&conn, set.english);
+    let (places_before, notes_before) = (places(&conn), noted(&conn));
+    assert_eq!(
+        (places_before.len(), notes_before.len()),
+        (1, 1),
+        "the fixture: a place and a note on the raw"
+    );
+    set.pick_v01b(&conn);
+
+    derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        holders(&conn, &set.v01b),
+        [set.english],
+        "v01b shows on the English work"
+    );
+    assert_eq!(
+        sets_on(&conn, set.english),
+        set.as_picked(),
+        "one raw edition, v01b shown by the pick and v01 its spare by the pair"
+    );
+    assert_eq!(
+        work(&conn, set.english),
+        was,
+        "the work keeps its series, volume and hub"
+    );
+    assert_eq!(
+        (count(&conn, "SELECT count(*) FROM work"), workless(&conn)),
+        (1, vec!["Oshinoko".to_owned()]),
+        "no other work holds the raw"
+    );
+    assert_eq!(places(&conn), places_before, "the reader's place as it was");
+    assert_eq!(noted(&conn), notes_before, "and the note");
+}
+
+/// Undoing that pick shows `v01` again by its name, `v01b` its spare by
+/// name, on the English work still, with the reader's rows as they were.
+#[test]
+fn undoing_a_pick_under_a_link_shows_the_linked_copy_where_it_joined() {
+    let shelf = Shelf::new("joins-pick-undone-under-link");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let set = linked_through_v01(&shelf, &conn);
+    let (places_before, notes_before) = (places(&conn), noted(&conn));
+    set.pick_v01b(&conn);
+    derive::derive(&conn).expect("derives the pick");
+    assert_eq!(
+        sets_on(&conn, set.english),
+        set.as_picked(),
+        "the fixture: v01b shown by the pick on the English work"
+    );
+
+    assert!(
+        crate::copies::drop_pick(&conn, &set.v01b).expect("drops the pick"),
+        "the pick stood"
+    );
+    derive::derive(&conn).expect("derives the undo");
+
+    assert_eq!(
+        sets_on(&conn, set.english),
+        set.as_joined(),
+        "v01 shown by its name again, on the English work"
+    );
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM work"),
+        1,
+        "no other work holds the raw"
+    );
+    assert_eq!(
+        (places(&conn), noted(&conn)),
+        (places_before, notes_before),
+        "the reader's place and note as they were"
+    );
+}
+
+/// A derive after that pick has been derived commits nothing: the edition
+/// stores `pick`, its spare by the pair and the pair's mark as the pick
+/// left them, so a pass that read any of them as changed would rewrite the
+/// work.
+#[test]
+fn a_derive_after_a_pick_under_a_link_commits_nothing() {
+    let shelf = Shelf::new("joins-pick-under-link-quiet");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = linked_through_v01(&shelf, &conn);
+    set.pick_v01b(&conn);
+    derive::derive(&conn).expect("derives the pick");
+    assert_eq!(
+        sets_on(&conn, set.english),
+        set.as_picked(),
+        "the fixture: v01b shown by the pick on the English work"
+    );
+    let changes = conn.total_changes();
+    let counter = crate::structure::version(&conn).expect("reads");
+
+    let (commits, quiet) = commits_during(&mut conn, derive::derive);
+    quiet.expect("a derive over nothing changed");
+
+    assert_eq!(commits, 0, "no write transaction committed");
+    assert_eq!(conn.total_changes(), changes, "no row changed");
+    assert_eq!(
+        crate::structure::version(&conn).expect("reads"),
+        counter,
+        "the structure counter stays"
+    );
+}
+
+/// With the library's copies switch on, each copy is an edition: `ja`
+/// shows `v01`, joined by its pair, and `ja-2` shows `v01b`, brought
+/// along by its name and marked by the same pair. A pick of `v01b` keys it
+/// `ja` and `v01` `ja-2`, and both stay on the English work, each marked
+/// by the pair.
+#[test]
+fn with_each_copy_an_edition_a_pick_keeps_both_on_the_work_they_joined() {
+    let shelf = Shelf::new("joins-pick-apart-under-link");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let set = linked_through_v01(&shelf, &conn);
+    libraries::set_each_copy_an_edition(&conn, library_of_root(&conn, set.raw.id), true)
+        .expect("turns the switch on");
+    derive::derive(&conn).expect("derives each copy an edition");
+    assert_eq!(
+        sets_on(&conn, set.english),
+        [
+            set_row("en", &[&set.en], None, None, &[]),
+            set_row("ja", &[&set.v01], Some(set.pair), None, &[]),
+            set_row("ja-2", &[&set.v01b], Some(set.pair), None, &[]),
+        ],
+        "the fixture: each copy an edition on the English work"
+    );
+    set.pick_v01b(&conn);
+
+    derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        sets_on(&conn, set.english),
+        [
+            set_row("en", &[&set.en], None, None, &[]),
+            set_row("ja", &[&set.v01b], Some(set.pair), None, &[]),
+            set_row("ja-2", &[&set.v01], Some(set.pair), None, &[]),
+        ],
+        "v01b keyed ja and v01 ja-2, both on the English work"
+    );
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM work"),
+        1,
+        "no other work holds the raw"
+    );
+}
+
+/// With the copies switch on, `ja-2` names `ja`, the key its set's best
+/// keeps, on the English work the set joined, before a pick and after one
+/// swaps the two copies' keys; `en` and `ja` name none.
+#[test]
+fn a_copy_edition_names_its_sets_key_on_the_work_it_joined() {
+    let shelf = Shelf::new("joins-copy-of-under-link");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let set = linked_through_v01(&shelf, &conn);
+    libraries::set_each_copy_an_edition(&conn, library_of_root(&conn, set.raw.id), true)
+        .expect("turns the switch on");
+    derive::derive(&conn).expect("derives each copy an edition");
+    let named = || -> Vec<(String, Option<String>)> {
+        conn.prepare("SELECT key, copy_of FROM edition WHERE work_id = ?1 ORDER BY key")
+            .and_then(|mut stmt| {
+                stmt.query_map([set.english], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .expect("reads each edition's set")
+    };
+    let expected = [
+        ("en".to_owned(), None),
+        ("ja".to_owned(), None),
+        ("ja-2".to_owned(), Some("ja".to_owned())),
+    ];
+    assert_eq!(named(), expected, "before the pick");
+    let automatic = || -> Option<String> {
+        conn.query_row(
+            "SELECT automatic FROM edition WHERE work_id = ?1 AND key = 'ja'",
+            [set.english],
+            |r| r.get(0),
+        )
+        .expect("reads the plain key's automatic copy")
+    };
+    assert_eq!(
+        automatic(),
+        None,
+        "no pick, so the copy shown is the automatic one"
+    );
+    let shown: String = conn
+        .query_row(
+            "SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1 AND e.key = 'ja' ORDER BY m.ordinal LIMIT 1",
+            [set.english],
+            |r| r.get(0),
+        )
+        .expect("reads the copy the plain key shows");
+    set.pick_v01b(&conn);
+
+    derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(named(), expected, "after the pick swaps the keys");
+    assert_eq!(
+        automatic(),
+        Some(shown),
+        "the plain key keeps, through the join, the copy it showed before the pick"
+    );
+}
+
+/// Both raw copies paired with English volume 1, each pair with runs of its
+/// own: the set joins once, and its alignment is the pair of the copy it
+/// shows, as the other pair's runs number the pages of a spare. A second
+/// derive writes nothing, where both pairs written in turn onto the one
+/// alignment would rewrite it on every derive.
+#[test]
+fn of_two_copies_paired_with_one_volume_the_shown_copys_pair_aligns() {
+    let shelf = Shelf::new("joins-two-copies-aligned");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english_file]);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[RAW_V01, RAW_V01B]);
+    derive::derive(&conn).expect("derives");
+    let en = digest(&conn, &volumes, english_file);
+    let (v01, v01b) = (digest(&conn, &raw, RAW_V01), digest(&conn, &raw, RAW_V01B));
+    for file in [&en, &v01, &v01b] {
+        read(&conn, file, "whole");
+    }
+    let shown = paged_pair(&conn, (&en, 3), (&v01, 3), &[[0, 1, 1, 2]], Some(0.75));
+    let spared = paged_pair(&conn, (&en, 3), (&v01b, 3), &[[0, 2, 0, 2]], Some(0.5));
+
+    derive::derive(&conn).expect("derives the join");
+
+    let english = holder(&conn, &en);
+    assert_eq!(
+        sets_on(&conn, english),
+        [
+            set_row("en", &[&en], None, None, &[]),
+            set_row(
+                "ja",
+                &[&v01],
+                Some(shown),
+                Some("name"),
+                &[(&v01b, "content", Some(spared))]
+            ),
+        ],
+        "the fixture: the set joined by v01's pair, v01b its spare by its own"
+    );
+    let stored = alignments(&conn, english);
+    assert_eq!(
+        stored
+            .iter()
+            .map(|alignment| (
+                alignment.from.as_str(),
+                alignment.to.as_str(),
+                alignment.runs.clone(),
+                alignment.solver.as_ref().map(|solver| solver.floor)
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            "en",
+            "ja",
+            vec![paired((0, 1), (1, 2)), unpaired((2, 2))],
+            Some(0.75)
+        )],
+        "one alignment, v01's runs and floor"
+    );
+    let (rows, runs, changes) = (alignment_rows(&conn), run_rows(&conn), conn.total_changes());
+
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("derives again");
+
+    assert_eq!(alignment_rows(&conn), rows, "each alignment row as it was");
+    assert_eq!(run_rows(&conn), runs, "each run row as it was");
+    assert_eq!(commits, 0, "no write transaction committed");
+    assert_eq!(conn.total_changes(), changes, "no row changed");
+}
+
+/// Both raw copies paired with English volume 1 and the set joined through
+/// `v01`, the copy it shows; the admin splits that pair, and the set goes
+/// back to a work of its own in the raw's series. Then the admin shows
+/// `v01b`: the set stays apart, though `v01b`'s pair would join it again,
+/// as `v01`, its spare now, is split from the English volume. A Split, like
+/// a link, belongs to the set.
+#[test]
+fn a_pick_after_a_split_keeps_the_set_apart_from_another_copys_pair() {
+    let shelf = Shelf::new("joins-pick-after-a-split");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let set = linked_through_v01(&shelf, &conn);
+    let other = pair(&conn, &set.en, &set.v01b, 0.95);
+    derive::derive(&conn).expect("derives");
+    assert_eq!(
+        sets_on(&conn, set.english),
+        [
+            set_row("en", &[&set.en], None, None, &[]),
+            set_row(
+                "ja",
+                &[&set.v01],
+                Some(set.pair),
+                Some("name"),
+                &[(&set.v01b, "content", Some(other))]
+            ),
+        ],
+        "the fixture: the set on the English work, joined through v01, v01b a spare by its own pair"
+    );
+    let split = matches::splits_for(&conn, set.pair, &set.v01)
+        .expect("reads what the Split splits")
+        .expect("the pair names v01");
+    assert_eq!(split, [set.pair], "the fixture: v01b's pair stays scored");
+    matches::set_state(&conn, &split, State::Split, None).expect("splits");
+    derive::derive(&conn).expect("derives the Split");
+    let own = holder(&conn, &set.v01);
+    assert_eq!(
+        (
+            work(&conn, own),
+            sets_on(&conn, own),
+            sets_on(&conn, set.english)
+        ),
+        (
+            raw_at("Oshinoko", 1),
+            vec![set_row(
+                "ja",
+                &[&set.v01],
+                None,
+                Some("name"),
+                &[(&set.v01b, "name", None)]
+            )],
+            vec![set_row("en", &[&set.en], None, None, &[])]
+        ),
+        "the fixture: the whole set on a work of its own in the raw's series"
+    );
+    set.pick_v01b(&conn);
+
+    derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        (
+            holders(&conn, &set.v01b),
+            sets_on(&conn, own),
+            sets_on(&conn, set.english)
+        ),
+        (
+            vec![own],
+            vec![set_row(
+                "ja",
+                &[&set.v01b],
+                None,
+                Some("pick"),
+                &[(&set.v01, "name", None)]
+            )],
+            vec![set_row("en", &[&set.en], None, None, &[])]
+        ),
+        "the set apart still, v01b shown by the pick, pair {other} unused"
+    );
+}
+
+/// The raw's work given a hand title holds its set where it is, so the pair
+/// of `v01`, the copy it shows, joins nothing. An admin then shows `v01b`:
+/// the set is held still, by `v01`'s bytes on that work, though `v01` is
+/// now a spare whose pair would join the set to the English work. Read by
+/// the copy it shows alone, the hold would lapse with the pick.
+#[test]
+fn a_hand_value_holds_a_set_whichever_copy_it_shows() {
+    let shelf = Shelf::new("joins-hand-holds-the-set");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english_file]);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[RAW_V01, RAW_V01B]);
+    derive::derive(&conn).expect("derives");
+    let en = digest(&conn, &volumes, english_file);
+    let (v01, v01b) = (digest(&conn, &raw, RAW_V01), digest(&conn, &raw, RAW_V01B));
+    for file in [&en, &v01, &v01b] {
+        read(&conn, file, "whole");
+    }
+    let own = holder(&conn, &v01);
+    conn.execute(
+        "UPDATE work SET title_hand = 'Oshi no Ko' WHERE id = ?1",
+        [own],
+    )
+    .expect("an admin titles the raw's work");
+    let id = pair(&conn, &en, &v01, 0.95);
+    derive::derive(&conn).expect("derives");
+    assert_eq!(
+        (holders(&conn, &v01), sets_on(&conn, own)),
+        (
+            vec![own],
+            vec![set_row(
+                "ja",
+                &[&v01],
+                None,
+                Some("name"),
+                &[(&v01b, "name", None)]
+            )]
+        ),
+        "the fixture: the hand value holds the set on its own work"
+    );
+    crate::copies::put_pick(&conn, &v01b, None, std::slice::from_ref(&v01)).expect("picks v01b");
+
+    derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        (holders(&conn, &v01b), sets_on(&conn, own)),
+        (
+            vec![own],
+            vec![set_row(
+                "ja",
+                &[&v01b],
+                None,
+                Some("pick"),
+                &[(&v01, "name", None)]
+            )]
+        ),
+        "the set held on its own work, v01b shown by the pick, pair {id} unused"
+    );
+}
+
+/// The raw's volume 1 as one file and as two chapter files, the chapters
+/// showing by their pages and the file their spare; the file paired with
+/// English volume 1, as from a scan before the chapters came. The set joins
+/// the English work through its spare, its two chapter files shown there,
+/// though an edition of two files takes part through none of them.
+#[test]
+fn a_set_showing_its_chapters_joins_through_its_volume_file() {
+    let shelf = Shelf::new("joins-chapters-through-a-spare");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let chapters = [
+        "Oshinoko/v01/Oshinoko v01 c001.cbz",
+        "Oshinoko/v01/Oshinoko v01 c002.cbz",
+    ];
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english_file]);
+    let raw = shelf.directory(
+        &conn,
+        "Raw",
+        "Manga",
+        RAW,
+        &[RAW_V01, chapters[0], chapters[1]],
+    );
+    derive::derive(&conn).expect("derives");
+    let en = digest(&conn, &volumes, english_file);
+    let v01 = digest(&conn, &raw, RAW_V01);
+    let [c1, c2] = chapters.map(|chapter| digest(&conn, &raw, chapter));
+    for file in [&en, &v01, &c1, &c2] {
+        read(&conn, file, "whole");
+    }
+    let own = holder(&conn, &c1);
+    assert_eq!(
+        sets_on(&conn, own),
+        [set_row(
+            "ja",
+            &[&c1, &c2],
+            None,
+            Some("pages"),
+            &[(&v01, "name", None)]
+        )],
+        "the fixture: the chapters shown by their pages, the file their spare"
+    );
+    let id = pair(&conn, &en, &v01, 0.95);
+
+    derive::derive(&conn).expect("derives the join");
+
+    let english = holder(&conn, &en);
+    assert_eq!(
+        sets_on(&conn, english),
+        [
+            set_row("en", &[&en], None, None, &[]),
+            set_row(
+                "ja",
+                &[&c1, &c2],
+                Some(id),
+                Some("pages"),
+                &[(&v01, "content", Some(id))]
+            ),
+        ],
+        "the set on the English work, the chapters shown, the file its spare by the pair"
+    );
+}
+
+/// Both raw copies paired with English volume 1, at one score and at each
+/// higher than the other, stored in either order, the set showing `v01`:
+/// each store marks the raw's edition by `v01`'s pair, the copy it shows,
+/// so the edition shows its match, and `v01b` is its spare by content with
+/// its own pair, a row offering that pair's Split. Edges are taken best
+/// first, so read from the pair that linked the set, the edition would be
+/// marked by `v01b`'s wherever that scores higher or was stored first.
+#[test]
+fn two_pairs_of_one_set_mark_it_by_its_shown_copys_whatever_their_scores_and_order() {
+    let shelf = Shelf::new("joins-two-pairs-one-set");
+    let laid = |scores: [f64; 2], reversed: bool| {
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let english_file = "Oshi/v01/Oshi v01.cbz";
+        let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english_file]);
+        let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[RAW_V01, RAW_V01B]);
+        derive::derive(&conn).expect("derives");
+        let en = digest(&conn, &volumes, english_file);
+        let (v01, v01b) = (digest(&conn, &raw, RAW_V01), digest(&conn, &raw, RAW_V01B));
+        for file in [&en, &v01, &v01b] {
+            read(&conn, file, "whole");
+        }
+        let mut copies = [(&v01, scores[0]), (&v01b, scores[1])];
+        if reversed {
+            copies.reverse();
+        }
+        for (copy, v) in copies {
+            pair(&conn, &en, copy, v);
+        }
+        derive::derive(&conn).expect("derives the join");
+        let english = holder(&conn, &en);
+        let by_files = |pair: Option<i64>| pair.map(|id| named(&conn, id));
+        let marked: Vec<(String, [String; 2])> = matches::marks(&conn, english)
+            .expect("reads the marks")
+            .matched
+            .into_iter()
+            .map(|(key, (id, _))| (key, named(&conn, id)))
+            .collect();
+        let sets: Vec<_> = sets_on(&conn, english)
+            .into_iter()
+            .map(|(key, members, joined_by, shown_by, spares)| {
+                (
+                    key,
+                    members,
+                    by_files(joined_by),
+                    shown_by,
+                    spares
+                        .into_iter()
+                        .map(|(digest, how, pair)| (digest, how, by_files(pair)))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let sorted = |one: &str, two: &str| {
+            let mut both = [one.to_owned(), two.to_owned()];
+            both.sort();
+            both
+        };
+        let expected = vec![
+            ("en".to_owned(), vec![en.clone()], None, None, vec![]),
+            (
+                "ja".to_owned(),
+                vec![v01.clone()],
+                Some(sorted(&en, &v01)),
+                Some("name".to_owned()),
+                vec![(v01b.clone(), "content".to_owned(), Some(sorted(&en, &v01b)))],
+            ),
+        ];
+        (
+            sets,
+            expected,
+            marked,
+            vec![("ja".to_owned(), sorted(&en, &v01))],
+        )
+    };
+
+    for scores in [[0.95, 0.95], [0.95, 0.97], [0.97, 0.95]] {
+        for reversed in [false, true] {
+            let (sets, expected, marked, mark) = laid(scores, reversed);
+            assert_eq!(
+                sets, expected,
+                "scores {scores:?}, stored reversed {reversed}: marked by v01's pair, v01b a spare by its own"
+            );
+            assert_eq!(
+                marked, mark,
+                "scores {scores:?}, stored reversed {reversed}: the edition shows its match"
+            );
+        }
+    }
+}
+
+// --- An edition's alignment is its shown copy's own (copies spec §3, §4) ----
+
+/// Two keys come back the smaller first whichever is given first, and one
+/// key twice as itself twice: an alignment the joins want, a stale one and a
+/// stored pair are each looked up by what this answers.
+#[test]
+fn ordered_puts_the_smaller_of_two_first() {
+    let both = |one: &str, two: &str| [one.to_owned(), two.to_owned()];
+    assert_eq!(
+        [
+            ordered("ja", "en"),
+            ordered("en", "ja"),
+            ordered("en", "en")
+        ],
+        [both("en", "ja"), both("en", "ja"), both("en", "en")],
+        "each two keys, the smaller first"
+    );
+}
+
+/// `one` and `two`, each with its page count, stored as a pair at `v` with
+/// the pass's whole-page `runs` from `one`'s pages to `two`'s, as
+/// [`paged_pair`] stores one at 0.95. Answers the pair's id.
+fn scored_pair(conn: &Connection, (one, two): (&str, &str), runs: &[[u32; 4]], v: f64) -> i64 {
+    let scored = NewPair {
+        sha_a: one.to_owned(),
+        sha_b: two.to_owned(),
+        v,
+        long_paired: runs.iter().map(|[start, end, ..]| end - start + 1).sum(),
+        a_slots: 3,
+        b_slots: 3,
+        a_pages: 3,
+        b_pages: 3,
+        floor: Some(0.75),
+        runs: runs
+            .iter()
+            .map(|&[a_start, a_end, b_start, b_end]| {
+                (
+                    PageRange::new(a_start, a_end),
+                    PageRange::new(b_start, b_end),
+                )
+            })
+            .collect(),
+    };
+    matches::store(conn, &[scored], one, 1, 1).expect("stores the pair");
+    conn.query_row(
+        "SELECT id FROM content_match WHERE ?1 IN (sha_a, sha_b) AND ?2 IN (sha_a, sha_b)",
+        [one, two],
+        |r| r.get(0),
+    )
+    .expect("the pair's id")
+}
+
+/// The runs of `v01`'s pair from the English volume, as an alignment from it
+/// reads them, and `v01b`'s: each its own, so a copy's runs read under the
+/// other copy show.
+fn v01_runs() -> Vec<RunEntry> {
+    vec![paired((0, 1), (1, 2)), unpaired((2, 2))]
+}
+
+fn v01b_runs() -> Vec<RunEntry> {
+    vec![paired((0, 2), (0, 2))]
+}
+
+/// What [`copies_paired`] makes.
+struct CopiesPaired {
+    en: String,
+    v01: String,
+    v01b: String,
+    english: i64,
+}
+
+/// English volume 1 and the raw's two copies of it, every file read whole,
+/// `v01` paired with the English volume at 0.95 with [`v01_runs`], and
+/// `v01b` at `v01b`'s score with [`v01b_runs`] where one is given; with
+/// `each_copy_an_edition`, the library shows each copy as an edition.
+/// Derived, so the raw's set joins the English work through `v01`.
+fn copies_paired(
+    shelf: &Shelf,
+    conn: &Connection,
+    v01b: Option<f64>,
+    each_copy_an_edition: bool,
+) -> CopiesPaired {
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let volumes = shelf.directory(conn, "Volumes", "Manga", VOLUMES, &[english_file]);
+    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &[RAW_V01, RAW_V01B]);
+    if each_copy_an_edition {
+        libraries::set_each_copy_an_edition(conn, library_of_root(conn, raw.id), true)
+            .expect("turns the switch on");
+    }
+    derive::derive(conn).expect("derives");
+    let en = digest(conn, &volumes, english_file);
+    let (first, second) = (digest(conn, &raw, RAW_V01), digest(conn, &raw, RAW_V01B));
+    for file in [&en, &first, &second] {
+        read(conn, file, "whole");
+    }
+    scored_pair(conn, (&en, &first), &[[0, 1, 1, 2]], 0.95);
+    if let Some(v) = v01b {
+        scored_pair(conn, (&en, &second), &[[0, 2, 0, 2]], v);
+    }
+    derive::derive(conn).expect("derives the join");
+    let english = holder(conn, &en);
+    CopiesPaired {
+        en,
+        v01: first,
+        v01b: second,
+        english,
+    }
+}
+
+/// Each alignment of work `work`: from, to and runs.
+fn aligned_runs(conn: &Connection, work: i64) -> Vec<(String, String, Vec<RunEntry>)> {
+    alignments(conn, work)
+        .into_iter()
+        .map(|alignment| (alignment.from, alignment.to, alignment.runs))
+        .collect()
+}
+
+fn from_english(to: &str, runs: Vec<RunEntry>) -> (String, String, Vec<RunEntry>) {
+    ("en".to_owned(), to.to_owned(), runs)
+}
+
+/// The raw's set joined English volume 1 through `v01`; `v01b`'s pair with
+/// the English volume scores 0.66, under the bar, so it links nothing. A
+/// pick of `v01b` aligns the raw's edition by `v01b`'s own runs, where
+/// `v01`'s, kept, would turn a reader to pages `v01b` does not hold there;
+/// undone, by `v01`'s again. A second derive after the pick writes nothing.
+#[test]
+fn a_pick_under_a_link_aligns_the_edition_by_its_shown_copys_own_pair() {
+    let shelf = Shelf::new("joins-alignment-follows-the-pick");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = copies_paired(&shelf, &conn, Some(0.66), false);
+    assert_eq!(
+        (holders(&conn, &set.v01), aligned_runs(&conn, set.english)),
+        (vec![set.english], vec![from_english("ja", v01_runs())]),
+        "the fixture: v01 shown on the English work, aligned by its runs"
+    );
+    crate::copies::put_pick(&conn, &set.v01b, None, std::slice::from_ref(&set.v01))
+        .expect("picks v01b");
+
+    let picked = derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        (
+            holders(&conn, &set.v01b),
+            aligned_runs(&conn, set.english),
+            picked.dropped_alignments
+        ),
+        (vec![set.english], vec![from_english("ja", v01b_runs())], 0),
+        "v01b shown, aligned by its own runs, nothing dropped"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes()),
+        (0, changes),
+        "a second derive writes nothing"
+    );
+
+    assert!(
+        crate::copies::drop_pick(&conn, &set.v01b).expect("drops the pick"),
+        "the pick stood"
+    );
+    derive::derive(&conn).expect("derives the undo");
+
+    assert_eq!(
+        aligned_runs(&conn, set.english),
+        [from_english("ja", v01_runs())],
+        "undone, aligned by v01's runs again"
+    );
+}
+
+/// The raw's set joined English volume 1 through `v01`, and no pair names
+/// `v01b`: a pick of `v01b` leaves the raw's edition no alignment, counted,
+/// where `v01`'s runs, kept, would number pages `v01b` does not hold. A
+/// second derive writes nothing; undone, the pick's derive aligns the edition
+/// by `v01`'s runs again.
+#[test]
+fn a_pick_of_a_copy_no_pair_names_with_the_hub_drops_the_editions_alignment() {
+    let shelf = Shelf::new("joins-alignment-dropped-by-a-pick");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = copies_paired(&shelf, &conn, None, false);
+    assert_eq!(
+        aligned_runs(&conn, set.english),
+        [from_english("ja", v01_runs())],
+        "the fixture: aligned by v01's runs"
+    );
+    crate::copies::put_pick(&conn, &set.v01b, None, std::slice::from_ref(&set.v01))
+        .expect("picks v01b");
+
+    let picked = derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        (
+            holders(&conn, &set.v01b),
+            aligned_runs(&conn, set.english),
+            picked.dropped_alignments,
+            picked.unwritten_alignments
+        ),
+        (vec![set.english], vec![], 1, 0),
+        "v01b shown on the English work with no alignment, one dropped"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    let again = again.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes(), again.dropped_alignments),
+        (0, changes, 0),
+        "a second derive writes nothing and drops nothing"
+    );
+
+    assert!(
+        crate::copies::drop_pick(&conn, &set.v01b).expect("drops the pick"),
+        "the pick stood"
+    );
+    let undone = derive::derive(&conn).expect("derives the undo");
+
+    assert_eq!(
+        (aligned_runs(&conn, set.english), undone.dropped_alignments),
+        (vec![from_english("ja", v01_runs())], 0),
+        "undone, aligned by v01's runs again"
+    );
+}
+
+/// With the library's copies switch on, `ja` shows `v01`, joined by its
+/// pair, and `ja-2` `v01b`, brought along by its name, `v01b`'s pair
+/// scoring 0.66: each edition is aligned by its own copy's runs. A pick of
+/// `v01b` swaps the keys, and each alignment follows its copy: `ja` by
+/// `v01b`'s runs and `ja-2` by `v01`'s, where `ja` kept `v01`'s would
+/// number `v01b`'s pages by another copy's runs. A second derive writes
+/// nothing.
+#[test]
+fn with_each_copy_an_edition_each_alignment_follows_its_copy_through_a_pick() {
+    let shelf = Shelf::new("joins-alignment-apart");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = copies_paired(&shelf, &conn, Some(0.66), true);
+    assert_eq!(
+        (
+            sets_on(&conn, set.english)
+                .into_iter()
+                .map(|(key, members, ..)| (key, members))
+                .collect::<Vec<_>>(),
+            aligned_runs(&conn, set.english)
+        ),
+        (
+            vec![
+                ("en".to_owned(), vec![set.en.clone()]),
+                ("ja".to_owned(), vec![set.v01.clone()]),
+                ("ja-2".to_owned(), vec![set.v01b.clone()]),
+            ],
+            vec![
+                from_english("ja", v01_runs()),
+                from_english("ja-2", v01b_runs())
+            ]
+        ),
+        "the fixture: each copy an edition on the English work, each aligned by its own runs"
+    );
+    crate::copies::put_pick(&conn, &set.v01b, None, std::slice::from_ref(&set.v01))
+        .expect("picks v01b");
+
+    derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        (
+            sets_on(&conn, set.english)
+                .into_iter()
+                .map(|(key, members, ..)| (key, members))
+                .collect::<Vec<_>>(),
+            aligned_runs(&conn, set.english)
+        ),
+        (
+            vec![
+                ("en".to_owned(), vec![set.en.clone()]),
+                ("ja".to_owned(), vec![set.v01b.clone()]),
+                ("ja-2".to_owned(), vec![set.v01.clone()]),
+            ],
+            vec![
+                from_english("ja", v01b_runs()),
+                from_english("ja-2", v01_runs())
+            ]
+        ),
+        "the keys swapped, each alignment with its copy"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes()),
+        (0, changes),
+        "a second derive writes nothing"
+    );
+}
+
+/// The raw's volume 1 as one file of seven pages and as two chapter files
+/// of three, the file showing by its pages and the chapters, one copy, its
+/// spare; the first chapter file paired with English volume 1. A file of a
+/// copy of several files takes no part, as in the content step, so the pair
+/// links nothing and the raw stays on its own work.
+#[test]
+fn a_file_of_a_spare_copy_of_several_files_links_nothing() {
+    let shelf = Shelf::new("joins-chapter-spare-links-nothing");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let chapters = [
+        "Oshinoko/v01/Oshinoko v01 c001.cbz",
+        "Oshinoko/v01/Oshinoko v01 c002.cbz",
+    ];
+    write_archive(&shelf.path("Raw", RAW_V01), 7);
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english_file]);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &chapters);
+    derive::derive(&conn).expect("derives");
+    let en = digest(&conn, &volumes, english_file);
+    let v01 = digest(&conn, &raw, RAW_V01);
+    let [c1, c2] = chapters.map(|chapter| digest(&conn, &raw, chapter));
+    for file in [&en, &v01, &c1, &c2] {
+        read(&conn, file, "whole");
+    }
+    let own = holder(&conn, &v01);
+    let alone = vec![set_row(
+        "ja",
+        &[&v01],
+        None,
+        Some("pages"),
+        &[(&c1, "name", None), (&c2, "name", None)],
+    )];
+    assert_eq!(
+        sets_on(&conn, own),
+        alone,
+        "the fixture: the file shown by its pages, the chapters its spare"
+    );
+    let id = pair(&conn, &en, &c1, 0.95);
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (holders(&conn, &v01), sets_on(&conn, own)),
+        (vec![own], alone),
+        "the raw on its own work still, pair {id} unused"
+    );
+}
+
+/// Volume 1's raw file with one chapter file beside it, volume 2's with three
+/// and volume 3's with a second whole file and two chapter files, each raw
+/// file shown by its pages and the rest its spares; a spare of each paired
+/// with its English volume. A copy of one chapter file is one file and links
+/// its set, a copy's chapter files take no part however many, and a whole
+/// file beside a copy of several links its set as a lone spare does.
+#[test]
+fn a_spare_takes_part_unless_it_is_a_piece_of_a_copy_of_several_files() {
+    let shelf = Shelf::new("joins-pieces-of-a-spare-copy");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let lone = "Oshinoko/v01/Oshinoko v01 c001.cbz";
+    let three = [
+        "Oshinoko/v02/Oshinoko v02 c007.cbz",
+        "Oshinoko/v02/Oshinoko v02 c008.cbz",
+        "Oshinoko/v02/Oshinoko v02 c009.cbz",
+    ];
+    let second = "Oshinoko/v03/Oshinoko v03b.cbz";
+    let two = [
+        "Oshinoko/v03/Oshinoko v03 c013.cbz",
+        "Oshinoko/v03/Oshinoko v03 c014.cbz",
+    ];
+    for n in 1..=3 {
+        write_archive(
+            &shelf.path("Raw", &format!("Oshinoko/v{n:02}/Oshinoko v{n:02}.cbz")),
+            12,
+        );
+    }
+    let english = [1, 2, 3].map(oshi);
+    let volumes = shelf.directory(
+        &conn,
+        "Volumes",
+        "Manga",
+        VOLUMES,
+        &english.each_ref().map(String::as_str),
+    );
+    let raw = shelf.directory(
+        &conn,
+        "Raw",
+        "Manga",
+        RAW,
+        &[lone, three[0], three[1], three[2], second, two[0], two[1]],
+    );
+    derive::derive(&conn).expect("derives");
+    let en = english.each_ref().map(|file| digest(&conn, &volumes, file));
+    let c1 = digest(&conn, &raw, lone);
+    let [c7, c8, c9] = three.map(|file| digest(&conn, &raw, file));
+    let v03b = digest(&conn, &raw, second);
+    let [c13, c14] = two.map(|file| digest(&conn, &raw, file));
+    for file in en.iter().chain([&c1, &c7, &c8, &c9, &v03b, &c13, &c14]) {
+        read(&conn, file, "whole");
+    }
+    let one_file = pair(&conn, &en[0], &c1, 0.95);
+    let piece = pair(&conn, &en[1], &c7, 0.95);
+    let beside = pair(&conn, &en[2], &v03b, 0.95);
+    let made = groups(&conn);
+    let held_by = |n: f64| {
+        let group = volume("Oshinoko", n);
+        (members(&made, &group, "ja"), spares_at(&made, &group, "ja"))
+    };
+    assert_eq!(
+        [held_by(1.0), held_by(2.0), held_by(3.0)],
+        [
+            (1, vec![c1.clone()]),
+            (1, vec![c7.clone(), c8, c9]),
+            (1, vec![c13, c14, v03b.clone()]),
+        ],
+        "the fixture: each volume's raw file shown, its other copies its spares"
+    );
+
+    let found = applying(&conn, &made);
+
+    assert_eq!(
+        (
+            found.edges,
+            found.together,
+            found.spared.into_iter().collect::<BTreeMap<_, _>>()
+        ),
+        (
+            vec![
+                edge(
+                    one_file,
+                    0.95,
+                    (&en[0], volume("Oshi", 1.0), "en"),
+                    (&c1, volume("Oshinoko", 1.0), "ja"),
+                ),
+                edge(
+                    beside,
+                    0.95,
+                    (&en[2], volume("Oshi", 3.0), "en"),
+                    (&v03b, volume("Oshinoko", 3.0), "ja"),
+                ),
+            ],
+            vec![],
+            BTreeMap::from([
+                (one_file, BTreeSet::from([c1])),
+                (beside, BTreeSet::from([v03b]))
+            ]),
+        ),
+        "volume 1's chapter file and volume 3's second file link, volume 2's chapter file (pair {piece}) nothing"
+    );
+}
+
+// --- A shown copy changed under an alignment, on a work built by names ------
+
+/// What [`named_alike`] makes.
+struct NamedAlike {
+    en: String,
+    v01: String,
+    v01b: String,
+    work: i64,
+}
+
+/// English Oshi v01, and the raw's two copies of it under the same series
+/// name, so names alone put all three on one work; the library shows each
+/// copy as an edition, `ja` showing `v01` and `ja-2` `v01b`. Every file is
+/// read whole; `v01` is paired with the English volume at 0.95 with
+/// [`v01_runs`], and `v01b` at `v01b`'s score with [`v01b_runs`] where one
+/// is given. Derived.
+fn named_alike(shelf: &Shelf, conn: &Connection, v01b: Option<f64>) -> NamedAlike {
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let copies = [english_file, "Oshi/v01/Oshi v01b.cbz"];
+    let volumes = shelf.directory(conn, "Volumes", "Manga", VOLUMES, &[english_file]);
+    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &copies);
+    libraries::set_each_copy_an_edition(conn, library_of_root(conn, raw.id), true)
+        .expect("turns the switch on");
+    derive::derive(conn).expect("derives");
+    let en = digest(conn, &volumes, english_file);
+    let [first, second] = copies.map(|copy| digest(conn, &raw, copy));
+    for file in [&en, &first, &second] {
+        read(conn, file, "whole");
+    }
+    scored_pair(conn, (&en, &first), &[[0, 1, 1, 2]], 0.95);
+    if let Some(v) = v01b {
+        scored_pair(conn, (&en, &second), &[[0, 2, 0, 2]], v);
+    }
+    derive::derive(conn).expect("derives the pairs");
+    let work = holder(conn, &en);
+    NamedAlike {
+        en,
+        v01: first,
+        v01b: second,
+        work,
+    }
+}
+
+/// Each edition of work `work` by key, with the digests it shows.
+fn shown_by_key(conn: &Connection, work: i64) -> Vec<(String, Vec<String>)> {
+    sets_on(conn, work)
+        .into_iter()
+        .map(|(key, members, ..)| (key, members))
+        .collect()
+}
+
+/// A work built by names, the switch on, `v01`'s pair at the bar and
+/// `v01b`'s as `v01b` gives: a pick of `v01b` swaps the keys, `ja` showing
+/// `v01b` and `ja-2` `v01`. `ja`'s alignment with the English volume is
+/// solved again from `v01b`'s own pair where a join wants the two, as one
+/// at the bar does, or goes, counted, as a derive from scratch writes none;
+/// `ja-2` is aligned by `v01`'s. Kept, `ja`'s would number `v01b`'s pages
+/// by `v01`'s runs. A second derive writes nothing. Answers what the pick's
+/// derive dropped.
+fn a_key_swapping_pick_on_a_work_built_by_names(
+    label: &str,
+    v01b: Option<f64>,
+) -> (Vec<(String, String, Vec<RunEntry>)>, usize) {
+    let shelf = Shelf::new(label);
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = named_alike(&shelf, &conn, v01b);
+    assert_eq!(
+        (
+            shown_by_key(&conn, set.work),
+            aligned_runs(&conn, set.work).first().cloned()
+        ),
+        (
+            vec![
+                ("en".to_owned(), vec![set.en.clone()]),
+                ("ja".to_owned(), vec![set.v01.clone()]),
+                ("ja-2".to_owned(), vec![set.v01b.clone()]),
+            ],
+            Some(from_english("ja", v01_runs()))
+        ),
+        "the fixture: one work by names, ja showing v01 and aligned by its runs"
+    );
+    crate::copies::put_pick(&conn, &set.v01b, None, std::slice::from_ref(&set.v01))
+        .expect("picks v01b");
+
+    let picked = derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        shown_by_key(&conn, set.work),
+        [
+            ("en".to_owned(), vec![set.en.clone()]),
+            ("ja".to_owned(), vec![set.v01b.clone()]),
+            ("ja-2".to_owned(), vec![set.v01.clone()]),
+        ],
+        "the fixture: the pick swapped the keys"
+    );
+    let aligned = aligned_runs(&conn, set.work);
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    let again = again.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes(), again.dropped_alignments),
+        (0, changes, 0),
+        "a second derive writes nothing"
+    );
+    (aligned, picked.dropped_alignments)
+}
+
+#[test]
+fn a_key_swapping_pick_aligns_each_copy_by_its_pair_at_the_bar() {
+    assert_eq!(
+        a_key_swapping_pick_on_a_work_built_by_names("joins-named-swap-at-bar", Some(0.95)),
+        (
+            vec![
+                from_english("ja", v01b_runs()),
+                from_english("ja-2", v01_runs())
+            ],
+            0
+        ),
+        "each edition by its own copy's runs"
+    );
+}
+
+#[test]
+fn a_key_swapping_pick_drops_the_alignment_of_a_copy_paired_under_the_bar() {
+    assert_eq!(
+        a_key_swapping_pick_on_a_work_built_by_names("joins-named-swap-under-bar", Some(0.66)),
+        (vec![from_english("ja-2", v01_runs())], 1),
+        "ja's alignment dropped, counted, as no join wants ja with the English volume; ja-2 by v01's runs"
+    );
+}
+
+#[test]
+fn a_key_swapping_pick_drops_the_alignment_of_a_copy_no_pair_names() {
+    assert_eq!(
+        a_key_swapping_pick_on_a_work_built_by_names("joins-named-swap-unpaired", None),
+        (vec![from_english("ja-2", v01_runs())], 1),
+        "ja's alignment dropped, counted; ja-2 by v01's runs"
+    );
+}
+
+/// A work built by names holding the English volume, a fan translation and
+/// the raw's two copies, the switch on; the fan translation's pair with
+/// `v01` aligns it from the fan edition to `ja`. A pick of `v01b` swaps the
+/// raw keys: the fan edition is aligned to `ja-2`, which shows `v01` now, by
+/// `v01`'s runs, and its alignment to `ja` goes, counted, as no pair names
+/// `v01b` with it. Kept, it would number `v01b`'s pages by `v01`'s runs. A
+/// second derive writes nothing.
+#[test]
+fn a_key_swapping_pick_drops_a_fan_editions_alignment_to_the_copy_it_no_longer_shows() {
+    let shelf = Shelf::new("joins-named-swap-fan");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let file = "Oshi/v01/Oshi v01.cbz";
+    let copies = [file, "Oshi/v01/Oshi v01b.cbz"];
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[file]);
+    let fans = shelf.directory(&conn, "Scans", "Manga", FAN, &[file]);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &copies);
+    libraries::set_each_copy_an_edition(&conn, library_of_root(&conn, raw.id), true)
+        .expect("turns the switch on");
+    derive::derive(&conn).expect("derives");
+    let (en, fan) = (digest(&conn, &volumes, file), digest(&conn, &fans, file));
+    let [v01, v01b] = copies.map(|copy| digest(&conn, &raw, copy));
+    for digest in [&en, &fan, &v01, &v01b] {
+        read(&conn, digest, "whole");
+    }
+    scored_pair(&conn, (&fan, &v01), &[[0, 1, 1, 2]], 0.95);
+    derive::derive(&conn).expect("derives the pair");
+    let work = holder(&conn, &en);
+    let from_fan = |to: &str, runs: Vec<RunEntry>| ("fan".to_owned(), to.to_owned(), runs);
+    assert_eq!(
+        (shown_by_key(&conn, work), aligned_runs(&conn, work)),
+        (
+            vec![
+                ("en".to_owned(), vec![en.clone()]),
+                ("fan".to_owned(), vec![fan.clone()]),
+                ("ja".to_owned(), vec![v01.clone()]),
+                ("ja-2".to_owned(), vec![v01b.clone()]),
+            ],
+            vec![from_fan("ja", v01_runs())]
+        ),
+        "the fixture: one work by names, the fan edition aligned to ja by v01's runs"
+    );
+    crate::copies::put_pick(&conn, &v01b, None, std::slice::from_ref(&v01)).expect("picks v01b");
+
+    let picked = derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        (
+            shown_by_key(&conn, work)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            sets_on(&conn, work)[2].1.clone(),
+            aligned_runs(&conn, work),
+            picked.dropped_alignments
+        ),
+        (
+            vec![
+                "en".to_owned(),
+                "fan".to_owned(),
+                "ja".to_owned(),
+                "ja-2".to_owned()
+            ],
+            vec![v01b.clone()],
+            vec![from_fan("ja-2", v01_runs())],
+            1
+        ),
+        "the fan edition aligned to ja-2 by v01's runs, its alignment to ja dropped, counted"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    let again = again.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes(), again.dropped_alignments),
+        (0, changes, 0),
+        "a second derive writes nothing"
+    );
+}
+
+/// The alignments a derive writes from its inputs alone, on a store of its
+/// own holding the same files and pairs as [`named_alike`] makes, `v01b`
+/// picked where `picked`: every alignment deleted, then derived.
+fn from_scratch(
+    label: &str,
+    v01b: Option<f64>,
+    picked: bool,
+) -> Vec<(String, String, Vec<RunEntry>)> {
+    let shelf = Shelf::new(label);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let set = named_alike(&shelf, &conn, v01b);
+    if picked {
+        crate::copies::put_pick(&conn, &set.v01b, None, std::slice::from_ref(&set.v01))
+            .expect("picks v01b");
+    }
+    conn.execute_batch("DELETE FROM run; DELETE FROM alignment;")
+        .expect("clears the alignments");
+    derive::derive(&conn).expect("derives from scratch");
+    aligned_runs(&conn, set.work)
+}
+
+/// A pick of `v01b` on the work built by names, then its undo, with
+/// `v01b`'s pair at the bar, under it, and stored nowhere: after each step
+/// the store holds the alignments a derive from scratch writes from the same
+/// files, pairs and pick, as the same inputs give the same library. Kept
+/// past the pick, an alignment solved from a pair under the bar is one no
+/// derive from scratch writes.
+#[test]
+fn a_pick_and_its_undo_leave_the_alignments_a_derive_from_scratch_writes() {
+    for (n, v01b) in [Some(0.95), Some(0.66), None].into_iter().enumerate() {
+        let shelf = Shelf::new(&format!("joins-pick-undo-{n}"));
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let set = named_alike(&shelf, &conn, v01b);
+        assert_eq!(
+            aligned_runs(&conn, set.work),
+            from_scratch(&format!("joins-scratch-before-{n}"), v01b, false),
+            "{v01b:?}: before the pick"
+        );
+        crate::copies::put_pick(&conn, &set.v01b, None, std::slice::from_ref(&set.v01))
+            .expect("picks v01b");
+        derive::derive(&conn).expect("derives the pick");
+        assert_eq!(
+            aligned_runs(&conn, set.work),
+            from_scratch(&format!("joins-scratch-picked-{n}"), v01b, true),
+            "{v01b:?}: after the pick"
+        );
+        assert!(
+            crate::copies::drop_pick(&conn, &set.v01b).expect("drops the pick"),
+            "the pick stood"
+        );
+        derive::derive(&conn).expect("derives the undo");
+        assert_eq!(
+            aligned_runs(&conn, set.work),
+            from_scratch(&format!("joins-scratch-undone-{n}"), v01b, false),
+            "{v01b:?}: after the undo"
+        );
+    }
+}
+
+/// Every spare stitched back into its edition after its shown copy, and
+/// `work`, which holds them, keyed as a store before copies hashed it: over
+/// its hub's files in that order.
+fn stitch_as_before_copies(conn: &Connection, work: i64) {
+    conn.execute_batch(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, 1 + ordinal, path, sha256, pages, root_id FROM spare;
+         DELETE FROM spare;
+         UPDATE edition SET shown_by = NULL;",
+    )
+    .expect("stitches the copy back in");
+    let key = crate::identity::content_key(
+        &project::sidecar(conn, work).expect("projects the stitched work"),
+    )
+    .expect("hashes it");
+    conn.execute(
+        "UPDATE work SET content_key = ?1 WHERE id = ?2",
+        rusqlite::params![key, work],
+    )
+    .expect("the key a stitched store hashed");
+}
+
+/// A raw volume and its copy that a store before copies stitched into one
+/// edition, paired with an English volume first scanned on the derive that
+/// joins them: the raw's edition comes into the English group a guest, its
+/// spare with it. No address holds the English volume, and the key over the
+/// guest's files stitched names the raw's old work, which is the raw's own
+/// group's to leave, so the English volume takes a work of its own and the
+/// raw's old work does not carry its id and slug into the English series.
+#[test]
+fn a_new_host_never_takes_the_work_its_guest_was_stitched_into() {
+    let shelf = Shelf::new("joins-guest-stitched");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (first, copy) = (
+        "Oshinoko/v01/Oshinoko v01.cbz",
+        "Oshinoko/v01/Oshinoko v01b.cbz",
+    );
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[first, copy]);
+    derive::derive(&conn).expect("derives the raw and its copy");
+    let ja = digest(&conn, &raw, first);
+    let stitched = holder(&conn, &ja);
+    stitch_as_before_copies(&conn, stitched);
+    let english = "Oshi/v01/Oshi v01.cbz";
+    shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english]);
+    let en = taiyaku_read::member_digest(&shelf.path("Volumes", english))
+        .expect("hashes the English volume");
+    read(&conn, &en, "whole");
+    read(&conn, &ja, "whole");
+    pair(&conn, &en, &ja, 0.95);
+
+    let report = derive::derive(&conn).expect("derives the join");
+
+    let host = holder(&conn, &en);
+    let slug: String = conn
+        .query_row("SELECT slug FROM work WHERE id = ?1", [host], |r| r.get(0))
+        .expect("the host's slug");
+    assert_eq!(
+        (
+            host != stitched,
+            slug,
+            work(&conn, host),
+            holder(&conn, &ja) == host,
+            report.joined,
+        ),
+        (
+            true,
+            "oshi-v01".to_owned(),
+            ("Oshi".to_owned(), Some(1.0), "en".to_owned()),
+            true,
+            1
+        ),
+        "the English volume on a work of its own, hub `en`, the raw joined to it: {report:?}"
+    );
+}
+
+/// The group of the range book of `series` from volume `first` to `last`.
+fn range(series: &str, first: f64, last: f64) -> GroupKey {
+    (
+        series.to_owned(),
+        Some(first.to_bits()),
+        Some(last.to_bits()),
+        None,
+    )
+}
+
+/// One raw range book, `v01-03`, paired at 0.95 with each of five English
+/// files: with the copy of its range, with a volume, with a range ending
+/// where it ends from a later first volume, and with a range from its first
+/// volume to a later end; and the raw volume with the English one. Only the
+/// two pairs of one shape apply (copies spec §2): each other is refused by
+/// one half of the shape rule alone.
+#[test]
+fn a_pair_applies_only_between_files_of_one_shape() {
+    let shelf = Shelf::new("joins-shape");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let english = [
+        "Oshi/Oshi v01.cbz",
+        "Oshi/Oshi v01-03.cbz",
+        "Oshi/Oshi v02-03.cbz",
+        "Oshi/Oshi v01-05.cbz",
+    ];
+    let raws = ["Oshinoko/Oshinoko v01.cbz", "Oshinoko/Oshinoko v01-03.cbz"];
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &english);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &raws);
+    derive::derive(&conn).expect("derives");
+    let [en1, en1_3, en2_3, en1_5] = english.map(|file| digest(&conn, &volumes, file));
+    let [ja1, ja1_3] = raws.map(|file| digest(&conn, &raw, file));
+    for file in [&en1, &en1_3, &en2_3, &en1_5, &ja1, &ja1_3] {
+        read(&conn, file, "whole");
+    }
+    let volume_and_volume = pair(&conn, &en1, &ja1, 0.95);
+    let range_and_its_copy = pair(&conn, &en1_3, &ja1_3, 0.95);
+    pair(&conn, &en1, &ja1_3, 0.95);
+    pair(&conn, &en2_3, &ja1_3, 0.95);
+    pair(&conn, &en1_5, &ja1_3, 0.95);
+    let groups = groups(&conn);
+    assert_eq!(
+        [
+            volume("Oshi", 1.0),
+            range("Oshi", 1.0, 3.0),
+            range("Oshi", 2.0, 3.0),
+            range("Oshi", 1.0, 5.0),
+        ]
+        .map(|group| members(&groups, &group, "en")),
+        [1; 4],
+        "the fixture: each English file a group of its own, by its range"
+    );
+    assert_eq!(
+        [volume("Oshinoko", 1.0), range("Oshinoko", 1.0, 3.0)]
+            .map(|group| members(&groups, &group, "ja")),
+        [1; 2],
+        "the fixture: the raw volume and the raw range book, a group each"
+    );
+
+    let mut found = applying(&conn, &groups);
+
+    found.edges.sort_by_key(|edge| edge.pair);
+    assert_eq!(
+        found.edges,
+        [
+            edge(
+                volume_and_volume,
+                0.95,
+                (&en1, volume("Oshi", 1.0), "en"),
+                (&ja1, volume("Oshinoko", 1.0), "ja"),
+            ),
+            edge(
+                range_and_its_copy,
+                0.95,
+                (&en1_3, range("Oshi", 1.0, 3.0), "en"),
+                (&ja1_3, range("Oshinoko", 1.0, 3.0), "ja"),
+            ),
+        ],
+        "the two volumes and the two copies of one range; no pair of two shapes"
+    );
+    assert!(
+        found.together.is_empty() && found.spared.is_empty(),
+        "nor is a refused pair kept as one inside a group or one naming a spare: {found:?}"
+    );
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM content_match"),
+        5,
+        "every pair stays stored"
+    );
+}
+
+/// A range book a person numbered by hand is one volume, its end gone, and
+/// the match pass offers it to volumes as one (`derive::end_after`): its pair
+/// with a volume applies, where the same pair of a range book numbered by
+/// its name does not.
+#[test]
+fn a_range_book_numbered_by_hand_pairs_as_a_volume() {
+    let shelf = Shelf::new("joins-shape-by-hand");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (english, book) = ("Oshi/Oshi v02.cbz", "Oshinoko/Oshinoko v01-03.cbz");
+    let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english]);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[book]);
+    derive::derive(&conn).expect("derives");
+    let (en, ja) = (digest(&conn, &volumes, english), digest(&conn, &raw, book));
+    read(&conn, &en, "whole");
+    read(&conn, &ja, "whole");
+    let id = pair(&conn, &en, &ja, 0.95);
+    assert_eq!(
+        applying(&conn, &groups(&conn)).edges,
+        [],
+        "the fixture: numbered by its name, the range book's pair with a volume is refused"
+    );
+    conn.execute(
+        "UPDATE work SET volume_hand = 2, volume = 2 WHERE id = ?1",
+        [holder(&conn, &ja)],
+    )
+    .expect("a person numbers the range book volume 2");
+    derive::derive(&conn).expect("derives the hand volume");
+    assert_eq!(
+        ranged_at(&conn, holder(&conn, &ja)),
+        ("Oshinoko".to_owned(), Some(2.0), None),
+        "the fixture: volume 2 by hand, its end gone, on its own work"
+    );
+
+    let found = applying(&conn, &groups(&conn));
+
+    assert_eq!(
+        found.edges,
+        [edge(
+            id,
+            0.95,
+            (&en, volume("Oshi", 2.0), "en"),
+            (&ja, range("Oshinoko", 1.0, 3.0), "ja"),
+        )],
+        "the pair applies, between the volume and the book its name calls a range"
+    );
+}
+
+/// Every edition in the store, as two stores of the same files share it: its
+/// work's slug, series, volume, range end and title, its key, whether a pair
+/// joined it, and its members' and its spares' file names.
+type EditionAt = (
+    (String, String, Option<f64>, Option<f64>, String),
+    (String, bool, String, String),
+);
+
+fn every_edition(conn: &Connection) -> Vec<EditionAt> {
+    let name = |paths: Option<String>| -> String {
+        paths
+            .unwrap_or_default()
+            .split(',')
+            .map(|path| path.rsplit('/').next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    conn.prepare(
+        "SELECT w.slug, s.sort_title, w.volume, w.volume_end, w.title, e.key,
+                e.joined_by IS NOT NULL,
+                (SELECT group_concat(m.path, ',' ORDER BY m.ordinal) FROM member m
+                  WHERE m.edition_id = e.id),
+                (SELECT group_concat(sp.path, ',' ORDER BY sp.ordinal) FROM spare sp
+                  WHERE sp.edition_id = e.id)
+           FROM edition e JOIN work w ON w.id = e.work_id JOIN series s ON s.id = w.series_id
+          ORDER BY w.slug, e.key",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| {
+            Ok((
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                (r.get(5)?, r.get(6)?, name(r.get(7)?), name(r.get(8)?)),
+            ))
+        })?
+        .collect()
+    })
+    .expect("the store's editions")
+}
+
+/// The English volume 1 and the raw range book `v01-03`, read whole and
+/// paired at 0.95, the pair's id answered. `before_ranges` builds the store a
+/// derive before ranges left: a rule reads the range book as volume 1 with no
+/// end, so the pair joined it to the English volume a `ja` edition, and the
+/// rule is then dropped for the next derive to read ranges.
+fn a_range_book_paired_with_a_volume(shelf: &Shelf, conn: &Connection, before_ranges: bool) -> i64 {
+    if before_ranges {
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on)
+             VALUES (99, 'regex', '^Oshinoko v(?<volume>\\d+)-\\d+', 'name')",
+            [],
+        )
+        .expect("a rule that reads a range as its first volume");
+    }
+    let (english, book) = ("Oshi/Oshi v01.cbz", "Oshinoko/Oshinoko v01-03.cbz");
+    let volumes = shelf.directory(conn, "Volumes", "Manga", VOLUMES, &[english]);
+    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &[book]);
+    derive::derive(conn).expect("derives");
+    let (en, ja) = (digest(conn, &volumes, english), digest(conn, &raw, book));
+    read(conn, &en, "whole");
+    read(conn, &ja, "whole");
+    let id = pair(conn, &en, &ja, 0.95);
+    if before_ranges {
+        derive::derive(conn).expect("derives the join a store before ranges made");
+        assert_eq!(
+            every_edition(conn),
+            [
+                (
+                    (
+                        "oshi-v01".into(),
+                        "Oshi".into(),
+                        Some(1.0),
+                        None,
+                        "Oshi v01".into()
+                    ),
+                    ("en".into(), false, "Oshi v01.cbz".into(), String::new()),
+                ),
+                (
+                    (
+                        "oshi-v01".into(),
+                        "Oshi".into(),
+                        Some(1.0),
+                        None,
+                        "Oshi v01".into()
+                    ),
+                    (
+                        "ja".into(),
+                        true,
+                        "Oshinoko v01-03.cbz".into(),
+                        String::new()
+                    ),
+                ),
+            ],
+            "the fixture: the range book joined to the English volume, a `ja` edition"
+        );
+        conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+            .expect("drops the rule");
+    }
+    id
+}
+
+/// What a derive leaves of [`a_range_book_paired_with_a_volume`], in a new
+/// store and in one from before ranges alike: the volume and the range book a
+/// work each, the range book titled and slugged by its range, no edition
+/// joined, and the pair still stored as scored.
+fn assert_the_range_book_stands_apart(conn: &Connection, id: i64) {
+    assert_eq!(
+        every_edition(conn),
+        [
+            (
+                (
+                    "oshi-v01".into(),
+                    "Oshi".into(),
+                    Some(1.0),
+                    None,
+                    "Oshi v01".into()
+                ),
+                ("en".into(), false, "Oshi v01.cbz".into(), String::new()),
+            ),
+            (
+                (
+                    "oshinoko-v01-03".into(),
+                    "Oshinoko".into(),
+                    Some(1.0),
+                    Some(3.0),
+                    "Volumes 1–3".into()
+                ),
+                (
+                    "ja".into(),
+                    false,
+                    "Oshinoko v01-03.cbz".into(),
+                    String::new()
+                ),
+            ),
+        ],
+        "the volume and the range book, a work each, neither joined"
+    );
+    assert_eq!(
+        (
+            count(conn, "SELECT count(*) FROM work"),
+            count(conn, "SELECT count(*) FROM member"),
+            count(conn, "SELECT count(*) FROM spare"),
+            scores(conn)
+                .into_iter()
+                .map(|(pair, v, _)| (pair, v))
+                .collect::<Vec<_>>(),
+            count(
+                conn,
+                "SELECT count(*) FROM content_match WHERE state = 'split'"
+            ),
+        ),
+        (2, 2, 0, vec![(id, 0.95)], 0),
+        "two works of one file each, no spare; the pair stored as scored, not split"
+    );
+}
+
+/// Probe-shaped: a range book alone and a volume, paired at the bar in a new
+/// store, as only a store from before ranges could score them. A range book
+/// matches only a copy of its range (copies spec §2), so the pair joins
+/// nothing and the derive counts no join. A second derive writes nothing.
+#[test]
+fn a_range_book_paired_with_a_volume_joins_nothing() {
+    let shelf = Shelf::new("joins-range-and-volume");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let id = a_range_book_paired_with_a_volume(&shelf, &conn, false);
+
+    let report = derive::derive(&conn).expect("derives with the pair stored");
+
+    assert_the_range_book_stands_apart(&conn, id);
+    assert_eq!(
+        (
+            (report.works, report.editions, report.members, report.spares),
+            (report.joined, report.followed, report.ranged),
+            (report.moved_editions, report.unmoved_editions),
+            (report.emptied_works, report.retired_editions),
+        ),
+        ((2, 2, 2, 0), (0, 0, 1), (0, 0), (0, 0)),
+        "two works written, one a range, nothing joined or moved: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// That store with the English volume numbered by hand: a hand volume on the
+/// host numbers the host, so the range book joined to it is a range still and
+/// leaves as it does from a host numbered by its name.
+#[test]
+fn a_range_book_leaves_a_volume_numbered_by_hand() {
+    let shelf = Shelf::new("joins-range-and-volume-by-hand");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let id = a_range_book_paired_with_a_volume(&shelf, &conn, true);
+    assert_eq!(
+        conn.execute(
+            "UPDATE work SET volume_hand = 1 WHERE slug = 'oshi-v01'",
+            []
+        ),
+        Ok(1),
+        "a person numbers the English volume"
+    );
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    assert_the_range_book_stands_apart(&conn, id);
+    assert_eq!(
+        (report.joined, report.ranged, report.moved_editions),
+        (0, 1, 1),
+        "nothing joined, the range book's edition moved off the volume's: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// The same files and pair in a store from before ranges, where the pair had
+/// joined the range book to the volume: the range book leaves for a work of
+/// its own, so the store holds what a new one does, and the derive says it
+/// moved an edition and joined none. A second derive writes nothing.
+#[test]
+fn a_range_book_a_store_before_ranges_joined_to_a_volume_leaves_it() {
+    let shelf = Shelf::new("joins-range-and-volume-upgraded");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let id = a_range_book_paired_with_a_volume(&shelf, &conn, true);
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    assert_the_range_book_stands_apart(&conn, id);
+    assert_eq!(
+        (
+            (report.works, report.editions, report.members, report.spares),
+            (report.joined, report.followed, report.ranged),
+            (report.moved_editions, report.unmoved_editions),
+            (report.emptied_works, report.retired_editions),
+        ),
+        ((2, 2, 2, 0), (0, 0, 1), (1, 0), (0, 0)),
+        "two works written, one a range, its edition moved off the volume's: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// Raw volume 4 and its copy, which a store before copies stitched into one
+/// edition, in the derive that first joins raws 1 to 3 to their English
+/// volumes: volume 4 follows its directory into the English series, where no
+/// row sits at its address, and the key over its shown copy alone names no
+/// row. The key that store hashed finds its work, which keeps its id, its
+/// slug and its reader's place and moves with the volume, the copy its spare;
+/// minted new, the old work would fold into it and its slug go. A second
+/// derive writes nothing.
+#[test]
+fn a_volume_stitched_with_its_copy_keeps_its_work_as_it_follows() {
+    let shelf = Shelf::new("joins-follow-stitched");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let copy = "Oshinoko/Oshinoko v04b.cbz".to_owned();
+    let raws: Vec<String> = (1..=4).map(oshinoko).chain([copy.clone()]).collect();
+    let shelved = shelved(&shelf, &conn, &[1, 2, 3].map(oshi), &raws);
+    let (fourth, spare) = (shelved.ja(&conn, 4), digest(&conn, &shelved.raw, &copy));
+    let stitched = holder(&conn, &fourth);
+    assert_eq!(
+        spared(&conn),
+        [(stitched, "ja".to_owned(), spare.clone())],
+        "the fixture: volume 4 shown, its copy the one spare"
+    );
+    stitch_as_before_copies(&conn, stitched);
+    reader(&conn);
+    place(&conn, stitched, "ja", 4);
+    let placed = places(&conn);
+    let slug = |conn: &Connection| -> String {
+        conn.query_row("SELECT slug FROM work WHERE id = ?1", [stitched], |r| {
+            r.get(0)
+        })
+        .expect("the stitched work's slug")
+    };
+    assert_eq!(
+        (
+            work(&conn, stitched),
+            slug(&conn),
+            holders(&conn, &spare),
+            placed
+                .iter()
+                .map(|place| (place.work_id, place.at_sha256.clone(), place.at_page))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            raw_at("Oshinoko", 4),
+            "oshinoko-v04".to_owned(),
+            vec![stitched],
+            vec![(stitched, Some(spare.clone()), Some(1))],
+        ),
+        "the fixture: volume 4 and its copy stitched on one work where its name puts it, a \
+         place on the copy's second page"
+    );
+    shelved.pair_volumes(&conn, &[1, 2, 3]);
+
+    let report = derive::derive(&conn).expect("derives the joins");
+
+    assert_eq!(
+        (
+            holders(&conn, &fourth),
+            count(&conn, "SELECT count(*) FROM work")
+        ),
+        (vec![stitched], 4),
+        "volume 4 is on the work that store stitched, and no work was minted: {report:?}"
+    );
+    assert_eq!(
+        (
+            work(&conn, stitched),
+            slug(&conn),
+            editions(&conn, stitched),
+            spared(&conn),
+            places(&conn),
+        ),
+        (
+            raw_at("Oshi", 4),
+            "oshinoko-v04".to_owned(),
+            vec![labelled(RAW, None)],
+            vec![(stitched, "ja".to_owned(), spare)],
+            placed,
+        ),
+        "the work in the English series at volume 4 under its slug, joined by nothing, the \
+         copy its spare and the place as saved"
+    );
+    assert_eq!(
+        (
+            (report.joined, report.followed, report.rekeyed),
+            (report.spares, report.emptied_works, report.unfolded_works),
+        ),
+        ((3, 1, 1), (1, 3, 0)),
+        "three joined, their raws' own works folded away, volume 4 followed and its work \
+         rekeyed onto its shown copy: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (
+            commits,
+            conn.total_changes() - changes,
+            again.expect("derives again").rekeyed
+        ),
+        (0, 0, 0),
+        "a second derive commits, changes and rekeys nothing"
+    );
+}
+
+/// English volume 1 of Bar and French volume 1 of Baz.
+const BAR_EN: &str = "Bar/v01/Bar v01.cbz";
+const BAZ_FR: &str = "Baz/v01/Baz v01.cbz";
+/// Raw volume 1 of Foo, and of two series a rule can give Foo's series: Qux,
+/// whose file Foo's shows over by its name, and Aqux, whose file shows over
+/// Foo's.
+const FOO_RAW: &str = "Foo/v01/Foo v01.cbz";
+const QUX_RAW: &str = "Qux/v01/Qux v01.cbz";
+const AQUX_RAW: &str = "Aqux/v01/Aqux v01.cbz";
+
+/// What [`joined_apart`] makes: the four digests, the other raw's second, the
+/// work each translation holds, and the raws' directory.
+struct JoinedApart {
+    en: String,
+    fr: String,
+    foo: String,
+    other: String,
+    english: i64,
+    french: i64,
+    raw: Root,
+}
+
+/// [`BAR_EN`] and [`BAZ_FR`], each in a directory of its own, and
+/// [`FOO_RAW`] beside `other_file` under a third: every file read whole, Foo
+/// paired with Bar and the other raw with Baz at 0.95, and derived, so each
+/// raw joins its translation's work as `ja`; reader 1 then has a place on
+/// each `ja` and a note on the other raw's. Written into `shelf` when
+/// `write`.
+fn joined_apart(
+    shelf: &Shelf,
+    conn: &Connection,
+    write: bool,
+    other_file: &'static str,
+) -> JoinedApart {
+    let files = |files: &[&'static str]| if write { files.to_vec() } else { Vec::new() };
+    let volumes = shelf.directory(conn, "Volumes", "Manga", VOLUMES, &files(&[BAR_EN]));
+    let francais = shelf.directory(conn, "Francais", "Manga", FRENCH, &files(&[BAZ_FR]));
+    let raw = shelf.directory(conn, "Raw", "Manga", RAW, &files(&[FOO_RAW, other_file]));
+    derive::derive(conn).expect("derives");
+    let (en, fr) = (
+        digest(conn, &volumes, BAR_EN),
+        digest(conn, &francais, BAZ_FR),
+    );
+    let (foo, other) = (digest(conn, &raw, FOO_RAW), digest(conn, &raw, other_file));
+    for file in [&en, &fr, &foo, &other] {
+        read(conn, file, "whole");
+    }
+    pair(conn, &en, &foo, 0.95);
+    pair(conn, &fr, &other, 0.95);
+    derive::derive(conn).expect("derives the joins");
+    let (english, french) = (holder(conn, &en), holder(conn, &fr));
+    assert_eq!(
+        (holder(conn, &foo), holder(conn, &other)),
+        (english, french),
+        "the fixture: each raw joined its translation's work"
+    );
+    reader(conn);
+    place(conn, english, "ja", 2);
+    place(conn, french, "ja", 1);
+    note(conn, french, "ja", RAW_NOTE, "on the raw beside Baz");
+    JoinedApart {
+        en,
+        fr,
+        foo,
+        other,
+        english,
+        french,
+        raw,
+    }
+}
+
+/// A rule giving the series directory of `file` Foo's series, so the two
+/// raws are one set's copies, held where the rule puts them.
+fn filed_under_foo(conn: &Connection, file: &str) {
+    let (series, _) = file.split_once('/').expect("a series directory");
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (99, 'prefix', ?1, 'path', 'Foo')",
+        [format!("{series}/")],
+    )
+    .expect("a rule giving the raw Foo's series");
+}
+
+/// The raws' library with each copy an edition.
+fn switched_on(conn: &Connection, raw: &Root) {
+    libraries::set_each_copy_an_edition(conn, library_of_root(conn, raw.id), true)
+        .expect("turns the switch on");
+}
+
+/// A store of [`joined_apart`]'s files once the rule and the switch are both
+/// derived, by what two stores of the same files share: the series of each
+/// work holding Foo's file and the other raw's, every edition, each reader's
+/// row by its work's series, the series, volume and hub of the works the two
+/// raws joined, and the commits and changes of a second derive.
+#[derive(Debug, PartialEq)]
+struct Ended {
+    holding: [Vec<String>; 2],
+    laid: Vec<Laid>,
+    readers: Vec<(String, String, String, i64)>,
+    joined: [(String, Option<f64>, String); 2],
+    again: (usize, u64),
+}
+
+/// The series of the work of each member holding `digest`, one per member,
+/// by title.
+fn series_holding(conn: &Connection, digest: &str) -> Vec<String> {
+    conn.prepare(
+        "SELECT s.sort_title FROM member m JOIN edition e ON e.id = m.edition_id
+           JOIN work w ON w.id = e.work_id JOIN series s ON s.id = w.series_id
+          WHERE m.sha256 = ?1 ORDER BY s.sort_title",
+    )
+    .and_then(|mut stmt| stmt.query_map([digest], |r| r.get(0))?.collect())
+    .expect("reads the works holding a file")
+}
+
+/// Each reader's place and note, by its work's series, then the row, its
+/// edition key and its slot.
+fn readers_by_series(conn: &Connection) -> Vec<(String, String, String, i64)> {
+    conn.prepare(
+        "SELECT s.sort_title, 'place', p.edition, p.slot FROM progress p
+           JOIN work w ON w.id = p.work_id JOIN series s ON s.id = w.series_id
+         UNION ALL
+         SELECT s.sort_title, 'note ' || n.id, n.edition, n.slot FROM note n
+           JOIN work w ON w.id = n.work_id JOIN series s ON s.id = w.series_id
+         ORDER BY 1, 2, 3",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
+    })
+    .expect("reads the readers' rows")
+}
+
+fn ended(conn: &mut Connection, set: &JoinedApart) -> Ended {
+    let holding = [&set.foo, &set.other].map(|digest| series_holding(conn, digest));
+    let readers = readers_by_series(conn);
+    let joined = [set.english, set.french].map(|id| work(conn, id));
+    let laid = layout(conn);
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(conn, derive::derive);
+    again.expect("derives again");
+    Ended {
+        holding,
+        laid,
+        readers,
+        joined,
+        again: (commits, conn.total_changes() - changes),
+    }
+}
+
+/// [`joined_apart`] over `other_file` in two stores of the same files.
+struct Orders {
+    /// The second store's.
+    set: JoinedApart,
+    /// The first store's derive of the rule, with the switch off, and the
+    /// editions of Bar's, Baz's and Foo's works then.
+    switched_off: DeriveReport,
+    off: [Vec<SetRow>; 3],
+    /// The second store's derive of the rule, with the switch on.
+    report: DeriveReport,
+    /// The rule derived, then the switch; and the switch derived, then the
+    /// rule.
+    ended: [Ended; 2],
+}
+
+fn in_both_orders(label: &str, other_file: &'static str) -> Orders {
+    let shelf = Shelf::new(label);
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = joined_apart(&shelf, &conn, true, other_file);
+    filed_under_foo(&conn, other_file);
+    let switched_off = derive::derive(&conn).expect("derives the rule");
+    let foo: i64 = conn
+        .query_row(
+            "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id
+              WHERE s.sort_title = 'Foo'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("Foo's one work");
+    let off = [set.english, set.french, foo].map(|id| sets_on(&conn, id));
+    switched_on(&conn, &set.raw);
+    derive::derive(&conn).expect("derives the switch");
+    let rule_first = ended(&mut conn, &set);
+
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = joined_apart(&shelf, &conn, false, other_file);
+    switched_on(&conn, &set.raw);
+    derive::derive(&conn).expect("derives the switch");
+    filed_under_foo(&conn, other_file);
+    let report = derive::derive(&conn).expect("derives the rule");
+    let switch_first = ended(&mut conn, &set);
+    Orders {
+        set,
+        switched_off,
+        off,
+        report,
+        ended: [rule_first, switch_first],
+    }
+}
+
+/// An edition as [`layout`] reads one, of volume 1 and joined by no pair.
+fn laid(series: &str, key: &str, file: &str) -> Laid {
+    (
+        series.to_owned(),
+        Some(1.0),
+        key.to_owned(),
+        file.to_owned(),
+        None,
+    )
+}
+
+/// A reader's row as [`ended`] reads one.
+fn kept(series: &str, row: &str, slot: i64) -> (String, String, String, i64) {
+    (series.to_owned(), row.to_owned(), "ja".to_owned(), slot)
+}
+
+/// A rule gives Qux, a raw joined to Baz's work, Foo's series,
+/// where Foo's raw shows over it by its name. With the switch off its
+/// edition on Baz's work is retired and Qux is Foo's spare; with the switch
+/// on it is Foo's copy `ja-2`, and its old edition is retired just the same,
+/// whichever of the rule and the switch came first. Each raw is then a
+/// member of Foo's work alone, Baz's work stands with its French edition and
+/// the reader's place and note, Bar's `ja` moves onto Foo's work with its
+/// place, and a second derive writes nothing.
+#[test]
+fn a_joined_raw_a_rule_makes_another_sets_copy_leaves_its_old_work_whichever_comes_first() {
+    let orders = in_both_orders("joins-rule-makes-a-copy", QUX_RAW);
+    let JoinedApart {
+        en,
+        fr,
+        foo,
+        other: qux,
+        ..
+    } = &orders.set;
+    let [rule_first, switch_first] = &orders.ended;
+
+    assert_eq!(
+        switch_first.holding,
+        [vec!["Foo".to_owned()], vec!["Foo".to_owned()]],
+        "each raw is a member of Foo's work alone"
+    );
+    assert_eq!(
+        rule_first, switch_first,
+        "rule then switch ends as switch then rule"
+    );
+    assert_eq!(
+        switch_first.laid,
+        [
+            laid("Bar", "en", en),
+            laid("Baz", "fr", fr),
+            laid("Foo", "ja", foo),
+            laid("Foo", "ja-2", qux),
+        ],
+        "Foo's work holds both raws, each an edition"
+    );
+    assert_eq!(
+        switch_first.readers,
+        [
+            kept("Baz", &format!("note {RAW_NOTE}"), 1),
+            kept("Baz", "place", 1),
+            kept("Foo", "place", 2),
+        ],
+        "Qux's place and note wait on Baz's work, and Foo's place followed its edition"
+    );
+    assert_eq!(
+        switch_first.joined,
+        [
+            ("Bar".to_owned(), Some(1.0), "en".to_owned()),
+            ("Baz".to_owned(), Some(1.0), "fr".to_owned()),
+        ],
+        "both works the raws joined stand, each with its translation for hub"
+    );
+    assert_eq!(
+        switch_first.again,
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+    let report = &orders.report;
+    assert_eq!(
+        (
+            report.retired_editions,
+            report.moved_editions,
+            report.kept_editions,
+            report.copy_editions,
+            report.spares
+        ),
+        (1, 1, 0, 1, 0),
+        "Qux's old edition retired, Foo's moved, none kept, one copy edition: {report:?}"
+    );
+
+    assert_eq!(
+        orders.off,
+        [
+            vec![set_row("en", &[en], None, None, &[])],
+            vec![set_row("fr", &[fr], None, None, &[])],
+            vec![set_row(
+                "ja",
+                &[foo],
+                None,
+                Some("name"),
+                &[(qux, "name", None)]
+            )],
+        ],
+        "the fixture, with the switch off: Qux is Foo's spare and its old edition is gone"
+    );
+    let off = &orders.switched_off;
+    assert_eq!(
+        (
+            off.retired_editions,
+            off.moved_editions,
+            off.kept_editions,
+            off.spares
+        ),
+        (1, 1, 0, 1),
+        "{off:?}"
+    );
+}
+
+/// The case above the other way round: the rule gives Aqux, joined to Baz's work,
+/// Foo's series, and Aqux shows over Foo by its name. Baz's `ja` moves onto
+/// Foo's work with the reader's place and note, and Bar's, holding Foo, which
+/// is now Aqux's spare with the switch off and its copy `ja-2` with it on,
+/// is retired in both orders, its place waiting on Bar's work.
+#[test]
+fn a_joined_raw_a_rule_shows_over_another_raw_retires_that_raws_old_edition_whichever_comes_first()
+{
+    let orders = in_both_orders("joins-rule-shows-over-a-copy", AQUX_RAW);
+    let JoinedApart {
+        en,
+        fr,
+        foo,
+        other: aqux,
+        ..
+    } = &orders.set;
+    let [rule_first, switch_first] = &orders.ended;
+
+    assert_eq!(
+        switch_first.holding,
+        [vec!["Foo".to_owned()], vec!["Foo".to_owned()]],
+        "each raw is a member of Foo's work alone"
+    );
+    assert_eq!(
+        rule_first, switch_first,
+        "rule then switch ends as switch then rule"
+    );
+    assert_eq!(
+        switch_first.laid,
+        [
+            laid("Bar", "en", en),
+            laid("Baz", "fr", fr),
+            laid("Foo", "ja", aqux),
+            laid("Foo", "ja-2", foo),
+        ],
+        "Foo's work holds both raws, Aqux under ja"
+    );
+    assert_eq!(
+        switch_first.readers,
+        [
+            kept("Bar", "place", 2),
+            kept("Foo", &format!("note {RAW_NOTE}"), 1),
+            kept("Foo", "place", 1),
+        ],
+        "Foo's place waits on Bar's work, and Aqux's place and note followed its edition"
+    );
+    assert_eq!(
+        switch_first.joined,
+        [
+            ("Bar".to_owned(), Some(1.0), "en".to_owned()),
+            ("Baz".to_owned(), Some(1.0), "fr".to_owned()),
+        ],
+        "both works the raws joined stand, each with its translation for hub"
+    );
+    assert_eq!(
+        switch_first.again,
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+    let report = &orders.report;
+    assert_eq!(
+        (
+            report.retired_editions,
+            report.moved_editions,
+            report.kept_editions,
+            report.copy_editions,
+            report.spares
+        ),
+        (1, 1, 0, 1, 0),
+        "Foo's old edition retired, Aqux's moved, none kept, one copy edition: {report:?}"
+    );
+
+    assert_eq!(
+        orders.off,
+        [
+            vec![set_row("en", &[en], None, None, &[])],
+            vec![set_row("fr", &[fr], None, None, &[])],
+            vec![set_row(
+                "ja",
+                &[aqux],
+                None,
+                Some("name"),
+                &[(foo, "name", None)]
+            )],
+        ],
+        "the fixture, with the switch off: Foo is Aqux's spare and its old edition is gone"
+    );
+    let off = &orders.switched_off;
+    assert_eq!(
+        (
+            off.retired_editions,
+            off.moved_editions,
+            off.kept_editions,
+            off.spares
+        ),
+        (1, 1, 0, 1),
+        "{off:?}"
+    );
+}
+
+/// [`drop_solver_alignment`] answers true only when an alignment went: where
+/// another connection makes the solver's alignment a person's between its
+/// check and its delete, the delete takes nothing and the answer is false, so
+/// a derive counts no drop it did not make. On a file, since a second
+/// connection to an in-memory store opens another store.
+#[test]
+fn an_alignment_a_person_answers_before_the_delete_is_not_dropped() {
+    fn by_key(conn: &Connection, work: i64) -> Vec<(String, String, String)> {
+        conn.prepare("SELECT from_key, to_key, by FROM alignment WHERE work_id = ?1 ORDER BY id")
+            .and_then(|mut stmt| {
+                stmt.query_map([work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
+            })
+            .expect("reads the alignments")
+    }
+    let shelf = Shelf::new("joins-answered-before-the-delete");
+    let store = crate::tests::tempdir("joins-answered-before-the-delete-store");
+    let at = store.path().join("library.db");
+    let library = Library::open(&at).expect("open");
+    let mut conn = library.conn();
+    let set = named_alike(&shelf, &conn, None);
+    let solved = |by: &str| vec![("en".to_owned(), "ja".to_owned(), by.to_owned())];
+    assert_eq!(
+        by_key(&conn, set.work),
+        solved("solver"),
+        "the fixture: the solver's alignment of ja"
+    );
+    let mut landed = false;
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        if !landed
+            && matches!(
+                context.action,
+                AuthAction::Delete {
+                    table_name: "alignment"
+                }
+            )
+        {
+            landed = true;
+            let mut other = Connection::open(&at).expect("opens a second connection");
+            Library::configure(&mut other).expect("configures it");
+            other
+                .execute("UPDATE alignment SET by = 'hand' WHERE by = 'solver'", [])
+                .expect("a person's save lands");
+        }
+        Authorization::Allow
+    }))
+    .expect("hooks");
+
+    let dropped = drop_solver_alignment(&conn, set.work, "en", "ja");
+
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .expect("unhooks");
+    assert_eq!(
+        (dropped, by_key(&conn, set.work)),
+        (Ok(false), solved("hand")),
+        "nothing went, the person's alignment kept"
+    );
+}
+
+// --- A rule and the copies switch, in either order -------------------------
+
+/// Each spare row in the store, by its work's series: its edition's key and
+/// its digest.
+fn spared_by_series(conn: &Connection) -> Vec<(String, String, String)> {
+    conn.prepare(
+        "SELECT se.sort_title, e.key, s.sha256 FROM spare s
+           JOIN edition e ON e.id = s.edition_id JOIN work w ON w.id = e.work_id
+           JOIN series se ON se.id = w.series_id
+          ORDER BY 1, 2, 3",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    })
+    .expect("reads the spares")
+}
+
+/// A store of [`linked_through_v01`]'s files once a rule and the switch are
+/// derived, by what stores of the same files share: the series of each work
+/// holding v01b, every edition, every spare, each reader's row by its work's
+/// series, the English work's series, volume and hub, and the commits and
+/// changes of a second derive.
+#[derive(Debug, PartialEq)]
+struct Shaped {
+    holding: Vec<String>,
+    laid: Vec<Laid>,
+    spared: Vec<(String, String, String)>,
+    readers: Vec<(String, String, String, i64)>,
+    english: (String, Option<f64>, String),
+    again: (usize, u64),
+}
+
+fn shaped(conn: &mut Connection, set: &LinkedSet) -> Shaped {
+    let holding = series_holding(conn, &set.v01b);
+    let laid = layout(conn);
+    let spared = spared_by_series(conn);
+    let readers = readers_by_series(conn);
+    let english = work(conn, set.english);
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(conn, derive::derive);
+    again.expect("derives again");
+    Shaped {
+        holding,
+        laid,
+        spared,
+        readers,
+        english,
+        again: (commits, conn.total_changes() - changes),
+    }
+}
+
+/// What [`in_three_stores`] ends with.
+struct Stores {
+    /// The rule derived with the switch never on, and its report.
+    off: (Shaped, DeriveReport),
+    /// The rule derived, then the switch.
+    rule_first: Shaped,
+    /// The switch derived, then the rule, and the rule's report.
+    switch_first: (Shaped, DeriveReport),
+    /// The third store's, and the digests its pair names.
+    set: LinkedSet,
+    pair: [String; 2],
+}
+
+/// [`linked_through_v01`]'s files in three stores, each given `rule`: one
+/// never switched on, one switched on after the rule's derive and one before
+/// it. Where the switch came first, reader 1 then has a place at slot 3 of
+/// v01b's copy edition `ja-2`, which only that order makes.
+fn in_three_stores(label: &str, rule: impl Fn(&Connection)) -> Stores {
+    let shelf = Shelf::new(label);
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = linked_through_v01_in(&shelf, &conn, true);
+    rule(&conn);
+    let report = derive::derive(&conn).expect("derives the rule");
+    let off = (shaped(&mut conn, &set), report);
+
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = linked_through_v01_in(&shelf, &conn, false);
+    rule(&conn);
+    derive::derive(&conn).expect("derives the rule");
+    switched_on(&conn, &set.raw);
+    derive::derive(&conn).expect("derives the switch");
+    let rule_first = shaped(&mut conn, &set);
+
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let set = linked_through_v01_in(&shelf, &conn, false);
+    switched_on(&conn, &set.raw);
+    derive::derive(&conn).expect("derives the switch");
+    assert_eq!(
+        series_holding(&conn, &set.v01b),
+        ["Oshi"],
+        "the fixture: v01b joined the English work"
+    );
+    assert!(
+        layout(&conn).contains(&(
+            "Oshi".to_owned(),
+            Some(1.0),
+            "ja-2".to_owned(),
+            set.v01b.clone(),
+            Some(named(&conn, set.pair)),
+        )),
+        "the fixture: v01b is the English work's copy edition ja-2: {:#?}",
+        layout(&conn)
+    );
+    place(&conn, set.english, "ja-2", 3);
+    rule(&conn);
+    let report = derive::derive(&conn).expect("derives the rule");
+    let switch_first = (shaped(&mut conn, &set), report);
+    let pair = named(&conn, set.pair);
+    Stores {
+        off,
+        rule_first,
+        switch_first,
+        set,
+        pair,
+    }
+}
+
+/// Reader 1's row on the English work, as [`readers_by_series`] reads one.
+fn on_oshi(row: &str, key: &str, slot: i64) -> (String, String, String, i64) {
+    ("Oshi".to_owned(), row.to_owned(), key.to_owned(), slot)
+}
+
+/// A rule gives v01b, the raw's second copy, a
+/// series of its own. With the switch off it was v01's spare and the rule
+/// takes it to Quux's work alone. With the switch on it was the English
+/// work's copy edition `ja-2`, joined by v01's pair, and that edition is
+/// retired, whichever of the rule and the switch came first: v01b is a
+/// member of Quux's work alone, the English work stands with `en` and v01's
+/// `ja`, and the reader's place on `ja-2` waits on the English work at its
+/// key and slot. A second derive writes nothing.
+#[test]
+fn a_rule_taking_a_joined_copy_out_of_its_set_retires_its_copy_edition_whichever_comes_first() {
+    let stores = in_three_stores("joins-copy-out-of-its-set", |conn| {
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+             VALUES (99, 'regex', 'v01b', 'path', 'Quux')",
+            [],
+        )
+        .expect("a rule giving v01b a series of its own");
+    });
+    let LinkedSet { en, v01, v01b, .. } = &stores.set;
+    let (off, off_report) = &stores.off;
+    let (switch_first, report) = &stores.switch_first;
+
+    assert_eq!(
+        off.holding,
+        ["Quux"],
+        "the switch off: the rule takes v01b to Quux's work alone"
+    );
+    assert_eq!(
+        (
+            off_report.retired_editions,
+            off_report.kept_editions,
+            off_report.spares,
+            off_report.copy_editions
+        ),
+        (0, 0, 0, 0),
+        "{off_report:?}"
+    );
+    assert_eq!(
+        switch_first.holding,
+        ["Quux"],
+        "v01b is a member of Quux's work alone"
+    );
+    assert_eq!(
+        stores.rule_first.holding, switch_first.holding,
+        "rule then switch holds v01b as switch then rule"
+    );
+    assert_eq!(
+        stores.rule_first.laid, switch_first.laid,
+        "rule then switch lays the editions out as switch then rule"
+    );
+    assert_eq!(
+        off.laid, switch_first.laid,
+        "and as the rule with the switch off"
+    );
+    assert_eq!(
+        switch_first.laid,
+        [
+            laid("Oshi", "en", en),
+            (
+                "Oshi".to_owned(),
+                Some(1.0),
+                "ja".to_owned(),
+                v01.clone(),
+                Some(stores.pair.clone())
+            ),
+            laid("Quux", "ja", v01b),
+        ],
+        "the English work holds en and v01's ja, Quux's work v01b"
+    );
+    assert_eq!(
+        [&off.spared, &stores.rule_first.spared, &switch_first.spared],
+        [&Vec::new(), &Vec::new(), &Vec::new()],
+        "no spare in any order"
+    );
+    assert_eq!(
+        stores.rule_first.readers,
+        [
+            on_oshi(&format!("note {RAW_NOTE}"), "ja", 1),
+            on_oshi("place", "ja", 2),
+        ],
+        "rule then switch: the reader's place and note on ja stand"
+    );
+    assert_eq!(
+        off.readers, stores.rule_first.readers,
+        "as with the switch off"
+    );
+    assert_eq!(
+        switch_first.readers,
+        [
+            on_oshi(&format!("note {RAW_NOTE}"), "ja", 1),
+            on_oshi("place", "ja", 2),
+            on_oshi("place", "ja-2", 3),
+        ],
+        "switch then rule: the place on ja-2 waits on the English work at its key and slot"
+    );
+    assert_eq!(
+        [
+            &off.english,
+            &stores.rule_first.english,
+            &switch_first.english
+        ],
+        [&("Oshi".to_owned(), Some(1.0), "en".to_owned()); 3],
+        "the English work stands with en for hub in every order"
+    );
+    assert_eq!(
+        [off.again, stores.rule_first.again, switch_first.again],
+        [(0, 0); 3],
+        "a second derive commits and changes nothing in any order"
+    );
+    assert_eq!(
+        (
+            report.retired_editions,
+            report.kept_editions,
+            report.moved_editions,
+            report.copy_editions,
+            report.spares,
+            report.works,
+            report.editions,
+            report.members
+        ),
+        (1, 0, 0, 0, 0, 2, 3, 3),
+        "ja-2 retired and none kept, two works holding three editions: {report:?}"
+    );
+}
+
+/// A rule keys the raw's files `raw`. With the switch off v01 shows under
+/// `raw`, v01b its spare, and `ja` stands holding v01, as a key a rule renamed
+/// leaves it, with the reader's place and note. With the switch on v01b shows
+/// as `raw-2`; where the switch came first its old copy edition `ja-2` is
+/// retired, its file counted as the spare it is with the switch off. Both
+/// orders end with the same works, editions, members and spares, the rows on
+/// `ja` kept as with the switch off and the place on `ja-2` waiting at its key
+/// and slot. A second derive writes nothing.
+#[test]
+fn a_rule_renaming_a_joined_raws_key_retires_its_old_copy_edition_whichever_comes_first() {
+    let stores = in_three_stores("joins-copy-key-renamed", |conn| {
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+             VALUES (99, 'prefix', 'Oshinoko/', 'path', 'raw')",
+            [],
+        )
+        .expect("a rule keying the raw's files raw");
+    });
+    let LinkedSet { en, v01, v01b, .. } = &stores.set;
+    let (off, off_report) = &stores.off;
+    let (switch_first, report) = &stores.switch_first;
+    let rule_first = &stores.rule_first;
+    let joined = |key: &str, file: &str| {
+        (
+            "Oshi".to_owned(),
+            Some(1.0),
+            key.to_owned(),
+            file.to_owned(),
+            Some(stores.pair.clone()),
+        )
+    };
+    let rows_on_ja = [
+        on_oshi(&format!("note {RAW_NOTE}"), "ja", 1),
+        on_oshi("place", "ja", 2),
+    ];
+
+    assert_eq!(
+        off.laid,
+        [
+            laid("Oshi", "en", en),
+            joined("ja", v01),
+            joined("raw", v01)
+        ],
+        "the switch off: ja stands as the renamed key leaves it, v01 shows under raw"
+    );
+    assert_eq!(
+        off.spared,
+        [("Oshi".to_owned(), "raw".to_owned(), v01b.clone())],
+        "the switch off: v01b is raw's spare"
+    );
+    assert_eq!(
+        off.readers, rows_on_ja,
+        "the switch off keeps the rows on ja"
+    );
+    assert_eq!(
+        (off_report.retired_editions, off_report.kept_editions),
+        (0, 1),
+        "{off_report:?}"
+    );
+    assert_eq!(
+        switch_first.holding,
+        ["Oshi"],
+        "v01b is one member, on the English work"
+    );
+    assert_eq!(
+        switch_first.laid,
+        [
+            laid("Oshi", "en", en),
+            joined("ja", v01),
+            joined("raw", v01),
+            joined("raw-2", v01b),
+        ],
+        "ja-2 is gone, v01b shows as raw-2"
+    );
+    assert_eq!(
+        (
+            &rule_first.holding,
+            &rule_first.laid,
+            &rule_first.spared,
+            &rule_first.english
+        ),
+        (
+            &switch_first.holding,
+            &switch_first.laid,
+            &switch_first.spared,
+            &switch_first.english
+        ),
+        "rule then switch holds, lays out and spares as switch then rule"
+    );
+    assert_eq!(switch_first.spared, [], "no spare with the switch on");
+    assert_eq!(
+        switch_first.english,
+        ("Oshi".to_owned(), Some(1.0), "en".to_owned()),
+        "the English work stands with en for hub"
+    );
+    assert_eq!(
+        rule_first.readers, rows_on_ja,
+        "rule then switch keeps the rows on ja as the switch off does"
+    );
+    assert_eq!(
+        switch_first.readers,
+        [
+            on_oshi(&format!("note {RAW_NOTE}"), "ja", 1),
+            on_oshi("place", "ja", 2),
+            on_oshi("place", "ja-2", 3),
+        ],
+        "switch then rule keeps them too, and the place on ja-2 waits at its key and slot"
+    );
+    assert_eq!(
+        [off.again, rule_first.again, switch_first.again],
+        [(0, 0); 3],
+        "a second derive commits and changes nothing in any order"
+    );
+    assert_eq!(
+        (
+            report.retired_editions,
+            report.kept_editions,
+            report.copy_editions,
+            report.spares,
+            report.works,
+            report.editions,
+            report.members
+        ),
+        (1, 1, 1, 0, 1, 3, 3),
+        "ja-2 retired and ja kept: {report:?}"
+    );
 }

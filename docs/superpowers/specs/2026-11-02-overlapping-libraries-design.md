@@ -225,12 +225,17 @@ directory and library pages, and the last three in its whole-branch review.
 
 24. **A shared directory's page has two Removal rows.** Only while another
     library holds the directory does Removal list "Remove from Manga" ("Kids
-    keeps it; nothing is deleted.") and "Remove this directory" ("From every
+    keeps it and its works.") and "Remove this directory" ("From every
     library that holds it, with what it would take."). A directory in one
     library keeps its one Remove…. Remove from this library never deletes:
     on a directory's last library it is refused, and the refusal points to
     Remove this directory. Chosen over an unlink that removes the directory
     when it is the last link.
+    *Until the copies design of 2026-11-22, the help under "Remove from Manga"
+    read "Kids keeps it; nothing is deleted.": an unlink now derives, and where
+    every library left reaching a copy also reaches its shown copy, with each
+    copy an edition off, the copy becomes a spare and its edition is retired
+    (§5 of `2026-11-22-content-matching-copies-design.md`, "Libraries").*
 25. **Move to a library that already holds the directory is refused**
     ("`/m` is already in Kids"), and such a library is left out of Move's
     list. Chosen over treating it as an unlink.

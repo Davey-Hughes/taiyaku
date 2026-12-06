@@ -743,9 +743,9 @@ pub(crate) async fn patch_edition(
 /// inherits that. Ordinarily harmless, since one file is one member — but
 /// `import.rs`'s `held_member_meta` already documents a real case where it is
 /// not: the same `sha256` can be a member of two editions of one work (a
-/// repack sharing a file with a standalone release, or two roots merged with
-/// no `edition_key`, O54). A PATCH naming one edition's copy of such a file
-/// sets the chapter number on the sibling edition's copy too, silently.
+/// repack sharing a file with a standalone release). A PATCH naming one
+/// edition's copy of such a file sets the chapter number on the sibling
+/// edition's copy too, silently.
 #[derive(serde::Deserialize)]
 pub(crate) struct MemberEdit {
     #[serde(default)]

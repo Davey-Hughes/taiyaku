@@ -1,4 +1,4 @@
-import { act } from 'react'
+import { Activity, act } from 'react'
 import {
   Link,
   MemoryRouter,
@@ -26,12 +26,14 @@ import {
   browseModule,
 } from '../src/browseModule'
 import { GateContext } from '../src/gate'
+import * as copies from '../src/copies'
 import * as library from '../src/library'
 import type { LibraryStatus } from '../src/library'
 import { Library } from '../src/Library'
 import * as matches from '../src/matches'
 import * as metadata from '../src/metadata'
 import { invalidateLibraryViews } from '../src/pageReads'
+import { Reveals } from '../src/pageSlot'
 import { PHONE_LAYOUT_PARTS } from '../src/phoneLayout'
 import { NAMESPACE } from '../src/prefs'
 import { SCAN_POLL_MS } from '../src/config'
@@ -62,6 +64,12 @@ vi.mock('../src/library', async (importOriginal) => ({
   search: vi.fn(),
   // The Continue row's panel reads its card's work as it opens.
   work: vi.fn(),
+}))
+
+vi.mock('../src/copies', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/copies')>()),
+  // A pick of a copy in a book's panel.
+  pickCopy: vi.fn(),
 }))
 
 vi.mock('../src/metadata', async (importOriginal) => ({
@@ -2437,6 +2445,12 @@ describe('the library screen', () => {
       continuing: [
         work({ slug: 'numbered', title: 'Numbered v03', volume: 3 }),
         work({ slug: 'special', title: 'A Special', volume: null }),
+        work({
+          slug: 'ranged',
+          title: 'Volumes 1–3',
+          volume: 1,
+          volume_end: 3,
+        }),
       ],
       added: [],
       read: [],
@@ -2446,6 +2460,7 @@ describe('the library screen', () => {
     expect(cards.map((c) => c.querySelector('.meta')?.textContent)).toEqual([
       'Vol. 3',
       undefined,
+      'Vol. 1–3',
     ])
   })
 
@@ -3719,6 +3734,467 @@ describe('the Continue row’s panel — O417', () => {
       await land()
     }
 
+    it('says a Split refused once its panel has closed once, at the head of the page: opened again, the panel shows none', async () => {
+      const REFUSED =
+        'a scan or another library job is running; split again once it has finished'
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'heron-v05'
+          ? heronMarked()
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      const split = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(matches.splitMatch).mockReturnValue(split.promise)
+      const host = await row('button', who({ admin: true }))
+      const notices = () =>
+        [...host.querySelectorAll('[role="alert"]')]
+          .filter((alert) => alert.closest('section.continue') === null)
+          .map((alert) => alert.textContent)
+      await pressI(host, 2)
+      await press(
+        need(panelOf(host)?.querySelector('button[name="split"]'), 'Split…'),
+      )
+      await press(
+        need(
+          panelOf(host)?.querySelector('button[name="confirm-split"]'),
+          'its confirm',
+        ),
+      )
+      await pressI(host, 2)
+      const closed = panelOf(host)
+      await act(async () => {
+        split.reject(
+          new Error(
+            `/api/library/matches/7/split: 409 ${JSON.stringify({ error: REFUSED })}`,
+          ),
+        )
+        await Promise.resolve()
+      })
+      await land()
+      const landed = notices()
+      await pressI(host, 2)
+      expect([
+        closed,
+        landed,
+        panelOf(host)?.querySelector('.match-marks > [role="alert"]') ?? null,
+        notices(),
+      ]).toEqual([
+        null,
+        [`en was not split off Heron v05 (${REFUSED}).`],
+        null,
+        [`en was not split off Heron v05 (${REFUSED}).`],
+      ])
+    })
+
+    it('takes a notice away on a move to a library’s page, and says there a Split refused after the move, its card gone from the row, once at the head of the page', async () => {
+      const REFUSED =
+        'a scan or another library job is running; split again once it has finished'
+      const SAID = `en was not split off Heron v05 (${REFUSED}).`
+      const refused = () =>
+        new Error(
+          `/api/library/matches/7/split: 409 ${JSON.stringify({ error: REFUSED })}`,
+        )
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'heron-v05'
+          ? heronMarked()
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      vi.mocked(library.home).mockImplementation(async (lib) => ({
+        continuing: lib === 1 ? [bride] : [bride, lost, heron],
+        added: [],
+        read: [],
+      }))
+      const first = deferred<matches.SplitAnswer>()
+      const again = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(matches.splitMatch)
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(again.promise)
+      let navigate: ReturnType<typeof useNavigate> | undefined
+      function Navigator() {
+        navigate = useNavigate()
+        return null
+      }
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(
+          <GateContext value={{ who: who({ admin: true }), signOut: () => {} }}>
+            <BrowsePrefsContext
+              value={{ ...browseModule.defaults, panel: 'button' }}
+            >
+              <MemoryRouter initialEntries={['/']}>
+                <StatusContext.Provider value={defaultStatus}>
+                  <Navigator />
+                  <div className="library">
+                    <main>
+                      <Routes>
+                        <Route path="/" element={<Library />} />
+                      </Routes>
+                    </main>
+                  </div>
+                </StatusContext.Provider>
+              </MemoryRouter>
+            </BrowsePrefsContext>
+          </GateContext>,
+        )
+      })
+      await land()
+      const notices = () =>
+        [...host.querySelectorAll('[role="alert"]')]
+          .filter((alert) => alert.closest('section.continue') === null)
+          .map((alert) => alert.textContent)
+      const split = async () => {
+        await press(
+          need(panelOf(host)?.querySelector('button[name="split"]'), 'Split…'),
+        )
+        await press(
+          need(
+            panelOf(host)?.querySelector('button[name="confirm-split"]'),
+            'its confirm',
+          ),
+        )
+      }
+      const refuse = async (held: { reject: (err: Error) => void }) => {
+        await act(async () => {
+          held.reject(refused())
+          await Promise.resolve()
+        })
+        await land()
+      }
+      await pressI(host, 2)
+      await split()
+      await pressI(host, 2)
+      await refuse(first)
+      const said = notices()
+      await pressI(host, 2)
+      await split()
+      await flush(() => navigate?.('/?library=1'))
+      await land()
+      const moved = notices()
+      await refuse(again)
+      expect([
+        said,
+        moved,
+        titlesOf(host),
+        notices(),
+        panelOf(host),
+        vi.mocked(matches.splitMatch).mock.calls,
+      ]).toEqual([
+        [SAID],
+        [],
+        ['Bride v02'],
+        [SAID],
+        null,
+        [
+          [7, 'heron-v05', 'en'],
+          [7, 'heron-v05', 'en'],
+        ],
+      ])
+    })
+
+    it('closes its panel on a move to a library kept in the tab whose row still holds its card, drawn at once, and draws a refusal said in it in no panel there, nor in its panel opened again', async () => {
+      const REFUSED =
+        'a scan or another library job is running; split again once it has finished'
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'heron-v05'
+          ? heronMarked()
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      const split = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(matches.splitMatch).mockReturnValue(split.promise)
+      let navigate: ReturnType<typeof useNavigate> | undefined
+      function Navigator() {
+        navigate = useNavigate()
+        return null
+      }
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(
+          <GateContext value={{ who: who({ admin: true }), signOut: () => {} }}>
+            <BrowsePrefsContext
+              value={{ ...browseModule.defaults, panel: 'button' }}
+            >
+              <MemoryRouter initialEntries={['/?library=1']}>
+                <StatusContext.Provider value={defaultStatus}>
+                  <Navigator />
+                  <div className="library">
+                    <main>
+                      <Routes>
+                        <Route path="/" element={<Library />} />
+                      </Routes>
+                    </main>
+                  </div>
+                </StatusContext.Provider>
+              </MemoryRouter>
+            </BrowsePrefsContext>
+          </GateContext>,
+        )
+      })
+      await land()
+      await flush(() => navigate?.('/'))
+      await land()
+      const notices = () =>
+        [...host.querySelectorAll('[role="alert"]')]
+          .filter((alert) => alert.closest('section.continue') === null)
+          .map((alert) => alert.textContent)
+      const inPanel = () =>
+        [
+          ...(panelOf(host)?.querySelectorAll(
+            '.match-marks > [role="alert"]',
+          ) ?? []),
+        ].map((alert) => alert.textContent)
+      await pressI(host, 2)
+      await press(
+        need(panelOf(host)?.querySelector('button[name="split"]'), 'Split…'),
+      )
+      await press(
+        need(
+          panelOf(host)?.querySelector('button[name="confirm-split"]'),
+          'its confirm',
+        ),
+      )
+      await act(async () => {
+        split.reject(
+          new Error(
+            `/api/library/matches/7/split: 409 ${JSON.stringify({ error: REFUSED })}`,
+          ),
+        )
+        await Promise.resolve()
+      })
+      await land()
+      const drawn = inPanel()
+      await flush(() => navigate?.('/?library=1'))
+      const atOnce = titlesOf(host)
+      await land()
+      const moved = {
+        titles: titlesOf(host),
+        panel: panelOf(host),
+        notices: notices(),
+      }
+      await pressI(host, 2)
+      expect([drawn, atOnce, moved, inPanel(), notices()]).toEqual([
+        [REFUSED],
+        ['Bride v02', 'Lost v01', 'Heron v05'],
+        {
+          titles: ['Bride v02', 'Lost v01', 'Heron v05'],
+          panel: null,
+          notices: [],
+        },
+        [],
+        [],
+      ])
+    })
+
+    /**
+     * The home for an administrator in `button` mode, its page read for
+     * library 1 and then shown for every library: `go` moves it back to
+     * library 1's page, kept in the tab, whose row draws the same cards at
+     * once, so only the move itself closes a panel.
+     */
+    const keptInTheTab = async () => {
+      let navigate: ReturnType<typeof useNavigate> | undefined
+      function Navigator() {
+        navigate = useNavigate()
+        return null
+      }
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(
+          <GateContext value={{ who: who({ admin: true }), signOut: () => {} }}>
+            <BrowsePrefsContext
+              value={{ ...browseModule.defaults, panel: 'button' }}
+            >
+              <MemoryRouter initialEntries={['/?library=1']}>
+                <StatusContext.Provider value={defaultStatus}>
+                  <Navigator />
+                  <div className="library">
+                    <main>
+                      <Routes>
+                        <Route path="/" element={<Library />} />
+                      </Routes>
+                    </main>
+                  </div>
+                </StatusContext.Provider>
+              </MemoryRouter>
+            </BrowsePrefsContext>
+          </GateContext>,
+        )
+      })
+      await land()
+      await flush(() => navigate?.('/'))
+      await land()
+      const go = async () => {
+        await flush(() => navigate?.('/?library=1'))
+        await land()
+      }
+      return { host, go }
+    }
+
+    // Held against the move leaving `choosing` as it was: the change to
+    // Heron's panel would follow the save and draw it on the page moved to.
+    it('drops a change of panel waiting on the editor’s save at a move to a library kept in the tab whose row still holds both cards', async () => {
+      const save = deferred<metadata.PatchResult>()
+      vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
+      const { host, go } = await keptInTheTab()
+      await pressI(host, 0)
+      await focusOn(fieldIn(host))
+      await typeInto(fieldIn(host), 'Bride, the second')
+      // Heron's i: the field's save goes out, and the change waits on it.
+      await pressI(host, 2)
+      const held = {
+        title: fieldIn(host).value,
+        saves: vi.mocked(metadata.patchWork).mock.calls,
+      }
+      await go()
+      const moved = { titles: titlesOf(host), panel: panelOf(host) }
+      await flush(() => {
+        save.resolve({
+          taiyaku_library: 1,
+          updated: '2026-11-22T00:00:00Z',
+          title: 'Bride, the second',
+          persisted: true,
+        })
+      })
+      await land()
+      expect([held, moved, panelOf(host)]).toEqual([
+        {
+          title: 'Bride, the second',
+          saves: [['bride-v02', { title: 'Bride, the second' }]],
+        },
+        { titles: ['Bride v02', 'Lost v01', 'Heron v05'], panel: null },
+        null,
+      ])
+    })
+
+    // Held against the move leaving `opened` as it was: the answer would
+    // take Bride's panel for the one still open, keep its detail and read it
+    // again.
+    it('reads again, as a Split answers after a move to a library kept in the tab, its own volume’s detail and not that of the panel opened before the move', async () => {
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'heron-v05'
+          ? heronMarked()
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      const split = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(matches.splitMatch).mockReturnValue(split.promise)
+      const { host, go } = await keptInTheTab()
+      await pressI(host, 2)
+      await press(
+        need(panelOf(host)?.querySelector('button[name="split"]'), 'Split…'),
+      )
+      await press(
+        need(
+          panelOf(host)?.querySelector('button[name="confirm-split"]'),
+          'its confirm',
+        ),
+      )
+      // Bride's panel opened while the Split is out.
+      await pressI(host, 0)
+      const opened = fieldIn(host).value
+      await go()
+      const moved = panelOf(host)
+      vi.mocked(library.work).mockClear()
+      await flush(() => {
+        split.resolve({ split: [7], derive: emptyDerive })
+      })
+      await land()
+      expect([
+        opened,
+        moved,
+        vi.mocked(library.work).mock.calls.map(([slug]) => slug),
+      ]).toEqual(['Bride v02', null, ['heron-v05']])
+    })
+
+    it('says a Split refused while its panel is drawn in that panel alone, and one refused while the home is hidden under a reader, its panel left open, once at the head of the page shown again', async () => {
+      const REFUSED =
+        'a scan or another library job is running; split again once it has finished'
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'heron-v05'
+          ? heronMarked()
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      const first = deferred<matches.SplitAnswer>()
+      const again = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(matches.splitMatch)
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(again.promise)
+      /**
+       * The home as a page slot draws it, in an `Activity` shown or hidden
+       * under a reader, once it has shown the page again `reveals` times.
+       * The hide leaves Heron's panel the one opened, but not drawn.
+       */
+      const slotAt = (mode: 'visible' | 'hidden', reveals: number) => (
+        <Activity mode={mode}>
+          <Reveals.Provider value={reveals}>
+            {rowTree('button', who({ admin: true }))}
+          </Reveals.Provider>
+        </Activity>
+      )
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(slotAt('visible', 0))
+      })
+      await land()
+      const notices = () =>
+        [...host.querySelectorAll('[role="alert"]')]
+          .filter((alert) => alert.closest('section.continue') === null)
+          .map((alert) => alert.textContent)
+      const inPanel = () =>
+        [
+          ...(panelOf(host)?.querySelectorAll(
+            '.match-marks > [role="alert"]',
+          ) ?? []),
+        ].map((alert) => alert.textContent)
+      const split = async () => {
+        await press(
+          need(panelOf(host)?.querySelector('button[name="split"]'), 'Split…'),
+        )
+        await press(
+          need(
+            panelOf(host)?.querySelector('button[name="confirm-split"]'),
+            'its confirm',
+          ),
+        )
+      }
+      const refuse = async (held: { reject: (err: Error) => void }) => {
+        await act(async () => {
+          held.reject(
+            new Error(
+              `/api/library/matches/7/split: 409 ${JSON.stringify({ error: REFUSED })}`,
+            ),
+          )
+          await Promise.resolve()
+        })
+        await land()
+      }
+      await pressI(host, 2)
+      await split()
+      await refuse(first)
+      const drawn = { panel: inPanel(), notices: notices() }
+      await split()
+      rerender(slotAt('hidden', 0))
+      await refuse(again)
+      rerender(slotAt('visible', 1))
+      await land()
+      expect([
+        drawn,
+        notices(),
+        panelOf(host),
+        vi.mocked(matches.splitMatch).mock.calls,
+      ]).toEqual([
+        { panel: [REFUSED], notices: [] },
+        [`en was not split off Heron v05 (${REFUSED}).`],
+        null,
+        [
+          [7, 'heron-v05', 'en'],
+          [7, 'heron-v05', 'en'],
+        ],
+      ])
+    })
+
     it('leaves focus on the panel where the read after it draws no Undo, and Shift+Tab from there goes back to the card’s i, the panel staying open', async () => {
       const host = await splitHeron('button', bride, lost, heron)
       const panel = need(panelOf(host), 'panel')
@@ -3777,6 +4253,1031 @@ describe('the Continue row’s panel — O417', () => {
         ).toBeNull()
       },
     )
+  })
+
+  /**
+   * A press in a book's panel in the grid, refused once that panel has
+   * closed: said at the head of the page with the row's notices, in the
+   * words a volume's are, and taken away by a move as the row's are.
+   */
+  describe('a book’s panel in the grid, refused once it has closed', () => {
+    const lamp = work({ id: 31, slug: 'lamp-alone', title: 'Lamp Alone' })
+    const SHOWN = 'a1'.repeat(32)
+    const SPARE = 'b1'.repeat(32)
+    /**
+     * The book's own read: raw holding the copy it shows and a spare by name,
+     * and its English joined to it by content, pair 8, so a press sent for
+     * Heron's pair 7 is seen.
+     */
+    const lampRead = (): library.WorkDetail => ({
+      ...lamp,
+      editions: [
+        {
+          ...lamp.editions[0],
+          copies: [
+            {
+              sha256: SHOWN,
+              path: '/srv/manga/Lamp Alone.cbz',
+              pages: 180,
+              height: 1600,
+              shown: true,
+              shown_by: 'height',
+              how: 'name',
+              pair: null,
+              picked: false,
+            },
+            {
+              sha256: SPARE,
+              path: '/srv/manga/Lamp Alone (2).cbz',
+              pages: 178,
+              height: 1200,
+              shown: false,
+              how: 'name',
+              pair: null,
+              picked: false,
+            },
+          ],
+        },
+        {
+          key: 'en',
+          label: 'English',
+          members: 1,
+          pages: 184,
+          missing: 0,
+          cover: coverOf('lamp-alone', 'en'),
+          matched: { id: 8, score: 0.91 },
+        },
+      ],
+      series: null,
+      alignments: [],
+      kept_apart: [],
+    })
+    /** Heron's own read: its English joined to it by content, pair 7. */
+    const heronRead = (): library.WorkDetail => ({
+      ...heron,
+      editions: [
+        ...heron.editions,
+        {
+          key: 'en',
+          label: 'English',
+          members: 1,
+          pages: 184,
+          missing: 0,
+          cover: coverOf('heron-v05', 'en'),
+          matched: { id: 7, score: 0.91 },
+        },
+      ],
+      series: null,
+      alignments: [],
+      kept_apart: [],
+    })
+    const REFUSED =
+      'a scan or another library job is running; split again once it has finished'
+    const LAMP_SAID = `en was not split off Lamp Alone (${REFUSED}).`
+    const HERON_SAID = `en was not split off Heron v05 (${REFUSED}).`
+
+    beforeEach(() => {
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [lamp] })
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'lamp-alone'
+          ? lampRead()
+          : slug === 'heron-v05'
+            ? heronRead()
+            : { ...work({ slug }), series: null, alignments: [] },
+      )
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(copies.pickCopy).mockReset()
+    })
+
+    const lampTile = (host: HTMLElement) =>
+      [...host.querySelectorAll('ul.grid > li')].find(
+        (li) => li.querySelector('a[href$="/lamp-alone"]') !== null,
+      )
+    const lampPanel = (host: HTMLElement) =>
+      lampTile(host)?.querySelector<HTMLElement>('.tile-panel') ?? null
+    /** The book's `i`, pressed, and the read it sends landed. */
+    const pressLampI = async (host: HTMLElement) => {
+      const i = need(
+        lampTile(host)?.querySelector<HTMLButtonElement>('.panel-open'),
+        'the book’s i',
+      )
+      await flush(() => {
+        i.click()
+      })
+      await land()
+    }
+    /** What the head of the page says, outside the row and every panel. */
+    const notices = (host: HTMLElement) =>
+      [...host.querySelectorAll('main > [role="alert"]')].map(
+        (alert) => alert.textContent,
+      )
+    /** Split… pressed in `panel`, then its confirm. */
+    const split = async (panel: HTMLElement | null) => {
+      await press(need(panel?.querySelector('button[name="split"]'), 'Split…'))
+      await press(
+        need(panel?.querySelector('button[name="confirm-split"]'), 'confirm'),
+      )
+    }
+    /** Rejects a press held on `held` with `REFUSED`, as a 409 from `path`. */
+    const refuse = async (
+      held: { reject: (err: Error) => void },
+      path = '/api/library/matches/8/split',
+    ) => {
+      await act(async () => {
+        held.reject(
+          new Error(`${path}: 409 ${JSON.stringify({ error: REFUSED })}`),
+        )
+        await Promise.resolve()
+      })
+      await land()
+    }
+
+    it('says a pick refused once the book’s panel has closed at the head of the page, naming the book as its panel does', async () => {
+      const WHY =
+        'a scan or another library job is running; show this copy again once it has finished'
+      const picked = deferred<copies.PickAnswer>()
+      vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+      const host = await row('button', who({ admin: true }))
+      await pressLampI(host)
+      const spare = need(
+        lampPanel(host)?.querySelectorAll<HTMLInputElement>(
+          'fieldset.copies li.copy input[type="radio"]',
+        )[1],
+        'the spare’s radio',
+      )
+      await press(spare)
+      await pressLampI(host)
+      const closed = lampPanel(host)
+      const before = notices(host)
+      await act(async () => {
+        picked.reject(
+          new Error(
+            `/api/library/copies/${SPARE}/pick: 409 ${JSON.stringify({ error: WHY })}`,
+          ),
+        )
+        await Promise.resolve()
+      })
+      await land()
+      expect([
+        vi.mocked(copies.pickCopy).mock.calls,
+        closed,
+        before,
+        notices(host),
+      ]).toEqual([
+        [[SPARE, 'lamp-alone', 'raw']],
+        null,
+        [],
+        [`The copy shown for Lamp Alone was not changed (${WHY}).`],
+      ])
+    })
+
+    it('says a Split refused once the book’s panel has closed at the head of the page: opened again, the panel shows none', async () => {
+      const held = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReturnValue(held.promise)
+      const host = await row('button', who({ admin: true }))
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await pressLampI(host)
+      const closed = lampPanel(host)
+      const before = notices(host)
+      await refuse(held)
+      const landed = notices(host)
+      await pressLampI(host)
+      expect([
+        vi.mocked(matches.splitMatch).mock.calls,
+        closed,
+        before,
+        landed,
+        lampPanel(host)?.querySelector('.match-marks > [role="alert"]') ?? null,
+        notices(host),
+      ]).toEqual([
+        [[8, 'lamp-alone', 'en']],
+        null,
+        [],
+        [LAMP_SAID],
+        null,
+        [LAMP_SAID],
+      ])
+    })
+
+    it('says a book’s and a card’s refusals in the order they landed, takes both away on a move to a library’s page, and says there a Split refused after the move, the book’s tile gone', async () => {
+      vi.mocked(library.home).mockImplementation(async (lib) => ({
+        continuing: lib === 1 ? [bride] : [bride, lost, heron],
+        added: [],
+        read: [],
+      }))
+      vi.mocked(library.grid).mockImplementation(async (lib) =>
+        lib === 1
+          ? { series: [], unfiled: [] }
+          : { series: [], unfiled: [lamp] },
+      )
+      const onHeron = deferred<matches.SplitAnswer>()
+      const onLamp = deferred<matches.SplitAnswer>()
+      const again = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch)
+        .mockReturnValueOnce(onHeron.promise)
+        .mockReturnValueOnce(onLamp.promise)
+        .mockReturnValueOnce(again.promise)
+      let navigate: ReturnType<typeof useNavigate> | undefined
+      function Navigator() {
+        navigate = useNavigate()
+        return null
+      }
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(
+          <GateContext value={{ who: who({ admin: true }), signOut: () => {} }}>
+            <BrowsePrefsContext
+              value={{ ...browseModule.defaults, panel: 'button' }}
+            >
+              <MemoryRouter initialEntries={['/']}>
+                <StatusContext.Provider value={defaultStatus}>
+                  <Navigator />
+                  <div className="library">
+                    <main>
+                      <Routes>
+                        <Route path="/" element={<Library />} />
+                      </Routes>
+                    </main>
+                  </div>
+                </StatusContext.Provider>
+              </MemoryRouter>
+            </BrowsePrefsContext>
+          </GateContext>,
+        )
+      })
+      await land()
+      await pressI(host, 2)
+      await split(panelOf(host))
+      await pressI(host, 2)
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await pressLampI(host)
+      await refuse(onLamp)
+      await refuse(onHeron, '/api/library/matches/7/split')
+      const said = notices(host)
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await flush(() => navigate?.('/?library=1'))
+      await land()
+      const moved = { notices: notices(host), book: lampTile(host) ?? null }
+      await refuse(again)
+      expect([
+        said,
+        moved,
+        notices(host),
+        vi.mocked(matches.splitMatch).mock.calls,
+      ]).toEqual([
+        [LAMP_SAID, HERON_SAID],
+        { notices: [], book: null },
+        [LAMP_SAID],
+        [
+          [7, 'heron-v05', 'en'],
+          [8, 'lamp-alone', 'en'],
+          [8, 'lamp-alone', 'en'],
+        ],
+      ])
+    })
+    /**
+     * The page at `at` with a book's panel in button mode, for an
+     * administrator, and a way to move it to another address.
+     */
+    const mountAt = async (
+      at: string,
+      status: LibraryStatus = twoLibraries,
+    ) => {
+      let navigate: ReturnType<typeof useNavigate> | undefined
+      function Navigator() {
+        navigate = useNavigate()
+        return null
+      }
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(
+          <GateContext value={{ who: who({ admin: true }), signOut: () => {} }}>
+            <BrowsePrefsContext
+              value={{ ...browseModule.defaults, panel: 'button' }}
+            >
+              <MemoryRouter initialEntries={[at]}>
+                <StatusContext.Provider value={status}>
+                  <Navigator />
+                  <div className="library">
+                    <main>
+                      <Routes>
+                        <Route path="/" element={<Library />} />
+                      </Routes>
+                    </main>
+                  </div>
+                </StatusContext.Provider>
+              </MemoryRouter>
+            </BrowsePrefsContext>
+          </GateContext>,
+        )
+      })
+      await land()
+      const go = async (to: string) => {
+        await flush(() => navigate?.(to))
+        await land()
+      }
+      return { host, go }
+    }
+
+    it('says a Split refused while the book’s panel is open once, in that panel, and nothing at the head of the page', async () => {
+      const held = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReturnValue(held.promise)
+      const host = await row('button', who({ admin: true }))
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await refuse(held)
+      expect([
+        [
+          ...(lampPanel(host)?.querySelectorAll(
+            '.match-marks > [role="alert"]',
+          ) ?? []),
+        ].map((alert) => alert.textContent?.includes(REFUSED)),
+        notices(host),
+        host.querySelectorAll('[role="alert"]').length,
+      ]).toEqual([[true], [], 1])
+    })
+
+    it('keeps a book’s notice through a search started and ended', async () => {
+      vi.mocked(library.search).mockResolvedValue({
+        series: [],
+        unfiled: [lamp],
+        query: 'lamp',
+      })
+      const held = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReturnValue(held.promise)
+      const { host, go } = await mountAt('/')
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await pressLampI(host)
+      await refuse(held)
+      const said = notices(host)
+      await go('/?q=lamp')
+      const searching = {
+        notices: notices(host),
+        hit: lampTile(host) !== undefined,
+        hits: host.querySelector('.search-hits') !== null,
+      }
+      await go('/')
+      expect([said, searching, notices(host)]).toEqual([
+        [LAMP_SAID],
+        { notices: [LAMP_SAID], hit: true, hits: true },
+        [LAMP_SAID],
+      ])
+    })
+
+    it('says a Split refused once a book’s panel in the search hits has closed at the head of the page', async () => {
+      vi.mocked(library.search).mockResolvedValue({
+        series: [],
+        unfiled: [lamp],
+        query: 'lamp',
+      })
+      const held = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReturnValue(held.promise)
+      const { host } = await mountAt('/?q=lamp')
+      const inHits = host.querySelector('.search-hits') !== null
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await pressLampI(host)
+      const closed = lampPanel(host)
+      await refuse(held)
+      expect([
+        inHits,
+        closed,
+        notices(host),
+        vi.mocked(matches.splitMatch).mock.calls,
+      ]).toEqual([true, null, [LAMP_SAID], [[8, 'lamp-alone', 'en']]])
+    })
+
+    it('takes a book’s notice away on a move between libraries and on one to the page of every library', async () => {
+      const one = deferred<matches.SplitAnswer>()
+      const two = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch)
+        .mockReturnValueOnce(one.promise)
+        .mockReturnValueOnce(two.promise)
+      const { host, go } = await mountAt('/?library=1')
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await pressLampI(host)
+      await refuse(one)
+      const said = notices(host)
+      await go('/?library=2')
+      const moved = {
+        notices: notices(host),
+        tile: lampTile(host) !== undefined,
+      }
+      await pressLampI(host)
+      await split(lampPanel(host))
+      await pressLampI(host)
+      await refuse(two)
+      const saidAgain = notices(host)
+      await go('/')
+      expect([said, moved, saidAgain, notices(host)]).toEqual([
+        [LAMP_SAID],
+        { notices: [], tile: true },
+        [LAMP_SAID],
+        [],
+      ])
+    })
+  })
+
+  /**
+   * A book's panel in the grid, its press outliving the grid drawn: a letter
+   * in the search box draws the grid away, and taking it out draws it anew,
+   * while the page stays. A press out then, the choice of copy held behind
+   * it, and a refusal landing meanwhile are the page's, as the Continue row's
+   * are, and not the grid's.
+   */
+  describe('a book’s press in the grid, outliving the grid drawn', () => {
+    const lamp = work({ id: 31, slug: 'lamp-alone', title: 'Lamp Alone' })
+    const SHOWN = 'a1'.repeat(32)
+    const SPARE = 'b1'.repeat(32)
+    const THIRD = 'c1'.repeat(32)
+    /** A copy of raw, its own digest and path, a spare unless `over` says. */
+    const copyOf = (
+      sha256: string,
+      path: string,
+      over: Partial<library.CopyCard> = {},
+    ): library.CopyCard => ({
+      sha256,
+      path,
+      pages: 180,
+      height: 1200,
+      shown: false,
+      how: 'name',
+      pair: null,
+      picked: false,
+      ...over,
+    })
+    /**
+     * The book's own read: raw holding the copy it shows and two spares by
+     * name, the copy picked (none by default) shown first; and its English
+     * joined to it by content, pair 8.
+     */
+    const lampRead = (picked?: string): library.WorkDetail => {
+      const all = [
+        copyOf(SHOWN, '/srv/manga/Lamp Alone.cbz', { height: 1600 }),
+        copyOf(SPARE, '/srv/manga/Lamp Alone (2).cbz'),
+        copyOf(THIRD, '/srv/manga/Lamp Alone (3).cbz'),
+      ]
+      const shown = picked ?? SHOWN
+      const first = all.find((c) => c.sha256 === shown) as library.CopyCard
+      return {
+        ...lamp,
+        editions: [
+          {
+            ...lamp.editions[0],
+            copies: [
+              {
+                ...first,
+                shown: true,
+                shown_by: picked === undefined ? 'height' : 'pick',
+                picked: picked !== undefined,
+              },
+              ...all.filter((c) => c !== first),
+            ],
+          },
+          {
+            key: 'en',
+            label: 'English',
+            members: 1,
+            pages: 184,
+            missing: 0,
+            cover: coverOf('lamp-alone', 'en'),
+            matched: { id: 8, score: 0.91 },
+          },
+        ],
+        series: null,
+        alignments: [],
+        kept_apart: [],
+      }
+    }
+    const REFUSED =
+      'a scan or another library job is running; split again once it has finished'
+
+    beforeEach(() => {
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [lamp] })
+      vi.mocked(library.search).mockResolvedValue({
+        series: [],
+        unfiled: [],
+        query: 'l',
+      })
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'lamp-alone'
+          ? lampRead()
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(copies.pickCopy).mockReset()
+    })
+
+    const lampTile = (host: HTMLElement) =>
+      [...host.querySelectorAll('ul.grid > li')].find(
+        (li) => li.querySelector('a[href$="/lamp-alone"]') !== null,
+      )
+    const lampPanel = (host: HTMLElement) =>
+      lampTile(host)?.querySelector<HTMLElement>('.tile-panel') ?? null
+    /** The book's `i`, pressed, and the read it sends landed. */
+    const pressLampI = async (host: HTMLElement) => {
+      const i = need(
+        lampTile(host)?.querySelector<HTMLButtonElement>('.panel-open'),
+        'the book’s i',
+      )
+      await flush(() => {
+        i.click()
+      })
+      await land()
+    }
+    /** What the head of the page says, outside the row and every panel. */
+    const notices = (host: HTMLElement) =>
+      [...host.querySelectorAll('main > [role="alert"]')].map(
+        (alert) => alert.textContent,
+      )
+    /** Split… pressed in `panel`, then its confirm. */
+    const split = async (panel: HTMLElement | null) => {
+      await press(need(panel?.querySelector('button[name="split"]'), 'Split…'))
+      await press(
+        need(panel?.querySelector('button[name="confirm-split"]'), 'confirm'),
+      )
+    }
+    /** raw's copies' radios in `panel`, in the order drawn. */
+    const radiosIn = (panel: HTMLElement | null) => [
+      ...(panel?.querySelectorAll<HTMLInputElement>(
+        'fieldset.copies li.copy input[type="radio"]',
+      ) ?? []),
+    ]
+    /** The value of the radio checked in `panel`'s copies. */
+    const checkedIn = (panel: HTMLElement | null) =>
+      panel?.querySelector<HTMLInputElement>(
+        'fieldset.copies input[type="radio"]:checked',
+      )?.value
+    const searchBox = (host: HTMLElement) =>
+      need(
+        host.querySelector<HTMLInputElement>('input[type="search"]'),
+        'search box',
+      )
+    /** A letter typed into the search box: the grid drawn away. */
+    const searchAway = async (host: HTMLElement) => {
+      await typeInto(searchBox(host), 'l')
+      await land()
+      return lampTile(host) ?? null
+    }
+    /** The letter taken out again: the grid drawn anew. */
+    const searchBack = async (host: HTMLElement) => {
+      await typeInto(searchBox(host), '')
+      await land()
+    }
+
+    it('says a Split refused once a letter in the search box has drawn the grid away at the head of the page', async () => {
+      const held = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReturnValue(held.promise)
+      const host = await row('button', who({ admin: true }))
+      await pressLampI(host)
+      await split(lampPanel(host))
+      const away = await searchAway(host)
+      const before = notices(host)
+      await act(async () => {
+        held.reject(
+          new Error(
+            `/api/library/matches/8/split: 409 ${JSON.stringify({ error: REFUSED })}`,
+          ),
+        )
+        await Promise.resolve()
+      })
+      await land()
+      expect([
+        vi.mocked(matches.splitMatch).mock.calls,
+        away,
+        before,
+        notices(host),
+      ]).toEqual([
+        [[8, 'lamp-alone', 'en']],
+        null,
+        [],
+        [`en was not split off Lamp Alone (${REFUSED}).`],
+      ])
+    })
+
+    it('holds a second Split of the book while its first is out, though the grid was drawn away and anew between', async () => {
+      const held = deferred<matches.SplitAnswer>()
+      vi.mocked(matches.splitMatch).mockReturnValue(held.promise)
+      const host = await row('button', who({ admin: true }))
+      await pressLampI(host)
+      await split(lampPanel(host))
+      const away = await searchAway(host)
+      await searchBack(host)
+      await pressLampI(host)
+      const again = need(
+        lampPanel(host)?.querySelector('button[name="split"]'),
+        'Split… drawn anew',
+      )
+      const heldNow = again.getAttribute('aria-disabled')
+      await press(again)
+      const asked =
+        lampPanel(host)?.querySelector('button[name="confirm-split"]') ?? null
+      expect([
+        away,
+        heldNow,
+        asked,
+        vi.mocked(matches.splitMatch).mock.calls,
+      ]).toEqual([null, 'true', null, [[8, 'lamp-alone', 'en']]])
+    })
+
+    it('sends the newest choice of copy held behind a pick out, and never an older one after it, though the grid was drawn away and anew between', async () => {
+      const first = deferred<copies.PickAnswer>()
+      vi.mocked(copies.pickCopy)
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValue({ derive: emptyDerive })
+      const host = await row('button', who({ admin: true }))
+      await pressLampI(host)
+      await press(radiosIn(lampPanel(host))[1])
+      await press(radiosIn(lampPanel(host))[2])
+      const away = await searchAway(host)
+      await searchBack(host)
+      await pressLampI(host)
+      await press(radiosIn(lampPanel(host))[0])
+      const whileOut = vi.mocked(copies.pickCopy).mock.calls.map(([sha]) => sha)
+      await act(async () => {
+        first.resolve({ derive: emptyDerive })
+        await Promise.resolve()
+      })
+      await land()
+      expect([away, whileOut, vi.mocked(copies.pickCopy).mock.calls]).toEqual([
+        null,
+        [SPARE],
+        [
+          [SPARE, 'lamp-alone', 'raw'],
+          [SHOWN, 'lamp-alone', 'raw'],
+        ],
+      ])
+    })
+
+    it('reads a book’s detail anew in its grid panel after a pick in its Continue card’s panel, so the grid’s panel shows the copy picked', async () => {
+      let picked: string | undefined
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [lamp],
+        added: [],
+        read: [],
+      })
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'lamp-alone'
+          ? lampRead(picked)
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      vi.mocked(copies.pickCopy).mockImplementation(async (sha256) => {
+        picked = sha256
+        return { derive: emptyDerive }
+      })
+      const host = await row('button', who({ admin: true }))
+      await pressLampI(host)
+      const inGrid = checkedIn(lampPanel(host))
+      await pressLampI(host)
+      await pressI(host, 0)
+      await press(radiosIn(panelOf(host))[1])
+      await land()
+      const inRow = checkedIn(panelOf(host))
+      await pressI(host, 0)
+      await pressLampI(host)
+      expect([inGrid, inRow, checkedIn(lampPanel(host))]).toEqual([
+        'automatic',
+        SPARE,
+        SPARE,
+      ])
+    })
+
+    it('reads a book’s detail anew in its Continue card’s panel after a pick in its grid panel, so the card’s panel shows the copy picked', async () => {
+      let picked: string | undefined
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [lamp],
+        added: [],
+        read: [],
+      })
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'lamp-alone'
+          ? lampRead(picked)
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      vi.mocked(copies.pickCopy).mockImplementation(async (sha256) => {
+        picked = sha256
+        return { derive: emptyDerive }
+      })
+      const host = await row('button', who({ admin: true }))
+      await pressI(host, 0)
+      const inRow = checkedIn(panelOf(host))
+      await pressI(host, 0)
+      await pressLampI(host)
+      await press(radiosIn(lampPanel(host))[1])
+      await land()
+      const inGrid = checkedIn(lampPanel(host))
+      await pressLampI(host)
+      await pressI(host, 0)
+      expect([inRow, inGrid, checkedIn(panelOf(host))]).toEqual([
+        'automatic',
+        SPARE,
+        SPARE,
+      ])
+    })
+  })
+
+  /**
+   * A book's copies in its panel in the grid, as a series page draws a
+   * volume's: the copies of an edition holding spares, a set of copy
+   * editions, a pick in either, the Split of a copy edition, and a refusal
+   * landing once the panel has closed.
+   */
+  describe('a book’s copies in its grid panel', () => {
+    const lamp = work({ id: 32, slug: 'lamp-twice', title: 'Lamp Twice' })
+    const SHOWN = 'd1'.repeat(32)
+    const SPARE = 'e1'.repeat(32)
+    const SET_JA = 'f1'.repeat(32)
+    const SET_JA2 = 'f2'.repeat(32)
+    /**
+     * The book's own read: raw holding the copy it shows by height and a
+     * spare by name; ja and ja-2 a set, each an edition of its own, ja-2
+     * joined by content, pair 9, and ja-2's copy picked where `picked`.
+     */
+    const twiceRead = (picked = false): library.WorkDetail => {
+      /** Edition `key` showing copy `at`: SET_JA's, or SET_JA2's, which pair 9 joined. */
+      const setEdition = (key: string, at: number): library.EditionCard => ({
+        key,
+        label: 'Raw',
+        members: 1,
+        pages: [192, 190][at],
+        missing: 0,
+        cover: coverOf('lamp-twice', key),
+        matched: at === 1 ? { id: 9, score: 0.95 } : null,
+        set: {
+          key: 'ja',
+          sha256: [SET_JA, SET_JA2][at],
+          picked: picked && at === 1,
+          path: [
+            '/srv/books/Lamp Twice ja.cbz',
+            '/srv/books/Lamp Twice ja (2).cbz',
+          ][at],
+          height: [1600, 1500][at],
+          how: at === 1 ? 'content' : 'name',
+          pair: at === 1 ? { id: 9, score: 0.95 } : null,
+        },
+      })
+      return {
+        ...lamp,
+        editions: [
+          {
+            ...lamp.editions[0],
+            copies: [
+              {
+                sha256: SHOWN,
+                path: '/srv/books/Lamp Twice.cbz',
+                pages: 180,
+                height: 1600,
+                shown: true,
+                shown_by: 'height',
+                how: 'name',
+                pair: null,
+                picked: false,
+              },
+              {
+                sha256: SPARE,
+                path: '/srv/books/Lamp Twice (2).cbz',
+                pages: 178,
+                height: 1200,
+                shown: false,
+                how: 'name',
+                pair: null,
+                picked: false,
+              },
+            ],
+          },
+          // Picked, ja-2's copy takes the plain key: the keys swap.
+          setEdition('ja', picked ? 1 : 0),
+          setEdition('ja-2', picked ? 0 : 1),
+        ],
+        series: null,
+        alignments: [],
+        kept_apart: [],
+      }
+    }
+
+    beforeEach(() => {
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [lamp] })
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'lamp-twice'
+          ? twiceRead()
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      vi.mocked(matches.splitMatch).mockReset()
+      vi.mocked(copies.pickCopy).mockReset()
+    })
+
+    const tileOf = (host: HTMLElement) =>
+      need(
+        [...host.querySelectorAll('ul.grid > li')].find(
+          (li) => li.querySelector('a[href$="/lamp-twice"]') !== null,
+        ),
+        'the book’s tile',
+      )
+    const panelIn = (host: HTMLElement) =>
+      tileOf(host).querySelector<HTMLElement>('.tile-panel')
+    /** The book's `i`, pressed, and the read it sends landed. */
+    const pressBookI = async (host: HTMLElement) => {
+      const i = need(
+        tileOf(host).querySelector<HTMLButtonElement>('.panel-open'),
+        'the book’s i',
+      )
+      await flush(() => {
+        i.click()
+      })
+      await land()
+    }
+    /** The group of copies whose legend is `legend` in the book's panel. */
+    const groupOf = (host: HTMLElement, legend: string) =>
+      [...(panelIn(host)?.querySelectorAll('fieldset.copies') ?? [])].find(
+        (group) =>
+          group.querySelector(':scope > legend')?.textContent === legend,
+      )
+    /** Each row of a group: its path, facts, how it was found and its radio. */
+    const rowsOf = (group: Element | undefined) =>
+      [...(group?.querySelectorAll('li.copy') ?? [])].map((row) => {
+        const radio = row.querySelector<HTMLInputElement>('input[type="radio"]')
+        return [
+          row.querySelector('.copy-path')?.textContent,
+          row.querySelector('.copy-facts')?.textContent,
+          row.querySelector('.copy-how')?.textContent,
+          radio === null ? 'none' : radio.checked ? 'checked' : 'free',
+        ]
+      })
+    const RAW = 'Copies of raw'
+    const SET = 'Copies of ja, each an edition of its own'
+    const notices = (host: HTMLElement) =>
+      [...host.querySelectorAll('main > [role="alert"]')].map(
+        (alert) => alert.textContent,
+      )
+
+    it('draws an administrator a book’s copies and its set, each row its own, Automatic checked in each', async () => {
+      const host = await row('button', who({ admin: true }))
+      await pressBookI(host)
+      expect([
+        [
+          ...(panelIn(host)?.querySelectorAll('fieldset.copies > legend') ??
+            []),
+        ].map((legend) => legend.textContent),
+        rowsOf(groupOf(host, RAW)),
+        rowsOf(groupOf(host, SET)),
+        [RAW, SET].map(
+          (legend) =>
+            groupOf(host, legend)?.querySelector<HTMLInputElement>(
+              'input[type="radio"]:checked',
+            )?.value,
+        ),
+      ]).toEqual([
+        [RAW, SET],
+        [
+          [
+            '/srv/books/Lamp Twice.cbz',
+            '180 pages · 1600 px · Shown: tallest pages',
+            'Found by its name',
+            'free',
+          ],
+          [
+            '/srv/books/Lamp Twice (2).cbz',
+            '178 pages · 1200 px · Spare',
+            'Found by its name',
+            'free',
+          ],
+        ],
+        [
+          [
+            '/srv/books/Lamp Twice ja.cbz',
+            'ja · 192 pages · 1600 px',
+            'Found by its name',
+            'free',
+          ],
+          [
+            '/srv/books/Lamp Twice ja (2).cbz',
+            'ja-2 · 190 pages · 1500 px',
+            'Matched by content · 0.95',
+            'free',
+          ],
+        ],
+        ['automatic', 'automatic'],
+      ])
+    })
+
+    it('picks a book’s copy edition from its grid panel by that copy’s digest, with the book and that edition, and draws the set from the answer', async () => {
+      let picked = false
+      vi.mocked(library.work).mockImplementation(async (slug) =>
+        slug === 'lamp-twice'
+          ? twiceRead(picked)
+          : { ...work({ slug }), series: null, alignments: [] },
+      )
+      vi.mocked(copies.pickCopy).mockImplementation(async () => {
+        picked = true
+        return { derive: emptyDerive }
+      })
+      const host = await row('button', who({ admin: true }))
+      await pressBookI(host)
+      const radio = need(
+        groupOf(host, SET)?.querySelectorAll<HTMLInputElement>(
+          'li.copy input[type="radio"]',
+        )[1],
+        'ja-2’s radio',
+      )
+      await press(radio)
+      await land()
+      expect([
+        vi.mocked(copies.pickCopy).mock.calls,
+        rowsOf(groupOf(host, SET)).map(([path, facts, , state]) => [
+          path,
+          facts,
+          state,
+        ]),
+      ]).toEqual([
+        [[SET_JA2, 'lamp-twice', 'ja-2']],
+        [
+          [
+            '/srv/books/Lamp Twice ja (2).cbz',
+            'ja · 190 pages · 1500 px',
+            'checked',
+          ],
+          [
+            '/srv/books/Lamp Twice ja.cbz',
+            'ja-2 · 192 pages · 1600 px',
+            'free',
+          ],
+        ],
+      ])
+    })
+
+    it('asks before a Split of a book’s copy edition in its grid panel, calling it a book', async () => {
+      const host = await row('button', who({ admin: true }))
+      await pressBookI(host)
+      const splits = [
+        ...(panelIn(host)?.querySelectorAll<HTMLButtonElement>(
+          '.match-marks button[name="split"]',
+        ) ?? []),
+      ]
+      await press(need(splits[0], 'Split…'))
+      const question = need(
+        panelIn(host)?.querySelector('.match-marks .split-confirm'),
+        'the question',
+      )
+      expect([
+        splits.map((b) => b.dataset.pair),
+        question.getAttribute('aria-label'),
+        question.querySelector('p')?.textContent,
+      ]).toEqual([
+        ['9'],
+        'Split ja-2 and ja off this book',
+        'Split ja-2 off this book? ja goes with it, as a copy of the same book: their files go back to where their names put them, unless they match another book or volume.',
+      ])
+    })
+
+    it('says a set’s pick refused once the book’s grid panel has closed at the head of the page, and the panel opened again says none', async () => {
+      const WHY =
+        'a scan or another library job is running; show this copy again once it has finished'
+      const held = deferred<copies.PickAnswer>()
+      vi.mocked(copies.pickCopy).mockReturnValue(held.promise)
+      const host = await row('button', who({ admin: true }))
+      await pressBookI(host)
+      await press(
+        need(
+          groupOf(host, SET)?.querySelectorAll<HTMLInputElement>(
+            'li.copy input[type="radio"]',
+          )[1],
+          'ja-2’s radio',
+        ),
+      )
+      await pressBookI(host)
+      const closed = panelIn(host)
+      await act(async () => {
+        held.reject(
+          new Error(
+            `/api/library/copies/${SET_JA2}/pick: 409 ${JSON.stringify({ error: WHY })}`,
+          ),
+        )
+        await Promise.resolve()
+      })
+      await land()
+      const said = notices(host)
+      await pressBookI(host)
+      expect([
+        vi.mocked(copies.pickCopy).mock.calls,
+        closed,
+        said,
+        panelIn(host)?.querySelector('[role="alert"]') ?? null,
+        groupOf(host, SET)?.querySelector<HTMLInputElement>(
+          'input[type="radio"]:checked',
+        )?.value,
+      ]).toEqual([
+        [[SET_JA2, 'lamp-twice', 'ja-2']],
+        null,
+        [`The copy shown for Lamp Twice was not changed (${WHY}).`],
+        null,
+        'automatic',
+      ])
+    })
   })
 
   it('closes an on-select panel when the strip goes, so the strip comes back with none', async () => {

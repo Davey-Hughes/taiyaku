@@ -615,6 +615,7 @@ pub fn add_root_checked_with(
 
 /// What an add wrote inside its transaction: a new directory, which is probed
 /// once it commits, or a link, which is not.
+#[derive(Debug)]
 enum Placed {
     New(Root),
     Linked(Added),
@@ -884,14 +885,27 @@ pub struct Created {
 }
 
 /// A new library called `name` holding each of `paths`: every directory, or no
-/// library and no directory.
+/// library and no directory. [`store_library`], then [`Stored::probed`].
 ///
-/// Every path is read from disk and compared with the other paths given before
-/// the transaction opens. Inside it, each is compared with the roots held
-/// ([`vetted`], as a library being made), and the library is inserted with
-/// each new directory, linking each another library holds. The new ones' watch
-/// probes run after it commits, because each waits up to [`PROBE_TIMEOUT`] and
-/// a write transaction held that long would stall every other writer.
+/// # Errors
+///
+/// As [`store_library`].
+pub fn create_library(
+    conn: &Connection,
+    name: &str,
+    paths: &[PathBuf],
+    scan_interval_secs: Option<i64>,
+) -> Result<Created, AddRootError> {
+    Ok(store_library(conn, name, paths, scan_interval_secs)?.probed())
+}
+
+/// [`create_library`]'s writes. Every path is read from disk and compared
+/// with the other paths given before the transaction opens. Inside it, each
+/// is compared with the roots held ([`vetted`], as a library being made), and
+/// the library is inserted with each new directory, linking each another
+/// library holds. No watch probe runs here: each waits up to
+/// [`PROBE_TIMEOUT`], and a write transaction held that long would stall every
+/// other writer, so a caller probes ([`Stored::probed`]) once its own commits.
 ///
 /// # Errors
 ///
@@ -899,12 +913,12 @@ pub struct Created {
 /// [`crate::libraries::usable_name`] refuses or that a library already holds,
 /// a path [`add_root_checked_with`] would refuse, or two of the paths
 /// overlapping. Returns [`AddRootError::Failed`] if the store refuses.
-pub fn create_library(
+pub fn store_library(
     conn: &Connection,
     name: &str,
     paths: &[PathBuf],
     scan_interval_secs: Option<i64>,
-) -> Result<Created, AddRootError> {
+) -> Result<Stored, AddRootError> {
     if paths.is_empty() {
         return Err(AddRootError::Unusable(
             "a library needs at least one directory".to_string(),
@@ -986,19 +1000,39 @@ pub fn create_library(
     }
     tx.commit()
         .map_err(|e| AddRootError::Failed(format!("committing the library `{name}`: {e}")))?;
-
-    let mut dirs = Vec::with_capacity(placed.len());
-    for one in placed {
-        dirs.push(match one {
-            Placed::New(root) => probed(root),
-            Placed::Linked(added) => added,
-        });
-    }
-    Ok(Created {
+    Ok(Stored {
         library_id,
         name: name.to_string(),
-        dirs,
+        placed,
     })
+}
+
+/// What [`store_library`] wrote: a library and each of its directories, the
+/// new ones not yet probed.
+#[derive(Debug)]
+pub struct Stored {
+    library_id: i64,
+    name: String,
+    placed: Vec<Placed>,
+}
+
+impl Stored {
+    /// The library as [`create_library`] answers it, each new directory's
+    /// watch probe run now, in the order given.
+    #[must_use]
+    pub fn probed(self) -> Created {
+        let dirs = (self.placed.into_iter())
+            .map(|one| match one {
+                Placed::New(root) => probed(root),
+                Placed::Linked(added) => added,
+            })
+            .collect();
+        Created {
+            library_id: self.library_id,
+            name: self.name,
+            dirs,
+        }
+    }
 }
 
 // --- root update -------------------------------------------------------
@@ -1189,11 +1223,11 @@ pub enum UnlinkError {
 /// keeps holding, or with `dry_run` answer what that would do, found by doing
 /// it inside a transaction this rolls back.
 ///
-/// **It deletes the link and nothing else.** Every row a directory's works are
-/// made of is keyed by the directory or by the work, never by a library, so
-/// no work, position or note goes, nothing is derived, and no document moves.
-/// Migration 19's `library_emptied_by_unlink` removes a library the unlink
-/// empties, and its grants with it, which is why those are read first.
+/// **It deletes the link and nothing else**: a work's rows are keyed by its
+/// directory or by it, never by a library, so none goes; its caller derives,
+/// as links decide which copies are spares (copies spec §5). Migration 19's
+/// `library_emptied_by_unlink` removes a library the unlink empties, and its
+/// grants with it, which is why those are read first.
 ///
 /// # Errors
 ///
@@ -1275,50 +1309,60 @@ fn apply_unlink(conn: &Connection, root_id: i64, library_id: i64) -> Result<Unli
     })
 }
 
-/// Every work whose *every* member sits under root `?1` alone — the works
-/// [`take_root`] deletes, and what [`Removal::works`] counts.
+/// Every work whose *every* member and spare sits under root `?1` alone — the
+/// works [`take_root`] deletes, and what [`Removal::works`] counts.
 ///
 /// **Asked after [`hand_back`]**, so a work is named only where no directory
 /// around or inside `?1` takes its files: those the directory around excludes,
 /// or, with none around, those outside every directory nested in `?1`.
 ///
-/// **A subquery, reused by parameter rather than materialised into a
-/// `Vec<i64>` and an `IN (?, ?, …)` built for it.** [`take_root`]'s counts of
-/// works, positions and notes and its delete each need this exact set, and one
-/// definition keeps them in step.
+/// **One subquery, reused by parameter**, so [`take_root`]'s counts of works,
+/// positions and notes and its delete each name this exact set.
 ///
-/// **Read from `member_root`, every directory that holds a copy of a member,
-/// not from `member.root_id`, the one copy its path names** (the
-/// overlapping-libraries spec, §3.5). A member held under `?1` and under
-/// another directory still has its bytes once `?1` is gone, and so does a work
-/// with a member on some other, surviving root
-/// (`a_work_spanning_two_roots_gives_each_member_its_own_root`,
-/// `derive/tests.rs`); only the work whose material is entirely `?1`'s is a
-/// work removing `?1` actually destroys.
+/// **Read from `member_root`, every directory holding a copy of a member, not
+/// `member.root_id`** (the overlapping-libraries spec, §3.5): a member held
+/// under another directory too keeps its bytes once `?1` goes
+/// (`a_work_spanning_two_roots_gives_each_member_its_own_root`, `derive/tests.rs`).
 ///
 /// **A member with no `member_root` row at all excludes its work too.** No row
 /// means an imported work, whose files no directory accounts for; that is no
 /// evidence that the work lives under `?1`, and a work is kept standing rather
 /// than guessed away.
 ///
-/// **Computed before `?1`'s own `root` row is deleted, and it has to be.**
-/// `member_root` rows `CASCADE` with their root, so the rows naming `?1` are
-/// gone the instant the `root` row goes. [`take_root`] reads this before it
-/// deletes anything, and [`apply_removal`] and [`apply_library_removal`] reach
-/// it through that.
+/// **Nor is a work named that a spare by name or bytes outside `?1` holds**
+/// (copies spec §6): the removal's derive shows it on the same work, under its
+/// readers' rows. A content spare keeps nothing: its file goes back to its own
+/// series' work, as a Split sends it. Nor does a spare under `?1`, or one whose
+/// directory went before (`root_id` NULL); a work is found by its spares under
+/// `?1` too, so a library's removal takes a work whose members an earlier
+/// directory took with the last directory holding a spare of it.
+///
+/// **Asked before `?1`'s `root` row goes**, as `member_root` rows cascade
+/// with it: [`take_root`] reads this before it deletes anything.
 const DOOMED_WORKS: &str = "
-    SELECT DISTINCT e.work_id
-      FROM member_root mr
-      JOIN member m ON m.id = mr.member_id
-      JOIN edition e ON e.id = m.edition_id
-     WHERE mr.root_id = ?1
-       AND NOT EXISTS (
+    SELECT held.work_id
+      FROM (SELECT e.work_id FROM member_root mr
+              JOIN member m ON m.id = mr.member_id
+              JOIN edition e ON e.id = m.edition_id
+             WHERE mr.root_id = ?1
+            UNION
+            SELECT e.work_id FROM spare s
+              JOIN edition e ON e.id = s.edition_id
+             WHERE s.root_id = ?1) held
+     WHERE NOT EXISTS (
              SELECT 1 FROM member m2
              JOIN edition e2 ON e2.id = m2.edition_id
-            WHERE e2.work_id = e.work_id
+            WHERE e2.work_id = held.work_id
               AND (NOT EXISTS (SELECT 1 FROM member_root r2 WHERE r2.member_id = m2.id)
                    OR EXISTS (SELECT 1 FROM member_root r2
                                WHERE r2.member_id = m2.id AND r2.root_id != ?1))
+           )
+       AND NOT EXISTS (
+             SELECT 1 FROM spare s2
+             JOIN edition e3 ON e3.id = s2.edition_id
+            WHERE e3.work_id = held.work_id
+              AND s2.root_id != ?1
+              AND s2.how IN ('name', 'bytes')
            )";
 
 /// The accounts, by name and in name order, that see no library once every
@@ -2192,8 +2236,8 @@ fn names_of(conn: &Connection, ids: &[i64]) -> Result<Vec<String>, String> {
 
 /// Remove each directory `library_id` alone holds, summing what each takes,
 /// then unlink those another library holds too, counted nothing and named in
-/// [`Removal::kept`] (overlapping-libraries spec §5), and derive once where a
-/// directory went: `None` where none did, and nothing was derived.
+/// [`Removal::kept`] (overlapping-libraries spec §5). Derive where one went
+/// or, `rehearsing`, was unlinked; else answer the anchors before the unlinks.
 ///
 /// **One directory after another in the caller's transaction, never one dry run
 /// each**: a work with an edition under each of two directories is in
@@ -2203,7 +2247,16 @@ fn apply_library_removal(
     conn: &Connection,
     library_id: i64,
     gone: &HashSet<String>,
-) -> Result<(Removal, Option<crate::derive::DeriveReport>, Carried), String> {
+    rehearsing: bool,
+) -> Result<
+    (
+        Removal,
+        Option<crate::derive::DeriveReport>,
+        Carried,
+        Option<crate::state::Resolving>,
+    ),
+    String,
+> {
     let (shared, alone): (Vec<Root>, Vec<Root>) = roots(conn)?
         .into_iter()
         .filter(|root| root.libraries.contains(&library_id))
@@ -2233,12 +2286,14 @@ fn apply_library_removal(
             libraries: names_of(conn, &others)?,
         });
     }
-    // Only a directory's removal can take a page: an unlink derives nothing.
-    let before = if alone.is_empty() {
+    // Wherever anything goes or is unlinked: an unlink alone can retire an
+    // edition (copies spec §5), which takes its readers' pages as a removal does.
+    let before = if alone.is_empty() && shared.is_empty() {
         None
     } else {
         Some(crate::state::resolving(conn)?)
     };
+    let derives_here = rehearsing || !alone.is_empty();
     let mut carried = Carried::new();
     for dir in alone {
         // As in `apply_removal`. Directories of one library never nest, so a
@@ -2257,18 +2312,18 @@ fn apply_library_removal(
         )
         .map_err(|e| format!("unlinking root {} from library {library_id}: {e}", dir.id))?;
     }
-    // A derive reads no link or grant, so a removal that only unlinks changes
-    // nothing a derive or its reconcile pass reads.
-    let derived = match before {
-        Some(before) => {
+    // A removal that only unlinks derives after its commit, so only its
+    // rehearsal derives the unlinks here, or the dry run would say a derive
+    // finds nothing where that one retires an edition.
+    match before {
+        Some(before) if derives_here => {
             let derived = crate::derive::derive_with(conn, crate::derive::Documents::Skip)?;
             (total.positions_page_gone, total.notes_page_gone) =
                 crate::state::resolving(conn)?.lost_since(&before);
-            Some(derived)
+            Ok((total, Some(derived), carried, None))
         }
-        None => None,
-    };
-    Ok((total, derived, carried))
+        before => Ok((total, None, carried, before)),
+    }
 }
 
 /// What removing library `library_id` would cost, the pages it takes from
@@ -2285,7 +2340,7 @@ pub fn library_removal_cost(
     let gone = gone_from_disk(conn, |root| root.libraries == [library_id])?;
     let tx = crate::Nested::open(conn, "library_removal_cost")
         .map_err(|e| format!("starting the library-removal-cost transaction: {e}"))?;
-    let (removal, derived, _carried) = apply_library_removal(&tx, library_id, &gone)?;
+    let (removal, derived, _carried, _) = apply_library_removal(&tx, library_id, &gone, true)?;
     // Not committed: dropping `tx` is the rollback, as in `removal_cost`.
     drop(tx);
     Ok((removal, derived.unwrap_or_default()))
@@ -2294,10 +2349,11 @@ pub fn library_removal_cost(
 /// Remove library `library_id`: each directory it alone holds and the works
 /// they alone accounted for, its links to the directories another library
 /// holds too, and the library, which migration 19 deletes with its last link.
-/// Where a directory went, derive again with documents reconciled, after the
+/// Where a directory went or was unlinked, as links decide which copies are
+/// spares (copies spec §5), derive again with documents reconciled, after the
 /// commit, for [`remove_root`]'s reason, end its `orphan_documents` with what
-/// the carry left and count the first pass's marks, as that does; where none
-/// did, the report is empty. Its pages taken are counted as the dry run's are.
+/// the carry left and count the first pass's marks, as that does, and the
+/// pages taken as the dry run does; else the report is empty.
 ///
 /// # Errors
 ///
@@ -2310,18 +2366,23 @@ pub fn remove_library(
     let gone = gone_from_disk(conn, |root| root.libraries == [library_id])?;
     let tx = crate::Nested::open(conn, "remove_library")
         .map_err(|e| format!("starting the library-removal transaction: {e}"))?;
-    let (removal, within, carried) = apply_library_removal(&tx, library_id, &gone)?;
+    let (mut removal, within, carried, unlinked_from) =
+        apply_library_removal(&tx, library_id, &gone, false)?;
     tx.commit()
         .map_err(|e| format!("committing the removal of library {library_id}: {e}"))?;
-    let Some(within) = within else {
+    if within.is_none() && unlinked_from.is_none() {
         return Ok((removal, crate::derive::DeriveReport::default()));
-    };
+    }
     let left = carry_documents(conn, &carried)
         .map_err(|e| format!("moving hand documents after removing library {library_id}: {e}"))?;
     let mut derived = crate::derive::derive(conn)
         .map_err(|e| format!("reconciling documents after removing library {library_id}: {e}"))?;
     derived.orphan_documents.extend(left);
-    Ok((removal, with_marks_of(derived, &within)))
+    if let Some(before) = unlinked_from {
+        (removal.positions_page_gone, removal.notes_page_gone) =
+            crate::state::resolving(conn)?.lost_since(&before);
+    }
+    Ok((removal, with_marks_of(derived, &within.unwrap_or_default())))
 }
 
 // --- exclusion -------------------------------------------------------------

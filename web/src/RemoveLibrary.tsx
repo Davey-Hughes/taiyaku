@@ -246,11 +246,13 @@ export function RemoveLibrary({
           <p className="irreversible">
             Nothing here can be undone from this screen. What goes is everything
             derived from files no other library's directories hold, and
-            everything anybody recorded against a work that goes. No archive on
-            disk is changed. A work that stays takes its documents under
-            .taiyaku/ to the directory that now holds its files, if that
-            directory keeps documents; the report after the removal lists any
-            left behind as orphaned documents.
+            everything anybody recorded against a work that goes. What stays has
+            its copies and matches by content worked out again, which can retire
+            an edition or drop what was set on one. No archive on disk is
+            changed. A work that stays takes its documents under .taiyaku/ to
+            the directory that now holds its files, if that directory keeps
+            documents; the report after the removal lists any left behind as
+            orphaned documents.
           </p>
         </>
       )}

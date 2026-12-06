@@ -8,7 +8,7 @@
 //! member visible is sent whole. `Access::Every` pays no query and sees the
 //! sidecar as it is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -281,6 +281,29 @@ impl View {
             .editions
             .get(edition)?
             .slot_of(at, self.sidecar.work.reading)
+    }
+}
+
+/// Take `at` out where it names a spare of the work, `spares` their digests,
+/// and no member of `full`: a copy derive keeps out of every edition, whose
+/// digest only an administrator is told (copies spec §1). The row is then sent
+/// and compared as one naming no page. Its slot is already the page it is read
+/// on, and a note saved unmoved keeps its row's anchor in the store.
+pub(crate) fn withhold_spare(
+    at: &mut Option<MemberPage>,
+    full: &Sidecar,
+    spares: &BTreeSet<String>,
+) {
+    let names_only_a_spare = at.as_ref().is_some_and(|at| {
+        spares.contains(&at.sha256)
+            && !full
+                .editions
+                .values()
+                .flat_map(|edition| &edition.members)
+                .any(|member| member.sha256 == at.sha256)
+    });
+    if names_only_a_spare {
+        *at = None;
     }
 }
 

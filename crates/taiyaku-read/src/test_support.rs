@@ -445,7 +445,7 @@ fn xhtml(paragraphs: &[&str]) -> String {
 
 /// A new zip at `path` holding `entries` in the order given, each with zip's
 /// default options but a fixed modification time.
-fn write_zip<B: AsRef<[u8]>>(
+pub(crate) fn write_zip<B: AsRef<[u8]>>(
     path: &Path,
     entries: impl IntoIterator<Item = (impl Into<String>, B)>,
 ) {
@@ -462,6 +462,37 @@ fn write_zip<B: AsRef<[u8]>>(
         zip.write_all(bytes.as_ref()).expect("write entry");
     }
     zip.finish().expect("finish zip");
+}
+
+/// A flat grey JPEG `width` by `height`, with no EXIF, as an encoder
+/// writes one.
+#[must_use]
+pub fn jpeg_page(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::GrayImage::from_pixel(width, height, image::Luma([128]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("a gray image always encodes");
+    bytes
+}
+
+/// `jpeg` with an EXIF segment after its SOI whose one entry is the
+/// orientation tag, set to `orientation`: 1 draws the page as stored, 6
+/// turns it a quarter clockwise.
+#[must_use]
+pub fn with_exif_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+    // APP1, 34 bytes; little-endian TIFF with its one IFD at 8; one entry,
+    // tag 0x0112 a single SHORT; its value padded to four bytes; no next IFD.
+    let mut exif = b"\xff\xe1\x00\x22".to_vec();
+    exif.extend_from_slice(b"Exif\0\0II\x2a\0\x08\0\0\0");
+    exif.extend_from_slice(&[1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0]);
+    exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+    let mut tagged = jpeg[..2].to_vec();
+    tagged.extend_from_slice(&exif);
+    tagged.extend_from_slice(&jpeg[2..]);
+    tagged
 }
 
 /// `image` encoded as PNG.
@@ -484,7 +515,7 @@ fn png(image: &image::GrayImage) -> Vec<u8> {
 /// Not a solid fill: taiyaku-cli's `fingerprint::fingerprint` is a difference
 /// hash, so every flat page hashes alike and any alignment would look perfect
 /// by accident. The pattern varies along both axes, by page and by `seed`.
-// Gated on the feature because `image` exists only with it.
+// Gated on the feature because `image` encodes PNG only with it.
 #[cfg(feature = "test-support")]
 pub fn cbz_pages(dir: &Path, name: &str, count: u32, seed: u32) -> PathBuf {
     let path = dir.join(name);

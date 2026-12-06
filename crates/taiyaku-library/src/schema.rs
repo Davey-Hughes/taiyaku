@@ -28,7 +28,7 @@ use rusqlite::Connection;
 mod remake;
 
 /// The schema version this build expects.
-pub const SCHEMA_VERSION: u32 = 33;
+pub const SCHEMA_VERSION: u32 = 36;
 
 /// One step of [`MIGRATIONS`]: SQL, or a Rust pass where the rule it applies
 /// lives in Rust and SQL cannot call it (O282's slugs).
@@ -50,7 +50,7 @@ enum Migration {
 /// the two diverge silently. `002` adds one column to `migrated_document`
 /// rather than changing the table `001` creates, for exactly that reason.
 /// A pass is held to the same rule; see [`Migration::Pass`] for what it costs.
-const MIGRATIONS: [Migration; 33] = [
+const MIGRATIONS: [Migration; 36] = [
     Migration::Sql(include_str!("schema/001_initial.sql")),
     Migration::Sql(include_str!("schema/002_absorbed.sql")),
     Migration::Sql(include_str!("schema/003_scanner.sql")),
@@ -84,6 +84,9 @@ const MIGRATIONS: [Migration; 33] = [
     Migration::Sql(include_str!("schema/031_drop_member_format.sql")),
     Migration::Sql(include_str!("schema/032_root_scan_held_at.sql")),
     Migration::Sql(include_str!("schema/033_root_scan_cuts.sql")),
+    Migration::Sql(include_str!("schema/034_copies.sql")),
+    Migration::Sql(include_str!("schema/035_copy_of.sql")),
+    Migration::Sql(include_str!("schema/036_automatic.sql")),
 ];
 
 /// The version a database reaches is the number of migrations applied to it,
@@ -101,6 +104,18 @@ const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 /// it would corrupt what it does not understand.
 pub fn migrate(conn: &Connection) -> Result<(), String> {
     migrate_with(conn, &MIGRATIONS)
+}
+
+/// Bring `conn` up to the last version before copies (`034_copies.sql`) and
+/// no further: a fixture's store as the build before copies left it, which
+/// [`migrate`] then upgrades as it does a real one.
+///
+/// # Errors
+///
+/// As [`migrate`].
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn migrate_to_before_copies(conn: &Connection) -> Result<(), String> {
+    migrate_with(conn, &MIGRATIONS[..33])
 }
 
 /// `(current, SCHEMA_VERSION)` when [`migrate`] would change a database that

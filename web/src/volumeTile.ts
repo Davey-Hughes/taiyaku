@@ -4,8 +4,60 @@
  * Apart from `VolumeTile.tsx` because `useComponentExportOnlyModules`
  * refuses a function and a component in one, as `gate.ts` says.
  */
-import type { BrowsePrefs } from './browseModule'
+import { useMemo } from 'react'
+import { type BrowsePrefs, keepsApart, useBrowsePrefs } from './browseModule'
+import type { Tile } from './library'
 import { layPanel } from './tilePanel'
+import { type PanelState, useVolumePanel } from './volumePanel'
+
+/**
+ * The state of the panel `SeriesGrid` opens on the books among `tiles`,
+ * drawn for `library`, held by the page that draws the grid: Library draws
+ * it anew at a search and a load while the page stays, and a press out, the
+ * choice held behind it and a refusal landing later stay with the page.
+ * `drawn`, `onLateRefusal` and `onDerived` are `PanelScreen`'s, but
+ * `onLateRefusal` is required here: `SeriesGrid` draws no `late` of its
+ * own, so a refusal landing once its panel has closed is said only where the
+ * caller says it, and a caller leaving it out would drop it unsaid.
+ */
+export function useGridPanel({
+  tiles,
+  library,
+  drawn,
+  onLateRefusal,
+  onDerived,
+}: {
+  tiles: readonly Tile[]
+  library: number | undefined
+  drawn?: unknown
+  onLateRefusal: (sentence: string) => void
+  onDerived?: (slug: string) => void
+}): PanelState {
+  const prefs = useBrowsePrefs()
+  const { panel } = prefs
+  // The same array until `tiles` changes: the panel reads a new one as a
+  // new answer (`PanelScreen.works`).
+  const books = useMemo(
+    () => tiles.flatMap((t) => (t.kind === 'book' ? [t.work] : [])),
+    [tiles],
+  )
+  const apart = keepsApart(prefs)
+  // Laid again when the arrangement changes as well as the tiles: Together
+  // and Apart draw other lists, so the open book's tile and panel are drawn
+  // anew, unlaid.
+  const laidFor = useMemo(() => [tiles, apart], [tiles, apart])
+  return useVolumePanel({
+    mode: panel,
+    works: books,
+    follow: followTile,
+    laidFor,
+    backTo: (tile) => tileFocusTarget(panel, tile),
+    page: library,
+    drawn,
+    onLateRefusal,
+    onDerived,
+  })
+}
 
 // The open panel lies over the rows below its tile (O283), laid from the
 // tile's width and place and the gap its grid lays the columns apart by,

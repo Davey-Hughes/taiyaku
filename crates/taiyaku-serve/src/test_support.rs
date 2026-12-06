@@ -1107,21 +1107,7 @@ pub(crate) fn drawn_marks(orientation: u8) -> [Mark; 4] {
     }
 }
 
-/// `jpeg` with an EXIF segment after its SOI whose one entry is the
-/// orientation tag, set to `orientation`: 1 draws the page as stored, 6
-/// turns it a quarter clockwise.
-pub(crate) fn with_exif_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
-    // APP1, 34 bytes; little-endian TIFF with its one IFD at 8; one entry,
-    // tag 0x0112 a single SHORT; its value padded to four bytes; no next IFD.
-    let mut exif = b"\xff\xe1\x00\x22".to_vec();
-    exif.extend_from_slice(b"Exif\0\0II\x2a\0\x08\0\0\0");
-    exif.extend_from_slice(&[1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0]);
-    exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
-    let mut tagged = jpeg[..2].to_vec();
-    tagged.extend_from_slice(&exif);
-    tagged.extend_from_slice(&jpeg[2..]);
-    tagged
-}
+pub(crate) use taiyaku_read::test_support::with_exif_orientation;
 
 /// The fixture work, but with its `"raw"` edition renamed to a
 /// caller-chosen key — for tests about the key itself, such as OPDS
@@ -3710,18 +3696,7 @@ impl EditionMergedFromTwoLibraries {
         reader: Reader,
         request: axum::http::Request<axum::body::Body>,
     ) -> axum::http::Response<Vec<u8>> {
-        use tower::ServiceExt as _;
-        let response = self
-            .router(reader)
-            .clone()
-            .oneshot(request)
-            .await
-            .expect("the router answers");
-        let (parts, body) = response.into_parts();
-        let bytes = axum::body::to_bytes(body, 1 << 20)
-            .await
-            .expect("reads the body");
-        axum::http::Response::from_parts(parts, bytes.to_vec())
+        read_whole(self.router(reader), request).await
     }
 
     /// `GET uri` as `reader`, with `If-None-Match` when given.
@@ -3753,6 +3728,28 @@ impl EditionMergedFromTwoLibraries {
 /// page reads as another colour.
 fn merged_page_colour(archive: u8, page: u8) -> image::Rgb<u8> {
     image::Rgb([20 + 40 * archive, 20 + 40 * page, 128])
+}
+
+/// A zip at `path` of `pages` solid 16-pixel PNGs, page `n` the colour
+/// [`merged_page_colour`] gives the `archive`th archive's page `n`.
+fn write_coloured_cbz(path: &std::path::Path, archive: u8, pages: u8) {
+    std::fs::create_dir_all(path.parent().expect("a file in a directory")).expect("mkdir");
+    let file = std::fs::File::create(path).expect("creates the archive");
+    let mut zip = zip::ZipWriter::new(file);
+    for page in 0..pages {
+        zip.start_file(
+            format!("{page:03}.png"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .expect("starts an entry");
+        zip.write_all(&png(image::RgbImage::from_pixel(
+            16,
+            16,
+            merged_page_colour(archive, page),
+        )))
+        .expect("writes an entry");
+    }
+    zip.finish().expect("finishes the archive");
 }
 
 /// One volume, `Foo v01`, as one work of editions `raw`, `en` and `fr`, with
@@ -3814,23 +3811,7 @@ fn an_edition_merged_from_two_libraries(
         ("m-fr", "Foo v01.cbz", 6),
         ("k", part2, 3),
     ]) {
-        std::fs::create_dir_all(dir(root)).expect("mkdir");
-        let file_handle = std::fs::File::create(dir(root).join(file)).expect("creates the archive");
-        let mut zip = zip::ZipWriter::new(file_handle);
-        for page in 0..pages {
-            zip.start_file(
-                format!("{page:03}.png"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .expect("starts an entry");
-            zip.write_all(&png(image::RgbImage::from_pixel(
-                16,
-                16,
-                merged_page_colour(archive, page),
-            )))
-            .expect("writes an entry");
-        }
-        zip.finish().expect("finishes the archive");
+        write_coloured_cbz(&dir(root).join(file), archive, pages);
     }
 
     let library = if in_a_file {
@@ -3992,6 +3973,284 @@ fn an_edition_merged_from_two_libraries(
     }
 }
 
+/// Which copy of [`router_over_an_edition_with_a_spare`]'s volume a page was
+/// drawn from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrawnFrom {
+    /// `Foo v01b.cbz`, the copy the edition shows.
+    Shown,
+    /// `Foo v01.cbz`, its spare.
+    Spare,
+}
+
+/// [`DrawnFrom::Shown`]'s archive number and pages, then [`DrawnFrom::Spare`]'s,
+/// as [`merged_page_colour`] colours them.
+const SPARED_COPIES: [(DrawnFrom, u8, u8); 2] =
+    [(DrawnFrom::Shown, 0, 5), (DrawnFrom::Spare, 1, 3)];
+
+/// What [`router_over_an_edition_with_a_spare`] answers. The copies' digests
+/// and paths are read from the files it wrote, never from the store, so a
+/// derive that wrote the spare as a member fails a test at the route that
+/// sent it rather than here.
+pub(crate) struct EditionWithASpare {
+    pub(crate) state: std::sync::Arc<ServeState>,
+    pub(crate) slug: String,
+    /// The shown copy under `a`.
+    pub(crate) shown: std::path::PathBuf,
+    pub(crate) shown_sha256: String,
+    pub(crate) spare_sha256: String,
+    /// Sends every request as the reader granted both libraries.
+    router: axum::Router,
+    /// Sends every request as an administrator.
+    admin: axum::Router,
+    /// The tree on disk, removed when this is dropped.
+    _fixture: Fixture,
+}
+
+impl EditionWithASpare {
+    /// The shown copy's pages.
+    pub(crate) const SHOWN_PAGES: u8 = SPARED_COPIES[0].2;
+
+    /// `request` as the reader, its body read whole.
+    pub(crate) async fn send(
+        &self,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> axum::http::Response<Vec<u8>> {
+        read_whole(&self.router, request).await
+    }
+
+    /// `GET uri` as the reader.
+    pub(crate) async fn get(&self, uri: &str) -> axum::http::Response<Vec<u8>> {
+        self.send(
+            axum::http::Request::get(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// `GET uri` as an administrator.
+    pub(crate) async fn admin_get(&self, uri: &str) -> axum::http::Response<Vec<u8>> {
+        read_whole(
+            &self.admin,
+            axum::http::Request::get(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// `GET uri`'s JSON, refused unless 200.
+    pub(crate) async fn get_json(&self, uri: &str) -> serde_json::Value {
+        let response = self.get(uri).await;
+        let body = String::from_utf8_lossy(response.body()).into_owned();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::OK,
+            "{uri}: {body}"
+        );
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("{uri}: {e}: {body}"))
+    }
+
+    /// The copy and page the image at `uri` is drawn from, after one
+    /// redirect, as a cover is sent.
+    pub(crate) async fn image_at(&self, uri: &str) -> Option<(DrawnFrom, u8)> {
+        let mut response = self.get(uri).await;
+        if response.status() == axum::http::StatusCode::TEMPORARY_REDIRECT {
+            let to = response.headers()[axum::http::header::LOCATION]
+                .to_str()
+                .expect("an address")
+                .to_string();
+            response = self.get(&to).await;
+        }
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(response.body())
+        );
+        Self::drawn_from(response.body())
+    }
+
+    /// Asserts that no key or string anywhere in `value` names the spare, and
+    /// that no key is `copies`, the list of an edition's copies an
+    /// administrator alone is sent.
+    pub(crate) fn assert_names_no_spare(&self, value: &serde_json::Value, what: &str) {
+        fn walk(value: &serde_json::Value, at: &str, seen: &mut Vec<(String, String)>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (key, field) in fields {
+                        let at = format!("{at}/{key}");
+                        seen.push((at.clone(), key.clone()));
+                        walk(field, &at, seen);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        walk(item, &format!("{at}/{index}"), seen);
+                    }
+                }
+                serde_json::Value::String(text) => seen.push((at.to_string(), text.clone())),
+                _ => {}
+            }
+        }
+        let mut seen = Vec::new();
+        walk(value, "", &mut seen);
+        for (at, text) in seen {
+            assert!(
+                !self.names_the_spare(&text),
+                "{what}: {at} names the spare: {text}"
+            );
+            assert!(
+                !at.ends_with("/copies"),
+                "{what}: {at} lists copies to a reader"
+            );
+        }
+    }
+
+    /// The copy and page whose colour `bytes`, a decodable page, thumb or
+    /// cover, shows at its centre, or `None` for a colour no page has. Within
+    /// a thumb's JPEG drift, as every page is 40 from every other in a channel.
+    pub(crate) fn drawn_from(bytes: &[u8]) -> Option<(DrawnFrom, u8)> {
+        let image = image::load_from_memory(bytes)
+            .expect("a decodable image")
+            .to_rgb8();
+        let centre = image.get_pixel(image.width() / 2, image.height() / 2).0;
+        SPARED_COPIES
+            .into_iter()
+            .flat_map(|(copy, archive, pages)| (0..pages).map(move |page| (copy, archive, page)))
+            .find(|&(_, archive, page)| {
+                let image::Rgb(colour) = merged_page_colour(archive, page);
+                centre.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 12)
+            })
+            .map(|(copy, _, page)| (copy, page))
+    }
+
+    /// Whether `text` names the spare: its digest, or its file's name as a
+    /// path or an address spells it. The shown copy's name, `Foo v01b.cbz`,
+    /// holds neither spelling.
+    pub(crate) fn names_the_spare(&self, text: &str) -> bool {
+        text.contains(&self.spare_sha256)
+            || text.contains("Foo v01.cbz")
+            || text.contains("Foo%20v01.cbz")
+    }
+}
+
+/// `request` to `router`, its body read whole.
+async fn read_whole(
+    router: &axum::Router,
+    request: axum::http::Request<axum::body::Body>,
+) -> axum::http::Response<Vec<u8>> {
+    use tower::ServiceExt as _;
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router answers");
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .expect("reads the body");
+    axum::http::Response::from_parts(parts, bytes.to_vec())
+}
+
+/// One volume held twice under one key (spec Checks 2): `Foo v01b.cbz` (5
+/// pages) and `Foo v01.cbz` (3) under directory `a` of library `A`, derived
+/// into one edition, `raw`, showing `v01b` by its pages with `v01` its spare.
+/// Directory `b`, of library `B`, holds a byte copy of each: the spare has a
+/// path in a second library, and stays a spare as every library reaching it
+/// reaches the shown copy (§5). Each page is its own colour, so a page drawn
+/// from the spare reads as another; the reader holds both libraries.
+///
+/// # Panics
+///
+/// Panics if the tree cannot be written, or a scan or the derive fails.
+pub(crate) fn router_over_an_edition_with_a_spare() -> EditionWithASpare {
+    let fixture = Fixture::new("edition-with-a-spare");
+    let dir = |name: &str| fixture.path().join(name);
+    for (copy, archive, pages) in SPARED_COPIES {
+        let file = match copy {
+            DrawnFrom::Shown => "Foo v01b.cbz",
+            DrawnFrom::Spare => "Foo v01.cbz",
+        };
+        write_coloured_cbz(&dir("a").join(file), archive, pages);
+        std::fs::create_dir_all(dir("b")).expect("mkdir");
+        std::fs::copy(dir("a").join(file), dir("b").join(file)).expect("copies the bytes");
+    }
+    let shown = dir("a").join("Foo v01b.cbz");
+    let (shown_sha256, spare_sha256) =
+        (sha256_of(&shown), sha256_of(&dir("a").join("Foo v01.cbz")));
+
+    let library = library();
+    let (slug, reader, admin) = {
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO library (id, name) VALUES (70, 'A'), (80, 'B')",
+            [],
+        )
+        .expect("two libraries, numbered apart from their directories");
+        for (root, library_id) in [("a", 70), ("b", 80)] {
+            taiyaku_library::scan::add_root_in(
+                &conn,
+                &dir(root),
+                taiyaku_library::scan::InLibrary::Id(library_id),
+            )
+            .unwrap_or_else(|e| panic!("adds {root}: {e}"));
+        }
+        for root in taiyaku_library::scan::roots(&conn).expect("lists the roots") {
+            taiyaku_library::scan::scan_root(&conn, &root).expect("scans");
+        }
+        taiyaku_library::derive::derive(&conn).expect("derives");
+        let slug: String = conn
+            .query_row("SELECT slug FROM work", [], |r| r.get(0))
+            .expect("the fixture: a work in the store");
+        conn.execute(
+            "INSERT INTO user (name, password_hash, role) VALUES ('both', ?1, 'user')",
+            [FIXTURE_PHC],
+        )
+        .expect("adds a reader");
+        let reader = conn.last_insert_rowid();
+        for library_id in [70, 80] {
+            taiyaku_library::account::grant_library(&conn, reader, library_id)
+                .expect("grants a library");
+        }
+        conn.execute(
+            "INSERT INTO user (name, password_hash, role) VALUES ('admin', ?1, 'admin')",
+            [FIXTURE_PHC],
+        )
+        .expect("adds an administrator");
+        (slug, reader, conn.last_insert_rowid())
+    };
+    let works = crate::works::from_library(&library).expect("projects the scanned works");
+    let state = std::sync::Arc::new(ServeState {
+        library,
+        works: crate::Works::fixed(works),
+        source: std::sync::Arc::new(crate::LocalLibrary),
+        cache_dir: fixture.join("covers"),
+        dictionaries: None,
+        log: None,
+        auth: crate::session::AuthConfig::default(),
+        scans: Default::default(),
+        jobs_ended: Default::default(),
+        library_job: Default::default(),
+        fingerprints: Default::default(),
+        matches: Default::default(),
+        dirs: Vec::new(),
+    });
+    let router = authenticating_as(crate::build_router(state.clone()), &state.library, reader);
+    let admin = authenticating_as(crate::build_router(state.clone()), &state.library, admin);
+    EditionWithASpare {
+        state,
+        slug,
+        shown,
+        shown_sha256,
+        spare_sha256,
+        router,
+        admin,
+        _fixture: fixture,
+    }
+}
+
 /// Spec §1's copy: one volume's pages under directory `b`, in library `B`, and
 /// the same bytes at the same place under `a`, in library `A`, scanned and
 /// derived into one work of one member with a `member_root` row for each.
@@ -4105,6 +4364,22 @@ mod pinned {
             "not the fixture password",
             super::FIXTURE_PHC
         ));
+    }
+}
+
+/// A store fault on every write to the tables a derive keeps, `work`,
+/// `edition`, `member` and `spare`, none of which a pick or a library's
+/// switch writes itself: such a route's write stands and its derive fails.
+pub(crate) fn a_derive_fault(state: &crate::ServeState) {
+    let conn = state.library.conn();
+    for table in ["work", "edition", "member", "spare"] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER a_derive_fault_{table}_{event} BEFORE {event} ON {table} \
+                 BEGIN SELECT RAISE(ABORT, 'a simulated store fault'); END;"
+            ))
+            .expect("installs the trigger");
+        }
     }
 }
 

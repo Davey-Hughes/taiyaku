@@ -377,10 +377,11 @@ fn move_document(
     Ok((now_at, crate::hand::rename_from(conn, work_id, old)?))
 }
 
-/// [`record`]'s transaction: each stamped member's new digest, on the member
-/// and on its archive's directory row, the rows anchored on the members of the
-/// editions it holds and the aliases of their old digests ([`rekey_anchors`]),
-/// and the work's key where the hub's digests moved it. Answers that moved key.
+/// [`record`]'s transaction: each stamped member's new digest, on the member,
+/// on its archive's directory row and on an admin's pick of it, the rows
+/// anchored on the members of the editions it holds and the aliases of their
+/// old digests ([`rekey_anchors`]), and the work's key where the hub's digests
+/// moved it. Answers that moved key.
 fn record_rows(
     conn: &Connection,
     work_id: i64,
@@ -417,6 +418,17 @@ fn record_rows(
             rusqlite::params![digest, member_id],
         )
         .map_err(|e| format!("recording the new digest of member {member_id}'s file: {e}"))?;
+        // A pick names bytes, and the stamp changed them without changing the
+        // pages, so the copy picked stays picked (copies spec §7). A pick
+        // already on the new digest names these bytes and stands; the old
+        // row is then left, as derive leaves a pick no copy holds, rather than
+        // failing a stamp whose archives are already written.
+        tx.execute(
+            "UPDATE OR IGNORE copy_pick SET sha256 = ?1
+              WHERE sha256 = (SELECT sha256 FROM member WHERE id = ?2)",
+            rusqlite::params![digest, member_id],
+        )
+        .map_err(|e| format!("moving the pick of member {member_id}: {e}"))?;
         tx.execute(
             "UPDATE member SET sha256 = ?1 WHERE id = ?2",
             rusqlite::params![digest, member_id],

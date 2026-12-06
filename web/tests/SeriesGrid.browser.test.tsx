@@ -14,11 +14,11 @@ import {
 import { GateContext } from '../src/gate'
 import * as library from '../src/library'
 import { Series } from '../src/Series'
-import { SeriesGrid } from '../src/SeriesGrid'
 import { Shell } from '../src/Shell'
 import { ABOUT } from './support/about'
 import { settleUntil } from './support/async'
 import { columnsOf, rowsOf } from './support/columns'
+import { GridWithPanel } from './support/grid'
 import { homePage, storedBrowse } from './support/homePage'
 import { mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
@@ -273,7 +273,7 @@ const arranged = (seriesAndBooks: BrowsePrefs['seriesAndBooks']) => (
         <div className="sidebar-column" />
         <main>
           <MemoryRouter>
-            <SeriesGrid tiles={SWITCHED} />
+            <GridWithPanel tiles={SWITCHED} />
           </MemoryRouter>
         </main>
       </div>

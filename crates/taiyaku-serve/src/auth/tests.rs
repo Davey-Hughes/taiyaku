@@ -98,6 +98,10 @@ async fn every_route_refuses_an_anonymous_request() {
         "/api/library/proposals/{id}/dismiss",
         // Content matching's Split and its Undo, admin-gated the same way.
         "/api/library/matches/{id}/split",
+        // An administrator's pick of the copy an edition shows, and its undoing,
+        // admin-gated the same way, and a copy's first page beside it.
+        "/api/library/copies/{sha256}/pick",
+        "/api/library/copies/{sha256}/thumb",
         // Spec C3 §5's metadata-editing routes, admin-gated the same way — and
         // it matters doubly here too, since the guard is what stands between an
         // anonymous request and a `Principal`-less `administering_or_forbidden`
@@ -1697,7 +1701,7 @@ async fn every_route_declares_its_grant_posture() {
     );
     assert_eq!(
         table.len() - driven,
-        46,
+        48,
         "the remaining guarded routes must be GrantIndependent — \
          see the `driven` assertion just above, which this one is the other \
          half of. A new admin-only route is GrantIndependent: it changes who \
@@ -3011,7 +3015,7 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
     );
     assert_eq!(
         counted(|p| matches!(p, NarrowingPosture::NoPages { .. })),
-        50,
+        52,
         "the NoPages routes, declared and not driven: a route moved here from a driven posture \
          moves this count and one above, and a new route that reads no pages moves this alone"
     );
@@ -3656,6 +3660,8 @@ const REFUSE_A_DEVICE_CREDENTIAL: &[&str] = &[
     "/api/library/proposals/{id}/accept",
     "/api/library/proposals/{id}/dismiss",
     "/api/library/matches/{id}/split",
+    "/api/library/copies/{sha256}/pick",
+    "/api/library/copies/{sha256}/thumb",
     "/api/library/works/{slug}",
     "/api/library/series/{id}",
     "/api/library/editions/{id}",
@@ -3957,5 +3963,179 @@ async fn the_guard_does_not_stall_the_runtime() {
         positions[0]["slot"].as_u64().unwrap(),
         1,
         "the value written before the block still comes back correctly"
+    );
+}
+
+/// **Spec Checks 2's enumeration**: each route [`crate::routes::narrowing_postures`]
+/// declares reads pages, driven as a reader of both libraries over
+/// [`crate::test_support::router_over_an_edition_with_a_spare`] after a position
+/// and a note on slot 1, names no spare in its body, redirect or download name;
+/// an image is the shown copy's page the address names, a file the shown copy.
+/// The routes answering each way, and those naming the shown copy, are pinned,
+/// so a route whose answer stops proving anything shows.
+#[tokio::test]
+async fn no_route_names_or_sends_a_spare() {
+    use crate::routes::NarrowingPosture;
+    use crate::test_support::DrawnFrom;
+
+    let spared = crate::test_support::router_over_an_edition_with_a_spare();
+    let slug = spared.slug.clone();
+    let series: i64 = spared
+        .state
+        .library
+        .conn()
+        .query_row(
+            "SELECT series_id FROM work WHERE slug = ?1",
+            [&slug],
+            |row| row.get(0),
+        )
+        .expect("the work's series");
+    // Page 1 of the edition, its member 0, and library `B`, which reaches the
+    // spare's second path.
+    let concrete = |pattern: &str| -> String {
+        let path = pattern
+            .replace("{work}", &slug)
+            .replace("{slug}", &slug)
+            .replace("{edition}", "raw")
+            .replace("{index}", "1")
+            .replace("{number}", "1")
+            .replace("{ordinal}", "0")
+            .replace("{id}", &series.to_string())
+            .replace("{library}", "80");
+        assert!(
+            !path.contains('{'),
+            "{pattern} carries a placeholder this walk has no value for: {path}"
+        );
+        if pattern == "/api/library/search" {
+            format!("{path}?q=Foo")
+        } else {
+            path
+        }
+    };
+
+    let json_put = |uri: String, if_match: Option<String>, body: String| {
+        let mut request = Request::put(uri).header(header::CONTENT_TYPE, "application/json");
+        if let Some(tag) = if_match {
+            request = request.header(header::IF_MATCH, tag);
+        }
+        request.body(Body::from(body)).unwrap()
+    };
+    let put = spared
+        .send(json_put(
+            format!("/api/works/{slug}/progress"),
+            None,
+            r#"{"edition":"raw","slot":1}"#.to_string(),
+        ))
+        .await;
+    assert_eq!(put.status(), StatusCode::NO_CONTENT, "the position");
+    let notes = spared.get(&format!("/api/works/{slug}/notes")).await;
+    let tag = notes.headers()[header::ETAG]
+        .to_str()
+        .expect("a tag")
+        .to_string();
+    let note = format!(
+        r#"{{"work":"{slug}","notes":[{{"id":"01J8","edition":"raw","slot":1,"body":"kept",
+               "created":"2026-08-05T10:00:00Z","updated":"2026-08-05T10:00:00Z"}}]}}"#
+    );
+    let put = spared
+        .send(json_put(
+            format!("/api/works/{slug}/notes"),
+            Some(tag),
+            note,
+        ))
+        .await;
+    assert_eq!(put.status(), StatusCode::OK, "the note");
+
+    let shown = std::fs::read(&spared.shown).expect("reads the shown copy");
+    let (mut images, mut files, mut naming_the_shown_copy) = (Vec::new(), Vec::new(), Vec::new());
+    for (pattern, posture) in crate::routes::narrowing_postures() {
+        if matches!(posture, NarrowingPosture::NoPages { .. }) {
+            continue;
+        }
+        let uri = concrete(pattern);
+        let response = spared.get(&uri).await;
+        let status = response.status();
+        let text = String::from_utf8_lossy(response.body()).into_owned();
+        assert!(
+            status == StatusCode::OK || status == StatusCode::TEMPORARY_REDIRECT,
+            "{uri}: {status} {text}"
+        );
+        let header_of = |name: header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().expect("a header").to_string())
+        };
+        for (what, said) in [
+            ("its body", Some(text.clone())),
+            ("its redirect", header_of(header::LOCATION)),
+            (
+                "its download's name",
+                header_of(header::CONTENT_DISPOSITION),
+            ),
+        ] {
+            if let Some(said) = said {
+                assert!(
+                    !spared.names_the_spare(&said),
+                    "{pattern}: {what} names the spare: {said}"
+                );
+            }
+        }
+        if text.contains(&spared.shown_sha256) || text.contains("Foo v01b.cbz") {
+            naming_the_shown_copy.push(pattern);
+        }
+        let kind = header_of(header::CONTENT_TYPE).unwrap_or_default();
+        if status == StatusCode::TEMPORARY_REDIRECT || kind.starts_with("image/") {
+            // A page route was asked page 1; a cover is page 0.
+            let page = u8::from(pattern.contains("{index}") || pattern.contains("{number}"));
+            assert_eq!(
+                spared.image_at(&uri).await,
+                Some((DrawnFrom::Shown, page)),
+                "{pattern}"
+            );
+            images.push(pattern);
+        } else if kind == crate::download::CBZ_TYPE {
+            assert!(
+                *response.body() == shown,
+                "{pattern}: the shown copy byte for byte"
+            );
+            files.push(pattern);
+        }
+    }
+    assert_eq!(
+        images,
+        [
+            "/api/works/{work}/{edition}/pages/{index}",
+            "/api/works/{work}/{edition}/pages/{index}/thumb",
+            "/api/library/series/{id}/cover",
+            "/opds/v1.2/works/{work}/{edition}/pages/{number}",
+            "/opds/v1.2/works/{work}/{edition}/cover",
+        ],
+        "the routes answering an image, each read for the copy it is drawn from"
+    );
+    assert_eq!(
+        files,
+        [
+            "/api/works/{work}/{edition}/download",
+            "/api/works/{work}/{edition}/members/{ordinal}/download",
+            "/opds/v1.2/works/{work}/{edition}/download",
+        ],
+        "the routes answering a file, each compared with the shown copy's"
+    );
+    assert_eq!(
+        naming_the_shown_copy,
+        [
+            "/api/works/{work}",
+            "/api/works/{work}/progress",
+            "/api/works/{work}/notes",
+            "/api/library/home",
+            "/api/library/series",
+            "/api/library/series/{id}",
+            "/api/library/works/{slug}",
+            "/api/library/search",
+        ],
+        "the routes whose answer names the shown copy, by its digest or its file, where one \
+         naming the spare instead would be seen: the work document's members, the anchors of \
+         a position and a note, and the cover addresses, which carry page 0's digest"
     );
 }

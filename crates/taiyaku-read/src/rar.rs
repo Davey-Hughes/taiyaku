@@ -43,6 +43,10 @@ pub(crate) struct Entry {
 /// What [`Backend::visit`] hands each decoded entry to, with its name.
 pub(crate) type Visitor<'a> = dyn FnMut(&str, &[u8]) -> Result<(), String> + 'a;
 
+/// What [`Backend::visit_decoding`] hands each wanted entry to, with its name:
+/// its bytes, or `None` where they do not decode.
+pub(crate) type DecodingVisitor<'a> = dyn FnMut(&str, Option<&[u8]>) -> Result<(), String> + 'a;
+
 /// A way of reading RAR. Each call opens the file itself, so calls on several
 /// threads share nothing. Errors start with the path: `"{path}: not a
 /// readable RAR archive: {cause}"` when it will not open, list or walk, and
@@ -86,6 +90,18 @@ pub(crate) trait Backend: Sync + std::fmt::Debug {
         path: &Path,
         wanted: &dyn Fn(&str) -> bool,
         f: &mut Visitor<'_>,
+    ) -> Result<(), String>;
+    /// As [`Backend::visit`], but an entry whose bytes the file holds and do
+    /// not decode, short of their declared size, off their checksum or refused
+    /// by the decoder, is handed to `f` as `None`, as is a reference to it,
+    /// and the visit goes on past it: the next try reads the same bytes. A read
+    /// or seek of the file the system fails still fails the visit, as does
+    /// whatever fails [`Backend::visit`] outside an entry's bytes.
+    fn visit_decoding(
+        &self,
+        path: &Path,
+        wanted: &dyn Fn(&str) -> bool,
+        f: &mut DecodingVisitor<'_>,
     ) -> Result<(), String>;
 }
 

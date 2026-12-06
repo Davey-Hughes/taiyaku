@@ -10,8 +10,8 @@ import {
 } from '../src/browseModule'
 import { GateContext } from '../src/gate'
 import * as library from '../src/library'
-import { SeriesGrid } from '../src/SeriesGrid'
 import { flush, land } from './support/async'
+import { GridWithPanel } from './support/grid'
 import { mount } from './support/mount'
 
 vi.mock('../src/library', async (importOriginal) => ({
@@ -117,7 +117,7 @@ async function drawn(
           <MemoryRouter>
             <div className="library">
               <main>
-                <SeriesGrid tiles={tiles} />
+                <GridWithPanel tiles={tiles} />
               </main>
             </div>
           </MemoryRouter>
@@ -598,6 +598,88 @@ describe('SeriesGrid, a book’s panel', () => {
       'Split en off this book? Its file goes back to where its own name puts it, unless it matches another book or volume.',
     )
   })
+
+  /** A copy of a book's edition, its own digest and path. */
+  const copyOf = (sha256: string, shown: boolean): library.CopyCard => ({
+    sha256,
+    path: `/srv/books/${sha256.slice(0, 2)}/Autumn Lamp.cbz`,
+    pages: 180,
+    height: 1600,
+    shown,
+    how: 'name',
+    pair: null,
+    picked: false,
+  })
+  /** A copy edition of set `ja`, showing the copy `sha256`. */
+  const setOf = (sha256: string): library.CopySet => ({
+    key: 'ja',
+    sha256,
+    picked: false,
+    path: `/srv/books/${sha256.slice(0, 2)}/Autumn Lamp.cbz`,
+    height: 1600,
+    how: 'name',
+    pair: null,
+  })
+
+  it.each([
+    [
+      'an edition holding several files',
+      (slug: string) => [
+        edition(slug, 'raw', { matched: null }),
+        edition(slug, 'en', {
+          matched: { id: 5, score: 0.93 },
+          copies: [
+            copyOf('e1'.repeat(32), true),
+            copyOf('e2'.repeat(32), false),
+          ],
+        }),
+      ],
+      'Split en',
+      'Split en off this book? Its 2 files go back to where their names put them, unless they match another book or volume.',
+    ],
+    [
+      'a copy edition',
+      (slug: string) => [
+        edition(slug, 'ja', { matched: null, set: setOf('a1'.repeat(32)) }),
+        edition(slug, 'ja-2', {
+          matched: { id: 5, score: 0.93 },
+          set: setOf('a2'.repeat(32)),
+        }),
+        edition(slug, 'en', { matched: null }),
+      ],
+      'Split ja-2 and ja',
+      'Split ja-2 off this book? ja goes with it, as a copy of the same book: their files go back to where their names put them, unless they match another book or volume.',
+    ],
+  ])(
+    'asks before a Split of %s in a book’s panel, calling it a book',
+    async (_what, editions, names, words) => {
+      vi.mocked(library.work).mockImplementation(async (slug) => ({
+        ...book({ slug, editions: editions(slug) }),
+        series: null,
+        alignments: [],
+        kept_apart: [],
+      }))
+      const host = await drawn(two, { panel: 'button' }, ADMIN)
+      const tile = await openBook(host, 'autumn-lamp')
+      const splits = [
+        ...tile.querySelectorAll<HTMLButtonElement>(
+          '.match-marks button[name="split"]',
+        ),
+      ]
+      expect(splits.map((b) => b.dataset.pair)).toEqual(['5'])
+      await flush(() => {
+        splits[0].click()
+      })
+      const question = need(
+        tile.querySelector('.match-marks .split-confirm'),
+        'the question',
+      )
+      expect([
+        question.getAttribute('aria-label'),
+        question.querySelector('p')?.textContent,
+      ]).toEqual([`${names} off this book`, words])
+    },
+  )
 
   it('draws no i and opens no panel with the panel off', async () => {
     const host = await drawn(two, { panel: 'off' })

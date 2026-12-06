@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use crate::rar::{BACKENDS, Backend, Entry, Visitor, with_backend};
+use crate::rar::{BACKENDS, Backend, DecodingVisitor, Entry, Visitor, with_backend};
 use crate::test_support::{RarFixture, TempDir, rar_fixtures, sha256_hex};
 use crate::{
     PageEntry, archive_page, for_each_member_page, member_entry, member_page, member_page_entries,
@@ -342,7 +342,8 @@ fn a_reference_reads_its_targets_bytes_through_every_call() {
 /// names the reference; reading every page decodes the target, which is no
 /// page, only for the reference, and names the target. Describing the pages
 /// reads none of them (plan D7), so it gives the reference the size and CRC32
-/// of its target's header.
+/// of its target's header, and measuring them skips the reference, so the page
+/// before it gives the height.
 #[test]
 fn a_damaged_target_is_refused_through_its_reference() {
     const TARGET: &str = ".p00.png";
@@ -381,6 +382,8 @@ fn a_damaged_target_is_refused_through_its_reference() {
         assert_eq!(entry, Some(&described), "{}", at("member_page_entries"));
         let first = member_page(&path, 0).map(|page| sha256_hex(&page.bytes));
         assert_eq!(first.as_ref(), Ok(&fixture.pages[0].1), "{backend}: page 0");
+        let height = crate::median_page_height(&path, crate::Format::Rar);
+        assert_eq!(height, Ok(Some(8)), "{}", at("median_page_height"));
     });
 }
 
@@ -933,6 +936,52 @@ fn the_pages_around_a_damaged_one_still_read() {
             assert_eq!(handed.iter().collect::<Vec<_>>(), before, "{at}");
         });
     }
+}
+
+/// A page whose bytes read and do not decode gives no height and is skipped, as
+/// a zip's is, so its member is measured from its other pages: a stored page
+/// whose bytes miss its CRC32, and a packed page whose data the decoder refuses.
+/// Each is the first page its archive holds, so a measure stopped there would
+/// give none, and the decoder's refusal carries a system error code. Taken for
+/// a failed read, each would leave its copy unmeasured for good.
+#[test]
+fn a_damaged_page_is_skipped_when_its_member_is_measured() {
+    let dir = TempDir::new("rar-damaged-height");
+    let mut damaged = Vec::new();
+    for file in ["rar4.rar", "rar5-stored.rar"] {
+        let fixture = fixture(file);
+        let original = std::fs::read(&fixture.path).expect("the fixture reads");
+        let page = member_page(&fixture.path, 0).expect("the fixture's page reads");
+        let path = dir.join(file);
+        let flipped = with_stored_byte_flipped(&original, &page.bytes, 0);
+        std::fs::write(&path, flipped).expect("the copy writes");
+        damaged.push((path, page.name));
+    }
+    let packed = fixture("rar5-compressed.rar");
+    let mut flipped = std::fs::read(&packed.path).expect("the fixture reads");
+    let (_, data_start, _) = rar5_block_named(&flipped, "p10.png");
+    flipped[data_start + 4] ^= 0x10;
+    let path = dir.join("rar5-compressed.rar");
+    std::fs::write(&path, flipped).expect("the copy writes");
+    damaged.push((path, "p10.png".to_owned()));
+    each_backend(|backend| {
+        for (path, name) in &damaged[..2] {
+            let at = format!("{backend}: the fixture: {name} misses its CRC32");
+            crc_refusal(archive_page(path, name), path, name, &at);
+        }
+        let (path, name) = &damaged[2];
+        let at = format!("{backend}: the fixture: the decoder refuses {name}");
+        refusal(archive_page(path, name), path, "os error", &at);
+        let heights: Vec<_> = damaged
+            .iter()
+            .map(|(path, _)| crate::median_page_height(path, crate::Format::Rar))
+            .collect();
+        assert_eq!(
+            heights,
+            [Ok(Some(148)), Ok(Some(180)), Ok(Some(8))],
+            "{backend}: rar4.rar, rar5-stored.rar, rar5-compressed.rar"
+        );
+    });
 }
 
 /// Plan D7: a RAR's pages are described from their headers, as a zip's are from
@@ -1522,6 +1571,14 @@ impl Backend for Lists {
     fn visit(&self, _: &Path, _: &dyn Fn(&str) -> bool, _: &mut Visitor<'_>) -> Result<(), String> {
         Ok(())
     }
+    fn visit_decoding(
+        &self,
+        _: &Path,
+        _: &dyn Fn(&str) -> bool,
+        _: &mut DecodingVisitor<'_>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// What a RAR holds that the reader does not read is named as a zip's is: each
@@ -1595,6 +1652,14 @@ impl Backend for HandsNothing {
     fn visit(&self, _: &Path, _: &dyn Fn(&str) -> bool, _: &mut Visitor<'_>) -> Result<(), String> {
         Ok(())
     }
+    fn visit_decoding(
+        &self,
+        _: &Path,
+        _: &dyn Fn(&str) -> bool,
+        _: &mut DecodingVisitor<'_>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A page listed by one open and missing from the next visit, as when the
@@ -1621,6 +1686,8 @@ fn a_listed_page_no_visit_hands_over_is_not_read() {
         assert_eq!(described, Ok(fixture.pages.len()), "entries");
         let each = for_each_member_page(path, &mut |_, _| Ok(()));
         assert_eq!(each, want, "each page");
+        let height = crate::median_page_height(path, crate::Format::Rar);
+        assert_eq!(height.map(drop), want, "its height");
         let blake2 = self::fixture("rar5-blake2.rar");
         let want = Err(format!(
             "{}: {}: not read",
@@ -1679,6 +1746,14 @@ impl Backend for ReplacedAfterListing {
         f: &mut Visitor<'_>,
     ) -> Result<(), String> {
         BACKENDS[0].visit(path, wanted, f)
+    }
+    fn visit_decoding(
+        &self,
+        path: &Path,
+        wanted: &dyn Fn(&str) -> bool,
+        f: &mut DecodingVisitor<'_>,
+    ) -> Result<(), String> {
+        BACKENDS[0].visit_decoding(path, wanted, f)
     }
 }
 

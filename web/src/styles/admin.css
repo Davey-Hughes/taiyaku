@@ -2156,59 +2156,121 @@
   color: var(--muted);
 }
 
-/* Scoped to the two top-level lists — one per direct `<section>` — rather
-   than to every `<dl>` under `.scan-report`. A descendant selector would
-   also match `UnreadableCauses`'s own nested `<dl>` of causes, inside a
-   `<dd>`, and give it the same `minmax(16rem, 1fr)` floor: at a phone's
-   width that nested grid is one column wider than its row has room for,
-   which becomes the `<dd>`'s automatic minimum width, and the list ends past
-   its row and past the page.
+/* The report's lists, one per direct `<section>`: as many columns as fit,
+   each as wide as the report's widest row with its label on one line beside
+   its number, `--report-column`, which `ScanReport.tsx` measures; a window
+   narrower than that gets one column, at its width. Scoped to the two
+   top-level lists and to nothing below them (O177), so no list drawn inside
+   a row takes the grid's floor.
 
-   `Config.browser.test.tsx`'s "keeps the scan report's list of causes
-   inside its row" holds this, on the list rather than on the document.
-
-   **This rule is not what keeps a report that names paths inside its
-   page**: the two rules under `.scan-report .paths` below are (O178). */
+   Unreadable and its causes keep the first column, in order, and `dense`
+   fills the column beside them with the rows after them, so the causes are
+   under Unreadable at any width and leave no hole beside them. */
 .scan-report > section > dl {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
-  gap: 0.25rem 1rem;
+  grid-template-columns: repeat(
+      auto-fit,
+      minmax(min(100%, var(--report-column, 16rem)), 1fr)
+    );
+  grid-auto-flow: row dense;
+  gap: 0.25rem 2rem;
   margin: 0;
 }
 
+/* Each row: its label, then its number at the right of its column in
+   tabular figures, so the numbers line up down each column; a label wraps
+   only where its column is narrower than it and its number. A row's list
+   takes a line of its own under its label, as no place beside it leaves the
+   number in its column and a path there would take the page's width (O178).
+   `align-content`: a row stretched to the height of the row beside it would
+   share the spare height between its lines, its list far below its label. */
 .scan-report .count,
 .scan-report .paths {
-  display: flex;
-  gap: 0.5rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-content: start;
+  align-items: baseline;
+  column-gap: 0.5rem;
 }
 
 .scan-report .count dt,
 .scan-report .paths dt {
+  justify-self: start;
   color: var(--muted);
 }
 
-/* O178: a row that holds a list lets the list drop under its label when the
-   two do not fit on one line. Without this the label and the list share one
-   line whatever the list holds, and a path — which does not break at a slash
-   — takes the width it needs out of the page.
+.scan-report .count > dd,
+.scan-report .paths > dd {
+  justify-self: end;
+  text-align: end;
+}
 
-   `:not([data-zero])` is "holds a list": a `.paths` row carries `data-zero`
-   when it has nothing to list, and such a row is a label and a `0`, which
-   stays beside its label as every `.count` row's does.
+.scan-report .paths > dd + dd {
+  grid-column: 1 / -1;
+  justify-self: stretch;
+  text-align: start;
+}
 
-   `align-content`, because a top-level row is stretched to the height of
-   the row beside it in the two-column grid above: left at its default, the
-   label's line and the list's would share the spare height, and the list
-   would start that far below the label it belongs to. */
-.scan-report .paths:not([data-zero]) {
-  flex-wrap: wrap;
-  align-content: flex-start;
+/* The directory's path in place of a number: the label keeps its width and
+   the path takes the rest, breaking where it must, from its own left edge. */
+.scan-report [data-field="root"] {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.scan-report [data-field="root"] > dd {
+  justify-self: stretch;
+  text-align: start;
+}
+
+.scan-report .unreadable,
+.scan-report .cause {
+  grid-column: 1;
+}
+
+/* Unreadable's causes, a small step in under it (O90). `.derived` as well:
+   the removal reports draw them outside any scan report, as rows of its list
+   too. */
+.scan-report .cause,
+.derived .cause {
+  padding-inline-start: 1rem;
+}
+
+/* The row under the pointer is lit from its label to its number, its list
+   with it, so which number is its label's reads across a wide column; lit
+   as a table's row is (`.config-table`). Only where a pointer hovers and no
+   screen is touched, as a volume tile's `i` (`library.css`): a tap, on a
+   phone or a touch laptop, leaves the pointer over a row and lights none. */
+@media (hover: hover) and (not (any-pointer: coarse)) {
+  .scan-report .count:hover,
+  .scan-report .paths:hover {
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    /* A quarter rem past the row on every side, so neither the label nor
+       the number sits on the tint's edge; a shadow, so nothing moves. No
+       further than the rows' gap (`.scan-report > section > dl`), so it
+       lies under none of the text of the rows above and below. */
+    box-shadow: 0 0 0 0.25rem var(--surface);
+  }
+}
+
+/* The copy `ScanReport.tsx` measures the columns by, out of the flow and
+   unseen: one column, as wide as its widest row. */
+.scan-report > section[data-measure] {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  visibility: hidden;
+}
+
+.scan-report > section[data-measure] > dl {
+  --report-column: 0px;
+  inline-size: max-content;
 }
 
 /* And a path longer than the line it is given breaks where it must. `.derived`
    as well as `.scan-report`, for the reason the `[data-zero]` rule below
    gives: `DeriveSection` is also drawn outside any scan report, in the two
-   removal reports, where these rows are not flex rows but a long path is as
+   removal reports, where these rows are not grid rows but a long path is as
    long. */
 .scan-report .paths li,
 .derived .paths li {
@@ -2224,8 +2286,7 @@
    to `.editions td.pages` and base.css's blanket table rule alone, and a
    third rule naming it would fail that test. */
 .scan-report .count dd,
-.scan-report .paths dd,
-.scan-report .unreadable-causes > dd {
+.scan-report .paths dd {
   margin: 0;
   color: var(--text);
   font-variant-numeric: tabular-nums;
@@ -2260,23 +2321,6 @@
 [data-field="root"] dd code {
   overflow-wrap: anywhere;
   font-family: ui-monospace, monospace;
-}
-
-/* O90: the unreadable row holds its causes as a list of its own, so it takes
-   the whole width rather than one column of the grid above. */
-.scan-report .unreadable-causes {
-  grid-column: 1 / -1;
-  display: flex;
-  gap: 0.5rem;
-}
-
-.scan-report .unreadable-causes > dt {
-  color: var(--muted);
-}
-
-.scan-report .unreadable-causes > dd {
-  margin: 0;
-  flex: 1;
 }
 
 /* Spec C4 §4's users screen. Tokens, as the settings-area comment above

@@ -199,8 +199,8 @@ const CHAPTER_MARKERS: [Marker; 9] = [
 /// The first digit run introduced by one of `markers`, with an optional
 /// decimal part, and **no fallback**.
 ///
-/// The scan `chapter_number` and `volume_number_marked` share, each with its
-/// own marker set, rather than carrying a second copy.
+/// The scan every marked reader in this module shares, each with its own
+/// marker set, rather than carrying a second copy.
 ///
 /// **A marker must start a word.** `c` and `v` are one character, so without
 /// this they match the tail of ordinary words: `Scan by ABC 2019` reads as
@@ -215,25 +215,42 @@ const CHAPTER_MARKERS: [Marker; 9] = [
 /// own words — "omnibus and half-volumes exist".
 fn marked_number(name: &str, markers: &[Marker]) -> Option<f64> {
     let chars: Vec<char> = name.chars().collect();
-    let mut at = 0;
-    while at < chars.len() {
-        if !chars[at].is_ascii_digit() {
-            at += 1;
-            continue;
-        }
-        let start = at;
+    marked_at(&chars, markers, 0).map(|(number, _)| number)
+}
+
+/// The number starting at `chars[start]`, if a digit is there, and the index
+/// just past it.
+fn number_at(chars: &[char], start: usize) -> Option<(f64, usize)> {
+    if !chars.get(start).is_some_and(char::is_ascii_digit) {
+        return None;
+    }
+    let mut at = start;
+    while at < chars.len() && chars[at].is_ascii_digit() {
+        at += 1;
+    }
+    // One decimal part, and only when a digit follows the point — so
+    // `c001.cbz` reads as 1 rather than tripping over the extension.
+    if chars.get(at) == Some(&'.') && chars.get(at + 1).is_some_and(char::is_ascii_digit) {
+        at += 1;
         while at < chars.len() && chars[at].is_ascii_digit() {
             at += 1;
         }
-        // One decimal part, and only when a digit follows the point — so
-        // `c001.cbz` reads as 1 rather than tripping over the extension.
-        if chars.get(at) == Some(&'.') && chars.get(at + 1).is_some_and(char::is_ascii_digit) {
+    }
+    let number: f64 = chars[start..at].iter().collect::<String>().parse().ok()?;
+    Some((number, at))
+}
+
+/// [`marked_number`]'s scan from `chars[from]`, answering also the index
+/// just past the number, where a range's `-` starts.
+fn marked_at(chars: &[char], markers: &[Marker], from: usize) -> Option<(f64, usize)> {
+    let mut at = from;
+    while at < chars.len() {
+        let Some((number, end)) = number_at(chars, at) else {
             at += 1;
-            while at < chars.len() && chars[at].is_ascii_digit() {
-                at += 1;
-            }
-        }
-        let number: Option<f64> = chars[start..at].iter().collect::<String>().parse().ok();
+            continue;
+        };
+        let start = at;
+        at = end;
         let before = chars[..start].iter().collect::<String>().to_lowercase();
         let before = before.strip_suffix([' ', '.']).unwrap_or(&before);
         // `strip_suffix` rather than `ends_with`, because the head it hands
@@ -255,7 +272,7 @@ fn marked_number(name: &str, markers: &[Marker]) -> Option<f64> {
                 counter.chars().all(|c| tail.next() == Some(c))
             })
         }) {
-            return number;
+            return Some((number, at));
         }
     }
     None
@@ -278,6 +295,111 @@ fn marked_number(name: &str, markers: &[Marker]) -> Option<f64> {
 /// which is what the rule layer's escape hatch is for — not by loosening this.
 pub fn volume_number_marked(name: &str) -> Option<f64> {
     marked_number(name, &VOLUME_MARKERS)
+}
+
+/// A range of volumes in a name, `v01-03`, as its first and last volume,
+/// **only where a marker says so**; the first is [`volume_number_marked`]'s.
+///
+/// The `-` touches both numbers and the last is larger, so names that look
+/// like a range keep their volume alone: `Series - v01 - 003` (a chapter),
+/// `v03-01`, and `v01 (2019-2020)` (years). ASCII letters may follow, a
+/// release's own suffix (`v12-13s`), and then the word must end.
+pub fn volume_range_marked(name: &str) -> Option<(f64, f64)> {
+    let chars: Vec<char> = name.chars().collect();
+    let (first, end) = marked_at(&chars, &VOLUME_MARKERS, 0)?;
+    if chars.get(end) != Some(&'-') {
+        return None;
+    }
+    let (last, mut at) = number_at(&chars, end + 1)?;
+    while chars.get(at).is_some_and(char::is_ascii_alphabetic) {
+        at += 1;
+    }
+    if chars.get(at).is_some_and(char::is_ascii_alphanumeric) {
+        return None;
+    }
+    (last > first).then_some((first, last))
+}
+
+/// Part markers. `pt.` is listed beside `pt` because `pt. 4` has two
+/// separators and [`marked_number`] strips one, as `ch.` is for chapters.
+const PART_MARKERS: [Marker; 3] = [
+    Marker {
+        before: "part",
+        after: None,
+    },
+    Marker {
+        before: "pt.",
+        after: None,
+    },
+    Marker {
+        before: "pt",
+        after: None,
+    },
+];
+
+/// The part of one volume a name marks: `part1`, `part 1`, `pt1`, `pt. 1`
+/// or `(1 of 3)`, right after the volume's number, with nothing but
+/// separators between, when the name has one.
+///
+/// A part is merged in order like a chapter, never kept as a copy of its
+/// volume, so a part this misses hides its pages behind another copy. The
+/// markers must start a word, as every [`marked_number`] marker does:
+/// `Rampart3` ends in `part` and `Concept2` in `pt`, and neither is a part.
+pub fn part_number(name: &str) -> Option<f64> {
+    let chars: Vec<char> = name.chars().collect();
+    let Some((_, end)) = marked_at(&chars, &VOLUME_MARKERS, 0) else {
+        return marked_at(&chars, &PART_MARKERS, 0)
+            .map(|(part, _)| part)
+            .or_else(|| part_of_parts(&chars, 0..chars.len()));
+    };
+    // A title can name a part of its own, before the volume (`JoJo's Bizarre
+    // Adventure Part 4 - v04`) or after it (`v01 - Ocarina of Time - Part
+    // 1`), and reading it would merge two releases of that volume as parts.
+    // A `第N巻`'s counter ends the volume's marker.
+    let end = end + usize::from(chars.get(end) == Some(&'巻'));
+    let from = (end..chars.len()).find(|&at| !SEPARATORS.contains(&chars[at]))?;
+    marked_at(&chars, &PART_MARKERS, from)
+        .filter(|&(_, after)| is_marked_part(&chars[from..after]))
+        .map(|(part, _)| part)
+        .or_else(|| part_of_parts(&chars, from..from + 1))
+}
+
+/// What a name joins its words with, which alone may stand between a
+/// volume's number and its part's marker.
+const SEPARATORS: [char; 5] = [' ', '-', '_', '.', ','];
+
+/// Whether `chars` is a part marker, one separator at most and a number,
+/// as [`marked_at`] reads one.
+fn is_marked_part(chars: &[char]) -> bool {
+    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
+    PART_MARKERS.iter().any(|marker| {
+        let marker: Vec<char> = marker.before.chars().collect();
+        lower.strip_prefix(marker.as_slice()).is_some_and(|rest| {
+            let rest = rest
+                .strip_prefix(&[' '])
+                .or_else(|| rest.strip_prefix(&['.']))
+                .unwrap_or(rest);
+            number_at(rest, 0).is_some()
+        })
+    })
+}
+
+/// The N of the first `(N of M)` opening at one of `opens`, when M is at
+/// least 2 and N at most M: `(1 of 1)` is a whole volume, and `(3 of 2)` no
+/// part.
+fn part_of_parts(chars: &[char], opens: std::ops::Range<usize>) -> Option<f64> {
+    opens
+        .filter(|&open| chars.get(open) == Some(&'('))
+        .find_map(|open| {
+            let (part, end) = number_at(chars, open + 1)?;
+            let of: String = chars.get(end..end + 4)?.iter().collect();
+            if !of.eq_ignore_ascii_case(" of ") {
+                return None;
+            }
+            let (count, close) = number_at(chars, end + 4)?;
+            let within = count >= 2.0 && part <= count;
+            (within && chars.get(close) == Some(&')')).then_some(part)
+        })
 }
 
 /// The chapter number in a name.

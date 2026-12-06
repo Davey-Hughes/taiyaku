@@ -2,16 +2,19 @@
  * Taking a directory out of one library, which another library keeps
  * (overlapping-libraries spec, decision 24).
  *
- * **It deletes nothing of the directory.** Its works, and everything anybody
- * recorded against them, stay with the libraries still holding it. What it
- * changes is who sees the directory and, where it is this library's last
- * directory, the library, which the server deletes with its grants. So the
- * confirm says those, from the rehearsal, as Move's does, and does not exist
- * until the rehearsal has answered: `RemoveRoot`'s rule.
+ * **It deletes no file and no work.** The libraries still holding the
+ * directory keep it and its works. What it changes is who sees the
+ * directory; where it is this library's last directory, the library, which
+ * the server deletes with its grants; and the copies and matches by content
+ * that the derive before its answer works out again from what each library
+ * reaches, which can retire an edition or drop what was set on one (copies
+ * spec §5). So the confirm says the first two from the rehearsal, as Move's
+ * does, the third in words true of any directory, and does not exist until
+ * the rehearsal has answered: `RemoveRoot`'s rule.
  *
  * **Laid out as every removal's confirm is**: what it does, then what it
- * keeps, then the confirm and Cancel on one line. It has no disclosure,
- * since an unlink derives nothing.
+ * keeps, then the confirm and Cancel on one line. It has no disclosure: its
+ * rehearsal derives nothing, and its answer carries no derive report.
  *
  * **A refusal is handed up, and the dialog goes with it.** What it quoted no
  * longer holds, or never did, and the server's sentence may send the person
@@ -166,9 +169,9 @@ export function UnlinkRoot({
             </p>
           )}
           <p className="kept">
-            {keepers} {keptBy.length === 1 ? 'keeps' : 'keep'} the directory,
-            its works and everything recorded against them; none of it is
-            deleted.
+            {keepers} {keptBy.length === 1 ? 'keeps' : 'keep'} the directory and
+            its works. Its copies and matches by content are worked out again,
+            which can retire an edition or drop what was set on one.
           </p>
         </>
       )}

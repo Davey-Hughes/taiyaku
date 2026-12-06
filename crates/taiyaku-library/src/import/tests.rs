@@ -1430,7 +1430,9 @@ fn a_slug_base_is_the_series_and_the_volume() {
     }
     let got: Vec<(&str, String)> = cases
         .iter()
-        .map(|&(series, volume, title, _)| (series, slug_base(Some(series), Some(volume), title)))
+        .map(|&(series, volume, title, _)| {
+            (series, slug_base(Some(series), Some(volume), None, title))
+        })
         .collect();
     let expected: Vec<(&str, String)> = cases
         .iter()
@@ -1441,6 +1443,42 @@ fn a_slug_base_is_the_series_and_the_volume() {
         "each slug: the series' slug token, `-v`, and the volume at two digits \
          at least through the same character rule"
     );
+}
+
+/// **A range's slug names both ends**, each as a volume is written, so
+/// `v01-03` never takes `v01`'s slug and a suffix. An end with no rendering
+/// falls back to the title, as a volume with none does.
+#[test]
+fn a_ranges_slug_base_is_the_series_and_both_ends() {
+    let cases = [
+        (
+            1.0,
+            3.0,
+            "Oshi no Ko - v01-03 (2020).cbz",
+            "oshinoko-v01-03",
+        ),
+        (10.5, 12.0, "Oshi no Ko - v10.5-12.cbz", "oshinoko-v10-5-12"),
+        (
+            1.0,
+            f64::INFINITY,
+            "Oshi no Ko - Omnibus.cbz",
+            "oshi-no-ko-omnibus",
+        ),
+    ];
+    let got: Vec<(&str, String)> = cases
+        .iter()
+        .map(|&(volume, end, title, _)| {
+            (
+                title,
+                slug_base(Some("Oshinoko"), Some(volume), Some(end), title),
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, String)> = cases
+        .iter()
+        .map(|&(_, _, title, slug)| (title, slug.to_string()))
+        .collect();
+    assert_eq!(got, expected);
 }
 
 /// **Without a usable series or volume, a book keeps the title rule.** A
@@ -1466,7 +1504,7 @@ fn a_book_without_a_usable_series_or_volume_keeps_the_title_rule() {
     ];
     let got: Vec<(&str, String)> = cases
         .iter()
-        .map(|&(series, volume, title, _)| (title, slug_base(series, volume, title)))
+        .map(|&(series, volume, title, _)| (title, slug_base(series, volume, None, title)))
         .collect();
     let expected: Vec<(&str, String)> = cases
         .iter()

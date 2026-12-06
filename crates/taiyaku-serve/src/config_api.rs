@@ -1060,7 +1060,7 @@ pub(crate) async fn save_rules(
                 "save again",
             )));
         };
-        lease.holding(|| {
+        let saved = lease.holding(|| {
             check_proposed_roots(&working, &proposed)?;
             let applied = preview::apply(&working, &proposed).map_err(NoAnswer::Unusable)?;
             Ok::<_, NoAnswer>(serde_json::json!({
@@ -1070,7 +1070,12 @@ pub(crate) async fn save_rules(
                 "complaints": applied.complaints,
                 "derive": derive_report_json(&applied.derive_report),
             }))
-        })
+        })?;
+        crate::registry::refresh_before_a_route_answers(&state, working);
+        // As [`crate::curation::deriving_holding`] does: a rule can change
+        // which copies a set shows or holds.
+        crate::fingerprint_pass::kick(&state);
+        Ok(saved)
     })
     .await;
 
@@ -1493,6 +1498,7 @@ fn unreadable_json(unreadable: &derive::Unreadable) -> serde_json::Value {
         uncounted,
         no_pages,
         vanished,
+        unmeasured,
     } = unreadable;
     serde_json::json!({
         "total": unreadable.total(),
@@ -1500,6 +1506,7 @@ fn unreadable_json(unreadable: &derive::Unreadable) -> serde_json::Value {
         "by_format": by_format,
         "uncounted": uncounted,
         "vanished": vanished,
+        "unmeasured": unmeasured,
         "no_pages": no_pages,
     })
 }
@@ -1540,6 +1547,8 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         uncarried_alignments,
         series_holding_no_work,
         merged,
+        spares,
+        copy_editions,
         unrecognised_kinds,
         raised,
         root_removed_mid_derive,
@@ -1547,11 +1556,16 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         found_again,
         joined,
         followed,
+        ranged,
         unwritten_alignments,
         moved_editions,
         unmoved_editions,
+        retired_editions,
+        unretired_editions,
+        dropped_page_flags,
+        dropped_alignments,
     } = report;
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "series": series,
         "works": works,
         "editions": editions,
@@ -1580,6 +1594,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         "uncarried_alignments": uncarried_alignments,
         "series_holding_no_work": series_holding_no_work,
         "merged": merged,
+        "spares": spares,
         "unrecognised_kinds": unrecognised_kinds,
         "raised": raised,
         "root_removed_mid_derive": root_removed_mid_derive,
@@ -1587,10 +1602,24 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         "found_again": found_again,
         "joined": joined,
         "followed": followed,
+        "ranged": ranged,
         "unwritten_alignments": unwritten_alignments,
         "moved_editions": moved_editions,
         "unmoved_editions": unmoved_editions,
-    })
+    });
+    // A second object, as `json!` recurses once per key and one call over
+    // every field passes the compiler's recursion limit.
+    let copies = serde_json::json!({
+        "copy_editions": copy_editions,
+        "retired_editions": retired_editions,
+        "unretired_editions": unretired_editions,
+        "dropped_page_flags": dropped_page_flags,
+        "dropped_alignments": dropped_alignments,
+    });
+    if let (Some(all), serde_json::Value::Object(more)) = (json.as_object_mut(), copies) {
+        all.extend(more);
+    }
+    json
 }
 
 /// What one root's finished scan produced — [`crate::scan_jobs::run`]'s
@@ -2095,13 +2124,24 @@ pub(crate) async fn delete_root(
                 "remove the directory",
             )));
         };
-        lease.holding(|| {
+        let removed = lease.holding(|| {
             if dry_run {
                 scan::removal_cost(&working, id).map_err(AdminAnswer::Failed)
             } else {
                 scan::remove_root(&working, id).map_err(AdminAnswer::Failed)
             }
-        })
+        });
+        // Whatever the removal answers: one that commits and then fails its
+        // reconcile derive has still taken the directory's works away.
+        if !dry_run {
+            crate::registry::refresh_before_a_route_answers(&state, working);
+            // As [`crate::curation::deriving_holding`] does: a directory gone
+            // changes which copies a set shows or holds.
+            if removed.is_ok() {
+                crate::fingerprint_pass::kick(&state);
+            }
+        }
+        removed
     })
     .await;
 

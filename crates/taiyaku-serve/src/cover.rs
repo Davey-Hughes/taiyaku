@@ -27,7 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use taiyaku_read::MAX_DECODE_ALLOC;
+use taiyaku_read::{MAX_DECODE_ALLOC, exif_orientation};
 
 /// The long edge of a generated cover, in pixels.
 ///
@@ -603,61 +603,6 @@ pub fn thumbnail_at(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
         orientation,
         "cover",
     )
-}
-
-/// How a viewer draws `page`, by its EXIF orientation: `None` where that
-/// cannot be told without guessing, which a generator draws as stored.
-///
-/// Only a JPEG's EXIF is read. An encode writes no EXIF, so a page a viewer
-/// turns or flips, handed back at a size it fits and resized at a smaller one,
-/// would be drawn turned at one size and not at the other; turned by its
-/// orientation at every size, it is drawn the same way at each.
-fn exif_orientation(page: &[u8]) -> Option<image::metadata::Orientation> {
-    // Two EXIF segments in the headers are `None`, whatever each says: `image`
-    // reads the last and Chromium the first, so a viewer may follow either.
-    // Headers the decoder refuses are `None`; an orientation `image` cannot
-    // parse reads as 1.
-    if !page.starts_with(b"\xff\xd8\xff") || header_exif_segments(page)? > 1 {
-        return None;
-    }
-    image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(page))
-        .and_then(|mut decoder| image::ImageDecoder::orientation(&mut decoder))
-        .ok()
-}
-
-/// How many EXIF segments a JPEG's headers hold, walked marker by marker from
-/// its SOI to its first scan, where a decoder stops reading them: one in
-/// another segment's bytes, or in an image appended after the EOI, is not a
-/// header a viewer turns by. `None` where the markers cannot be walked.
-fn header_exif_segments(jpeg: &[u8]) -> Option<usize> {
-    let (mut at, mut count) = (2, 0);
-    loop {
-        // A decoder skips stray bytes on its way to the next marker, and reads
-        // the segments after them; so does the walk.
-        while *jpeg.get(at)? != 0xff {
-            at += 1;
-        }
-        let marker = *jpeg.get(at + 1)?;
-        match marker {
-            0xff => at += 1,
-            0xda | 0xd9 => return Some(count),
-            // 0x00 after 0xFF is a stuffed byte, no marker, and the rest have
-            // no length.
-            0x00 | 0x01 | 0xd0..=0xd7 => at += 2,
-            _ => {
-                let length =
-                    usize::from(u16::from_be_bytes([*jpeg.get(at + 2)?, *jpeg.get(at + 3)?]));
-                if length < 2 {
-                    return None;
-                }
-                let body = jpeg.get(at + 4..at + 2 + length)?;
-                if marker == 0xe1 && body.starts_with(b"Exif\0\0") {
-                    count += 1;
-                }
-                at += 2 + length;
-            }
-        }
-    }
 }
 
 /// Whether `page`, whose orientation `exif_orientation` read, is drawn as

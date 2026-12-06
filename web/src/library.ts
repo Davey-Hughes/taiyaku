@@ -41,12 +41,75 @@ export interface EditionCard {
    * `work()` alone, and absent everywhere else.
    */
   matched?: ContentMatch | null
+  /**
+   * The copies of this edition's volume: the shown copy's files, then its
+   * spares in pick order. Sent to an administrator by `work()` alone, and
+   * only on an edition holding a spare.
+   */
+  copies?: CopyCard[]
+  /**
+   * Where this edition is one of a set's copies each shown as an edition of
+   * its own: the set. Sent to an administrator by `work()` alone.
+   */
+  set?: CopySet
+  /**
+   * Where an admin's pick orders this edition's copies: the digest of the
+   * first file of the copy the automatic pick would show without it. Sent to
+   * an administrator by `work()` alone, and only beside a pick.
+   */
+  automatic?: string
+}
+
+/** A set of copies each shown as an edition of its own, as one of its editions names it. */
+export interface CopySet {
+  /** The key the set's best copy keeps. */
+  key: string
+  /** The digest of the file this edition shows, which a pick of its copy names. */
+  sha256: string
+  /** Whether an admin's pick names this edition's copy. */
+  picked: boolean
+  /** Its first file's path. */
+  path: string
+  /** The page height the pick reads for its copy; `null` where none is measured. */
+  height: number | null
+  /** `content` where a pair joined it to the work, else `name`, as a shown file's. */
+  how: 'name' | 'content'
+  /** The pair that joined it, where that pair names one of its files. */
+  pair: ContentMatch | null
 }
 
 /** A pair of files matched by content: its id, which Split names, and its V. */
 export interface ContentMatch {
   id: number
   score: number
+}
+
+/** The step of the pick that put an edition's shown copy ahead of the next. */
+export type ShownBy = 'pick' | 'height' | 'pages' | 'name'
+
+/** One file of an edition's copies, the shown copy's or a spare. */
+export interface CopyCard {
+  sha256: string
+  path: string
+  pages: number
+  /** Its page height; `null` where none is measured or no page header read. */
+  height: number | null
+  /** A file of the copy the edition shows, rather than a spare. */
+  shown: boolean
+  /** On a shown file alone: the step that showed it, `null` until a derive writes one. */
+  shown_by?: ShownBy | null
+  /**
+   * A spare: its name, the shown copy's bytes, or a stored pair. A shown
+   * file: `content` where a pair joined its edition to the work, else `name`.
+   */
+  how: 'name' | 'bytes' | 'content'
+  /**
+   * The pair that scored this file, and its V; `null` where no pair names
+   * it, including a file a linked set brought whose pair names another.
+   */
+  pair: ContentMatch | null
+  /** Whether an administrator's pick names this file's bytes. */
+  picked: boolean
 }
 
 /**
@@ -62,6 +125,8 @@ export interface KeptApart {
   split: number
   series: string
   volume: number | null
+  /** That work's range end, so a range is named by both its ends. */
+  volume_end?: number | null
   slug: string
 }
 
@@ -79,6 +144,8 @@ export interface WorkCard {
   slug: string
   title: string
   volume: number | null
+  /** A range's last volume (`v01–03` ends at 3), `null` for a single volume. */
+  volume_end?: number | null
   aligned: boolean
   pages: number
   editions: EditionCard[]

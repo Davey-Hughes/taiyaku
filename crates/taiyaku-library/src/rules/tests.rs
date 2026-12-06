@@ -2127,3 +2127,50 @@ fn the_last_directory_reading_rule_is_the_one_restored() {
     assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Fan TL"));
     assert_eq!(resolved.provenance[&Field::Series], 2);
 }
+
+/// A ranged name, `v01-03`, through the built-in rule: the range's first
+/// volume is the volume, and its last is `through`. Rule 4 sets only the
+/// series, so it leaves the range standing.
+#[test]
+fn the_builtin_volume_rule_reads_a_range() {
+    let engine = engine_of(&defaults());
+    let resolved = engine.resolve(&root(), "Oshinoko/Oshinoko v01-03.cbz");
+    assert_eq!(resolved.volume, Some(1.0));
+    assert_eq!(resolved.through(), Some(3.0));
+    assert_eq!(resolved.provenance[&Field::Volume], 2);
+}
+
+/// A later rule that captures a volume decides it alone: a range the
+/// built-in rule read belongs to the volume that rule set.
+#[test]
+fn a_later_rule_setting_the_volume_clears_the_range() {
+    let engine = engine_of(&[
+        rule(1, "builtin-volume", "", "name"),
+        rule(2, "regex", r"-(?<volume>\d+)", "name"),
+    ]);
+    let resolved = engine.resolve(&root(), "Oshinoko/Oshinoko v01-03.cbz");
+    assert_eq!(resolved.volume, Some(3.0));
+    assert_eq!(resolved.provenance[&Field::Volume], 2);
+    assert_eq!(resolved.through(), None);
+}
+
+/// A later built-in rule whose volume is refused, a number too long to be
+/// finite, sets no volume and so no range: the volume and the range an
+/// earlier rule read stand together.
+#[test]
+fn a_later_refused_volume_leaves_the_earlier_range() {
+    let engine = engine_of(&[
+        rule(1, "builtin-volume", "", "parent"),
+        rule(2, "builtin-volume", "", "name"),
+    ]);
+    let endless = "9".repeat(400);
+    let resolved = engine.resolve(&root(), &format!("Oshinoko v01-03/Oshinoko v{endless}.cbz"));
+    assert_eq!(
+        (
+            resolved.volume,
+            resolved.through(),
+            resolved.provenance.get(&Field::Volume)
+        ),
+        (Some(1.0), Some(3.0), Some(&1))
+    );
+}

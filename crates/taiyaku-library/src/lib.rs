@@ -14,6 +14,7 @@ pub mod book_pins;
 pub mod browse;
 pub mod characters;
 pub mod comicinfo;
+pub mod copies;
 pub mod credential;
 pub mod derive;
 pub mod dictionary;

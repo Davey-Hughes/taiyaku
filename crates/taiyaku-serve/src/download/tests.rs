@@ -2230,3 +2230,61 @@ mod rar_members {
         }
     }
 }
+
+/// Spec Checks 2 on the downloads, over
+/// [`crate::test_support::router_over_an_edition_with_a_spare`]: each sends
+/// the shown copy's file whole, and nothing of the spare.
+mod spares {
+    use crate::test_support::{self, EditionWithASpare};
+    use axum::http::{StatusCode, header};
+
+    /// Asserts that `uri` sends the shown copy's file byte for byte under its
+    /// exact length, named without the spare.
+    async fn sends_the_shown_copy(spared: &EditionWithASpare, uri: &str) {
+        let sent = spared.get(uri).await;
+        assert_eq!(
+            sent.status(),
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(sent.body())
+        );
+        let shown = std::fs::read(&spared.shown).expect("reads the shown copy");
+        assert_eq!(
+            sent.headers()[header::CONTENT_LENGTH].to_str().unwrap(),
+            shown.len().to_string(),
+            "{uri}"
+        );
+        assert!(*sent.body() == shown, "{uri}: the shown copy byte for byte");
+        let disposition = sent.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap();
+        assert!(!spared.names_the_spare(disposition), "{uri}: {disposition}");
+    }
+
+    #[tokio::test]
+    async fn the_editions_download_is_the_shown_copy() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        for prefix in ["/api", "/opds/v1.2"] {
+            let uri = format!("{prefix}/works/{}/raw/download", spared.slug);
+            sends_the_shown_copy(&spared, &uri).await;
+        }
+    }
+
+    /// Member 0 is the shown copy, and there is no member 1.
+    #[tokio::test]
+    async fn the_editions_one_member_is_the_shown_copy() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let member =
+            |ordinal: u8| format!("/api/works/{}/raw/members/{ordinal}/download", spared.slug);
+        sends_the_shown_copy(&spared, &member(0)).await;
+        let past = spared.get(&member(1)).await;
+        assert_eq!(past.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            String::from_utf8_lossy(past.body()),
+            format!(
+                "`raw` of `{}` has 1 members; there is no member 1",
+                spared.slug
+            )
+        );
+    }
+}

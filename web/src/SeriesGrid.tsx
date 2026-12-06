@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef } from 'react'
+import { useId, useRef } from 'react'
 import { Link } from 'react-router'
 import { coverSizeOf, keepsApart, useBrowsePrefs } from './browseModule'
 import { Cover } from './Cover'
@@ -9,8 +9,7 @@ import {
   type WorkCard,
 } from './library'
 import { useReseat } from './reseat'
-import { type PanelState, useVolumePanel } from './volumePanel'
-import { followTile, tileFocusTarget } from './volumeTile'
+import type { PanelState } from './volumePanel'
 import { SeveralEditions, VolumeTile } from './VolumeTile'
 
 /** "42 volumes", "1 volume": a series' `works`, as its tile says it. */
@@ -36,6 +35,7 @@ function editionCount(w: WorkCard): string {
 export function SeriesGrid({
   tiles,
   library,
+  state,
 }: {
   /** In the order drawn, in one list or, kept apart, in two. */
   tiles: readonly Tile[]
@@ -45,37 +45,25 @@ export function SeriesGrid({
    * to count what the tile counted (spec §3.6).
    */
   library?: number
+  /**
+   * The books' panel state, `useGridPanel`'s for these tiles: its caller's,
+   * as Library draws this grid anew at a search and a load.
+   */
+  state: PanelState
 }) {
   const prefs = useBrowsePrefs()
-  const { panel, alwaysShowAligned } = prefs
+  const { alwaysShowAligned } = prefs
   const { grid } = firstScreenCovers(
     coverSizeOf(prefs),
     window.innerWidth,
     window.innerHeight,
   )
-  // The same array until `tiles` changes: the panel reads a new one as a
-  // new answer (`PanelScreen.works`).
-  const books = useMemo(
-    () => tiles.flatMap((t) => (t.kind === 'book' ? [t.work] : [])),
-    [tiles],
-  )
   const apart = keepsApart(prefs)
-  // Laid again when the arrangement changes as well as the tiles: Together
-  // and Apart draw other lists, so the open book's tile and panel are drawn
-  // anew, unlaid.
-  const laidFor = useMemo(() => [tiles, apart], [tiles, apart])
-  const volumePanel = useVolumePanel({
-    mode: panel,
-    works: books,
-    follow: followTile,
-    laidFor,
-    backTo: (tile) => tileFocusTarget(panel, tile),
-  })
   const id = useId()
   const drawn = {
     firstScreen: grid,
     library,
-    state: volumePanel,
+    state,
     alwaysShowAligned,
   }
   if (!apart) return <TileList tiles={tiles} from={0} {...drawn} />

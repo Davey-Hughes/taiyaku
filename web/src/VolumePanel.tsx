@@ -1,25 +1,35 @@
 /**
  * A volume's `i` panel as drawn (O283), from `volumePanel.ts`'s state: the
- * Title form and its stamp section, the alignment detail and an
- * administrator's content match marks.
+ * Title form and its stamp section, the alignment detail, and an
+ * administrator's content match marks and copies.
  */
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { copyThumb } from './copies'
+import { count } from './count'
 import { useGate } from './gate'
 import { HeldButton } from './HeldButton'
 import type {
   AlignmentCard,
   ContentMatch,
+  CopyCard,
+  CopySet,
   EditionCard,
   KeptApart,
+  ShownBy,
   WorkCard,
 } from './library'
 import { splitMatch, undoSplit } from './matches'
 import { MetadataEditor } from './MetadataEditor'
 import { type PatchResult, patchWork, type WorkEdit } from './metadata'
-import { sentenceOf } from './message'
 import { invalidateLibraryViews } from './pageReads'
+import { PathWithBreaks } from './PathWithBreaks'
 import { Refusal } from './Refusal'
-import type { Landing, PanelState } from './volumePanel'
+import {
+  AUTOMATIC,
+  copyGroupOf,
+  type Landing,
+  type PanelState,
+} from './volumePanel'
 
 /**
  * `patchWork`, then every Library view address marked stale: the screen's
@@ -103,16 +113,31 @@ function AlignmentPanel({
   )
 }
 
-/** A volume number as the series screens write it: `v05`, `v05.5`. */
-function volumeTag(volume: number): string {
-  const text = String(volume)
-  const dot = text.indexOf('.')
-  const whole = dot < 0 ? text : text.slice(0, dot)
-  return `v${whole.padStart(2, '0')}${dot < 0 ? '' : text.slice(dot)}`
+/**
+ * A volume number as the series screens write it: `v05`, `v05.5`, and a
+ * range by both its ends, `v01–03`.
+ */
+function volumeTag(volume: number, through?: number | null): string {
+  const tag = (n: number) => {
+    const text = String(n)
+    const dot = text.indexOf('.')
+    const whole = dot < 0 ? text : text.slice(0, dot)
+    return `${whole.padStart(2, '0')}${dot < 0 ? '' : text.slice(dot)}`
+  }
+  return `v${tag(volume)}${through == null ? '' : `–${tag(through)}`}`
 }
 
-/** A marked edition: one whose own file a pair joined to this work. */
-type Marked = EditionCard & { matched: ContentMatch }
+/** An edition the panel marks: one linked by content, and the pair whose Split it offers. */
+interface Marked {
+  edition: EditionCard
+  mark: ContentMatch
+}
+
+/** An edition whose copies the panel lists: one holding a spare. */
+type WithCopies = EditionCard & { copies: CopyCard[] }
+
+/** An edition of a set whose copies are each an edition of their own. */
+type InSet = EditionCard & { set: CopySet }
 
 /** One Split as the panel draws it: its pairs, and each volume it keeps this one apart from, once. */
 interface KeptSplit {
@@ -138,7 +163,9 @@ function bySplit(kept: KeptApart[]): KeptSplit[] {
     if (!one.slugs.includes(k.slug)) {
       one.slugs.push(k.slug)
       one.from.push(
-        k.volume === null ? k.series : `${k.series} ${volumeTag(k.volume)}`,
+        k.volume === null
+          ? k.series
+          : `${k.series} ${volumeTag(k.volume, k.volume_end)}`,
       )
     }
   }
@@ -151,39 +178,308 @@ function listed(names: string[]): string {
   return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
 }
 
+/** Why the shown copy is shown: the step of the pick that put it ahead (copies spec §3). */
+const SHOWN_WORDS: Record<ShownBy, string> = {
+  pick: 'Shown: picked by hand',
+  height: 'Shown: tallest pages',
+  pages: 'Shown: most pages',
+  name: 'Shown: first by name',
+}
+
+/** A page height as a copy's facts give it. */
+function heightOf(height: number | null): string {
+  return height === null ? 'height unknown' : `${height} px`
+}
+
 /**
- * A volume's content matches, an administrator's (spec §6): each edition
- * joined by content with its score and Split, and each Split that kept the
- * volume apart with one Undo. Split asks first, since it moves an edition off
- * the volume at once; Undo only lets the derive join every pair of that Split
- * again. Each press derives the whole store, so `onAnswer` reads the views
- * drawn and the volume again. One press out at a time, held by a ref too: the
- * hold is drawn only after a render, and two presses inside one would send
- * twice.
+ * A copy's pages, its page height, and whether it is shown and why, in one
+ * line. A shown copy with no step is one no derive has given a reason yet.
+ */
+function factsOf(c: CopyCard): string {
+  const shown = !c.shown
+    ? 'Spare'
+    : c.shown_by == null
+      ? 'Shown'
+      : SHOWN_WORDS[c.shown_by]
+  return `${count(c.pages, 'page', 'pages')} · ${heightOf(c.height)} · ${shown}`
+}
+
+/**
+ * How a copy came to its edition. One by content that no pair of its own
+ * scored came in with the set another file's pair linked, so it carries no
+ * score: the pair is not its own.
+ */
+function foundBy(c: Pick<CopyCard, 'how' | 'pair'>): string {
+  if (c.how === 'name') return 'Found by its name'
+  if (c.how === 'bytes') return 'Same bytes as the shown copy'
+  return c.pair === null
+    ? 'Came in with its set'
+    : `Matched by content · ${c.pair.score.toFixed(2)}`
+}
+
+/** Archive extensions a copy's name drops, as a folder's `v01.5` is no extension. */
+const ARCHIVE = /\.(cbz|cbr|cb7|zip|rar|7z|epub|pdf)$/i
+
+/**
+ * Copy `path` named by as few of its last segments as tell it from every one
+ * of `others`, without its archive's extension: `Oshinoko v01b`, or
+ * `Gotoubun (2)/Gotoubun v01` beside another directory's `Gotoubun v01`.
+ */
+function shortName(path: string, others: string[]): string {
+  const segments = path.split('/')
+  for (let n = 1; n <= segments.length; n++) {
+    const tail = segments.slice(-n).join('/')
+    const clash = others.some(
+      (other) =>
+        other !== path && (other === tail || other.endsWith(`/${tail}`)),
+    )
+    if (!clash) return tail.replace(ARCHIVE, '')
+  }
+  return path
+}
+
+/** One row of a group of copies to choose from. */
+interface ChoiceRow {
+  /** The row's file: what it is keyed and named by. */
+  path: string
+  /** Its bytes, which a pick names and the thumbnail is read by. */
+  sha256: string
+  facts: ReactNode
+  how: string
+  /** A file of the copy shown under the key the pick decides. */
+  shown: boolean
+  /**
+   * The edition a pick of it is sent with, and whether a pick names it now.
+   * Absent on a row whose bytes an earlier row offers: a pick names bytes,
+   * not a path, so it would be the same choice twice.
+   */
+  choice?: { key: string; picked: boolean }
+}
+
+/**
+ * One set of copies as a radio group, only one copy being shown: Automatic,
+ * naming the copy it picks (`automatic`, a digest), then each copy's row.
+ * The radio checked is the latest choice not yet stored (`chosen`), else the
+ * stored state. A choice is applied at once by `onChoose`, which the panel's
+ * state sends one at a time, the latest after (`PanelState.chooseCopy`).
+ * Nothing is disabled, so focus stays on the radio the person is on.
+ */
+function CopyChoices({
+  legend,
+  rows,
+  automatic,
+  stored,
+  chosen,
+  onChoose,
+  group,
+}: {
+  /** Tells this group's radios from every other group's in the panel. */
+  group: string
+  legend: ReactNode
+  rows: ChoiceRow[]
+  automatic: string | undefined
+  stored: string
+  chosen: string | undefined
+  onChoose: (choice: string) => void
+}) {
+  const id = useId()
+  const offered = rows.filter(
+    (row): row is ChoiceRow & { choice: { key: string; picked: boolean } } =>
+      row.choice !== undefined,
+  )
+  const shown =
+    chosen === AUTOMATIC || offered.some((row) => row.sha256 === chosen)
+      ? (chosen as string)
+      : stored
+  const paths = offered.map((row) => row.path)
+  const now = offered.find((row) => row.sha256 === automatic)
+  return (
+    <fieldset className="copies" aria-busy={chosen !== undefined}>
+      <legend>{legend}</legend>
+      <p className="copy-automatic">
+        <label>
+          <input
+            type="radio"
+            name={id}
+            value={AUTOMATIC}
+            data-choice={`${group}:${AUTOMATIC}`}
+            checked={shown === AUTOMATIC}
+            onChange={() => {
+              onChoose(AUTOMATIC)
+            }}
+          />
+          Automatic
+          {now !== undefined && ` (picks ${shortName(now.path, paths)})`}
+        </label>
+      </p>
+      <ol>
+        {rows.map((row, i) => {
+          const at = `${id}-${i}`
+          const body = (
+            <>
+              <img
+                className="copy-thumb"
+                src={copyThumb(row.sha256)}
+                alt=""
+                loading="lazy"
+              />
+              <span className="copy-text">
+                <span className="copy-path" id={`${at}-path`}>
+                  <PathWithBreaks path={row.path} />
+                </span>
+                <span className="copy-facts" id={`${at}-facts`}>
+                  {row.facts}
+                </span>
+                <span className="copy-how" id={`${at}-how`}>
+                  {row.how}
+                </span>
+              </span>
+            </>
+          )
+          return (
+            <li
+              key={row.path}
+              className="copy"
+              data-shown={row.shown ? '' : undefined}
+            >
+              {row.choice === undefined ? (
+                <>
+                  <span className="copy-radio" />
+                  <span className="copy-body">{body}</span>
+                </>
+              ) : (
+                <>
+                  <input
+                    type="radio"
+                    className="copy-radio"
+                    id={at}
+                    name={id}
+                    value={row.sha256}
+                    data-choice={`${group}:${row.sha256}`}
+                    checked={shown === row.sha256}
+                    aria-labelledby={`${at}-path`}
+                    aria-describedby={`${at}-facts ${at}-how`}
+                    onChange={() => {
+                      onChoose(row.sha256)
+                    }}
+                  />
+                  <label className="copy-body" htmlFor={at}>
+                    {body}
+                  </label>
+                </>
+              )}
+            </li>
+          )
+        })}
+      </ol>
+    </fieldset>
+  )
+}
+
+/**
+ * The pair whose Split an edition's mark offers: the one that joined it, else
+ * that of its first copy by content a pair scored, as the edition holds that
+ * link too. A link belongs to the whole set (copies spec §4), and any of its
+ * pairs split takes the set off the work, so each linked edition offers one
+ * Split, on its mark, and no copy's row offers another.
+ */
+function markOf(e: EditionCard): ContentMatch | undefined {
+  if (e.matched != null) return e.matched
+  return (
+    e.copies?.find((c) => c.how === 'content' && c.pair !== null)?.pair ??
+    undefined
+  )
+}
+
+/**
+ * What a Split of edition `e` asks, among `editions`: what its confirm and
+ * group name, and the question. It names everything that leaves: every other
+ * edition of its set where its copies are each an edition, or how many files
+ * the edition holds where it has spares. `noun` is what the question calls
+ * the work: a book in no series, else a volume.
+ */
+function splitWords(
+  e: EditionCard,
+  editions: EditionCard[],
+  noun: string,
+): { names: string; question: string } {
+  const set = e.set
+  const others =
+    set === undefined
+      ? []
+      : editions
+          .filter((o) => o.key !== e.key && o.set?.key === set.key)
+          .map((o) => o.key)
+  if (others.length > 0) {
+    const go =
+      others.length === 1 ? 'goes with it, as a copy' : 'go with it, as copies'
+    return {
+      names: listed([e.key, ...others]),
+      question: `Split ${e.key} off this ${noun}? ${listed(others)} ${go} of the same ${noun}: their files go back to where their names put them, unless they match another book or volume.`,
+    }
+  }
+  const files = e.copies?.length ?? 0
+  if (files > 1) {
+    return {
+      names: e.key,
+      question: `Split ${e.key} off this ${noun}? Its ${files} files go back to where their names put them, unless they match another book or volume.`,
+    }
+  }
+  return {
+    names: e.key,
+    question: `Split ${e.key} off this ${noun}? Its file goes back to where its own name puts it, unless it matches another book or volume.`,
+  }
+}
+
+/**
+ * Each set whose copies are each an edition of their own, as the key its
+ * best keeps and its editions, that one first, then the rest as listed.
+ */
+function setsOf(editions: EditionCard[]): { key: string; editions: InSet[] }[] {
+  const sets: { key: string; editions: InSet[] }[] = []
+  for (const e of editions) {
+    if (e.set === undefined) continue
+    const key = e.set.key
+    let one = sets.find((s) => s.key === key)
+    if (one === undefined) {
+      one = { key, editions: [] }
+      sets.push(one)
+    }
+    if (e.key === key) one.editions.unshift(e as InSet)
+    else one.editions.push(e as InSet)
+  }
+  return sets.filter((s) => s.editions.length > 1)
+}
+
+/**
+ * A volume's content matches and copies, an administrator's (spec §6, copies
+ * spec §8): each linked edition's score and its one Split, one Undo per Split
+ * that kept the volume apart, and the choice of shown copy, one radio group
+ * for each edition's copies and one for each set of copy editions. Each press
+ * derives the whole store, so `onAnswer` reads the views drawn and the
+ * volume again. One press out at a time, held by a ref too: the hold is
+ * drawn only after a render, and two presses inside one would send twice.
  */
 function MatchMarks({
   slug,
   editions,
   kept,
   book,
-  onAnswer,
-  focusPanel,
+  state,
 }: {
   slug: string
   editions: EditionCard[]
   kept: KeptApart[]
   /** Whether the work is in no series, so the question calls it a book. */
   book: boolean
-  onAnswer: (to: Landing) => Promise<void>
-  focusPanel: () => void
+  state: PanelState
 }) {
   /** The key of the edition whose Split is asking to be confirmed. */
   const [asking, setAsking] = useState<string | undefined>()
-  /** The press out: `split:<key>` or `undo:<pair>`. */
-  const [out, setOut] = useState<string | undefined>()
-  const sending = useRef(false)
+  /** The press out: `split:<key>`, `undo:<split>`, `pick:<sha256>` or `unpick:<sha256>`. */
+  const out = state.out[slug]
   /** Why the last press was refused. */
-  const [failure, setFailure] = useState<string | undefined>()
+  const failure = state.refused[slug]
   const root = useRef<HTMLDivElement>(null)
   /** Set as Cancel closes a question: that edition's Split… takes focus back. */
   const backTo = useRef<string | undefined>(undefined)
@@ -196,127 +492,204 @@ function MatchMarks({
     )
     ;[...(splits ?? [])].find((b) => b.dataset.key === key)?.focus()
   }, [asking])
-  const marked = editions.filter((e): e is Marked => e.matched != null)
-  if (marked.length === 0 && kept.length === 0) return null
+  const marked = editions.flatMap((edition): Marked[] => {
+    const mark = markOf(edition)
+    return mark === undefined ? [] : [{ edition, mark }]
+  })
+  const withCopies = editions.filter(
+    (e): e is WithCopies => e.copies !== undefined && e.copies.length > 0,
+  )
+  const sets = setsOf(editions)
+  if (
+    marked.length === 0 &&
+    kept.length === 0 &&
+    withCopies.length === 0 &&
+    sets.length === 0
+  )
+    return null
   const noun = book ? 'book' : 'volume'
 
+  /** Sends `press` as the volume's one press out, unless one is. */
   const send = (what: string, press: () => Promise<Landing>) => {
-    if (sending.current) return
-    sending.current = true
-    setOut(what)
-    setFailure(undefined)
-    press()
-      .then(
-        (to) => {
-          // The question goes as the Split answers, and with it the button
-          // that had focus, which the panel holds until the read lands.
-          const question = root.current?.querySelector('.split-confirm')
-          if (question?.contains(document.activeElement)) focusPanel()
-          setAsking(undefined)
-          return onAnswer(to)
-        },
-        (err: unknown) => {
-          setFailure(sentenceOf(err))
-        },
-      )
-      .finally(() => {
-        sending.current = false
-        setOut(undefined)
-      })
+    state.press(slug, what, press, () => {
+      // The question goes as the Split answers, and with it the button that
+      // had focus, which the panel holds until the read lands.
+      const question = root.current?.querySelector('.split-confirm')
+      if (question?.contains(document.activeElement)) state.focusPanel()
+      setAsking(undefined)
+    })
   }
 
   return (
     <div className="match-marks" ref={root}>
-      <ul>
-        {marked.map((e) => (
-          <li key={e.key}>
-            <div className="mark">
-              <p>
-                <span className="pair">{e.key}</span> matched by content ·{' '}
-                {e.matched.score.toFixed(2)}
-              </p>
-              <HeldButton
-                type="button"
-                name="split"
-                data-key={e.key}
-                data-pair={e.matched.id}
-                held={out !== undefined || asking === e.key}
-                onClick={() => {
-                  setFailure(undefined)
-                  setAsking(e.key)
-                }}
-              >
-                Split…
-              </HeldButton>
-            </div>
-            {asking === e.key && (
-              <div
-                className="split-confirm"
-                role="group"
-                aria-label={`Split ${e.key} off this ${noun}`}
-              >
-                <p>
-                  Split {e.key} off this {noun}? Its file goes back to where its
-                  own name puts it, unless it matches another book or volume.
-                </p>
-                <div className="split-actions">
+      {(marked.length > 0 || kept.length > 0) && (
+        <ul>
+          {marked.map(({ edition: e, mark }) => {
+            // Split asks first, as it moves an edition, and every copy of
+            // its set, off the volume at once; Undo only lets the derive
+            // join that Split's pairs again.
+            const words = splitWords(e, editions, noun)
+            return (
+              <li key={e.key}>
+                <div className="mark">
+                  <p>
+                    <span className="pair">{e.key}</span> matched by content ·{' '}
+                    {mark.score.toFixed(2)}
+                  </p>
                   <HeldButton
                     type="button"
-                    className="confirm"
-                    name="confirm-split"
-                    held={out !== undefined}
+                    name="split"
+                    data-key={e.key}
+                    data-pair={mark.id}
+                    held={out !== undefined || asking === e.key}
                     onClick={() => {
-                      send(`split:${e.key}`, () =>
-                        splitMatch(e.matched.id, slug, e.key).then(
-                          (answer): Landing => ({
-                            name: 'undo-split',
-                            pairs: answer.split,
-                          }),
-                        ),
-                      )
+                      state.forgetRefusal(slug)
+                      setAsking(e.key)
                     }}
                   >
-                    {out === `split:${e.key}` ? 'Splitting…' : `Split ${e.key}`}
-                  </HeldButton>
-                  <HeldButton
-                    type="button"
-                    name="cancel-split"
-                    held={out !== undefined}
-                    onClick={() => {
-                      backTo.current = e.key
-                      setAsking(undefined)
-                    }}
-                  >
-                    Cancel
+                    Split…
                   </HeldButton>
                 </div>
+                {asking === e.key && (
+                  <div
+                    className="split-confirm"
+                    role="group"
+                    aria-label={`Split ${words.names} off this ${noun}`}
+                  >
+                    <p>{words.question}</p>
+                    <div className="split-actions">
+                      <HeldButton
+                        type="button"
+                        className="confirm"
+                        name="confirm-split"
+                        held={out !== undefined}
+                        onClick={() => {
+                          send(`split:${e.key}`, () =>
+                            splitMatch(mark.id, slug, e.key).then(
+                              (answer): Landing => ({
+                                name: 'undo-split',
+                                pairs: answer.split,
+                              }),
+                            ),
+                          )
+                        }}
+                      >
+                        {out === `split:${e.key}`
+                          ? 'Splitting…'
+                          : `Split ${words.names}`}
+                      </HeldButton>
+                      <HeldButton
+                        type="button"
+                        name="cancel-split"
+                        held={out !== undefined}
+                        onClick={() => {
+                          backTo.current = e.key
+                          setAsking(undefined)
+                        }}
+                      >
+                        Cancel
+                      </HeldButton>
+                    </div>
+                  </div>
+                )}
+              </li>
+            )
+          })}
+          {bySplit(kept).map((s) => (
+            <li key={`split-${s.split}`}>
+              <div className="mark">
+                <p>kept apart from {listed(s.from)}</p>
+                <HeldButton
+                  type="button"
+                  name="undo-split"
+                  data-pair={s.pairs[0]}
+                  held={out !== undefined}
+                  onClick={() => {
+                    send(`undo:${s.split}`, () =>
+                      undoSplit(s.pairs[0]).then(
+                        (): Landing => ({ name: 'split', pairs: s.pairs }),
+                      ),
+                    )
+                  }}
+                >
+                  {out === `undo:${s.split}` ? 'Undoing…' : 'Undo'}
+                </HeldButton>
               </div>
-            )}
-          </li>
-        ))}
-        {bySplit(kept).map((s) => (
-          <li key={`split-${s.split}`}>
-            <div className="mark">
-              <p>kept apart from {listed(s.from)}</p>
-              <HeldButton
-                type="button"
-                name="undo-split"
-                data-pair={s.pairs[0]}
-                held={out !== undefined}
-                onClick={() => {
-                  send(`undo:${s.split}`, () =>
-                    undoSplit(s.pairs[0]).then(
-                      (): Landing => ({ name: 'split', pairs: s.pairs }),
-                    ),
-                  )
-                }}
-              >
-                {out === `undo:${s.split}` ? 'Undoing…' : 'Undo'}
-              </HeldButton>
-            </div>
-          </li>
-        ))}
-      </ul>
+            </li>
+          ))}
+        </ul>
+      )}
+      {withCopies.map((e) => {
+        const shown = e.copies.find((c) => c.shown)?.sha256
+        const picked = e.copies.some((c) => c.picked)
+        const seen = new Set<string>()
+        return (
+          <CopyChoices
+            key={e.key}
+            group={`copies:${e.key}`}
+            legend={
+              <>
+                Copies of <span className="pair">{e.key}</span>
+              </>
+            }
+            rows={e.copies.map((c) => {
+              const first = !seen.has(c.sha256)
+              seen.add(c.sha256)
+              return {
+                path: c.path,
+                sha256: c.sha256,
+                facts: factsOf(c),
+                how: foundBy(c),
+                shown: c.shown,
+                choice: first ? { key: e.key, picked: c.picked } : undefined,
+              }
+            })}
+            automatic={picked ? e.automatic : shown}
+            stored={
+              copyGroupOf(editions, `copies:${e.key}`)?.stored ?? AUTOMATIC
+            }
+            chosen={state.choices[slug]?.[`copies:${e.key}`]}
+            onChoose={(choice) => {
+              state.chooseCopy(slug, `copies:${e.key}`, choice)
+            }}
+          />
+        )
+      })}
+      {sets.map((s) => {
+        const plain = s.editions.find((e) => e.key === s.key)
+        const picked = s.editions.some((e) => e.set.picked)
+        return (
+          <CopyChoices
+            key={s.key}
+            group={`set:${s.key}`}
+            legend={
+              <>
+                Copies of <span className="pair">{s.key}</span>, each an edition
+                of its own
+              </>
+            }
+            rows={s.editions.map((e) => ({
+              path: e.set.path,
+              sha256: e.set.sha256,
+              facts: (
+                <>
+                  <span className="pair">{e.key}</span> ·{' '}
+                  {count(e.pages, 'page', 'pages')} · {heightOf(e.set.height)}
+                </>
+              ),
+              how: foundBy(e.set),
+              shown: e.key === s.key,
+              choice: { key: e.key, picked: e.set.picked },
+            }))}
+            automatic={picked ? plain?.automatic : plain?.set.sha256}
+            stored={copyGroupOf(editions, `set:${s.key}`)?.stored ?? AUTOMATIC}
+            chosen={state.choices[slug]?.[`set:${s.key}`]}
+            onChoose={(choice) => {
+              state.chooseCopy(slug, `set:${s.key}`, choice)
+            }}
+          />
+        )
+      })}
       {failure !== undefined && <Refusal>{failure}</Refusal>}
     </div>
   )
@@ -406,8 +779,7 @@ export function VolumePanel({
               editions={known.editions}
               kept={known.kept_apart}
               book={known.book}
-              onAnswer={(to) => state.rereadAfterMatch(w.slug, to)}
-              focusPanel={state.focusPanel}
+              state={state}
             />
           )}
         </section>

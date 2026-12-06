@@ -3,6 +3,7 @@ use crate::test_support::{
     Mark, drawn_marks, jxl_fixture, marked_jpeg, marks_of, with_exif_orientation,
 };
 use std::sync::atomic::Ordering;
+use taiyaku_read::header_exif_segments;
 
 /// A pixel channel value synthesized for a fixture image below.
 ///

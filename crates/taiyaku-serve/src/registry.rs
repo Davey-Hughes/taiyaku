@@ -433,6 +433,23 @@ pub(crate) fn refresh_before_a_job_says_it_wrote(state: &crate::ServeState) {
     });
 }
 
+/// [`refresh_before_a_job_says_it_wrote`] for a route that derived inside its
+/// request, before it answers. A reader's document is the registry's, read
+/// again only on the refresher's tick: refreshed first, a page loaded once the
+/// route has answered is served what its derive wrote, and a position on a
+/// page of a copy it now shows opens that page's slot. Takes `working` to
+/// drop it first: in memory it is the connection the refresh reads through.
+/// Then starts the match pass where the derive paid the derive owed since the
+/// upgrade to copies ([`crate::match_pass::after_a_route_derive`]).
+pub(crate) fn refresh_before_a_route_answers(
+    state: &Arc<crate::ServeState>,
+    working: taiyaku_library::Working<'_>,
+) {
+    drop(working);
+    refresh_before_a_job_says_it_wrote(state);
+    crate::match_pass::after_a_route_derive(state);
+}
+
 /// Run `refresh` over `state`, printing a panic rather than passing it on:
 /// [`refresh_before_a_job_says_it_wrote`]'s body, with the refresh given so
 /// a test can hand it one that panics.

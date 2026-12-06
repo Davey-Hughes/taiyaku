@@ -14,12 +14,17 @@
 //! solved once with `by: "hand"` and `Sidecar::merge_spoke`; solving it a
 //! second time in a different shape is how two mechanisms come to disagree.
 //!
+//! One more input decides no structure: the admin's picks (copies spec §7),
+//! which choose the copy an edition of two or more shows. Each is stored by
+//! digest and read on every derive, as a Split is, and derive deletes none, so
+//! a pick whose file is away applies again once those bytes are back.
+//!
 //! **It never opens a file.** Page counts and digests are columns on
 //! `scan_entry`, written by the walk, so editing a rule re-derives at memory
 //! speed. `derive/tests.rs` deletes the tree before the second derive, which
 //! is the only way to test a negative like this.
 //!
-//! # The one file it does open, and why that is not a contradiction
+//! # The files it does open, and why that is not a contradiction
 //!
 //! §3 makes hashing lazy: `scan.rs` leaves `sha256` NULL because hashing the
 //! series on every walk is not affordable. A member about to become part of a
@@ -29,6 +34,15 @@
 //! once per member ever, with the answer written **back onto `scan_entry`**.
 //! That is what makes the *next* derive need no filesystem at all, which is
 //! the property the tests pin.
+//!
+//! The second is a copy's page height (copies spec §3): an edition of two or
+//! more copies of a volume shows the one of taller pages, and only a page's
+//! image header says how tall it is. `measure_heights` reads it once per
+//! digest into `page_height`, in the hashing step, and never in a frozen
+//! directory, so the next derive opens nothing for a copy it measured. One
+//! whose file it could not open is named in the report and tried again. An
+//! early pass ([`Mode::Early`]) opens no file, so it measures nothing and
+//! leaves a set still to measure to the full derive.
 //!
 //! # One writer per table, and what it writes directly
 //!
@@ -78,8 +92,8 @@ const DEFAULT_EDITION_KEY: &str = "raw";
 /// precisely so a re-derive cannot reach one.
 const SCANNER_CHAPTER_SOURCE: &str = "filename";
 
-/// Why derivation could make no structure out of an entry, one field per
-/// cause — [`DeriveReport::unreadable`]. O90.
+/// Why derivation could make no structure out of an entry, or no page height
+/// of a copy, one field per cause — [`DeriveReport::unreadable`]. O90.
 ///
 /// **A path where a person has to find the file, a count where they do not.**
 /// A refused format is counted per token, because one loop fixes the archives
@@ -87,7 +101,7 @@ const SCANNER_CHAPTER_SOURCE: &str = "filename";
 /// by the formats there are rather than by the size of the library. A container
 /// holding no pages of its own is counted, because its usual instance is a
 /// volume directory holding archives, which is a layout and not a fault. The
-/// other two are single files that something is wrong with, so they are named,
+/// other three are single files something is wrong with, so they are named,
 /// for [`DeriveReport::unreadable_hand`]'s reason: the person has to be told
 /// *which* file. Each is joined to its root, since two roots can hold the
 /// same `rel_path`.
@@ -121,9 +135,14 @@ pub struct Unreadable {
     /// refusal from `member_pages`, never a zero, so it lands in
     /// [`Self::uncounted`] instead.
     pub no_pages: usize,
-    /// Members whose file was no longer there to hash — an unmounted share,
-    /// or a tree deleted between the walk and the derive.
+    /// Members whose file was no longer there to hash, or copies whose file
+    /// was no longer there to measure — an unmounted share, or a tree deleted
+    /// between the walk and the derive.
     pub vanished: Vec<String>,
+    /// Copies whose file is there but would not open to measure its page
+    /// height, so the edition holding them is picked without it. Each derive
+    /// tries again.
+    pub unmeasured: Vec<String>,
 }
 
 impl Unreadable {
@@ -136,11 +155,15 @@ impl Unreadable {
         self.by_format.values().sum()
     }
 
-    /// Every entry counted for any of the four causes — the one number
+    /// Every entry counted for any cause — the one number
     /// [`DeriveReport::unreadable`] was before O90.
     #[must_use]
     pub fn total(&self) -> usize {
-        self.refused_format() + self.uncounted.len() + self.no_pages + self.vanished.len()
+        self.refused_format()
+            + self.uncounted.len()
+            + self.no_pages
+            + self.vanished.len()
+            + self.unmeasured.len()
     }
 }
 
@@ -153,8 +176,8 @@ const UNKNOWN_FORMAT: &str = "unknown";
 /// What one [`fn@derive`] call turned the facts into.
 ///
 /// `unreadable` is every entry derivation could make no structure out of for
-/// want of readable bytes, which is four situations and not one — see
-/// [`Unreadable`], which keeps them apart. All four are reported rather than
+/// want of readable bytes, which is five situations and not one — see
+/// [`Unreadable`], which keeps them apart. All five are reported rather than
 /// raised, because one unmounted share or one truncated download must not
 /// leave a whole library underived.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -196,10 +219,10 @@ pub struct DeriveReport {
     ///
     /// **It over-counts in one degenerate case.** The test is "the row at this
     /// address holds a different key", which is not quite "this work followed
-    /// its files": where two volumes have been given identical bytes, content
-    /// resolves the group onto a *third* row and the address is never
-    /// consulted, so nothing followed anything and this still counts one. That
-    /// needs a duplicated download to reach — see
+    /// its files": where one volume's file moves over another's, content
+    /// resolves the group onto the moved file's own row and the address is
+    /// never consulted, so the address's row followed nothing and this still
+    /// counts one. That needs a file moved between volumes to reach — see
     /// `a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive` — and
     /// narrowing it would mean asking `import` which probe answered, a third
     /// question for a signature that answers two.
@@ -415,11 +438,12 @@ pub struct DeriveReport {
     /// a labelling silently not moved is exactly the loss these counters
     /// exist to make visible.
     pub moved_truth_collisions: usize,
-    /// Rows a fold's `DELETE` took that the fold did not move.
+    /// Rows a fold's `DELETE`, or [`retire`]'s, took that nothing moved.
     ///
     /// Credits, tags, collection places, credit page flags, hand-entered
     /// chapter numbers and hand-classified editions — `fold::DISCARDED` is the
-    /// list and states, per entry, why each is counted rather than migrated.
+    /// list and states, per entry, why each is counted rather than migrated —
+    /// and the spread flags of an edition retired or folded onto a spare.
     /// The alignment a fold cannot carry is [`Self::uncarried_alignments`].
     pub discarded_rows: usize,
     /// Alignments a fold did not carry onto the surviving work and that
@@ -462,9 +486,9 @@ pub struct DeriveReport {
     /// directories — an ordinary shape in this project's corpus — so a first
     /// scan of a library that has never folded anything reports one of these.
     pub series_holding_no_work: usize,
-    /// Entries that joined an edition another entry had already opened — a
-    /// volume arriving as two chapter directories contributes one of these; a
-    /// copy of a member under another directory joins no page sequence and none.
+    /// Files joining a page sequence another file of their edition opened, as
+    /// the second of a volume's two chapter directories does; a copy of a
+    /// volume joins none, as one copy shows ([`Self::spares`]).
     ///
     /// **A merge is a page sequence.** Member order is page order (see
     /// [`write_work`]), so two entries in one edition are one continuous
@@ -478,6 +502,18 @@ pub struct DeriveReport {
     /// from a work that genuinely holds one volume, so merges are reported
     /// rather than assumed correct.
     pub merged: usize,
+    /// Files this derive filed as spares: a copy of a volume its edition does
+    /// not show, or a member's bytes again under a directory that holds them
+    /// (copies spec §1, §3). Counted on every derive, for
+    /// [`Self::kept_editions`]' reason: a spare is a standing fact of the
+    /// files, and a count that went quiet would say the copies had gone.
+    pub spares: usize,
+    /// Copies of a volume shown as editions of their own, keyed `<key>-2`,
+    /// `<key>-3`, … beside the edition showing the best copy: a library
+    /// reaching the copy shows each copy apart, or does not reach the best
+    /// (copies spec §5). Counted on every derive, for [`Self::spares`]'
+    /// reason.
+    pub copy_editions: usize,
     /// Editions whose rules named an `edition.kind` the column's closed set
     /// does not hold, so none was written.
     ///
@@ -547,6 +583,11 @@ pub struct DeriveReport {
     ///
     /// Counted on every derive, for [`Self::joined`]'s reason.
     pub followed: usize,
+    /// Works whose name is a range (`v01-03`): each a book of its own beside
+    /// the volumes it collects, titled by its range ([`title_of`]).
+    ///
+    /// Counted on every derive, for [`Self::joined`]'s reason.
+    pub ranged: usize,
     /// Pairs whose files share a work by content and whose alignment this pass
     /// did not write: the match pass numbers a file's pages from its prints
     /// and the edition from the scan, which can differ for good
@@ -565,6 +606,36 @@ pub struct DeriveReport {
     /// in [`Self::unfoldable`]. Counted on every derive, for
     /// [`Self::kept_editions`]' reason: each derive tries the move again.
     pub unmoved_editions: usize,
+    /// Editions this derive did not write, each of whose files is a spare, a
+    /// member it wrote, or gone, deleted in the cases [`retire`] lists:
+    /// standing, each would serve a spare's pages or show a file twice. Their
+    /// readers' positions and notes, and the alignments naming them, are keyed
+    /// by work and key and wait on that key; their page flags and credits go
+    /// with them. A retired edition is not one of [`Self::kept_editions`], as
+    /// it no longer stands.
+    pub retired_editions: usize,
+    /// Editions this derive did not write left standing though they hold a
+    /// file it filed as a spare, because another of their files is one it
+    /// cannot account for: under no directory, or scanned and placed nowhere,
+    /// as bytes that are no archive are. Each serves a spare's pages, so it is
+    /// counted on every derive, for [`Self::kept_editions`]' reason; on a work
+    /// this derive wrote it is one of those too.
+    pub unretired_editions: usize,
+    /// Page flags, spreads and credit pages alike, dropped because the copy
+    /// their edition showed on that page is one it no longer shows there
+    /// ([`drop_flags_off_old_copies`]): a flag measures one file's page, and
+    /// restored by page number it would mark another file's. Counted for
+    /// [`Self::discarded_rows`]' reason: a measurement or a person's
+    /// classification the store no longer holds.
+    pub dropped_page_flags: usize,
+    /// Solver alignments dropped where a content link puts two editions on
+    /// one work and no stored pair names the two files they show, or the one
+    /// stored has a page count other than theirs; or where one's shown copy
+    /// changed and no link puts the two together ([`joins::write_alignments`]):
+    /// an alignment numbers one file's pages, and kept under another copy it
+    /// would turn a reader to pages that copy does not hold. Counted for
+    /// [`Self::discarded_rows`]' reason.
+    pub dropped_alignments: usize,
 }
 
 impl DeriveReport {
@@ -715,9 +786,9 @@ enum Mode {
     Full,
     /// The early pass a filling derive runs while files wait to be hashed
     /// ([`fill::early_pass`]): an entry still to hash holds back the group
-    /// its own key names and is read no further, only the groups
-    /// [`fill::early_writes`] keeps are written, and the tail waits for the
-    /// full derive, since it reads and writes the whole store.
+    /// its own key names and is read no further, no copy is measured, only
+    /// the groups [`fill::early_writes`] keeps are written, and the tail
+    /// waits for the full derive, since it reads and writes the whole store.
     Early,
 }
 
@@ -794,14 +865,29 @@ fn derive_in(
         Outcome::Done(grouped) => grouped,
         Outcome::Cancelled(step) => return Ok(Outcome::Cancelled(step)),
     };
-    let (mut groups, joined) = joins::apply(conn, groups, &mut report)?;
+    // Before the pick and the joins move an edition out of its group, so the
+    // group it leaves, though it keeps no named file, waits as well: the full
+    // derive measures first and may move nothing.
+    let named_before = if mode == Mode::Early {
+        fill::named_groups(conn, &groups, &waiting)?
+    } else {
+        BTreeSet::new()
+    };
+    // Before the joins, so an edition's spares move with its shown copy.
+    let copy_sets::Picked {
+        groups,
+        moved,
+        unmeasured,
+    } = copy_sets::pick(conn, groups, frozen, watch, mode, &mut report)?;
+    let (mut groups, joined) = joins::apply(conn, groups, &moved, &mut report)?;
     // Of every group placed, written by this pass or not: `held_work` leaves a
     // row whose content another group claims, or that holds another group's
     // file, and a group an early pass leaves still claims its content and
     // holds its files, so no group it writes takes that group's row.
     let placed = Placed::of(&groups)?;
     if mode == Mode::Early {
-        let writes = fill::early_writes(conn, &groups, &waiting, &placed)?;
+        let writes =
+            fill::early_writes(conn, &groups, &waiting, &named_before, &unmeasured, &placed)?;
         groups.retain(|key, _| writes.contains(key));
         // Only the series of what it writes (design call 12), so no series
         // shows early holding no work.
@@ -831,11 +917,24 @@ fn derive_in(
     // exactly what `import::scanned`'s `Scope::Scan` arm writes into `edition`
     // for a work `write_work` writes, and what `unchanged` found for one it left.
     let mut written_editions: BTreeSet<(i64, String)> = BTreeSet::new();
+    // What this pass filed as a spare and wrote as a member, which [`retire`]
+    // reads an edition left standing against.
+    let mut wrote = Wrote::default();
+    // Each edition whose shown copy changed, by work and key, whose solver
+    // alignments [`joins::write_alignments`] solves again or drops.
+    let mut changed: BTreeSet<(i64, String)> = BTreeSet::new();
+    for left in &moved {
+        wrote.moved.extend(
+            left.paths
+                .iter()
+                .map(|path| (path.clone(), left.key.clone())),
+        );
+    }
     let to_write = u64::try_from(groups.len()).unwrap_or(u64::MAX);
     let mut works_written: u64 = 0;
     let mut work_ids: BTreeMap<GroupKey, i64> = BTreeMap::new();
     let mut hubs: BTreeMap<i64, String> = BTreeMap::new();
-    for (key, group) in groups {
+    for (key, mut group) in groups {
         watch.at(Step::Writing, works_written, Some(to_write));
         // Between works, each written in a transaction of its own, so a
         // cancel leaves none half-written.
@@ -845,7 +944,8 @@ fn derive_in(
         let series_id = *series_ids
             .get(&group.series)
             .ok_or_else(|| format!("no series row was reconciled for `{}`", group.series))?;
-        let (work_id, hub) = write_work(
+        settle_brought(conn, series_id, &mut group, &placed)?;
+        let (work_id, hub, keys) = write_work(
             conn,
             series_id,
             &group,
@@ -855,7 +955,9 @@ fn derive_in(
             &mut report,
         )?;
         hubs.insert(work_id, hub);
+        changed.extend(keys);
         written_editions.extend(group.editions.keys().cloned().map(|key| (work_id, key)));
+        wrote.add(work_id, &group);
         written.insert(work_id);
         work_ids.insert(key, work_id);
         works_written += 1;
@@ -874,7 +976,7 @@ fn derive_in(
     // Once every work is written, as `fold::move_edition` carries rows onto
     // an edition it does not check stands; past the cancel check, so a
     // cancelled derive leaves the move to the next, which finds it the same way.
-    joins::move_left_behind(
+    let refused_moves = joins::move_left_behind(
         conn,
         &written,
         &written_editions,
@@ -883,6 +985,11 @@ fn derive_in(
         documents,
         &mut report,
     )?;
+    // Before the folds: `fold::edition_map` maps an edition onto one holding
+    // its file as a spare, and a row no derive wrote this pass is no evidence
+    // it does. After the moves, which place a moved edition's readers by its
+    // own spares, as a fold places a folded work's.
+    clear_unwritten_spares(conn, &written, &written_editions, frozen)?;
 
     // **The only place `derive` itself reaches a `DELETE FROM work`** — the
     // other is `scan::apply_removal`'s, which deletes the works a removed
@@ -919,7 +1026,11 @@ fn derive_in(
     // on its own — it only remembers where to point a person who reads the
     // orphan report.
     let mut absorbed_into: HashMap<PathBuf, crate::hand::Absorbed> = HashMap::new();
-    for (from_work, into_work) in superseded(conn, &written, &written_editions)? {
+    // Each work whose fold was refused, with its refusal's place in
+    // `unfoldable`, which [`retired_after`] corrects where [`retire`] then
+    // deletes one of its editions.
+    let mut refused_folds: BTreeMap<i64, usize> = BTreeMap::new();
+    for (from_work, into_work) in superseded(conn, &written, &written_editions, &wrote.copies)? {
         // **Refused while the target's document did not read this pass.** The
         // hand-value clash check reads rows and cannot see what that document
         // holds, and a fold that carries a value can arm the target, after which
@@ -927,6 +1038,7 @@ fn derive_in(
         // reads the fixed file and then folds.
         if let Some(why) = unread.get(&into_work) {
             report.unfolded_works += 1;
+            refused_folds.insert(from_work, report.unfoldable.len());
             report.unfoldable.push(format!(
                 "work {from_work} was not folded into work {into_work}, whose hand document \
                  did not read on this pass ({why}); fix the file and scan again; nothing was \
@@ -974,14 +1086,42 @@ fn derive_in(
             }
             crate::fold::Outcome::Refused(why) => {
                 report.unfolded_works += 1;
+                refused_folds.insert(from_work, report.unfoldable.len());
                 report.unfoldable.push(why);
+            }
+        }
+    }
+
+    // After the folds, which place a folded work's readers by its own spares.
+    clear_stale_spares(conn, &written, &wrote, frozen)?;
+
+    // After the folds, so a work whose every file became a spare by name or by
+    // bytes has folded, with its readers' rows, onto the work showing them.
+    let retired = retire(
+        conn,
+        &written_editions,
+        &wrote,
+        &hubs,
+        documents,
+        &mut report,
+    )?;
+    // A refusal said nothing was deleted, which the retirement just made
+    // untrue of its work's edition.
+    for (work, keys) in &retired {
+        if let Some(&at) = refused_folds.get(work) {
+            report.unfoldable[at] = retired_after(&report.unfoldable[at], keys);
+        }
+        for key in keys {
+            if let Some(&at) = refused_moves.get(&(*work, key.clone())) {
+                report.unfoldable[at] =
+                    retired_after(&report.unfoldable[at], std::slice::from_ref(key));
             }
         }
     }
 
     // After the folds, so the host already holds whatever alignment a fold
     // carried onto it, and a person's among them keeps the solver's out.
-    joins::write_alignments(conn, &joined.aligned, &work_ids, &mut report)?;
+    joins::write_alignments(conn, &joined, &changed, &work_ids, &mut report)?;
 
     // After the folds, so a work folded away this pass is gone rather than
     // marked or counted found again. Under both `Documents` modes: a
@@ -1067,15 +1207,33 @@ fn derive_in(
         }
     }
 
+    // Last, once every work holds its range end: the match pass lists again
+    // as soon as the row goes.
+    pay_derive_owed(conn)?;
+
     Ok(Outcome::Done(report))
 }
 
-/// Every root's entries resolved, hashed where they become members, and filed
-/// into groups by [`place`]. Nothing is written but digests.
+/// Delete the row saying no derive has run since the upgrade to copies
+/// ([`crate::matches::awaiting_a_derive`]), in a transaction of its own.
+/// Read first, so a derive that owes nothing opens no write.
+fn pay_derive_owed(conn: &Connection) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("recording that a derive has run: {e}");
+    if !crate::matches::awaiting_a_derive(conn)? {
+        return Ok(());
+    }
+    let tx = crate::Nested::open(conn, "derive_owed").map_err(failed)?;
+    tx.execute("DELETE FROM derive_owed", []).map_err(failed)?;
+    tx.commit().map_err(failed)
+}
+
+/// Every root's entries resolved, hashed where they become members, filed
+/// into groups by [`place`], and each copy those groups hold measured by
+/// [`measure_heights`]. Nothing is written but digests and page heights.
 ///
-/// In [`Mode::Early`] nothing is hashed or sized: an entry [`hashes`]
-/// accepts puts itself and its own key into [`Grouped::waiting`] and goes no
-/// further, so it is neither placed nor counted.
+/// In [`Mode::Early`] nothing is hashed, sized or measured: an entry
+/// [`hashes`] accepts puts itself and its own key into [`Grouped::waiting`]
+/// and goes no further, so it is neither placed nor counted.
 fn grouped(
     conn: &Connection,
     engine: &Engine,
@@ -1151,7 +1309,21 @@ fn grouped(
     watch.reading(conn, None);
     watch.at(Step::Hashing, hashed, Some(to_hash));
     report.unattached_chapter_dirs = chapter_dirs.len();
-    let groups = place(conn, staged, &mut named_series, report)?;
+    let groups = place(conn, staged, &mut named_series)?;
+    // An early pass opens no file (O314 design §4), so a set it would measure
+    // waits for the full derive ([`fill::early_writes`]).
+    if mode == Mode::Full {
+        measure_heights(
+            conn,
+            groups.values().flat_map(|group| group.editions.values()),
+            frozen,
+            watch,
+            report,
+        )?;
+        if watch.cancelled() {
+            return Ok(Outcome::Cancelled(Step::Hashing));
+        }
+    }
     Ok(Outcome::Done(Grouped {
         groups,
         named_series,
@@ -1273,9 +1445,68 @@ fn read_input<'r>(
 /// sized.
 type Input<'r> = Vec<(&'r Root, Vec<(Seen, Option<u64>)>)>;
 
+/// Store the page height of each copy in an edition of two or more whose
+/// digest has none, from the file [`copy_sets::measured_file`] names, so the
+/// pick reads every height there can be (copies spec §3). Never in a frozen
+/// directory (O320). A file gone or unreadable now is left unmeasured and
+/// named in `report`, as hashing names one gone, for the next derive to try
+/// again; one `report` names already is not opened again, so a set a pair
+/// grows after grouping measured it names it once. A cancel is read before
+/// each file. Never in an early pass, which opens no file.
+///
+/// # Errors
+///
+/// If the store refuses a read or a write.
+fn measure_heights<'c>(
+    conn: &Connection,
+    editions: impl Iterator<Item = &'c Vec<Candidate>>,
+    frozen: &HashSet<i64>,
+    watch: &dyn Watch,
+    report: &mut DeriveReport,
+) -> Result<(), String> {
+    let measured = crate::copies::heights(conn)?;
+    'sets: for candidates in editions {
+        let copies = copy_sets::copies_of(candidates);
+        if copies.len() < 2 {
+            continue;
+        }
+        for file in copies
+            .iter()
+            .filter_map(|copy| copy_sets::measured_file(candidates, copy))
+        {
+            if frozen.contains(&file.root_id)
+                || measured.contains_key(&file.sha256)
+                || report.unreadable.unmeasured.contains(&file.path)
+                || report.unreadable.vanished.contains(&file.path)
+            {
+                continue;
+            }
+            if watch.cancelled() {
+                break 'sets;
+            }
+            // Under its directory's mark, as a digest is, so a copy whose read
+            // kills the process at every start pauses that directory (O456).
+            watch.reading(conn, Some(file.root_id));
+            let path = std::path::Path::new(&file.path);
+            match taiyaku_read::median_page_height(path, file.format) {
+                Ok(height) => crate::copies::put_height(conn, &file.sha256, height)?,
+                Err(_) if matches!(path.try_exists(), Ok(false)) => {
+                    let gone = &mut report.unreadable.vanished;
+                    if !gone.contains(&file.path) {
+                        gone.push(file.path.clone());
+                    }
+                }
+                Err(_) => report.unreadable.unmeasured.push(file.path.clone()),
+            }
+        }
+    }
+    watch.reading(conn, None);
+    Ok(())
+}
+
 /// A group's identity: the series title, the volume number as its bit
-/// pattern, and — where there is no volume — the `rel_path` that keeps the
-/// entry to itself.
+/// pattern, a range's last volume as its bit pattern, and — where there is no
+/// volume — the `rel_path` that keeps the entry to itself.
 ///
 /// `f64` is neither `Ord` nor `Hash`, and a volume is one — `work.volume` is
 /// `REAL` because, in that column's own words, "omnibus and half-volumes
@@ -1284,7 +1515,7 @@ type Input<'r> = Vec<(&'r Root, Vec<(Seen, Option<u64>)>)>;
 /// does not reach anything: the real volume is carried alongside in [`Group`]
 /// and it is that value the `work` row and the hub lookup are given.
 ///
-/// **The third element keeps volume-less entries apart, and `None` is not a
+/// **The fourth element keeps volume-less entries apart, and `None` is not a
 /// group.** An entry the rules gave neither a volume nor a chapter has
 /// nothing to be grouped *by*, and keying those on `(series, NULL)` would
 /// merge every one of them in a series into a single page sequence. Merging
@@ -1305,7 +1536,7 @@ type Input<'r> = Vec<(&'r Root, Vec<(Seen, Option<u64>)>)>;
 /// them, so a book is one work with one reading position and an edition per
 /// edition key: directories sharing a key share one edition
 /// ([`DeriveReport::merged`]).
-type GroupKey = (String, Option<u64>, Option<Alone>);
+type GroupKey = (String, Option<u64>, Option<u64>, Option<Alone>);
 
 /// What a volume-less entry is grouped by ([`GroupKey`]): the title a rule
 /// captured, a person naming the book as a captured volume does, so two
@@ -1320,32 +1551,47 @@ enum Alone {
 }
 
 /// The [`GroupKey`] an entry files under by itself: its series, its
-/// volume's bits, and, only where there is no volume, the title a rule
-/// captured, else its own path. [`place`] keys every member by it, so a
-/// caller asking it agrees with `place` on every entry except a copy: a
-/// byte-identical file under another directory, which `place` files under
-/// its primary's group, wherever that is.
-fn own_key(series: &str, volume: Option<f64>, titled: Option<&str>, rel_path: &str) -> GroupKey {
+/// volume's bits, its range's end's bits, and, only where there is no volume,
+/// the title a rule captured, else its own path. [`place`] keys every member
+/// by it, so a caller asking it agrees with `place` on every entry except a
+/// byte-identical file, a copy under another directory or a spare under one
+/// already holding its bytes, which `place` files under its primary's group,
+/// wherever that is.
+fn own_key(
+    series: &str,
+    volume: Option<f64>,
+    through: Option<f64>,
+    titled: Option<&str>,
+    rel_path: &str,
+) -> GroupKey {
     let alone = volume.is_none().then(|| match titled {
         Some(title) => Alone::Titled(title.to_string()),
         None => Alone::Path(rel_path.to_string()),
     });
-    (series.to_string(), volume.map(f64::to_bits), alone)
+    // The range's end keeps `v01-03` apart from `v01`: one book that
+    // collects three, never pages of volume 1, so a group of its own.
+    (
+        series.to_string(),
+        volume.map(f64::to_bits),
+        through.map(f64::to_bits),
+        alone,
+    )
 }
 
 /// [`own_key`] of an admitted entry, from the fields [`classify`] hands
 /// [`place`]: the title a rule captured, never the one the file declares.
 ///
-/// An early pass holds back the group this names until the entry is hashed.
-/// An entry that proves a copy joins its primary's group instead, which is
-/// not held back for it: that group can be written first, and the copy, once
-/// hashed, adds the work a `member_root` row and no page. Where the copy sorts
-/// before its primary in walk order, one derive would have made it the
-/// primary, under its own group; design call 14 accepts that difference.
+/// An early pass holds back the group this names until the entry is hashed. An
+/// entry that proves a copy or a spare by bytes joins its primary's group
+/// instead, which is not held back for it: that group can be written first, and
+/// the copy, once hashed, adds the work a `member_root` row and no page. Where
+/// the copy sorts before its primary in walk order, one derive would have made
+/// it the primary, under its own group; design call 14 accepts that difference.
 fn own_key_of(seen: &Seen) -> GroupKey {
     own_key(
         &seen.series,
         seen.resolved.volume,
+        seen.resolved.through(),
         seen.resolved.title.as_deref(),
         &seen.entry.rel_path,
     )
@@ -1389,7 +1635,14 @@ struct Candidate {
     root_id: i64,
     sha256: String,
     pages: u32,
+    /// What the walk read the entry as, which [`measure_heights`] reads its
+    /// pages by.
+    format: taiyaku_read::Format,
     chapter: Option<f64>,
+    /// The part of its volume the file name marks
+    /// ([`taiyaku_read::part_number`]): a piece of the volume, merged in
+    /// order like a chapter rather than kept as a copy ([`copy_sets`]).
+    part: Option<f64>,
     /// A rule's `title` capture, or else the title the file declares.
     title: Option<String>,
     /// What the rules resolved for `edition.kind` on **this entry's own**
@@ -1409,6 +1662,11 @@ struct Candidate {
     /// a grant on any of those directories reaches it. `path`, `rel_path` and
     /// `root_id` above are the primary copy, the one `member.path` names.
     copies: Vec<CopyAt>,
+    /// Files holding pages this one's edition shows through it, in pick
+    /// order: another copy of its volume, or its bytes again under a directory
+    /// [`Self::copies`] already names ([`copy_sets`]). They travel with the
+    /// candidate, so a join, a follow or a Split carries them unchanged.
+    spares: Vec<copy_sets::Spare>,
     /// Whether this derive reads the entry's directory frozen
     /// ([`frozen_entries`]), so [`drop_held`] keeps its held reading.
     frozen: bool,
@@ -1441,7 +1699,18 @@ struct CopyAt {
 struct Group {
     series: String,
     volume: Option<f64>,
+    /// A range's last volume, `work.volume_end` ([`crate::rules::Resolved::through`]).
+    through: Option<f64>,
     editions: BTreeMap<String, Vec<Candidate>>,
+    /// Why each edition of two or more copies shows the one it does, by key.
+    shown_by: BTreeMap<String, crate::copies::ShownBy>,
+    /// The key the best copy of its set keeps, by the key of each copy shown
+    /// as an edition of its own (`edition.copy_of`).
+    copy_of: BTreeMap<String, String>,
+    /// The digest of the first file of the copy Automatic would show, by the
+    /// key of each edition whose set a pick orders (`edition.automatic`): the
+    /// steps' first, or the copy the work shows while a paused copy waits.
+    automatic: BTreeMap<String, String>,
     /// The hub a host of a join takes where its work is new or its work's hub
     /// is no edition of its own: its best edition, by kind then key, which a
     /// joined edition's key sorting before it would otherwise take
@@ -1450,14 +1719,22 @@ struct Group {
 }
 
 impl Group {
-    /// Every path this group holds: each candidate's, and each of its copies',
+    /// Every path this group holds: each candidate's and each of its copies',
     /// since a work may hold a volume under a directory other than the one
-    /// walked first.
+    /// walked first, and each spare's the same way, so a work whose shown copy
+    /// changes is found again by the copy it showed (copies spec §6).
     fn paths(&self) -> impl Iterator<Item = &String> {
-        self.editions
-            .values()
-            .flatten()
-            .flat_map(|c| std::iter::once(&c.path).chain(c.copies.iter().map(|k| &k.path)))
+        self.editions.values().flatten().flat_map(|c| {
+            c.paths()
+                .chain(c.spares.iter().flat_map(|spare| spare.candidate.paths()))
+        })
+    }
+}
+
+impl Candidate {
+    /// Its own path, then each of its copies'.
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.path).chain(self.copies.iter().map(|k| &k.path))
     }
 }
 
@@ -1472,6 +1749,8 @@ struct Placed {
     /// guest's edition: a host's work is never keyed by it, and the row its
     /// file left stays with whatever its own group left behind.
     claims: HashMap<String, GroupKey>,
+    /// Every path a range's group holds, which [`ranges_on`] reads.
+    ranged: HashSet<String>,
 }
 
 impl Placed {
@@ -1488,6 +1767,12 @@ impl Placed {
         Ok(Self {
             paths: groups.values().flat_map(Group::paths).cloned().collect(),
             claims,
+            ranged: groups
+                .values()
+                .filter(|group| group.through.is_some())
+                .flat_map(Group::paths)
+                .cloned()
+                .collect(),
         })
     }
 }
@@ -1533,11 +1818,11 @@ fn entries(conn: &Connection, root_id: i64) -> Result<Vec<Entry>, String> {
 /// Every `scan_entry` under a paused root, in path order, so a derive hashes
 /// none of it and reads each held file by the reading its works hold (O320).
 /// Held is each digest of a member whose `member_root` names the root, a copy's
-/// too. A chapter-only entry passes as it is; else one whose held reading is
-/// held, read by it; else one whose digest is; else one of no pages. Bytes that
-/// pass at a member's path pass there alone (O336). Any other entry waits, with
-/// the chapter-only entries it claims. Its works can still change by a short
-/// walk, a rules save, or another directory's file joining one (spec §7, §8).
+/// and a spare's too. A chapter-only entry passes as it is; else one whose held
+/// reading is held, read by it; else one whose digest is; else one of no pages.
+/// Bytes that pass at a member's path pass there and at a spare's alone (O336).
+/// Any other entry waits, with the chapter-only entries it claims. Its works
+/// can still change by a short walk, a rules save, or another directory's join.
 fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec<Entry>, String> {
     type Row = (
         Entry,
@@ -1550,7 +1835,9 @@ fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec
     let held: HashSet<String> = conn
         .prepare(
             "SELECT m.sha256 FROM member m JOIN member_root mr ON mr.member_id = m.id
-              WHERE mr.root_id = ?1",
+              WHERE mr.root_id = ?1
+             UNION
+             SELECT sha256 FROM spare WHERE root_id = ?1",
         )
         .and_then(|mut stmt| stmt.query_map([root.id], |r| r.get(0))?.collect())
         .map_err(failed)?;
@@ -1594,25 +1881,32 @@ fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec
         }
         kept.push(entry);
     }
-    // Two rows of one digest under one directory make two members, so a file
-    // moved and hashed before the pause would be read twice: by its held
-    // reading at its old path and by its digest at the new one, as a duplicate
-    // or a new volume until the Scan. Read only where a member of its bytes
-    // sits, it stands where its works last held it, and a copy hashed before
-    // the cancel waits for the Scan as a new file does (O336). A copy passes
-    // at a member's path of its own, or where no member of its bytes sits.
-    let homes: HashSet<(String, String)> = conn
-        .prepare(
-            "SELECT m.path, m.sha256 FROM member m JOIN member_root mr ON mr.member_id = m.id
-              WHERE mr.root_id = ?1",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_map([root.id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect()
-        })
-        .map_err(failed)?;
+    // Two rows of one digest under one directory make a member and its spare,
+    // or two members in a store from before copies until a derive rewrites it,
+    // so a file moved and hashed before the pause would be read twice: by its
+    // held reading at its old path and by its digest at the new one, as a
+    // duplicate or a new volume until the Scan. Read only where a member of its
+    // bytes sits, it stands where its works last held it, and a copy hashed
+    // before the cancel waits for the Scan as a new file does (O336). A copy
+    // passes at a member's path of its own, or where no member of its bytes sits.
+    let homes = |sql: &str| -> Result<HashSet<(String, String)>, String> {
+        conn.prepare(sql)
+            .and_then(|mut stmt| {
+                stmt.query_map([root.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(failed)
+    };
+    let members = homes(
+        "SELECT m.path, m.sha256 FROM member m JOIN member_root mr ON mr.member_id = m.id
+          WHERE mr.root_id = ?1",
+    )?;
+    // A spare passes at its own path too, or it would leave its edition while
+    // paused. It houses nothing: where the directory holds the bytes only as a
+    // copy beside a spare of them, that would set the copy aside.
+    let spares = homes("SELECT path, sha256 FROM spare WHERE root_id = ?1")?;
     // Joined as `classify` joins a candidate's path.
-    let at_home = |entry: &Entry| {
+    let at = |homes: &HashSet<(String, String)>, entry: &Entry| {
         entry.sha256.as_ref().is_some_and(|sha256| {
             let path = root.path.join(&entry.rel_path);
             homes.contains(&(path.to_string_lossy().into_owned(), sha256.clone()))
@@ -1620,7 +1914,7 @@ fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec
     };
     let housed: HashSet<String> = kept
         .iter()
-        .filter(|entry| !chapters.contains(&entry.rel_path) && at_home(entry))
+        .filter(|entry| !chapters.contains(&entry.rel_path) && at(&members, entry))
         .filter_map(|entry| entry.sha256.clone())
         .collect();
     kept.retain(|entry| {
@@ -1629,7 +1923,8 @@ fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec
                 .sha256
                 .as_ref()
                 .is_none_or(|sha256| !housed.contains(sha256))
-            || at_home(entry)
+            || at(&members, entry)
+            || at(&spares, entry)
     });
     // What waits is what the rows claim as the walk saved them, less what
     // passed: a new folder volume, say. A chapter-only entry passed beneath it
@@ -1990,6 +2285,12 @@ fn classify(
         .to_string_lossy()
         .into_owned();
     let titled = resolved.title.clone();
+    let part = entry
+        .rel_path
+        .rsplit('/')
+        .next()
+        .and_then(taiyaku_read::part_number);
+    let through = resolved.through();
     into.staged.push(Staged {
         candidate: Candidate {
             path,
@@ -1997,11 +2298,19 @@ fn classify(
             root_id: root.id,
             sha256,
             pages,
+            // `admit` let in only a token naming a readable format.
+            format: entry
+                .format
+                .as_deref()
+                .and_then(taiyaku_read::Format::from_token)
+                .unwrap_or(taiyaku_read::Format::Unknown),
             chapter: resolved.chapter,
+            part,
             title: resolved.title.or(entry.title),
             kind: resolved.kind,
             language: resolved.language,
             copies: Vec::new(),
+            spares: Vec::new(),
             frozen: into.frozen.contains(&root.id),
             // `admit` passed only an entry a rule gave a series, so a series
             // no capture decided came from a rule's literal `set_series`.
@@ -2010,6 +2319,7 @@ fn classify(
         },
         series,
         volume: resolved.volume,
+        through,
         edition_key: resolved
             .edition_key
             .unwrap_or_else(|| DEFAULT_EDITION_KEY.to_string()),
@@ -2024,6 +2334,8 @@ struct Staged {
     candidate: Candidate,
     series: String,
     volume: Option<f64>,
+    /// A range's last volume, read with `volume`.
+    through: Option<f64>,
     edition_key: String,
     /// The title a rule captured, apart from the one the file declares that
     /// [`Candidate::title`] falls back to: only this one groups.
@@ -2031,8 +2343,8 @@ struct Staged {
 }
 
 /// File every staged entry once every root has been walked. **A byte-identical
-/// file under another directory is a copy, not more pages**, wherever that
-/// directory's rules would file it (the ruling of 2026-11-04): as a member it
+/// file is a copy or a spare, not more pages**, wherever its own rules would
+/// file it (the ruling of 2026-11-04, and copies spec §1): as a member it
 /// would show twice in one edition, or make a second group whose hub hashes
 /// the same `content_key`, and two groups would write one row in turn, the
 /// last one's directory holding it. The primary's rules name it. A volume
@@ -2042,7 +2354,6 @@ fn place(
     conn: &Connection,
     staged: Vec<Staged>,
     named_series: &mut BTreeSet<String>,
-    report: &mut DeriveReport,
 ) -> Result<BTreeMap<GroupKey, Group>, String> {
     let mut by_sha: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (at, entry) in staged.iter().enumerate() {
@@ -2052,33 +2363,34 @@ fn place(
             .push(at);
     }
     let mut copies: Vec<Vec<usize>> = vec![Vec::new(); staged.len()];
+    let mut spares: Vec<Vec<usize>> = vec![Vec::new(); staged.len()];
     let mut is_copy = vec![false; staged.len()];
     for (sha256, mut at) in by_sha {
-        let first = staged[at[0]].candidate.root_id;
-        if at.iter().all(|&i| staged[i].candidate.root_id == first) {
+        if at.len() < 2 {
             continue;
         }
         // The primary is the first in walk order (roots by id) once held
-        // copies are put first. Two such files under one directory stay two
-        // members: a `member_root` row is per directory, so a second copy
-        // there would have nothing to record it.
+        // copies, and within the first of their directories a member's own
+        // path, are put first.
+        // Under another directory the bytes are a copy, with a `member_root`
+        // row of its own; under one already holding them they are a spare, as
+        // a second row there would record nothing new.
         keep_primaries(conn, sha256, &staged, &mut at)?;
-        let mut primaries: Vec<usize> = Vec::new();
-        for i in at {
+        let Some((&primary, rest)) = at.split_first() else {
+            continue;
+        };
+        for &i in rest {
             let root = staged[i].candidate.root_id;
-            let primary = primaries.iter().copied().find(|&p| {
-                staged[p].candidate.root_id != root
-                    && copies[p]
-                        .iter()
-                        .all(|&k| staged[k].candidate.root_id != root)
-            });
-            match primary {
-                Some(p) => {
-                    copies[p].push(i);
-                    is_copy[i] = true;
-                }
-                None => primaries.push(i),
+            let held_there = staged[primary].candidate.root_id == root
+                || copies[primary]
+                    .iter()
+                    .any(|&k| staged[k].candidate.root_id == root);
+            if held_there {
+                spares[primary].push(i);
+            } else {
+                copies[primary].push(i);
             }
+            is_copy[i] = true;
         }
     }
 
@@ -2092,6 +2404,7 @@ fn place(
             mut candidate,
             series,
             volume,
+            through,
             edition_key,
             titled,
         }) = slots[at].take()
@@ -2108,28 +2421,44 @@ fn place(
                 });
             }
         }
+        for &k in &spares[at] {
+            if let Some(spare) = slots[k].take() {
+                candidate.spares.push(copy_sets::Spare {
+                    candidate: spare.candidate,
+                    how: crate::copies::How::Bytes,
+                    pair: None,
+                    unless_home: None,
+                    pages_before: 0,
+                });
+            }
+        }
         named_series.insert(series.clone());
         // No volume here means no chapter either — `classify` returned for
         // that case — so this is the entry the rules placed in a series and
         // nothing more: keyed to the title a rule gave it, or else to itself.
         // See [`GroupKey`].
-        let key = own_key(&series, volume, titled.as_deref(), &candidate.rel_path);
+        let key = own_key(
+            &series,
+            volume,
+            through,
+            titled.as_deref(),
+            &candidate.rel_path,
+        );
         let group = groups.entry(key).or_insert_with(|| Group {
             series,
             volume,
+            through,
             editions: BTreeMap::new(),
+            shown_by: BTreeMap::new(),
+            copy_of: BTreeMap::new(),
+            automatic: BTreeMap::new(),
             hub_hint: None,
         });
-        let edition = group.editions.entry(edition_key).or_default();
-        // Counted here rather than from the finished group, because "how many
-        // entries joined something" and "how many members an edition ended
-        // with" differ by one per edition and this is the number that means
-        // something: one entry joining another's page sequence. A copy joins
-        // no page sequence and is not one.
-        if !edition.is_empty() {
-            report.merged += 1;
-        }
-        edition.push(candidate);
+        group
+            .editions
+            .entry(edition_key)
+            .or_default()
+            .push(candidate);
     }
     Ok(groups)
 }
@@ -2423,22 +2752,21 @@ fn unchanged(
         return Ok(None);
     };
 
-    let (series, series_hand, volume, volume_hand): (
-        Option<i64>,
-        Option<i64>,
-        Option<f64>,
-        Option<f64>,
-    ) = conn
+    let (series, series_hand, volume, volume_hand, volume_end): HeldAddress = conn
         .prepare_cached(
-            "SELECT series_id, series_id_hand, volume, volume_hand FROM work WHERE id = ?1",
+            "SELECT series_id, series_id_hand, volume, volume_hand, volume_end
+               FROM work WHERE id = ?1",
         )
         .and_then(|mut q| {
             q.query_row([work_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
         })
         .map_err(|e| format!("reading work {work_id}: {e}"))?;
-    if series != Some(series_hand.unwrap_or(series_id)) || volume != volume_hand.or(group.volume) {
+    if series != Some(series_hand.unwrap_or(series_id))
+        || volume != volume_hand.or(group.volume)
+        || volume_end != end_after(volume_hand, group.through)
+    {
         return Ok(None);
     }
     if !crate::migrate::absorbed(conn, work_id, crate::migrate::LIBRARY)?
@@ -2449,6 +2777,7 @@ fn unchanged(
 
     let held_editions = held_editions_of(conn, work_id)?;
     let held_members = held_members_of(conn, work_id)?;
+    let held_spares = held_spares_of(conn, work_id)?;
     let restored = crate::import::held_member_meta(conn, work_id)?;
     let mut kept = 0;
     let mut named = 0;
@@ -2473,6 +2802,11 @@ fn unchanged(
             || edition.kind != edition.kind_hand.clone().or(metadata.kind)
             || edition.language != edition.language_hand.clone().or(metadata.language)
             || edition.joined_by != joined_by(candidates)
+            || edition.shown_by.as_deref() != group.shown_by.get(&edition.key).map(|by| by.as_str())
+            || edition.copy_of.as_ref() != group.copy_of.get(&edition.key)
+            || edition.automatic.as_ref() != group.automatic.get(&edition.key)
+            || held_spares.get(&edition.id).map_or(&[][..], Vec::as_slice)
+                != spare_rows(candidates).as_slice()
         {
             return Ok(None);
         }
@@ -2512,6 +2846,54 @@ fn unchanged(
     }))
 }
 
+/// A work's `(series_id, series_id_hand, volume, volume_hand, volume_end)`, as
+/// [`unchanged`] compares them with a group's.
+type HeldAddress = (
+    Option<i64>,
+    Option<i64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+);
+
+/// The paths of `work_id`'s members that a range's group holds this derive.
+fn ranges_on(conn: &Connection, work_id: i64, placed: &Placed) -> Result<BTreeSet<String>, String> {
+    let paths: Vec<String> = conn
+        .prepare_cached(
+            "SELECT m.path FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1",
+        )
+        .and_then(|mut stmt| stmt.query_map([work_id], |r| r.get(0))?.collect())
+        .map_err(|e| format!("reading the files of work {work_id}: {e}"))?;
+    Ok(paths
+        .into_iter()
+        .filter(|path| placed.ranged.contains(path))
+        .collect())
+}
+
+/// Titles `work_id` again by `title`, what its files derive to now. The
+/// derived title is written whatever a person set and shown only where they
+/// set none, as `import::update_work` writes a reimport's: a hand title
+/// cleared later falls back to it (`librarydoc::apply`), so one left as it
+/// was under a hand title would bring back a name the work has lost.
+fn retitled(conn: &Connection, work_id: i64, title: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE work SET title_derived = ?1, title = COALESCE(title_hand, ?1) WHERE id = ?2",
+        rusqlite::params![title, work_id],
+    )
+    .map_err(|e| format!("retitling work {work_id} after its range left: {e}"))?;
+    Ok(())
+}
+
+/// The `work.volume_end` a derive leaves: the range's end, unless a person
+/// set the volume by hand, which numbers the book as a later rule's volume
+/// does and so ends the range ([`crate::rules::Resolved::through`]).
+/// [`write_work`]'s `UPDATE` writes this rule in SQL; the two must agree, or
+/// [`unchanged`] rewrites the work on every derive.
+fn end_after(volume_hand: Option<f64>, through: Option<f64>) -> Option<f64> {
+    through.filter(|_| volume_hand.is_none())
+}
+
 /// One `edition` row of a work, as [`unchanged`] compares it.
 struct EditionRow {
     id: i64,
@@ -2524,13 +2906,16 @@ struct EditionRow {
     language: Option<String>,
     language_hand: Option<String>,
     joined_by: Option<i64>,
+    shown_by: Option<String>,
+    copy_of: Option<String>,
+    automatic: Option<String>,
 }
 
 fn held_editions_of(conn: &Connection, work_id: i64) -> Result<Vec<EditionRow>, String> {
     let failed = |e: rusqlite::Error| format!("reading the editions of work {work_id}: {e}");
     conn.prepare_cached(
         "SELECT id, key, label, label_hand, label_derived, kind, kind_hand,
-                language, language_hand, joined_by
+                language, language_hand, joined_by, shown_by, copy_of, automatic
            FROM edition WHERE work_id = ?1",
     )
     .map_err(failed)?
@@ -2546,6 +2931,9 @@ fn held_editions_of(conn: &Connection, work_id: i64) -> Result<Vec<EditionRow>, 
             language: r.get(7)?,
             language_hand: r.get(8)?,
             joined_by: r.get(9)?,
+            shown_by: r.get(10)?,
+            copy_of: r.get(11)?,
+            automatic: r.get(12)?,
         })
     })
     .map_err(failed)?
@@ -2614,15 +3002,110 @@ fn held_members_of(conn: &Connection, work_id: i64) -> Result<Vec<MemberRow>, St
     .map_err(failed)
 }
 
-/// Build one group's document and hand it to
-/// [`crate::import::scanned_inserting`], then write the columns the document
-/// cannot carry — `work.series_id`, `work.volume`, a new row's `work.slug`
-/// and, through [`write_chapters`], `member.chapter_declared` — and apply a
-/// hand document at this work's address that nothing has absorbed.
-/// A held work [`unchanged`] finds already written is left as it stands.
+/// One `spare` row, as [`write_spares`] writes it and [`unchanged`]
+/// compares it.
+#[derive(Debug, PartialEq, Eq)]
+struct SpareAt {
+    ordinal: i64,
+    path: String,
+    sha256: String,
+    root_id: Option<i64>,
+    pages: i64,
+    how: String,
+    pair_id: Option<i64>,
+    pages_before: i64,
+}
+
+/// The `spare` rows of one edition's candidates, in the order [`held_spares_of`] reads them
+/// back: one per path holding a spare's bytes, the path they are held at first, as
+/// [`keep_primaries`] reads that row as where they are held, then its copies' paths, each at the
+/// spare's place in pick order, which follows the files in page order. A path is written once, as
+/// `spare` holds one row per path of an edition. Each counts the pages before it in its copy from
+/// the edition's first page, so a spare a later file holds, its bytes again, stands where that
+/// file does.
+fn spare_rows(candidates: &[Candidate]) -> Vec<SpareAt> {
+    let mut before = 0_u32;
+    let spares = in_page_order(candidates).into_iter().flat_map(|candidate| {
+        let start = before;
+        before = before.saturating_add(candidate.pages);
+        candidate.spares.iter().map(move |spare| (start, spare))
+    });
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for (ordinal, (start, spare)) in (0_i64..).zip(spares) {
+        let file = &spare.candidate;
+        let mut copies: Vec<(i64, &String)> =
+            file.copies.iter().map(|k| (k.root_id, &k.path)).collect();
+        copies.sort_by(|a, b| a.1.cmp(b.1));
+        let at = std::iter::once((file.root_id, &file.path)).chain(copies);
+        for (root_id, path) in at {
+            if seen.insert(path) {
+                rows.push(SpareAt {
+                    ordinal,
+                    path: path.clone(),
+                    sha256: file.sha256.clone(),
+                    root_id: Some(root_id),
+                    pages: i64::from(file.pages),
+                    how: spare.how.as_str().to_owned(),
+                    pair_id: spare.pair.map(|(pair, _)| pair),
+                    pages_before: i64::from(start.saturating_add(spare.pages_before)),
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// Every `spare` row of a work, by edition id, as [`spare_rows`] orders
+/// them: [`write_spares`] inserts them in that order, so their ids keep it.
+fn held_spares_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<i64, Vec<SpareAt>>, String> {
+    let failed = |e: rusqlite::Error| format!("reading the spares of work {work_id}: {e}");
+    let rows = conn
+        .prepare_cached(
+            "SELECT s.edition_id, s.ordinal, s.path, s.sha256, s.root_id, s.pages, s.how, s.pair_id,
+                    s.pages_before
+               FROM spare s JOIN edition e ON e.id = s.edition_id
+              WHERE e.work_id = ?1
+              ORDER BY s.edition_id, s.ordinal, s.id",
+        )
+        .map_err(failed)?
+        .query_map([work_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                SpareAt {
+                    ordinal: r.get(1)?,
+                    path: r.get(2)?,
+                    sha256: r.get(3)?,
+                    root_id: r.get(4)?,
+                    pages: r.get(5)?,
+                    how: r.get(6)?,
+                    pair_id: r.get(7)?,
+                    pages_before: r.get(8)?,
+                },
+            ))
+        })
+        .map_err(failed)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed)?;
+    let mut by_edition: BTreeMap<i64, Vec<SpareAt>> = BTreeMap::new();
+    for (edition, row) in rows {
+        by_edition.entry(edition).or_default().push(row);
+    }
+    Ok(by_edition)
+}
+
+/// Each edition whose shown copy a derive changed, by work and key.
+type Changed = Vec<(i64, String)>;
+
+/// Hand one group's document to [`crate::import::scanned_inserting`], then
+/// write what it cannot carry (`work.series_id`, `work.volume`, a new row's
+/// `work.slug`, and through [`write_chapters`] `member.chapter_declared`) and
+/// apply a hand document at this work's address that nothing has absorbed. A
+/// held work [`unchanged`] finds already written is left as it stands.
 ///
-/// Returns the `work_id` it resolved, written or left, for [`superseded`], and
-/// the hub its `content_key` is hashed over, for [`joins::move_left_behind`].
+/// Returns the work it resolved, written or left, for [`superseded`]; the hub
+/// its `content_key` is hashed over, for [`joins::move_left_behind`]; and
+/// each edition whose shown copy changed, for [`joins::write_alignments`].
 fn write_work(
     conn: &Connection,
     series_id: i64,
@@ -2631,9 +3114,10 @@ fn write_work(
     documents: Documents,
     unread: &mut BTreeMap<i64, String>,
     report: &mut DeriveReport,
-) -> Result<(i64, String), String> {
+) -> Result<(i64, String, Changed), String> {
     report.editions += group.editions.len();
     report.members += group.editions.values().map(Vec::len).sum::<usize>();
+    report.ranged += usize::from(group.through.is_some());
     // **A work with nothing to write takes no write lock — O272.** Every pass
     // below would rewrite a held work's rows, and the `BEGIN IMMEDIATE` holds
     // the lock a page turn's save waits for, so a scan where no file changed
@@ -2650,7 +3134,7 @@ fn write_work(
             .filter(|candidates| resolved_metadata(candidates).refused)
             .count();
         report.works += 1;
-        return Ok((held.work_id, held.hub));
+        return Ok((held.work_id, held.hub, Vec::new()));
     }
     // **One commit for the work, not one per statement — O210.** Every commit
     // waits for the disk. Everything below runs on `conn` inside this scope —
@@ -2674,18 +3158,45 @@ fn write_work(
     // overwrites it — the only place that value is still readable — so it is
     // saved here rather than re-derived from `work.content_key` after the
     // fact, which is what a caller with no memory of `held` would have to do.
+    let content_key = crate::identity::content_key(&doc)?;
     let mut rekeyed_from = None;
     if let Some((held_id, _, held_key)) = &held
-        && *held_key != crate::identity::content_key(&doc)?
+        && *held_key != content_key
     {
         report.rekeyed += 1;
         rekeyed_from = Some((held_key.clone(), crate::hand::path_for(conn, *held_id)?));
     }
+    // Before the import, which restores each held page flag by edition key and
+    // page, onto the work it will resolve: by content, else at the address.
+    let writes_onto = match crate::import::find_by_key(conn, &content_key)? {
+        Some(id) => Some(id),
+        None => held.as_ref().map(|(id, _, _)| *id),
+    };
+    let mut changed = Vec::new();
+    if let Some(at) = writes_onto {
+        let (dropped, keys) = drop_flags_off_old_copies(conn, at, group)?;
+        report.dropped_page_flags += dropped;
+        changed.extend(keys.into_iter().map(|key| (at, key)));
+    }
     // The second identity probe: this work's address, for a work that has no
     // document to be addressed by. Without it, the changed files above would
     // mint a second row and leave the reader's progress on the first.
-    let (work_id, inserted) =
-        crate::import::scanned_inserting(conn, &doc, held.map(|(id, _, _)| id))?;
+    let held_id = held.as_ref().map(|(id, _, _)| *id);
+    let ranges_before = match held_id {
+        Some(id) if !placed.ranged.is_empty() => ranges_on(conn, id, placed)?,
+        _ => BTreeSet::new(),
+    };
+    let (work_id, inserted) = crate::import::scanned_inserting(conn, &doc, held_id)?;
+    // A derived title names the files its work holds. A ranged file leaving
+    // for a book of its own takes its name with it (`v01-03` sorts before
+    // `v01`), so the work is titled again from what it holds now, where a
+    // scan keeps a derived title otherwise (`import::update_work`).
+    if held_id == Some(work_id)
+        && !ranges_before.is_empty()
+        && ranges_before != ranges_on(conn, work_id, placed)?
+    {
+        retitled(conn, work_id, &doc.work.title)?;
+    }
     // **Counted after the import, where `rekeyed` above had to be counted
     // before it.** The two are not the same shape: a `content_key` is
     // overwritten by the import, so the old value is gone once it returns,
@@ -2867,11 +3378,34 @@ fn write_work(
     // everything else re-derives, every scan, as it does for a work nobody
     // has edited.
     conn.execute(
+        // A work whose range changes is titled by what it is now (copies spec
+        // §2): by its range where it gains an end or its end or first volume
+        // moves, by its file where the end goes. A scan keeps a found row's
+        // title otherwise, which would name a range the work no longer is. A
+        // hand title stands over the derived one, which is written under it
+        // as [`retitled`] writes it, and the slug stays. Each `CASE` reads the
+        // row as it was before this `UPDATE`, so only that derive retitles.
         "UPDATE work
-            SET series_id = COALESCE(series_id_hand, ?1),
-                volume    = COALESCE(volume_hand, ?2)
-          WHERE id = ?3",
-        rusqlite::params![series_id, group.volume, work_id],
+            SET series_id  = COALESCE(series_id_hand, ?1),
+                volume     = COALESCE(volume_hand, ?2),
+                volume_end = CASE WHEN volume_hand IS NULL THEN ?3 END,
+                title_derived = CASE WHEN volume_hand IS NULL
+                                      AND (volume_end IS NOT ?3
+                                           OR (?3 IS NOT NULL AND volume IS NOT ?2))
+                                     THEN ?5 ELSE title_derived END,
+                title = CASE WHEN volume_hand IS NULL
+                              AND (volume_end IS NOT ?3
+                                   OR (?3 IS NOT NULL AND volume IS NOT ?2))
+                             THEN COALESCE(title_hand, ?5) ELSE title END
+          WHERE id = ?4",
+        // `volume_end` is [`end_after`] in SQL.
+        rusqlite::params![
+            series_id,
+            group.volume,
+            group.through,
+            work_id,
+            doc.work.title
+        ],
     )
     .map_err(|e| format!("attaching work {work_id} to series {series_id}: {e}"))?;
     // **The slug is minted here, and only for a row the import inserted
@@ -2883,14 +3417,16 @@ fn write_work(
     }
     write_edition_metadata(conn, work_id, group, report)?;
     write_joined_by(conn, work_id, group)?;
+    write_spares(conn, work_id, group)?;
     write_chapters(conn, work_id, group)?;
     tx.commit()
         .map_err(|e| format!("committing work {work_id}: {e}"))?;
     report.works += 1;
-    Ok((work_id, doc.hub))
+    Ok((work_id, doc.hub, changed))
 }
 
-/// One member as [`superseded`] reads it.
+/// One member, one spare found by name or by bytes, or one copy this derive
+/// read, as [`superseded`] reads it.
 struct HeldDigest {
     /// The edition it sits on — needed to test whether this derive derived
     /// this row (see [`superseded`]'s condition 3), which `work_id` alone
@@ -2948,10 +3484,46 @@ fn digests_by_work(conn: &Connection) -> Result<BTreeMap<i64, Vec<HeldDigest>>, 
     Ok(by_work)
 }
 
-/// Works whose every member is now held — at the same `(root_id, path,
-/// sha256)`, on an edition this derive derived — by a work this derive
-/// derived, paired with the work that holds it. Detection only — see
-/// [`DeriveReport::emptied_works`]; nothing here moves or deletes a row.
+/// Every spare found by name or by bytes, by work id, as [`digests_by_work`]
+/// reads members: [`superseded`] holds one as it holds a member, so a rule
+/// that files a volume where its copy is folds the old work onto the one
+/// showing the copy, as any rule change does, and `fold::edition_map` maps
+/// the old edition onto the one holding its file as a spare. Never a spare
+/// found by content, whose work's rows stay on the old work (copies spec §4).
+fn spares_by_work(conn: &Connection) -> Result<BTreeMap<i64, Vec<HeldDigest>>, String> {
+    let failed = |e: rusqlite::Error| format!("reading spare digests: {e}");
+    let rows: Vec<(i64, HeldDigest)> = conn
+        .prepare(
+            "SELECT e.work_id, e.key, s.path, s.sha256, s.root_id
+               FROM spare s JOIN edition e ON e.id = s.edition_id
+              WHERE s.how IN ('name', 'bytes')",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    HeldDigest {
+                        edition_key: row.get(1)?,
+                        path: row.get(2)?,
+                        sha256: row.get(3)?,
+                        root_id: row.get(4)?,
+                    },
+                ))
+            })?
+            .collect()
+        })
+        .map_err(failed)?;
+    let mut by_work: BTreeMap<i64, Vec<HeldDigest>> = BTreeMap::new();
+    for (work_id, digest) in rows {
+        by_work.entry(work_id).or_default().push(digest);
+    }
+    Ok(by_work)
+}
+
+/// Works whose every member is now held at the same `(root_id, path, sha256)`
+/// by a work this derive derived, on an edition it derived, as a member, a
+/// spare found by name or bytes or a copy it read, paired with that work.
+/// Detection only ([`DeriveReport::emptied_works`]): moves and deletes nothing.
 ///
 /// **The five conditions, and why each is needed.** A work qualifies when:
 ///
@@ -2986,16 +3558,14 @@ fn digests_by_work(conn: &Connection) -> Result<BTreeMap<i64, Vec<HeldDigest>>, 
 /// containment check, and `scan_entry` is unique on `(root_id, rel_path)`, so
 /// registering `/srv/manga` and then `/srv/manga/Extras` walks everything
 /// under `Extras` twice, as two rows with different `rel_path`s but identical
-/// absolute `path` and `sha256`. The rules can resolve those two rows into two
-/// different works, and letting either one leave `held` through any of the
-/// three routes above then produces every symptom of a fold over material
-/// that never moved: same path, same digest, and both roots still present so
-/// condition 4 excludes neither side. `root_id` equality on top of `path` and
-/// `sha256` separates that shape from an actual fold cleanly: O73's own
-/// reproduction has the candidate's member and the covering member descend
-/// from the same `scan_entry` under the same root, so the two ids are equal by
-/// construction, and [`write_roots`] guarantees the covering member carries
-/// one at all.
+/// absolute `path` and `sha256`. A store from before copies can hold them as
+/// two works, and either leaving `held` by a route above looks like a fold
+/// over material that never moved, both roots present so condition 4 excludes
+/// neither. O73's own reproduction has both members descend from one
+/// `scan_entry`, so their ids are equal by construction ([`write_roots`] gives
+/// the covering one an id). A copy this derive read under the second root
+/// carries that root's id, so it covers such a work on purpose: one file is
+/// one member however many roots walk it (overlapping-libraries spec §1).
 ///
 /// **(3) requires the covering row to sit on an edition this derive
 /// derived, not merely on a work it derived.** Such a work can still
@@ -3038,11 +3608,13 @@ fn superseded(
     conn: &Connection,
     written: &BTreeSet<i64>,
     written_editions: &BTreeSet<(i64, String)>,
+    copied: &BTreeMap<i64, Vec<HeldDigest>>,
 ) -> Result<Vec<(i64, i64)>, String> {
     if written.is_empty() {
         return Ok(Vec::new());
     }
     let held = digests_by_work(conn)?;
+    let spared = spares_by_work(conn)?;
 
     // Borrowed once rather than cloning `edition_key` per member below: a
     // work id's written edition keys as `&str`, borrowed straight out of
@@ -3076,7 +3648,18 @@ fn superseded(
         let Some(editions) = wrote_editions.get(&work_id) else {
             continue;
         };
-        for member in held.get(&work_id).into_iter().flatten() {
+        // A copy this derive read is the file at that path, filed under a
+        // member of its bytes on this work: a store from before copies holds
+        // it as a work of its own, which a derive from scratch never makes
+        // (copies spec §1), so that work folds here as one whose file became
+        // a spare does.
+        let evidence = held
+            .get(&work_id)
+            .into_iter()
+            .chain(spared.get(&work_id))
+            .chain(copied.get(&work_id))
+            .flatten();
+        for member in evidence {
             if !editions.contains(member.edition_key.as_str()) {
                 continue;
             }
@@ -3139,6 +3722,544 @@ fn superseded(
     Ok(found)
 }
 
+/// What this derive filed as a spare, by path with its work, and wrote as a
+/// member of an edition, by digest and by path (a copy's paths too), each
+/// path with the work and key it shows under, each path of a copy it showed
+/// as an edition of its own beside its set's best, and each path a content
+/// move brought with the key it left, which [`retire`] reads an edition left
+/// standing against; and each copy it read under another directory, by work,
+/// which [`superseded`] holds as it holds a member.
+#[derive(Default)]
+struct Wrote {
+    spare_paths: HashMap<String, i64>,
+    members: HashSet<String>,
+    member_paths: HashMap<String, (i64, String)>,
+    copy_paths: HashSet<String>,
+    moved: HashMap<String, String>,
+    copies: BTreeMap<i64, Vec<HeldDigest>>,
+}
+
+impl Wrote {
+    fn add(&mut self, work_id: i64, group: &Group) {
+        for (key, candidate) in group
+            .editions
+            .iter()
+            .flat_map(|(key, candidates)| candidates.iter().map(move |c| (key, c)))
+        {
+            self.members.insert(candidate.sha256.clone());
+            self.member_paths.extend(
+                candidate
+                    .paths()
+                    .map(|path| (path.clone(), (work_id, key.clone()))),
+            );
+            if group.copy_of.contains_key(key) {
+                self.copy_paths.extend(candidate.paths().cloned());
+            }
+            for spare in &candidate.spares {
+                self.spare_paths
+                    .extend(spare.candidate.paths().map(|path| (path.clone(), work_id)));
+            }
+            // A copy under a paused directory is its held reading, which this
+            // derive did not read.
+            for copy in candidate.copies.iter().filter(|copy| !copy.frozen) {
+                self.copies.entry(work_id).or_default().push(HeldDigest {
+                    edition_key: key.clone(),
+                    path: copy.path.clone(),
+                    sha256: candidate.sha256.clone(),
+                    root_id: Some(copy.root_id),
+                });
+            }
+        }
+    }
+}
+
+/// Delete each edition this derive did not write that holds a file it filed
+/// as a spare, a `<key>-N` holding one it shows under `<key>` or a renumbered
+/// `<key>-M` (copies spec §5), one a content move left on the mover's work, or
+/// one of a work no group wrote whose files other works hold, each other file
+/// a spare, a member it wrote or gone, and answer each work's retired keys:
+/// standing, it would serve a spare or show a file twice. Readers' rows wait
+/// on the work and key; flags, credits and spare rows go with it. One holding
+/// a file this derive cannot account for stands ([`DeriveReport::unretired_editions`]).
+fn retire(
+    conn: &Connection,
+    written_editions: &BTreeSet<(i64, String)>,
+    wrote: &Wrote,
+    hubs: &BTreeMap<i64, String>,
+    documents: Documents,
+    report: &mut DeriveReport,
+) -> Result<BTreeMap<i64, Vec<String>>, String> {
+    let mut retired: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    if !may_retire(conn, wrote, hubs)? {
+        return Ok(retired);
+    }
+    let failed = |e: rusqlite::Error| format!("reading which editions hold spares: {e}");
+    type Row = (i64, i64, String, String, bool, String, String, Option<i64>);
+    let rows: Vec<Row> = conn
+        .prepare(
+            "SELECT e.id, e.work_id, e.key, w.hub, e.copy_of IS NOT NULL,
+                    m.sha256, m.path, m.root_id
+               FROM edition e JOIN work w ON w.id = e.work_id
+               JOIN member m ON m.edition_id = e.id
+              ORDER BY e.work_id, e.key, m.ordinal",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect()
+        })
+        .map_err(failed)?;
+    // Each edition this derive did not write, by `(work, key)`: its id,
+    // whether it is its work's hub, whether it was stored as a copy shown as
+    // an edition of its own, and its members' paths, digests and directories.
+    type Held = (i64, bool, bool, Vec<(String, String, Option<i64>)>);
+    let mut editions: BTreeMap<(i64, String), Held> = BTreeMap::new();
+    for (id, work, key, hub, is_copy, sha256, path, root_id) in rows {
+        if written_editions.contains(&(work, key.clone())) {
+            continue;
+        }
+        let is_hub = hub == key;
+        let (_, _, _, members) = editions
+            .entry((work, key))
+            .or_insert_with(|| (id, is_hub, is_copy, Vec::new()));
+        members.push((sha256, path, root_id));
+    }
+    // Each work no group wrote whose every file still scanned this derive
+    // wrote as a member of other works, two or more, so `superseded` named
+    // none to fold it into and each file would stand on two works, as no
+    // derive from scratch leaves one. All its editions go, so its hub names
+    // none beside one that stands; it stands with no edition and its
+    // readers' rows, as a refused fold leaves one.
+    let mut scanned = Scanned::new(conn)?;
+    let mut held_elsewhere: BTreeMap<i64, Option<BTreeSet<i64>>> = BTreeMap::new();
+    for ((work, _), (_, _, _, members)) in &editions {
+        if hubs.contains_key(work) {
+            continue;
+        }
+        let on = held_elsewhere
+            .entry(*work)
+            .or_insert_with(|| Some(BTreeSet::new()));
+        for (_, path, root_id) in members {
+            match (on.as_mut(), wrote.member_paths.get(path), root_id) {
+                (Some(works), Some((at, _)), Some(_)) => {
+                    works.insert(*at);
+                }
+                // A file gone from the scan is accounted, as the retirement
+                // below counts it. A paused directory keeps its files scanned,
+                // so one it holds keeps every edition standing.
+                (Some(_), None, Some(root_id)) if scanned.gone(*root_id, path)? => {}
+                _ => *on = None,
+            }
+        }
+    }
+    let scattered: BTreeSet<i64> = held_elsewhere
+        .into_iter()
+        .filter(|(_, on)| on.as_ref().is_some_and(|works| works.len() >= 2))
+        .map(|(work, _)| work)
+        .collect();
+    for ((work, key), (id, is_hub, is_copy, members)) in editions {
+        // By path: an edition serves a spare only by holding its file, and
+        // one holding a file this derive shows, a spare's bytes or not, stands
+        // as it would with no copy. A copy shown as an edition of its own
+        // beside its set's best counts as the spare the switch off makes it,
+        // so whether the switch or what made the copy came first does not
+        // decide if its file stands on two works. A file under no directory
+        // is outside what a scan derives, as an imported work's are.
+        let spare = |(_, path, root_id): &(String, String, Option<i64>)| {
+            root_id.is_some()
+                && (wrote.copy_paths.contains(path)
+                    || (wrote.spare_paths.contains_key(path)
+                        && !wrote.member_paths.contains_key(path)))
+        };
+        // A copy keeps its key while it stays apart, and a gone copy's key
+        // stays held ([`copy_sets::pick`]): only a file shown again under its
+        // set's key or another of its copies' retires one.
+        let renumbered = copy_set_of(&key).is_some_and(|set| {
+            members.iter().any(|(_, path, root_id)| {
+                root_id.is_some()
+                    && wrote.member_paths.get(path).is_some_and(|(at, shown)| {
+                        *at == work && (shown == set || copy_set_of(shown) == Some(set))
+                    })
+            })
+        });
+        // The edition a content move left on the mover's work, each of its
+        // files now on another work's set (copies spec §4).
+        let left = members.iter().all(|(_, path, root_id)| {
+            root_id.is_some()
+                && wrote.moved.get(path) == Some(&key)
+                && wrote
+                    .member_paths
+                    .get(path)
+                    .map(|(at, _)| *at)
+                    .or_else(|| wrote.spare_paths.get(path).copied())
+                    .is_some_and(|at| at != work)
+        });
+        // A copy stands as an edition of its own only beside its set's best.
+        // Once this derive wrote each of its files as a member elsewhere, as a
+        // rule taking the copy out of its set does, it goes, as the spare it
+        // is with the switch off goes; standing, it would leave its file on
+        // two works or not by the order of the rule and the switch.
+        let set_left = is_copy
+            && members.iter().all(|(_, path, root_id)| {
+                root_id.is_some() && wrote.member_paths.contains_key(path)
+            });
+        if !renumbered
+            && !left
+            && !set_left
+            && !scattered.contains(&work)
+            && !members.iter().any(spare)
+        {
+            continue;
+        }
+        let mut accounted = true;
+        for member in &members {
+            let (sha256, path, root_id) = member;
+            let Some(root_id) = root_id else {
+                accounted = false;
+                break;
+            };
+            if !(spare(member)
+                || wrote.members.contains(sha256)
+                || wrote.member_paths.contains_key(path)
+                || scanned.gone(*root_id, path)?)
+            {
+                accounted = false;
+                break;
+            }
+        }
+        if !accounted {
+            report.unretired_editions += 1;
+            continue;
+        }
+        // A scan never writes `work.hub`, so a retired hub would leave its
+        // work naming an edition it does not hold: it takes the hub this
+        // derive hashed its `content_key` over, and its hand document follows,
+        // as `joins::move_left_behind` moves one for a hub that moved.
+        let given = hubs.get(&work).filter(|_| is_hub);
+        let tx = crate::Nested::open(conn, "derive_retire")
+            .map_err(|e| format!("starting to retire edition `{key}` of work {work}: {e}"))?;
+        // Before the delete, while the hub edition that addresses the document
+        // still stands.
+        let held_at = match (given, documents) {
+            (Some(_), Documents::Reconcile) => crate::hand::path_for(&tx, work)?,
+            _ => None,
+        };
+        // What a person set on the edition goes with it, counted as a fold
+        // counts what its delete takes; its spread flags too, which no fold
+        // carries from here.
+        let spreads: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM page_flag WHERE edition_id = ?1 AND kind = 'spread'",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("counting the spread flags of `{key}` of work {work}: {e}"))?;
+        report.discarded_rows += crate::fold::discarded(&tx, work, Some(&key))?
+            + usize::try_from(spreads).unwrap_or(usize::MAX);
+        tx.execute("DELETE FROM edition WHERE id = ?1", [id])
+            .map_err(|e| format!("retiring edition `{key}` of work {work}: {e}"))?;
+        if let Some(given) = given {
+            tx.execute(
+                "UPDATE work SET hub = ?2 WHERE id = ?1",
+                rusqlite::params![work, given],
+            )
+            .map_err(|e| format!("giving work {work} a hub it holds: {e}"))?;
+        }
+        tx.commit().map_err(|e| {
+            format!("committing the retirement of edition `{key}` of work {work}: {e}")
+        })?;
+        // After the commit, as `write_work` renames after a rekey, so a
+        // rollback never strands the document.
+        if let Some(old) = held_at {
+            crate::hand::rename_from(conn, work, &old)?;
+        }
+        report.retired_editions += 1;
+        // Counted kept by the write of a work this derive wrote, and no
+        // longer standing.
+        if hubs.contains_key(&work) {
+            report.kept_editions = report.kept_editions.saturating_sub(1);
+        }
+        retired.entry(work).or_default().push(key);
+    }
+    Ok(retired)
+}
+
+/// Delete the spare rows of each edition this derive did not write on a work
+/// it wrote, with the reason it showed its copy over them: an edition the
+/// import keeps because the scan no longer names it, as a key the switch, a
+/// pick or a rule took away leaves, holds what an earlier derive filed as its
+/// spares, which may now be shown elsewhere or gone. Not under a paused
+/// directory, whose files this derive does not read (O320), nor on a work it
+/// did not write, which a fold places by its own spares.
+fn clear_unwritten_spares(
+    conn: &Connection,
+    written: &BTreeSet<i64>,
+    written_editions: &BTreeSet<(i64, String)>,
+    frozen: &HashSet<i64>,
+) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("clearing spares no derive wrote: {e}");
+    let rows: Vec<(i64, i64, String, Option<i64>)> = conn
+        .prepare(
+            "SELECT e.id, e.work_id, e.key, s.root_id
+               FROM spare s JOIN edition e ON e.id = s.edition_id
+             UNION ALL
+             SELECT e.id, e.work_id, e.key, m.root_id
+               FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE EXISTS (SELECT 1 FROM spare s WHERE s.edition_id = e.id)",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .map_err(failed)?;
+    let mut paused: BTreeMap<i64, bool> = BTreeMap::new();
+    for (edition, work, key, root_id) in rows {
+        if !written.contains(&work) || written_editions.contains(&(work, key)) {
+            continue;
+        }
+        *paused.entry(edition).or_insert(false) |= root_id.is_some_and(|id| frozen.contains(&id));
+    }
+    for (edition, paused) in paused {
+        if !paused {
+            conn.execute("DELETE FROM spare WHERE edition_id = ?1", [edition])
+                .map_err(failed)?;
+            conn.execute(
+                "UPDATE edition SET shown_by = NULL WHERE id = ?1",
+                [edition],
+            )
+            .map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete each spare row of a work no group wrote whose file is gone from the
+/// scan, or this derive wrote as a member or a spare: such a work keeps the
+/// rows of the derive that last wrote it, and standing they would list a file
+/// the work does not hold, or one path as a member and a spare at once. An
+/// edition left with no spare shows no copy over another. Not under a paused
+/// directory (O320); a spare whose directory went (`root_id` NULL) only where
+/// this derive wrote its path, as no scan can say it is gone.
+fn clear_stale_spares(
+    conn: &Connection,
+    written: &BTreeSet<i64>,
+    wrote: &Wrote,
+    frozen: &HashSet<i64>,
+) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("clearing the spares of works no group wrote: {e}");
+    let rows: Vec<(i64, i64, i64, Option<i64>, String)> = conn
+        .prepare(
+            "SELECT s.id, s.edition_id, e.work_id, s.root_id, s.path
+               FROM spare s JOIN edition e ON e.id = s.edition_id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect()
+        })
+        .map_err(failed)?;
+    let mut scanned = Scanned::new(conn)?;
+    let mut cleared: BTreeSet<i64> = BTreeSet::new();
+    for (id, edition, work, root_id, path) in rows {
+        if written.contains(&work) || root_id.is_some_and(|root| frozen.contains(&root)) {
+            continue;
+        }
+        let stale = wrote.member_paths.contains_key(&path)
+            || wrote.spare_paths.contains_key(&path)
+            || match root_id {
+                Some(root) => scanned.gone(root, &path)?,
+                None => false,
+            };
+        if stale {
+            conn.execute("DELETE FROM spare WHERE id = ?1", [id])
+                .map_err(failed)?;
+            cleared.insert(edition);
+        }
+    }
+    for edition in cleared {
+        conn.execute(
+            "UPDATE edition SET shown_by = NULL
+              WHERE id = ?1 AND shown_by IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM spare WHERE edition_id = ?1)",
+            [edition],
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Whether [`retire`] has an edition to look for: this derive filed a spare
+/// or moved a copy by content, the store holds a key shaped as a copy's own,
+/// or a work no group wrote (`hubs` names each one written) holds an edition,
+/// whose files may all be members of other works. Asked first, so a library
+/// holding no copies, its every work written, reads no member row.
+fn may_retire(
+    conn: &Connection,
+    wrote: &Wrote,
+    hubs: &BTreeMap<i64, String>,
+) -> Result<bool, String> {
+    if !wrote.spare_paths.is_empty() || !wrote.moved.is_empty() {
+        return Ok(true);
+    }
+    let copy_key: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM edition WHERE key GLOB '*-[0-9]*')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("reading whether any edition is a copy's own: {e}"))?;
+    if copy_key {
+        return Ok(true);
+    }
+    let works: Vec<i64> = conn
+        .prepare("SELECT DISTINCT work_id FROM edition")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| format!("reading which works hold an edition: {e}"))?;
+    Ok(works.iter().any(|work| !hubs.contains_key(work)))
+}
+
+/// The key a copy's own key `<key>-N`, N from 2, was numbered from. N is
+/// ASCII digits alone, as [`may_retire`]'s GLOB finds them: `parse` would
+/// take `+2` too, a key retire is never asked about.
+fn copy_set_of(key: &str) -> Option<&str> {
+    let (set, n) = key.rsplit_once('-')?;
+    let digits = n.bytes().all(|b| b.is_ascii_digit());
+    (!set.is_empty() && digits && n.parse::<u32>().is_ok_and(|n| n >= 2)).then_some(set)
+}
+
+/// Whether a member's file is gone from the scan: no `scan_entry` of its
+/// directory at its path. Each directory's path is read once.
+struct Scanned<'c> {
+    conn: &'c Connection,
+    roots: HashMap<i64, PathBuf>,
+}
+
+impl<'c> Scanned<'c> {
+    fn new(conn: &'c Connection) -> Result<Self, String> {
+        let roots = conn
+            .prepare("SELECT id, path FROM root")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+                })?
+                .collect()
+            })
+            .map_err(|e| format!("reading the directories: {e}"))?;
+        Ok(Self { conn, roots })
+    }
+
+    /// A path outside its directory is not judged gone: what a scan cannot
+    /// name, it cannot say is missing.
+    fn gone(&mut self, root_id: i64, path: &str) -> Result<bool, String> {
+        let Some(rel_path) = self
+            .roots
+            .get(&root_id)
+            .and_then(|root| std::path::Path::new(path).strip_prefix(root).ok())
+        else {
+            return Ok(false);
+        };
+        self.conn
+            .prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2)",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    rusqlite::params![root_id, rel_path.to_string_lossy()],
+                    |r| r.get(0),
+                )
+            })
+            .map_err(|e| format!("reading whether {path} is still scanned: {e}"))
+    }
+}
+
+/// `why`, a refusal ending "nothing was moved and nothing was deleted", once
+/// [`retire`] has deleted editions `keys` of the work it refused.
+fn retired_after(why: &str, keys: &[String]) -> String {
+    let retired = format!(
+        "edition(s) `{}` were then retired, as their files are spares, shown elsewhere or \
+         gone, and their readers' rows wait on the work",
+        keys.join("`, `")
+    );
+    match why.strip_suffix("nothing was moved and nothing was deleted") {
+        Some(head) => format!("{head}nothing was moved; {retired}"),
+        None => format!("{why}; {retired}"),
+    }
+}
+
+/// Give each host's copy that the shown copy's pair made a spare by content
+/// back the way it was found, where the work `group` is written onto (by its
+/// content, else its address, as [`write_work`] resolves it) already holds
+/// it as a member or a spare by name or bytes: the set then sits on that
+/// copy's own work and keeps its readers' rows, and a spare by content would
+/// let a removal of the shown copy's directory take that work and its rows.
+fn settle_brought(
+    conn: &Connection,
+    series_id: i64,
+    group: &mut Group,
+    placed: &Placed,
+) -> Result<(), String> {
+    let mut spares = group
+        .editions
+        .values()
+        .flatten()
+        .flat_map(|candidate| &candidate.spares);
+    if !spares.any(|spare| spare.unless_home.is_some()) {
+        return Ok(());
+    }
+    let held = held_work(conn, series_id, group, placed)?;
+    let doc = document(group, held.as_ref().map(|(_, hub, _)| hub.as_str()));
+    let lands = match crate::import::find_by_key(conn, &crate::identity::content_key(&doc)?)? {
+        Some(id) => Some(id),
+        None => held.map(|(id, _, _)| id),
+    };
+    // By path or by digest, as a copy renamed or rewritten in place is still
+    // the copy that work held; never by a spare by content, which is where the
+    // set sitting on the mover's work keeps the host's copy.
+    let files: Vec<(String, String)> = match lands {
+        Some(work_id) => conn
+            .prepare_cached(
+                "SELECT m.path, m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+                  WHERE e.work_id = ?1
+                 UNION
+                 SELECT s.path, s.sha256 FROM spare s JOIN edition e ON e.id = s.edition_id
+                  WHERE e.work_id = ?1 AND s.how IN ('name', 'bytes')",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(|e| format!("reading the files work {work_id} holds: {e}"))?,
+        None => Vec::new(),
+    };
+    let (paths, digests): (HashSet<String>, HashSet<String>) = files.into_iter().unzip();
+    for spare in group
+        .editions
+        .values_mut()
+        .flatten()
+        .flat_map(|candidate| &mut candidate.spares)
+    {
+        if let Some(how) = spare.unless_home.take()
+            && (digests.contains(&spare.candidate.sha256)
+                || spare.candidate.paths().any(|path| paths.contains(path)))
+        {
+            spare.how = how;
+            spare.pair = None;
+        }
+    }
+    Ok(())
+}
+
 /// `ORDER BY` text putting a `work` row some directory holds — one with a
 /// member under a root — before one none does. See [`held_work`].
 const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
@@ -3154,9 +4275,9 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// circle. What the address *is* differs by group, and that is the whole of
 /// this function:
 ///
-/// **A group with a volume is addressed by `(series_id, volume)`** — columns
-/// migration 1 already carries. `volume IS ?2` rather than `=` is kept for
-/// the NULL case below rather than needed here.
+/// **A group with a volume is addressed by `(series_id, volume, volume_end)`**,
+/// so a range and the volume it starts at never take each other's row. `IS`
+/// rather than `=`, since a volume's `volume_end` is NULL.
 ///
 /// `ORDER BY … id`, first wins, because two rows really can sit at one address, and
 /// reading the hub off whichever one SQLite happened to return would make the
@@ -3167,9 +4288,9 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 ///
 /// **One derive can produce that state on its own.** `derive/tests.rs`'s
 /// `a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive` is the
-/// case: content decides before the address, so a duplicated download sends
-/// the second series' group onto the first's row, the `UPDATE` in
-/// [`write_work`] then stamps that row with the second series'
+/// case: content decides before the address, so one series' volume moved
+/// over another's sends the second series' group onto the first's row, the
+/// `UPDATE` in [`write_work`] then stamps that row with the second series'
 /// `(series_id, volume)`, and the row that used to hold that address keeps
 /// it. Two rows, one address.
 ///
@@ -3212,18 +4333,24 @@ fn held_work(
         // the import finds it by content for that group, and taking it here
         // would rekey it from under those files, leaving them on two works. A
         // follower's work is one once the volume it filled arrives.
-        let mine: GroupKey = (group.series.clone(), group.volume.map(f64::to_bits), None);
+        let mine: GroupKey = (
+            group.series.clone(),
+            group.volume.map(f64::to_bits),
+            group.through.map(f64::to_bits),
+            None,
+        );
         let rows: Vec<((i64, String, String), bool)> = conn
             .prepare_cached(&format!(
                 "SELECT id, hub, content_key, series_id_hand IS NULL AND volume_hand IS NULL
                    FROM work
-                  WHERE series_id = ?1 AND volume IS ?2
+                  WHERE series_id = ?1 AND volume IS ?2 AND volume_end IS ?3
                   ORDER BY {HELD_FIRST}, id"
             ))
             .and_then(|mut stmt| {
-                stmt.query_map(rusqlite::params![series_id, group.volume], |r| {
-                    Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?))
-                })?
+                stmt.query_map(
+                    rusqlite::params![series_id, group.volume, group.through],
+                    |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
+                )?
                 .collect()
             })
             .map_err(|e| format!("looking up an existing work at this volume: {e}"))?;
@@ -3245,7 +4372,7 @@ fn held_work(
                 return Ok(Some(row));
             }
         }
-        return Ok(None);
+        return stitched_before_copies(conn, group);
     }
     // A path in the row's hub edition, whose files its `content_key` hashes:
     // a rule titling part of a work apart splits one group into two that both
@@ -3335,6 +4462,48 @@ fn held_work(
     Ok(None)
 }
 
+/// The work a store from before copies wrote for `group`, whose hub holds
+/// one of its editions' shown files and their spares, stitched in page order
+/// as that store merged them (copies spec Checks 3: every work keeps its id).
+/// No address that store wrote finds a range whose work has no end, nor a
+/// volume a follow moved, and the key over the shown files alone names no
+/// row. Not a guest's edition, whose files' old work is its own group's. No
+/// other group hashes to that key: each digest is one group's.
+fn stitched_before_copies(
+    conn: &Connection,
+    group: &Group,
+) -> Result<Option<(i64, String, String)>, String> {
+    for candidates in group.editions.values() {
+        if candidates.iter().all(|c| c.spares.is_empty())
+            || candidates.iter().any(|c| c.joined_by.is_some())
+        {
+            continue;
+        }
+        let mut files: Vec<&Candidate> = candidates
+            .iter()
+            .chain(
+                candidates
+                    .iter()
+                    .flat_map(|c| c.spares.iter().map(|spare| &spare.candidate)),
+            )
+            .collect();
+        files.sort_by(|a, b| page_order(a, b));
+        let key = crate::identity::key_over(files.iter().map(|c| c.sha256.as_str()));
+        let row = conn
+            .query_row(
+                "SELECT id, hub, content_key FROM work WHERE content_key = ?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("looking up a work a store before copies stitched: {e}"))?;
+        if row.is_some() {
+            return Ok(row);
+        }
+    }
+    Ok(None)
+}
+
 /// Whether work `id` holds a member at one of `group`'s paths.
 fn holds_a_file_of(conn: &Connection, id: i64, group: &Group) -> Result<bool, String> {
     let held: HashSet<String> = conn
@@ -3347,13 +4516,14 @@ fn holds_a_file_of(conn: &Connection, id: i64, group: &Group) -> Result<bool, St
     Ok(group.paths().any(|path| held.contains(path)))
 }
 
-/// Put first, among one digest's staged entries in walk order, those whose
-/// directory a held member of those bytes, in an edition of the entry's own
-/// key, already names; [`place`] makes the first of them the primary. **Sticky**
-/// because `hand::path_for` resolves through the hub's first `member.root_id`,
-/// and the primary's rules name the work: a copy under a lower id would
-/// otherwise move the document's address and rename the work. Read by the
-/// bytes across the store, so a work a hand series or volume moved keeps it.
+/// Put first, among one digest's staged entries in walk order, those whose directory the store
+/// holds them under for the entry's own key, and within the first such directory the held path;
+/// [`place`] makes the first the primary. Held is a member of that key's edition or a copy
+/// edition of it, or the bytes' first spare row in an edition, the path [`spare_rows`] writes
+/// first, so a file keeps its place as a spare or another edition's. **Sticky** because
+/// `hand::path_for` resolves through the hub's first `member.root_id`, and the primary's rules
+/// name the work: another file of the bytes would move the document's address and rename or
+/// refile the work. Read by the bytes across the store, so a work a hand value moved keeps it.
 fn keep_primaries(
     conn: &Connection,
     sha256: &str,
@@ -3362,28 +4532,61 @@ fn keep_primaries(
 ) -> Result<(), String> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT DISTINCT member.root_id FROM member
+            "SELECT member.root_id, member.path FROM member
                JOIN edition ON edition.id = member.edition_id
-              WHERE edition.key = ?1 AND member.sha256 = ?2
-                AND member.root_id IS NOT NULL",
+              WHERE (edition.key = ?1 OR edition.copy_of = ?1) AND member.sha256 = ?2
+                AND member.root_id IS NOT NULL
+             UNION
+             SELECT spare.root_id, spare.path FROM spare
+               JOIN edition ON edition.id = spare.edition_id
+              WHERE (edition.key = ?1 OR edition.copy_of = ?1) AND spare.sha256 = ?2
+                AND spare.root_id IS NOT NULL AND spare.how <> 'bytes'
+                AND spare.id = (SELECT o.id FROM spare o
+                                 WHERE o.edition_id = spare.edition_id AND o.sha256 = ?2
+                                 ORDER BY o.ordinal, o.id LIMIT 1)",
         )
         .map_err(|e| format!("reading where the store holds a copy: {e}"))?;
-    let mut held: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    let mut held: BTreeMap<&str, Vec<(i64, String)>> = BTreeMap::new();
     for &i in at.iter() {
         let key = staged[i].edition_key.as_str();
         if held.contains_key(key) {
             continue;
         }
-        let roots = stmt
-            .query_map(rusqlite::params![key, sha256], |r| r.get::<_, i64>(0))
+        let members = stmt
+            .query_map(rusqlite::params![key, sha256], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(|e| format!("reading where the store holds `{sha256}`: {e}"))?;
-        held.insert(key, roots);
+        held.insert(key, members);
     }
-    // Stable, so walk order decides among the held and among the rest.
+    let held_root = |i: usize| {
+        let entry = &staged[i];
+        held[entry.edition_key.as_str()]
+            .iter()
+            .any(|(root, _)| *root == entry.candidate.root_id)
+    };
+    let first = at
+        .iter()
+        .filter(|&&i| held_root(i))
+        .map(|&i| staged[i].candidate.root_id)
+        .min();
+    // Stable, so walk order decides among the held and among the rest. A
+    // held path ranks only in the primary's directory: a store from
+    // before copies can hold a member of the bytes under another too, which
+    // this derive folds, and walk order there makes the pick the next derive
+    // makes, with no member left to rank (copies spec §1).
     at.sort_by_key(|&i| {
         let entry = &staged[i];
-        !held[entry.edition_key.as_str()].contains(&entry.candidate.root_id)
+        let root = entry.candidate.root_id;
+        let own_path = held[entry.edition_key.as_str()]
+            .iter()
+            .any(|(_, path)| *path == entry.candidate.path);
+        (
+            !held_root(i),
+            held_root(i).then_some(root),
+            !(own_path && Some(root) == first),
+        )
     });
     Ok(())
 }
@@ -3435,6 +4638,11 @@ fn kept_editions(conn: &Connection, work_id: i64, doc: &Sidecar) -> Result<usize
 /// reader and OPDS show. A rule's capture is a person's choice and is kept
 /// as written.
 fn title_of(group: &Group, hub_key: &str) -> String {
+    // A range by its range, before all of those: its name on disk reads as
+    // volume 1. A whole `f64` prints with no fraction, so `1.0` reads `1`.
+    if let (Some(volume), Some(through)) = (group.volume, group.through) {
+        return format!("Volumes {volume}–{through}");
+    }
     let first = group
         .editions
         .get(hub_key)
@@ -3664,12 +4872,12 @@ fn write_roots(
     Ok(())
 }
 
-/// Drop the held reading of each entry `group` was read from, a copy's too,
-/// once its work is written from their current readings (O320): a later
-/// frozen derive would otherwise read the work by a reading it no longer
-/// holds. Per work, so a cancel between two works keeps the readings of the
-/// one not written. An entry whose directory this derive reads frozen keeps
-/// its own.
+/// Drop the held reading of each entry `group` was read from, a copy's and a
+/// spare's too, once its work is written from their current readings (O320):
+/// a later frozen derive would otherwise read the work by a reading it no
+/// longer holds. Per work, so a cancel between two works keeps the readings
+/// of the one not written. An entry whose directory this derive reads frozen
+/// keeps its own.
 fn drop_held(conn: &Connection, group: &Group) -> Result<(), String> {
     let mut stmt = conn
         .prepare_cached(
@@ -3678,7 +4886,12 @@ fn drop_held(conn: &Connection, group: &Group) -> Result<(), String> {
               WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 IS NOT NULL",
         )
         .map_err(|e| format!("dropping the held readings of `{}`: {e}", group.series))?;
-    for candidate in group.editions.values().flatten() {
+    let files = group
+        .editions
+        .values()
+        .flatten()
+        .flat_map(|c| std::iter::once(c).chain(c.spares.iter().map(|spare| &spare.candidate)));
+    for candidate in files {
         let primary = (candidate.root_id, &candidate.rel_path, candidate.frozen);
         let copies = candidate
             .copies
@@ -3858,8 +5071,14 @@ pub(crate) fn mark_missing(conn: &Connection) -> Result<(usize, usize), String> 
 /// disagree about which member is `ordinal` 0.
 fn in_page_order(candidates: &[Candidate]) -> Vec<&Candidate> {
     let mut ordered: Vec<&Candidate> = candidates.iter().collect();
-    ordered.sort_by(|a, b| taiyaku_read::natural_cmp(&a.rel_path, &b.rel_path));
+    ordered.sort_by(|a, b| page_order(a, b));
     ordered
+}
+
+/// The order [`in_page_order`] sorts by, which [`copy_sets`] reads as well
+/// to name a copy's first file: the member that takes its spares.
+fn page_order(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+    taiyaku_read::natural_cmp(&a.rel_path, &b.rel_path)
 }
 
 /// Write the edition kind and language the rules resolved onto the `edition`
@@ -3954,6 +5173,175 @@ fn write_joined_by(conn: &Connection, work_id: i64, group: &Group) -> Result<(),
         .map_err(|e| format!("recording what joined `{key}` on work {work_id}: {e}"))?;
     }
     Ok(())
+}
+
+/// Write each edition's spares ([`spare_rows`]), why it shows the copy it
+/// does, the key its set keeps where it is a copy apart, and the copy the
+/// automatic order would show where a pick orders its set, onto the rows the
+/// import just wrote, replacing what an earlier derive wrote there: each is
+/// derive's output, rewritten as the members are (copies spec §1). An edition of one copy shows it for no reason, and one
+/// whose paused copy kept the copy shown keeps the reason stored, so either
+/// may write NULL. A directory removed mid-derive leaves a spare no
+/// directory, as it leaves a member.
+fn write_spares(conn: &Connection, work_id: i64, group: &Group) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("recording the spares of work {work_id}: {e}");
+    // The import reinserts each edition it names, which takes its spares with
+    // it; cleared here all the same, so no row of an earlier derive outlives
+    // this one's whatever the import keeps.
+    let mut clear = conn
+        .prepare_cached(
+            "DELETE FROM spare
+              WHERE edition_id = (SELECT id FROM edition WHERE work_id = ?1 AND key = ?2)",
+        )
+        .map_err(failed)?;
+    let mut insert = conn
+        .prepare_cached(
+            "INSERT INTO spare
+               (edition_id, sha256, root_id, path, pages, how, pair_id, ordinal, pages_before)
+             SELECT e.id, ?3, (SELECT id FROM root WHERE id = ?4), ?5, ?6, ?7, ?8, ?9, ?10
+               FROM edition e WHERE e.work_id = ?1 AND e.key = ?2",
+        )
+        .map_err(failed)?;
+    let mut shown = conn
+        .prepare_cached(
+            "UPDATE edition SET shown_by = ?1, copy_of = ?4, automatic = ?5
+              WHERE work_id = ?2 AND key = ?3",
+        )
+        .map_err(failed)?;
+    for (key, candidates) in &group.editions {
+        clear
+            .execute(rusqlite::params![work_id, key])
+            .map_err(failed)?;
+        for row in spare_rows(candidates) {
+            insert
+                .execute(rusqlite::params![
+                    work_id,
+                    key,
+                    row.sha256,
+                    row.root_id,
+                    row.path,
+                    row.pages,
+                    row.how,
+                    row.pair_id,
+                    row.ordinal,
+                    row.pages_before
+                ])
+                .map_err(failed)?;
+        }
+        shown
+            .execute(rusqlite::params![
+                group.shown_by.get(key).map(|by| by.as_str()),
+                work_id,
+                key,
+                group.copy_of.get(key),
+                group.automatic.get(key)
+            ])
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Drop each page flag of work `work_id` that sat on a page an edition of
+/// `group` no longer shows from the same file at the same place, where the
+/// copy that edition shows changes ([`copy_sets::shown_copy_changed`]): how
+/// many, and each such edition's key. A flag measures one file's page: put
+/// by page number onto another copy it would mark a page nobody measured, so
+/// it goes, and `taiyaku align` or `taiyaku credits --write` measures the
+/// shown copy again. A page both files show alike, as the first copy of a
+/// stitched edition does, keeps its flags (copies spec §6).
+fn drop_flags_off_old_copies(
+    conn: &Connection,
+    work_id: i64,
+    group: &Group,
+) -> Result<(usize, Vec<String>), String> {
+    let failed = |e: rusqlite::Error| format!("reading the page flags of work {work_id}: {e}");
+    let mut members = conn
+        .prepare_cached(
+            "SELECT m.sha256, m.pages, m.path FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1 AND e.key = ?2
+              ORDER BY m.ordinal",
+        )
+        .map_err(failed)?;
+    let mut spares = conn
+        .prepare_cached(
+            "SELECT s.sha256, s.path FROM spare s JOIN edition e ON e.id = s.edition_id
+              WHERE e.work_id = ?1 AND e.key = ?2",
+        )
+        .map_err(failed)?;
+    let mut flags = conn
+        .prepare_cached(
+            "SELECT f.edition_id, f.kind, f.page FROM page_flag f JOIN edition e ON e.id = f.edition_id
+              WHERE e.work_id = ?1 AND e.key = ?2
+              ORDER BY f.kind, f.page",
+        )
+        .map_err(failed)?;
+    let mut forget = conn
+        .prepare_cached("DELETE FROM page_flag WHERE edition_id = ?1 AND kind = ?2 AND page = ?3")
+        .map_err(failed)?;
+    let (mut dropped, mut changed) = (0, Vec::new());
+    for (key, candidates) in &group.editions {
+        let held: Vec<(String, i64, String)> = members
+            .query_map(rusqlite::params![work_id, key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(failed)?;
+        let spared: Vec<(String, String)> = spares
+            .query_map(rusqlite::params![work_id, key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(failed)?;
+        let files: Vec<(&str, &str)> = held
+            .iter()
+            .map(|(digest, _, path)| (digest.as_str(), path.as_str()))
+            .collect();
+        let spared: Vec<(&str, &str)> = spared
+            .iter()
+            .map(|(digest, path)| (digest.as_str(), path.as_str()))
+            .collect();
+        if !copy_sets::shown_copy_changed(group, key, &files, &spared) {
+            continue;
+        }
+        changed.push(key.clone());
+        let shown: Vec<(&str, i64)> = in_page_order(candidates)
+            .into_iter()
+            .map(|candidate| (candidate.sha256.as_str(), i64::from(candidate.pages)))
+            .collect();
+        let held: Vec<(&str, i64)> = held
+            .iter()
+            .map(|(digest, pages, _)| (digest.as_str(), *pages))
+            .collect();
+        let standing: Vec<(i64, String, i64)> = flags
+            .query_map(rusqlite::params![work_id, key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(failed)?;
+        for (edition, kind, page) in standing {
+            if page_of(&held, page) != page_of(&shown, page) {
+                forget
+                    .execute(rusqlite::params![edition, kind, page])
+                    .map_err(failed)?;
+                dropped += 1;
+            }
+        }
+    }
+    Ok((dropped, changed))
+}
+
+/// The file, and the page of it, that page `page` of an edition of `files`
+/// (each a digest and its page count, in page order) shows, as
+/// `Edition::locate` reads one; `None` past the last.
+fn page_of<'f>(files: &[(&'f str, i64)], page: i64) -> Option<(&'f str, i64)> {
+    let mut first = 0;
+    for &(digest, pages) in files {
+        if (first..first + pages).contains(&page) {
+            return Some((digest, page - first));
+        }
+        first += pages;
+    }
+    None
 }
 
 /// The pair that joined an edition: every file of one moves together, so the
@@ -4238,6 +5626,7 @@ pub(crate) fn rel_paths_by_series(
 
 pub use fill::{Cadence, derive_filling, derive_filling_at};
 
+mod copy_sets;
 mod fill;
 mod joins;
 
