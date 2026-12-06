@@ -2678,7 +2678,16 @@ export function BookReader({
               go(block)
             }}
           />
-          <div className="reader-readout" style={readoutStyle}>
+          <div
+            className="reader-readout"
+            style={readoutStyle}
+            // `styles/reader.css` lays the row out by these marks, as a
+            // `:has()` of what the row holds would restyle the whole document
+            // on every insertion (`docs/notes.md`, "Reader streaming, part
+            // 1"). Its buttons are always here; Help is where `helpOn` is.
+            data-buttons=""
+            data-help={helpOn ? '' : undefined}
+          >
             <button
               type="button"
               className="reader-button"

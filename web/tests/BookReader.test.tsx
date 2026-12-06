@@ -690,6 +690,34 @@ describe('BookReader', () => {
     ).toEqual([['Help', 'Help (?)']])
   })
 
+  /**
+   * `styles/reader.css` lays the row out by these marks rather than by what
+   * the row holds: `data-buttons` always, as Contents, Search and Look up
+   * words are always there, and `data-help` exactly where Help is drawn.
+   */
+  it.each([
+    ['on', ['', true, '']],
+    ['off', [null, false, '']],
+  ] as const)(
+    'marks its readout row as holding buttons, and as holding Help with the help module %s',
+    async (help, marks) => {
+      if (help === 'off') {
+        localStorage.setItem(
+          'taiyaku.prefs.help',
+          JSON.stringify({ enabled: false }),
+        )
+      }
+      const { host } = await opened()
+      tap(host)
+      const row = host.querySelector('.reader-readout') as HTMLElement
+      expect([
+        row.getAttribute('data-help'),
+        row.querySelector('.reader-help') !== null,
+        row.getAttribute('data-buttons'),
+      ]).toEqual(marks)
+    },
+  )
+
   it('opens settings on s and help on ?, and Escape closes the panel before the bars', async () => {
     const { host } = await opened()
     tap(host)

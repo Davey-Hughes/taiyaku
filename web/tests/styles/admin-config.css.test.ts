@@ -317,7 +317,7 @@ describe('admin.css draws the directory browser while a listing is read', () => 
   })
 
   it('dims the listing being left once the read is slow', () => {
-    expect(bodyOf('.dir-browser:has(> .reading) > :not(.reading)')).toMatch(
+    expect(bodyOf('.dir-browser[data-slow] > :not(.reading)')).toMatch(
       /(?:^|;)\s*color:\s*var\(--muted\)/,
     )
   })

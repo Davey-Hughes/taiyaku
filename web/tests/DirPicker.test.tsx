@@ -565,6 +565,33 @@ describe('DirPicker, browsing', () => {
     expect(entries(host).map((b) => b.textContent)).toEqual(['Comics', 'Manga'])
   })
 
+  it('marks the browser slow exactly while it says it is reading, for admin.css to mute the listing being left', async () => {
+    vi.useFakeTimers()
+    onTestFinished(() => {
+      vi.useRealTimers()
+    })
+    const host = mount(<DirPicker action="Add directory" onPick={vi.fn()} />)
+    await press(browse(host))
+    const slow = deferred<api.DirListing>()
+    vi.mocked(api.listDirs).mockReturnValueOnce(slow.promise)
+    await press(entries(host)[0])
+    const marked = () => [
+      group(host).hasAttribute('data-slow'),
+      !!group(host).querySelector('p.reading'),
+    ]
+
+    // Out, and busy from its first moment, but not yet slow.
+    await wait(api.READING_DELAY_MS - 1)
+    expect(group(host).getAttribute('aria-busy')).toBe('true')
+    expect(marked()).toEqual([false, false])
+
+    await wait(1)
+    expect(marked()).toEqual([true, true])
+
+    await flush(() => slow.resolve(MEDIA))
+    expect(marked()).toEqual([false, false])
+  })
+
   it('never says it is reading for a listing answered before the delay', async () => {
     vi.useFakeTimers()
     onTestFinished(() => {

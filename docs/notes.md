@@ -36833,3 +36833,305 @@ the plan, and the few figures taken.
   92.0 ms against main's 122.3, and a book drew its text in 993.9 ms against
   1050.1 cold and in 1022.9 ms against 1045.2 warm. None was timed on the
   NAS, and the spec's "Measurement & Decision Gate" has not run in full.
+
+## Reader streaming, part 1 (2026-12-06)
+
+Part 1 of Track #2 of the reader speed work
+(`docs/superpowers/specs/2026-12-06-reader-streaming-part-1-design.md`, built
+from `docs/superpowers/plans/2026-12-06-reader-streaming-part-1.md`) makes a
+reader's first open cheaper with nothing visible changed. Seven CSS rules no
+longer make Chromium restyle the whole document on every DOM insertion
+(O812), and a comic's first view no longer shares the link with fetch-ahead
+(O813). The recon it argues from, taken on main at #366, is
+`.superpowers/sdd/2026-12-06-reader-streaming/recon-measure.md`, and each
+task's report sits beside it (none of them committed).
+
+### The defect: a `:has()` before a subject that names nothing
+
+- **What the recon saw** (its runs started at load 6.6–15.4, but for one
+  profiled run at 29.1, by the `runs.json` in its evidence).
+  War and Peace opened scrolled holds 62,398 elements, and its text is drawn
+  1080.3 ms after `/book` is done (profiled, median of 5). 171.8 ms of that
+  is a second style recalc of the whole document, in the frame after React's
+  commit, scheduled by `useDocumentTitle`'s `document.title` write
+  (`title.ts`). The invalidation trace records the write as "Affected by
+  :has()" on HEAD and HTML, then "Invalidation set invalidates subtree" on
+  HTML. In the open book (3 runs), a title write cost 163–252 ms, a `<p>`
+  appended to `.book-text` 176–267 ms and a `<div>` appended to `body`
+  163–352 ms, where a class toggled on `body` cost 0.1 ms. With the sheet's
+  41 `:has()` rules deleted through the CSSOM the `<p>` cost 12.4–13.3 ms
+  (2 runs). Put back one at a time (1 run), each of seven rules brought the
+  cost back alone, at 140–197 ms: `settings.css:452`, `admin.css:1564` and
+  `reader.css` 470, 874, 880, 886 and 896, numbered as at the base. The open
+  book held no `.reader-readout` at all, so the cost does not depend on a
+  rule matching anything.
+- **The shape.** Each of the seven puts a compound that names nothing
+  (`:first-child`, `:focus-visible`, `:not(.reading)`,
+  `:nth-last-child(…)`) after a compound holding a `:has()`. Task 4's
+  traces of the moment after a book's draw show what that does: on main the
+  `:has()` invalidation set on HTML "invalidates subtree" and names these
+  selectors, and on the branch the same set is targeted at the tag names,
+  classes and attribute that the remaining subjects name (`input`, `a`,
+  `summary`, `button` and the like; `tabindex`). A subject that names
+  nothing gives the set nothing to narrow to, so any insertion, and a title
+  write, restyles every element.
+- **The planner's spike** (the plan's "What the planner ran", load 13.5–22.5
+  where it was read). A page held the base's whole built stylesheet and
+  12,000 `<p>` × 4 `<span>` (60,012 elements) in `.reader-route
+  .book-text`, and each change was timed as the median of 5. A `<div>`
+  appended to `body` took 138–154 ms with the sheet as at the base (2 runs),
+  1.3–1.8 ms with the seven removed (2 runs), 138–175 ms with any one of the
+  seven kept alone (1 run each) and 1.7 ms with the replacements below in
+  their place (1 run). With every other `:has()` removed, four of the seven
+  (`reader.css` 470, 874, 880 and 886) cost nothing alone, so what one costs
+  depends on the rest of the sheet. That is why the guard refuses the shape
+  whatever else the sheet holds. A trace of the same page read 60,020–60,021
+  elements in the largest `UpdateLayoutTree` for each change with the sheet
+  as at the base, 11–20 with the seven removed and 0–1 with every `:has()`
+  removed (1 run each).
+- **The guards** (Task 3). `web/tests/styles/hasRestyle.css.test.ts` (node
+  project) reads every stylesheet under `web/src` and fails on a selector
+  with `:has(` in a compound before its subject when the subject compound
+  names no type, class, id or attribute outside `:not()`, `:has()` and the
+  `:nth-*()` pseudo-classes. An `:is()` or `:where()` names one only when
+  every argument's subject does. It cannot see a rule inside CSS nesting
+  (`web/src` has none), or a `:has()` inside the subject's own `:is()` or
+  `:where()` (`review-t3.md`).
+  `web/tests/restyle.browser.test.tsx` (browser project, Chromium) builds a
+  60,021-element open with `index.css`, traces three changes (a `<p>` in
+  `.book-text`, a `<div>` appended to `body`, a title write) and fails
+  when one restyles 1% of the elements or more. On the branch they restyle
+  17, 15 and 11, and with any one of the seven put back, 60,017–60,018 each
+  (1 run each, load 120–124, `task-3-report.md`). CI does not run the
+  browser project.
+
+### The seven replacements
+
+Each replacement keeps the original's specificity: an attribute selector
+(0,1,0) stands where a `:has()` of one class (0,1,0) stood, and `:where()`
+adds none.
+
+| Rule at the base | What it styles | Now | What sets the mark |
+| --- | --- | --- | --- |
+| `settings.css`: `section:has(.callout[data-over-focus], .linked[data-over-focus]) :focus-visible` | Hides a focused control's own ring where a callout or a link's line is drawn over the focus | `… :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible` | Nothing new: `Callout.tsx`, and `LibraryPage.tsx` on a link's line |
+| `admin.css`: `.dir-browser:has(> .reading) > :not(.reading)` | Mutes the listing being left during a slow read | `.dir-browser[data-slow] > :not(.reading)` | `DirPicker.tsx`, from `slow` |
+| `reader.css`, fine pointer: `.reader-readout:has(> .reader-help) > :first-child` | The first item's start margin is `auto` | `.reader-readout[data-help] > :first-child` | `Chrome.tsx` when `onHelp`, `BookReader.tsx` when `helpOn` |
+| `reader.css`: `.reader-readout:has(> .reader-button) > :first-child` | The book row's first button's start margin is `auto` | `.reader-readout[data-buttons] > :first-child` | `BookReader.tsx`, always: its row always holds Contents, Search and Look up words |
+| `reader.css`: `… > :nth-last-child(1 of :not(.reader-help))` | The last item but Help closes the centring | `.reader-readout[data-buttons] > …` | As above |
+| `reader.css`, fine pointer: `… > :nth-last-child(1 of :not(.reader-help)):has(+ .reader-help)` | That item's end margin is 0 when Help follows | `.reader-readout[data-buttons] > …`, its `:has(+ .reader-help)` kept in the subject | As above |
+| `reader.css`: `.reader-readout:has(> .reader-button) :focus-visible` | The ring is drawn inside the book row | `.reader-readout[data-buttons] :focus-visible` | As above |
+
+The book row's two other `:has(> .reader-button)` rules (the row itself
+and its `::-webkit-scrollbar`) were not costly, and they moved to
+`[data-buttons]` too, so the state has one name. `data-slow` follows
+`slow` rather than `reading` (`aria-busy`), because the listing is muted
+only once the line saying why ("Reading directories…", after 400 ms) is drawn.
+
+**Why the settings rule keeps a `:has()`.** Its state lives in a descendant
+(a callout's `data-over-focus`, or a link line's), and the ring it hides
+belongs to whichever control has focus anywhere in the `section`. Marking
+the `section` would mean a child writing to its ancestor. A subject that
+names the focusable kinds keeps the `:has()` and gives the invalidation set
+something to target. The list holds every kind `web/src` draws: `rg` found
+`details`/`summary`, and no `iframe`, `audio`, `video`, `area` or
+`contenteditable`. In the spike a `<div>` appended to `body` cost 1.8–1.9 ms
+with the typed subject, where the old settings rule kept alone cost 174.8 (1
+run each).
+
+Tasks 1 and 2 took 57 screenshots of the states these rules style, before and
+after, and compared them pixel by pixel. In the last comparison, after Task 2,
+all 57 were equal. On the way, single shots had differed in 1 to 13 pixels by
+1/255 or 2/255, between two runs with the old stylesheet as well as between the
+old and the new (`task-1-report.md`, `task-2-report.md`, load 20–138).
+
+### What restyles the document after a book's draw (Task 4)
+
+The recon saw a third whole-document recalc about 90 ms after the draw and
+did not trace its cause. It remains on the branch, and it is not `:has()`
+(`task-4-report.md`):
+
+1. The book draws, and `onDrawn` tells the kept page so. `useBuild`
+   (`keptPage.ts`) then builds the series page the reader goes back to,
+   hidden.
+2. `AppRoutes` (`Routes.tsx`) draws that page's slot first, so its
+   `Shell`'s `div.library` goes into `#root` ahead of the reader's
+   `<main>`. `Routes.tsx` gives the order's reason: the commit hiding the
+   slot runs its layout clean-ups before the reader's nodes go in.
+3. Chromium invalidates for sibling rules on an insertion before a sibling,
+   and `settings.css`'s `:where(.settings-box, .settings-group) > * + *`,
+   whose subject names nothing, makes that cover `#root`'s whole subtree,
+   the whole book. The trace reads "Node was inserted into tree" on
+   `DIV.library`, then "Invalidation set invalidates subtree" on `DIV#root`
+   naming that selector, then an `UpdateLayoutTree` of 63,014 elements.
+
+With invalidation tracking on, the branch restyled 63,014 elements at +142.6
+and +153.9 ms from the draw (2 runs) and main 63,015 at +144.6 and +185.7 ms
+(2 runs), load 118–136. In a live page on the branch (load 128–137), with all
+34 `:has()` rules deleted the insertion still restyled 63,004 elements; with
+only the sibling rule deleted, 12,464; with `book.css`'s
+`.book-text[data-indent] h2 + p` deleted as well, 760. On main the same
+moment had a second whole-subtree cause, the `:has()` set on HTML, which the
+branch removed; the sibling rule's alone still covers the document.
+
+It is left for a row of its own, O814, rather than fixed here, because either
+fix could be visible: the sibling rule rewritten so that the compound after
+`+` or its subject names something, or the kept page inserted after the
+reader against `Routes.tsx`'s reason, and `book.css`'s rule would still need
+its own change. Task 3's browser guard cannot see this shape. It appends at the
+end of `body`, which in Task 4's probe restyled 764 elements where a
+`<div>` put first in `#root` restyled 63,015.
+
+This task's profiled runs (5 per arm, load 2.1–10.0, `task-6-report.md`)
+find it unchanged: on the branch an `UpdateLayoutTree` of 63,014 elements
+falls 94.7–115.9 ms after the draw and lasts 168.0–185.2 ms, and on main one
+of 63,015 falls 81.6–192.7 ms after it and lasts 170.5–259.1 ms, in every run.
+
+### Fetch-ahead waits for the first view
+
+At the base a cold comic open asked for the fetch-ahead window in the same
+commit as the first view. In the recon's throttled runs pages 20 and 21 (on
+screen) and 18, 19 and 22 (behind and ahead) all went out at 410 ms, and with
+fetch-ahead switched off the first page was drawn 185 ms sooner (761.8 against
+577.2 ms, medians of 5 and 3, load 11.4–15.4).
+
+Now the prefetch effect in `App.tsx` returns early until `viewSettled`, a
+once-per-mount state that `whenViewSettled` (`web/src/firstView.ts`) sets
+once every `<img>` in the page area has loaded or failed. It settles at once
+where there is none or each is already `complete`, and a load heard for a
+`src` the image has since left counts for nothing. A failed page lets it go
+too, so a broken page does not stop fetch-ahead for good. Scroll mode lets it
+go at once: `prefetchTargets` warms nothing there, and its lazy pages may
+never all load. `onDrawn` keeps its meaning (the first page image loaded),
+and the window is as it was: `{ enabled: true, ahead: 1, behind: 1,
+maxConcurrent: 3 }`, a plain `new Image()` at `fetchPriority = 'low'`, at
+the cell's exact URL (O110).
+
+**The trade-off,** accepted in the spec: a page turn made in the moment after
+a comic opens, before its first view has drawn, may wait for its page where
+it might already have been on the way.
+
+Seen in Chromium over the phone-like link (5 runs per arm, load 2.4–8.0,
+`task-6-report.md`): on main the first fetch-ahead image started at 408.8 ms,
+with pages 20 and 21 (sent at 407.9 and 407.6), and four fetch-ahead images
+started before the draw in every run. On the branch pages 20 and 21 were done
+at 580.0 and 591.0 ms and the first fetch-ahead image started at 592.6, after
+both in every run. The page was drawn at 580.4 ms against main's 761.5, and
+with fetch-ahead off at 575.4 on the branch and 577.7 on main (3 runs per arm,
+load 1.8–7.2). Over this machine's own loopback pages 20 and 21 take about
+2 ms (1.7–2.4) from sent to done, and the page was drawn at 80.1 ms on the
+branch against 76.7 on main, within each other's ranges (3 runs per arm, load
+1.7–6.6). The trade-off, a turn in that first moment, was not measured.
+
+### Why the first page still waits for the wasm module
+
+The spec's goal 3 asked whether the first page's address could be known from
+the sidecar and the saved place without the wasm module. It cannot, cheaply,
+so the request still waits for it:
+
+- `pageUrl` takes a page index, not a slot, and the two diverge from the
+  first joined spread onward. The index comes from `resolver.slotAt`, a wasm
+  call.
+- Its `?v=` is the core's `memberPage`, never worked out from page counts
+  (`assetVersion.ts`), and `getProgress` answers the slot alone.
+- `restore` checks the slot against `resolver.slotCount`.
+- The facing page comes from `groups` over `allSlots`,
+  `alignedBreaksCached` (a wasm call per hub slot), `resolver.credits` and
+  the reader's regroup breaks.
+- An address built any other way names a different cache entry, so the page
+  would be fetched twice.
+
+On the phone-like link the wasm arrives after the sidecar and progress. In the
+recon (medians of 5, load 11.4–15.4) they were done at 353 ms and the wasm at
+386, and the page request went out at 410. This task's runs read the same: the
+sidecar and progress done at 350.8–353.0 ms, the wasm at 383.3–383.7 and page
+20 sent at 405.2–407.9 (medians of 5 per arm, load 2.4–8.0). Run by run (those
+10 runs), the wasm was done 29.5–32.8 ms after the sidecar and progress (median
+31.0), and page 20 was sent 50.6–57.1 ms after them (median 54.0). The first is
+the wait for the wasm's download alone, so it is a lower estimate of what an
+address known without the wasm could save: the resolver's work after the wasm
+arrives waits on it too. The second is a ceiling: such an address would still
+need the render that builds the page's cell, which was not timed on its own.
+Both are on a desktop CPU.
+
+### Figures, main against the branch
+
+Main is the recon's build at #366, against the branch's own build as it stood
+on #366, with the same wasm module, run with the recon's driver and settings
+and alternated run by run, each against a freshly started server on this
+machine (`task-6-report.md`, with every run's record in the evidence it names).
+The 1-minute load did not fall below 16 within 5 minutes until 10:54Z, so 27 of
+the first 28 runs started at load 74.3–137.5. Those 14 pairs were run again
+once it had fallen, and the table takes the second runs, so its 66 runs all
+started at load 1.7–13.1, between 10:54 and 11:05Z. The loaded runs drew later
+than the table's median for their scenario and arm, all but one: a branch
+profiled run that started at load 15.5 drew at 945.1 ms, and its 819.9 from
+`/book` done to text drawn is below the table's 826.0–907.3. They point the
+same way wherever the table shows a difference; the report lists them. Medians
+in ms, with the range, from navigation unless the row says otherwise.
+
+| | Runs per arm | Main | Branch |
+| --- | ---: | ---: | ---: |
+| War and Peace, scrolled: text drawn | 5 | 1173.2 (1086.5–1205.3) | 997.6 (929.7–1023.9) |
+| the same, `/book` done → text drawn | 5 | 1019.0 (947.5–1042.7) | 848.5 (807.2–878.4) |
+| the same, profiled: `/book` done → text drawn | 5 | 1024.5 (989.3–2290.6) | 886.7 (826.0–907.3) |
+| the same, profiled: whole-document `UpdateLayoutTree` events per open | 5 | 3 in every run | 2 in every run |
+| War and Peace, paged, profiled: `/book` done → text drawn | 3 | 1285.9 (1252.1–1337.8) | 1104.7 (1102.1–1171.2) |
+| the same: whole-document `UpdateLayoutTree` events per open | 3 | 2 in every run | 1 in every run |
+| Harry Potter 1: text drawn | 3 | 288.6 (283.5–303.8) | 255.5 (245.6–259.9) |
+| the same, `/book` done → text drawn | 3 | 227.0 (225.1–244.1) | 194.2 (187.5–197.8) |
+| War and Peace, phone-like link: text drawn | 3 | 1886.6 (1873.2–1939.5) | 1732.6 (1708.3–1737.8) |
+| the same, `/book` done → text drawn | 3 | 959.2 (953.9–1021.8) | 804.7 (793.1–818.6) |
+| In the open War and Peace (each change 3 times in each of 3 runs): a title write | 9 | 152.7 (145.1–157.8) | 8.2 (6.6–11.9) |
+| a `<p>` appended to `.book-text` | 9 | 160.8 (155.4–171.3) | 19.1 (16.1–23.9) |
+| a `<div>` appended to `body` | 9 | 149.6 (141.0–186.5) | 7.8 (6.9–12.4) |
+| a class toggled on `body` | 9 | 0.0 (0.0–0.1) | 0.0 (0.0–0.1) |
+| One Piece v14 at slot 20, two pages: page drawn | 3 | 76.7 (72.0–91.3) | 80.1 (72.0–83.5) |
+| the same, phone-like link: page drawn | 5 | 761.5 (748.2–765.9) | 580.4 (573.8–583.3) |
+| pages 20 and 21 sent | 5 | 407.9, 407.6 | 405.2, 405.2 |
+| pages 20 and 21 done | 5 | 753.4, 776.3 | 580.0, 591.0 |
+| the first fetch-ahead image started | 5 | 408.8 (402.0–414.5) | 592.6 (585.7–595.2) |
+| the same with fetch-ahead off: page drawn | 3 | 577.7 (575.4–581.6) | 575.4 (575.2–582.3) |
+
+Where War and Peace's scrolled open goes, profiled (5 runs per arm, each row
+its own median, by the recon's analyser, so the rows compare with the recon's
+table):
+
+| ms | Main | Branch |
+| --- | ---: | ---: |
+| body read and `JSON.parse`, with their GC | 20.3 | 18.9 |
+| React render: components and reconcile | 107.4 | 106.8 |
+| React render: `completeWork` (DOM nodes created) | 71.5 | 68.9 |
+| commit: DOM insertion | 4.8 | 3.5 |
+| the placing effect (`BookReader.tsx:1302`): forced style recalc | 162.4 | 161.3 |
+| the same effect: forced layout | 359.4 | 366.0 |
+| the same effect: its own script and GC | 7.4 | 7.3 |
+| after the commit: sync re-render and passive effects | 10.5 | 10.9 |
+| next frame: whole-document style recalc | 157.6 | 9.3 |
+| next frame: PrePaint, HitTest, Paint | 89.8 | 90.7 |
+| other GC in the task | 23.7 | 23.9 |
+
+Paged, the next frame's style recalc went from 160.8 to 9.6 ms (3 runs per
+arm), and the forced layout that holds almost all of a paged open's style
+work read 572.4 and 553.9.
+
+- **Against the recon.** Main's figures here are close to the recon's where
+  the server does not enter into them: `/book` done → text drawn 1024.5
+  profiled against the recon's 1080.3, the comic over the phone-like link 761.5
+  against 761.8, and 577.7 against 577.2 with fetch-ahead off. Text drawn from
+  navigation reads 1173.2 against the recon's 1035.6, partly because a freshly
+  started server had `/book` done at 139.0 ms where the recon's had it at 58.1
+  (unprofiled medians of 5): about 81 ms of the 137.6. Unprofiled, the span
+  from `/book` done to text drawn also reads longer here, 1019.0 against the
+  recon's 977.5, and why was not established.
+- **The profiled traces see the window after the draw.** They use the recon's
+  settings (`devtools.timeline` and the V8 sampling profiler, stopped 1.5 s
+  after the draw), and their last main-thread event falls 1094.0–1524.3 ms
+  after it. The recon's invalidation-tracking trace, which ended 10 ms after
+  the draw, and Task 4's first two, whose ring buffer lost events, were
+  another recipe.
+- **One outlier.** One main profiled run (load 7.3 at its start, 10.8 after)
+  drew at 2581.2 ms with `/book` done at 290.6; it stays in its median.
+- **What was not measured:** WebKit and Firefox, a phone's CPU (every figure
+  is this desktop's), TLS and HTTP/2 (plain HTTP/1.1 to 127.0.0.1), a real
+  radio link (Chromium's throttling over loopback), a long-lived server, and a
+  page turn in the moment after a comic opens.
