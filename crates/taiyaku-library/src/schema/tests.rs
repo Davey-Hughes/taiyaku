@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_thirty_six() {
-    assert_eq!(SCHEMA_VERSION, 36);
+fn the_schema_version_is_thirty_seven() {
+    assert_eq!(SCHEMA_VERSION, 37);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4198,6 +4198,171 @@ fn migration_35_adds_copy_of_and_nothing_else() {
 #[test]
 fn migration_36_adds_automatic_and_nothing_else() {
     adds_one_edition_column(36, "automatic");
+}
+
+/// **Migration 37 adds the chapter store** beside the pairs derive reads, and
+/// every table already stored stands as it was. A `same_number` row names
+/// two chapters, the smaller digest first, and no volume pages; a volume's
+/// pages are both known or neither; a pair has one row; a mark names a
+/// digest.
+#[test]
+fn migration_37_adds_the_chapter_store() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..36]).expect("migrates to 36");
+    conn.execute_batch(
+        "INSERT INTO content_match
+           (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, runs)
+         VALUES (5, 'd-a', 'd-c', 0.9, 36, 40, 40, 40, 40, '[[0,35,0,35]]');
+         INSERT INTO match_lookup (sha256, fingerprint_version, scorer_version)
+         VALUES ('d-a', 3, 1);",
+    )
+    .expect("seeds a schema-36 store's pair and mark");
+    let rest = "SELECT type, name, tbl_name, sql FROM sqlite_master
+                 WHERE tbl_name NOT IN ('chapter_match', 'chapter_lookup')
+                 ORDER BY type, name";
+    let schema = rows_of(&conn, rest);
+    let stored = (
+        rows_of(&conn, "SELECT * FROM content_match"),
+        rows_of(&conn, "SELECT * FROM match_lookup"),
+    );
+
+    migrate_with(&conn, &MIGRATIONS[..37]).expect("migrates to 37");
+
+    assert_eq!(version(&conn).expect("reads the version"), 37);
+    assert_eq!(rows_of(&conn, rest), schema, "every other table as it was");
+    assert_eq!(
+        (
+            rows_of(&conn, "SELECT * FROM content_match"),
+            rows_of(&conn, "SELECT * FROM match_lookup"),
+        ),
+        stored,
+        "and every pair and mark derive's match pass stored"
+    );
+    assert_eq!(
+        columns_of(&conn, "chapter_match"),
+        [
+            "id",
+            "kind",
+            "chapter",
+            "other",
+            "c",
+            "long_paired",
+            "span",
+            "chapter_slots",
+            "other_slots",
+            "chapter_pages",
+            "other_pages",
+            "floor",
+            "runs",
+            "volume_first",
+            "volume_last",
+            "fingerprint_version",
+            "scorer_version",
+            "scored_at"
+        ]
+    );
+    assert_eq!(
+        columns_of(&conn, "chapter_lookup"),
+        [
+            "sha256",
+            "reading",
+            "volumes",
+            "fingerprint_version",
+            "scorer_version",
+            "looked_at"
+        ]
+    );
+
+    let pair = "INSERT INTO chapter_match
+                  (kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+                   chapter_pages, other_pages, runs, volume_first, volume_last,
+                   fingerprint_version, scorer_version)
+                VALUES (?1, ?2, ?3, 0.9, 18, 20, 20, 120, 20, 118, '[]', ?4, ?5, 3, 1)";
+    for (kind, chapter, other, pages, kept, why) in [
+        (
+            "volume",
+            "d-b",
+            "d-a",
+            (Some(30), Some(49)),
+            true,
+            "a chapter in a volume, the volume's digest the smaller",
+        ),
+        (
+            "same_number",
+            "d-c",
+            "d-d",
+            (None, None),
+            true,
+            "two chapters of one number, the smaller digest first",
+        ),
+        (
+            "same_number",
+            "d-f",
+            "d-e",
+            (None, None),
+            false,
+            "two chapters, the larger digest first",
+        ),
+        (
+            "same_number",
+            "d-e",
+            "d-f",
+            (Some(30), Some(49)),
+            false,
+            "two chapters naming a volume's pages",
+        ),
+        (
+            "volume",
+            "d-g",
+            "d-a",
+            (Some(30), None),
+            false,
+            "a volume's first page without its last",
+        ),
+        (
+            "volume",
+            "d-g",
+            "d-a",
+            (None, Some(49)),
+            false,
+            "a volume's last page without its first",
+        ),
+        (
+            "volume",
+            "d-b",
+            "d-a",
+            (Some(2), Some(21)),
+            false,
+            "a pair stored twice",
+        ),
+        (
+            "chapter",
+            "d-h",
+            "d-i",
+            (None, None),
+            false,
+            "a kind neither volume nor same_number",
+        ),
+    ] {
+        let wrote = conn.execute(
+            pair,
+            rusqlite::params![kind, chapter, other, pages.0, pages.1],
+        );
+        assert_eq!(wrote.is_ok(), kept, "{why}: {wrote:?}");
+    }
+
+    let mark = "INSERT INTO chapter_lookup
+                  (sha256, reading, volumes, fingerprint_version, scorer_version)
+                VALUES (?1, ?2, 'e3b0c442', 3, 1)";
+    assert_eq!(
+        conn.execute(mark, rusqlite::params!["d-b", Option::<&str>::None]),
+        Ok(1),
+        "a chapter whose name reads nothing"
+    );
+    let wrote = conn.execute(mark, rusqlite::params![Option::<&str>::None, "12"]);
+    assert!(wrote.is_err(), "a mark naming no digest: {wrote:?}");
 }
 
 /// **Migration 34 forgets every lookup and keeps every pair.** From this

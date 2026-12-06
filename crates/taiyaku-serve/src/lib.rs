@@ -12,6 +12,7 @@ mod book;
 mod cache_root;
 mod cache_sweep;
 mod cbz;
+mod chapter_match;
 mod characters;
 mod cli_watch;
 mod composite;

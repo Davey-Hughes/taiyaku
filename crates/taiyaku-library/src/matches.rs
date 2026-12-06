@@ -461,9 +461,10 @@ pub fn pairs(conn: &Connection) -> Result<Vec<Pair>, String> {
     Ok(pairs)
 }
 
-/// `content_match.runs`, refusing a range that ends before it starts, which
-/// [`PageRange::new`] would only catch in a debug build.
-fn parse_runs(text: &str) -> Result<Vec<(PageRange, PageRange)>, String> {
+/// A stored pair's runs, `content_match.runs` or `chapter_match.runs`,
+/// refusing a range that ends before it starts, which [`PageRange::new`]
+/// would only catch in a debug build.
+pub(crate) fn parse_runs(text: &str) -> Result<Vec<(PageRange, PageRange)>, String> {
     let runs: Vec<[u32; 4]> = serde_json::from_str(text).map_err(|e| e.to_string())?;
     runs.into_iter()
         .map(|[a_start, a_end, b_start, b_end]| {

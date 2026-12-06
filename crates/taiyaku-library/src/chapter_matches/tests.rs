@@ -1,0 +1,754 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+use rusqlite::Connection;
+use taiyaku_core::PageRange;
+use taiyaku_read::ChapterName;
+
+use super::*;
+use crate::fingerprints::{Outcome, Row, Unit};
+use crate::scan::tests::{write_archive, write_pages};
+use crate::test_support::library_of_root;
+use crate::{Library, derive, fingerprints, libraries, scan};
+
+/// The fingerprint layout these tests plant and ask under.
+const VERSION: u32 = 3;
+
+/// `dir` added in a library of its own, read back so its libraries are
+/// filled in, and walked.
+fn scanned(conn: &Connection, dir: &Path) -> scan::Root {
+    let added = scan::add_root(conn, dir).expect("adds the directory");
+    let root = scan::roots(conn)
+        .expect("lists the directories")
+        .into_iter()
+        .find(|root| root.id == added.id)
+        .expect("the directory just added");
+    scan::scan_root(conn, &root).expect("walks it");
+    root
+}
+
+/// Record `digest` on the entry at `rel_path` as the fingerprint pass does,
+/// since no derive hashes a chapter, and answer the unit it was recorded on.
+fn read_as(conn: &Connection, rel_path: &str, digest: &str) -> Unit {
+    let unit = fingerprints::due(conn, VERSION, None)
+        .expect("lists what is due")
+        .into_iter()
+        .find(|unit| unit.rel_path == rel_path)
+        .unwrap_or_else(|| panic!("{rel_path} is due a read"));
+    assert!(
+        fingerprints::record_digest(conn, &unit, digest).expect("records the digest"),
+        "{rel_path}'s digest is written"
+    );
+    unit
+}
+
+/// A `fingerprint` row for `digest` whose prints are its own name's bytes.
+fn plant_prints(conn: &Connection, digest: &str, version: u32, outcome: Outcome) {
+    fingerprints::store(
+        conn,
+        &Row {
+            sha256: digest.to_owned(),
+            version,
+            outcome,
+            reason: None,
+            build: None,
+            pages: 3,
+            prints: digest.as_bytes().to_vec(),
+        },
+    )
+    .expect("stores the prints");
+}
+
+/// Each chapter taking part as its digest, the path it was read from and the
+/// number its name reads.
+fn found(conn: &Connection) -> Vec<(String, String, Option<f64>)> {
+    chapters(conn, VERSION)
+        .expect("lists the chapters")
+        .into_iter()
+        .map(|chapter| (chapter.sha256, chapter.rel_path, chapter.name.number))
+        .collect()
+}
+
+/// Four loose chapters, each kept out by one condition alone, and two let in,
+/// listed by digest, which their paths sort the other way round: read in part,
+/// read under another layout, given no digest, and under a directory only a
+/// library with matching off reaches.
+#[test]
+fn a_chapter_takes_part_only_whole_at_the_version_and_reached() {
+    let (on_dir, off_dir) = (
+        crate::tests::tempdir("chapters-reached"),
+        crate::tests::tempdir("chapters-unreached"),
+    );
+    for n in [1, 2, 3, 4, 6] {
+        write_archive(
+            &on_dir
+                .path()
+                .join("Alpha")
+                .join(format!("Alpha c00{n}.cbz")),
+            3,
+        );
+    }
+    write_archive(&off_dir.path().join("Beta").join("Beta c005.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let on = scanned(&conn, on_dir.path());
+    let off = scanned(&conn, off_dir.path());
+    derive::derive(&conn).expect("derives");
+    read_as(&conn, "Alpha/Alpha c001.cbz", "d-whole");
+    read_as(&conn, "Alpha/Alpha c002.cbz", "d-partial");
+    read_as(&conn, "Alpha/Alpha c003.cbz", "d-older");
+    read_as(&conn, "Alpha/Alpha c006.cbz", "d-also-whole");
+    read_as(&conn, "Beta/Beta c005.cbz", "d-off");
+    plant_prints(&conn, "d-whole", VERSION, Outcome::Whole);
+    plant_prints(&conn, "d-also-whole", VERSION, Outcome::Whole);
+    plant_prints(&conn, "d-partial", VERSION, Outcome::Partial);
+    plant_prints(&conn, "d-older", VERSION - 1, Outcome::Whole);
+    plant_prints(&conn, "d-off", VERSION, Outcome::Whole);
+    libraries::set_match_by_content(&conn, library_of_root(&conn, off.id), false)
+        .expect("switches the second directory's library off");
+
+    let taking_part = chapters(&conn, VERSION).expect("lists the chapters");
+
+    let chapter = |sha256: &str, file: &str, number: f64| Chapter {
+        sha256: sha256.to_owned(),
+        prints: sha256.as_bytes().to_vec(),
+        root_id: on.id,
+        rel_path: format!("Alpha/{file}"),
+        libraries: BTreeSet::from([library_of_root(&conn, on.id)]),
+        name: ChapterName {
+            number: Some(number),
+            extra: false,
+            range: None,
+            volume_hint: None,
+        },
+    };
+    assert_eq!(
+        taking_part,
+        [
+            chapter("d-also-whole", "Alpha c006.cbz", 6.0),
+            chapter("d-whole", "Alpha c001.cbz", 1.0),
+        ],
+        "only the chapters read whole, at this layout, with a digest, that a library with matching on reaches, by digest"
+    );
+}
+
+/// Review Focus 1: the lookup and the store know a chapter by its digest, so
+/// one digest at two paths whose names read 12 and 13 takes part once, read
+/// from its first path by directory id, then path, in the libraries of both.
+/// The second path sorts first by path alone.
+#[test]
+fn one_digest_at_two_paths_takes_part_once_read_from_its_first_path() {
+    let (first_dir, second_dir) = (
+        crate::tests::tempdir("chapters-first-path"),
+        crate::tests::tempdir("chapters-second-path"),
+    );
+    let first = first_dir.path().join("Zeta").join("Zeta c012.cbz");
+    let second = second_dir.path().join("Gamma").join("Gamma c013.cbz");
+    write_archive(&first, 3);
+    std::fs::create_dir_all(second.parent().expect("a parent")).expect("mkdir");
+    std::fs::copy(&first, &second).expect("copies the bytes");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let first_root = scanned(&conn, first_dir.path());
+    let second_root = scanned(&conn, second_dir.path());
+    assert!(
+        first_root.id < second_root.id,
+        "the fixture: Zeta's directory is first"
+    );
+    derive::derive(&conn).expect("derives");
+    read_as(&conn, "Zeta/Zeta c012.cbz", "d-twice");
+    read_as(&conn, "Gamma/Gamma c013.cbz", "d-twice");
+    plant_prints(&conn, "d-twice", VERSION, Outcome::Whole);
+
+    let taking_part = chapters(&conn, VERSION).expect("lists the chapters");
+
+    let read: Vec<_> = taking_part
+        .iter()
+        .map(|c| {
+            (
+                c.sha256.as_str(),
+                c.root_id,
+                c.rel_path.as_str(),
+                c.name.number,
+                c.libraries.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [(
+            "d-twice",
+            first_root.id,
+            "Zeta/Zeta c012.cbz",
+            Some(12.0),
+            BTreeSet::from([
+                library_of_root(&conn, first_root.id),
+                library_of_root(&conn, second_root.id),
+            ]),
+        )],
+        "once, read from the first directory's path, in both directories' libraries"
+    );
+}
+
+/// A chapter shares a library with every volume any loose path of its digest
+/// does, as a volume's copies under two directories do: its bytes loose under
+/// a directory of one library and under a directory of another take part in
+/// both, so the lookup sees a volume the second library alone holds. A third
+/// path, under a library with matching off, adds nothing.
+#[test]
+fn a_chapter_takes_part_in_every_library_reaching_a_path_of_its_digest() {
+    let dirs = [
+        crate::tests::tempdir("chapters-library-one"),
+        crate::tests::tempdir("chapters-library-two"),
+        crate::tests::tempdir("chapters-library-off"),
+    ];
+    let paths = [
+        "Eta/Eta c004.cbz",
+        "Theta/Theta c004.cbz",
+        "Iota/Iota c004.cbz",
+    ];
+    let first = dirs[0].path().join(paths[0]);
+    write_archive(&first, 3);
+    for (dir, path) in dirs.iter().zip(paths).skip(1) {
+        let at = dir.path().join(path);
+        std::fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir");
+        std::fs::copy(&first, &at).expect("copies the bytes");
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let [one, two, off] = [0, 1, 2].map(|n| scanned(&conn, dirs[n].path()).id);
+    derive::derive(&conn).expect("derives");
+    for path in paths {
+        read_as(&conn, path, "d-thrice");
+    }
+    plant_prints(&conn, "d-thrice", VERSION, Outcome::Whole);
+    libraries::set_match_by_content(&conn, library_of_root(&conn, off), false)
+        .expect("switches the third directory's library off");
+
+    let taking_part = chapters(&conn, VERSION).expect("lists the chapters");
+
+    let read: Vec<(&str, i64, &str, BTreeSet<i64>)> = taking_part
+        .iter()
+        .map(|c| {
+            (
+                c.sha256.as_str(),
+                c.root_id,
+                c.rel_path.as_str(),
+                c.libraries.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [(
+            "d-thrice",
+            one,
+            "Eta/Eta c004.cbz",
+            BTreeSet::from([library_of_root(&conn, one), library_of_root(&conn, two)]),
+        )],
+        "once, from the first path, in the libraries with matching on that reach any of its loose paths"
+    );
+}
+
+/// Review Focus 2: a chapter that is a directory of images takes part as an
+/// archive does.
+#[test]
+fn a_chapter_directory_of_images_takes_part() {
+    let dir = crate::tests::tempdir("chapters-directory");
+    write_pages(&dir.path().join("Delta").join("Delta c007"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+    derive::derive(&conn).expect("derives");
+    let unit = read_as(&conn, "Delta/Delta c007", "d-images");
+    assert!(unit.folder, "the fixture: a directory of images");
+    plant_prints(&conn, "d-images", VERSION, Outcome::Whole);
+
+    assert_eq!(
+        found(&conn),
+        [(
+            "d-images".to_owned(),
+            "Delta/Delta c007".to_owned(),
+            Some(7.0)
+        )],
+    );
+}
+
+/// Review Focus 5: the rules give `S - v03 c012.cbz` a volume as well as a
+/// chapter, so v03's work holds it, as a spare beside `S - v03.cbz`, until 5c
+/// reads it as a chapter, and it is no loose chapter now.
+#[test]
+fn a_file_naming_a_volume_and_a_chapter_is_no_loose_chapter() {
+    let dir = crate::tests::tempdir("chapters-volume-and-chapter");
+    let s = dir.path().join("S");
+    write_archive(&s.join("S - v03.cbz"), 4);
+    write_archive(&s.join("S - v03 c012.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+    derive::derive(&conn).expect("derives");
+    let held: Vec<(String, String, Option<f64>, String)> = conn
+        .prepare(
+            "SELECT m.path, 'member', w.volume, m.sha256 FROM member m
+               JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
+             UNION ALL
+             SELECT s.path, 'spare', w.volume, s.sha256 FROM spare s
+               JOIN edition e ON e.id = s.edition_id JOIN work w ON w.id = e.work_id
+             ORDER BY 1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .expect("reads the files the works hold");
+    let named: Vec<(&str, &str, Option<f64>)> = held
+        .iter()
+        .map(|(path, how, volume, _)| {
+            (
+                path.rsplit('/').next().unwrap_or_default(),
+                how.as_str(),
+                *volume,
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("S - v03 c012.cbz", "spare", Some(3.0)),
+            ("S - v03.cbz", "member", Some(3.0))
+        ],
+        "the fixture: volume 3's work holds both"
+    );
+    for (_, _, _, digest) in &held {
+        plant_prints(&conn, digest, VERSION, Outcome::Whole);
+    }
+
+    assert_eq!(
+        derive::loose_chapters(&conn).expect("lists the loose chapters"),
+        [],
+        "no loose chapter"
+    );
+    assert_eq!(found(&conn), [], "no chapter takes part");
+}
+
+/// A loose chapter holding a volume member's bytes is that volume: as a
+/// chapter its lookup would find itself among the volumes and anchor on
+/// itself. A chapter of bytes of its own beside it takes part.
+#[test]
+fn a_chapter_holding_a_volumes_bytes_takes_no_part() {
+    let dir = crate::tests::tempdir("chapters-volume-bytes");
+    let s = dir.path().join("S");
+    write_archive(&s.join("S - v03.cbz"), 4);
+    std::fs::copy(s.join("S - v03.cbz"), s.join("S c012.cbz")).expect("copies the bytes");
+    write_archive(&s.join("S c013.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+    derive::derive(&conn).expect("derives");
+    let volume: String = conn
+        .query_row(
+            "SELECT m.sha256 FROM member m
+               JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
+              WHERE w.volume = 3",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the fixture: v03 is a member");
+    read_as(&conn, "S/S c012.cbz", &volume);
+    read_as(&conn, "S/S c013.cbz", "d-own");
+    plant_prints(&conn, &volume, VERSION, Outcome::Whole);
+    plant_prints(&conn, "d-own", VERSION, Outcome::Whole);
+
+    assert_eq!(
+        found(&conn),
+        [("d-own".to_owned(), "S/S c013.cbz".to_owned(), Some(13.0))],
+        "the chapter of its own bytes alone"
+    );
+}
+
+fn range(start: u32, end: u32) -> PageRange {
+    PageRange::new(start, end)
+}
+
+/// A pair of `kind` at `c` whose two sides differ in every figure that has
+/// one, so a figure left on the wrong side when a pair is turned shows; a
+/// volume pair names the volume pages its runs span.
+fn a_pair(kind: Kind, chapter: &str, other: &str, c: f64) -> NewChapterPair {
+    NewChapterPair {
+        kind,
+        chapter: chapter.to_owned(),
+        other: other.to_owned(),
+        c,
+        long_paired: 18,
+        span: 20,
+        chapter_slots: 20,
+        other_slots: 24,
+        chapter_pages: 19,
+        other_pages: 23,
+        floor: Some(0.25),
+        runs: vec![(range(0, 8), range(2, 10)), (range(10, 18), range(13, 21))],
+        volume_pages: (kind == Kind::Volume).then_some((2, 21)),
+    }
+}
+
+/// A lookup's mark under these versions, reading chapter 12.
+fn a_mark(fingerprint_version: u32, scorer_version: u32) -> ChapterMark {
+    ChapterMark {
+        reading: Some("12".to_owned()),
+        volumes: format!("volumes-{fingerprint_version}-{scorer_version}"),
+        fingerprint_version,
+        scorer_version,
+    }
+}
+
+/// Each stored pair by id: its id, kind, digests, C and versions.
+fn stored_pairs(conn: &Connection) -> Vec<(i64, Kind, String, String, f64, u32, u32)> {
+    pairs(conn)
+        .expect("reads the chapter pairs")
+        .into_iter()
+        .map(|pair| {
+            (
+                pair.id,
+                pair.new.kind,
+                pair.new.chapter,
+                pair.new.other,
+                pair.new.c,
+                pair.fingerprint_version,
+                pair.scorer_version,
+            )
+        })
+        .collect()
+}
+
+/// A pair under the floor is a caller's mistake, refused whole: a good pair
+/// stored beside it would read as the lookup's whole finding, and the mark as
+/// that lookup done.
+#[test]
+fn a_pair_under_the_floor_stores_nothing() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+
+    let refused = store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v-a", 0.95),
+            a_pair(Kind::SameNumber, "c-a", "c-b", 0.299_999),
+        ],
+        &a_mark(VERSION, 2),
+    )
+    .expect_err("a pair under the floor is refused");
+
+    assert!(
+        refused.contains("c-a") && refused.contains("c-b"),
+        "the refusal names the pair: {refused}"
+    );
+    assert_eq!(
+        pairs(&conn),
+        Ok(Vec::new()),
+        "no pair is stored, the good one beside it included"
+    );
+    assert_eq!(
+        marks(&conn),
+        Ok(HashMap::new()),
+        "nor is the chapter marked looked up"
+    );
+}
+
+/// The floor keeps a pair exactly at it, C stored bit for bit.
+#[test]
+fn a_pair_at_exactly_the_floor_is_stored() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::SameNumber, "c-a", "c-b", FLOOR)],
+        &a_mark(VERSION, 2),
+    )
+    .expect("a pair at the floor is stored");
+
+    let stored = pairs(&conn).expect("reads the chapter pairs");
+    assert_eq!(stored.len(), 1, "one pair: {stored:?}");
+    assert_eq!(
+        stored[0].new.c.to_bits(),
+        FLOOR.to_bits(),
+        "at C {}, the floor exactly",
+        stored[0].new.c
+    );
+    assert_eq!(
+        marks(&conn).expect("reads the marks").get("c-a"),
+        Some(&a_mark(VERSION, 2)),
+        "and the chapter is marked looked up"
+    );
+}
+
+/// A chapter's lookup deletes the rows naming it, on either side, under a
+/// fingerprint or a scorer version other than its own, since those were
+/// scored from prints or a scorer it no longer reads. A row of its own under
+/// its versions stays, re-found or not: a re-found pair is updated in place,
+/// every figure but its id, and one another chapter's lookup found stands.
+/// Rows of other chapters stand under any versions.
+#[test]
+fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let fresh = a_mark(VERSION, 2);
+    store(
+        &conn,
+        "c-1",
+        &[
+            a_pair(Kind::Volume, "c-1", "v-1", 0.95),
+            a_pair(Kind::SameNumber, "c-1", "c-2", 0.6),
+        ],
+        &a_mark(VERSION - 1, 2),
+    )
+    .expect("c-1's lookup under older prints");
+    store(
+        &conn,
+        "c-0",
+        &[a_pair(Kind::SameNumber, "c-0", "c-1", 0.7)],
+        &a_mark(VERSION, 1),
+    )
+    .expect("c-0's lookup under an older scorer, naming c-1 second");
+    store(
+        &conn,
+        "c-6",
+        &[a_pair(Kind::SameNumber, "c-6", "c-7", 0.5)],
+        &a_mark(VERSION - 1, 2),
+    )
+    .expect("c-6's lookup under older prints, naming no c-1");
+    store(
+        &conn,
+        "c-5",
+        &[a_pair(Kind::SameNumber, "c-5", "c-1", 0.4)],
+        &fresh,
+    )
+    .expect("c-5's lookup, naming c-1");
+    store(
+        &conn,
+        "c-3",
+        &[
+            a_pair(Kind::SameNumber, "c-3", "c-1", 0.8),
+            a_pair(Kind::SameNumber, "c-3", "c-4", 0.9),
+        ],
+        &fresh,
+    )
+    .expect("c-3's lookup, naming c-1 and c-4");
+    let at = |id: i64, kind, chapter: &str, other: &str, c, (fingerprint, scorer)| {
+        (
+            id,
+            kind,
+            chapter.to_owned(),
+            other.to_owned(),
+            c,
+            fingerprint,
+            scorer,
+        )
+    };
+    let (old_prints, old_scorer, now) = ((VERSION - 1, 2), (VERSION, 1), (VERSION, 2));
+    assert_eq!(
+        stored_pairs(&conn),
+        [
+            at(1, Kind::Volume, "c-1", "v-1", 0.95, old_prints),
+            at(2, Kind::SameNumber, "c-1", "c-2", 0.6, old_prints),
+            at(3, Kind::SameNumber, "c-0", "c-1", 0.7, old_scorer),
+            at(4, Kind::SameNumber, "c-6", "c-7", 0.5, old_prints),
+            at(5, Kind::SameNumber, "c-1", "c-5", 0.4, now),
+            at(6, Kind::SameNumber, "c-1", "c-3", 0.8, now),
+            at(7, Kind::SameNumber, "c-3", "c-4", 0.9, now),
+        ],
+        "the fixture"
+    );
+    let refound = NewChapterPair {
+        kind: Kind::SameNumber,
+        chapter: "c-1".to_owned(),
+        other: "c-5".to_owned(),
+        c: 0.45,
+        long_paired: 12,
+        span: 16,
+        chapter_slots: 14,
+        other_slots: 15,
+        chapter_pages: 13,
+        other_pages: 17,
+        floor: Some(0.5),
+        runs: vec![(range(1, 12), range(0, 11))],
+        volume_pages: None,
+    };
+    let mark = ChapterMark {
+        reading: Some("12.5".to_owned()),
+        volumes: "volumes-now".to_owned(),
+        ..fresh.clone()
+    };
+
+    store(
+        &conn,
+        "c-1",
+        &[a_pair(Kind::Volume, "c-1", "v-1", 0.97), refound.clone()],
+        &mark,
+    )
+    .expect("c-1's lookup under the current versions");
+
+    assert_eq!(
+        stored_pairs(&conn),
+        [
+            at(4, Kind::SameNumber, "c-6", "c-7", 0.5, old_prints),
+            at(5, Kind::SameNumber, "c-1", "c-5", 0.45, now),
+            at(6, Kind::SameNumber, "c-1", "c-3", 0.8, now),
+            at(7, Kind::SameNumber, "c-3", "c-4", 0.9, now),
+            at(8, Kind::Volume, "c-1", "v-1", 0.97, now),
+        ],
+        "c-1's rows of other versions go, either side, the rest stay"
+    );
+    assert_eq!(
+        pairs(&conn)
+            .expect("reads the chapter pairs")
+            .into_iter()
+            .find(|pair| pair.id == 5)
+            .map(|pair| pair.new),
+        Some(refound),
+        "the re-found pair holds every figure of its new scoring"
+    );
+    assert_eq!(
+        current(&conn, VERSION, 2),
+        Ok(vec![
+            (Kind::SameNumber, "c-1".to_owned(), "c-5".to_owned(), 0.45),
+            (Kind::SameNumber, "c-1".to_owned(), "c-3".to_owned(), 0.8),
+            (Kind::SameNumber, "c-3".to_owned(), "c-4".to_owned(), 0.9),
+            (Kind::Volume, "c-1".to_owned(), "v-1".to_owned(), 0.97),
+        ]),
+        "the rows under the current versions"
+    );
+    assert_eq!(
+        current(&conn, VERSION - 1, 2),
+        Ok(vec![(
+            Kind::SameNumber,
+            "c-6".to_owned(),
+            "c-7".to_owned(),
+            0.5
+        )]),
+        "and the one left under older prints"
+    );
+    assert_eq!(
+        marks(&conn).expect("reads the marks").get("c-1"),
+        Some(&mark),
+        "c-1's mark is its last lookup's"
+    );
+}
+
+/// Two chapters of one number are one pair whichever was looked up, so the
+/// row names the smaller digest first and every figure of a side goes with
+/// it, its runs from that side's pages. A chapter in a volume is named
+/// chapter first whichever digest is smaller.
+#[test]
+fn a_same_number_pair_is_kept_smaller_digest_first() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let volume = a_pair(Kind::Volume, "c-b", "b-v", 0.95);
+
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::SameNumber, "c-b", "c-a", 0.7), volume.clone()],
+        &a_mark(VERSION, 2),
+    )
+    .expect("stores c-b's lookup");
+
+    let stored = pairs(&conn).expect("reads the chapter pairs");
+    assert_eq!(stored.len(), 2, "two pairs: {stored:?}");
+    assert_eq!(
+        stored[0].new,
+        NewChapterPair {
+            kind: Kind::SameNumber,
+            chapter: "c-a".to_owned(),
+            other: "c-b".to_owned(),
+            c: 0.7,
+            long_paired: 18,
+            span: 20,
+            chapter_slots: 24,
+            other_slots: 20,
+            chapter_pages: 23,
+            other_pages: 19,
+            floor: Some(0.25),
+            runs: vec![(range(2, 10), range(0, 8)), (range(13, 21), range(10, 18))],
+            volume_pages: None,
+        },
+        "c-a first, its slots, pages and runs with it"
+    );
+    assert_eq!(
+        (stored[0].fingerprint_version, stored[0].scorer_version),
+        (VERSION, 2),
+        "under the lookup's versions"
+    );
+    assert_eq!(
+        stored[1].new, volume,
+        "the volume pair as the lookup named it"
+    );
+
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::SameNumber, "c-a", "c-b", 0.75)],
+        &a_mark(VERSION, 2),
+    )
+    .expect("stores c-a's lookup");
+
+    assert_eq!(
+        stored_pairs(&conn)
+            .into_iter()
+            .map(|(id, _, chapter, other, c, ..)| (id, chapter, other, c))
+            .collect::<Vec<_>>(),
+        [
+            (stored[0].id, "c-a".to_owned(), "c-b".to_owned(), 0.75),
+            (stored[1].id, "c-b".to_owned(), "b-v".to_owned(), 0.95),
+        ],
+        "the pair found from c-a's side is the one row, scored again"
+    );
+}
+
+/// A chapter that leaves every library with matching on is forgotten so it is
+/// looked up when it comes back, but its pairs stay, as a volume's do: they
+/// are known by digest, so bytes that come back under the same versions are
+/// not scored again.
+#[test]
+fn forgetting_a_chapter_keeps_its_pairs() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let nameless = ChapterMark {
+        reading: None,
+        ..a_mark(VERSION, 2)
+    };
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::SameNumber, "c-a", "c-b", 0.7)],
+        &a_mark(VERSION, 2),
+    )
+    .expect("stores c-a's lookup");
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::Volume, "c-b", "v-a", 0.95)],
+        &nameless,
+    )
+    .expect("stores c-b's lookup");
+    let before = pairs(&conn).expect("reads the chapter pairs");
+    assert_eq!(
+        marks(&conn),
+        Ok(HashMap::from([
+            ("c-a".to_owned(), a_mark(VERSION, 2)),
+            ("c-b".to_owned(), nameless.clone()),
+        ])),
+        "each lookup's mark as stored"
+    );
+
+    forget(&conn, &["c-a".to_owned()]).expect("forgets c-a");
+
+    assert_eq!(pairs(&conn), Ok(before), "every pair stays, c-a's included");
+    assert_eq!(
+        marks(&conn),
+        Ok(HashMap::from([("c-b".to_owned(), nameless)])),
+        "only c-a's mark goes"
+    );
+}
