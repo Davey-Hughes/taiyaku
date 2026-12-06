@@ -1232,7 +1232,7 @@ fn rules(args: &[String]) -> Result<(), String> {
 /// raises proposals as a side effect of deriving, so the ordinary use of this
 /// command is "what is in the inbox right now", not an action. `--dismissed` or
 /// `--accepted` lists that state instead, for `--reopen` or `--unaccept`; `--min-score`
-/// narrows any listing — §6.1's threshold, not a suppression list.
+/// narrows any listing and nothing else — §6.1's threshold, not a suppression list.
 ///
 /// **At most one of `--accept`, `--dismiss`, `--unaccept` and `--reopen`.** Each names a
 /// proposal and performs the one action a person asked for; taking more than
@@ -1248,11 +1248,11 @@ fn rules(args: &[String]) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown flag, for more than one of `--accept`/`--dismiss`/
-/// `--unaccept`/`--reopen` or any with `--dismissed` or `--accepted`, for both of those
-/// listings at once, for an id or a `--min-score` that will
-/// not parse as a number, if the database cannot be opened, or whatever the
-/// underlying `taiyaku_library::proposals` call itself returns.
+/// Returns an error, before the library opens, for an unknown flag, a stray argument, a flag
+/// missing its value, more than one of `--accept`/`--dismiss`/`--unaccept`/`--reopen` or any with
+/// `--dismissed`, `--accepted` or `--min-score`, both listings at once, or a `--min-score` that is
+/// not a finite number; then if the database path will not resolve or the database will not open;
+/// and once open, for an id that will not parse or an error from `taiyaku_library::proposals`.
 fn proposals(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(
         "library proposals",
@@ -1319,6 +1319,30 @@ fn proposals(args: &[String]) -> Result<(), String> {
             ));
         }
     }
+    // Beside an action the score would read as a condition no action checks,
+    // and a threshold that is not finite names no score: `nan` is at or above
+    // none, so it would list nothing while a proposal is open.
+    if min_score.is_some() && actions > 0 {
+        return Err(
+            "library proposals --min-score only narrows a listing, so it cannot be given with \
+             --accept, --dismiss, --unaccept or --reopen"
+                .to_string(),
+        );
+    }
+    let min_score = match min_score {
+        Some(s) => {
+            let score = s
+                .parse::<f64>()
+                .map_err(|_| format!("--min-score needs a number, and `{s}` is not one"))?;
+            if !score.is_finite() {
+                return Err(format!(
+                    "--min-score needs a finite number, and `{s}` is not one"
+                ));
+            }
+            score
+        }
+        None => 0.0,
+    };
 
     let db = resolve_db_path(option_value(args, "--db", "a path")?)?;
     let library = Library::open(&db).map_err(|e| format!("opening the library: {e}"))?;
@@ -1368,12 +1392,6 @@ fn proposals(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let min_score = match min_score {
-        Some(s) => s
-            .parse::<f64>()
-            .map_err(|_| format!("--min-score needs a number, and `{s}` is not one"))?,
-        None => 0.0,
-    };
     let (state, listed) = if dismissed || accepted {
         let state = if dismissed { "dismissed" } else { "accepted" };
         let filter = taiyaku_library::proposals::Filter {
