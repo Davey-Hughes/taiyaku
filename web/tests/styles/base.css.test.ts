@@ -195,7 +195,7 @@ const CONTROL_SUBJECT = /^(?:input|select|textarea)(?![\w-])/
  * would silently change what it has to beat, and keeping it whole would make
  * `base.css`'s own `:where(button, input, select, textarea)` read as exposed
  * with no exact-text companion — red against code that is safe. **Dropped is
- * not the same as strict**: such a rule never enters `exposed` at all, so
+ * not the same as strict**: such a rule never counts as exposed at all, so
  * nothing can go red for it. See the limit stated below.
  *
  * `:not()` and `:has()` are not expanded and must not be: `.foo:not(input)`
@@ -237,14 +237,14 @@ function expandControlSubjects(selector: string): string[] {
  *   selector text — sets `font-size` as a longhand and so wins over the
  *   shorthand; nothing here knows that, and a *new* mixed rule written
  *   without such a neighbour would pass unseen. O152's second half.
- * - **A second rule with a selector text that is already floored.** The pairing
- *   is by text across the whole concatenated cascade, not per rule, so once
- *   *any* rule with selector X has a companion, *every* rule with selector X
- *   counts as covered — including one written after that companion, which beats
- *   it on source order at equal specificity. The narrow guard below (`places
- *   admin.css's companion after the rule it corrects`) checks that ordering for
- *   one selector by hand; the general case needs each rule's position, which
- *   `rules()` does not return.
+ * - **`!important`, `@layer`, a nested condition, and a size set inside a
+ *   coarse block.** A companion covers a rule only when it comes *after* it
+ *   in the cascade `index.css` builds, since the later of two tied rules wins
+ *   (O152). That order is all it knows: `!important` or `@layer` would decide
+ *   the tie first, a condition around or inside a companion's block would keep
+ *   it from some coarse pointers, and the tree has none of the three. Only a
+ *   rule outside every coarse block counts as exposed, so one inside one at an
+ *   unproven size, after a companion or with none, beats the floor unseen.
  *
  * `reader.css`'s `.reader-dialog-panel :where(input, select) { font: inherit }`
  * is the rule behind this gate reading the `font` shorthand and a wrapped
@@ -273,23 +273,25 @@ function fontSizedControls(
 }
 
 /**
- * Splits `css` into the text inside every top-level
- * `@media (pointer: coarse) { … }` block and everything outside one.
- * `rules()` already discards which `@media`, if any, an inner rule came
- * from — right for a scope check, wrong for a floor check, which needs
- * exactly that fact. Brace-counted by hand because the inner rule's own
- * `{`/`}` would end a naive non-greedy match at the wrong `}`.
+ * Splits `css` into the text inside every `@media (pointer: coarse) { … }`
+ * block, at any depth, and the text between them, in the order `css` holds
+ * them, each marked with which it is. `rules()` keeps a rule's order but not
+ * which `@media`, if any, it came from, and a floor check needs both: a
+ * companion wins its tie only inside the block, and only after the rule it
+ * corrects. Brace-counted by hand because the inner rule's own `{`/`}` would
+ * end a naive non-greedy match at the wrong `}`.
  */
-function splitByCoarsePointer(css: string): { coarse: string; rest: string } {
+function splitByCoarsePointer(
+  css: string,
+): Array<{ coarse: boolean; text: string }> {
   const text = withoutComments(css)
   const open = /@media\s*\(pointer:\s*coarse\)\s*\{/g
-  const coarse: string[] = []
-  const rest: string[] = []
+  const pieces: Array<{ coarse: boolean; text: string }> = []
   let cursor = 0
   let match: RegExpExecArray | null
   // biome-ignore lint/suspicious/noAssignInExpressions: RegExp.exec's own idiom
   while ((match = open.exec(text))) {
-    rest.push(text.slice(cursor, match.index))
+    pieces.push({ coarse: false, text: text.slice(cursor, match.index) })
     let depth = 1
     let i = open.lastIndex
     const start = i
@@ -298,12 +300,12 @@ function splitByCoarsePointer(css: string): { coarse: string; rest: string } {
       else if (text[i] === '}') depth--
       i++
     }
-    coarse.push(text.slice(start, i - 1))
+    pieces.push({ coarse: true, text: text.slice(start, i - 1) })
     cursor = i
     open.lastIndex = i
   }
-  rest.push(text.slice(cursor))
-  return { coarse: coarse.join('\n'), rest: rest.join('\n') }
+  pieces.push({ coarse: false, text: text.slice(cursor) })
+  return pieces
 }
 
 /**
@@ -325,6 +327,70 @@ function needsAFloor(value: string): boolean {
   const px = value.match(/^(-?\d*\.?\d+)px$/)
   if (px) return Number.parseFloat(px[1]) < 16
   return true
+}
+
+/** A control `fontSizedControls` found, with where its rule sits. */
+type PlacedControl = {
+  selector: string
+  value: string
+  /** Whether its rule is inside a `@media (pointer: coarse)` block. */
+  coarse: boolean
+  /** Its place in `css`; only the order of two places means anything. */
+  position: number
+}
+
+/**
+ * Every control `fontSizedControls` finds in `css`, reading each piece
+ * `splitByCoarsePointer` cuts in turn and numbering what it finds. The
+ * controls of one rule take consecutive numbers, which never matters: a
+ * rule is inside a coarse block or outside every one, and only a control
+ * inside is ever compared with one outside.
+ */
+function controlsInCascadeOrder(css: string): PlacedControl[] {
+  return splitByCoarsePointer(css)
+    .flatMap(({ coarse, text }) =>
+      fontSizedControls(text).map((control) => ({ ...control, coarse })),
+    )
+    .map((control, position) => ({ ...control, position }))
+}
+
+/** Outside every coarse-pointer block, at a size not proven to clear 16px. */
+function isExposed({ coarse, value }: PlacedControl): boolean {
+  return !coarse && needsAFloor(value)
+}
+
+/**
+ * Inside a coarse-pointer block, at a size proven to clear 16px.
+ *
+ * **Filtered by value, not just matched by selector.** Taking every
+ * coarse-block selector regardless of what it declares would let a
+ * companion's own `max(16px, …)` be changed to a bare `var(--text-ui)` with
+ * the gate still green: the defect it exists to prevent, reached by
+ * changing one token.
+ */
+function isFloored({ coarse, value }: PlacedControl): boolean {
+  return coarse && !needsAFloor(value)
+}
+
+/**
+ * The selector of every exposed control that no floored companion follows:
+ * a control with the same expanded selector, floored, at a later position.
+ * One entry per exposed control, so a selector written twice and covered
+ * once is reported once.
+ */
+function uncoveredControls(css: string): string[] {
+  const controls = controlsInCascadeOrder(css)
+  const floored = controls.filter(isFloored)
+  return controls
+    .filter(isExposed)
+    .filter(
+      ({ selector, position }) =>
+        !floored.some(
+          (companion) =>
+            companion.selector === selector && companion.position > position,
+        ),
+    )
+    .map(({ selector }) => selector)
 }
 
 /**
@@ -358,11 +424,11 @@ describe('the 16px iOS zoom floor, against every stylesheet index.css imports', 
    * cascade position *between two rules*, not about one selector reaching
    * somewhere it should not — so it reads the whole cascade `index.css`
    * actually builds and pairs every font-size this cannot prove already
-   * clears 16px with an identically-selectored rule inside a
-   * `@media (pointer: coarse)` block. The same selector text is what makes
-   * this reliable without computing specificity by hand: two rules sharing
-   * one selector always tie, so a companion at the same text is provably at
-   * the rule it has to beat, not merely at some higher specificity.
+   * clears 16px with a rule in a `@media (pointer: coarse)` block *after* it
+   * whose selector is the same once both are expanded to one control each.
+   * That is what makes this reliable without computing specificity by hand:
+   * two rules sharing one selector always tie, and the later of two tied
+   * rules wins, so a companion with that selector after the rule beats it.
    */
   it('reads index.css’s own import order rather than assuming one', () => {
     // Pinned to the file as it stands, the way `colourLiterals.test.ts`
@@ -385,29 +451,14 @@ describe('the 16px iOS zoom floor, against every stylesheet index.css imports', 
     }
   })
 
-  it('gives every input/select/textarea an unproven font-size a same-selector coarse-pointer companion', () => {
+  it('gives every input/select/textarea an unproven font-size a same-selector coarse-pointer companion after it', () => {
     const cascade = CASCADE_ORDER.map((path) => STYLESHEETS[path]).join('\n')
-    const { coarse, rest } = splitByCoarsePointer(cascade)
-    const exposed = fontSizedControls(rest).filter(({ value }) =>
-      needsAFloor(value),
-    )
     // Not vacuous: `.field input`/`.field select` are exposed today, and are
     // the reason this test exists.
-    expect(exposed.length).toBeGreaterThan(0)
-    // **Filtered by value, not just matched by selector.** Collecting every
-    // coarse-block selector regardless of what it declares would let the
-    // companion's own `max(16px, …)` be changed to a bare `var(--text-ui)` with
-    // this test still green: the defect it exists to prevent, reached by
-    // changing one token.
-    const floored = new Set(
-      fontSizedControls(coarse)
-        .filter(({ value }) => !needsAFloor(value))
-        .map((c) => c.selector),
-    )
-    const uncovered = exposed
-      .filter(({ selector }) => !floored.has(selector))
-      .map(({ selector }) => selector)
-    expect(uncovered).toEqual([])
+    expect(
+      controlsInCascadeOrder(cascade).filter(isExposed).length,
+    ).toBeGreaterThan(0)
+    expect(uncoveredControls(cascade)).toEqual([])
   })
 
   it('places admin.css’s companion after the rule it corrects, so an equal-specificity tie favours it', () => {
@@ -418,6 +469,78 @@ describe('the 16px iOS zoom floor, against every stylesheet index.css imports', 
     const companion = adminSource.indexOf('@media (pointer: coarse)')
     expect(fieldRule).toBeGreaterThan(-1)
     expect(companion).toBeGreaterThan(fieldRule)
+  })
+
+  it('reports a second rule with a floored selector written after its companion', () => {
+    // The second rule ties the companion and comes after it, so it wins on
+    // every pointer, while the first is still paired: the selector is
+    // reported once. Which rule it is reported for, this case cannot tell;
+    // the two cases below are what hold the direction.
+    expect(
+      uncoveredControls(`
+        .account input { font: inherit; }
+        @media (pointer: coarse) {
+          .account input { font-size: max(16px, 1rem); }
+        }
+        .account input { font: inherit; }
+      `),
+    ).toEqual(['.account input'])
+  })
+
+  it('reports a rule whose only companion comes before it', () => {
+    expect(
+      uncoveredControls(`
+        @media (pointer: coarse) {
+          .account input { font-size: max(16px, 1rem); }
+        }
+        .account input { font: inherit; }
+      `),
+    ).toEqual(['.account input'])
+  })
+
+  it('reports nothing for a rule followed by its floored companion', () => {
+    expect(
+      uncoveredControls(`
+        .account input { font: inherit; }
+        @media (pointer: coarse) {
+          .account input { font-size: max(16px, 1rem); }
+        }
+      `),
+    ).toEqual([])
+  })
+
+  it('lets one companion cover every rule before it, among companions on both sides', () => {
+    expect(
+      uncoveredControls(`
+        .account input { font: inherit; }
+        .account input { font: inherit; }
+        @media (pointer: coarse) {
+          .account input { font-size: max(16px, 1rem); }
+        }
+      `),
+    ).toEqual([])
+    expect(
+      uncoveredControls(`
+        @media (pointer: coarse) {
+          .account input { font-size: max(16px, 1rem); }
+        }
+        .account input { font: inherit; }
+        @media (pointer: coarse) {
+          .account input { font-size: max(16px, 1rem); }
+        }
+      `),
+    ).toEqual([])
+  })
+
+  it('takes no companion whose own size is not floored', () => {
+    expect(
+      uncoveredControls(`
+        .account input { font: inherit; }
+        @media (pointer: coarse) {
+          .account input { font-size: var(--text-ui); }
+        }
+      `),
+    ).toEqual(['.account input'])
   })
 
   it('sees a control whose size comes from the font shorthand', () => {
@@ -450,22 +573,24 @@ describe('the 16px iOS zoom floor, against every stylesheet index.css imports', 
     const exposed = fontSizedControls(
       '.p :where(input, select) { font: inherit; }',
     )
-    // `every()` on an empty array is vacuously true, and the whole claim
-    // below is about what expansion produced — so pin the count first.
+    // An expansion that found nothing would also leave nothing uncovered,
+    // and the whole claim below is about what it produced: pin the count.
     expect(exposed).toHaveLength(2)
-    const floored = new Set(
-      fontSizedControls(
-        '.p :where(input, select, textarea) { font-size: max(16px, 1rem); }',
-      ).map((c) => c.selector),
-    )
-    expect(exposed.every(({ selector }) => floored.has(selector))).toBe(true)
+    expect(
+      uncoveredControls(`
+        .p :where(input, select) { font: inherit; }
+        @media (pointer: coarse) {
+          .p :where(input, select, textarea) { font-size: max(16px, 1rem); }
+        }
+      `),
+    ).toEqual([])
   })
 
   it('does not expand a wrapped list that is not all controls', () => {
     // `:is(input, .foo)` takes its most specific argument's specificity, so
     // narrowing it to `:is(input)` would change what it beats. It is dropped
     // instead — which is what the assertion below says, and is NOT the same
-    // as strict: a dropped rule never enters `exposed`, so nothing can go red
+    // as strict: a dropped rule never counts as exposed, so nothing can go red
     // for it. The limit is stated in `fontSizedControls`'s own comment.
     expect(
       fontSizedControls('.p :is(input, .foo) { font-size: 14px; }'),
