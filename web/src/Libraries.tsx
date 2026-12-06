@@ -29,9 +29,9 @@
  * with its last directory. The screen goes up to that page when the answer
  * comes, if the person is still where they asked, and the report takes focus
  * there: the button that had it went with the page. A removal's report is the
- * one place a lost position or an unwritable document is said; a move derives
- * nothing, so its report says who gained and lost sight of the directory or
- * a directory inside it.
+ * one place a lost position or an unwritable document is said; a move's
+ * answer carries no derive report, so its report says who gained and lost
+ * sight of the directory or a directory inside it.
  *
  * **An answer that comes once the person has gone to another page of the
  * screen is said on the page they are on**, as `configPages.tsx` says for
@@ -152,13 +152,13 @@ interface Report {
   /** Taken when the answer itself moved the person to the report's page. */
   focus?: boolean
   name: string
-  /** A removal's: what re-deriving after it found. A move derives nothing. */
+  /** A removal's: what re-deriving after it found. A move's answer has none. */
   derive?: Derived
   /** A move's: what it did, and where from. Absent for a removal's. */
   move?: { moved: Moved; from?: string }
   /**
    * An unlink's: what it did, and the library the directory left, where the
-   * list still held it. An unlink derives nothing.
+   * list still held it. An unlink's answer carries no derive report.
    */
   unlinked?: { unlinked: Unlinked; from?: string }
 }

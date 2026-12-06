@@ -1,5 +1,5 @@
 use super::*;
-use crate::scan::tests::write_pages;
+use crate::scan::tests::{write_archive, write_pages};
 use crate::{Library, Progress, derive, scan, state};
 
 /// Two roots, one series, one volume in each — the shape spec C1 §5.1 is
@@ -32,7 +32,7 @@ fn two_root_library() -> (
         let raw_root = scan::add_root_in(&conn, raw.path(), scan::InLibrary::Named("Manga"))
             .expect("adds raw");
         // **Each root declares its own edition key**, or both default to
-        // `raw` and derivation merges their members into ONE edition — which
+        // `raw` and derivation puts their copies of a volume under ONE edition — which
         // is correct behaviour and makes this fixture unable to show a filter
         // hiding one edition and keeping another.
         conn.execute(
@@ -869,11 +869,13 @@ fn a_work_finished_in_one_edition_and_open_in_another_is_still_continuing() {
     );
 }
 
-/// Two roots of one library, added with no `edition_key` on either.
+/// Two roots of one library, each holding a chapter of `Series` volume 1
+/// (`c001`, `c002`), added with no `edition_key` on either.
 ///
 /// Both fall back to `DEFAULT_EDITION_KEY`, so derivation merges their members
 /// into **one** edition. `two_root_library` renames the keys to avoid exactly
-/// this, so it cannot show a merged edition.
+/// this, so it cannot show a merged edition. Chapters, as one volume file under
+/// each would be two copies of it rather than one page sequence.
 fn merged_edition_library() -> (
     Library,
     i64,
@@ -882,9 +884,9 @@ fn merged_edition_library() -> (
     crate::tests::TempDir,
 ) {
     let a = crate::tests::tempdir("browse-merge-a");
-    write_pages(&a.path().join("Series").join("Series - v01"), 2);
+    write_pages(&a.path().join("Series").join("Series - v01 - c001"), 2);
     let b = crate::tests::tempdir("browse-merge-b");
-    write_pages(&b.path().join("Series").join("Series - v01"), 3);
+    write_pages(&b.path().join("Series").join("Series - v01 - c002"), 3);
 
     let library = Library::open_in_memory().expect("in-memory");
     let (a_id, b_id) = {
@@ -902,8 +904,8 @@ fn merged_edition_library() -> (
 }
 
 /// **A merged edition's counts cover only the members the grant allows.** When
-/// two roots merge into one edition, a reader granted only one of them must
-/// not see member and page counts covering both.
+/// two roots merge their chapter files of a volume into one edition, a reader
+/// granted only one of them must not see member and page counts covering both.
 #[test]
 fn a_merged_edition_counts_only_the_members_the_grant_allows() {
     let (library, a_id, b_id, _a, _b) = merged_edition_library();
@@ -913,8 +915,8 @@ fn a_merged_edition_counts_only_the_members_the_grant_allows() {
     assert_eq!(all.len(), 1);
     assert_eq!(
         all[0].editions, 1,
-        "two roots with no edition_key merge into one edition — the shape \
-         that made this leak reachable by default"
+        "two roots with no edition_key merge their chapter files of a volume into one \
+         edition — the shape that made this leak reachable by default"
     );
 
     let slug: String = conn
@@ -951,11 +953,16 @@ pub(crate) fn sees_edition(conn: &Connection, access: &Access, slug: &str, editi
 
 /// The same boundary at the page level: `visible_members` is what the page
 /// routes ask, and a merged edition must still be visible to each grant that
-/// holds part of it.
+/// holds part of it, and to no grant that holds none of it.
 #[test]
 fn a_merged_edition_is_visible_to_either_grant_and_an_unheld_root_sees_nothing() {
-    let (library, a_id, _b_id, _a, _b) = merged_edition_library();
+    let (library, a_id, b_id, _a, _b) = merged_edition_library();
+    let unheld = crate::tests::tempdir("browse-merge-unheld");
+    write_pages(&unheld.path().join("Other").join("Other - v01"), 1);
     let conn = library.conn();
+    let unheld_id = scan::add_root_in(&conn, unheld.path(), scan::InLibrary::Named("Manga"))
+        .expect("adds a third directory")
+        .id;
     let slug: String = conn
         .query_row("SELECT slug FROM work LIMIT 1", [], |row| row.get(0))
         .expect("reads a slug");
@@ -965,6 +972,14 @@ fn a_merged_edition_is_visible_to_either_grant_and_an_unheld_root_sees_nothing()
 
     assert!(sees_edition(&conn, &Access::Every, &slug, &key));
     assert!(sees_edition(&conn, &Access::roots(vec![a_id]), &slug, &key));
+    assert!(
+        sees_edition(&conn, &Access::roots(vec![b_id]), &slug, &key),
+        "the second directory's grant sees the edition too"
+    );
+    assert!(
+        !sees_edition(&conn, &Access::roots(vec![unheld_id]), &slug, &key),
+        "a directory holding neither member sees nothing of it"
+    );
     assert!(
         !sees_edition(&conn, &Access::roots(vec![a_id]), &slug, "no-such-edition"),
         "an edition that does not exist is not visible"
@@ -3961,6 +3976,62 @@ fn a_series_page_lists_no_missing_work() {
         .expect("the series is listed");
 
     assert_eq!(card_ids(&works), [v1], "volume 1 only");
+}
+
+/// The range written before volume 1, so its id is the smaller: it is still
+/// listed after volume 1 and before volume 2, each card carrying its end, and
+/// volume 1, not the range, is the series' cover.
+#[test]
+fn a_range_is_listed_after_its_first_volume() {
+    let dir = crate::tests::tempdir("browse-range-order");
+    let series = dir.path().join("Oshinoko");
+    write_archive(&series.join("Oshinoko v01-03.cbz"), 2);
+    write_archive(&series.join("Oshinoko v02.cbz"), 2);
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("adds the root");
+    scan::scan_root(&conn, &root).expect("scans");
+    derive::derive(&conn).expect("derives the range and volume 2");
+    write_archive(&series.join("Oshinoko v01.cbz"), 2);
+    scan::scan_root(&conn, &root).expect("rescans");
+    derive::derive(&conn).expect("derives volume 1");
+    let id_of = |title: &str| -> i64 {
+        conn.query_row("SELECT id FROM work WHERE title = ?1", [title], |row| {
+            row.get(0)
+        })
+        .unwrap_or_else(|e| panic!("the work titled {title}: {e}"))
+    };
+    let (first, range, second) = (
+        id_of("Oshinoko v01"),
+        id_of("Volumes 1–3"),
+        id_of("Oshinoko v02"),
+    );
+    assert!(range < first, "the fixture: the range written first");
+    let series_id = the_series(&conn);
+
+    let (_card, works) = one_series(&conn, &Access::Every, 1, series_id, None)
+        .expect("reads the series")
+        .expect("the series is listed");
+
+    assert_eq!(
+        works
+            .iter()
+            .map(|w| (w.id, w.volume, w.volume_end))
+            .collect::<Vec<_>>(),
+        [
+            (first, Some(1.0), None),
+            (range, Some(1.0), Some(3.0)),
+            (second, Some(2.0), None)
+        ],
+        "volume 1, the range, volume 2"
+    );
+    assert_eq!(
+        cover_work(&conn, &Access::Every, series_id)
+            .expect("reads the cover")
+            .map(|cover| cover.work_id),
+        Some(first),
+        "volume 1 is the cover"
+    );
 }
 
 /// A series whose every work is missing has no page: `one_series` answers

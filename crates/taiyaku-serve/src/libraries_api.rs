@@ -163,6 +163,7 @@ fn libraries_json(
             "books": libraries::books(conn, listed.id)?,
             "dirs": dirs,
             "match_by_content": listed.match_by_content,
+            "each_copy_an_edition": listed.each_copy_an_edition,
         }));
     }
     Ok(rendered)
@@ -341,11 +342,13 @@ fn new_library_from_json(
 }
 
 /// `POST /api/library/libraries`: a library and its directories, all of them or
-/// nothing. Answers the library as the list would, and each directory's watch
-/// probe, which runs on the working connection, not the shared one. The list
-/// is read after the library commits, so a removal can land between: that
-/// answers 409, as the store did what both requests asked and is not at fault
-/// (O254).
+/// nothing, on the working connection, not the shared one. Answers the library
+/// as the list would, and each directory's watch probe. The list is read after
+/// the library commits, so a removal can land between: that answers 409, as the
+/// store did what both requests asked and is not at fault (O254). **A directory
+/// another library holds is linked and derived before the answer**, as
+/// [`add_dir`] links one, under the job lock tried once; a new directory is
+/// derived at the end of its scan.
 pub(crate) async fn create_library(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -363,7 +366,27 @@ pub(crate) async fn create_library(
 
     let created = tokio::task::spawn_blocking(move || {
         let working = state.library.working().map_err(AdminAnswer::Failed)?;
-        let made = scan::create_library(&working, &name, &dirs, interval).map_err(added_error)?;
+        let roots = scan::roots(&working).map_err(AdminAnswer::Failed)?;
+        let made = if dirs.iter().any(|dir| links(&roots, dir, None)) {
+            let again = "make the library";
+            // A library being made has no scan reserved on it: only the job
+            // lock can hold this up.
+            let job = relinking(&state, &roots, &[], again).map_err(AdminAnswer::Refused)?;
+            let store = |conn: &rusqlite::Connection| {
+                scan::store_library(conn, &name, &dirs, interval).map_err(added_error)
+            };
+            let (stored, _) =
+                crate::curation::deriving_holding(&state, &job, working, again, store)?;
+            // Each probe waits up to two seconds, which no job need wait on.
+            drop(job);
+            stored.probed()
+        } else {
+            let made =
+                scan::create_library(&working, &name, &dirs, interval).map_err(added_error)?;
+            drop(working);
+            made
+        };
+        let working = state.library.working().map_err(AdminAnswer::Failed)?;
         let waiting = crate::scan_jobs::waiting_for_a_lock(&state);
         created_json(&working, &made, &waiting)
     })
@@ -402,38 +425,122 @@ fn created_json(
 }
 
 /// What a `PATCH` of a library asks to change: its name, its switch for
-/// matching by content, or both, and never neither.
-fn library_change(body: &serde_json::Value) -> Result<(Option<String>, Option<bool>), AdminAnswer> {
+/// matching by content, its switch for showing each copy as an edition, or
+/// any of them together. A request naming none is refused; the plain path
+/// drops an unchanged copies switch, which can leave it none.
+struct LibraryChange {
+    name: Option<String>,
+    match_by_content: Option<bool>,
+    each_copy_an_edition: Option<bool>,
+}
+
+fn library_change(body: &serde_json::Value) -> Result<LibraryChange, AdminAnswer> {
     let name = body
         .get("name")
         .map(|_| name_from_json(body, "renaming a library needs a `name`, a string"))
         .transpose()?;
-    let on = body
-        .get("match_by_content")
-        .map(|on| {
-            on.as_bool().ok_or_else(|| {
-                AdminAnswer::Unusable(
-                    "switching a library's matching needs `match_by_content`, a boolean"
-                        .to_string(),
-                )
+    let switch = |field: &str, what: &str| {
+        body.get(field)
+            .map(|on| {
+                on.as_bool().ok_or_else(|| {
+                    AdminAnswer::Unusable(format!("{what} needs `{field}`, a boolean"))
+                })
             })
-        })
-        .transpose()?;
-    if name.is_none() && on.is_none() {
+            .transpose()
+    };
+    let change = LibraryChange {
+        name,
+        match_by_content: switch("match_by_content", "switching a library's matching")?,
+        each_copy_an_edition: switch(
+            "each_copy_an_edition",
+            "switching whether a library shows each copy as an edition",
+        )?,
+    };
+    if change.name.is_none()
+        && change.match_by_content.is_none()
+        && change.each_copy_an_edition.is_none()
+    {
         return Err(AdminAnswer::Unusable(
-            "changing a library needs a `name`, a string, or `match_by_content`, a boolean"
+            "changing a library needs a `name`, a string, `match_by_content`, a boolean, \
+             or `each_copy_an_edition`, a boolean"
                 .to_string(),
         ));
     }
-    Ok((name, on))
+    Ok(change)
+}
+
+impl crate::curation::Refusal for AdminAnswer {
+    fn busy(why: String) -> Self {
+        Self::Refused(why)
+    }
+
+    fn failed(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+/// A 409's `volumes` is empty, for the clients that read it.
+impl crate::curation::Refusal for relocate::MoveError {
+    fn busy(why: String) -> Self {
+        Self::Refused {
+            why,
+            volumes: Vec::new(),
+        }
+    }
+
+    fn failed(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+/// The library as `change` leaves it, written on `conn`: its name and both
+/// switches, as stored.
+fn change_library(
+    conn: &rusqlite::Connection,
+    id: i64,
+    change: LibraryChange,
+) -> Result<(String, bool, bool), AdminAnswer> {
+    let switched = |error| match error {
+        libraries::SwitchError::Missing(id) => AdminAnswer::MissingLibrary(id),
+        libraries::SwitchError::Failed(why) => AdminAnswer::Failed(why),
+    };
+    let on = match change.match_by_content {
+        Some(on) => libraries::set_match_by_content(conn, id, on)
+            .map(|()| on)
+            .map_err(switched)?,
+        None => libraries::match_by_content_of(conn, id)
+            .map_err(AdminAnswer::Failed)?
+            .ok_or(AdminAnswer::MissingLibrary(id))?,
+    };
+    let apart = match change.each_copy_an_edition {
+        Some(apart) => libraries::set_each_copy_an_edition(conn, id, apart)
+            .map(|()| apart)
+            .map_err(switched)?,
+        None => libraries::each_copy_an_edition_of(conn, id)
+            .map_err(AdminAnswer::Failed)?
+            .ok_or(AdminAnswer::MissingLibrary(id))?,
+    };
+    let name = match change.name {
+        Some(name) => libraries::rename(conn, id, &name).map_err(|error| match error {
+            libraries::RenameError::Missing(id) => AdminAnswer::MissingLibrary(id),
+            libraries::RenameError::Unusable(why) => AdminAnswer::Unusable(why),
+            libraries::RenameError::Failed(why) => AdminAnswer::Failed(why),
+        })?,
+        None => libraries::name_of(conn, id)
+            .map_err(AdminAnswer::Failed)?
+            .ok_or(AdminAnswer::MissingLibrary(id))?,
+    };
+    Ok((name, on, apart))
 }
 
 /// `PATCH /api/library/libraries/{id}`: rename, switch matching by content,
-/// or both. Answers the library's id, name and switch as stored. A switch
-/// turned on kicks the fingerprint pass ([`crate::fingerprint_pass::kick`]).
+/// switch each copy an edition, or any of them together. Answers the library
+/// as stored. Matching switched on kicks the fingerprint pass.
 ///
-/// **One transaction for both**, so a rename refused for a name another
-/// library holds takes the switch written beside it back.
+/// **One transaction for all**, so a refused rename takes the switches beside
+/// it back. A copies switch that changes derives in it too, under the job
+/// lock ([`crate::curation::deriving`]), since derive says which copies are
+/// editions (copies spec §5), and answers the report; nothing else derives.
 pub(crate) async fn patch_library(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -444,62 +551,64 @@ pub(crate) async fn patch_library(
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
-    let read = library_id(&id).and_then(|id| {
-        let (name, on) = library_change(&json_body(&body)?)?;
-        Ok((id, name, on))
-    });
-    let (id, name, on) = match read {
+    let read = library_id(&id).and_then(|id| Ok((id, library_change(&json_body(&body)?)?)));
+    let (id, change) = match read {
         Ok(read) => read,
         Err(why) => return why.into_response(),
     };
-    let switched_on = on == Some(true);
+    let switched_on = change.match_by_content == Some(true);
 
     let changing = Arc::clone(&state);
     let changed = tokio::task::spawn_blocking(move || {
+        // Read apart from the write: a derive opens its own connection, which
+        // in memory is this one.
+        let stored = libraries::each_copy_an_edition_of(&changing.library.conn(), id)
+            .map_err(AdminAnswer::Failed)?
+            .ok_or(AdminAnswer::MissingLibrary(id))?;
+        if change
+            .each_copy_an_edition
+            .is_some_and(|apart| apart != stored)
+        {
+            let (changed, report) =
+                crate::curation::deriving(&changing, "change the library again", |conn| {
+                    change_library(conn, id, change)
+                })?;
+            return Ok((changed, Some(report)));
+        }
+        // Not written as it stands: an opposite value another request derives
+        // meanwhile would be overwritten, stored apart from what it derived.
+        let change = LibraryChange {
+            each_copy_an_edition: None,
+            ..change
+        };
         let conn = changing.library.conn();
         let held = conn
             .unchecked_transaction()
             .map_err(|e| AdminAnswer::Failed(format!("changing library {id}: {e}")))?;
-        let on = match on {
-            Some(on) => libraries::set_match_by_content(&held, id, on)
-                .map(|()| on)
-                .map_err(|error| match error {
-                    libraries::SwitchError::Missing(id) => AdminAnswer::MissingLibrary(id),
-                    libraries::SwitchError::Failed(why) => AdminAnswer::Failed(why),
-                })?,
-            None => libraries::match_by_content_of(&held, id)
-                .map_err(AdminAnswer::Failed)?
-                .ok_or(AdminAnswer::MissingLibrary(id))?,
-        };
-        let name = match name {
-            Some(name) => libraries::rename(&held, id, &name).map_err(|error| match error {
-                libraries::RenameError::Missing(id) => AdminAnswer::MissingLibrary(id),
-                libraries::RenameError::Unusable(why) => AdminAnswer::Unusable(why),
-                libraries::RenameError::Failed(why) => AdminAnswer::Failed(why),
-            })?,
-            None => libraries::name_of(&held, id)
-                .map_err(AdminAnswer::Failed)?
-                .ok_or(AdminAnswer::MissingLibrary(id))?,
-        };
+        let changed = change_library(&held, id, change)?;
         held.commit()
             .map_err(|e| AdminAnswer::Failed(format!("changing library {id}: {e}")))?;
-        Ok::<_, AdminAnswer>((name, on))
+        Ok::<_, AdminAnswer>((changed, None))
     })
     .await;
 
     match changed {
-        Ok(Ok((name, on))) => {
+        Ok(Ok(((name, on, apart), derived))) => {
             // The library's files are read now rather than at its next scan,
             // and only once committed, or the pass would list them not due.
             if switched_on {
                 crate::fingerprint_pass::kick(&state);
             }
-            Json(serde_json::json!({
+            let mut answer = serde_json::json!({
                 "id": id,
                 "name": name,
                 "match_by_content": on,
-            }))
-            .into_response()
+                "each_copy_an_edition": apart,
+            });
+            if let Some(report) = derived {
+                answer["derive"] = derive_report_json(&report);
+            }
+            Json(answer).into_response()
         }
         Ok(Err(no_answer)) => no_answer.into_response(),
         Err(why) => admin_panicked("changing a library", &why),
@@ -536,6 +645,10 @@ fn new_dir_from_json(body: &serde_json::Value) -> Result<(PathBuf, Option<i64>),
 
 /// `POST /api/library/libraries/{id}/dirs`: add a directory to this library,
 /// through [`scan::add_root_checked_with`]'s validations.
+///
+/// **A directory another library holds is linked and derived before the
+/// answer**, as an unlink is and for its reason, under [`relinking`]'s 409s
+/// for this library. A new directory is derived at the end of its scan.
 pub(crate) async fn add_dir(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -558,8 +671,17 @@ pub(crate) async fn add_dir(
     let added = tokio::task::spawn_blocking(move || {
         let working = state.library.working().map_err(AdminAnswer::Failed)?;
         dirs_of(&working, id)?;
-        let added = scan::add_root_checked_with(&working, &path, scan::InLibrary::Id(id), interval)
-            .map_err(added_error)?;
+        let add = |conn: &rusqlite::Connection| {
+            scan::add_root_checked_with(conn, &path, scan::InLibrary::Id(id), interval)
+                .map_err(added_error)
+        };
+        let roots = scan::roots(&working).map_err(AdminAnswer::Failed)?;
+        if !links(&roots, &path, Some(id)) {
+            return Ok(added_json(&add(&working)?));
+        }
+        let again = "add the directory to this library";
+        let job = relinking(&state, &roots, &[id], again).map_err(AdminAnswer::Refused)?;
+        let (added, _) = crate::curation::deriving_holding(&state, &job, working, again, add)?;
         Ok::<_, AdminAnswer>(added_json(&added))
     })
     .await;
@@ -569,6 +691,18 @@ pub(crate) async fn add_dir(
         Ok(Err(no_answer)) => no_answer.into_response(),
         Err(why) => admin_panicked("adding a directory", &why),
     }
+}
+
+/// Whether adding `path` to library `id` links a directory another library
+/// holds, as [`scan::add_root_checked_with`] decides, asked before the add so
+/// that a link takes the job lock first; `None` for a library being made,
+/// which holds none. A path that does not canonicalise links nothing: the add
+/// refuses it.
+fn links(roots: &[scan::Root], path: &std::path::Path, id: Option<i64>) -> bool {
+    path.canonicalize().is_ok_and(|canonical| {
+        (roots.iter())
+            .any(|root| root.path == canonical && id.is_none_or(|id| !root.libraries.contains(&id)))
+    })
 }
 
 /// `DELETE /api/library/libraries/{id}`: remove a library, or with
@@ -629,7 +763,7 @@ pub(crate) async fn delete_library(
                 "remove the library",
             )));
         };
-        lease.holding(|| {
+        let removed = lease.holding(|| {
             let (removal, derived) = if dry_run {
                 scan::library_removal_cost(&working, id)
             } else {
@@ -637,7 +771,13 @@ pub(crate) async fn delete_library(
             }
             .map_err(AdminAnswer::Failed)?;
             Ok((removal, derived))
-        })
+        });
+        // Whatever the removal answers: one that commits and then fails its
+        // reconcile derive has still taken the library's works away.
+        if !dry_run {
+            crate::registry::refresh_before_a_route_answers(&state, working);
+        }
+        removed
     })
     .await;
 
@@ -656,6 +796,16 @@ pub(crate) async fn delete_library(
         for dir in &removal.removed {
             scans.remove(dir);
         }
+    }
+
+    // As [`crate::curation::deriving_holding`] does, where the removal
+    // derived: a directory gone or unlinked changes which copies take part
+    // (`scan::remove_library`).
+    if !dry_run
+        && let Ok(Ok((removal, _))) = &removed
+        && !(removal.removed.is_empty() && removal.kept.is_empty())
+    {
+        crate::fingerprint_pass::kick(&scans_state);
     }
 
     match removed {
@@ -1017,35 +1167,39 @@ pub(crate) async fn unlink_dir(
         if !roots.iter().any(|root| root.id == dir) {
             return Err(AdminAnswer::MissingDir(dir));
         }
-        if let Err(refused) = scan::check_unlink(&working, dir, id) {
-            return Ok(Err(refused));
+        scan::check_unlink(&working, dir, id).map_err(unlink_refused)?;
+        let again = "remove the directory from this library";
+        let job = relinking(&state, &roots, &[id], again).map_err(AdminAnswer::Refused)?;
+        if dry_run {
+            return scan::unlink(&working, dir, id, true).map_err(unlink_refused);
         }
-        let _job = relinking(
-            &state,
-            &roots,
-            &[id],
-            "remove the directory from this library",
-        )
-        .map_err(AdminAnswer::Refused)?;
-        Ok(scan::unlink(&working, dir, id, dry_run))
+        // The links decide which copies are spares (copies spec §5): a library
+        // left reaching a spare without its shown copy would serve no edition
+        // of that volume until the next derive.
+        crate::curation::deriving_holding(&state, &job, working, again, |conn| {
+            scan::unlink(conn, dir, id, false).map_err(unlink_refused)
+        })
+        .map(|(unlinked, _)| unlinked)
     })
     .await;
 
     match unlinked {
-        Ok(Ok(Ok(unlinked))) => Json(serde_json::json!({
+        Ok(Ok(unlinked)) => Json(serde_json::json!({
             "unlinked": unlinked_json(&unlinked),
             "dry_run": dry_run,
         }))
         .into_response(),
-        Ok(Ok(Err(scan::UnlinkError::Missing(why)))) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": why })),
-        )
-            .into_response(),
-        Ok(Ok(Err(scan::UnlinkError::Unusable(why)))) => AdminAnswer::Unusable(why).into_response(),
-        Ok(Ok(Err(scan::UnlinkError::Failed(why)))) => AdminAnswer::Failed(why).into_response(),
         Ok(Err(no_answer)) => no_answer.into_response(),
         Err(why) => admin_panicked("removing a directory from a library", &why),
+    }
+}
+
+/// An unlink's refusal, in the words and status it is answered with.
+fn unlink_refused(refused: scan::UnlinkError) -> AdminAnswer {
+    match refused {
+        scan::UnlinkError::Missing(why) => AdminAnswer::NotIn(why),
+        scan::UnlinkError::Unusable(why) => AdminAnswer::Unusable(why),
+        scan::UnlinkError::Failed(why) => AdminAnswer::Failed(why),
     }
 }
 
@@ -1180,21 +1334,21 @@ pub(crate) async fn move_dir(
         if let MoveTo::Library(library) = to {
             libraries.push(library);
         }
-        let _job = relinking(&state, &roots, &libraries, "move the directory").map_err(|why| {
-            relocate::MoveError::Refused {
-                why,
-                volumes: Vec::new(),
-            }
-        })?;
+        let again = "move the directory";
+        let job = relinking(&state, &roots, &libraries, again)
+            .map_err(<relocate::MoveError as crate::curation::Refusal>::busy)?;
         let target = match &to {
             MoveTo::Library(library) => relocate::Target::Library(*library),
             MoveTo::New(name) => relocate::Target::New(name),
         };
         if dry_run {
-            relocate::move_cost(&working, id, from, target)
-        } else {
-            relocate::move_root(&working, id, from, target)
+            return relocate::move_cost(&working, id, from, target);
         }
+        // Derived before the answer, as an unlink is and for its reason.
+        crate::curation::deriving_holding(&state, &job, working, again, |conn| {
+            relocate::move_root(conn, id, from, target)
+        })
+        .map(|(moved, _)| moved)
     })
     .await;
 

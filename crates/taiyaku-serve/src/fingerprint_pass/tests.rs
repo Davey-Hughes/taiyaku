@@ -3722,7 +3722,9 @@ fn chained(library: Arc<Library>, fixture: &Fixture, settings: PassSettings) -> 
 
 /// Every digest the match pass has looked up.
 fn looked_up(library: &Library) -> HashSet<String> {
-    matches::looked_up(&library.conn()).expect("reads the lookups")
+    (matches::looked_up(&library.conn()).expect("reads the lookups"))
+        .into_keys()
+        .collect()
 }
 
 /// The digests of `rel_paths` in `root`.

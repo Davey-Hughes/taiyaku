@@ -585,7 +585,7 @@ describe('DirPage, a directory another library holds too', () => {
       'Teens',
     ])
     expect(removalRows(host)[0]?.[1]).toBe(
-      'Kids and Teens keep it; nothing is deleted.',
+      'Kids and Teens keep it and its works.',
     )
   })
 
@@ -594,7 +594,7 @@ describe('DirPage, a directory another library holds too', () => {
     expect(removalRows(host)).toEqual([
       [
         'Remove from Manga',
-        'Kids keeps it; nothing is deleted.',
+        'Kids keeps it and its works.',
         'Remove from Manga…',
       ],
       [
@@ -1001,7 +1001,7 @@ describe('DirPage, why a held button is held (O250)', () => {
     await tick()
     expect(holdOf(control(host, 'Remove from Manga…'))).toBe('free')
     expect(helpIn(host, 'Remove from Manga')).toBe(
-      'Kids keeps it; nothing is deleted.',
+      'Kids keeps it and its works.',
     )
   })
 
@@ -1060,7 +1060,7 @@ describe('DirPage, why a held button is held (O250)', () => {
     vi.mocked(api.libraryScanStatus).mockResolvedValue(idle(7))
     await tick()
     expect(both()).toEqual([
-      'Kids keeps it; nothing is deleted.',
+      'Kids keeps it and its works.',
       'From every library that holds it, with what it would take.',
     ])
   })
@@ -1080,7 +1080,7 @@ describe('DirPage, why a held button is held (O250)', () => {
     ).toEqual(['held', 'held', 'held'])
     expect(lines(host)).toEqual([STEP])
     expect(helpIn(host, 'Remove from Manga')).toBe(
-      'Kids keeps it; nothing is deleted.',
+      'Kids keeps it and its works.',
     )
     expect(helpIn(host, 'Remove this directory')).toBe(
       'From every library that holds it, with what it would take.',

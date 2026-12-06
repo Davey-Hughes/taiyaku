@@ -38,7 +38,11 @@
 //! spread flags around the page leaves the row on it, unless an earlier copy
 //! of its archive goes and the copies renumber (`Edition::slot_of`). The
 //! stored slot is the fallback, for a row whose page is gone or unnamed
-//! (`resolve_position`, `resolve_note`). Only [`progress_anchored_in`] and
+//! (`resolve_position`, `resolve_note`). A position anchored on a copy its
+//! edition does not show, a spare or a copy shown as an edition of its own,
+//! opens its page of the copy shown, numbered in the whole copy it names
+//! (`past_spares`); a note there is
+//! stale at its slot. Only [`progress_anchored_in`] and
 //! [`notes_anchored_in`] answer the stored page too, as `at`, for serve (O240).
 //!
 //! **One layout per request** ([`Numbering`]). A server numbers its reader's
@@ -52,7 +56,7 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -167,13 +171,16 @@ fn read_progress(
                 )
             })?;
             let layout = layout_in(conn, work_id, &position.edition, numbering)?;
-            position.slot = resolve_position(
-                layout
-                    .as_ref()
-                    .map(|(edition, reading)| (edition.as_ref(), *reading)),
-                position.slot,
-                at.as_ref(),
-            );
+            let layout = layout
+                .as_ref()
+                .map(|(edition, reading)| (edition.as_ref(), *reading));
+            let shown = match (layout, at.as_ref()) {
+                (Some((edition, _)), Some(at)) => {
+                    past_spares(conn, work_id, &position.edition, edition, at)?
+                }
+                _ => None,
+            };
+            position.slot = resolve_position(layout, position.slot, shown.as_ref().or(at.as_ref()));
             Ok(answer(position, at))
         })
         .collect()
@@ -522,6 +529,122 @@ pub(crate) fn resolve_note(
     }
 }
 
+/// The page a position anchored on a copy edition `key` does not show opens
+/// on the shown copy (copies spec §6): where `at` names no page of a member of
+/// `edition` and its digest is one of [`copies_aside`], the edition's page of
+/// `at`'s number in that whole copy, clamped, on `at`'s half; `None` otherwise.
+/// A copy holds the same volume, so that number is the nearest page to the one
+/// read. The anchor is never rewritten, so a place goes back to its file once
+/// it shows; no note comes here, as a note never moves off its page.
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails.
+pub(crate) fn past_spares(
+    conn: &Connection,
+    work_id: i64,
+    key: &str,
+    edition: &Edition,
+    at: &MemberPage,
+) -> Result<Option<MemberPage>, String> {
+    // Asked first so that the spares are read only for a place no member holds.
+    // The reading direction orders the slots and never decides whether the
+    // page has one, so any direction answers this.
+    if edition.slot_of(at, Direction::RightToLeft).is_some() {
+        return Ok(None);
+    }
+    Ok(onto_the_shown_copy(
+        edition,
+        at,
+        &copies_aside(conn, work_id, key)?,
+    ))
+}
+
+/// The digests work `work_id` holds as spares, in any of its editions: the
+/// copies derive keeps out of every edition, whose digests only an
+/// administrator is sent (copies spec §1).
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails.
+pub fn spare_digests_of(conn: &Connection, work_id: i64) -> Result<BTreeSet<String>, String> {
+    conn.prepare_cached(
+        "SELECT s.sha256 FROM spare s JOIN edition e ON e.id = s.edition_id
+          WHERE e.work_id = ?1",
+    )
+    .and_then(|mut statement| statement.query_map([work_id], |row| row.get(0))?.collect())
+    .map_err(|e| format!("reading the spares of work {work_id}: {e}"))
+}
+
+/// The copies of an edition that it does not show, by digest, each with the
+/// pages of its copy before its own first ([`copies_aside`]).
+pub(crate) type Aside = BTreeMap<String, u32>;
+
+/// The digests of the copies of edition `key` of work `work_id` that it does
+/// not show, each with the pages of its copy before it: its spares, and the
+/// members and spares of each edition that is a copy of it (`copy_of`, copies
+/// spec §5), a member's counted over its edition's members before it. The
+/// switch decides only which of the two a copy is, so a place on one opens the
+/// same page of `key` whichever way it stands; read by the spares alone, a
+/// place would fall to the last slot once its file is another edition's member.
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails.
+pub(crate) fn copies_aside(conn: &Connection, work_id: i64, key: &str) -> Result<Aside, String> {
+    let rows: Vec<(String, i64)> = conn
+        .prepare_cached(
+            "SELECT s.sha256, s.pages_before FROM spare s JOIN edition e ON e.id = s.edition_id
+              WHERE e.work_id = ?1 AND (e.key = ?2 OR e.copy_of = ?2)
+             UNION
+             SELECT m.sha256,
+                    COALESCE(SUM(m.pages) OVER (PARTITION BY m.edition_id ORDER BY m.ordinal
+                                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)
+               FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1 AND e.copy_of = ?2",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![work_id, key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| format!("reading the copies of edition `{key}` of work {work_id}: {e}"))?;
+    let mut aside = Aside::new();
+    // The same bytes at two places open at the first, so the answer does not
+    // hang on the order the rows come in.
+    for (digest, before) in rows {
+        let before = u32::try_from(before).unwrap_or(u32::MAX);
+        aside
+            .entry(digest)
+            .and_modify(|held| *held = (*held).min(before))
+            .or_insert(before);
+    }
+    Ok(aside)
+}
+
+/// [`past_spares`]' page for an anchor that names no page of a member of
+/// `edition`, `spares` the edition's [`copies_aside`].
+pub(crate) fn onto_the_shown_copy(
+    edition: &Edition,
+    at: &MemberPage,
+    spares: &Aside,
+) -> Option<MemberPage> {
+    let before = spares.get(&at.sha256)?;
+    let last = edition.total_pages().checked_sub(1)?;
+    let (position, page) = edition.locate(before.saturating_add(at.page).min(last))?;
+    let member = &edition.members[position];
+    let nth = edition.members[..position]
+        .iter()
+        .filter(|other| other.sha256 == member.sha256)
+        .count();
+    Some(MemberPage {
+        sha256: member.sha256.clone(),
+        nth: u32::try_from(nth).ok()?,
+        page,
+        half: at.half,
+    })
+}
+
 /// A row by its primary key: `(user_id, work_id, edition)` for a position,
 /// `(user_id, work_id, id)` for a note.
 type RowKey = (i64, i64, String);
@@ -631,17 +754,26 @@ fn anchored(conn: &Connection, sql: &str, what: &str) -> Result<Vec<Anchored>, S
 /// Each `(work_id, edition key)`'s layout in the store.
 type StoreLayouts = HashMap<(i64, String), Option<(Cow<'static, Edition>, Direction)>>;
 
+/// Whether a row's anchor finds its page in the layout of its work's edition,
+/// the work and the edition key given beside it.
+type Resolves = fn(
+    &Connection,
+    (i64, &str),
+    Option<(&Edition, Direction)>,
+    &MemberPage,
+) -> Result<bool, String>;
+
 /// Each row's key, and whether `resolves` finds its page in its edition's
 /// layout, read into `layouts` where it is not there yet.
 fn resolved(
     conn: &Connection,
     rows: Vec<Anchored>,
     layouts: &mut StoreLayouts,
-    resolves: fn(Option<(&Edition, Direction)>, &MemberPage) -> bool,
+    resolves: Resolves,
 ) -> Result<HashMap<RowKey, bool>, String> {
     let mut answer = HashMap::with_capacity(rows.len());
     for Anchored { key, edition, at } in rows {
-        let layout = match layouts.entry((key.1, edition)) {
+        let layout = match layouts.entry((key.1, edition.clone())) {
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(unread) => {
                 let read = layout_in(conn, key.1, &unread.key().1, Numbering::Store)?;
@@ -651,22 +783,39 @@ fn resolved(
         let layout = layout
             .as_ref()
             .map(|(edition, reading)| (edition.as_ref(), *reading));
-        answer.insert(key, resolves(layout, &at));
+        let found = resolves(conn, (key.1, &edition), layout, &at)?;
+        answer.insert(key, found);
     }
     Ok(answer)
 }
 
-/// [`resolve_position`]'s rule: any slot of the page, a half the layout no
-/// longer holds included.
-fn position_resolves(layout: Option<(&Edition, Direction)>, at: &MemberPage) -> bool {
-    layout.is_some_and(|(edition, reading)| edition.slot_of(at, reading).is_some())
+/// [`resolve_position`]'s rule, as [`read_progress`] applies it: any slot of
+/// the page, a half the layout no longer holds included, or of the page a
+/// place on a copy the edition does not show opens on the shown copy
+/// ([`past_spares`]).
+fn position_resolves(
+    conn: &Connection,
+    (work_id, key): (i64, &str),
+    layout: Option<(&Edition, Direction)>,
+    at: &MemberPage,
+) -> Result<bool, String> {
+    let Some((edition, reading)) = layout else {
+        return Ok(false);
+    };
+    Ok(edition.slot_of(at, reading).is_some()
+        || past_spares(conn, work_id, key, edition, at)?.is_some())
 }
 
 /// [`resolve_note`]'s rule: the page and half the note was written on.
-fn note_resolves(layout: Option<(&Edition, Direction)>, at: &MemberPage) -> bool {
-    layout.is_some_and(|(edition, reading)| {
+fn note_resolves(
+    _: &Connection,
+    _: (i64, &str),
+    layout: Option<(&Edition, Direction)>,
+    at: &MemberPage,
+) -> Result<bool, String> {
+    Ok(layout.is_some_and(|(edition, reading)| {
         matches!(edition.slot_of(at, reading), Some(SlotOf::Exact(_)))
-    })
+    }))
 }
 
 // --- notes ---------------------------------------------------------------

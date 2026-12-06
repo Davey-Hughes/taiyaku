@@ -1,13 +1,14 @@
 //! The RAR backend over the system's libarchive, through compress-tools.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use compress_tools::{ArchiveContents, ArchiveIterator, DecodeCallback, stat};
 
-use super::{Backend, Entry, Visitor};
+use super::{Backend, DecodingVisitor, Entry, Visitor};
 
 pub(super) mod headers;
 pub(super) mod names;
@@ -150,6 +151,120 @@ impl Backend for Libarchive {
         }
         walk.finished(position).map_err(|e| unreadable(path, &e))
     }
+
+    fn visit_decoding(
+        &self,
+        path: &Path,
+        wanted: &dyn Fn(&str) -> bool,
+        f: &mut DecodingVisitor<'_>,
+    ) -> Result<(), String> {
+        let (file, walk) = open(path)?;
+        visit_decoding_from(&file, &walk, path, wanted, f)
+    }
+}
+
+/// [`Backend::visit_decoding`] over `source`, the file `walk` was taken of.
+/// libarchive reads nothing more once its decoder fails, so a pass ends at an
+/// entry whose bytes do not decode and the next pass starts past it, passing
+/// over the entries before it as a listing does.
+pub(super) fn visit_decoding_from<S: Read + Seek + Copy>(
+    source: S,
+    walk: &Walk,
+    path: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    f: &mut DecodingVisitor<'_>,
+) -> Result<(), String> {
+    let failed = Cell::new(false);
+    let mut last_reference = HashMap::new();
+    for (position, header) in walk.headers.iter().enumerate() {
+        if let Some(target) = header.target {
+            last_reference.insert(target, position);
+        }
+    }
+    let mut kept: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let mut from = 0;
+    'pass: loop {
+        let watched = Watched {
+            source,
+            failed: &failed,
+        };
+        let mut archive = iterate(watched, walk, path)?;
+        let mut position = 0;
+        while let Some((name, stat)) = next_entry(&mut archive, path)? {
+            let header = listed(walk, position, &stat, path)?;
+            let at = position;
+            position += 1;
+            if at < from || !is_file(&stat) {
+                continue;
+            }
+            let wants = wanted(&name);
+            if let Some(target) = header.target {
+                if wants {
+                    let bytes = kept.get(&target).ok_or_else(|| {
+                        format!("{}: {name}: its target was not read", path.display())
+                    })?;
+                    f(&name, bytes.as_deref())?;
+                }
+                if last_reference.get(&target) == Some(&at) {
+                    kept.remove(&target);
+                }
+                continue;
+            }
+            let keep = last_reference.contains_key(&at);
+            if !(wants || keep) {
+                continue;
+            }
+            let bytes = match data(&mut archive, path, &name, header) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if failed.get() => return Err(e),
+                Err(_) => None,
+            };
+            let decoded = bytes.is_some();
+            if wants {
+                f(&name, bytes.as_deref())?;
+            }
+            if keep {
+                kept.insert(at, bytes);
+            }
+            if !decoded {
+                from = position;
+                continue 'pass;
+            }
+        }
+        return walk.finished(position).map_err(|e| unreadable(path, &e));
+    }
+}
+
+/// A source libarchive reads, noting a read or seek of it the system fails:
+/// libarchive gives that failure as an error of its own, under a code its
+/// decoder's errors share, so only the source can tell it from bytes that do
+/// not decode.
+struct Watched<'a, S> {
+    source: S,
+    failed: &'a Cell<bool>,
+}
+
+impl<S> Watched<'_, S> {
+    fn noting<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if result.is_err() {
+            self.failed.set(true);
+        }
+        result
+    }
+}
+
+impl<S: Read> Read for Watched<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.source.read(buf);
+        self.noting(read)
+    }
+}
+
+impl<S: Seek> Seek for Watched<'_, S> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let sought = self.source.seek(to);
+        self.noting(sought)
+    }
 }
 
 /// libarchive reading the file a walk was taken of. Over a shared borrow, so
@@ -254,10 +369,15 @@ fn rest_agrees(
     walk.finished(position).map_err(|e| unreadable(path, &e))
 }
 
-/// A pass of libarchive over `file`, whose names are decoded as the walk of it
+/// A pass of libarchive over `source`, whose names are decoded as the walk of it
 /// says they are stored.
-fn iterate<'f>(file: &'f File, walk: &Walk, path: &Path) -> Result<Archive<'f>, String> {
-    ArchiveIterator::from_read_with_encoding(file, decoder(walk)).map_err(|e| unreadable(path, &e))
+fn iterate<S: Read + Seek>(
+    source: S,
+    walk: &Walk,
+    path: &Path,
+) -> Result<ArchiveIterator<S>, String> {
+    ArchiveIterator::from_read_with_encoding(source, decoder(walk))
+        .map_err(|e| unreadable(path, &e))
 }
 
 /// How the names of the archive `walk` was taken of are decoded: a RAR4's by
@@ -273,7 +393,10 @@ fn unreadable(path: &Path, cause: &dyn std::fmt::Display) -> String {
 
 /// The next entry's name and header. Its data is left unread, and reading the
 /// header after it skips that data.
-fn next_entry(archive: &mut Archive<'_>, path: &Path) -> Result<Option<(String, stat)>, String> {
+fn next_entry<S: Read + Seek>(
+    archive: &mut ArchiveIterator<S>,
+    path: &Path,
+) -> Result<Option<(String, stat)>, String> {
     match archive.next_header() {
         Some(ArchiveContents::StartOfEntry(name, stat)) => Ok(Some((name, stat))),
         Some(ArchiveContents::Err(e)) => Err(unreadable(path, &e)),
@@ -286,8 +409,8 @@ fn next_entry(archive: &mut Archive<'_>, path: &Path) -> Result<Option<(String, 
 /// it gives them: an entry cut short by a truncated archive ends early with no
 /// error, and libarchive reads a stored entry's data unchecked. The walk's
 /// size, not libarchive's, since libarchive gives a redirected entry none.
-fn data(
-    archive: &mut Archive<'_>,
+fn data<S: Read + Seek>(
+    archive: &mut ArchiveIterator<S>,
     path: &Path,
     name: &str,
     header: &Header,
@@ -327,7 +450,11 @@ fn data(
 }
 
 /// What libarchive gives of the current entry's data.
-fn drain(archive: &mut Archive<'_>, path: &Path, name: &str) -> Result<Vec<u8>, String> {
+fn drain<S: Read + Seek>(
+    archive: &mut ArchiveIterator<S>,
+    path: &Path,
+    name: &str,
+) -> Result<Vec<u8>, String> {
     // Grown with the data, never sized from a header: MAX_ENTRY_CAPACITY_HINT has nothing to clamp.
     let mut bytes = Vec::new();
     for item in archive.by_ref() {

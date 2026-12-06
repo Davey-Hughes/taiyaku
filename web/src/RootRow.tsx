@@ -1495,7 +1495,7 @@ export function RootRow({
                 help={
                   moveWaits
                     ? JOB_WAITS
-                    : `${namesOf(alsoIn.map((one) => one.name))} ${alsoIn.length === 1 ? 'keeps' : 'keep'} it; nothing is deleted.`
+                    : `${namesOf(alsoIn.map((one) => one.name))} ${alsoIn.length === 1 ? 'keeps' : 'keep'} it and its works.`
                 }
                 action
               >

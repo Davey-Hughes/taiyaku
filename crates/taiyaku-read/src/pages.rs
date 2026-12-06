@@ -20,7 +20,7 @@ use crate::naming::natural_cmp;
 #[cfg(rar)]
 use crate::rar::backend;
 
-const IMAGE_EXTENSIONS: &[&str] = &[
+pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "tif", "tiff", "jxl",
 ];
 
@@ -233,7 +233,7 @@ fn skipped(path: &Path) -> String {
 }
 
 /// The paths of a directory's pages, in reading order, without reading them.
-fn directory_page_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn directory_page_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = directory_files(root)?
         .into_iter()
         .filter(|path| is_page_name(&path.to_string_lossy()))
@@ -322,7 +322,7 @@ fn unsupported_container(bytes: &[u8]) -> Option<&'static str> {
 /// a re-download, say). Two handles on two different files agreeing only by
 /// name is a silent content mismatch, not a clean error, so this is the one
 /// place — for both listing and reading — that decides archive page order.
-fn page_names_from<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
+pub(crate) fn page_names_from<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
     let mut names: Vec<String> = (0..zip.len())
         .filter_map(|i| {
             // From the central directory the open already parsed, never the
@@ -410,7 +410,7 @@ fn refuse_unsupported_container(
 
 /// An archive `open_archive` let in: a zip, open, or a RAR, which the backend
 /// opens again on each call.
-enum Archive {
+pub(crate) enum Archive {
     Zip(zip::ZipArchive<BufReader<File>>),
     #[cfg(rar)]
     Rar,
@@ -423,7 +423,7 @@ enum Archive {
 /// does not support. Going straight to `ZipArchive::new` would report a
 /// perfectly good RAR file as an unreadable cbz — and `member_pages`, which
 /// lists rather than reads, is the path `align` takes when it records a member.
-fn open_archive(path: &Path) -> Result<Archive, String> {
+pub(crate) fn open_archive(path: &Path) -> Result<Archive, String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
 
     // Look at the bytes before handing them to the zip reader, so an archive in
@@ -1355,6 +1355,29 @@ fn rar_for_each_page(path: &Path, f: &mut PageVisitor<'_>) -> Result<(), String>
         f(&rar_page_entry(&page.name, &bytes), &bytes)?;
     }
     Ok(())
+}
+
+/// Each page of the RAR at `path`, in archive order, handed to `f` with its
+/// bytes or with `None` where they do not decode, through
+/// [`Backend::visit_decoding`](crate::rar::Backend::visit_decoding). A page
+/// the visit never hands over is an error.
+#[cfg(rar)]
+pub(crate) fn rar_for_each_decoded_page(
+    path: &Path,
+    f: &mut crate::rar::DecodingVisitor<'_>,
+) -> Result<(), String> {
+    let (pages, _) = rar_pages(path)?;
+    let wanted: std::collections::HashSet<&str> =
+        pages.iter().map(|page| page.name.as_str()).collect();
+    let mut handed = std::collections::HashSet::new();
+    backend().visit_decoding(path, &|name| wanted.contains(name), &mut |name, bytes| {
+        handed.insert(name.to_owned());
+        f(name, bytes)
+    })?;
+    match pages.iter().find(|page| !handed.contains(&page.name)) {
+        Some(page) => Err(format!("{}: {}: not read", path.display(), page.name)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

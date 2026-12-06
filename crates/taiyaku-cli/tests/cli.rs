@@ -1584,8 +1584,8 @@ fn library_scan_reports_the_real_proposal_count_on_real_stdout() {
         .join("Go-Toubun no Hanayome - Full Color Edition - v01");
     std::fs::create_dir_all(&base).expect("mkdir base");
     std::fs::create_dir_all(&colour).expect("mkdir colour");
-    std::fs::write(base.join("000.jpg"), b"page").expect("write base page");
-    std::fs::write(colour.join("000.jpg"), b"page").expect("write colour page");
+    std::fs::write(base.join("000.jpg"), b"base page").expect("write base page");
+    std::fs::write(colour.join("000.jpg"), b"colour page").expect("write colour page");
 
     let db_dir = TempDir::new("cli-scan-proposals");
     let out = taiyaku_output(&[
@@ -1647,8 +1647,8 @@ fn library_proposals_lists_and_accepts_over_real_stdout() {
         .join("Go-Toubun no Hanayome - Full Color Edition - v01");
     std::fs::create_dir_all(&base).expect("mkdir base");
     std::fs::create_dir_all(&colour).expect("mkdir colour");
-    std::fs::write(base.join("000.jpg"), b"page").expect("write base page");
-    std::fs::write(colour.join("000.jpg"), b"page").expect("write colour page");
+    std::fs::write(base.join("000.jpg"), b"base page").expect("write base page");
+    std::fs::write(colour.join("000.jpg"), b"colour page").expect("write colour page");
     let db_dir = TempDir::new("cli-proposals-e2e");
     let db = db_path(&db_dir);
 
@@ -1705,7 +1705,7 @@ fn library_proposals_dismissed_lists_the_ids_reopen_takes() {
         for edition in [series.to_string(), format!("{series} - Full Color Edition")] {
             let volume = dir.join(&edition).join(format!("{edition} - v01"));
             std::fs::create_dir_all(&volume).expect("mkdir volume");
-            std::fs::write(volume.join("000.jpg"), b"page").expect("write page");
+            std::fs::write(volume.join("000.jpg"), format!("{edition} page")).expect("write page");
         }
     }
     let db_dir = TempDir::new("cli-proposals-dismissed-db");
@@ -1738,10 +1738,10 @@ fn library_proposals_dismissed_lists_the_ids_reopen_takes() {
         .expect("the listing's first token is the proposal id");
     let accept_out = taiyaku_stdout(&["library", "proposals", "--accept", other_id, "--db", &db]);
     assert!(accept_out.contains("accepted proposal"), "{accept_out}");
-    // The proposal dismissed below scores 1.0, so `--min-score 1` is its
-    // boundary and 1.5 lies above it.
+    // The proposal dismissed below scores 2.0, so `--min-score 2` is its
+    // boundary and 2.5 lies above it.
     assert!(
-        open_line.starts_with(&format!("{id} [edition-of] score=1.0: ")),
+        open_line.starts_with(&format!("{id} [edition-of] score=2.0: ")),
         "{open_line}"
     );
 
@@ -1767,13 +1767,13 @@ fn library_proposals_dismissed_lists_the_ids_reopen_takes() {
     let listed = taiyaku_stdout(&["library", "proposals", "--dismissed", "--db", &db]);
     assert_eq!(listed.trim_end(), open_line, "the open listing's own row");
     assert_eq!(
-        dismissed("1").trim_end(),
+        dismissed("2").trim_end(),
         open_line,
         "the boundary is inclusive"
     );
     assert_eq!(
-        dismissed("1.5").trim_end(),
-        "no dismissed proposals at or above score 1.5"
+        dismissed("2.5").trim_end(),
+        "no dismissed proposals at or above score 2.5"
     );
 
     // `Library::open` creates a database at a path that holds none, so a
@@ -2073,8 +2073,8 @@ fn library_proposals_refusals_exit_one_with_the_librarys_own_sentence() {
         .join("Go-Toubun no Hanayome - Full Color Edition - v01");
     std::fs::create_dir_all(&base).expect("mkdir base");
     std::fs::create_dir_all(&colour).expect("mkdir colour");
-    std::fs::write(base.join("000.jpg"), b"page").expect("write base page");
-    std::fs::write(colour.join("000.jpg"), b"page").expect("write colour page");
+    std::fs::write(base.join("000.jpg"), b"base page").expect("write base page");
+    std::fs::write(colour.join("000.jpg"), b"colour page").expect("write colour page");
     let db_dir = TempDir::new("cli-proposals-refusals");
     let db = db_path(&db_dir);
 
@@ -2169,8 +2169,8 @@ fn library_rules_import_reports_a_proposal_that_lost_its_accepted_rule() {
         .join("Go-Toubun no Hanayome - Full Color Edition - v01");
     std::fs::create_dir_all(&base).expect("mkdir base");
     std::fs::create_dir_all(&colour).expect("mkdir colour");
-    std::fs::write(base.join("000.jpg"), b"page").expect("write base page");
-    std::fs::write(colour.join("000.jpg"), b"page").expect("write colour page");
+    std::fs::write(base.join("000.jpg"), b"base page").expect("write base page");
+    std::fs::write(colour.join("000.jpg"), b"colour page").expect("write colour page");
     let db_dir = TempDir::new("cli-rules-import-reopen");
     let db = db_path(&db_dir);
 

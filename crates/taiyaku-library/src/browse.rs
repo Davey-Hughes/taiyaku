@@ -193,6 +193,8 @@ pub struct WorkCard {
     pub slug: String,
     pub title: String,
     pub volume: Option<f64>,
+    /// A range's last volume (`v01-03` ends at 3), `None` for a single volume.
+    pub volume_end: Option<f64>,
     /// **Only the editions this caller may see.** Never empty: a work with no
     /// surviving edition is not listed at all.
     pub editions: Vec<EditionCard>,
@@ -367,7 +369,7 @@ pub(crate) fn holes(n: usize) -> String {
 ///
 /// Reachable in the *default* configuration rather than in a corner: two roots
 /// added with `library scan --add` carry no `edition_key`, both fall back to
-/// `raw`, and derivation merges their members into one edition.
+/// `raw`, and derivation merges their chapter files of a volume into one edition.
 fn member_clause(access: &Access) -> String {
     member_clause_for("m", access)
 }
@@ -601,11 +603,11 @@ fn aligned_clause(access: &Access, account: &Access) -> String {
 /// **One ordering for both of [`cover_work`]'s steps.** Only editions with a
 /// visible member are ranked, so a hand-set cover the grant hides is not a
 /// candidate; the hand-set work's editions rank first, then the lowest
-/// `volume`, `w.id` as the tiebreak so volume-less works answer the same row
-/// every time, then the first key. [`series`] and [`cover_target`] both read
-/// this, so for one access the grid and the `307` cannot choose different
-/// covers; a grid narrowed by `library` reads a narrower access, and its
-/// cover can differ from the `307`'s.
+/// `volume` (a range after its first volume), `w.id` as the tiebreak so
+/// volume-less works answer the same row every time, then the first key.
+/// [`series`] and [`cover_target`] both read this, so for one access the grid
+/// and the `307` cannot choose different covers; a grid narrowed by `library`
+/// reads a narrower access, and its cover can differ from the `307`'s.
 ///
 /// Requires `s` in scope, and is placed where the caller has no `cs`, `w`, `e`
 /// or `m` of its own, since it names its own. Contributes one
@@ -623,7 +625,8 @@ fn cover_edition(access: &Access) -> String {
            JOIN edition e ON e.work_id = w.id
           WHERE cs.id = s.id
             AND EXISTS (SELECT 1 FROM member m WHERE m.edition_id = e.id{joined})
-          ORDER BY (w.id IS cs.cover_work_id) DESC, w.volume, w.id, e.key
+          ORDER BY (w.id IS cs.cover_work_id) DESC, w.volume, w.volume_end IS NOT NULL,
+                   w.volume_end, w.id, e.key
           LIMIT 1)"
     )
 }
@@ -947,11 +950,11 @@ pub fn book_keys(conn: &Connection, work_id: i64) -> Result<HashSet<String>, Str
 ///
 /// **Takes the caller's access.** Without it this would be a grant leak, which
 /// `member_clause`'s own doc calls out as reachable in the default
-/// configuration: two roots added the ordinary way merge into one edition, and
-/// a caller granted only one of them would be told a `missing` count covering
-/// material under the root they cannot see — a fact about material the grant
-/// hides. [`member_clause`] is the same clause [`editions_by_work`]'s member
-/// join reads for the same reason.
+/// configuration: two roots added the ordinary way merge their chapter files of
+/// a volume into one edition, and a caller granted only one of them would be
+/// told a `missing` count covering material under the root they cannot see — a
+/// fact about material the grant hides. [`member_clause`] is the same clause
+/// [`editions_by_work`]'s member join reads for the same reason.
 ///
 /// **O85: a set, not one edition.** **An edition with nothing missing has no
 /// row here at all** — `COUNT(*)` over an empty group produces none — so a
@@ -1044,6 +1047,10 @@ fn alignments_of(
         .map_err(|e| format!("reading alignments of work {work_id}: {e}"))
 }
 
+/// One row of [`works_of`]'s listing: id, slug, title, volume, range's end,
+/// hub and whether an alignment is in the grant.
+type WorkRow = (i64, String, String, Option<f64>, Option<f64>, String, bool);
+
 /// The works matching `predicate`, with only the editions this caller may see.
 ///
 /// **Separate queries, not one join.** A work joined to its editions returns
@@ -1069,7 +1076,7 @@ fn works_of(
     // [`pair_bound`] in the `SELECT` list, then the edition join's roots,
     // then `extra`. See the module header.
     let sql = format!(
-        "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.hub, {aligned}
+        "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.volume_end, w.hub, {aligned}
            FROM work w
            JOIN edition e ON e.work_id = w.id{clause}
           WHERE {predicate}
@@ -1082,7 +1089,7 @@ fn works_of(
     params.extend_from_slice(extra);
 
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the work listing: {e}"))?;
-    let rows: Vec<(i64, String, String, Option<f64>, String, bool)> = stmt
+    let rows: Vec<WorkRow> = stmt
         .query_map(params.as_slice(), |row| {
             Ok((
                 row.get(0)?,
@@ -1091,6 +1098,7 @@ fn works_of(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })
         .map_err(|e| format!("listing works: {e}"))?
@@ -1105,7 +1113,7 @@ fn works_of(
 
     Ok(rows
         .into_iter()
-        .map(|(id, slug, title, volume, hub, aligned)| {
+        .map(|(id, slug, title, volume, volume_end, hub, aligned)| {
             let editions = editions.remove(&id).unwrap_or_default();
             let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
             let unread = !positions.contains_key(&id);
@@ -1134,6 +1142,7 @@ fn works_of(
                 slug,
                 title,
                 volume,
+                volume_end,
                 editions,
                 aligned,
                 pages,
@@ -1230,7 +1239,9 @@ pub fn one_series(
         user_id,
         "w.series_id = ? AND w.missing_since IS NULL",
         &[&id],
-        "w.volume, w.id",
+        // A range after the volume it starts at, then by its end: one written
+        // before that volume holds the smaller id.
+        "w.volume, w.volume_end IS NOT NULL, w.volume_end, w.id",
     )?;
     Ok(Some((card, works)))
 }

@@ -503,7 +503,7 @@ pub fn to_json(notes: &Notes) -> Result<String, String> {
 /// whether to collapse the two is the caller's call (both routes do).
 ///
 /// Each slot is in `numbered`, the view's whole document (O244), and each note
-/// its stored page, which a read tags, and sends as `View::anchor_sent` says.
+/// its stored page, which a read tags, sent as `View::anchor_sent` says unless it names a spare.
 ///
 /// # Errors
 ///
@@ -521,13 +521,18 @@ pub fn load(
     let Some(work_id) = works::find_row(&conn, work)? else {
         return Ok(None);
     };
-    taiyaku_library::state::notes_anchored_in(
+    let spares = taiyaku_library::state::spare_digests_of(&conn, work_id)?;
+    let mut notes = taiyaku_library::state::notes_anchored_in(
         &conn,
         work_id,
         user_id,
         Numbering::Document(numbered),
-    )
-    .map(Some)
+    )?;
+    // A spare's digest is sent to no reader, nor kept in the notes' tag.
+    for note in &mut notes.notes {
+        crate::view::withhold_spare(&mut note.at, numbered, &spares);
+    }
+    Ok(Some(notes))
 }
 
 /// Replace the notes, inside one transaction.

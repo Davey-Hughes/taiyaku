@@ -19,6 +19,7 @@ use taiyaku_core::{
 };
 
 use super::{Candidate, DeriveReport, Documents, Group, GroupKey};
+use crate::copies::How;
 use crate::librarydoc::{EditionKind, parse_edition_kind};
 use crate::matches::{self, BAR, Pair, State};
 
@@ -53,6 +54,11 @@ pub(super) struct Applicable {
     /// Each file of a pair an admin split, with the files it is split from:
     /// neither joins a component holding the other (spec §5).
     pub apart: HashMap<String, BTreeSet<String>>,
+    /// Each pair of `edges` or `together` naming a spare, with the spares it
+    /// names. It links the spare's set as a pair of its shown copy would,
+    /// since a content link belongs to the copy set (copies spec §4); a pair
+    /// of the shown copy marks the edition before it.
+    pub spared: HashMap<i64, BTreeSet<String>>,
 }
 
 /// What [`apply`] did with the pairs that apply.
@@ -64,6 +70,9 @@ pub(super) struct Joins {
     /// Every pair that applies whose two files end in one group, its `at`
     /// naming that group.
     pub aligned: Vec<Edge>,
+    /// Each edition a join brought into another group's work: the group it
+    /// ended in, and its key.
+    pub guests: BTreeSet<Side>,
 }
 
 /// An edition as a join sees it: its group, and its key there.
@@ -72,7 +81,7 @@ type Side = (GroupKey, String);
 /// Each group as it ranks for hosting a component, best first: the best kind
 /// of its editions in that component (official, fan, raw, then any other or
 /// none), its series' age, its work's age, then its key.
-type Rank = (u8, Age, (bool, i64), GroupKey);
+pub(super) type Rank = (u8, Age, (bool, i64), GroupKey);
 
 /// A series' age: its row's id, or after every row by its title where it has
 /// none yet, as this derive's own series rows are minted after [`apply`].
@@ -110,14 +119,23 @@ struct Ground<'g> {
 }
 
 impl<'g> Ground<'g> {
-    /// The digests of an edition's files.
+    /// The digests of an edition's files, its spares' too: a Split keeps a
+    /// set apart whichever of its copies the split pair names, as a pair
+    /// links it whichever copy it names.
     fn files(&self, (group, key): &Side) -> Vec<&'g str> {
         self.groups
             .get(group)
             .and_then(|group| group.editions.get(key))
             .into_iter()
             .flatten()
-            .map(|candidate| candidate.sha256.as_str())
+            .flat_map(|candidate| {
+                std::iter::once(candidate.sha256.as_str()).chain(
+                    candidate
+                        .spares
+                        .iter()
+                        .map(|spare| spare.candidate.sha256.as_str()),
+                )
+            })
             .collect()
     }
 
@@ -390,7 +408,8 @@ impl Linking {
 /// Edges are taken best first (V, then a pair within one series, then the
 /// older series of the two, then the newer, then the digests), so the outcome
 /// depends on neither scan order nor the order the pairs were stored in.
-/// The groups no join touched then [`follow`] their directories.
+/// The groups no join touched then [`follow`] their directories, where the
+/// files joins moved and the copies `moved` names lead.
 ///
 /// # Errors
 ///
@@ -398,6 +417,7 @@ impl Linking {
 pub(super) fn apply(
     conn: &Connection,
     mut groups: BTreeMap<GroupKey, Group>,
+    moved: &[super::copy_sets::Moved],
     report: &mut DeriveReport,
 ) -> Result<(BTreeMap<GroupKey, Group>, Joins), String> {
     let _snapshot =
@@ -408,8 +428,20 @@ pub(super) fn apply(
         held,
         stands,
         apart,
+        spared,
     } = applicable(conn, &groups)?;
-    if edges.is_empty() && together.is_empty() {
+    // A copy a pair moved into another spelling's set counts in its
+    // directory's tally as a file a join moved does (copies spec §4).
+    let mut tallies: Tallies = BTreeMap::new();
+    for copy in moved {
+        let (root, at, _) = &copy.origin;
+        *tallies
+            .entry((*root, at.clone(), copy.from_series.clone()))
+            .or_default()
+            .entry(copy.to_series.clone())
+            .or_default() += 1;
+    }
+    if edges.is_empty() && together.is_empty() && tallies.is_empty() {
         return Ok((groups, Joins::default()));
     }
     let ages = ages(conn, &groups, edges.iter().chain(&together))?;
@@ -424,6 +456,10 @@ pub(super) fn apply(
             edge.at
                 .each_ref()
                 .map(|side| file(&groups, side).to_owned()),
+            // Two pairs between one set and another at one score tie on all
+            // of the above: the one of their shown copies first, then by the
+            // spares named.
+            spared.get(&edge.pair).cloned(),
         )
     };
     edges.sort_by_cached_key(order);
@@ -500,43 +536,106 @@ pub(super) fn apply(
                 (kind.copied().unwrap_or(3), *key)
             })
             .map(|(key, _)| key.clone());
+        let within: BTreeSet<Side> = sides(&keys).collect();
         let mut guests = Vec::new();
         for (key, from) in keys {
             if from == host {
                 continue;
             }
             let side = (from.clone(), key.clone());
-            let first = applied
+            // Every pair between this edition and the rest of its component,
+            // best first, not only the one that linked it: a pair through a
+            // spare may link first, and the shown copy's own still marks it.
+            let between: Vec<&Edge> = edges
                 .iter()
-                .find(|one| edges[**one].at.contains(&side))
+                .filter(|edge| {
+                    edge.at.contains(&side) && edge.at.iter().all(|end| within.contains(end))
+                })
+                .collect();
+            let own_spares: HashSet<&str> = groups[&from]
+                .editions
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .flat_map(|candidate| &candidate.spares)
+                .map(|spare| spare.candidate.sha256.as_str())
+                .collect();
+            let through_spare = |edge: &Edge| {
+                spared.get(&edge.pair).is_some_and(|files| {
+                    files.iter().any(|file| own_spares.contains(file.as_str()))
+                })
+            };
+            let mark = between
+                .iter()
+                .find(|edge| !through_spare(edge))
+                .map(|edge| edge.pair)
                 .or_else(|| {
                     applied
                         .iter()
-                        .find(|one| edges[**one].at.iter().any(|(group, _)| *group == from))
-                })
-                .or(applied.first());
-            if let Some(first) = first {
-                guests.push((from, key, edges[*first].pair));
+                        .find(|one| edges[**one].at.contains(&side))
+                        .or_else(|| {
+                            applied
+                                .iter()
+                                .find(|one| edges[**one].at.iter().any(|(group, _)| *group == from))
+                        })
+                        .or(applied.first())
+                        .map(|first| edges[*first].pair)
+                });
+            let Some(mark) = mark else {
+                continue;
+            };
+            // Each spare a pair between them names, with the first such pair,
+            // so each link has a row offering its Split.
+            let mut through: HashMap<&str, (i64, f64)> = HashMap::new();
+            for edge in &between {
+                for file in spared.get(&edge.pair).into_iter().flatten() {
+                    if own_spares.contains(file.as_str()) {
+                        through.entry(file.as_str()).or_insert((edge.pair, edge.v));
+                    }
+                }
             }
+            guests.push((from, key, mark, through));
         }
         joined.push((host, hub_hint, guests));
     }
 
     // Every guest leaves its group before any arrives, so a host can take in
-    // a key one of its own editions leaves for another component.
+    // a key one of its own editions leaves for another component. Why an
+    // edition shows its copy goes with it, as do the key its set keeps and the
+    // copy the automatic order would show: the key it leaves may take another
+    // edition, which must not show its copy for the reason of the one gone,
+    // nor name a set it is no copy of or a copy it does not hold.
     let mut moved = BTreeMap::new();
     let mut ends: BTreeMap<Side, GroupKey> = BTreeMap::new();
-    let mut tallies: Tallies = BTreeMap::new();
     let mut arriving = Vec::new();
     for (host, _, guests) in &joined {
         let series = groups[host].series.clone();
-        for (from, key, pair) in guests {
-            let mut moving = groups
+        for (from, key, pair, through) in guests {
+            let (mut moving, shown_by, copy_of, automatic) = groups
                 .get_mut(from)
-                .and_then(|group| group.editions.remove(key))
+                .map(|group| {
+                    (
+                        group.editions.remove(key).unwrap_or_default(),
+                        group.shown_by.remove(key),
+                        group.copy_of.remove(key),
+                        group.automatic.remove(key),
+                    )
+                })
                 .unwrap_or_default();
             for candidate in &mut moving {
                 candidate.joined_by = Some(*pair);
+                // A spare a joining pair names is a copy by content on the
+                // host's work, with that pair, so a Split finds the file the
+                // pair names; one already by content keeps the pair that found
+                // it, whose Split would sit on no row once written over.
+                for spare in &mut candidate.spares {
+                    if spare.how != How::Content
+                        && let Some(&found) = through.get(spare.candidate.sha256.as_str())
+                    {
+                        spare.how = How::Content;
+                        spare.pair = Some(found);
+                    }
+                }
                 moved.insert(candidate.sha256.clone(), host.clone());
                 report.joined += 1;
                 let (root, at, own) = origin(candidate, &from.0);
@@ -547,11 +646,25 @@ pub(super) fn apply(
                     .or_default() += 1;
             }
             ends.insert((from.clone(), key.clone()), host.clone());
-            arriving.push((host.clone(), key.clone(), moving));
+            arriving.push((
+                host.clone(),
+                key.clone(),
+                moving,
+                (shown_by, copy_of, automatic),
+            ));
         }
     }
-    for (host, key, moving) in arriving {
+    for (host, key, moving, (shown_by, copy_of, automatic)) in arriving {
         if let Some(into) = groups.get_mut(&host) {
+            if let Some(by) = shown_by {
+                into.shown_by.insert(key.clone(), by);
+            }
+            if let Some(of) = copy_of {
+                into.copy_of.insert(key.clone(), of);
+            }
+            if let Some(digest) = automatic {
+                into.automatic.insert(key.clone(), digest);
+            }
             into.editions.insert(key, moving);
         }
     }
@@ -569,6 +682,12 @@ pub(super) fn apply(
             .cloned()
             .unwrap_or_else(|| group.clone())
     };
+    // A host takes part in a join, so it never follows: each guest ends
+    // in its host.
+    let guests = ends
+        .iter()
+        .map(|((_, key), host)| (host.clone(), key.clone()))
+        .collect();
     let mut aligned = Vec::new();
     for edge in edges.into_iter().chain(together) {
         let [one, two] = edge.at.each_ref().map(end);
@@ -581,7 +700,14 @@ pub(super) fn apply(
             });
         }
     }
-    Ok((groups, Joins { moved, aligned }))
+    Ok((
+        groups,
+        Joins {
+            moved,
+            aligned,
+            guests,
+        },
+    ))
 }
 
 /// What `reached` reaches within `within`, through `linked` (indices into
@@ -619,9 +745,9 @@ fn reach(
 /// its files on under that key, with its readers' state (spec §4,
 /// [`crate::fold::move_edition`]). By path, as new bytes leave the old digest
 /// on the stale member; by key, as the move does not ask whether the target
-/// holds one. A refusal is counted. A work whose hub moved, or is a guest's
-/// now, takes the hub its `content_key` was hashed over (`hubs`), and its hand
-/// document follows.
+/// holds one. A refusal is counted, and answered by edition with its place in
+/// `unfoldable`. A work whose hub moved, or is a guest's now, takes the hub
+/// its `content_key` was hashed over (`hubs`), and its hand document follows.
 ///
 /// # Errors
 ///
@@ -634,7 +760,8 @@ pub(super) fn move_left_behind(
     joined: &BTreeMap<String, GroupKey>,
     documents: Documents,
     report: &mut DeriveReport,
-) -> Result<(), String> {
+) -> Result<BTreeMap<(i64, String), usize>, String> {
+    let mut refused = BTreeMap::new();
     let failed = |e: rusqlite::Error| format!("reading which editions a join left behind: {e}");
     let rows: Vec<(i64, String, bool, Option<i64>, String, String)> = conn
         .prepare(
@@ -724,6 +851,7 @@ pub(super) fn move_left_behind(
             }
             crate::fold::Outcome::Refused(why) => {
                 report.unmoved_editions += 1;
+                refused.insert((from, key.to_owned()), report.unfoldable.len());
                 report.unfoldable.push(why);
             }
         }
@@ -779,12 +907,13 @@ pub(super) fn move_left_behind(
                 }
                 crate::fold::Outcome::Refused(why) => {
                     report.unmoved_editions += 1;
+                    refused.insert((from, key.to_owned()), report.unfoldable.len());
                     report.unfoldable.push(why);
                 }
             }
         }
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// How many of the files that joined from each [`origin`] went to each
@@ -794,7 +923,7 @@ type Tallies = BTreeMap<(i64, String, String), BTreeMap<String, usize>>;
 
 /// Where a file comes from, as [`Tallies`] keys it: its root, its parent
 /// directory under that root, and `series`, the one its name gave it.
-fn origin<'a>(candidate: &'a Candidate, series: &'a str) -> (i64, &'a str, &'a str) {
+pub(super) fn origin<'a>(candidate: &'a Candidate, series: &'a str) -> (i64, &'a str, &'a str) {
     (
         candidate.root_id,
         super::parent_of(&candidate.rel_path),
@@ -850,7 +979,14 @@ fn follow(
         {
             continue;
         }
-        let to: GroupKey = (series.clone(), Some(volume.to_bits()), None);
+        // The range's end too: a range follows as a range, to an address of
+        // its own beside the volume it starts at.
+        let to: GroupKey = (
+            series.clone(),
+            Some(volume.to_bits()),
+            group.through.map(f64::to_bits),
+            None,
+        );
         if groups.contains_key(&to) {
             continue;
         }
@@ -864,63 +1000,223 @@ fn follow(
     followed
 }
 
-/// Store each pair in `aligned` as the solver's alignment on the work its two
-/// files now share (spec §4, "Alignments"), in whole pages, from the work's
-/// hub, as a document's spokes start (`Anchor::Hub`), else from the
-/// higher-ranked kind, else from the smaller key. A person's alignment for
-/// the pair keeps the solver's out ([`crate::import::put_solver_alignment`]),
-/// and a pair whose page count on either side is not its edition's is
-/// counted instead ([`DeriveReport::unwritten_alignments`]).
+/// Align each two editions a content link puts on one work: the two each
+/// pair in `aligned` names, and each edition in `guests` with its work's hub
+/// (spec §4, "Alignments"); drop the solver's alignment of any other two
+/// where one's shown copy changed, as `changed` names it by work and key.
+/// In whole pages, from the work's hub, as a document's spokes start
+/// (`Anchor::Hub`), else from the higher-ranked kind, else from the smaller
+/// key. A person's alignment for the two keeps the solver's out, and is never
+/// dropped ([`crate::import::put_solver_alignment`]).
 ///
 /// # Errors
 ///
-/// If the store refuses a read or a write, or `aligned` names a group by a
+/// If the store refuses a read or a write, or `joins` names a group by a
 /// key `work_ids` lacks: both key a group as the map [`apply`] returned does,
 /// never as it was before, so a miss is a defect and not a group to skip.
 pub(super) fn write_alignments(
     conn: &Connection,
-    aligned: &[Edge],
+    joins: &Joins,
+    changed: &BTreeSet<(i64, String)>,
     work_ids: &BTreeMap<GroupKey, i64>,
     report: &mut DeriveReport,
 ) -> Result<(), String> {
-    if aligned.is_empty() {
+    let work_of = |group: &GroupKey| {
+        work_ids
+            .get(group)
+            .copied()
+            .ok_or_else(|| format!("no work was written for group {group:?}"))
+    };
+    let mut wanted: BTreeMap<i64, BTreeSet<[String; 2]>> = BTreeMap::new();
+    for edge in &joins.aligned {
+        let [(group, one), (_, two)] = &edge.at;
+        wanted
+            .entry(work_of(group)?)
+            .or_default()
+            .insert(ordered(one, two));
+    }
+    for (group, key) in &joins.guests {
+        let work_id = work_of(group)?;
+        let hub: String = conn
+            .query_row("SELECT hub FROM work WHERE id = ?1", [work_id], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("reading the hub of work {work_id}: {e}"))?;
+        if hub != *key {
+            wanted
+                .entry(work_id)
+                .or_default()
+                .insert(ordered(&hub, key));
+        }
+    }
+    // Every solver's alignment touching an edition whose shown copy changed
+    // numbers the old copy's pages, whatever put it there: solved again only
+    // where the joins want its two editions, as a derive from scratch solves
+    // them, so a pick and its undo leave the library the same inputs give,
+    // and dropped, counted, elsewhere.
+    let mut touching = conn
+        .prepare_cached(
+            "SELECT from_key, to_key FROM alignment
+              WHERE work_id = ?1 AND by = 'solver' AND ?2 IN (from_key, to_key)",
+        )
+        .map_err(|e| format!("reading the solver's alignments of a changed copy: {e}"))?;
+    let mut stale: BTreeSet<(i64, [String; 2])> = BTreeSet::new();
+    for (work_id, key) in changed {
+        let held: Vec<(String, String)> = touching
+            .query_map(rusqlite::params![work_id, key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(|e| {
+                format!("reading the alignments of edition `{key}` of work {work_id}: {e}")
+            })?;
+        for (from, to) in held {
+            let two = ordered(&from, &to);
+            if !wanted.get(work_id).is_some_and(|keys| keys.contains(&two)) {
+                stale.insert((*work_id, two));
+            }
+        }
+    }
+    for (work_id, [one, two]) in stale {
+        if drop_solver_alignment(conn, work_id, &one, &two)? {
+            report.dropped_alignments += 1;
+        }
+    }
+    if wanted.is_empty() {
         return Ok(());
     }
-    let pairs: HashMap<i64, Pair> = matches::pairs(conn)?
+    // Solved from the stored pair, not split, of whatever score, naming the
+    // two files the editions show: one copy's runs number pages another copy
+    // does not hold, so where no such pair is stored, or its page count on
+    // either side is not its edition's, the solver's alignment goes, counted.
+    let pairs: HashMap<[String; 2], Pair> = matches::pairs(conn)?
         .into_iter()
-        .map(|pair| (pair.id, pair))
+        .filter(|pair| pair.state != State::Split)
+        .map(|pair| (ordered(&pair.new.sha_a, &pair.new.sha_b), pair))
         .collect();
-    for edge in aligned {
-        let [(group, a_key), (_, b_key)] = &edge.at;
-        let work_id = *work_ids
-            .get(group)
-            .ok_or_else(|| format!("no work was written for pair {}'s group", edge.pair))?;
-        // A pair deleted since [`apply`] read it has no runs left to store,
-        // and the next derive no longer applies it.
-        let Some(pair) = pairs.get(&edge.pair) else {
-            continue;
-        };
-        if (
-            edition_pages(conn, work_id, a_key)?,
-            edition_pages(conn, work_id, b_key)?,
-        ) != (i64::from(pair.new.a_pages), i64::from(pair.new.b_pages))
-        {
-            report.unwritten_alignments += 1;
-            continue;
+    for (work_id, keys) in wanted {
+        for [one, two] in keys {
+            let shown = (
+                shown_file(conn, work_id, &one)?,
+                shown_file(conn, work_id, &two)?,
+            );
+            let found = match &shown {
+                (Some(first), Some(second)) => pairs.get(&ordered(first, second)).map(|pair| {
+                    if pair.new.sha_a == *first {
+                        (pair, &one, &two)
+                    } else {
+                        (pair, &two, &one)
+                    }
+                }),
+                _ => None,
+            };
+            let solved = match found {
+                Some((pair, a_key, b_key)) => {
+                    if (
+                        edition_pages(conn, work_id, a_key)?,
+                        edition_pages(conn, work_id, b_key)?,
+                    ) == (i64::from(pair.new.a_pages), i64::from(pair.new.b_pages))
+                    {
+                        let from_is_a = starts_at_a(conn, work_id, a_key, b_key)?;
+                        let (from, to) = if from_is_a {
+                            (a_key, b_key)
+                        } else {
+                            (b_key, a_key)
+                        };
+                        crate::import::put_solver_alignment(
+                            conn,
+                            work_id,
+                            &alignment_of(pair, from_is_a, from, to),
+                        )?;
+                        true
+                    } else {
+                        report.unwritten_alignments += 1;
+                        false
+                    }
+                }
+                None => false,
+            };
+            if !solved && drop_solver_alignment(conn, work_id, &one, &two)? {
+                report.dropped_alignments += 1;
+            }
         }
-        let from_is_a = starts_at_a(conn, work_id, a_key, b_key)?;
-        let (from, to) = if from_is_a {
-            (a_key, b_key)
-        } else {
-            (b_key, a_key)
-        };
-        crate::import::put_solver_alignment(
-            conn,
-            work_id,
-            &alignment_of(pair, from_is_a, from, to),
-        )?;
     }
     Ok(())
+}
+
+/// Two keys or digests, the smaller first.
+fn ordered(one: &str, two: &str) -> [String; 2] {
+    if one <= two {
+        [one.to_owned(), two.to_owned()]
+    } else {
+        [two.to_owned(), one.to_owned()]
+    }
+}
+
+/// The one file edition `key` of `work_id` shows, `None` where it shows
+/// several or none: a pair names one file.
+fn shown_file(conn: &Connection, work_id: i64, key: &str) -> Result<Option<String>, String> {
+    let files: Vec<String> = conn
+        .prepare_cached(
+            "SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1 AND e.key = ?2",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(rusqlite::params![work_id, key], |r| r.get(0))?
+                .collect()
+        })
+        .map_err(|e| format!("reading the files edition `{key}` of work {work_id} shows: {e}"))?;
+    Ok(match <[String; 1]>::try_from(files) {
+        Ok([file]) => Some(file),
+        Err(_) => None,
+    })
+}
+
+/// Delete the solver's alignment between editions `one` and `two` of
+/// `work_id`, either way round, unless a person answers for it as
+/// [`crate::import::put_solver_alignment`] reads one: true when one went.
+fn drop_solver_alignment(
+    conn: &Connection,
+    work_id: i64,
+    one: &str,
+    two: &str,
+) -> Result<bool, String> {
+    let failed = |e: rusqlite::Error| {
+        format!("dropping the solver's alignment `{one}`-`{two}` of work {work_id}: {e}")
+    };
+    let naming =
+        "work_id = ?1 AND ((from_key = ?2 AND to_key = ?3) OR (from_key = ?3 AND to_key = ?2))";
+    let standing: bool = conn
+        .query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM alignment WHERE {naming} AND by = 'solver')"),
+            rusqlite::params![work_id, one, two],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if !standing {
+        return Ok(false);
+    }
+    let answered: bool = conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM alignment a WHERE {naming}
+                    AND (a.by = 'hand' OR EXISTS (SELECT 1 FROM run
+                                                  WHERE run.alignment_id = a.id
+                                                    AND run.by = 'hand')))"
+            ),
+            rusqlite::params![work_id, one, two],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if answered {
+        return Ok(false);
+    }
+    conn.execute(
+        &format!("DELETE FROM alignment WHERE {naming} AND by = 'solver'"),
+        rusqlite::params![work_id, one, two],
+    )
+    .map_err(failed)
+    .map(|dropped| dropped > 0)
 }
 
 /// The pages edition `key` of `work_id` holds, over all its members.
@@ -1022,7 +1318,7 @@ fn alignment_of(pair: &Pair, from_is_a: bool, from_key: &str, to_key: &str) -> A
 
 /// An edition kind's rank, best first: official, fan, raw, then any other or
 /// none.
-fn kind_rank(kind: Option<&str>) -> u8 {
+pub(super) fn kind_rank(kind: Option<&str>) -> u8 {
     kind.and_then(|kind| parse_edition_kind(kind).ok())
         .map_or(3, |kind| match kind {
             EditionKind::Official => 0,
@@ -1049,8 +1345,9 @@ impl Ord for OrdF64 {
     }
 }
 
-/// The digest of the one file an edge seats at `(group, key)`: [`applicable`]
-/// seats only the only file of its edition.
+/// The digest of the first file the edition at `(group, key)` shows, which
+/// orders edges by their sides: not always a file the edge's pair names, as
+/// a pair may name a spare ([`Applicable::spared`]).
 fn file<'g>(groups: &'g BTreeMap<GroupKey, Group>, (group, key): &(GroupKey, String)) -> &'g str {
     groups
         .get(group)
@@ -1060,7 +1357,7 @@ fn file<'g>(groups: &'g BTreeMap<GroupKey, Group>, (group, key): &(GroupKey, Str
 }
 
 /// The age of each series the edges' groups name, read and never minted.
-fn ages<'e>(
+pub(super) fn ages<'e>(
     conn: &Connection,
     groups: &BTreeMap<GroupKey, Group>,
     edges: impl Iterator<Item = &'e Edge>,
@@ -1091,7 +1388,7 @@ fn ages<'e>(
 /// Each group's [`Rank`] after its kind, for each group an edge links. A
 /// work's age is the row [`super::held_work`] would write the group onto,
 /// which only reads.
-fn standings(
+pub(super) fn standings(
     conn: &Connection,
     groups: &BTreeMap<GroupKey, Group>,
     edges: &[Edge],
@@ -1119,19 +1416,22 @@ fn standings(
     Ok(standing)
 }
 
-/// Where a file that takes part sits: its group, its edition's key, and each
-/// library with matching on that reaches its directory or a copy's.
+/// Where a file that takes part sits: its group, its edition's key, each
+/// library with matching on that reaches its directory or a copy's, and
+/// whether it is a spare of that edition.
 struct Seat<'g> {
     group: &'g GroupKey,
     key: &'g str,
     libraries: BTreeSet<i64>,
+    spare: bool,
 }
 
 /// The stored pairs that apply to `groups`, the groups held where they are,
-/// and the files kept apart. A pair applies when V is at least [`BAR`], no
-/// admin split it, both files take part, one library with matching on reaches
-/// both, and their editions' keys differ: two files under one key are copies
-/// under one label, which content matching does not settle.
+/// the files kept apart, and the pairs naming a spare. A pair applies when V
+/// is at least [`BAR`], no admin split it, both files take part, one library
+/// with matching on reaches both, their editions' keys differ and they are of
+/// one [`shape`]: two files under one key are copies under one label, which
+/// content matching does not settle.
 ///
 /// # Errors
 ///
@@ -1149,6 +1449,17 @@ pub(super) fn applicable(
         .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
         .map_err(failed)?;
     let seats = seats(groups, &matches::reach(conn)?, &whole);
+    // By digest, in an edition no join brought in: a host's hand volume
+    // numbers the host.
+    let numbered: HashSet<String> = conn
+        .prepare(
+            "SELECT m.sha256 FROM member m
+               JOIN edition e ON e.id = m.edition_id
+               JOIN work w ON w.id = e.work_id
+              WHERE e.joined_by IS NULL AND w.volume_hand IS NOT NULL",
+        )
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .map_err(failed)?;
     let (held, stands) = held(conn, groups)?;
     let mut found = Applicable {
         held,
@@ -1174,6 +1485,20 @@ pub(super) fn applicable(
         if a.key == b.key || a.libraries.is_disjoint(&b.libraries) {
             continue;
         }
+        // The match pass scores no such pair, so only a store from before
+        // ranges holds one, and a new store of the same files joins nothing
+        // by it. The pair stays stored.
+        if shape(&groups[a.group], &numbered) != shape(&groups[b.group], &numbered) {
+            continue;
+        }
+        let spares: BTreeSet<String> = [(&pair.new.sha_a, a), (&pair.new.sha_b, b)]
+            .into_iter()
+            .filter(|(_, seat)| seat.spare)
+            .map(|(file, _)| file.clone())
+            .collect();
+        if !spares.is_empty() {
+            found.spared.insert(pair.id, spares);
+        }
         let edge = Edge {
             pair: pair.id,
             v: pair.new.v,
@@ -1191,13 +1516,32 @@ pub(super) fn applicable(
     Ok(found)
 }
 
+/// A group's shape: `None` for a single volume, else a range book's first
+/// and last volume. A range book holds each of its volumes' pages, so against
+/// one volume it is no copy of that volume, and it matches only another copy
+/// of its range (copies spec §2). A book whose work a person numbered by hand
+/// (`numbered`, by digest) is one volume, its end gone
+/// ([`super::end_after`]), which is the shape the match pass offers it in.
+fn shape(group: &Group, numbered: &HashSet<String>) -> Option<(Option<u64>, u64)> {
+    let by_hand = group
+        .editions
+        .values()
+        .flatten()
+        .any(|file| numbered.contains(&file.sha256));
+    group
+        .through
+        .filter(|_| !by_hand)
+        .map(|last| (group.volume.map(f64::to_bits), last.to_bits()))
+}
+
 /// Each digest the groups hold, seated where it sits if it takes part (spec
-/// §1): the only file of its edition, in a group with a volume, read whole.
-/// The third condition, a library with matching on that reaches its
-/// directory or a copy's, is the pair's to ask, since a pair needs one
-/// library reaching both files. Bytes held in two places take no part: a
-/// pair names a file by its digest, so it cannot say which of the two would
-/// move.
+/// §1): in a group with a volume, read whole, and the only file of its
+/// edition or one of its spares, as a pair naming any copy of a set links
+/// the whole set (copies spec §4). The third condition, a library with
+/// matching on that reaches its directory or a copy's, is the pair's to ask,
+/// since a pair needs one library reaching both files. Bytes held in two
+/// places take no part: a pair names a file by its digest, so it cannot say
+/// which of the two would move.
 fn seats<'g>(
     groups: &'g BTreeMap<GroupKey, Group>,
     reach: &HashMap<i64, BTreeSet<i64>>,
@@ -1206,23 +1550,45 @@ fn seats<'g>(
     let mut seats: HashMap<&str, Option<Seat<'_>>> = HashMap::new();
     for (group_key, group) in groups {
         for (key, candidates) in &group.editions {
-            for candidate in candidates {
-                let libraries: BTreeSet<i64> = std::iter::once(candidate.root_id)
-                    .chain(candidate.copies.iter().map(|copy| copy.root_id))
+            // The edition's chapter and part files kept as spares are one
+            // copy, as the content step reads them, and a copy of several
+            // files takes no part there or here.
+            let pieces: HashSet<&str> = candidates
+                .iter()
+                .flat_map(|candidate| &candidate.spares)
+                .filter(|spare| spare.candidate.chapter.is_some() || spare.candidate.part.is_some())
+                .map(|spare| spare.candidate.sha256.as_str())
+                .collect();
+            let spares = candidates
+                .iter()
+                .flat_map(|candidate| &candidate.spares)
+                .filter(|spare| {
+                    pieces.len() < 2 || !pieces.contains(spare.candidate.sha256.as_str())
+                })
+                .map(|spare| (&spare.candidate, true));
+            let mut here = HashSet::new();
+            for (file, spare) in candidates.iter().map(|file| (file, false)).chain(spares) {
+                // A spare holding its edition's bytes again is that one file.
+                if !here.insert(file.sha256.as_str()) {
+                    continue;
+                }
+                let libraries: BTreeSet<i64> = std::iter::once(file.root_id)
+                    .chain(file.copies.iter().map(|copy| copy.root_id))
                     .filter_map(|root| reach.get(&root))
                     .flatten()
                     .copied()
                     .collect();
                 let takes_part = group.volume.is_some()
-                    && candidates.len() == 1
-                    && whole.contains(&candidate.sha256);
+                    && (spare || candidates.len() == 1)
+                    && whole.contains(&file.sha256);
                 let seat = takes_part.then(|| Seat {
                     group: group_key,
                     key,
                     libraries,
+                    spare,
                 });
                 seats
-                    .entry(candidate.sha256.as_str())
+                    .entry(file.sha256.as_str())
                     .and_modify(|twice| *twice = None)
                     .or_insert(seat);
             }
@@ -1236,7 +1602,7 @@ fn seats<'g>(
 /// series by hand. Not where they sit there in an edition a join brought in:
 /// that work is the host's, and hand values on the host never stop a join.
 /// With [`Applicable::stands`], read from the series those works stand in.
-fn held(
+pub(super) fn held(
     conn: &Connection,
     groups: &BTreeMap<GroupKey, Group>,
 ) -> Result<(BTreeSet<GroupKey>, BTreeMap<GroupKey, String>), String> {
@@ -1262,7 +1628,14 @@ fn held(
     let mut held = BTreeSet::new();
     let mut stands = BTreeMap::new();
     for (key, group) in groups {
-        let files = || group.editions.values().flatten();
+        // Its spares too: a set is held whichever copy it shows, as a pair
+        // naming any copy of it would move it.
+        let files = || {
+            group.editions.values().flatten().flat_map(|candidate| {
+                std::iter::once(candidate)
+                    .chain(candidate.spares.iter().map(|spare| &spare.candidate))
+            })
+        };
         if !files()
             .any(|candidate| candidate.held_by_rule || by_hand.contains_key(&candidate.sha256))
         {

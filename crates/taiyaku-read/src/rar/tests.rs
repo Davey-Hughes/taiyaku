@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::{BACKENDS, Backend, Entry, Visitor, backend, with_backend};
+use super::{BACKENDS, Backend, DecodingVisitor, Entry, Visitor, backend, with_backend};
 use crate::test_support::{RarEntryKind, RarFixture, TempDir, rar_fixtures, sha256_hex};
 
 /// Every fixture, after checking there is one: a loop over none passes.
@@ -340,6 +340,81 @@ fn a_visit_stops_at_the_visitors_first_refusal() {
     }
 }
 
+/// A decoding visit hands over as none only bytes that do not decode: a read
+/// of the file the system fails fails the visit, though libarchive gives that
+/// failure under a code its decoder's errors share. Here every read from the
+/// middle of the file on fails, as one of a share gone mid-read does; read
+/// whole, the same visit hands over every page.
+#[cfg(feature = "rar-libarchive")]
+#[test]
+fn a_read_the_system_fails_fails_a_decoding_visit() {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+
+    use super::libarchive::headers::{Walk, walk};
+    use super::libarchive::visit_decoding_from;
+
+    /// `file`, whose every read from `from` on the system fails with EIO.
+    #[derive(Clone, Copy)]
+    struct FailsFrom<'f> {
+        file: &'f File,
+        from: u64,
+    }
+    impl Read for FailsFrom<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut file = self.file;
+            if file.stream_position()? >= self.from {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            file.read(buf)
+        }
+    }
+    impl Seek for FailsFrom<'_> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            let mut file = self.file;
+            file.seek(to)
+        }
+    }
+    type Handed = Vec<(String, Option<String>)>;
+    fn handed_by<S: Read + Seek + Copy>(
+        source: S,
+        walked: &Walk,
+        path: &Path,
+    ) -> (Result<(), String>, Handed) {
+        let mut handed = Vec::new();
+        let got = visit_decoding_from(source, walked, path, &|_| true, &mut |name, bytes| {
+            handed.push((name.to_owned(), bytes.map(sha256_hex)));
+            Ok(())
+        });
+        (got, handed)
+    }
+
+    let fixture = fixture("rar5-stored.rar");
+    let path = &fixture.path;
+    let file = File::open(path).expect("the fixture opens");
+    let walked = walk(&mut &file).expect("the fixture walks");
+    let pages: Handed = fixture
+        .pages
+        .iter()
+        .map(|(name, sha)| (name.clone(), Some(sha.clone())))
+        .collect();
+
+    assert_eq!(
+        handed_by(&file, &walked, path),
+        (Ok(()), pages.clone()),
+        "read whole"
+    );
+    let from = file.metadata().expect("the fixture's size").len() / 2;
+    let (got, handed) = handed_by(FailsFrom { file: &file, from }, &walked, path);
+    refusal(got, path, "a read failed from the middle on");
+    assert!(handed.len() < pages.len(), "{handed:?}");
+    assert_eq!(
+        handed,
+        pages[..handed.len()],
+        "each page handed over is whole"
+    );
+}
+
 /// Review Focus 1. A cut inside a page leaves its header whole, and the page
 /// ends early with no error from libarchive, so only its declared size shows
 /// it is short.
@@ -489,6 +564,14 @@ impl Backend for Absent {
         path: &Path,
         _: &dyn Fn(&str) -> bool,
         _: &mut Visitor<'_>,
+    ) -> Result<(), String> {
+        Err(path.display().to_string())
+    }
+    fn visit_decoding(
+        &self,
+        path: &Path,
+        _: &dyn Fn(&str) -> bool,
+        _: &mut DecodingVisitor<'_>,
     ) -> Result<(), String> {
         Err(path.display().to_string())
     }

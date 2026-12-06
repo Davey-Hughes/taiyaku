@@ -373,7 +373,9 @@ pub fn move_cost(
 }
 
 /// Move root `root_id` out of library `from` to `target`, and commit. Nothing
-/// is derived and no file is written: no row a work is made of changes.
+/// is derived and no file is written, yet which libraries reach a copy decides
+/// whether it is a spare (copies spec §5): a caller derives after it, as the
+/// server's move does.
 ///
 /// # Errors
 ///

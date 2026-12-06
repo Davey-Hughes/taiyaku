@@ -6,6 +6,7 @@ import { NO_ADDRESS } from '../src/configAddress'
 import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import * as api from '../src/libraries'
 import { LibraryPage } from '../src/LibraryPage'
+import { invalidateLibraryViews } from '../src/pageReads'
 import { FEED_IDLE_MS, type FeedJob, type ScanFeed } from '../src/scanFeed'
 import { inUtc } from '../src/utc'
 import { deferred, flush, land } from './support/async'
@@ -29,6 +30,11 @@ vi.mock('../src/config', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/config')>()),
   scanStatus: vi.fn(),
   startScan: vi.fn(),
+}))
+// A copies switch derives, so the page marks every Library view stale.
+vi.mock('../src/pageReads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/pageReads')>()),
+  invalidateLibraryViews: vi.fn(() => Promise.resolve()),
 }))
 vi.mock('../src/libraries', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/libraries')>()),
@@ -328,7 +334,11 @@ describe('LibraryPage', () => {
       [...host.querySelectorAll('.settings-row-label')].map(
         (label) => label.textContent,
       ),
-    ).toEqual(['Match editions by page content', 'Remove this library'])
+    ).toEqual([
+      'Match editions by page content',
+      'Show each copy as an edition of its own',
+      'Remove this library',
+    ])
     expect(nameBox(host).getAttribute('aria-label')).toBe('Name')
     expectRowsWired(host)
   })
@@ -3811,5 +3821,144 @@ describe('LibraryPage, Match editions by page content', () => {
       section(host, 'Matching').querySelector('[role="alert"]')?.textContent,
     ).toBe('the store is locked')
     expect(onChanged).not.toHaveBeenCalled()
+  })
+})
+
+describe('LibraryPage, Show each copy as an edition of its own', () => {
+  const COPIES = 'Show each copy as an edition of its own'
+  const REFUSED =
+    'a scan or another library job is running; change the library again once it has finished'
+  /** The box that switches each copy an edition, in its row. */
+  const copiesBox = (host: HTMLElement) =>
+    row(section(host, 'Matching'), COPIES).querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement
+
+  it('ticks the box as the list says, unticked where the list says nothing, under the Matching heading with its line under it', async () => {
+    const on = await shown(manga({ each_copy_an_edition: true }))
+    expect(copiesBox(on.host).checked).toBe(true)
+    expect(helpOf(row(section(on.host, 'Matching'), COPIES))?.textContent).toBe(
+      'Where a volume is found more than once, shows every copy as an edition of its own (raw-2, raw-3, …) rather than its best copy with the rest kept as spares. Changing it rebuilds the editions at once.',
+    )
+    expectRowsWired(section(on.host, 'Matching'))
+
+    act(() => rerender(<div />))
+    const off = await shown(manga({ each_copy_an_edition: false }))
+    expect(copiesBox(off.host).checked).toBe(false)
+
+    act(() => rerender(<div />))
+    const unsaid = await shown(manga())
+    expect(copiesBox(unsaid.host).checked).toBe(false)
+  })
+
+  it('ticking sends the switch alone and once, holds the box until the answer, then draws the answer and reads the list and the library’s views again', async () => {
+    const answer = deferred<Response>()
+    const sent = servePatch(() => answer.promise)
+    const { host, onChanged } = await shown(
+      manga({ each_copy_an_edition: false }),
+    )
+    await press(copiesBox(host))
+    expect(sent).toEqual([
+      { method: 'PATCH', body: { each_copy_an_edition: true } },
+    ])
+    expect([copiesBox(host).checked, holdOf(copiesBox(host))]).toEqual([
+      false,
+      'held',
+    ])
+    // The box beside it is not held by this send.
+    expect(holdOf(matchBox(host))).toBe('free')
+    // A second press while it is out sends nothing.
+    await press(copiesBox(host))
+    expect(sent).toHaveLength(1)
+    expect(invalidateLibraryViews).not.toHaveBeenCalled()
+
+    await flush(() =>
+      answer.resolve(
+        json({
+          id: 7,
+          name: 'Manga',
+          match_by_content: true,
+          each_copy_an_edition: true,
+          derive: emptyDerive,
+        }),
+      ),
+    )
+    await land()
+    expect([copiesBox(host).checked, holdOf(copiesBox(host))]).toEqual([
+      true,
+      'free',
+    ])
+    expect(matchBox(host).checked).toBe(true)
+    expect(onChanged).toHaveBeenCalledTimes(1)
+    expect(invalidateLibraryViews).toHaveBeenCalledTimes(1)
+  })
+
+  it('unticking sends it off', async () => {
+    const sent = servePatch(() =>
+      Promise.resolve(
+        json({
+          id: 7,
+          name: 'Manga',
+          match_by_content: true,
+          each_copy_an_edition: false,
+          derive: emptyDerive,
+        }),
+      ),
+    )
+    const { host } = await shown(manga({ each_copy_an_edition: true }))
+    await press(copiesBox(host))
+    await land()
+    expect(sent).toEqual([
+      { method: 'PATCH', body: { each_copy_an_edition: false } },
+    ])
+    expect(copiesBox(host).checked).toBe(false)
+  })
+
+  it('draws the box from the answer, not from the press: an answer that holds it off leaves it unticked', async () => {
+    // What separates the two: the server answers a tick with the switch off,
+    // so a box drawn from the press would read on.
+    const sent = servePatch(() =>
+      Promise.resolve(
+        json({
+          id: 7,
+          name: 'Manga',
+          match_by_content: true,
+          each_copy_an_edition: false,
+          derive: emptyDerive,
+        }),
+      ),
+    )
+    const { host, onChanged } = await shown(
+      manga({ each_copy_an_edition: false }),
+    )
+    await press(copiesBox(host))
+    await land()
+    expect(sent).toEqual([
+      { method: 'PATCH', body: { each_copy_an_edition: true } },
+    ])
+    expect([copiesBox(host).checked, holdOf(copiesBox(host))]).toEqual([
+      false,
+      'free',
+    ])
+    expect(onChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it('a refusal leaves the box as the list says, says why under its own row, and reads nothing again', async () => {
+    servePatch(() => Promise.resolve(json({ error: REFUSED }, 409)))
+    const { host, onChanged } = await shown()
+    await press(copiesBox(host))
+    await land()
+    expect([copiesBox(host).checked, holdOf(copiesBox(host))]).toEqual([
+      false,
+      'free',
+    ])
+    const copiesRow = row(section(host, 'Matching'), COPIES)
+    expect(copiesRow.nextElementSibling?.getAttribute('role')).toBe('alert')
+    expect(copiesRow.nextElementSibling?.textContent).toBe(REFUSED)
+    expect(
+      section(host, 'Matching').querySelectorAll('[role="alert"]'),
+    ).toHaveLength(1)
+    expect(onChanged).not.toHaveBeenCalled()
+    expect(invalidateLibraryViews).not.toHaveBeenCalled()
   })
 })

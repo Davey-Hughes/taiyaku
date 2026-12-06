@@ -351,7 +351,15 @@ async fn the_list_gives_each_library_its_own_dirs_works_and_books() {
     let b = the_library(&listed, "root-b");
     assert_eq!(
         keys_of(b),
-        vec!["books", "dirs", "id", "match_by_content", "name", "works"],
+        vec![
+            "books",
+            "dirs",
+            "each_copy_an_edition",
+            "id",
+            "match_by_content",
+            "name",
+            "works"
+        ],
         "{b}"
     );
     assert_eq!(b["id"], b_id);
@@ -766,7 +774,7 @@ async fn a_library_is_renamed_by_its_id() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     assert_eq!(
         renamed,
-        serde_json::json!({ "id": id, "name": "Manga", "match_by_content": true })
+        serde_json::json!({ "id": id, "name": "Manga", "match_by_content": true, "each_copy_an_edition": false })
     );
     let after = get_json(&router, "/api/library/libraries").await;
     assert_eq!(the_library(&after, "Manga")["id"], id, "{after}");
@@ -907,7 +915,10 @@ async fn a_librarys_matching_is_switched_by_its_id() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{switched}");
-    assert_eq!(keys_of(&switched), ["id", "match_by_content", "name"]);
+    assert_eq!(
+        keys_of(&switched),
+        ["each_copy_an_edition", "id", "match_by_content", "name"]
+    );
     assert_eq!(switched["id"], id, "{switched}");
     assert_eq!(switched["name"], "root-a", "{switched}");
     assert_eq!(switched["match_by_content"], false, "{switched}");
@@ -940,7 +951,7 @@ async fn a_librarys_matching_is_switched_by_its_id() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     assert_eq!(
         renamed,
-        serde_json::json!({ "id": other, "name": "X", "match_by_content": true })
+        serde_json::json!({ "id": other, "name": "X", "match_by_content": true, "each_copy_an_edition": false })
     );
     let (status, renamed) = answered(
         &router,
@@ -952,7 +963,7 @@ async fn a_librarys_matching_is_switched_by_its_id() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     assert_eq!(
         renamed,
-        serde_json::json!({ "id": id, "name": "Manga", "match_by_content": false })
+        serde_json::json!({ "id": id, "name": "Manga", "match_by_content": false, "each_copy_an_edition": false })
     );
 
     let (status, both) = answered(
@@ -965,7 +976,7 @@ async fn a_librarys_matching_is_switched_by_its_id() {
     assert_eq!(status, StatusCode::OK, "{both}");
     assert_eq!(
         both,
-        serde_json::json!({ "id": id, "name": "Comics", "match_by_content": true })
+        serde_json::json!({ "id": id, "name": "Comics", "match_by_content": true, "each_copy_an_edition": false })
     );
     let after = get_json(&router, "/api/library/libraries").await;
     assert_eq!(the_library(&after, "Comics")["id"], id, "{after}");
@@ -990,6 +1001,340 @@ async fn a_librarys_matching_is_switched_by_its_id() {
         stored,
         "a refused rename takes the switch beside it back"
     );
+}
+
+/// [`test_support::state_with_two_scanned_roots`] with a second copy of
+/// root-a's volume, of more pages, walked and derived: Series A's work shows
+/// it, the first its spare. Answers root-a's library's id.
+fn with_a_copy_in_root_a() -> (
+    axum::Router,
+    std::sync::Arc<crate::ServeState>,
+    test_support::Fixture,
+    i64,
+) {
+    let (router, state, fixture) = test_support::state_with_two_scanned_roots();
+    let root_a = fixture.path().join("root-a");
+    test_support::write_pages(&root_a.join("Series A").join("Series A - v01b"), 3);
+    let library = {
+        let conn = state.library.conn();
+        let root = taiyaku_library::scan::roots(&conn)
+            .expect("lists the directories")
+            .into_iter()
+            .find(|root| root.path.ends_with("root-a"))
+            .expect("root-a");
+        taiyaku_library::scan::scan_root(&conn, &root).expect("walks root-a again");
+        taiyaku_library::derive::derive(&conn).expect("derives the copy");
+        root.libraries[0]
+    };
+    assert_eq!(
+        copies_shown(&state),
+        [
+            ("raw".to_owned(), "Series A - v01b".to_owned()),
+            ("raw".to_owned(), "Series B - v01".to_owned()),
+        ],
+        "the fixture: v01b shows, v01 its spare"
+    );
+    (router, state, fixture, library)
+}
+
+/// Each edition's key and each member's file name, by work, key and order.
+fn copies_shown(state: &crate::ServeState) -> Vec<(String, String)> {
+    let conn = state.library.conn();
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT e.key, m.path FROM edition e JOIN member m ON m.edition_id = e.id
+              ORDER BY e.work_id, e.key, m.ordinal",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads the editions");
+    rows.into_iter()
+        .map(|(key, path)| {
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or(path);
+            (key, name)
+        })
+        .collect()
+}
+
+/// The copies switch is root-a's library's own: stored, derived at once, so
+/// v01 is `raw-2`, and answered with the derive's report; switched off
+/// again, v01 is a spare and `raw-2` retired.
+#[tokio::test]
+async fn switching_each_copy_an_edition_stores_derives_and_answers_it() {
+    let (router, state, _fixture, id) = with_a_copy_in_root_a();
+    let path = format!("/api/library/libraries/{id}");
+    let listed = get_json(&router, "/api/library/libraries").await;
+    assert_eq!(
+        the_library(&listed, "root-a")["each_copy_an_edition"],
+        false
+    );
+
+    let (status, on) = answered(
+        &router,
+        Method::PATCH,
+        &path,
+        &serde_json::json!({ "each_copy_an_edition": true }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{on}");
+    assert_eq!(
+        keys_of(&on),
+        [
+            "derive",
+            "each_copy_an_edition",
+            "id",
+            "match_by_content",
+            "name"
+        ]
+    );
+    assert_eq!(
+        (
+            &on["id"],
+            &on["name"],
+            &on["match_by_content"],
+            &on["each_copy_an_edition"],
+            &on["derive"]["copy_editions"],
+        ),
+        (
+            &serde_json::json!(id),
+            &serde_json::json!("root-a"),
+            &serde_json::json!(true),
+            &serde_json::json!(true),
+            &serde_json::json!(1),
+        ),
+        "{on}"
+    );
+    assert_eq!(
+        copies_shown(&state),
+        [
+            ("raw".to_owned(), "Series A - v01b".to_owned()),
+            ("raw-2".to_owned(), "Series A - v01".to_owned()),
+            ("raw".to_owned(), "Series B - v01".to_owned()),
+        ]
+    );
+    let after = get_json(&router, "/api/library/libraries").await;
+    assert_eq!(the_library(&after, "root-a")["each_copy_an_edition"], true);
+    assert_eq!(the_library(&after, "root-b")["each_copy_an_edition"], false);
+
+    let (status, off) = answered(
+        &router,
+        Method::PATCH,
+        &path,
+        &serde_json::json!({ "each_copy_an_edition": false }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{off}");
+    assert_eq!(
+        (
+            &off["each_copy_an_edition"],
+            &off["derive"]["copy_editions"],
+            &off["derive"]["retired_editions"],
+        ),
+        (
+            &serde_json::json!(false),
+            &serde_json::json!(0),
+            &serde_json::json!(1)
+        ),
+        "{off}"
+    );
+    assert_eq!(
+        copies_shown(&state),
+        [
+            ("raw".to_owned(), "Series A - v01b".to_owned()),
+            ("raw".to_owned(), "Series B - v01".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn switching_each_copy_an_edition_refuses_a_reader() {
+    a_reader_is_refused_sending(
+        Method::PATCH,
+        "/api/library/libraries/1",
+        &serde_json::json!({ "each_copy_an_edition": true }),
+    )
+    .await;
+}
+
+/// The copies switch is a boolean, read before anything is written.
+#[tokio::test]
+async fn a_copies_switch_that_is_not_a_boolean_is_a_400() {
+    let (router, state, _fixture, id) = with_a_copy_in_root_a();
+    let path = format!("/api/library/libraries/{id}");
+    let stored = the_store(&state);
+
+    for body in [
+        "{\"each_copy_an_edition\": \"yes\"}",
+        "{\"each_copy_an_edition\": null}",
+        "{\"each_copy_an_edition\": 1}",
+        "{\"name\": \"Manga\", \"each_copy_an_edition\": \"on\"}",
+    ] {
+        let (status, refused) = answered_raw(&router, Method::PATCH, &path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {refused}");
+        assert_eq!(
+            the_sentence(&refused),
+            "switching whether a library shows each copy as an edition needs \
+             `each_copy_an_edition`, a boolean",
+            "{body}"
+        );
+    }
+    assert_eq!(the_store(&state), stored, "a refused switch wrote nothing");
+}
+
+/// A copies switch sent as it is stored is not written again, so a request
+/// deriving the opposite value meanwhile keeps what it stored. A trigger on
+/// the store's connection counts each write of the column; a switch that
+/// changes is the control.
+#[tokio::test]
+async fn a_copies_switch_sent_as_stored_is_not_written() {
+    let (router, state, _fixture, id) = with_a_copy_in_root_a();
+    let path = format!("/api/library/libraries/{id}");
+    state
+        .library
+        .conn()
+        .execute_batch(
+            "CREATE TEMP TABLE switch_written (library INTEGER);
+             CREATE TEMP TRIGGER switch_written AFTER UPDATE OF each_copy_an_edition ON library
+             BEGIN INSERT INTO switch_written VALUES (NEW.id); END;",
+        )
+        .expect("counts the switch's writes");
+    let written = || -> i64 {
+        state
+            .library
+            .conn()
+            .query_row("SELECT count(*) FROM switch_written", [], |r| r.get(0))
+            .expect("reads the count")
+    };
+
+    for body in [
+        serde_json::json!({ "each_copy_an_edition": false }),
+        serde_json::json!({ "name": "Manga", "each_copy_an_edition": false }),
+    ] {
+        let (status, answer) = answered(&router, Method::PATCH, &path, &body).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {answer}");
+        assert_eq!(answer["each_copy_an_edition"], false, "{body}: {answer}");
+    }
+    let unchanged = written();
+    let (status, on) = answered(
+        &router,
+        Method::PATCH,
+        &path,
+        &serde_json::json!({ "each_copy_an_edition": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{on}");
+
+    assert_eq!((unchanged, written()), (0, 1), "as stored, then changed");
+}
+
+/// A switch of the copies derives, so it refuses while the job lock is held,
+/// in the lock's words, and writes nothing beside it, the rename included,
+/// until the lock is free.
+#[tokio::test]
+async fn switching_copies_answers_409_while_the_job_lock_is_held() {
+    let (router, state, _fixture, id) = with_a_copy_in_root_a();
+    let path = format!("/api/library/libraries/{id}");
+    let stored = the_store(&state);
+    let held = holding_the_job(&state);
+
+    let (status, refused) = answered(
+        &router,
+        Method::PATCH,
+        &path,
+        &serde_json::json!({ "name": "Manga", "each_copy_an_edition": true }),
+    )
+    .await;
+
+    assert_eq!(
+        (status, the_sentence(&refused)),
+        (
+            StatusCode::CONFLICT,
+            "a scan or another library job is running; change the library again once it \
+             has finished"
+        )
+    );
+    assert_eq!(the_store(&state), stored, "nothing was written");
+
+    drop(held);
+    let (status, on) = answered(
+        &router,
+        Method::PATCH,
+        &path,
+        &serde_json::json!({ "name": "Manga", "each_copy_an_edition": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{on}");
+    assert_eq!(on["name"], "Manga", "{on}");
+}
+
+/// Switching the copies on derives, and one whose derive fails is a 500 in a
+/// store fault's words, not the 409 a held job lock gets, and writes nothing:
+/// the switch and its derive are one transaction.
+#[tokio::test]
+async fn switching_copies_whose_derive_fails_is_a_500_and_writes_nothing() {
+    let (router, state, _fixture, id) = with_a_copy_in_root_a();
+    let path = format!("/api/library/libraries/{id}");
+    let stored = the_store(&state);
+    test_support::a_derive_fault(&state);
+
+    let (status, failed) = answered(
+        &router,
+        Method::PATCH,
+        &path,
+        &serde_json::json!({ "name": "Manga", "each_copy_an_edition": true }),
+    )
+    .await;
+
+    assert_eq!(
+        (status, the_sentence(&failed)),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "{}; the server's log says why",
+                crate::routes::COULD_NOT_ANSWER
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(the_store(&state), stored, "nothing was written");
+}
+
+/// A rename, matching switched, or the copies switch sent as it is stored,
+/// changes nothing a derive reads: none takes the job lock or derives. The
+/// copies switch is stored on with no derive, so a derive would show v01
+/// apart.
+#[tokio::test]
+async fn a_patch_that_leaves_the_copies_switch_takes_no_lock_and_derives_nothing() {
+    let (router, state, _fixture, id) = with_a_copy_in_root_a();
+    taiyaku_library::libraries::set_each_copy_an_edition(&state.library.conn(), id, true)
+        .expect("switches the copies on, underived");
+    let path = format!("/api/library/libraries/{id}");
+    let before = copies_shown(&state);
+    let held = holding_the_job(&state);
+
+    for body in [
+        serde_json::json!({ "name": "Manga" }),
+        serde_json::json!({ "match_by_content": false }),
+        serde_json::json!({ "each_copy_an_edition": true }),
+    ] {
+        let (status, answer) = answered(&router, Method::PATCH, &path, &body).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {answer}");
+        assert_eq!(
+            keys_of(&answer),
+            ["each_copy_an_edition", "id", "match_by_content", "name"],
+            "{body}: no derive"
+        );
+    }
+
+    assert_eq!(copies_shown(&state), before, "no derive ran");
+    drop(held);
 }
 
 #[tokio::test]
@@ -2482,7 +2827,8 @@ async fn a_missing_name_is_answered_in_the_sentence_of_the_route_asked() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(
         the_sentence(&refused),
-        "changing a library needs a `name`, a string, or `match_by_content`, a boolean"
+        "changing a library needs a `name`, a string, `match_by_content`, a boolean, or \
+         `each_copy_an_edition`, a boolean"
     );
     assert_eq!(the_store(&state), stored);
 }
@@ -3328,7 +3674,7 @@ async fn the_whole_flow_over_a_file_backed_store() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     assert_eq!(
         renamed,
-        serde_json::json!({ "id": id, "name": "Two Renamed", "match_by_content": true })
+        serde_json::json!({ "id": id, "name": "Two Renamed", "match_by_content": true, "each_copy_an_edition": false })
     );
     let (status, added) = answered(
         &router,

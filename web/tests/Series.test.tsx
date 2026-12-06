@@ -1,4 +1,4 @@
-import { act } from 'react'
+import { Activity, Suspense, act, use } from 'react'
 import {
   MemoryRouter,
   type MemoryRouterProps,
@@ -7,6 +7,7 @@ import {
   useLocation,
   useNavigate,
   useNavigationType,
+  useParams,
 } from 'react-router'
 import {
   afterEach,
@@ -23,6 +24,7 @@ import {
   BrowsePrefsContext,
   browseModule,
 } from '../src/browseModule'
+import * as copies from '../src/copies'
 import { GateContext } from '../src/gate'
 import * as library from '../src/library'
 import * as matches from '../src/matches'
@@ -33,6 +35,7 @@ import {
   invalidateLibraryViews,
   searchRead,
 } from '../src/pageReads'
+import { Reveals } from '../src/pageSlot'
 import { entryOf, type Read, readSet } from '../src/reads'
 import { Series } from '../src/Series'
 import * as tilePanel from '../src/tilePanel'
@@ -63,6 +66,12 @@ vi.mock('../src/library', async (importOriginal) => ({
 vi.mock('../src/matches', () => ({
   splitMatch: vi.fn(),
   undoSplit: vi.fn(),
+}))
+
+vi.mock('../src/copies', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/copies')>()),
+  pickCopy: vi.fn(),
+  unpickCopy: vi.fn(),
 }))
 
 vi.mock('../src/metadata', async (importOriginal) => ({
@@ -155,18 +164,41 @@ const card = (
  * to the provider instead of spread onto the component.
  */
 async function settleWith(
-  props: Partial<
-    Pick<
-      React.ContextType<typeof BrowsePrefsContext>,
-      'layout' | 'editionSelector' | 'panel' | 'alwaysShowAligned'
-    >
-  > = {},
+  props: SeriesPrefs = {},
   me?: Me,
   at = '/series/7',
 ): Promise<HTMLElement> {
   let host: HTMLElement | undefined
   await act(async () => {
-    host = mount(
+    host = mount(seriesAt(props, me, at))
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  if (!host) throw new Error('nothing mounted')
+  return host
+}
+
+/** The switches a test lays over `browseModule.defaults`. */
+type SeriesPrefs = Partial<
+  Pick<
+    React.ContextType<typeof BrowsePrefsContext>,
+    'layout' | 'editionSelector' | 'panel' | 'alwaysShowAligned'
+  >
+>
+
+/**
+ * What `settleWith` mounts, as a page slot draws it once it has shown its
+ * page again from under a reader `reveals` times; `rerender` it with one
+ * more to show the page again.
+ */
+function seriesAt(
+  props: SeriesPrefs,
+  me: Me | undefined,
+  at: string,
+  reveals = 0,
+) {
+  return (
+    <Reveals.Provider value={reveals}>
       <BrowsePrefsContext.Provider
         value={{ ...browseModule.defaults, ...props }}
       >
@@ -183,19 +215,21 @@ async function settleWith(
             </Routes>
           </MemoryRouter>
         </GateContext.Provider>
-      </BrowsePrefsContext.Provider>,
-    )
-    await Promise.resolve()
-    await Promise.resolve()
-  })
-  if (!host) throw new Error('nothing mounted')
-  return host
+      </BrowsePrefsContext.Provider>
+    </Reveals.Provider>
+  )
 }
 
 const settle = () => settleWith()
 
 const titles = (host: HTMLElement) =>
   [...host.querySelectorAll('.volumes .title')].map((n) => n.textContent)
+
+/** The page's notices: each alert drawn outside the volumes and their panels. */
+const noticesOf = (host: HTMLElement) =>
+  [...host.querySelectorAll('[role="alert"]')]
+    .filter((alert) => alert.closest('.volumes') === null)
+    .map((alert) => alert.textContent)
 
 /**
  * The `index`th tile, its panel opened by its `i`. Checks the panel is
@@ -2295,6 +2329,25 @@ describe('Series, a volume’s content matches', () => {
     ])
   })
 
+  it('names a range on the other side of a pair by both its ends', async () => {
+    serveDetail(
+      detail({
+        editions: [edition()],
+        kept_apart: [
+          { ...keptFrom(9, 'Oshinoko', 1), volume_end: 3 },
+          { ...keptFrom(10, 'Oshinoko', 1), volume_end: null },
+          { ...keptFrom(11, 'Oshinoko', 10.5), volume_end: 12 },
+        ],
+      }),
+    )
+    const tile = await openTile(await admin())
+    expect(marksIn(tile)).toEqual([
+      ['kept apart from Oshinoko v01–03', 'Undo'],
+      ['kept apart from Oshinoko v01', 'Undo'],
+      ['kept apart from Oshinoko v10.5–12', 'Undo'],
+    ])
+  })
+
   it('draws one line per Split, naming each volume it keeps this one apart from once, each line with one Undo naming the Split’s first pair', async () => {
     serveDetail(
       detail({
@@ -2613,6 +2666,116 @@ describe('Series, a volume’s content matches', () => {
     )
   })
 
+  it('draws a refused Split no more once its panel closes, and says it nowhere else: opened again, the panel shows none', async () => {
+    vi.mocked(matches.splitMatch).mockRejectedValue(
+      new Error(
+        `/api/library/matches/7/split: 409 ${JSON.stringify({ error: REFUSED })}`,
+      ),
+    )
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(buttonIn(tile, 'split', 1))
+    await press(buttonIn(tile, 'confirm-split'))
+    await land()
+    const refusal = () =>
+      tile.querySelector('.match-marks > [role="alert"]')?.textContent ?? null
+    const drawn = refusal()
+    await act(async () => {
+      tile.querySelector<HTMLButtonElement>('.panel-open')?.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const closed = tile.querySelector('.tile-panel')
+    await openTile(host)
+    expect([drawn, closed, refusal(), noticesOf(host)]).toEqual([
+      REFUSED,
+      null,
+      null,
+      [],
+    ])
+  })
+
+  /**
+   * `kind`'s press on volume 1's marks sent, a Split of en-fan or an Undo of
+   * the Split keeping it apart from volume 5, its answer held until `settle`
+   * ends it with `REFUSED`.
+   */
+  const sentAndHeld = async (kind: 'split' | 'undo') => {
+    const split = deferred<matches.SplitAnswer>()
+    const undo = deferred<matches.UndoAnswer>()
+    vi.mocked(matches.splitMatch).mockReturnValue(split.promise)
+    vi.mocked(matches.undoSplit).mockReturnValue(undo.promise)
+    if (kind === 'undo') {
+      serveDetail(
+        detail({ kept_apart: [keptFrom(9, 'Go-Toubun no Hanayome', 5)] }),
+      )
+    }
+    const host = await admin()
+    const tile = await openTile(host)
+    if (kind === 'split') {
+      await press(buttonIn(tile, 'split', 1))
+      await press(buttonIn(tile, 'confirm-split'))
+    } else {
+      await press(buttonIn(tile, 'undo-split'))
+    }
+    const refused = new Error(
+      `/api/library/matches/7/${kind}: 409 ${JSON.stringify({ error: REFUSED })}`,
+    )
+    const settle = async () => {
+      await act(async () => {
+        if (kind === 'split') split.reject(refused)
+        else undo.reject(refused)
+        await Promise.resolve()
+      })
+      await land()
+    }
+    const refusal = () =>
+      tile.querySelector('.match-marks > [role="alert"]')?.textContent ?? null
+    return { host, tile, settle, refusal }
+  }
+
+  it.each([
+    [
+      'split',
+      `en-fan was not split off Go-Toubun no Hanayome v01 (${REFUSED}).`,
+    ],
+    [
+      'undo',
+      `The Split on Go-Toubun no Hanayome v01 was not undone (${REFUSED}).`,
+    ],
+  ] as const)(
+    'says a refused %s that lands while its panel is closed once, at the head of the page: opened again, the panel shows none',
+    async (kind, said) => {
+      const { host, tile, settle, refusal } = await sentAndHeld(kind)
+      await act(async () => {
+        tile.querySelector<HTMLButtonElement>('.panel-open')?.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      const closed = tile.querySelector('.tile-panel')
+      const before = noticesOf(host)
+      await settle()
+      const landed = noticesOf(host)
+      await openTile(host)
+      expect([closed, before, landed, refusal(), noticesOf(host)]).toEqual([
+        null,
+        [],
+        [said],
+        null,
+        [said],
+      ])
+    },
+  )
+
+  it.each(['split', 'undo'] as const)(
+    'draws a refused %s that lands while its panel is open in the panel alone, as no notice',
+    async (kind) => {
+      const { host, settle, refusal } = await sentAndHeld(kind)
+      await settle()
+      expect([refusal(), noticesOf(host)]).toEqual([REFUSED, []])
+    },
+  )
+
   it('says why where the detail is drawn, and draws no mark, when the read after a Split fails', async () => {
     vi.mocked(matches.splitMatch).mockResolvedValue({
       split: [7],
@@ -2626,6 +2789,1732 @@ describe('Series, a volume’s content matches', () => {
     await land()
     expect(tile.querySelector('.alignment-panel')?.textContent).toContain('500')
     expect(tile.querySelector('.match-marks')).toBeNull()
+  })
+})
+
+describe('Series, a volume’s copies', () => {
+  /** Four digests, each a copy's own, so a press naming another's is seen. */
+  const SHOWN = 'a0'.repeat(32)
+  const BY_NAME = 'b0'.repeat(32)
+  const BY_CONTENT = 'c0'.repeat(32)
+  const WITH_SET = 'd0'.repeat(32)
+  const copy = (
+    over: Pick<library.CopyCard, 'sha256' | 'path'> & Partial<library.CopyCard>,
+  ): library.CopyCard => ({
+    pages: 180,
+    height: 1600,
+    shown: false,
+    how: 'name',
+    pair: null,
+    picked: false,
+    ...over,
+  })
+  /**
+   * raw's copies as the work's read sends them: the shown one, shown by its
+   * height, then a spare by name, one by content its own pair scored, one its
+   * set brought, and the shown copy's bytes under another path. Each has its
+   * own pages and height, so a field drawn from another row is seen.
+   */
+  const rawCopies = (): library.CopyCard[] => [
+    copy({
+      sha256: SHOWN,
+      path: '/srv/manga/Raw/Gotoubun/Gotoubun v01.cbz',
+      pages: 192,
+      height: 1600,
+      shown: true,
+      shown_by: 'height',
+    }),
+    copy({
+      sha256: BY_NAME,
+      path: '/srv/manga/Raw/Gotoubun (2)/Gotoubun v01.cbz',
+      pages: 190,
+      height: 1200,
+    }),
+    copy({
+      sha256: BY_CONTENT,
+      path: '/srv/manga/Fan/Gotoubun 01.cbz',
+      pages: 188,
+      height: null,
+      how: 'content',
+      pair: { id: 12, score: 0.97 },
+    }),
+    copy({
+      sha256: WITH_SET,
+      path: '/srv/manga/Fan/Gotoubun 01 extras.cbz',
+      pages: 6,
+      height: 1400,
+      how: 'content',
+    }),
+    copy({
+      sha256: SHOWN,
+      path: '/srv/backup/Gotoubun v01.cbz',
+      pages: 192,
+      height: 1600,
+      how: 'bytes',
+    }),
+  ]
+  /** Volume 1's own read: raw holding the copies given, en holding none. */
+  const detail = (raw = rawCopies()): library.WorkDetail => ({
+    ...work({
+      editions: [
+        edition({ copies: raw }),
+        edition({ key: 'en', label: 'English' }),
+      ],
+    }),
+    // In a series, so a Split's question calls the work a volume.
+    series: { id: 7, title: 'Go-Toubun no Hanayome' },
+    alignments: [],
+    kept_apart: [],
+  })
+  const REFUSED =
+    'a scan or another library job is running; show this copy again once it has finished'
+
+  /** Volume 1 answers `first`, volume 3 its own. */
+  const serveDetail = (first: library.WorkDetail) => {
+    vi.mocked(library.work).mockImplementation((slug) =>
+      slug === 'gotoubun-v01'
+        ? Promise.resolve(first)
+        : Promise.resolve({
+            ...work({ id: 2, slug: 'gotoubun-v03', volume: 3 }),
+            alignments: [],
+            series: null,
+          }),
+    )
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [work({ editions: [edition(), edition({ key: 'en' })] })],
+    })
+    serveDetail(detail())
+  })
+
+  const admin = () => settleWith({ panel: 'button' }, who({ admin: true }))
+
+  /** Edition `key`'s group of copies in the open panel, found by its legend. */
+  const listOf = (tile: Element, key = 'raw') =>
+    [...tile.querySelectorAll('fieldset.copies')].find(
+      (group) =>
+        group.querySelector(':scope > legend')?.textContent ===
+        `Copies of ${key}`,
+    )
+  /** The state of `row`'s radio: `checked`, `free`, or `none` where it offers none. */
+  const stateOf = (row: Element) => {
+    const radio = row.querySelector<HTMLInputElement>('input[type="radio"]')
+    if (radio === null) return 'none'
+    return radio.checked ? 'checked' : 'free'
+  }
+  /**
+   * Each copy of edition `key`, in the order drawn: its path, its pages,
+   * height and whether it is shown and why, how it was found, and its radio.
+   */
+  const copiesIn = (tile: Element, key = 'raw') =>
+    [...(listOf(tile, key)?.querySelectorAll('li.copy') ?? [])].map((row) => [
+      row.querySelector('.copy-path')?.textContent,
+      row.querySelector('.copy-facts')?.textContent,
+      row.querySelector('.copy-how')?.textContent,
+      stateOf(row),
+    ])
+  /** Row `index` of the group named `legend`. */
+  const rowOf = (tile: Element, index: number, key = 'raw') => {
+    const found = listOf(tile, key)?.querySelectorAll('li.copy')[index]
+    if (found === undefined) throw new Error(`no copy ${index}`)
+    return found
+  }
+  /** The radio of row `index` of edition `key`'s group. */
+  const radioOf = (tile: Element, index: number, key = 'raw') => {
+    const found = rowOf(tile, index, key).querySelector<HTMLInputElement>(
+      'input[type="radio"]',
+    )
+    if (found === null) throw new Error(`no radio on copy ${index}`)
+    return found
+  }
+  /** Edition `key`'s Automatic radio and its label's words. */
+  const automaticOf = (tile: Element, key = 'raw') => {
+    const label = listOf(tile, key)?.querySelector('.copy-automatic')
+    const radio = label?.querySelector<HTMLInputElement>('input[type="radio"]')
+    if (label == null || radio == null)
+      throw new Error(`no Automatic in ${key}'s copies`)
+    return { radio, words: label.textContent }
+  }
+  /** Whatever button a group of copies draws: none, as a choice applies at once. */
+  const buttonsIn = (tile: Element) =>
+    [...tile.querySelectorAll('fieldset.copies button')].map(
+      (b) => b.textContent,
+    )
+  /** The digest of the copy checked in edition `key`'s group, or Automatic's value. */
+  const checkedIn = (tile: Element, key = 'raw') =>
+    listOf(tile, key)?.querySelector<HTMLInputElement>(
+      'input[type="radio"]:checked',
+    )?.value
+  /**
+   * raw's copies once a pick shows the copy `digest`: it first, picked, the
+   * others spares, and the shown copy named as the automatic order's.
+   */
+  const pickedOf = (digest: string): library.WorkDetail => {
+    const all = rawCopies().filter((c) => c.how !== 'bytes')
+    const chosen = all.find((c) => c.sha256 === digest) as library.CopyCard
+    return {
+      ...detail(),
+      editions: [
+        edition({
+          automatic: SHOWN,
+          copies: [
+            { ...chosen, shown: true, shown_by: 'pick', picked: true },
+            ...all
+              .filter((c) => c !== chosen)
+              .map((c) => ({ ...c, shown: false, shown_by: undefined })),
+          ],
+        }),
+        edition({ key: 'en', label: 'English' }),
+      ],
+    }
+  }
+  /** Every pick and drop sent so far. */
+  const sentPicks = () => [
+    ...vi.mocked(copies.pickCopy).mock.calls.map((call) => ['pick', ...call]),
+    ...vi
+      .mocked(copies.unpickCopy)
+      .mock.calls.map((call) => ['unpick', ...call]),
+  ]
+
+  it('draws an administrator the copies of an edition holding spares as one radio group: Automatic first, naming the copy it shows, then each copy with its own path, pages, height, why it is shown or that it is spare, and how it was found', async () => {
+    const tile = await openTile(await admin())
+    const group = listOf(tile)
+    expect(group?.tagName).toBe('FIELDSET')
+    expect(copiesIn(tile)).toEqual([
+      [
+        '/srv/manga/Raw/Gotoubun/Gotoubun v01.cbz',
+        '192 pages · 1600 px · Shown: tallest pages',
+        'Found by its name',
+        'free',
+      ],
+      [
+        '/srv/manga/Raw/Gotoubun (2)/Gotoubun v01.cbz',
+        '190 pages · 1200 px · Spare',
+        'Found by its name',
+        'free',
+      ],
+      [
+        '/srv/manga/Fan/Gotoubun 01.cbz',
+        '188 pages · height unknown · Spare',
+        'Matched by content · 0.97',
+        'free',
+      ],
+      [
+        '/srv/manga/Fan/Gotoubun 01 extras.cbz',
+        '6 pages · 1400 px · Spare',
+        'Came in with its set',
+        'free',
+      ],
+      // The shown copy's bytes again: picking them is picking that copy.
+      [
+        '/srv/backup/Gotoubun v01.cbz',
+        '192 pages · 1600 px · Spare',
+        'Same bytes as the shown copy',
+        'none',
+      ],
+    ])
+    // No pick, so Automatic is the stored state; its copy is named by as
+    // much of its path as tells it from the other copies.
+    const automatic = automaticOf(tile)
+    expect(automatic.radio.checked).toBe(true)
+    expect(automatic.words).toBe('Automatic (picks Gotoubun/Gotoubun v01)')
+    // One group: every radio shares one name.
+    const names = new Set(
+      [...(group?.querySelectorAll('input[type="radio"]') ?? [])].map((radio) =>
+        radio.getAttribute('name'),
+      ),
+    )
+    expect(names.size).toBe(1)
+    // A copy's radio is named by its path, and its facts describe it.
+    const radio = radioOf(tile, 1)
+    expect(
+      document.getElementById(radio.getAttribute('aria-labelledby') ?? '')
+        ?.textContent,
+    ).toBe('/srv/manga/Raw/Gotoubun (2)/Gotoubun v01.cbz')
+    expect(
+      (radio.getAttribute('aria-describedby') ?? '')
+        .split(' ')
+        .map((id) => document.getElementById(id)?.textContent),
+    ).toEqual(['190 pages · 1200 px · Spare', 'Found by its name'])
+    expect(buttonsIn(tile)).toEqual([])
+    // en holds no spare, so it has no group.
+    expect(
+      [...tile.querySelectorAll('fieldset.copies > legend')].map(
+        (legend) => legend.textContent,
+      ),
+    ).toEqual(['Copies of raw'])
+  })
+
+  it.each([
+    ['pick', 'Shown: picked by hand'],
+    ['height', 'Shown: tallest pages'],
+    ['pages', 'Shown: most pages'],
+    ['name', 'Shown: first by name'],
+    [null, 'Shown'],
+  ] as const)(
+    'says a copy shown by %s is shown, in its own words',
+    async (why, words) => {
+      serveDetail(
+        detail([
+          copy({ sha256: SHOWN, path: '/a.cbz', shown: true, shown_by: why }),
+          copy({ sha256: BY_NAME, path: '/b.cbz' }),
+        ]),
+      )
+      const tile = await openTile(await admin())
+      expect(rowOf(tile, 0).querySelector('.copy-facts')?.textContent).toBe(
+        `180 pages · 1600 px · ${words}`,
+      )
+    },
+  )
+
+  it('shows a reader no copy and no choice, though the volume’s read carried them', async () => {
+    const tile = await openTile(
+      await settleWith({ panel: 'button' }, who({ admin: false })),
+    )
+    // Read and drawn, so nothing below is missing for want of a read.
+    expect(vi.mocked(library.work).mock.calls).toEqual([['gotoubun-v01']])
+    expect(tile.querySelector('.alignment-panel')?.textContent).toBe(
+      'No alignment recorded.',
+    )
+    expect(tile.querySelector('.copies')).toBeNull()
+    expect(tile.querySelector('.tile-panel input[type="radio"]')).toBeNull()
+    expect(tile.querySelector('.tile-panel fieldset')).toBeNull()
+    expect(tile.querySelector('.tile-panel')?.textContent).not.toContain(
+      '/srv/',
+    )
+  })
+
+  it('sends the pick of a copy clicked at once, its own digest with the work and its edition, busy while out, draws no button, and keeps focus on its radio through the answer', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    const tile = await openTile(await admin())
+    const radio = radioOf(tile, 1)
+    radio.focus()
+    await press(radio)
+    expect(sentPicks()).toEqual([['pick', BY_NAME, 'gotoubun-v01', 'raw']])
+    expect(checkedIn(tile)).toBe(BY_NAME)
+    expect(listOf(tile)?.getAttribute('aria-busy')).toBe('true')
+    expect(buttonsIn(tile)).toEqual([])
+    expect(document.activeElement).toBe(radio)
+
+    // The derive shows the copy picked, and makes the one shown a spare.
+    vi.mocked(library.oneSeries).mockClear()
+    vi.mocked(library.work).mockClear()
+    serveDetail(pickedOf(BY_NAME))
+    picked.resolve({ derive: emptyDerive })
+    await land()
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([[7, undefined]])
+    expect(vi.mocked(library.work).mock.calls).toEqual([['gotoubun-v01']])
+    expect(copiesIn(tile).map((row) => [row[0], row[1], row[3]])).toEqual([
+      [
+        '/srv/manga/Raw/Gotoubun (2)/Gotoubun v01.cbz',
+        '190 pages · 1200 px · Shown: picked by hand',
+        'checked',
+      ],
+      [
+        '/srv/manga/Raw/Gotoubun/Gotoubun v01.cbz',
+        '192 pages · 1600 px · Spare',
+        'free',
+      ],
+      [
+        '/srv/manga/Fan/Gotoubun 01.cbz',
+        '188 pages · height unknown · Spare',
+        'free',
+      ],
+      [
+        '/srv/manga/Fan/Gotoubun 01 extras.cbz',
+        '6 pages · 1400 px · Spare',
+        'free',
+      ],
+    ])
+    expect(automaticOf(tile).words).toBe(
+      'Automatic (picks Gotoubun/Gotoubun v01)',
+    )
+    expect(listOf(tile)?.getAttribute('aria-busy')).toBe('false')
+    expect(document.activeElement).toBe(radioOf(tile, 0))
+    expect(sentPicks()).toHaveLength(1)
+  })
+
+  it('hands the copy back to the automatic pick at once when Automatic is chosen, by dropping the stored pick’s digest, and keeps focus on Automatic', async () => {
+    const unpicked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.unpickCopy).mockReturnValue(unpicked.promise)
+    serveDetail(pickedOf(BY_NAME))
+    const tile = await openTile(await admin())
+    expect(checkedIn(tile)).toBe(BY_NAME)
+    const automatic = automaticOf(tile).radio
+    automatic.focus()
+    await press(automatic)
+    expect(sentPicks()).toEqual([['unpick', BY_NAME]])
+    expect(buttonsIn(tile)).toEqual([])
+
+    vi.mocked(library.work).mockClear()
+    serveDetail(detail())
+    unpicked.resolve({ derive: emptyDerive })
+    await land()
+    expect(vi.mocked(library.work).mock.calls).toEqual([['gotoubun-v01']])
+    expect(checkedIn(tile)).toBe('automatic')
+    expect(document.activeElement).toBe(automaticOf(tile).radio)
+    expect(sentPicks()).toHaveLength(1)
+  })
+
+  it('sends one pick at a time, and of the choices made while one is out only the latest, once it has answered, so the stored state ends at the last choice', async () => {
+    const first = deferred<copies.PickAnswer>()
+    const second = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+    const tile = await openTile(await admin())
+    await press(radioOf(tile, 1))
+    await press(radioOf(tile, 2))
+    await press(radioOf(tile, 3))
+    // One out: the later choices are drawn and wait.
+    expect(sentPicks()).toEqual([['pick', BY_NAME, 'gotoubun-v01', 'raw']])
+    expect(checkedIn(tile)).toBe(WITH_SET)
+
+    serveDetail(pickedOf(BY_NAME))
+    first.resolve({ derive: emptyDerive })
+    await land()
+    expect(sentPicks()).toEqual([
+      ['pick', BY_NAME, 'gotoubun-v01', 'raw'],
+      ['pick', WITH_SET, 'gotoubun-v01', 'raw'],
+    ])
+    expect(checkedIn(tile)).toBe(WITH_SET)
+
+    serveDetail(pickedOf(WITH_SET))
+    second.resolve({ derive: emptyDerive })
+    await land()
+    expect(sentPicks()).toHaveLength(2)
+    expect(checkedIn(tile)).toBe(WITH_SET)
+    expect(copiesIn(tile)[0][3]).toBe('checked')
+    expect(copiesIn(tile)[0][0]).toBe('/srv/manga/Fan/Gotoubun 01 extras.cbz')
+  })
+
+  it('offers no Split on any copy’s row, a copy by content keeping its score, and draws each copy’s first page, lazily, the shown copy’s too', async () => {
+    const tile = await openTile(await admin())
+    expect(listOf(tile)?.querySelector('button[name="split"]')).toBeNull()
+    expect(
+      [...(listOf(tile)?.querySelectorAll('li.copy') ?? [])].map((row) => {
+        const thumb = row.querySelector('img.copy-thumb')
+        return [thumb?.getAttribute('src'), thumb?.getAttribute('loading')]
+      }),
+    ).toEqual(
+      [SHOWN, BY_NAME, BY_CONTENT, WITH_SET, SHOWN].map((digest) => [
+        `/api/library/copies/${digest}/thumb`,
+        'lazy',
+      ]),
+    )
+  })
+
+  it('keeps one Split per linked edition, on its mark: by its own pair where a copy row carries that pair too, and by its content copy’s pair where the edition has no mark of its own', async () => {
+    serveDetail({
+      ...detail(),
+      editions: [
+        edition({
+          key: 'en',
+          label: 'English',
+          matched: { id: 5, score: 0.93 },
+          copies: [
+            copy({
+              sha256: SHOWN,
+              path: '/srv/manga/En/Gotoubun v01.cbz',
+              shown: true,
+              shown_by: 'pages',
+              how: 'content',
+              pair: { id: 5, score: 0.93 },
+            }),
+            copy({
+              sha256: BY_NAME,
+              path: '/srv/manga/En (2)/Gotoubun v01.cbz',
+              how: 'content',
+              pair: { id: 6, score: 0.9 },
+            }),
+          ],
+        }),
+        edition({
+          key: 'ja',
+          label: 'Raw',
+          matched: null,
+          copies: [
+            copy({
+              sha256: BY_CONTENT,
+              path: '/srv/manga/Raw/Gotoubun v01.cbz',
+              shown: true,
+              shown_by: 'height',
+            }),
+            copy({
+              sha256: WITH_SET,
+              path: '/srv/manga/Raw Spelled/Gotoubun 01.cbz',
+              how: 'content',
+              pair: { id: 9, score: 0.97 },
+            }),
+          ],
+        }),
+        edition({ key: 'raw', label: 'Plain', matched: null }),
+      ],
+    })
+    const tile = await openTile(await admin())
+    expect(
+      [...tile.querySelectorAll('.match-marks li > .mark')].map((mark) => [
+        mark.querySelector(':scope > p')?.textContent,
+        mark.querySelector(':scope > button')?.textContent,
+      ]),
+    ).toEqual([
+      ['en matched by content · 0.93', 'Split…'],
+      ['ja matched by content · 0.97', 'Split…'],
+    ])
+    expect(
+      [
+        ...tile.querySelectorAll<HTMLButtonElement>(
+          '.match-marks button[name="split"]',
+        ),
+      ].map((b) => b.dataset.pair),
+    ).toEqual(['5', '9'])
+    expect(copiesIn(tile, 'en').map((row) => [row[2], row[3]])).toEqual([
+      ['Matched by content · 0.93', 'free'],
+      ['Matched by content · 0.90', 'free'],
+    ])
+    expect(copiesIn(tile, 'ja').map((row) => [row[2], row[3]])).toEqual([
+      ['Found by its name', 'free'],
+      ['Matched by content · 0.97', 'free'],
+    ])
+  })
+
+  it('asks before a Split of an edition holding copies, naming how many files go back, and splits the edition’s pair', async () => {
+    vi.mocked(matches.splitMatch).mockResolvedValue({
+      split: [12],
+      derive: emptyDerive,
+    })
+    serveDetail({
+      ...detail(),
+      editions: [
+        edition({ matched: { id: 12, score: 0.97 }, copies: rawCopies() }),
+        edition({ key: 'en', label: 'English' }),
+      ],
+    })
+    const tile = await openTile(await admin())
+    const split = tile.querySelector<HTMLButtonElement>(
+      '.match-marks li > .mark > button[name="split"]',
+    )
+    if (split === null) throw new Error('no Split… on raw’s mark')
+    await press(split)
+    const question = tile.querySelector(
+      '.match-marks [role="group"].split-confirm',
+    )
+    expect(question?.getAttribute('aria-label')).toBe(
+      'Split raw off this volume',
+    )
+    expect(question?.querySelector('p')?.textContent).toBe(
+      'Split raw off this volume? Its 5 files go back to where their names put them, unless they match another book or volume.',
+    )
+    expect(
+      [...(question?.querySelectorAll('button') ?? [])].map(
+        (b) => b.textContent,
+      ),
+    ).toEqual(['Split raw', 'Cancel'])
+    expect(vi.mocked(matches.splitMatch)).not.toHaveBeenCalled()
+    await press(
+      question?.querySelector('button[name="confirm-split"]') as Element,
+    )
+    await land()
+    expect(vi.mocked(matches.splitMatch).mock.calls).toEqual([
+      [12, 'gotoubun-v01', 'raw'],
+    ])
+  })
+
+  it('draws a refused pick as the server’s sentence, returns the group to the stored state, and sends again when chosen again', async () => {
+    vi.mocked(copies.pickCopy).mockRejectedValue(
+      new Error(
+        `/api/library/copies/${BY_NAME}/pick: 409 ${JSON.stringify({ error: REFUSED })}`,
+      ),
+    )
+    const tile = await openTile(await admin())
+    await press(radioOf(tile, 1))
+    await land()
+    expect(
+      tile.querySelector('.match-marks > [role="alert"]')?.textContent,
+    ).toBe(REFUSED)
+    expect(checkedIn(tile)).toBe('automatic')
+    expect(listOf(tile)?.getAttribute('aria-busy')).toBe('false')
+    expect(vi.mocked(library.work).mock.calls).toEqual([['gotoubun-v01']])
+    await press(radioOf(tile, 1))
+    await land()
+    expect(vi.mocked(copies.pickCopy)).toHaveBeenCalledTimes(2)
+  })
+
+  it('reads another volume’s open panel again once a pick in this one answers, drawing what it showed until that read lands', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [
+        work({ editions: [edition(), edition({ key: 'en' })] }),
+        work({
+          id: 2,
+          slug: 'gotoubun-v03',
+          volume: 3,
+          title: 'Go-Toubun no Hanayome v03',
+        }),
+      ],
+    })
+    const host = await admin()
+    await press(radioOf(await openTile(host, 0), 1))
+    const third = await openTile(host, 1)
+    // Volume 3 read after the pick holds copies, so its answer drawn is seen.
+    const again = deferred<library.WorkDetail>()
+    vi.mocked(library.work).mockImplementation((slug) =>
+      slug === 'gotoubun-v01'
+        ? Promise.resolve(pickedOf(BY_NAME))
+        : again.promise,
+    )
+    const readsOf3 = () =>
+      vi.mocked(library.work).mock.calls.filter(([s]) => s === 'gotoubun-v03')
+        .length
+    /** Volume 3's reads, whether its panel says "Reading…", whether it lists copies. */
+    const drawn = () => [
+      readsOf3(),
+      third.querySelector('.tile-panel .alignment-panel')?.textContent ===
+        'Reading…',
+      listOf(third) !== undefined,
+    ]
+    const opened = drawn()
+    await act(async () => {
+      picked.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    const waiting = drawn()
+    await act(async () => {
+      again.resolve({
+        ...work({
+          id: 2,
+          slug: 'gotoubun-v03',
+          volume: 3,
+          editions: [
+            edition({ copies: rawCopies() }),
+            edition({ key: 'en', label: 'English' }),
+          ],
+        }),
+        alignments: [],
+        series: null,
+      })
+      await Promise.resolve()
+    })
+    await land()
+    expect([opened, waiting, drawn()]).toEqual([
+      [1, false, false],
+      [2, false, false],
+      [2, false, true],
+    ])
+  })
+
+  it('draws the newest read of another volume’s open panel: the read its open sent, landing after the read once a pick in this one answers, draws nothing', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [
+        work({ editions: [edition(), edition({ key: 'en' })] }),
+        work({
+          id: 2,
+          slug: 'gotoubun-v03',
+          volume: 3,
+          title: 'Go-Toubun no Hanayome v03',
+        }),
+      ],
+    })
+    const host = await admin()
+    await press(radioOf(await openTile(host, 0), 1))
+    // Volume 3's first read, sent as its panel opens, is held past its
+    // second: the first holds no copies and the second does, so which drew
+    // last is seen.
+    const first = deferred<library.WorkDetail>()
+    const again = deferred<library.WorkDetail>()
+    let reads3 = 0
+    vi.mocked(library.work).mockImplementation((slug) => {
+      if (slug === 'gotoubun-v01') return Promise.resolve(pickedOf(BY_NAME))
+      reads3 += 1
+      return reads3 === 1 ? first.promise : again.promise
+    })
+    const third = await openTile(host, 1)
+    await act(async () => {
+      picked.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    await act(async () => {
+      again.resolve({
+        ...work({
+          id: 2,
+          slug: 'gotoubun-v03',
+          volume: 3,
+          editions: [
+            edition({ copies: rawCopies() }),
+            edition({ key: 'en', label: 'English' }),
+          ],
+        }),
+        alignments: [],
+        series: null,
+      })
+      await Promise.resolve()
+    })
+    await land()
+    const afterReread = listOf(third) !== undefined
+    await act(async () => {
+      first.resolve({
+        ...work({ id: 2, slug: 'gotoubun-v03', volume: 3 }),
+        alignments: [],
+        series: null,
+      })
+      await Promise.resolve()
+    })
+    await land()
+    expect([reads3, afterReread, listOf(third) !== undefined]).toEqual([
+      2,
+      true,
+      true,
+    ])
+  })
+
+  /** The series as listed with volume 3 beside volume 1. */
+  const listTwo = () =>
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [
+        work({ editions: [edition(), edition({ key: 'en' })] }),
+        work({
+          id: 2,
+          slug: 'gotoubun-v03',
+          volume: 3,
+          title: 'Go-Toubun no Hanayome v03',
+        }),
+      ],
+    })
+  /** Volume 3's read: raw holding copies where `withCopies`, else none. */
+  const readOf3 = (withCopies: boolean): library.WorkDetail => ({
+    ...work({
+      id: 2,
+      slug: 'gotoubun-v03',
+      volume: 3,
+      ...(withCopies
+        ? {
+            editions: [
+              edition({ copies: rawCopies() }),
+              edition({ key: 'en', label: 'English' }),
+            ],
+          }
+        : {}),
+    }),
+    alignments: [],
+    series: null,
+  })
+  /** Closes `tile`'s panel by its `i`; answers what the tile then draws of it. */
+  const closeTile = async (tile: Element) => {
+    await act(async () => {
+      tile.querySelector<HTMLButtonElement>('.panel-open')?.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    return tile.querySelector('.tile-panel')
+  }
+
+  it('draws nothing of a read that a volume’s panel, closed again, sent before a pick in another answered: opened again, the panel reads again and draws the new detail', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    listTwo()
+    const host = await admin()
+    await press(radioOf(await openTile(host, 0), 1))
+    // Volume 3's read sent as its panel opens, before the pick's derive,
+    // holds no copies; any read after holds them.
+    const before = deferred<library.WorkDetail>()
+    let reads3 = 0
+    vi.mocked(library.work).mockImplementation((slug) => {
+      if (slug === 'gotoubun-v01') return Promise.resolve(pickedOf(BY_NAME))
+      reads3 += 1
+      return reads3 === 1 ? before.promise : Promise.resolve(readOf3(true))
+    })
+    const third = await openTile(host, 1)
+    const closed = await closeTile(third)
+    await act(async () => {
+      picked.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    await act(async () => {
+      before.resolve(readOf3(false))
+      await Promise.resolve()
+    })
+    await land()
+    await openTile(host, 1)
+    await land()
+    expect([closed, reads3, listOf(third) !== undefined]).toEqual([
+      null,
+      2,
+      true,
+    ])
+  })
+
+  it('reads again a volume’s panel opened again while the read it sent before a pick in another answered is still out: that read, landing after, draws nothing, and the panel closed and opened again sends no third', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    listTwo()
+    const host = await admin()
+    await press(radioOf(await openTile(host, 0), 1))
+    const before = deferred<library.WorkDetail>()
+    const after = deferred<library.WorkDetail>()
+    let reads3 = 0
+    vi.mocked(library.work).mockImplementation((slug) => {
+      if (slug === 'gotoubun-v01') return Promise.resolve(pickedOf(BY_NAME))
+      reads3 += 1
+      if (reads3 === 1) return before.promise
+      return reads3 === 2 ? after.promise : Promise.resolve(readOf3(true))
+    })
+    const third = await openTile(host, 1)
+    await closeTile(third)
+    await act(async () => {
+      picked.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    await openTile(host, 1)
+    const opened = reads3
+    await act(async () => {
+      before.resolve(readOf3(false))
+      await Promise.resolve()
+    })
+    await land()
+    await closeTile(third)
+    await openTile(host, 1)
+    const reopened = reads3
+    await act(async () => {
+      after.resolve(readOf3(true))
+      await Promise.resolve()
+    })
+    await land()
+    expect([opened, reopened, listOf(third) !== undefined]).toEqual([
+      2,
+      2,
+      true,
+    ])
+  })
+
+  it('draws nothing of a volume’s read once its own pick answered that lands after a pick in another volume has answered: its panel opened again reads again and draws the stored state', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    const pickedThere = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy)
+      .mockReturnValueOnce(picked.promise)
+      .mockReturnValueOnce(pickedThere.promise)
+    listTwo()
+    const host = await admin()
+    const first = await openTile(host, 0)
+    await press(radioOf(first, 1))
+    // Volume 1's read once its pick answers is held past volume 3's pick and
+    // shows the pick; the read after shows the stored state.
+    const reread = deferred<library.WorkDetail>()
+    let reads1 = 0
+    vi.mocked(library.work).mockImplementation((slug) => {
+      if (slug === 'gotoubun-v03') return Promise.resolve(readOf3(true))
+      reads1 += 1
+      return reads1 === 1 ? reread.promise : Promise.resolve(detail())
+    })
+    const third = await openTile(host, 1)
+    await land()
+    await act(async () => {
+      picked.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    await press(radioOf(third, 1))
+    await act(async () => {
+      pickedThere.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    await act(async () => {
+      reread.resolve(pickedOf(BY_NAME))
+      await Promise.resolve()
+    })
+    await land()
+    await openTile(host, 0)
+    await land()
+    expect([reads1, checkedIn(first)]).toEqual([2, 'automatic'])
+  })
+
+  /** The refusal drawn under `tile`'s marks, or null. */
+  const refusalIn = (tile: Element) =>
+    tile.querySelector('.match-marks > [role="alert"]')?.textContent ?? null
+
+  it('sends a choice held behind a volume’s pick, its panel closed, against a read sent once a pick in another has dropped its detail: the choice goes as that read lands, and the panel opened again draws it', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    const pickedThere = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy)
+      .mockReturnValueOnce(picked.promise)
+      .mockReturnValueOnce(pickedThere.promise)
+      .mockResolvedValue({ derive: emptyDerive })
+    listTwo()
+    const host = await admin()
+    const first = await openTile(host, 0)
+    await press(radioOf(first, 1))
+    await press(radioOf(first, 2))
+    const held = checkedIn(first)
+    // Volume 1's read once its pick answers is held past volume 3's pick, and
+    // so is the read after it. A read shows BY_CONTENT picked only once its
+    // pick has been sent, so the panel draws the choice only if it went.
+    const reread = deferred<library.WorkDetail>()
+    const after = deferred<library.WorkDetail>()
+    let reads1 = 0
+    vi.mocked(library.work).mockImplementation((slug) => {
+      if (slug === 'gotoubun-v03') return Promise.resolve(readOf3(true))
+      reads1 += 1
+      if (reads1 === 1) return reread.promise
+      if (reads1 === 2) return after.promise
+      const sent = sentPicks().some(([, digest]) => digest === BY_CONTENT)
+      return Promise.resolve(pickedOf(sent ? BY_CONTENT : BY_NAME))
+    })
+    const third = await openTile(host, 1)
+    await land()
+    await act(async () => {
+      picked.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    await press(radioOf(third, 1))
+    await act(async () => {
+      pickedThere.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    await act(async () => {
+      reread.resolve(pickedOf(BY_NAME))
+      await Promise.resolve()
+    })
+    await land()
+    const sentBefore = sentPicks()
+    const readsBefore = reads1
+    await act(async () => {
+      after.resolve(pickedOf(BY_NAME))
+      await Promise.resolve()
+    })
+    await land()
+    const sentAfter = sentPicks()
+    const alerts = [...host.querySelectorAll('[role="alert"]')].map(
+      (n) => n.textContent,
+    )
+    await openTile(host, 0)
+    await land()
+    expect([
+      held,
+      sentBefore,
+      readsBefore,
+      sentAfter,
+      alerts,
+      reads1,
+      checkedIn(first),
+      refusalIn(first),
+    ]).toEqual([
+      BY_CONTENT,
+      [
+        ['pick', BY_NAME, 'gotoubun-v01', 'raw'],
+        ['pick', BY_NAME, 'gotoubun-v03', 'raw'],
+      ],
+      2,
+      [
+        ['pick', BY_NAME, 'gotoubun-v01', 'raw'],
+        ['pick', BY_NAME, 'gotoubun-v03', 'raw'],
+        ['pick', BY_CONTENT, 'gotoubun-v01', 'raw'],
+      ],
+      [],
+      3,
+      BY_CONTENT,
+      null,
+    ])
+  })
+
+  it('draws a refused pick no more once its panel closes, and says it nowhere else: opened again, the panel shows none', async () => {
+    vi.mocked(copies.pickCopy).mockRejectedValue(
+      new Error(
+        `/api/library/copies/${BY_NAME}/pick: 409 ${JSON.stringify({ error: REFUSED })}`,
+      ),
+    )
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await land()
+    const drawn = refusalIn(tile)
+    await act(async () => {
+      tile.querySelector<HTMLButtonElement>('.panel-open')?.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const closed = tile.querySelector('.tile-panel')
+    await openTile(host)
+    expect([
+      drawn,
+      closed,
+      refusalIn(tile),
+      checkedIn(tile),
+      noticesOf(host),
+    ]).toEqual([REFUSED, null, null, 'automatic', []])
+  })
+
+  /** What a pick refused with `REFUSED` once its panel has closed says at the head of the page. */
+  const PICK_SAID = `The copy shown for Go-Toubun no Hanayome v01 was not changed (${REFUSED}).`
+
+  it('says a refusal that lands while its panel is closed once, at the head of the page: opened again, the panel shows none and the group at the stored state', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await act(async () => {
+      tile.querySelector<HTMLButtonElement>('.panel-open')?.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const closed = tile.querySelector('.tile-panel')
+    const before = noticesOf(host)
+    await act(async () => {
+      picked.reject(
+        new Error(
+          `/api/library/copies/${BY_NAME}/pick: 409 ${JSON.stringify({ error: REFUSED })}`,
+        ),
+      )
+      await Promise.resolve()
+    })
+    await land()
+    const landed = noticesOf(host)
+    await openTile(host)
+    expect([
+      closed,
+      before,
+      landed,
+      refusalIn(tile),
+      checkedIn(tile),
+      noticesOf(host),
+    ]).toEqual([null, [], [PICK_SAID], null, 'automatic', [PICK_SAID]])
+  })
+
+  it('draws a refusal that lands once its panel is opened again, the group at the stored state, as no notice', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await act(async () => {
+      tile.querySelector<HTMLButtonElement>('.panel-open')?.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const closed = tile.querySelector('.tile-panel')
+    await openTile(host)
+    await act(async () => {
+      picked.reject(
+        new Error(
+          `/api/library/copies/${BY_NAME}/pick: 409 ${JSON.stringify({ error: REFUSED })}`,
+        ),
+      )
+      await Promise.resolve()
+    })
+    await land()
+    expect([closed, refusalIn(tile), checkedIn(tile), noticesOf(host)]).toEqual(
+      [null, REFUSED, 'automatic', []],
+    )
+  })
+
+  /** A press on the copies refused with `why`, as `pickCopy` and `unpickCopy` reject. */
+  const refusal = (why = REFUSED) =>
+    new Error(
+      `/api/library/copies/${BY_NAME}/pick: 409 ${JSON.stringify({ error: why })}`,
+    )
+  /** Rejects a press held on `reject` with `err`, and lets what it draws land. */
+  const refuse = async (reject: (err: Error) => void, err = refusal()) => {
+    await act(async () => {
+      reject(err)
+      await Promise.resolve()
+    })
+    await land()
+  }
+  /** Every refusal drawn in a panel, by its words. */
+  const inPanels = (host: HTMLElement) =>
+    [...host.querySelectorAll('.match-marks > [role="alert"]')].map(
+      (n) => n.textContent,
+    )
+
+  /**
+   * The copies' series page as a page slot draws it, in an `Activity` shown
+   * or hidden under a reader, once it has shown the page again `reveals`
+   * times.
+   */
+  const slotAt = (mode: 'visible' | 'hidden', reveals: number) => (
+    <Activity mode={mode}>
+      {seriesAt(
+        { panel: 'button' },
+        who({ admin: true }),
+        '/series/7',
+        reveals,
+      )}
+    </Activity>
+  )
+  const inSlot = async () => {
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(slotAt('visible', 0))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    return host
+  }
+
+  it('takes a notice said before the page was hidden under a reader away once the page is shown again', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    const host = await inSlot()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await closeTile(tile)
+    await refuse(picked.reject)
+    const said = noticesOf(host)
+    rerender(slotAt('hidden', 0))
+    rerender(slotAt('visible', 1))
+    await land()
+    expect([said, noticesOf(host)]).toEqual([[PICK_SAID], []])
+  })
+
+  it.each(['open', 'closed'] as const)(
+    'says a refusal that lands while the page is hidden under a reader, its panel %s, once at the head of the page shown again, and takes it away at the next reveal',
+    async (panel) => {
+      const picked = deferred<copies.PickAnswer>()
+      vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+      const host = await inSlot()
+      const tile = await openTile(host)
+      await press(radioOf(tile, 1))
+      if (panel === 'closed') await closeTile(tile)
+      rerender(slotAt('hidden', 0))
+      await refuse(picked.reject)
+      rerender(slotAt('visible', 1))
+      await land()
+      const shown = noticesOf(host)
+      const drawn = inPanels(host)
+      rerender(slotAt('hidden', 1))
+      rerender(slotAt('visible', 2))
+      await land()
+      expect([shown, drawn, noticesOf(host)]).toEqual([[PICK_SAID], [], []])
+    },
+  )
+
+  /**
+   * The copies' series page under a router that moves it to series 9, whose
+   * one volume is another series', and back; `go` moves it. With `held`, a
+   * move to series 9 waits on it, its render made and not drawn, as a move
+   * whose page suspends waits.
+   */
+  const twoPages = async (held?: Promise<void>) => {
+    vi.mocked(library.oneSeries).mockImplementation(async (id) =>
+      id === 9
+        ? {
+            series: card({ id: 9, title: 'A Different Series' }),
+            works: [
+              work({ id: 4, slug: 'different-v01', title: 'Different v01' }),
+            ],
+          }
+        : {
+            series: card(),
+            works: [work({ editions: [edition(), edition({ key: 'en' })] })],
+          },
+    )
+    let navigate: ReturnType<typeof useNavigate> | undefined
+    function Nav() {
+      navigate = useNavigate()
+      return (
+        <Routes>
+          <Route
+            path="/series/:id"
+            element={
+              <Suspense>
+                <Series />
+                <Holds />
+              </Suspense>
+            }
+          />
+        </Routes>
+      )
+    }
+    function Holds() {
+      const { id } = useParams()
+      if (held !== undefined && id === '9') use(held)
+      return null
+    }
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(
+        <BrowsePrefsContext.Provider
+          value={{ ...browseModule.defaults, panel: 'button' }}
+        >
+          <GateContext.Provider
+            value={{ who: who({ admin: true }), signOut: () => {} }}
+          >
+            <MemoryRouter initialEntries={['/series/7']}>
+              <Nav />
+            </MemoryRouter>
+          </GateContext.Provider>
+        </BrowsePrefsContext.Provider>,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const go = async (to: string) => {
+      await flush(() => navigate?.(to))
+      await land()
+    }
+    return { host, go }
+  }
+
+  it('takes a notice away on a move to another series', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    const { host, go } = await twoPages()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await closeTile(tile)
+    await refuse(picked.reject)
+    const said = noticesOf(host)
+    await go('/series/9')
+    expect([
+      said,
+      host.querySelector('h1')?.textContent,
+      noticesOf(host),
+    ]).toEqual([[PICK_SAID], 'A Different Series', []])
+  })
+
+  it.each(['before', 'after'] as const)(
+    'closes a panel left open on a move to another series, so a refusal that lands %s the move is drawn in no panel there, back on its own series or in its panel opened again',
+    async (when) => {
+      const picked = deferred<copies.PickAnswer>()
+      vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+      const { host, go } = await twoPages()
+      const tile = await openTile(host)
+      await press(radioOf(tile, 1))
+      if (when === 'before') await refuse(picked.reject)
+      const drawn = inPanels(host)
+      await go('/series/9')
+      if (when === 'after') await refuse(picked.reject)
+      const there = [
+        host.querySelector('h1')?.textContent,
+        noticesOf(host),
+        host.querySelectorAll('.tile-panel').length,
+        inPanels(host),
+      ]
+      await go('/series/7')
+      const back = host.querySelectorAll('.volumes > li')[0]
+      expect([
+        drawn,
+        ...there,
+        host.querySelector('h1')?.textContent,
+        noticesOf(host),
+        back.querySelector('.tile-panel') !== null,
+        inPanels(host),
+      ]).toEqual([
+        when === 'before' ? [REFUSED] : [],
+        'A Different Series',
+        when === 'after' ? [PICK_SAID] : [],
+        0,
+        [],
+        'Go-Toubun no Hanayome',
+        [],
+        false,
+        [],
+      ])
+      await openTile(host)
+      expect([inPanels(host), noticesOf(host)]).toEqual([[], []])
+    },
+  )
+
+  it('draws a refusal that lands while a move to another series waits to be drawn in the panel still drawn, as no notice', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    const held = deferred<void>()
+    const { host, go } = await twoPages(held.promise)
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await go('/series/9')
+    const waiting = host.querySelector('h1')?.textContent
+    await refuse(picked.reject)
+    const drawn = [inPanels(host), noticesOf(host)]
+    await act(async () => {
+      held.resolve()
+      await Promise.resolve()
+    })
+    await land()
+    expect([
+      waiting,
+      drawn,
+      host.querySelector('h1')?.textContent,
+      host.querySelectorAll('.tile-panel').length,
+    ]).toEqual([
+      'Go-Toubun no Hanayome',
+      [[REFUSED], []],
+      'A Different Series',
+      0,
+    ])
+  })
+
+  it('says each of two volumes’ refusals that land while their panels are closed, in the order they landed', async () => {
+    const first = deferred<copies.PickAnswer>()
+    const there = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(there.promise)
+    listTwo()
+    vi.mocked(library.work).mockImplementation((slug) =>
+      Promise.resolve(slug === 'gotoubun-v03' ? readOf3(true) : detail()),
+    )
+    const host = await admin()
+    const one = await openTile(host, 0)
+    await press(radioOf(one, 1))
+    await closeTile(one)
+    const three = await openTile(host, 1)
+    await press(radioOf(three, 1))
+    await closeTile(three)
+    await refuse(there.reject)
+    await refuse(first.reject)
+    expect([sentPicks(), noticesOf(host), inPanels(host)]).toEqual([
+      [
+        ['pick', BY_NAME, 'gotoubun-v01', 'raw'],
+        ['pick', BY_NAME, 'gotoubun-v03', 'raw'],
+      ],
+      [
+        `The copy shown for Go-Toubun no Hanayome v03 was not changed (${REFUSED}).`,
+        PICK_SAID,
+      ],
+      [],
+    ])
+  })
+
+  it('says both of one volume’s refusals that land while its panel is closed, in the order they landed', async () => {
+    const LOCKED = 'database is locked'
+    const first = deferred<copies.PickAnswer>()
+    const again = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(again.promise)
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await closeTile(tile)
+    await refuse(first.reject)
+    await openTile(host)
+    await press(radioOf(tile, 2))
+    await closeTile(tile)
+    await refuse(again.reject, refusal(LOCKED))
+    expect([sentPicks(), noticesOf(host), inPanels(host)]).toEqual([
+      [
+        ['pick', BY_NAME, 'gotoubun-v01', 'raw'],
+        ['pick', BY_CONTENT, 'gotoubun-v01', 'raw'],
+      ],
+      [
+        PICK_SAID,
+        `The copy shown for Go-Toubun no Hanayome v01 was not changed (${LOCKED}).`,
+      ],
+      [],
+    ])
+  })
+
+  it('says an Automatic refused once its panel has closed in the words a pick’s are, once at the head of the page', async () => {
+    const unpicked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.unpickCopy).mockReturnValue(unpicked.promise)
+    serveDetail(pickedOf(BY_NAME))
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(automaticOf(tile).radio)
+    await closeTile(tile)
+    const before = noticesOf(host)
+    await refuse(unpicked.reject)
+    expect([sentPicks(), before, noticesOf(host), inPanels(host)]).toEqual([
+      [['unpick', BY_NAME]],
+      [],
+      [PICK_SAID],
+      [],
+    ])
+  })
+
+  it('draws a refused pick no more once the page is shown again from under a reader: opened again, the panel shows none', async () => {
+    vi.mocked(copies.pickCopy).mockRejectedValue(
+      new Error(
+        `/api/library/copies/${BY_NAME}/pick: 409 ${JSON.stringify({ error: REFUSED })}`,
+      ),
+    )
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1))
+    await land()
+    const drawn = refusalIn(tile)
+    rerender(
+      seriesAt({ panel: 'button' }, who({ admin: true }), '/series/7', 1),
+    )
+    await land()
+    const closed = tile.querySelector('.tile-panel')
+    await openTile(host)
+    expect([drawn, closed, refusalIn(tile)]).toEqual([REFUSED, null, null])
+  })
+
+  it('lands focus on the chosen copy’s radio when its edition key holds a double quote and a backslash', async () => {
+    const KEY = 'r"x\\y'
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    serveDetail({
+      ...detail(),
+      editions: [
+        edition({ key: KEY, copies: rawCopies() }),
+        edition({ key: 'en', label: 'English' }),
+      ],
+    })
+    const errors: string[] = []
+    const onError = (e: ErrorEvent) => {
+      errors.push(String(e.error ?? e.message))
+      e.preventDefault()
+    }
+    window.addEventListener('error', onError)
+    onTestFinished(() => window.removeEventListener('error', onError))
+    const host = await admin()
+    const tile = await openTile(host)
+    await press(radioOf(tile, 1, KEY))
+    // Focus dropped to the body as the answer lands, so the landing seeks the radio.
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await act(async () => {
+      picked.resolve({ derive: emptyDerive })
+      await Promise.resolve()
+    })
+    await land()
+    expect({
+      errors,
+      drawn: host.querySelector('.volumes') !== null,
+      sent: sentPicks(),
+      focused: (document.activeElement as HTMLElement | null)?.dataset.choice,
+    }).toEqual({
+      errors: [],
+      drawn: true,
+      sent: [['pick', BY_NAME, 'gotoubun-v01', KEY]],
+      focused: `copies:${KEY}:${BY_NAME}`,
+    })
+  })
+
+  it('leaves focus where the person put it in the panel when a choice’s answer lands', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    const tile = await openTile(await admin())
+    radioOf(tile, 1).focus()
+    await press(radioOf(tile, 1))
+    const title = tile.querySelector<HTMLTextAreaElement>(
+      '.metadata-editor textarea[name="title"]',
+    )
+    if (title === null) throw new Error('no Title field')
+    title.focus()
+    serveDetail(pickedOf(BY_NAME))
+    picked.resolve({ derive: emptyDerive })
+    await land()
+    expect(checkedIn(tile)).toBe(BY_NAME)
+    expect(document.activeElement).toBe(title)
+  })
+
+  /** raw's copies, with its mark, so its Split can be pressed; `without` left out. */
+  const linked = (without?: string): library.WorkDetail => ({
+    ...detail(),
+    editions: [
+      edition({
+        matched: { id: 12, score: 0.97 },
+        copies: rawCopies().filter((c) => c.sha256 !== without),
+      }),
+      edition({ key: 'en', label: 'English' }),
+    ],
+  })
+  /** Raw's Split, asked and confirmed, its answer held by `split`. */
+  const splitOut = async (tile: Element) => {
+    await press(
+      tile.querySelector(
+        '.match-marks li > .mark > button[name="split"]',
+      ) as Element,
+    )
+    await press(
+      tile.querySelector(
+        '.split-confirm button[name="confirm-split"]',
+      ) as Element,
+    )
+  }
+
+  it('holds a choice made while a Split is out, busy, and sends it once the Split’s answer is drawn', async () => {
+    const split = deferred<matches.SplitAnswer>()
+    vi.mocked(matches.splitMatch).mockReturnValue(split.promise)
+    vi.mocked(copies.pickCopy).mockResolvedValue({ derive: emptyDerive })
+    serveDetail(linked())
+    const tile = await openTile(await admin())
+    await splitOut(tile)
+    await press(radioOf(tile, 1))
+    expect(sentPicks()).toEqual([])
+    expect(checkedIn(tile)).toBe(BY_NAME)
+    expect(listOf(tile)?.getAttribute('aria-busy')).toBe('true')
+
+    serveDetail(linked())
+    split.resolve({ split: [12], derive: emptyDerive })
+    await land()
+    expect(sentPicks()).toEqual([['pick', BY_NAME, 'gotoubun-v01', 'raw']])
+  })
+
+  it('drops a choice held behind a Split whose answer no longer offers its copy, and does not send it when a later read offers it again', async () => {
+    const split = deferred<matches.SplitAnswer>()
+    vi.mocked(matches.splitMatch).mockReturnValue(split.promise)
+    vi.mocked(matches.undoSplit).mockResolvedValue({ derive: emptyDerive })
+    serveDetail(linked())
+    const tile = await openTile(await admin())
+    await splitOut(tile)
+    await press(radioOf(tile, 1))
+    expect(checkedIn(tile)).toBe(BY_NAME)
+
+    // The Split's derive takes BY_NAME's copy off the volume.
+    serveDetail({
+      ...linked(BY_NAME),
+      kept_apart: [
+        { id: 12, split: 12, series: 'Other', volume: 1, slug: 'other-v01' },
+      ],
+    })
+    split.resolve({ split: [12], derive: emptyDerive })
+    await land()
+    expect(sentPicks()).toEqual([])
+    expect(checkedIn(tile)).toBe('automatic')
+    expect(listOf(tile)?.getAttribute('aria-busy')).toBe('false')
+
+    // Undo brings it back: the choice made before is not sent.
+    serveDetail(linked())
+    await press(tile.querySelector('button[name="undo-split"]') as Element)
+    await land()
+    expect(vi.mocked(matches.undoSplit)).toHaveBeenCalledTimes(1)
+    expect(sentPicks()).toEqual([])
+    expect(checkedIn(tile)).toBe('automatic')
+  })
+
+  /**
+   * The switch on: the three copies are each an edition, `ja` keeping the
+   * key, `ja-2` the one a pair joined; each names the digest it shows, its
+   * path and its height, and `ja-2` the pair that joined it.
+   */
+  const apart = (keys = ['ja', 'ja-2', 'ja-3'], picked = false) => ({
+    ...detail(),
+    editions: [
+      ...keys.map((key, i) =>
+        edition({
+          key,
+          label: 'Raw',
+          pages: [192, 190, 188][i],
+          matched: key === 'ja-2' ? { id: 5, score: 0.95 } : null,
+          set: {
+            key: 'ja',
+            sha256: [SHOWN, BY_NAME, BY_CONTENT][i],
+            picked: picked && i === 0,
+            path: [
+              '/srv/manga/Raw/Oshinoko v01.cbz',
+              '/srv/manga/Raw/Oshinoko v01b.cbz',
+              '/srv/manga/Raw/Oshinoko v01c.cbz',
+            ][i],
+            height: [1600, 1500, null][i],
+            how: key === 'ja-2' ? ('content' as const) : ('name' as const),
+            pair: key === 'ja-2' ? { id: 5, score: 0.95 } : null,
+          },
+        }),
+      ),
+      edition({ key: 'en', label: 'English' }),
+    ],
+  })
+  /** The set's group, found by its legend. */
+  const setOf = (tile: Element) =>
+    [...tile.querySelectorAll('fieldset.copies')].find(
+      (group) =>
+        group.querySelector(':scope > legend')?.textContent ===
+        'Copies of ja, each an edition of its own',
+    )
+  /** Each row of the set's group: its path, facts, how it was found and its radio. */
+  const setRows = (tile: Element) =>
+    [...(setOf(tile)?.querySelectorAll('li.copy') ?? [])].map((row) => [
+      row.querySelector('.copy-path')?.textContent,
+      row.querySelector('.copy-facts')?.textContent,
+      row.querySelector('.copy-how')?.textContent,
+      stateOf(row),
+    ])
+  const setRadio = (tile: Element, index: number) => {
+    const found = setOf(tile)
+      ?.querySelectorAll('li.copy')
+      [index]?.querySelector<HTMLInputElement>('input[type="radio"]')
+    if (found == null) throw new Error(`no radio on copy edition ${index}`)
+    return found
+  }
+  const setAutomatic = (tile: Element) => {
+    const label = setOf(tile)?.querySelector('.copy-automatic')
+    const radio = label?.querySelector<HTMLInputElement>('input[type="radio"]')
+    if (label == null || radio == null) throw new Error('no Automatic')
+    return { radio, words: label.textContent }
+  }
+  it('draws a set’s copies, each an edition of its own, as one radio group in place of the old list: Automatic first, naming the copy the plain key shows, then each copy edition’s row naming its key', async () => {
+    serveDetail(apart())
+    const tile = await openTile(await admin())
+    expect(setOf(tile)?.tagName).toBe('FIELDSET')
+    expect(setRows(tile)).toEqual([
+      [
+        '/srv/manga/Raw/Oshinoko v01.cbz',
+        'ja · 192 pages · 1600 px',
+        'Found by its name',
+        'free',
+      ],
+      [
+        '/srv/manga/Raw/Oshinoko v01b.cbz',
+        'ja-2 · 190 pages · 1500 px',
+        'Matched by content · 0.95',
+        'free',
+      ],
+      [
+        '/srv/manga/Raw/Oshinoko v01c.cbz',
+        'ja-3 · 188 pages · height unknown',
+        'Found by its name',
+        'free',
+      ],
+    ])
+    expect(
+      [...(setOf(tile)?.querySelectorAll('img.copy-thumb') ?? [])].map(
+        (thumb) => thumb.getAttribute('src'),
+      ),
+    ).toEqual(
+      [SHOWN, BY_NAME, BY_CONTENT].map(
+        (digest) => `/api/library/copies/${digest}/thumb`,
+      ),
+    )
+    expect(setAutomatic(tile).radio.checked).toBe(true)
+    expect(setAutomatic(tile).words).toBe('Automatic (picks Oshinoko v01)')
+    expect(buttonsIn(tile)).toEqual([])
+    expect(tile.querySelector('.copy-editions')).toBeNull()
+    expect(tile.textContent).not.toContain('a copy of ja')
+    expect(tile.querySelectorAll('fieldset.copies')).toHaveLength(1)
+  })
+
+  it('gives a copy edition the plain key at once when its radio is clicked, by picking its own copy’s digest with the work and that edition, then draws the group from the answer, the picked copy checked and focused', async () => {
+    const picked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
+    serveDetail(apart())
+    const tile = await openTile(await admin())
+    const radio = setRadio(tile, 1)
+    radio.focus()
+    await press(radio)
+    expect(sentPicks()).toEqual([['pick', BY_NAME, 'gotoubun-v01', 'ja-2']])
+    expect(setOf(tile)?.getAttribute('aria-busy')).toBe('true')
+    expect(buttonsIn(tile)).toEqual([])
+
+    // The derive gives BY_NAME's copy the plain key, picked, and SHOWN's
+    // `ja-2`; the plain key names SHOWN's as the automatic order's copy.
+    vi.mocked(library.work).mockClear()
+    vi.mocked(library.oneSeries).mockClear()
+    const after = apart()
+    after.editions[0].set = {
+      ...(after.editions[1].set as library.CopySet),
+      picked: true,
+    }
+    after.editions[0].pages = 190
+    after.editions[0].automatic = SHOWN
+    after.editions[1].set = {
+      ...(apart().editions[0].set as library.CopySet),
+    }
+    after.editions[1].pages = 192
+    serveDetail(after)
+    picked.resolve({ derive: emptyDerive })
+    await land()
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([[7, undefined]])
+    expect(vi.mocked(library.work).mock.calls).toEqual([['gotoubun-v01']])
+    expect(setRows(tile).map((row) => [row[0], row[1], row[3]])).toEqual([
+      [
+        '/srv/manga/Raw/Oshinoko v01b.cbz',
+        'ja · 190 pages · 1500 px',
+        'checked',
+      ],
+      ['/srv/manga/Raw/Oshinoko v01.cbz', 'ja-2 · 192 pages · 1600 px', 'free'],
+      [
+        '/srv/manga/Raw/Oshinoko v01c.cbz',
+        'ja-3 · 188 pages · height unknown',
+        'free',
+      ],
+    ])
+    expect(setAutomatic(tile).words).toBe('Automatic (picks Oshinoko v01)')
+    expect(document.activeElement).toBe(setRadio(tile, 0))
+    expect(sentPicks()).toHaveLength(1)
+  })
+
+  it('hands a picked set back to the automatic pick at once when Automatic is chosen, by dropping the pick of the digest its plain key shows', async () => {
+    vi.mocked(copies.unpickCopy).mockResolvedValue({ derive: emptyDerive })
+    serveDetail(apart(['ja', 'ja-2', 'ja-3'], true))
+    const tile = await openTile(await admin())
+    expect(setRows(tile).map((row) => row[3])).toEqual([
+      'checked',
+      'free',
+      'free',
+    ])
+    await press(setAutomatic(tile).radio)
+    await land()
+    expect(sentPicks()).toEqual([['unpick', SHOWN]])
+    expect(buttonsIn(tile)).toEqual([])
+  })
+
+  it.each([
+    [
+      ['ja', 'ja-2', 'ja-3'],
+      'Split ja-2, ja and ja-3',
+      'Split ja-2 off this volume? ja and ja-3 go with it, as copies of the same volume: their files go back to where their names put them, unless they match another book or volume.',
+    ],
+    [
+      ['ja', 'ja-2'],
+      'Split ja-2 and ja',
+      'Split ja-2 off this volume? ja goes with it, as a copy of the same volume: their files go back to where their names put them, unless they match another book or volume.',
+    ],
+  ])(
+    'asks before a Split of a copy edition, naming every edition of its set that goes with it (%j)',
+    async (keys, confirm, words) => {
+      vi.mocked(matches.splitMatch).mockResolvedValue({
+        split: [5],
+        derive: emptyDerive,
+      })
+      serveDetail(apart(keys))
+      const tile = await openTile(await admin())
+      const splits = [
+        ...tile.querySelectorAll<HTMLButtonElement>(
+          '.match-marks button[name="split"]',
+        ),
+      ]
+      expect(splits.map((b) => b.dataset.pair)).toEqual(['5'])
+      await press(splits[0])
+      const question = tile.querySelector('.split-confirm')
+      expect(question?.getAttribute('aria-label')).toBe(
+        `${confirm} off this volume`,
+      )
+      expect(question?.querySelector('p')?.textContent).toBe(words)
+      expect(
+        [...(question?.querySelectorAll('button') ?? [])].map(
+          (b) => b.textContent,
+        ),
+      ).toEqual([confirm, 'Cancel'])
+      await press(
+        question?.querySelector('button[name="confirm-split"]') as Element,
+      )
+      await land()
+      expect(vi.mocked(matches.splitMatch).mock.calls).toEqual([
+        [5, 'gotoubun-v01', 'ja-2'],
+      ])
+    },
+  )
+
+  it('shows a reader no copy edition’s group and no choice, though the volume’s read carried the sets', async () => {
+    serveDetail(apart())
+    const tile = await openTile(
+      await settleWith({ panel: 'button' }, who({ admin: false })),
+    )
+    expect(vi.mocked(library.work).mock.calls).toEqual([['gotoubun-v01']])
+    expect(tile.querySelector('.copies')).toBeNull()
+    expect(tile.querySelector('.tile-panel input[type="radio"]')).toBeNull()
   })
 })
 

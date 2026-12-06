@@ -2243,10 +2243,11 @@ fn volumes_of(conn: &Connection, series_id: i64) -> Result<Vec<f64>, String> {
 /// pages under a key that says `hub`, and the whole reason to compare the
 /// hub is that `content_key` is computed over it.
 fn first_volume(conn: &Connection, series_id: i64) -> Result<Option<FirstVolume>, String> {
+    // A range book starting at 1 is not volume 1, so it sorts after one.
     let work: Option<(i64, String, String)> = conn
         .query_row(
             "SELECT id, slug, hub FROM work WHERE series_id = ?1 \
-             ORDER BY volume IS NULL, volume, id LIMIT 1",
+             ORDER BY volume IS NULL, volume, volume_end IS NOT NULL, id LIMIT 1",
             [series_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

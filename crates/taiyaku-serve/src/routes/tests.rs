@@ -13433,6 +13433,23 @@ mod an_admin_store_fault_sends_no_statement {
         holds_no_statement(&uri, &body);
     }
 
+    /// `get_copy_thumb`'s `NoTile::Store`, as plain text.
+    #[tokio::test]
+    async fn a_copys_thumb() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        rename(&spared.state, "spare", "pages");
+        let uri = format!("/api/library/copies/{}/thumb", spared.spare_sha256);
+        let response = spared.admin_get(&uri).await;
+        let body = String::from_utf8_lossy(response.body()).into_owned();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{body}"
+        );
+        assert_eq!(body, GENERIC);
+        holds_no_statement(&uri, &body);
+    }
+
     /// `config_api::AdminAnswer::Failed`, as JSON.
     #[tokio::test]
     async fn the_libraries() {
@@ -13666,5 +13683,536 @@ mod a_turned_jpeg_page {
         assert_eq!(status, StatusCode::OK, "{old} named the unturned page");
         assert_ne!(headers[header::ETAG], old.as_str());
         assert_eq!(marks_of(&body), drawn_marks(6));
+    }
+}
+
+/// Spec Checks 2 on the reader's own routes, over
+/// [`test_support::router_over_an_edition_with_a_spare`]: every page, thumb,
+/// position and note is the shown copy's, and no answer names the spare.
+mod spares {
+    use super::*;
+    use crate::test_support::{self, DrawnFrom, EditionWithASpare};
+
+    /// An administrator's list of copies draws each copy's first page as the
+    /// thumb tile: the spare's from the spare, the shown copy's from the shown
+    /// copy. A digest no member or spare holds is a 404.
+    #[tokio::test]
+    async fn a_copys_thumb_is_its_own_first_page_to_an_administrator() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        for (digest, from) in [
+            (&spared.spare_sha256, DrawnFrom::Spare),
+            (&spared.shown_sha256, DrawnFrom::Shown),
+        ] {
+            let uri = format!("/api/library/copies/{digest}/thumb");
+            let response = spared.admin_get(&uri).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(response.body())
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "image/jpeg",
+                "{uri}"
+            );
+            assert_eq!(
+                EditionWithASpare::drawn_from(response.body()),
+                Some((from, 0)),
+                "{uri}"
+            );
+        }
+        let unknown = spared
+            .admin_get(&format!("/api/library/copies/{}/thumb", "0".repeat(64)))
+            .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A reader is refused a copy's thumb, the spare's and the shown copy's
+    /// alike: the route names a file by its digest, and a spare reaches no
+    /// reader.
+    #[tokio::test]
+    async fn a_reader_is_refused_a_copys_thumb() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        for digest in [&spared.spare_sha256, &spared.shown_sha256] {
+            let uri = format!("/api/library/copies/{digest}/thumb");
+            let response = spared.get(&uri).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            assert!(
+                !spared.names_the_spare(&String::from_utf8_lossy(response.body())),
+                "{uri}"
+            );
+        }
+    }
+
+    /// `raw`'s members, its spares and why it shows its copy, read from the
+    /// store here alone: the tests below take the copies from the files, so a
+    /// derive that wrote the spare as a member fails each at its own route.
+    #[test]
+    fn the_spare_fixture_has_the_shape_its_tests_name() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let conn = spared.state.library.conn();
+        let file = |path: String| -> String {
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a file name")
+                .to_string()
+        };
+        let members: Vec<(String, String, String, i64, i64)> = conn
+            .prepare(
+                "SELECT e.key, m.path, m.sha256, m.pages,
+                        (SELECT COUNT(*) FROM member_root mr WHERE mr.member_id = m.id)
+                   FROM edition e JOIN member m ON m.edition_id = e.id
+                  ORDER BY e.key, m.ordinal",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok((r.get(0)?, file(r.get(1)?), r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect()
+            })
+            .expect("lists the members");
+        assert_eq!(
+            members,
+            [(
+                "raw".to_string(),
+                "Foo v01b.cbz".to_string(),
+                spared.shown_sha256.clone(),
+                5,
+                2
+            )],
+            "one edition showing v01b, held under both directories"
+        );
+        let spares: Vec<(String, String, String, i64, String, i64, i64)> = conn
+            .prepare(
+                "SELECT e.key, s.path, s.sha256, s.pages, s.how, s.ordinal, r.library_id
+                   FROM spare s JOIN edition e ON e.id = s.edition_id
+                   JOIN library_root r ON r.root_id = s.root_id
+                  ORDER BY r.library_id",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        file(r.get(1)?),
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect()
+            })
+            .expect("lists the spares");
+        let spare = |library_id: i64| {
+            (
+                "raw".to_string(),
+                "Foo v01.cbz".to_string(),
+                spared.spare_sha256.clone(),
+                3,
+                "name".to_string(),
+                0,
+                library_id,
+            )
+        };
+        assert_eq!(
+            spares,
+            [spare(70), spare(80)],
+            "v01 is raw's spare, by name, at a path in each library"
+        );
+        let shown_by: Option<String> = conn
+            .query_row("SELECT shown_by FROM edition", [], |r| r.get(0))
+            .expect("the edition");
+        assert_eq!(shown_by.as_deref(), Some("pages"));
+        let reader: i64 = conn
+            .query_row("SELECT id FROM user WHERE name = 'both'", [], |r| r.get(0))
+            .expect("the reader");
+        let roots: Vec<i64> = conn
+            .prepare("SELECT id FROM root ORDER BY id")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .expect("lists the directories");
+        assert_eq!(
+            taiyaku_library::account::access_for(&conn, reader).expect("reads the access"),
+            Access::Only {
+                roots,
+                libraries: vec![70, 80]
+            },
+            "the reader is granted both libraries and is not an administrator"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_page_and_thumb_is_the_shown_copys() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        for page in 0..EditionWithASpare::SHOWN_PAGES {
+            for route in ["", "/thumb"] {
+                let uri = format!("/api/works/{}/raw/pages/{page}{route}", spared.slug);
+                assert_eq!(
+                    spared.image_at(&uri).await,
+                    Some((DrawnFrom::Shown, page)),
+                    "{uri}"
+                );
+            }
+        }
+        for route in ["", "/thumb"] {
+            let uri = format!(
+                "/api/works/{}/raw/pages/{}{route}",
+                spared.slug,
+                EditionWithASpare::SHOWN_PAGES
+            );
+            assert_eq!(
+                spared.get(&uri).await.status(),
+                StatusCode::NOT_FOUND,
+                "{uri}: past the shown copy's last page"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_work_document_holds_the_shown_copy_alone() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let doc = spared
+            .get_json(&format!("/api/works/{}", spared.slug))
+            .await;
+        spared.assert_names_no_spare(&doc, "the work document");
+        let editions: Vec<&String> = doc["editions"]
+            .as_object()
+            .expect("an editions object")
+            .keys()
+            .collect();
+        assert_eq!(editions, ["raw"], "{doc}");
+        let members: Vec<(&str, &str, u64)> = doc["editions"]["raw"]["members"]
+            .as_array()
+            .expect("raw's members")
+            .iter()
+            .map(|member| {
+                let path = member["path"].as_str().expect("a path");
+                (
+                    path.rsplit('/').next().expect("a file name"),
+                    member["sha256"].as_str().expect("a digest"),
+                    member["pages"].as_u64().expect("pages"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [("Foo v01b.cbz", spared.shown_sha256.as_str(), 5)],
+            "{doc}"
+        );
+    }
+
+    /// The listing's one entry, and its cover followed.
+    #[tokio::test]
+    async fn the_work_list_holds_one_work_of_one_edition() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let list = spared.get_json("/api/works").await;
+        spared.assert_names_no_spare(&list, "/api/works");
+        let works: Vec<(&str, Vec<&str>)> = list
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|work| {
+                (
+                    work["slug"].as_str().expect("a slug"),
+                    work["editions"]
+                        .as_array()
+                        .expect("editions")
+                        .iter()
+                        .map(|key| key.as_str().expect("a key"))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(works, [(spared.slug.as_str(), vec!["raw"])], "{list}");
+        let cover = list[0]["cover"].as_str().expect("a cover address");
+        assert_eq!(
+            spared.image_at(cover).await,
+            Some((DrawnFrom::Shown, 0)),
+            "{cover}"
+        );
+    }
+
+    /// The anchor each position or note is sent with, as
+    /// `(edition, slot, digest, nth, page)`.
+    fn anchors(items: &serde_json::Value) -> Vec<(String, u64, String, u64, u64)> {
+        items
+            .as_array()
+            .unwrap_or_else(|| panic!("a list, not {items}"))
+            .iter()
+            .map(|item| {
+                let at = &item["at"];
+                (
+                    item["edition"].as_str().expect("an edition").to_string(),
+                    item["slot"].as_u64().expect("a slot"),
+                    at["sha256"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("an anchor: {item}"))
+                        .to_string(),
+                    at["nth"].as_u64().expect("an nth"),
+                    at["page"].as_u64().expect("a page"),
+                )
+            })
+            .collect()
+    }
+
+    /// Slot 1 is the shown copy's page 1, and the position saved there is
+    /// sent anchored on it.
+    #[tokio::test]
+    async fn a_position_is_anchored_on_the_shown_copy() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let uri = format!("/api/works/{}/progress", spared.slug);
+        let put = spared
+            .send(
+                Request::put(&uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"edition":"raw","slot":1}"#))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            put.status(),
+            StatusCode::NO_CONTENT,
+            "{}",
+            String::from_utf8_lossy(put.body())
+        );
+        let progress = spared.get_json(&uri).await;
+        spared.assert_names_no_spare(&progress, "the progress answer");
+        assert_eq!(
+            anchors(&progress["positions"]),
+            [("raw".to_string(), 1, spared.shown_sha256.clone(), 0, 1)],
+            "{progress}"
+        );
+    }
+
+    /// As [`a_position_is_anchored_on_the_shown_copy`], for a note.
+    #[tokio::test]
+    async fn a_note_is_anchored_on_the_shown_copy() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let uri = format!("/api/works/{}/notes", spared.slug);
+        let empty = spared.get(&uri).await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        let tag = empty.headers()[header::ETAG]
+            .to_str()
+            .expect("a tag")
+            .to_string();
+        let note = format!(
+            r#"{{"work":"{}","notes":[{{"id":"01J8","edition":"raw","slot":1,"body":"kept",
+                   "created":"2026-08-05T10:00:00Z","updated":"2026-08-05T10:00:00Z"}}]}}"#,
+            spared.slug
+        );
+        let put = spared
+            .send(
+                Request::put(&uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::IF_MATCH, tag)
+                    .body(Body::from(note))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            put.status(),
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(put.body())
+        );
+        let notes = spared.get_json(&uri).await;
+        spared.assert_names_no_spare(&notes, "the notes answer");
+        assert_eq!(
+            anchors(&notes["notes"]),
+            [("raw".to_string(), 1, spared.shown_sha256.clone(), 0, 1)],
+            "{notes}"
+        );
+    }
+
+    /// The fixture's reader, by the name it is added under.
+    fn the_reader(spared: &EditionWithASpare) -> i64 {
+        spared
+            .state
+            .library
+            .conn()
+            .query_row("SELECT id FROM user WHERE name = 'both'", [], |r| r.get(0))
+            .expect("the reader")
+    }
+
+    /// The four anchor columns of the reader's row in `table`.
+    fn stored_anchor(
+        spared: &EditionWithASpare,
+        table: &str,
+    ) -> (Option<String>, Option<i64>, Option<i64>, Option<String>) {
+        let reader = the_reader(spared);
+        spared
+            .state
+            .library
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT at_sha256, at_nth, at_page, at_half FROM {table} WHERE user_id = ?1"
+                ),
+                [reader],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect(table)
+    }
+
+    /// Copies spec §1 and §6: a place written on the spare's page 2 while that
+    /// copy showed, stored at slot 0, opens the shown copy's page 2 and is sent
+    /// slot 2 with no page, so no field names the spare; its row still does.
+    #[tokio::test]
+    async fn a_position_on_the_spare_is_sent_no_field_naming_it() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let reader = the_reader(&spared);
+        spared
+            .state
+            .library
+            .conn()
+            .execute(
+                "INSERT INTO progress
+                   (user_id, work_id, edition, slot, updated, at_sha256, at_nth, at_page)
+                 SELECT ?1, id, 'raw', 0, '2026-11-22 00:00:00', ?2, 0, 2 FROM work",
+                rusqlite::params![reader, spared.spare_sha256],
+            )
+            .expect("a place on the spare's page 2");
+        let on_the_spare = (Some(spared.spare_sha256.clone()), Some(0), Some(2), None);
+
+        let progress = spared
+            .get_json(&format!("/api/works/{}/progress", spared.slug))
+            .await;
+
+        spared.assert_names_no_spare(&progress, "the progress answer");
+        assert_eq!(
+            progress["positions"],
+            serde_json::json!([{
+                "edition": "raw",
+                "slot": 2,
+                "updated": "2026-11-22 00:00:00",
+            }]),
+            "the shown copy's page 2, and no page named"
+        );
+        assert_eq!(
+            stored_anchor(&spared, "progress"),
+            on_the_spare,
+            "the row still names the spare's page"
+        );
+    }
+
+    /// A digest that is a spare's and a member's alike, as a byte copy of the
+    /// shown file is, names a page the reader is sent: a place on the shown
+    /// copy's page 1 is sent anchored there.
+    #[tokio::test]
+    async fn a_position_on_a_member_whose_bytes_are_also_a_spare_is_sent_its_page() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        spared
+            .state
+            .library
+            .conn()
+            .execute(
+                "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal)
+                 SELECT id, ?1, '/elsewhere/Foo v01b.cbz', 5, 'bytes', 1 FROM edition",
+                [&spared.shown_sha256],
+            )
+            .expect("a byte copy of the shown file, held as a spare");
+        let uri = format!("/api/works/{}/progress", spared.slug);
+        let put = spared
+            .send(
+                Request::put(&uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"edition":"raw","slot":1}"#))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
+
+        let progress = spared.get_json(&uri).await;
+
+        assert_eq!(
+            anchors(&progress["positions"]),
+            [("raw".to_string(), 1, spared.shown_sha256.clone(), 0, 1)],
+            "{progress}"
+        );
+    }
+
+    /// Copies spec §1 and §6: a note on the spare's page 2 is stale, and is
+    /// sent at its slot with no field naming the spare. Saved back with new
+    /// words and no page, it keeps its row's anchor (spec §6 decision 8) and
+    /// is sent as before.
+    #[tokio::test]
+    async fn a_stale_note_on_the_spares_page_is_sent_no_field_naming_it() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let uri = format!("/api/works/{}/notes", spared.slug);
+        let empty = spared.get(&uri).await;
+        let tag = empty.headers()[header::ETAG]
+            .to_str()
+            .expect("a tag")
+            .to_string();
+        let note = format!(
+            r#"{{"work":"{}","notes":[{{"id":"01J8","edition":"raw","slot":1,"body":"kept",
+                   "created":"2026-08-05T10:00:00Z","updated":"2026-08-05T10:00:00Z"}}]}}"#,
+            spared.slug
+        );
+        let put = |tag: String, body: String| {
+            Request::put(&uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, tag)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        assert_eq!(spared.send(put(tag, note)).await.status(), StatusCode::OK);
+        spared
+            .state
+            .library
+            .conn()
+            .execute(
+                "UPDATE note SET at_sha256 = ?1, at_nth = 0, at_page = 2, at_half = NULL",
+                [&spared.spare_sha256],
+            )
+            .expect("anchors the note on the spare's page 2");
+        let on_the_spare = (Some(spared.spare_sha256.clone()), Some(0), Some(2), None);
+
+        let read = spared.get(&uri).await;
+        let tag = read.headers()[header::ETAG]
+            .to_str()
+            .expect("a tag")
+            .to_string();
+        let mut notes: serde_json::Value = serde_json::from_slice(read.body()).expect("the notes");
+        spared.assert_names_no_spare(&notes, "the notes answer");
+        let sent = |notes: &serde_json::Value| {
+            let note = &notes["notes"][0];
+            (
+                note["slot"].clone(),
+                note["stale"].clone(),
+                note.get("at").cloned(),
+            )
+        };
+        assert_eq!(
+            sent(&notes),
+            (serde_json::json!(1), serde_json::json!(true), None),
+            "stale at its slot, and no page named: {notes}"
+        );
+
+        notes["notes"][0]["body"] = "new words".into();
+        let saved = spared.send(put(tag, notes.to_string())).await;
+        assert_eq!(
+            saved.status(),
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(saved.body())
+        );
+        assert_eq!(
+            stored_anchor(&spared, "note"),
+            on_the_spare,
+            "the edited note's row still names the spare's page"
+        );
+        let again = spared.get_json(&uri).await;
+        spared.assert_names_no_spare(&again, "the notes answer after the edit");
+        assert_eq!(
+            (sent(&again), again["notes"][0]["body"].clone()),
+            (
+                (serde_json::json!(1), serde_json::json!(true), None),
+                serde_json::json!("new words")
+            ),
+            "{again}"
+        );
     }
 }

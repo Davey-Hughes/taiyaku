@@ -834,8 +834,8 @@ fn scan_summary(report: &taiyaku_library::scan::ScanReport) -> String {
 /// **A refused format prints as its count and its token** (`12 rar`), the
 /// schema's own vocabulary, for the reason `taiyaku_read::Format::token`
 /// gives: a friendlier spelling would be a second name for a value the
-/// database already names. **The two causes that are single faulty files
-/// print their paths**, joined on `; ` like every other list on the line,
+/// database already names. **The causes that are single faulty files print
+/// their paths**, joined on `; ` like every other list on the line,
 /// because a count alone leaves a person querying the database for the file.
 /// A container holding no page images is a layout rather than a fault, so it
 /// is only counted.
@@ -857,9 +857,16 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
     }
     if !unreadable.vanished.is_empty() {
         causes.push(format!(
-            "{} gone before they could be hashed: {}",
+            "{} gone before they could be hashed or measured: {}",
             unreadable.vanished.len(),
             unreadable.vanished.join("; ")
+        ));
+    }
+    if !unreadable.unmeasured.is_empty() {
+        causes.push(format!(
+            "{} whose page height could not be measured: {}",
+            unreadable.unmeasured.len(),
+            unreadable.unmeasured.join("; ")
         ));
     }
     if unreadable.no_pages > 0 {
@@ -870,16 +877,16 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 
 /// What one `derive` + `raise` pass over the whole library produced.
 ///
-/// `series`/`works`/`editions`/`members` print unconditionally — a library
-/// that genuinely derived nothing is exactly as informative a zero as any
-/// other. `unattached_chapter_dirs` and `unreadable` print only when
-/// non-zero (`unreadable` with its causes — see [`unreadable_causes`]), and
-/// so do `suppressed`, `rekeyed`, `kept_editions`, `merged`,
-/// `unrecognised_kinds`, `emptied_works` and `moved_editions` (with what their
-/// folds and moves wrote, what stopped existing, what they dropped as a copy
-/// the target held identically, and what they discarded), `unfolded_works`
-/// and `unmoved_editions`, `unreadable_hand`, `marked_missing`, `found_again`,
-/// `series_holding_no_work`, `repaired_documents`, `unwritable_documents`,
+/// `series`/`works`/`editions`/`members` print unconditionally — a library that genuinely
+/// derived nothing is exactly as informative a zero as any other.
+/// `unattached_chapter_dirs` and `unreadable` print only when non-zero (`unreadable` with
+/// its causes — see [`unreadable_causes`]), and so do `suppressed`, `rekeyed`,
+/// `kept_editions`, `merged`, `spares`, `retired_editions`, `unretired_editions`,
+/// `dropped_page_flags`, `dropped_alignments`, `unrecognised_kinds`, `emptied_works` and
+/// `moved_editions` (with what their folds and moves wrote, what stopped existing, what
+/// they dropped as a copy the target held identically, and what they discarded),
+/// `unfolded_works` and `unmoved_editions`, `unreadable_hand`, `marked_missing`,
+/// `found_again`, `series_holding_no_work`, `repaired_documents`, `unwritable_documents`,
 /// `orphan_documents`, `declined_documents` and `stale_documents`:
 /// [`taiyaku_library::derive::DeriveReport`]'s own doc comment is explicit
 /// that each exists because a silent drop, a silent re-key, a silently
@@ -950,6 +957,37 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
     }
     if report.merged > 0 {
         let _ = write!(line, ", {} merged", report.merged);
+    }
+    if report.spares > 0 {
+        let _ = write!(line, ", {} spare copies", report.spares);
+    }
+    if report.retired_editions > 0 {
+        let _ = write!(
+            line,
+            ", {} editions retired (each file a spare, shown elsewhere or gone)",
+            report.retired_editions
+        );
+    }
+    if report.unretired_editions > 0 {
+        let _ = write!(
+            line,
+            ", {} editions left standing though they hold a spare",
+            report.unretired_editions
+        );
+    }
+    if report.dropped_page_flags > 0 {
+        let _ = write!(
+            line,
+            ", {} page flags dropped with the copy they marked",
+            report.dropped_page_flags
+        );
+    }
+    if report.dropped_alignments > 0 {
+        let _ = write!(
+            line,
+            ", {} alignments dropped where no pair matches the copies shown",
+            report.dropped_alignments
+        );
     }
     if report.unrecognised_kinds > 0 {
         let _ = write!(

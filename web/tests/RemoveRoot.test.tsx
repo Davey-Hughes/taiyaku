@@ -52,6 +52,7 @@ const derived = (over: Partial<config.Derived> = {}): config.Derived => ({
     by_format: {},
     uncounted: [],
     vanished: [],
+    unmeasured: [],
     no_pages: 0,
   },
   suppressed: 0,
@@ -86,6 +87,13 @@ const derived = (over: Partial<config.Derived> = {}): config.Derived => ({
   unwritten_alignments: 0,
   moved_editions: 0,
   unmoved_editions: 0,
+  spares: 0,
+  copy_editions: 0,
+  ranged: 0,
+  retired_editions: 0,
+  unretired_editions: 0,
+  dropped_page_flags: 0,
+  dropped_alignments: 0,
   ...over,
 })
 
@@ -204,10 +212,10 @@ describe('RemoveRoot', () => {
     expect(host.querySelector('.pages-gone')).toBeNull()
   })
 
-  it('says a removal takes only what no other directory holds, changes no archive, and says where a staying work’s documents go (O256)', async () => {
+  it('says a removal takes what no other directory holds, works out again the copies and matches by content of what stays, changes no archive, and says where a staying work’s documents go (O256)', async () => {
     const host = await settle()
     expect(host.querySelector('.irreversible')?.textContent).toBe(
-      'Nothing here can be undone from this screen. What goes is everything derived from files no other directory holds, and everything anybody recorded against a work that goes. No archive on disk is changed. A work that stays takes its documents under .taiyaku/ to the directory that now holds its files, if that directory keeps documents; the report after the removal lists any left behind as orphaned documents.',
+      'Nothing here can be undone from this screen. What goes is everything derived from files no other directory holds, and everything anybody recorded against a work that goes. What stays has its copies and matches by content worked out again, which can retire an edition or drop what was set on one. No archive on disk is changed. A work that stays takes its documents under .taiyaku/ to the directory that now holds its files, if that directory keeps documents; the report after the removal lists any left behind as orphaned documents.',
     )
   })
 

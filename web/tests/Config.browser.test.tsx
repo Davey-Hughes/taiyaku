@@ -51,6 +51,7 @@ import {
   fingerArea,
   near,
   overlapOf,
+  pointerRulesAs,
   pressArea,
 } from './support/pointer'
 import { ringOf } from './support/ring'
@@ -240,6 +241,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
     by_format: {},
     uncounted: [],
     vanished: [],
+    unmeasured: [],
     no_pages: 0,
   },
   suppressed: 0,
@@ -274,6 +276,13 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   unwritten_alignments: 0,
   moved_editions: 0,
   unmoved_editions: 0,
+  spares: 0,
+  copy_editions: 0,
+  ranged: 0,
+  retired_editions: 0,
+  unretired_editions: 0,
+  dropped_page_flags: 0,
+  dropped_alignments: 0,
   ...over,
 })
 
@@ -325,6 +334,102 @@ function routed(entry: string) {
       </GateContext>
     </MemoryRouter>
   )
+}
+
+/** The colour `--surface` resolves to where `within` is, read off a probe. */
+function surfaceIn(within: Element): string {
+  const probe = document.createElement('div')
+  probe.style.background = 'var(--surface)'
+  within.append(probe)
+  const colour = getComputedStyle(probe).backgroundColor
+  probe.remove()
+  return colour
+}
+
+/** What a row's background reads with nothing drawn behind it. */
+const UNTINTED = 'rgba(0, 0, 0, 0)'
+
+/**
+ * How far past each side of `el`'s box its shadow draws, and in what
+ * colour, or `'none'`: the spread, less or plus the offset. Read for one
+ * solid shadow, the only kind a lit row draws; any other fails the case
+ * rather than being misread.
+ */
+function reachOf(el: Element | null) {
+  const shadow = getComputedStyle(el as Element).boxShadow
+  if (shadow === 'none') return shadow
+  const solid =
+    /^(rgba?\([^)]*\)) (-?[\d.]+)px (-?[\d.]+)px 0px (-?[\d.]+)px$/.exec(shadow)
+  expect(solid, shadow).not.toBeNull()
+  const [x, y, spread] = (solid as RegExpExecArray).slice(2).map(Number)
+  return {
+    colour: (solid as RegExpExecArray)[1],
+    top: spread - y,
+    right: spread + x,
+    bottom: spread + y,
+    left: spread - x,
+  }
+}
+
+/**
+ * `row`, lit, draws its tint a quarter rem past its box on every side, in
+ * the surface `report` takes; no box around it clips the tint, and no text
+ * of `report`'s outside the row is under it. A line's box is its font's
+ * ascent and descent, so a tint reaching into a neighbour's line fails this
+ * even where it misses the neighbour's ink.
+ */
+function expectLitPastItsBox(row: Element, report: Element, field: string) {
+  const reach =
+    Number.parseFloat(getComputedStyle(document.documentElement).fontSize) / 4
+  expect(reachOf(row), field).toEqual({
+    colour: surfaceIn(report),
+    top: reach,
+    right: reach,
+    bottom: reach,
+    left: reach,
+  })
+  const box = row.getBoundingClientRect()
+  const lit = {
+    left: box.left - reach,
+    right: box.right + reach,
+    top: box.top - reach,
+    bottom: box.bottom + reach,
+  }
+  for (let el = row.parentElement; el !== null; el = el.parentElement) {
+    const { overflowX, overflowY } = getComputedStyle(el)
+    if (overflowX === 'visible' && overflowY === 'visible') continue
+    const clip = el.getBoundingClientRect()
+    const left = clip.left + el.clientLeft
+    const top = clip.top + el.clientTop
+    expect(
+      [
+        lit.left >= left - 0.5,
+        lit.right <= left + el.clientWidth + 0.5,
+        lit.top >= top - 0.5,
+        lit.bottom <= top + el.clientHeight + 0.5,
+      ],
+      `${field} clipped by ${el.className || el.tagName}`,
+    ).toEqual([true, true, true, true])
+  }
+  const covered: string[] = []
+  const walker = document.createTreeWalker(report, NodeFilter.SHOW_TEXT)
+  const range = document.createRange()
+  for (let text = walker.nextNode(); text !== null; text = walker.nextNode()) {
+    const holder = text.parentElement as Element
+    if (row.contains(text) || getComputedStyle(holder).visibility !== 'visible')
+      continue
+    range.selectNodeContents(text)
+    for (const line of range.getClientRects()) {
+      if (
+        line.right > lit.left + 0.5 &&
+        line.left < lit.right - 0.5 &&
+        line.bottom > lit.top + 0.5 &&
+        line.top < lit.bottom - 0.5
+      )
+        covered.push(`${text.textContent} ${JSON.stringify(line)}`)
+    }
+  }
+  expect(covered, field).toEqual([])
 }
 
 /** Let what a page reads on mount, and what that read draws, land. */
@@ -2735,19 +2840,42 @@ describe('the Configuration screens at 390px', () => {
     )
   }
 
-  it("keeps the scan report's list of causes inside its row", async () => {
-    // **This is what holds `.scan-report > section > dl`** (O177). As
-    // `.scan-report dl`, that rule would reach `UnreadableCauses`'s own nested
-    // `<dl>` and make it a grid of one 16rem column whatever it holds, which
-    // is wider than the row a 360px window leaves it. A wider window has room
-    // for the column, so this case is at 360.
-    //
-    // **The assertion is on the list itself**: a list that ends in `main`'s
-    // padding scrolls nothing.
+  /**
+   * The same report in a box `width` px wide: the pages that draw a report
+   * today give it less than two of its columns, and a box this wide is what
+   * shows how two lie.
+   */
+  async function reportInABox(
+    width: number,
+    unreadable: Unreadable,
+    scan: Partial<Walk> = {},
+  ) {
+    return await settled(
+      inShell(
+        <div className="config">
+          <div style={{ inlineSize: `${width}px` }}>
+            <ScanReport
+              outcome={finished({
+                scan: walk(scan),
+                derive: derived({ unreadable }),
+              })}
+              level={4}
+            />
+          </div>
+        </div>,
+      ),
+    )
+  }
+
+  it("keeps the scan report's causes inside their column and the page at a phone's width", async () => {
+    // **What it holds is that no row, the causes' least of all, ends past
+    // its list or the page** (O177), now that each cause is a row of the
+    // report's own list a step in under Unreadable. 360 is a phone's width,
+    // at which every column is one and the longest labels take two lines.
     //
     // **No cause in this fixture names a path, on purpose**: a path is the
-    // other thing that can push this list past its row (O178, held by the
-    // cases below), and here the rule is the only thing that can.
+    // other thing that can push a row past its list (O178, held by the
+    // cases below), and here the rows' own layout is the only thing that can.
     await page.viewport(360, 844)
     const host = await reportOnADirPage({
       total: 26,
@@ -2755,18 +2883,150 @@ describe('the Configuration screens at 390px', () => {
       by_format: { '7z': 3, rar: 12 },
       uncounted: [],
       vanished: [],
+      unmeasured: [],
       no_pages: 11,
     })
     await document.fonts.ready
-    const row = host.querySelector('.unreadable-causes') as HTMLElement
-    const causes = host.querySelector(
-      '.unreadable-causes > dd > dl',
-    ) as HTMLElement
-    expect(row).not.toBeNull()
-    expect(causes).not.toBeNull()
-    expect(causes.getBoundingClientRect().right).toBeLessThanOrEqual(
-      row.getBoundingClientRect().right + 0.5,
+    const list = host.querySelector('.derived > dl') as HTMLElement
+    const edge = list.getBoundingClientRect().right + 0.5
+    const past = [
+      ...list.querySelectorAll<HTMLElement>(':scope > [data-field]'),
+    ]
+      .filter((row) =>
+        [row, ...row.querySelectorAll(':scope > *')].some(
+          (el) => el.getBoundingClientRect().right > edge,
+        ),
+      )
+      .map((row) => row.dataset.field)
+    expect(past).toEqual([])
+    expect(
+      [...list.querySelectorAll('.cause')].map((row) =>
+        row.getAttribute('data-field'),
+      ),
+    ).toHaveLength(5)
+    expect(pastItsPage(host)).toEqual([])
+  })
+
+  /**
+   * Each row of the report's `list` by its column's left edge: the right
+   * edge of its number, and its label's height.
+   */
+  function columnsOfReport(list: HTMLElement) {
+    const columns = new Map<
+      number,
+      { field: string; right: number; label: number }[]
+    >()
+    for (const row of list.querySelectorAll<HTMLElement>(
+      ':scope > [data-field]',
+    )) {
+      if (row.dataset.field === 'root') continue
+      const left = Math.round(row.getBoundingClientRect().left)
+      const number = row.querySelector(':scope > dd') as HTMLElement
+      const label = row.querySelector(':scope > dt') as HTMLElement
+      columns.set(left, [
+        ...(columns.get(left) ?? []),
+        {
+          field: row.dataset.field ?? '',
+          right: number.getBoundingClientRect().right,
+          label: label.getBoundingClientRect().height,
+        },
+      ])
+    }
+    return [...columns.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([, rows]) => rows)
+  }
+
+  it('lines the numbers up at the right of each column, every label on one line, where two columns fit', async () => {
+    // **The owner's layout**: each row is its label, then its number at the
+    // right of its column in tabular figures, so the numbers line up down
+    // each column; and a column is as wide as the longest label with its
+    // number, so no label wraps where two such columns fit.
+    await page.viewport(1600, 900)
+    const host = await reportInABox(1000, {
+      total: 26,
+      refused_format: 15,
+      by_format: { '7z': 3, rar: 12 },
+      uncounted: [],
+      vanished: [],
+      unmeasured: [],
+      no_pages: 11,
+    })
+    await document.fonts.ready
+    const oneLine = (
+      host.querySelector('[data-field="series"] > dt') as HTMLElement
+    ).getBoundingClientRect().height
+    const report = host.querySelector('.scan-report') as HTMLElement
+    const column = report.style.getPropertyValue('--report-column')
+    for (const list of host.querySelectorAll<HTMLElement>(
+      '.scan-report > section > dl',
+    )) {
+      const columns = columnsOfReport(list)
+      // What makes this about anything: two columns, each of several rows.
+      expect(
+        columns.map((rows) => rows.length >= 3),
+        `columns of ${column} in a list ${list.getBoundingClientRect().width}px wide`,
+      ).toEqual([true, true])
+      for (const rows of columns) {
+        const rights = rows.map((row) => row.right)
+        expect(
+          Math.max(...rights) - Math.min(...rights),
+          rows.map((row) => `${row.field} ${row.right}`).join(', '),
+        ).toBeLessThanOrEqual(0.5)
+        expect(
+          rows
+            .filter((row) => row.label > oneLine + 0.5)
+            .map((row) => row.field),
+        ).toEqual([])
+      }
+    }
+    expect(
+      getComputedStyle(
+        host.querySelector('[data-field="series"] > dd') as Element,
+      ).fontVariantNumeric,
+    ).toBe('tabular-nums')
+  })
+
+  it('draws each cause a small step in under Unreadable, its number in the column every other number is in', async () => {
+    await page.viewport(390, 844)
+    const host = await reportOnADirPage({
+      total: 26,
+      refused_format: 15,
+      by_format: { '7z': 3, rar: 12 },
+      uncounted: [LONG_PATH],
+      vanished: [],
+      unmeasured: [],
+      no_pages: 11,
+    })
+    await document.fonts.ready
+    const unreadable = rowOf(host, 'unreadable')
+    const suppressed = rowOf(host, 'suppressed')
+    // What makes this about anything: one column, Unreadable's and the next
+    // count's numbers in it.
+    expect(suppressed.label.left).toBe(unreadable.label.left)
+    const rem = Number.parseFloat(
+      getComputedStyle(document.documentElement).fontSize,
     )
+    for (const field of [
+      'unreadable.by_format',
+      'unreadable.uncounted',
+      'unreadable.vanished',
+      'unreadable.unmeasured',
+      'unreadable.no_pages',
+    ]) {
+      const cause = rowOf(host, field)
+      const step = cause.label.left - unreadable.label.left
+      expect(step, field).toBeGreaterThan(0)
+      expect(step, field).toBeLessThan(2 * rem)
+      expect(
+        Math.abs(cause.value.right - unreadable.value.right),
+        field,
+      ).toBeLessThanOrEqual(0.5)
+      expect(
+        Math.abs(cause.value.right - suppressed.value.right),
+        field,
+      ).toBeLessThanOrEqual(0.5)
+    }
   })
 
   it('does not scroll sideways with a populated scan report', async () => {
@@ -2780,11 +3040,16 @@ describe('the Configuration screens at 390px', () => {
     // entry was skipped, cause by cause".
     await page.viewport(320, 844)
     const host = await reportOnADirPage({
-      total: 29,
+      total: 32,
       refused_format: 15,
       by_format: { '7z': 3, rar: 12 },
       uncounted: ['/srv/manga/Bisque Doll/Bisque Doll.cbz'],
       vanished: ['/srv/manga/Gone - v01', '/srv/manga/Gone - v02'],
+      unmeasured: [
+        '/srv/manga/Shut - v01.cbz',
+        '/srv/manga/Shut - v02.cbz',
+        '/srv/manga/Shut - v03.cbz',
+      ],
       no_pages: 11,
     })
     await document.fonts.ready
@@ -2845,17 +3110,19 @@ describe('the Configuration screens at 390px', () => {
       .map((el) => `${el.tagName.toLowerCase()}.${el.className}`)
   }
 
-  /** A row's label and its value, as boxes. */
+  /** A row's own box, its label's, its number's and its list's, as boxes. */
   function rowOf(host: HTMLElement, field: string) {
     const row = host.querySelector(`[data-field="${field}"]`) as HTMLElement
     expect(row, field).not.toBeNull()
     return {
+      row: row.getBoundingClientRect(),
       label: (
         row.querySelector(':scope > dt') as HTMLElement
       ).getBoundingClientRect(),
       value: (
         row.querySelector(':scope > dd') as HTMLElement
       ).getBoundingClientRect(),
+      list: row.querySelector(':scope > dd + dd')?.getBoundingClientRect(),
     }
   }
 
@@ -2883,6 +3150,7 @@ describe('the Configuration screens at 390px', () => {
         by_format: { rar: 12 },
         uncounted: [LONG_PATH],
         vanished: [UNBROKEN_PATH],
+        unmeasured: [],
         no_pages: 0,
       },
       // A walk row as well as the causes: the causes sit in `DeriveSection`,
@@ -2895,7 +3163,9 @@ describe('the Configuration screens at 390px', () => {
     expect(pastItsPage(host)).toEqual([])
 
     // The control that the fallback took: a label is wider in it.
-    const label = host.querySelector('.unreadable-causes > dt') as HTMLElement
+    const label = host.querySelector(
+      '[data-field="unreadable"] > dt',
+    ) as HTMLElement
     const inTheFaces = label.getBoundingClientRect().width
     withFallbackFonts()
     expect(label.getBoundingClientRect().width).toBeGreaterThan(inTheFaces)
@@ -2903,9 +3173,148 @@ describe('the Configuration screens at 390px', () => {
     expect(pastItsPage(host)).toEqual([])
   })
 
-  it('drops a list under its label when it does not fit beside it, and only then', async () => {
-    // At 375 the causes' column is narrow enough to take one label onto two
-    // lines, which the last check below needs.
+  it('tints the row under a real pointer from its label to its number and a quarter rem past its box, moving nothing, and no row beside it: a count, a cause and a row of paths with its list', async () => {
+    await page.viewport(390, 844)
+    const host = await reportOnADirPage({
+      total: 13,
+      refused_format: 12,
+      by_format: { rar: 12 },
+      uncounted: [LONG_PATH],
+      vanished: [],
+      unmeasured: [],
+      no_pages: 1,
+    })
+    await document.fonts.ready
+    const report = host.querySelector('.scan-report') as HTMLElement
+    const surface = surfaceIn(report)
+    expect(surface).not.toBe(UNTINTED)
+    const background = (el: Element | null) =>
+      getComputedStyle(el as Element).backgroundColor
+    const pointAt = (el: Element | null) =>
+      act(async () => {
+        await userEvent.hover(el as Element)
+      })
+    // Drawn as a mouse, as every case on this query draws a device: left
+    // alone, the rule would draw as this Chromium's own pointer does.
+    const asIs = pointerRulesAs('mouse')
+    onTestFinished(asIs)
+    const rows = [...report.querySelectorAll('[data-field]')]
+    // Each row's box from the report's corner: hovering a row scrolls it
+    // into view, which moves every box on the page together.
+    const boxes = () => {
+      const at = report.getBoundingClientRect()
+      return rows.map((row) => {
+        const { left, top, width, height } = row.getBoundingClientRect()
+        return [left - at.left, top - at.top, width, height]
+      })
+    }
+    await pointAt(host.querySelector('.report-heading'))
+    const unlit = boxes()
+    // Unreadable is its list's first row, under its section's heading, which
+    // the tint reaches toward as it does toward a row above.
+    const first = host.querySelector('[data-field="unreadable"]') as HTMLElement
+    expect(first.previousElementSibling).toBeNull()
+    expect(first.parentElement?.previousElementSibling?.className).toBe(
+      'report-heading',
+    )
+    for (const [field, at] of [
+      ['unreadable', ':scope > dt'],
+      ['suppressed', ':scope > dt'],
+      ['unreadable.no_pages', ':scope > dd'],
+      ['unreadable.uncounted', ':scope > dd + dd code'],
+    ] as const) {
+      const row = host.querySelector(`[data-field="${field}"]`) as HTMLElement
+      /** The rows beside `row`, each read by `read`; `null` where there is none. */
+      const beside = <T,>(read: (el: Element) => T) =>
+        [row.previousElementSibling, row.nextElementSibling].map((el) =>
+          el === null ? null : read(el),
+        )
+      const top = row === first
+      await pointAt(row.querySelector(at))
+      expect(background(row), field).toBe(surface)
+      expect(beside(background), field).toEqual([
+        top ? null : UNTINTED,
+        UNTINTED,
+      ])
+      // The tint reaches past the row, the rows beside it draw none, and
+      // nothing moves.
+      expectLitPastItsBox(row, report, field)
+      expect(beside(reachOf), field).toEqual([top ? null : 'none', 'none'])
+      expect(boxes(), field).toEqual(unlit)
+      // The tinted box holds the label, the number and any list.
+      const tinted = row.getBoundingClientRect()
+      for (const part of row.querySelectorAll(':scope > *')) {
+        const box = part.getBoundingClientRect()
+        expect(box.left, field).toBeGreaterThanOrEqual(tinted.left - 0.5)
+        expect(box.right, field).toBeLessThanOrEqual(tinted.right + 0.5)
+        expect(box.bottom, field).toBeLessThanOrEqual(tinted.bottom + 0.5)
+      }
+    }
+    await pointAt(host.querySelector('.report-heading'))
+    // Each row read with its field, so a row found lit is named.
+    const fieldOf = (row: Element) => (row as HTMLElement).dataset.field
+    expect(
+      rows
+        .map((row) => [fieldOf(row), background(row)])
+        .filter(([, colour]) => colour !== UNTINTED),
+    ).toEqual([])
+    expect(
+      rows
+        .map((row) => [fieldOf(row), reachOf(row)])
+        .filter(([, reach]) => reach !== 'none'),
+    ).toEqual([])
+
+    // Drawn for each device, the pointer over a row: a mouse lights it; a
+    // touch laptop, whose primary pointer hovers but whose screen is touched
+    // too, and a phone light none, as a tap leaves the pointer where it was.
+    // The mouse's switch goes first, as a second one over rules already
+    // switched would find nothing to switch.
+    asIs()
+    const series = host.querySelector('[data-field="series"]') as HTMLElement
+    await pointAt(series.querySelector('dt'))
+    for (const [device, lit] of [
+      ['mouse', true],
+      ['touch laptop', false],
+      ['phone', false],
+    ] as const) {
+      const restore = pointerRulesAs(device)
+      try {
+        expect(background(series), device).toBe(lit ? surface : UNTINTED)
+        if (lit) expectLitPastItsBox(series, report, device)
+        else expect(reachOf(series), device).toBe('none')
+      } finally {
+        restore()
+      }
+    }
+  })
+
+  it('starts the directory’s path right after its label, where a number would sit at the right', async () => {
+    // The directory row holds a path in place of a number: it takes the rest
+    // of the row from its own left edge, a short path as a long one does.
+    await page.viewport(390, 844)
+    const host = await reportOnADirPage(NOTHING_UNREADABLE, {
+      root: '/srv/a',
+    })
+    await document.fonts.ready
+    const root = rowOf(host, 'root')
+    const gap = Number.parseFloat(
+      getComputedStyle(host.querySelector('[data-field="root"]') as Element)
+        .columnGap,
+    )
+    expect(
+      Math.abs(root.value.left - (root.label.right + gap)),
+    ).toBeLessThanOrEqual(0.5)
+    const path = (
+      host.querySelector('[data-field="root"] > dd > code') as HTMLElement
+    ).getBoundingClientRect()
+    expect(Math.abs(path.left - root.value.left)).toBeLessThanOrEqual(0.5)
+  })
+
+  it('drops a list under its label, from the label’s own left edge, and keeps the row’s number in the numbers’ column', async () => {
+    // O178 keeps a path from pushing its row past the page by dropping its
+    // list under its label. With the numbers at the right of the column, a
+    // list has no place beside its label that leaves the number there, so
+    // every list drops, a short one as a long one does.
     await page.viewport(375, 844)
     const host = await reportOnADirPage(
       {
@@ -2914,43 +3323,50 @@ describe('the Configuration screens at 390px', () => {
         by_format: { rar: 12 },
         uncounted: [LONG_PATH],
         vanished: [],
+        unmeasured: [],
         no_pages: 0,
       },
       { excluded_dirs: ['/srv/a'] },
     )
     await document.fonts.ready
 
-    // The long path: under its label, and from the label's own left edge.
-    const long = rowOf(host, 'unreadable.uncounted')
-    expect(long.value.top).toBeGreaterThanOrEqual(long.label.bottom)
-    expect(Math.abs(long.value.left - long.label.left)).toBeLessThanOrEqual(0.5)
+    for (const field of ['unreadable.uncounted', 'excluded_dirs']) {
+      const one = rowOf(host, field)
+      const list = one.list as DOMRect
+      expect(list, field).toBeDefined()
+      expect(list.top, field).toBeGreaterThanOrEqual(one.label.bottom)
+      expect(Math.abs(list.left - one.label.left), field).toBeLessThanOrEqual(
+        0.5,
+      )
+      expect(
+        Math.abs(one.value.right - one.row.right),
+        field,
+      ).toBeLessThanOrEqual(0.5)
+      expect(one.value.top, field).toBeLessThan(one.label.bottom)
+    }
 
-    // A list short enough to sit beside its label stays there.
-    const short = rowOf(host, 'excluded_dirs')
-    expect(short.value.left).toBeGreaterThanOrEqual(short.label.right)
-    expect(short.value.top).toBeLessThan(short.label.bottom)
-
-    // And a row with no list is not this rule's: its `0` stays beside a
-    // label that takes two lines of the causes' narrow column. The first
-    // line is what makes this about anything: a label on one line — 24px —
-    // would have room for its `0` whether the row wrapped or not.
+    // And a row with no list keeps its `0` beside a label that takes two
+    // lines of the causes' narrow column, at the column's right edge. The
+    // first line is what makes this about anything: a label on one line —
+    // 24px — would have room for its `0` whatever the row did.
     const none = rowOf(host, 'unreadable.vanished')
     expect(none.label.height).toBeGreaterThan(40)
     expect(none.value.left).toBeGreaterThanOrEqual(none.label.right)
     expect(none.value.top).toBeLessThan(none.label.bottom)
+    expect(Math.abs(none.value.right - none.row.right)).toBeLessThanOrEqual(0.5)
   })
 
   /** A derivation that found nothing unreadable, for the cases about what the walk found. */
   const NOTHING_UNREADABLE = derived().unreadable
 
   it('keeps a list that drops close under its label when the row beside it is taller', async () => {
-    // At 1280 the report's top-level lists are two columns, and a row is as
-    // tall as the taller of its pair. A `.paths` row is a flex container
-    // stretched to that height; once its list wraps onto a line of its own,
-    // the two lines share the spare height between them unless told not to,
-    // and the list ends up far below the label it belongs to.
-    await page.viewport(1280, 900)
-    const host = await reportOnADirPage(NOTHING_UNREADABLE, {
+    // In a box of 1000 the report's top-level lists are two columns, and a
+    // row is as tall as the taller of its pair. A `.paths` row is a grid
+    // stretched to that height, its list on a line of its own under its
+    // label; its two lines share the spare height between them unless told
+    // not to, and the list ends up far below the label it belongs to.
+    await page.viewport(1600, 900)
+    const host = await reportInABox(1000, NOTHING_UNREADABLE, {
       unreadable_dirs: ['/srv/manga/some_directory_or_other/lost+found'],
       excluded_dirs: Array.from(
         { length: 12 },
@@ -2960,15 +3376,17 @@ describe('the Configuration screens at 390px', () => {
     await document.fonts.ready
     const one = rowOf(host, 'unreadable_dirs')
     const many = rowOf(host, 'excluded_dirs')
+    const oneList = one.list as DOMRect
+    const manyList = many.list as DOMRect
     // What the case needs to be about anything: the two share a grid row,
     // the first one's list has dropped, and the second's is many lines tall.
     expect(one.label.top).toBe(many.label.top)
-    expect(one.value.top).toBeGreaterThanOrEqual(one.label.bottom)
-    expect(many.value.height).toBeGreaterThan(200)
+    expect(oneList.top).toBeGreaterThanOrEqual(one.label.bottom)
+    expect(manyList.height).toBeGreaterThan(200)
     // The list starts one line of label and the row's gap below the label's
     // top. Measured from the label's top and not its bottom: the label's own
     // box stretches down its line, so its bottom edge follows the list.
-    expect(one.value.top - one.label.top).toBeLessThanOrEqual(40)
+    expect(oneList.top - one.label.top).toBeLessThanOrEqual(40)
   })
 
   it('keeps a refused scan’s sentence inside the window', async () => {
@@ -3091,6 +3509,7 @@ describe('the Configuration screens at 390px', () => {
           by_format: {},
           uncounted: [UNBROKEN_PATH],
           vanished: [],
+          unmeasured: [],
           no_pages: 0,
         },
       }),
@@ -3428,6 +3847,7 @@ describe('the Configuration screens at 390px', () => {
           by_format: {},
           uncounted: [UNBROKEN_PATH],
           vanished: [],
+          unmeasured: [],
           no_pages: 0,
         },
       }),
@@ -5452,6 +5872,76 @@ describe('the libraries screen at desktop width', () => {
     expect(background()).toBe(unlit)
   })
 
+  it('tints a row of the library’s removal report under a real pointer, drawn as a mouse, a quarter rem past its box, and no row beside it', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const host = await shown(routed(LIBRARY))
+    vi.mocked(librariesApi.libraryRemovalCost).mockResolvedValue({
+      removed: {
+        works: 5,
+        positions: 0,
+        notes: 0,
+        positions_page_gone: 0,
+        notes_page_gone: 0,
+        left_with_no_library: [],
+        libraries_removed: [],
+        kept: [],
+      },
+      derive: derived(),
+      dry_run: true,
+    })
+    vi.mocked(librariesApi.removeLibrary).mockResolvedValue({
+      removed: {
+        works: 5,
+        positions: 0,
+        notes: 0,
+        positions_page_gone: 0,
+        notes_page_gone: 0,
+        left_with_no_library: [],
+        libraries_removed: [],
+        kept: [],
+      },
+      derive: derived({ lost_positions: 4 }),
+      dry_run: false,
+    })
+    await press(host.querySelector('button[name="remove-library"]') as Element)
+    vi.mocked(librariesApi.listLibraries).mockResolvedValue({
+      libraries: [TWO.libraries[1]],
+    })
+    await press(host.querySelector('.remove-library .confirm') as Element)
+    const report = host.querySelector(
+      '.library-table > .removal-report',
+    ) as Element
+    const tinted = report.querySelector('[data-field="series"]') as HTMLElement
+    await act(async () => {
+      await userEvent.hover(tinted.querySelector('dt') as Element)
+    })
+    expect(getComputedStyle(tinted).backgroundColor).toBe(surfaceIn(report))
+    expect(
+      [tinted.previousElementSibling, tinted.nextElementSibling].map(
+        (el) => getComputedStyle(el as Element).backgroundColor,
+      ),
+    ).toEqual([UNTINTED, UNTINTED])
+    expectLitPastItsBox(tinted, report, 'series')
+    expect(
+      [tinted.previousElementSibling, tinted.nextElementSibling].map(reachOf),
+    ).toEqual(['none', 'none'])
+    // Unreadable, its list's first row under its section's heading, which
+    // the tint reaches toward as it does toward a row above.
+    const first = report.querySelector(
+      '[data-field="unreadable"]',
+    ) as HTMLElement
+    expect(first.previousElementSibling).toBeNull()
+    expect(first.parentElement?.previousElementSibling?.className).toBe(
+      'report-heading',
+    )
+    await act(async () => {
+      await userEvent.hover(first.querySelector('dt') as Element)
+    })
+    expect(getComputedStyle(first).backgroundColor).toBe(surfaceIn(report))
+    expectLitPastItsBox(first, report, 'unreadable')
+    expect(reachOf(first.nextElementSibling)).toBe('none')
+  })
+
   it('puts the removal’s report on the measure, as a grid', async () => {
     const host = await shown(routed(LIBRARY))
     vi.mocked(librariesApi.libraryRemovalCost).mockResolvedValue({
@@ -5495,13 +5985,21 @@ describe('the libraries screen at desktop width', () => {
       box(host.querySelector('.library-table .settings-box') as Element).right,
       0,
     )
-    // Its lists are the two-column grid a directory's scan report has, so a
-    // report of this many rows is not a page tall.
-    const list = report.querySelector('.derived > dl') as Element
+    // Its lists are the grid a directory's scan report has: columns as wide
+    // as its widest row, measured, so every label is on one line.
+    const list = report.querySelector('.derived > dl') as HTMLElement
     expect(getComputedStyle(list).display).toBe('grid')
     expect(
-      getComputedStyle(list).gridTemplateColumns.split(' ').length,
-    ).toBeGreaterThan(1)
+      (report as HTMLElement).style.getPropertyValue('--report-column'),
+    ).toMatch(/^\d+px$/)
+    const oneLine = (
+      report.querySelector('[data-field="series"] > dt') as HTMLElement
+    ).getBoundingClientRect().height
+    expect(
+      [...list.querySelectorAll<HTMLElement>(':scope > [data-field] > dt')]
+        .filter((dt) => dt.getBoundingClientRect().height > oneLine + 0.5)
+        .map((dt) => dt.textContent),
+    ).toEqual([])
     // A heading of the report is its own size, not the page's heading.
     const heading = report.querySelector('.report-heading') as Element
     expect(getComputedStyle(heading).marginTop).toBe('20px')

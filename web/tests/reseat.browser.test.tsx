@@ -11,10 +11,10 @@ import * as library from '../src/library'
 import { PHONE_LAYOUT } from '../src/phoneLayout'
 import { frameTime, NEAR_PX, SNAP_PX } from '../src/reseatTiming'
 import { Series } from '../src/Series'
-import { SeriesGrid } from '../src/SeriesGrid'
 import { Shell } from '../src/Shell'
 import { ABOUT } from './support/about'
 import { inProgress, offGrid } from './support/continueRow'
+import { GridWithPanel } from './support/grid'
 import { BROWSE_KEY, homePage } from './support/homePage'
 import {
   afterMotion,
@@ -223,7 +223,7 @@ describe('a glide starts where each cover is drawn', () => {
     // the lists after they were read: the order the first page drawn has.
     const early = mount(
       <MemoryRouter>
-        <SeriesGrid tiles={[{ kind: 'series', series: series(1) }]} />
+        <GridWithPanel tiles={[{ kind: 'series', series: series(1) }]} />
       </MemoryRouter>,
     )
     early.hidden = true
@@ -1624,7 +1624,7 @@ describe("a glide the phone layout's edge interrupts", () => {
       // A list attached before the shell, as in the put-back case above.
       const before = mount(
         <MemoryRouter>
-          <SeriesGrid tiles={[{ kind: 'series', series: series(1) }]} />
+          <GridWithPanel tiles={[{ kind: 'series', series: series(1) }]} />
         </MemoryRouter>,
       )
       before.hidden = true

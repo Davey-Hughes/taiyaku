@@ -12,9 +12,8 @@ export type Device = 'phone' | 'mouse' | 'touch laptop' | 'tablet with trackpad'
  * coarse pointer and no hover; a mouse is fine and hovers. A touch laptop's
  * primary pointer is fine and hovers, its screen adding a coarse one; a tablet
  * with a trackpad is the reverse. `(pointer: coarse)` asks only the primary;
- * the hiding rule over a volume tile's `i` (`library.css`) asks every one, and
- * the progress line's band and wake and Help (`reader.css`) ask for any fine
- * one.
+ * a volume tile's `i` and a scan report's lit row ask every one, and the
+ * progress line's band and wake and Help (`reader.css`) any fine one.
  */
 const HOLDS = new Map<string, Record<Device, boolean>>([
   [

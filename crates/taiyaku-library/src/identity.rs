@@ -27,19 +27,25 @@ pub fn content_key(sidecar: &Sidecar) -> Result<String, String> {
         .editions
         .get(&sidecar.hub)
         .ok_or_else(|| format!("hub `{}` names no edition in this document", sidecar.hub))?;
+    Ok(key_over(
+        hub.members.iter().map(|member| member.sha256.as_str()),
+    ))
+}
 
+/// The key [`content_key`] hashes over a hub's members' digests, in order.
+pub(crate) fn key_over<'d>(digests: impl IntoIterator<Item = &'d str>) -> String {
     let mut hasher = Sha256::new();
-    for member in &hub.members {
-        hasher.update(member.sha256.as_bytes());
+    for digest in digests {
+        hasher.update(digest.as_bytes());
         // A separator, so two members whose hashes concatenate the same way as
         // one longer pair cannot collide. Hex digests are fixed-width today and
         // this does not rely on that staying true.
         hasher.update(b"\n");
     }
-    Ok(hasher.finalize().iter().fold(String::new(), |mut hex, b| {
+    hasher.finalize().iter().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
-    }))
+    })
 }
 
 #[cfg(test)]

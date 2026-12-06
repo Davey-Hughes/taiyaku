@@ -3224,6 +3224,76 @@ async fn a_scan_that_dies_reading_one_directory_pauses_it_alone_and_ends_the_oth
     );
 }
 
+/// O456 through the copies' page heights: a pressed scan of a whose derive
+/// dies on opening b's copy of a's new volume to measure it, and every
+/// take-up of a that dies the same way, counts cut reads of b, a directory
+/// the job neither walks nor hashes; the start that counts
+/// [`taiyaku_library::schedule::CUT_READS`] pauses b, whose copy the derive
+/// then leaves unmeasured, so the take-up of a runs to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_that_dies_measuring_another_directorys_copy_pauses_that_directory_alone() {
+    let fixture = test_support::Fixture::new("dies-measuring-b");
+    let a_dir = fixture.path().join("a");
+    let b_dir = fixture.path().join("b");
+    test_support::write_pages(&b_dir.join("Alpha").join("Alpha - v01"), 2);
+    let store = store_at(&fixture, "dies-measuring");
+    let library = Library::open(&store).expect("opens the store");
+    let b = added_off(&library, &b_dir);
+    {
+        let conn = library.conn();
+        scan::scan_root(&conn, &b).expect("walks b");
+        derive::derive(&conn).expect("hashes b's volume, a copy alone and unmeasured");
+    }
+    test_support::write_pages(&a_dir.join("Alpha").join("Alpha - v01"), 3);
+    let a = added_off(&library, &a_dir);
+    let job = test_support::a_planted_job();
+    let pressed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::run_watched(
+            &library,
+            std::slice::from_ref(&a),
+            Reread::Dir,
+            &crate::LibraryJob::default(),
+            &super::Running::new(&job, None),
+            scan::scan_root_watched,
+            |conn, fresh, watch| {
+                derive::derive_filling_at(
+                    conn,
+                    derive::Documents::Reconcile,
+                    fresh,
+                    &DiesReading {
+                        inner: watch,
+                        dies_in: b.id,
+                    },
+                    &every_group(),
+                )
+            },
+        )
+    }));
+    assert!(
+        pressed.is_err(),
+        "the pressed scan of a dies opening b's copy to measure it"
+    );
+    drop(library);
+
+    let mut starts = Vec::new();
+    for _ in 0..taiyaku_library::schedule::CUT_READS {
+        starts.push(a_start_that_dies_reading(&fixture, &store, b.id).await);
+    }
+
+    let taken = vec![vec![vec![a.id]]; starts.len()];
+    let library = Library::open(&store).expect("opens the store once more");
+    let conn = library.conn();
+    assert_eq!(
+        (
+            starts,
+            [paused(&conn, &a), paused(&conn, &b)],
+            held(&conn, [&a, &b])
+        ),
+        (taken, [false, true], [false, false]),
+        "(what each start takes, (a, b) paused, (a, b) held)"
+    );
+}
+
 /// Design O314 §5, ruling 9, through the job runner: the first scan of
 /// an Off directory, cut by a stop after a pass wrote its first volume, is
 /// taken up by the next start as one job, which leaves the works one scan that

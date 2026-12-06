@@ -1537,6 +1537,32 @@ fn derive_summary_prints_kept_editions_and_merged_when_nonzero_and_omits_them_wh
     assert!(!quiet.contains("merged"), "{quiet}");
 }
 
+/// The same rule for what copies leave behind, each worded as the scan
+/// report draws it. Five distinct numbers, so no two clauses can swap unseen.
+#[test]
+fn derive_summary_prints_the_copies_counts_when_nonzero_and_omits_them_when_zero() {
+    let mut report = derive_report();
+    report.spares = 2;
+    report.retired_editions = 3;
+    report.unretired_editions = 4;
+    report.dropped_page_flags = 5;
+    report.dropped_alignments = 6;
+    let line = derive_summary(&report, 0);
+    for clause in [
+        "2 spare copies",
+        "3 editions retired (each file a spare, shown elsewhere or gone)",
+        "4 editions left standing though they hold a spare",
+        "5 page flags dropped with the copy they marked",
+        "6 alignments dropped where no pair matches the copies shown",
+    ] {
+        assert!(line.contains(clause), "{clause}: {line}");
+    }
+    let quiet = derive_summary(&derive_report(), 0);
+    for word in ["spare", "retired", "flags", "alignments"] {
+        assert!(!quiet.contains(word), "{word}: {quiet}");
+    }
+}
+
 /// The same rule once more, for `unrecognised_kinds`. A rule naming an edition
 /// kind the column's closed set does not hold decides nothing, and without this
 /// line it decides nothing *silently* — indistinguishable, from every side,
@@ -1792,7 +1818,7 @@ fn derive_summary_prints_unattached_and_unreadable_when_nonzero() {
 /// says which cause went missing, and then once whole, which pins the order
 /// and the separators.
 ///
-/// **The two causes that are single faulty files name them**, joined on `; `
+/// **The causes that are single faulty files name them**, joined on `; `
 /// as every other list on this line is, because "1 whose pages could not be
 /// counted" over a library of two thousand archives leaves a person
 /// querying the database.
@@ -1812,11 +1838,16 @@ fn derive_summary_says_why_each_unreadable_entry_was_skipped() {
         "/library/Gone/Gone - v04".to_string(),
         "/library/Gone/Gone - v05".to_string(),
     ];
+    report.unreadable.unmeasured = vec![
+        "/library/Shut/Shut - v01.cbz".to_string(),
+        "/library/Shut/Shut - v02.cbz".to_string(),
+        "/library/Shut/Shut - v03.cbz".to_string(),
+    ];
     report.unreadable.no_pages = 7;
 
     let line = derive_summary(&report, 0);
 
-    assert!(line.contains(", 29 unreadable ("), "the total: {line}");
+    assert!(line.contains(", 32 unreadable ("), "the total: {line}");
     assert!(line.contains("3 7z"), "{line}");
     assert!(line.contains("12 rar"), "{line}");
     assert!(
@@ -1828,21 +1859,30 @@ fn derive_summary_says_why_each_unreadable_entry_was_skipped() {
     );
     assert!(
         line.contains(
-            "5 gone before they could be hashed: /library/Gone/Gone - v01; \
+            "5 gone before they could be hashed or measured: /library/Gone/Gone - v01; \
              /library/Gone/Gone - v02; /library/Gone/Gone - v03; /library/Gone/Gone - v04; \
              /library/Gone/Gone - v05"
+        ),
+        "{line}"
+    );
+    assert!(
+        line.contains(
+            "3 whose page height could not be measured: /library/Shut/Shut - v01.cbz; \
+             /library/Shut/Shut - v02.cbz; /library/Shut/Shut - v03.cbz"
         ),
         "{line}"
     );
     assert!(line.contains("7 holding no page images"), "{line}");
     assert!(
         line.contains(
-            ", 29 unreadable (3 7z, 12 rar, \
+            ", 32 unreadable (3 7z, 12 rar, \
              2 whose pages could not be counted: /library/Bisque Doll/Bisque Doll.cbz; \
              /library/Broken/Broken - v01.cbz, \
-             5 gone before they could be hashed: /library/Gone/Gone - v01; \
+             5 gone before they could be hashed or measured: /library/Gone/Gone - v01; \
              /library/Gone/Gone - v02; /library/Gone/Gone - v03; /library/Gone/Gone - v04; \
              /library/Gone/Gone - v05, \
+             3 whose page height could not be measured: /library/Shut/Shut - v01.cbz; \
+             /library/Shut/Shut - v02.cbz; /library/Shut/Shut - v03.cbz, \
              7 holding no page images)"
         ),
         "{line}"
@@ -1851,7 +1891,7 @@ fn derive_summary_says_why_each_unreadable_entry_was_skipped() {
 
 /// Each cause prints only when it has something to say, the rule every
 /// clause of this line follows, so a report with one cause names that cause
-/// alone. One report per cause, and each asserts the other three are absent.
+/// alone. One report per cause, and each asserts the others are absent.
 #[test]
 fn derive_summary_names_only_the_unreadable_causes_that_happened() {
     use taiyaku_library::derive::Unreadable;
@@ -1860,7 +1900,8 @@ fn derive_summary_names_only_the_unreadable_causes_that_happened() {
     let causes = [
         "1 rar",
         "whose pages could not be counted",
-        "gone before they could be hashed",
+        "gone before they could be hashed or measured",
+        "whose page height could not be measured",
         "holding no page images",
     ];
     for (only, fill) in [
@@ -1876,7 +1917,10 @@ fn derive_summary_names_only_the_unreadable_causes_that_happened() {
         (2, &|r: &mut Unreadable| {
             r.vanished.push("/srv/b".to_string())
         }),
-        (3, &|r: &mut Unreadable| r.no_pages = 1),
+        (3, &|r: &mut Unreadable| {
+            r.unmeasured.push("/srv/c.cbz".to_string())
+        }),
+        (4, &|r: &mut Unreadable| r.no_pages = 1),
     ] {
         let mut report = derive_report();
         fill(&mut report.unreadable);
@@ -2254,6 +2298,7 @@ fn the_library_line_names_the_library_and_counts_its_dirs_and_works() {
         ],
         works: 5,
         match_by_content: true,
+        each_copy_an_edition: false,
     };
     assert_eq!(library_line(&listed), "Manga: 2 directories, 5 work(s)");
 }
@@ -3171,7 +3216,8 @@ fn rules_import_replaces_the_existing_rule_set() {
 /// internals — this module's tests are about the CLI surface over
 /// `taiyaku_library::proposals`, not about proposals.rs's own scoring, which
 /// is `taiyaku_library::proposals::tests`' job. The tree is the same shape
-/// `library_with_two_suffixed_series` there scans.
+/// `library_with_two_suffixed_series` there scans, each volume of its own
+/// bytes: the same bytes twice under one directory are one file and a spare.
 fn db_with_one_open_proposal(tag: &str) -> (taiyaku_read::test_support::TempDir, PathBuf) {
     let root = scratch(tag);
     let tree = root.join("library");
@@ -3183,8 +3229,8 @@ fn db_with_one_open_proposal(tag: &str) -> (taiyaku_read::test_support::TempDir,
         .join("Go-Toubun no Hanayome - Full Color Edition - v01");
     std::fs::create_dir_all(&base).expect("mkdir base");
     std::fs::create_dir_all(&colour).expect("mkdir colour");
-    std::fs::write(base.join("000.jpg"), b"page").expect("write base page");
-    std::fs::write(colour.join("000.jpg"), b"page").expect("write colour page");
+    std::fs::write(base.join("000.jpg"), b"base page").expect("write base page");
+    std::fs::write(colour.join("000.jpg"), b"colour page").expect("write colour page");
 
     let db = root.join("library.db");
     command(&[

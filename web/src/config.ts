@@ -232,8 +232,10 @@ export interface Unreadable {
    * reads.
    */
   uncounted: string[]
-  /** Members whose file had gone before it could be hashed, by full path. */
+  /** Files gone before they could be hashed or measured, by full path. */
   vanished: string[]
+  /** Copies whose file is there but would not open to measure its page height, by full path. */
+  unmeasured: string[]
   /** Containers holding no page images of their own — a layout, not a fault. */
   no_pages: number
 }
@@ -303,6 +305,38 @@ export interface Derived {
    * in `unfoldable`. Counted on every derive, which tries the move again.
    */
   unmoved_editions: number
+  /**
+   * Files filed as spares: a copy of a volume its edition does not show, or
+   * a member's bytes again elsewhere. Counted on every derive.
+   */
+  spares: number
+  /**
+   * Copies shown as editions of their own (`raw-2`, …), by a library's
+   * switch or because a library reaching one does not reach the best.
+   * Counted on every derive.
+   */
+  copy_editions: number
+  /** Works whose name is a range of volumes, each a book of its own. Counted on every derive. */
+  ranged: number
+  /**
+   * Editions this derive did not write, each of whose files is a spare, shown
+   * by an edition it wrote, or gone, so deleted rather than left serving a
+   * spare's pages or a file twice; their readers' rows wait on their key.
+   */
+  retired_editions: number
+  /**
+   * Editions left standing though they hold a file filed as a spare, as
+   * another of their files is one the derive cannot account for. Counted on
+   * every derive.
+   */
+  unretired_editions: number
+  /** Page flags dropped because the copy they marked is no longer the one shown there. */
+  dropped_page_flags: number
+  /**
+   * Solver alignments dropped where no stored pair names the two copies their
+   * editions show now, or names them with other page counts.
+   */
+  dropped_alignments: number
 }
 
 /** A scan that ran to the end. */

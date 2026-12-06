@@ -2681,6 +2681,12 @@ fn the_derive_report_renders_every_unreadable_cause_under_its_own_key() {
     report.unreadable.by_format.insert("7z".to_string(), 3);
     report.unreadable.uncounted = vec!["/srv/manga/a.cbz".to_string()];
     report.unreadable.vanished = vec!["/srv/manga/b".to_string(), "/srv/manga/c".to_string()];
+    report.unreadable.unmeasured = vec![
+        "/srv/manga/d.cbz".to_string(),
+        "/srv/manga/e.cbz".to_string(),
+        "/srv/manga/f.cbz".to_string(),
+        "/srv/manga/g.cbz".to_string(),
+    ];
     report.unreadable.no_pages = 7;
 
     let json = crate::config_api::derive_report_json(&report);
@@ -2688,13 +2694,45 @@ fn the_derive_report_renders_every_unreadable_cause_under_its_own_key() {
     assert_eq!(
         json["unreadable"],
         serde_json::json!({
-            "total": 25,
+            "total": 29,
             "refused_format": 15,
             "by_format": { "7z": 3, "rar": 12 },
             "uncounted": ["/srv/manga/a.cbz"],
             "vanished": ["/srv/manga/b", "/srv/manga/c"],
+            "unmeasured": [
+                "/srv/manga/d.cbz",
+                "/srv/manga/e.cbz",
+                "/srv/manga/f.cbz",
+                "/srv/manga/g.cbz",
+            ],
             "no_pages": 7,
         }),
+    );
+}
+
+/// The spares a derive filed and the files it merged into a page sequence,
+/// each under its own key and a number no other count holds, so a key
+/// misspelt or given the other's value fails.
+#[test]
+fn the_scan_report_counts_spares_and_merges() {
+    let report = taiyaku_library::derive::DeriveReport {
+        spares: 9,
+        merged: 10,
+        series: 1,
+        works: 2,
+        editions: 3,
+        members: 4,
+        joined: 5,
+        followed: 6,
+        ..Default::default()
+    };
+
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(
+        (&json["spares"], &json["merged"]),
+        (&serde_json::json!(9), &serde_json::json!(10)),
+        "{json}"
     );
 }
 
@@ -2810,6 +2848,28 @@ fn the_derive_report_renders_moved_and_unmoved_editions_under_their_own_keys() {
         (&serde_json::json!(10), &serde_json::json!(11)),
         "{json}"
     );
+}
+
+/// The ranged books a derive wrote, under their own key and a number no other
+/// count holds, so a key misspelt or given another count's value fails.
+#[test]
+fn the_derive_report_renders_ranged_under_its_own_key() {
+    let report = taiyaku_library::derive::DeriveReport {
+        ranged: 12,
+        followed: 8,
+        joined: 7,
+        series: 1,
+        works: 2,
+        editions: 3,
+        members: 4,
+        emptied_works: 5,
+        merged: 6,
+        ..Default::default()
+    };
+
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(json["ranged"], serde_json::json!(12), "{json}");
 }
 
 /// The two counts of pages a removal takes, each under its own key and each a
@@ -5175,5 +5235,41 @@ async fn a_cancelled_directorys_status_says_cancelled_and_at_which_step() {
             taiyaku_library::progress::Step::Hashing
         )),
         "the fixture: cancelled while it hashed"
+    );
+}
+
+/// The editions a derive retired and left standing on a spare, and the page
+/// flags and solver alignments it dropped off copies no longer shown, each
+/// under its own key and a number no other count holds, so a key misspelt or
+/// given another's value fails.
+#[test]
+fn the_derive_report_renders_retired_editions_and_dropped_page_flags() {
+    let report = taiyaku_library::derive::DeriveReport {
+        retired_editions: 12,
+        dropped_page_flags: 13,
+        kept_editions: 14,
+        discarded_rows: 15,
+        unretired_editions: 16,
+        dropped_alignments: 17,
+        unwritten_alignments: 18,
+        ..Default::default()
+    };
+
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(
+        (
+            &json["retired_editions"],
+            &json["unretired_editions"],
+            &json["dropped_page_flags"],
+            &json["dropped_alignments"]
+        ),
+        (
+            &serde_json::json!(12),
+            &serde_json::json!(16),
+            &serde_json::json!(13),
+            &serde_json::json!(17)
+        ),
+        "{json}"
     );
 }

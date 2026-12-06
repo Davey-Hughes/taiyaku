@@ -32,6 +32,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
     by_format: {},
     uncounted: [],
     vanished: [],
+    unmeasured: [],
     no_pages: 0,
   },
   suppressed: 0,
@@ -66,6 +67,13 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   unwritten_alignments: 0,
   moved_editions: 0,
   unmoved_editions: 0,
+  spares: 0,
+  copy_editions: 0,
+  ranged: 0,
+  retired_editions: 0,
+  unretired_editions: 0,
+  dropped_page_flags: 0,
+  dropped_alignments: 0,
   ...over,
 })
 
@@ -94,13 +102,13 @@ describe('ScanReport', () => {
   })
 
   it('draws every field of both reports', () => {
-    // Fifty-four: twelve from the walk, thirty-eight from the derive, and the
-    // four causes O90 draws inside `unreadable`. The walk's thirteenth,
+    // Sixty-two: twelve from the walk, forty-five from the derive, and the
+    // five causes drawn under `unreadable`. The walk's thirteenth,
     // `taken_over`, is drawn only when it is not zero, which it is not here.
     // Counted rather than spot-checked, because the failure this guards is a
     // field quietly dropped on the way out.
     const host = mount(<ScanReport outcome={finished()} />)
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(54)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(62)
   })
 
   it('draws Taken over beside Gone when the walk took rows over, and not at all when it took none', () => {
@@ -114,7 +122,7 @@ describe('ScanReport', () => {
     const row = took.querySelector('[data-field="taken_over"]')
     expect(row?.querySelector('dt')?.textContent).toBe('Taken over')
     expect(row?.querySelector('dd')?.textContent).toBe('4')
-    expect(took.querySelectorAll('[data-field]')).toHaveLength(55)
+    expect(took.querySelectorAll('[data-field]')).toHaveLength(63)
 
     const none = mount(<ScanReport outcome={finished()} />)
     expect(none.querySelector('[data-field="taken_over"]')).toBeNull()
@@ -129,11 +137,16 @@ describe('ScanReport', () => {
         outcome={finished({
           derive: derived({
             unreadable: {
-              total: 29,
+              total: 32,
               refused_format: 15,
               by_format: { '7z': 3, rar: 12 },
               uncounted: ['/srv/manga/Bisque Doll/Bisque Doll.cbz'],
               vanished: ['/srv/manga/Gone - v01', '/srv/manga/Gone - v02'],
+              unmeasured: [
+                '/srv/manga/Shut - v01.cbz',
+                '/srv/manga/Shut - v02.cbz',
+                '/srv/manga/Shut - v03.cbz',
+              ],
               no_pages: 11,
             },
           }),
@@ -148,14 +161,43 @@ describe('ScanReport', () => {
     expect(row?.hasAttribute('data-zero')).toBe(false)
     expect(row?.querySelector(':scope > dt')?.textContent).toBe('Unreadable')
     expect(row?.querySelector(':scope > dd')?.firstChild?.textContent).toBe(
-      '29',
+      '32',
     )
 
-    const formats = row?.querySelector('[data-field="unreadable.by_format"]')
+    // Each cause is a row of its own, right under Unreadable in the same
+    // list, and Unreadable's row holds its label and its total alone.
+    expect(row?.querySelector('[data-field]')).toBeNull()
+    expect(
+      [...(row?.querySelectorAll(':scope > dd') ?? [])].map(
+        (dd) => dd.textContent,
+      ),
+    ).toEqual(['32'])
+    const under: (string | null)[] = []
+    for (
+      let next = row?.nextElementSibling;
+      next?.classList.contains('cause');
+      next = next.nextElementSibling
+    ) {
+      under.push(next.getAttribute('data-field'))
+    }
+    expect(under).toEqual([
+      'unreadable.by_format',
+      'unreadable.uncounted',
+      'unreadable.vanished',
+      'unreadable.unmeasured',
+      'unreadable.no_pages',
+    ])
+
+    const formats = host.querySelector('[data-field="unreadable.by_format"]')
     expect(formats?.querySelector('dt')?.textContent).toBe(
       'In a format taiyaku does not read',
     )
-    expect(formats?.querySelector('dd')?.firstChild?.textContent).toBe('15')
+    // The number alone in its own value, the list in the one after it.
+    expect(
+      [...(formats?.querySelectorAll(':scope > dd') ?? [])].map(
+        (dd) => dd.querySelector('li') === null && dd.textContent,
+      ),
+    ).toEqual(['15', false])
     expect(
       [...(formats?.querySelectorAll('li') ?? [])].map((li) => [
         li.querySelector('code')?.textContent,
@@ -174,16 +216,23 @@ describe('ScanReport', () => {
       ],
       [
         'unreadable.vanished',
-        'Gone before they could be hashed',
+        'Gone before they could be hashed or measured',
         ['/srv/manga/Gone - v01', '/srv/manga/Gone - v02'],
       ],
+      [
+        'unreadable.unmeasured',
+        'Page height could not be measured',
+        [
+          '/srv/manga/Shut - v01.cbz',
+          '/srv/manga/Shut - v02.cbz',
+          '/srv/manga/Shut - v03.cbz',
+        ],
+      ],
     ] as const) {
-      const cause = row?.querySelector(`[data-field="${field}"]`)
+      const cause = host.querySelector(`[data-field="${field}"]`)
       expect(cause, `${field} must be drawn`).not.toBeNull()
       expect(cause?.querySelector('dt')?.textContent).toBe(label)
-      expect(cause?.querySelector('dd')?.firstChild?.textContent).toBe(
-        String(paths.length),
-      )
+      expect(cause?.querySelector('dd')?.textContent).toBe(String(paths.length))
       expect(
         [...(cause?.querySelectorAll('li code') ?? [])].map(
           (code) => code.textContent,
@@ -191,7 +240,7 @@ describe('ScanReport', () => {
       ).toEqual(paths)
     }
 
-    const noPages = row?.querySelector('[data-field="unreadable.no_pages"]')
+    const noPages = host.querySelector('[data-field="unreadable.no_pages"]')
     expect(noPages?.querySelector('dt')?.textContent).toBe(
       'Holding no page images',
     )
@@ -204,6 +253,7 @@ describe('ScanReport', () => {
       'unreadable.by_format',
       'unreadable.uncounted',
       'unreadable.vanished',
+      'unreadable.unmeasured',
       'unreadable.no_pages',
     ]) {
       const cause = host.querySelector(`[data-field="${field}"]`)
@@ -572,6 +622,83 @@ describe('ScanReport', () => {
     ).toEqual([true, true, true])
   })
 
+  it('draws each count of a derive’s copies under its own label, on its own side', () => {
+    // Each field its own number, as above, so a row drawing another's count,
+    // or a label paired with another's row, fails.
+    const host = mount(
+      <ScanReport
+        outcome={finished({
+          derive: derived({
+            unretired_editions: 2,
+            dropped_page_flags: 3,
+            dropped_alignments: 17,
+            spares: 5,
+            copy_editions: 7,
+            ranged: 11,
+            retired_editions: 13,
+          }),
+        })}
+      />,
+    )
+    const rows = [
+      'unretired_editions',
+      'dropped_page_flags',
+      'dropped_alignments',
+      'spares',
+      'copy_editions',
+      'ranged',
+      'retired_editions',
+    ].map((field) => {
+      const row = host.querySelector(`[data-field="${field}"]`)
+      return [
+        field,
+        row?.querySelector('dt')?.textContent,
+        row?.querySelector('dd')?.textContent,
+      ]
+    })
+    expect(rows).toEqual([
+      [
+        'unretired_editions',
+        'Editions left standing though they hold a spare',
+        '2',
+      ],
+      [
+        'dropped_page_flags',
+        'Page flags dropped with the copy they marked',
+        '3',
+      ],
+      [
+        'dropped_alignments',
+        'Alignments dropped where no pair matches the copies shown',
+        '17',
+      ],
+      ['spares', 'Spare copies', '5'],
+      ['copy_editions', 'Copies shown as editions of their own', '7'],
+      ['ranged', 'Books named by a range of volumes', '11'],
+      [
+        'retired_editions',
+        'Editions retired, each file a spare, shown elsewhere or gone',
+        '13',
+      ],
+    ])
+    const fields = [...host.querySelectorAll('.derived [data-field]')].map(
+      (el) => el.getAttribute('data-field'),
+    )
+    const notDone = fields.indexOf('declined_documents')
+    const done = fields.indexOf('series')
+    expect(
+      ['unretired_editions', 'dropped_page_flags', 'dropped_alignments'].map(
+        (field) =>
+          fields.indexOf(field) >= 0 && fields.indexOf(field) < notDone,
+      ),
+    ).toEqual([true, true, true])
+    expect(
+      ['spares', 'copy_editions', 'ranged', 'retired_editions'].map(
+        (field) => fields.indexOf(field) > done,
+      ),
+    ).toEqual([true, true, true, true])
+  })
+
   it('marks a zero count and leaves a non-zero count unmarked', () => {
     // `finished()`'s default walk carries both: `added: 3` and `updated: 0`.
     // A fixture where every count is zero would prove only that the
@@ -628,15 +755,11 @@ describe('ScanReport', () => {
     // full strength beside its zero neighbours — the same fact drawn two
     // ways — and no per-component test would be looking at it.
     //
-    // The `<dd>`'s *first child node* is read, not its `textContent`. For a
-    // wrapper like `unreadable` the `<dd>` also holds a nested `<dl>` of
-    // causes, so `textContent` is the count concatenated with that whole
-    // subtree — "0In a format taiyaku does not read0…" — and no regex
-    // anchored on a word boundary can find the count inside it: `\b` needs a
-    // word/non-word transition, and digit-to-letter is word-to-word. Such a
-    // regex would fail at every possible value and silently skip the row via
-    // `continue`. The first child node is the count alone in every component
-    // that draws one, so reading it directly needs no regex.
+    // The first `<dd>`'s *first child node* is read, not the row's text: a
+    // row of paths draws its list in a `<dd>` after the count's, and the
+    // count alone is what a regex would have to find. The first child node
+    // is the count alone in every component that draws one, so reading it
+    // directly needs no regex.
     const host = mount(<ScanReport outcome={finished()} />)
     const wrong: string[] = []
     for (const row of host.querySelectorAll('[data-field]')) {

@@ -12,7 +12,7 @@
  * library alone (`unlinkCost`, `unlinkDir`), which another library keeps.
  */
 import { getJson, sendJson } from './api'
-import type { Added, RemovalAnswer, Root } from './config'
+import type { Added, Derived, RemovalAnswer, Root } from './config'
 import { count } from './count'
 
 /** One library, as `GET /api/library/libraries` sends it. */
@@ -31,6 +31,12 @@ export interface Library {
    * has it on.
    */
   match_by_content: boolean
+  /**
+   * Whether each copy of a volume its directories hold is shown as an
+   * edition of its own (`raw-2`, `raw-3`, …) rather than as a spare of the
+   * best copy (copies spec §5). Absent reads as off, the server's default.
+   */
+  each_copy_an_edition?: boolean
 }
 
 /** `PATCH /api/library/libraries/{id}`'s answer: the library as stored. */
@@ -38,6 +44,9 @@ export interface Patched {
   id: number
   name: string
   match_by_content: boolean
+  each_copy_an_edition?: boolean
+  /** The derive a change of `each_copy_an_edition` ran; absent where none ran. */
+  derive?: Derived
 }
 
 /**
@@ -387,6 +396,18 @@ export const setMatchByContent = (id: number, on: boolean) =>
   expectBody(
     sendJson<Patched>(`/api/library/libraries/${id}`, 'PATCH', {
       match_by_content: on,
+    }),
+  )
+
+/**
+ * Turns showing each copy as an edition on or off for library `id`. A change
+ * derives the whole store before the server answers, so the answer carries
+ * the derive's report.
+ */
+export const setEachCopyAnEdition = (id: number, on: boolean) =>
+  expectBody(
+    sendJson<Patched>(`/api/library/libraries/${id}`, 'PATCH', {
+      each_copy_an_edition: on,
     }),
   )
 

@@ -142,19 +142,23 @@ pub struct Entry {
     /// The libraries with matching on that reach the file.
     pub libraries: BTreeSet<i64>,
     /// The parsed series and volume of the work holding the file, which only
-    /// break a tie in votes.
+    /// break a tie in votes, save that a range book's first volume and
+    /// `volume_end` say which files are copies of its range.
     pub series: Option<i64>,
     pub volume: Option<f64>,
+    /// A range book's last volume, `None` for a single volume.
+    pub volume_end: Option<f64>,
 }
 
 /// The files `entries[query]` should be scored against, at most [`LEADERS`],
 /// best first, as indices into `entries`, which are sorted by key.
 ///
 /// Each informative slot of the query votes for the file holding its nearest
-/// informative slot among the other files sharing a library with it; a
-/// distance tie goes to the earlier slot, by digest and then position. Files
-/// tied on votes go to the query's series, then its volume, then the smaller
-/// digest, so names order candidates but never change a count.
+/// informative slot among the other files of its shape ([`same_shape`])
+/// sharing a library with it; a distance tie goes to the earlier slot, by
+/// digest and then position. Files tied on votes go to the query's series,
+/// then its volume, then the smaller digest, so names order candidates but
+/// never change a count.
 pub fn leaders(entries: &[Entry], query: usize) -> Vec<usize> {
     let q = &entries[query];
     let asking: Vec<PageHash> = (q.slots.iter().copied())
@@ -165,7 +169,8 @@ pub fn leaders(entries: &[Entry], query: usize) -> Vec<usize> {
     // earlier; walking them once per query holds no copy of the index.
     let mut nearest: Vec<Option<(u32, usize)>> = vec![None; asking.len()];
     let others = (entries.iter().enumerate())
-        .filter(|&(owner, e)| owner != query && !e.libraries.is_disjoint(&q.libraries));
+        .filter(|&(owner, e)| owner != query && !e.libraries.is_disjoint(&q.libraries))
+        .filter(|&(_, e)| same_shape(e, q));
     for (owner, e) in others {
         for &stored in e.slots.iter().filter(|&&slot| informative(slot)) {
             for (&slot, best) in asking.iter().zip(&mut nearest) {
@@ -190,6 +195,16 @@ pub fn leaders(entries: &[Entry], query: usize) -> Vec<usize> {
             .then_with(|| x.key.cmp(&y.key))
     });
     ranked.into_iter().take(LEADERS).map(|(e, _)| e).collect()
+}
+
+/// Whether `candidate` is of the query's shape: both single volumes, or both
+/// range books of one first and last volume. A range book holds its volumes'
+/// own pages, nearer than a translation's on each, so offered to a volume it
+/// takes the votes the volume's partner needs, while its V against one volume
+/// is only that volume's share of its pages (copies spec §2).
+pub fn same_shape(candidate: &Entry, query: &Entry) -> bool {
+    candidate.volume_end == query.volume_end
+        && (query.volume_end.is_none() || candidate.volume == query.volume)
 }
 
 /// Whether a candidate shares the query's series or volume. A query without

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::Connection;
 use taiyaku_core::{Direction, PageRange};
@@ -134,8 +134,137 @@ fn store_refuses_a_pair_under_the_floor_and_writes_nothing() {
     );
     assert_eq!(
         looked_up(&conn),
-        Ok(HashSet::from(["d-a".to_owned(), "d-z".to_owned()])),
-        "and reads as looked up"
+        Ok(HashMap::from([
+            ("d-a".to_owned(), None),
+            ("d-z".to_owned(), None)
+        ])),
+        "and reads as looked up, saying nothing of what its lookup read"
+    );
+}
+
+/// A copy's lookup stores its pairs with no mark, and its set's closing
+/// stores its pairs with several marks; a pair under the floor refuses the
+/// whole store, every mark included.
+#[test]
+fn store_marking_stores_pairs_with_no_mark_or_with_several() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let named = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+
+    store_marking(&conn, &[a_pair("d-b", "d-a", 0.9)], &[], VERSION, 1)
+        .expect("stores with no mark");
+    assert_eq!(
+        (scored(&conn), lookup_rows(&conn)),
+        (Ok(HashSet::from([named("d-a", "d-b")])), Vec::new()),
+        "the pair is stored and no file is marked"
+    );
+
+    let refused = store_marking(
+        &conn,
+        &[a_pair("d-a", "d-c", 0.9), a_pair("d-b", "d-c", 0.5999)],
+        &[("d-a", None), ("d-b", None)],
+        VERSION,
+        1,
+    )
+    .expect_err("a pair under the floor is refused");
+    assert!(
+        refused.contains("d-b") && refused.contains("d-c"),
+        "the refusal names the pair: {refused}"
+    );
+    assert_eq!(
+        (scored(&conn), lookup_rows(&conn)),
+        (Ok(HashSet::from([named("d-a", "d-b")])), Vec::new()),
+        "the refusal stores neither the pair at the floor nor a mark"
+    );
+
+    store_marking(
+        &conn,
+        &[a_pair("d-c", "d-b", 0.9)],
+        &[("d-a", None), ("d-b", None)],
+        VERSION,
+        2,
+    )
+    .expect("stores with two marks");
+    assert_eq!(
+        scored(&conn),
+        Ok(HashSet::from([named("d-a", "d-b"), named("d-b", "d-c")])),
+        "the new pair is stored beside the first, smaller digest first"
+    );
+    assert_eq!(
+        lookup_rows(&conn),
+        vec![
+            ("d-a".to_owned(), VERSION, 2),
+            ("d-b".to_owned(), VERSION, 2)
+        ],
+        "each file named is marked under the versions given"
+    );
+}
+
+/// Each mark reads back with what its lookup read, its set's other copies and
+/// its range, a single volume with no copies included, and a mark [`store`]
+/// wrote with nothing; marking a file again replaces what it read.
+#[test]
+fn a_mark_reads_back_with_the_set_and_shape_its_lookup_read() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let alone = Under {
+        copies: Vec::new(),
+        range: None,
+    };
+    let ranged = Under {
+        copies: Vec::new(),
+        range: Some((1.0, 3.0)),
+    };
+    let copied = Under {
+        copies: vec!["d-c".to_owned(), "d-d".to_owned()],
+        range: None,
+    };
+    store_marking(
+        &conn,
+        &[],
+        &[
+            ("d-a", Some(&ranged)),
+            ("d-b", Some(&copied)),
+            ("d-c", Some(&alone)),
+        ],
+        VERSION,
+        1,
+    )
+    .expect("marks three");
+    store(&conn, &[], "d-e", VERSION, 1).expect("marks one saying nothing");
+    let read = |pairs: [(&str, Option<&Under>); 4]| -> HashMap<String, Option<Under>> {
+        (pairs.into_iter())
+            .map(|(digest, under)| (digest.to_owned(), under.cloned()))
+            .collect()
+    };
+    assert_eq!(
+        looked_up(&conn),
+        Ok(read([
+            ("d-a", Some(&ranged)),
+            ("d-b", Some(&copied)),
+            ("d-c", Some(&alone)),
+            ("d-e", None)
+        ])),
+        "each mark with what its lookup read"
+    );
+
+    store_marking(
+        &conn,
+        &[],
+        &[("d-a", Some(&copied)), ("d-e", Some(&ranged))],
+        VERSION,
+        1,
+    )
+    .expect("marks two again");
+    assert_eq!(
+        looked_up(&conn),
+        Ok(read([
+            ("d-a", Some(&copied)),
+            ("d-b", Some(&copied)),
+            ("d-c", Some(&alone)),
+            ("d-e", Some(&ranged))
+        ])),
+        "marking again replaces what each read"
     );
 }
 
@@ -361,6 +490,47 @@ fn a_split_sets_apart_each_pair_at_the_bar_tying_the_file_to_its_work() {
     assert_eq!(splits_for(&conn, 999, "d-r"), Ok(None), "no pair is 999");
 }
 
+/// The volume a Split keeps a work apart from carries its range's end, so the
+/// panel names a range by both its ends and not as its first volume.
+#[test]
+fn a_pair_kept_apart_names_the_other_works_range() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_root(&conn, 1, "/srv/volumes");
+    let first = plant_work(&conn, "first", Some(1.0), "rtl", None, 1, &["d-first"]);
+    let range = plant_work(&conn, "range", Some(1.0), "rtl", None, 1, &["d-range"]);
+    conn.execute("UPDATE work SET volume_end = 3 WHERE id = ?1", [range])
+        .expect("makes it a range");
+    store(
+        &conn,
+        &[a_pair("d-first", "d-range", 0.95)],
+        "d-first",
+        VERSION,
+        1,
+    )
+    .expect("stores the pair");
+    conn.execute("UPDATE content_match SET state = 'split'", [])
+        .expect("splits it");
+
+    let named = |work: i64| -> Vec<(String, Option<f64>, Option<f64>)> {
+        super::marks(&conn, work)
+            .expect("reads the marks")
+            .kept_apart
+            .into_iter()
+            .map(|kept| (kept.slug, kept.volume, kept.volume_end))
+            .collect()
+    };
+
+    assert_eq!(
+        (named(first), named(range)),
+        (
+            vec![("range".to_owned(), Some(1.0), Some(3.0))],
+            vec![("first".to_owned(), Some(1.0), None)]
+        ),
+        "each side names the other, the range by both its ends"
+    );
+}
+
 /// A work at `volume` reading `reading` in `series`, with one edition whose
 /// members hold `digests`, each under directory `root`. Answers the work's id.
 fn plant_work(
@@ -407,7 +577,8 @@ fn plant_prints(conn: &Connection, digest: &str, version: u32, outcome: &str) {
     .unwrap_or_else(|e| panic!("plants {digest}'s prints: {e}"));
 }
 
-/// Seven files, each kept out by one condition alone or let in. `/srv/raw` is
+/// Eight files, each kept out by one condition alone or let in; a range
+/// book takes part with its range's end. `/srv/raw` is
 /// in a library switched off; `d-copy`'s primary sits there, and its copy in
 /// `/srv/copies`, recorded only as a `member_root` row, is what reaches it.
 #[test]
@@ -438,6 +609,9 @@ fn participants_are_sole_members_of_volumed_works_with_whole_prints_a_matching_l
     plant_work(&conn, "partial", Some(4.0), "rtl", None, 1, &["d-partial"]);
     plant_work(&conn, "older", Some(5.0), "rtl", None, 1, &["d-older"]);
     plant_work(&conn, "off", Some(6.0), "rtl", None, 2, &["d-off"]);
+    let range = plant_work(&conn, "range", Some(8.0), "rtl", None, 1, &["d-range"]);
+    conn.execute("UPDATE work SET volume_end = 10.0 WHERE id = ?1", [range])
+        .expect("makes it a range book of volumes 8 to 10");
     let with_copy = plant_work(&conn, "with_copy", Some(7.5), "ltr", None, 2, &["d-copy"]);
     conn.execute(
         "INSERT INTO member_root (member_id, root_id)
@@ -452,6 +626,7 @@ fn participants_are_sole_members_of_volumed_works_with_whole_prints_a_matching_l
         "d-unnumbered",
         "d-off",
         "d-copy",
+        "d-range",
     ] {
         plant_prints(&conn, digest, VERSION, "whole");
     }
@@ -477,8 +652,10 @@ fn participants_are_sole_members_of_volumed_works_with_whole_prints_a_matching_l
             sha256: "d-alone".to_owned(),
             prints: b"d-alone".to_vec(),
             work_id: alone,
+            set_key: "en".to_owned(),
             series_id: Some(9),
             volume: 1.0,
+            volume_end: None,
             reading: Direction::RightToLeft,
             libraries: BTreeSet::from([volumes]),
         }),
@@ -490,15 +667,32 @@ fn participants_are_sole_members_of_volumed_works_with_whole_prints_a_matching_l
             sha256: "d-copy".to_owned(),
             prints: b"d-copy".to_vec(),
             work_id: with_copy,
+            set_key: "en".to_owned(),
             series_id: None,
             volume: 7.5,
+            volume_end: None,
             reading: Direction::LeftToRight,
             libraries: BTreeSet::from([copies]),
         }),
         "d-copy takes part through its copy's directory, and only its library"
     );
+    assert_eq!(
+        named("d-range"),
+        Some(&Participant {
+            sha256: "d-range".to_owned(),
+            prints: b"d-range".to_vec(),
+            work_id: range,
+            set_key: "en".to_owned(),
+            series_id: None,
+            volume: 8.0,
+            volume_end: Some(10.0),
+            reading: Direction::RightToLeft,
+            libraries: BTreeSet::from([volumes]),
+        }),
+        "d-range takes part with its range's end"
+    );
     let order: Vec<&str> = taking_part.iter().map(|p| p.sha256.as_str()).collect();
-    assert_eq!(order, ["d-alone", "d-copy"], "by digest");
+    assert_eq!(order, ["d-alone", "d-copy", "d-range"], "by digest");
 }
 
 /// The lookup and the pair store know a file by its digest, so bytes two
@@ -522,6 +716,140 @@ fn a_digest_two_members_hold_takes_part_once() {
         found,
         [("d-twice", first)],
         "once, with the first member's work"
+    );
+}
+
+/// O401: Task 6's layouts, Foo v01's bytes again under another directory, and
+/// one volume's bytes under another series' name. After a scan's derive no
+/// digest is held by two members: the same bytes are one member and a spare,
+/// or a copy, so `participants` never has two members of a digest to choose
+/// between.
+#[test]
+fn no_scan_leaves_one_digest_in_two_members() {
+    let dir = crate::tests::tempdir("matches-one-member-per-digest");
+    let (one, other) = (dir.path().join("one"), dir.path().join("other"));
+    let write = crate::scan::tests::write_archive;
+    let copy = |from: &std::path::Path, to: &std::path::Path| {
+        std::fs::create_dir_all(to.parent().expect("a parent")).expect("mkdir");
+        std::fs::copy(from, to).expect("copies");
+    };
+    let foo = one.join("Foo");
+    write(&foo.join("Foo v01.cbz"), 3);
+    copy(&foo.join("Foo v01.cbz"), &foo.join("Foo v01 again.cbz"));
+    copy(
+        &foo.join("Foo v01.cbz"),
+        &other.join("Foo").join("Foo v01.cbz"),
+    );
+    write(&foo.join("Foo v02.cbz"), 5);
+    write(&foo.join("Foo v02 c09.cbz"), 3);
+    write(&foo.join("Foo v02 c10.cbz"), 3);
+    write(&foo.join("Foo v03 c09.cbz"), 3);
+    copy(
+        &foo.join("Foo v03 c09.cbz"),
+        &foo.join("Foo v03 c09 (1).cbz"),
+    );
+    write(&foo.join("Foo v03 c10.cbz"), 2);
+    write(&one.join("Qux").join("Qux v05.cbz"), 4);
+    copy(
+        &one.join("Qux").join("Qux v05.cbz"),
+        &one.join("Baz").join("Baz v06.cbz"),
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    for at in [&one, &other] {
+        let root = crate::scan::add_root(&conn, at).expect("adds");
+        crate::scan::scan_root(&conn, &root).expect("scans");
+    }
+
+    crate::derive::derive(&conn).expect("derives");
+
+    let counts = |sql: &str| -> Vec<i64> {
+        conn.prepare(sql)
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .expect(sql)
+    };
+    assert_eq!(
+        counts("SELECT count(*) FROM member GROUP BY sha256 HAVING count(*) > 1"),
+        Vec::<i64>::new(),
+        "no digest in two members"
+    );
+    assert_eq!(
+        (
+            counts("SELECT count(*) FROM spare WHERE how = 'bytes'"),
+            counts("SELECT count(*) FROM member_root GROUP BY member_id HAVING count(*) > 1"),
+        ),
+        (vec![3], vec![2]),
+        "three spares by bytes, and Foo v01's member under both directories"
+    );
+}
+
+/// O401's other half: a document imported over a scanned volume that lists its
+/// archive in a second edition beside its hub. It lands on the scanned work,
+/// whose directory the second member is restored under, and the scan's next
+/// derive leaves both standing: two members hold the digest, each its
+/// edition's only member, and it takes part once, as the first's.
+#[test]
+fn a_document_listing_a_scanned_archive_in_two_editions_takes_part_once() {
+    let dir = crate::tests::tempdir("matches-document-lists-twice");
+    let archive = dir.path().join("Foo").join("Foo v01.cbz");
+    crate::scan::tests::write_archive(&archive, 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, dir.path()).expect("adds");
+    crate::scan::scan_root(&conn, &root).expect("scans");
+    crate::derive::derive(&conn).expect("derives");
+    let (work, key, digest): (i64, String, String) = conn
+        .query_row(
+            "SELECT e.work_id, e.key, m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("the fixture: one member");
+    plant_prints(&conn, &digest, VERSION, "whole");
+    let member = format!(
+        r#"{{"path":"{}","sha256":"{digest}","pages":3}}"#,
+        archive.display()
+    );
+    let json = format!(
+        r#"{{"taiyaku":1,"work":{{"title":"Foo v01","reading":"rtl"}},
+            "editions":{{"{key}":{{"label":"Raw","members":[{member}]}},
+                         "en":{{"label":"English","members":[{member}]}}}},
+            "hub":"{key}","alignments":[]}}"#
+    );
+    let doc = taiyaku_core::Sidecar::from_json(&json).expect("the document parses");
+    let sidecar = dir.path().join("Foo v01.json");
+    std::fs::write(&sidecar, &json).expect("writes the document");
+    let landed = crate::import::sidecar(&conn, &doc, &sidecar).expect("imports");
+    crate::derive::derive(&conn).expect("derives again, as a scan's end does");
+
+    let holders: Vec<(i64, String, i64, i64)> = conn
+        .prepare(
+            "SELECT e.work_id, e.key,
+                    (SELECT count(*) FROM member o WHERE o.edition_id = e.id),
+                    (SELECT count(*) FROM member_root mr WHERE mr.member_id = m.id)
+               FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.sha256 = ?1 ORDER BY e.key",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([&digest], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect()
+        })
+        .expect("reads the members holding the digest");
+    let taking_part: Vec<(String, i64)> = participants(&conn, VERSION)
+        .expect("lists the participants")
+        .into_iter()
+        .map(|p| (p.sha256, p.work_id))
+        .collect();
+    assert_eq!(
+        (landed, holders, taking_part),
+        (
+            work,
+            vec![(work, "en".to_owned(), 1, 1), (work, key, 1, 1)],
+            vec![(digest, work)]
+        ),
+        "the document lands on the scanned work; each edition's one member holds the digest under its directory; it takes part once"
     );
 }
 
@@ -550,4 +878,115 @@ fn reach_names_each_directory_with_the_matching_libraries_that_reach_it() {
         "/srv/manga/raw, by its own library and the outer one's walk"
     );
     assert_eq!(reached.get(&3), None, "/srv/off, whose only library is off");
+}
+
+/// Spares of work `work`'s one edition, found by content, holding `digests`
+/// under directory `root`.
+fn plant_spares(conn: &Connection, work: i64, root: i64, digests: &[&str]) {
+    for (ordinal, digest) in (0_i64..).zip(digests) {
+        conn.execute(
+            "INSERT INTO spare (edition_id, sha256, root_id, path, pages, how, ordinal)
+             SELECT id, ?2, ?3, ?2, 3, 'content', ?4 FROM edition WHERE work_id = ?1",
+            rusqlite::params![work, digest, root, ordinal],
+        )
+        .unwrap_or_else(|e| panic!("plants spare {digest}: {e}"));
+    }
+}
+
+/// The id of a pair stored between `a` and `b` at `v`, `a` the smaller.
+fn stored_pair(conn: &Connection, a: &str, b: &str, v: f64) -> i64 {
+    store(conn, &[a_pair(a, b, v)], a, VERSION, 1).expect("stores");
+    conn.query_row(
+        "SELECT id FROM content_match WHERE sha_a = ?1 AND sha_b = ?2",
+        [a, b],
+        |r| r.get(0),
+    )
+    .expect("the pair")
+}
+
+/// A content copy is a spare of the set it joined: a Split of it, or of the
+/// set's member, sets apart each pair at the bar tying that file to the
+/// work's other files, spares among them, as a triangle through a spare
+/// would join the file again. Read from members alone, neither finds a mate.
+#[test]
+fn a_split_reads_the_works_spares_as_its_files() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_root(&conn, 1, "/srv/volumes");
+    let set = plant_work(&conn, "set", Some(5.0), "rtl", None, 1, &["d-a"]);
+    plant_spares(&conn, set, 1, &["d-b", "d-c"]);
+    let a_b = stored_pair(&conn, "d-a", "d-b", 0.97);
+    let a_c = stored_pair(&conn, "d-a", "d-c", 0.96);
+    let b_c = stored_pair(&conn, "d-b", "d-c", 0.95);
+
+    assert_eq!(
+        splits_for(&conn, a_b, "d-b"),
+        Ok(Some(vec![a_b, b_c])),
+        "b, a spare, on (a, b)"
+    );
+    assert_eq!(
+        splits_for(&conn, a_b, "d-a"),
+        Ok(Some(vec![a_b, a_c])),
+        "a, the member, on (a, b)"
+    );
+}
+
+/// A split pair whose two files are spares, each of a work showing another
+/// copy, is kept apart on each work, naming the other: a file the Split
+/// sent back can be its own set's spare by name.
+#[test]
+fn a_split_pair_of_spares_is_kept_apart_on_both_works() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_root(&conn, 1, "/srv/volumes");
+    let host = plant_work(&conn, "host", Some(5.0), "rtl", None, 1, &["d-host"]);
+    plant_spares(&conn, host, 1, &["d-a"]);
+    let own = plant_work(&conn, "own", Some(5.0), "rtl", None, 1, &["d-own"]);
+    plant_spares(&conn, own, 1, &["d-b"]);
+    let id = stored_pair(&conn, "d-a", "d-b", 0.97);
+    conn.execute("UPDATE content_match SET state = 'split'", [])
+        .expect("splits it");
+
+    let named = |work: i64| -> Vec<(i64, String)> {
+        super::marks(&conn, work)
+            .expect("reads the marks")
+            .kept_apart
+            .into_iter()
+            .map(|kept| (kept.id, kept.slug))
+            .collect()
+    };
+
+    assert_eq!(
+        (named(host), named(own)),
+        (vec![(id, "own".to_owned())], vec![(id, "host".to_owned())])
+    );
+}
+
+/// Forgetting takes the marks of the digests named and leaves every other,
+/// and a digest named with no mark is no error.
+#[test]
+fn forget_takes_the_marks_named_and_leaves_the_rest() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO match_lookup (sha256, fingerprint_version, scorer_version)
+         VALUES ('d-a', 1, 1), ('d-b', 1, 1), ('d-c', 1, 1);",
+    )
+    .expect("marks three digests looked up");
+
+    forget(
+        &conn,
+        &["d-a".to_owned(), "d-c".to_owned(), "d-z".to_owned()],
+    )
+    .expect("forgets d-a and d-c");
+
+    let left: BTreeSet<String> = looked_up(&conn)
+        .expect("reads the marks")
+        .into_keys()
+        .collect();
+    assert_eq!(
+        left,
+        BTreeSet::from(["d-b".to_owned()]),
+        "only d-b's mark stands"
+    );
 }

@@ -31,7 +31,7 @@ use axum::{
 };
 use std::sync::Arc;
 use taiyaku_library::browse::{self, CoverTarget};
-use taiyaku_library::matches;
+use taiyaku_library::{copies, matches};
 
 /// A `browse` failure, which is a 500 rather than anything a caller can fix:
 /// a sentence naming `what`, and `why`, the store's own text, in the log
@@ -71,6 +71,7 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
         "slug": w.slug,
         "title": w.title,
         "volume": w.volume,
+        "volume_end": w.volume_end,
         "aligned": w.aligned,
         "pages": w.pages,
         // **O84.** The edition this caller's reader will open, which is not
@@ -302,8 +303,12 @@ pub(crate) async fn one_series(
 /// `GET /api/library/works/{slug}` — one work.
 ///
 /// An administrator in a browser ([`crate::session::administers`]) is also
-/// sent the content matches of spec §6 ([`with_marks`]); any other caller
-/// neither key, since Split and Undo are an administrator's.
+/// sent the content matches of spec §6 ([`with_marks`]), each edition's
+/// copies ([`with_copies`]), each copy edition's set ([`with_sets`]) and
+/// the copy the automatic order would show beside a pick
+/// ([`with_automatic`]); any
+/// other caller none of these keys, since Split, Undo and the pick are an
+/// administrator's, and a spare's path and digest go to no reader.
 pub(crate) async fn work(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -339,6 +344,18 @@ pub(crate) async fn work(
                         Ok(marks) => with_marks(&mut body, &marks),
                         Err(why) => return failed("the work's content matches", &why),
                     }
+                    match copies::copies_of(conn, detail.card.id) {
+                        Ok(copies) => with_copies(&mut body, &copies),
+                        Err(why) => return failed("the work's copies", &why),
+                    }
+                    match copies::sets_of(conn, detail.card.id) {
+                        Ok(sets) => with_sets(&mut body, &sets),
+                        Err(why) => return failed("the work's copy editions", &why),
+                    }
+                    match copies::automatic_of(conn, detail.card.id) {
+                        Ok(automatic) => with_automatic(&mut body, &automatic),
+                        Err(why) => return failed("the work's automatic copies", &why),
+                    }
                 }
                 Json(body).into_response()
             }
@@ -351,7 +368,7 @@ pub(crate) async fn work(
 
 /// `marks` written into `body`, a work as [`work_json`] renders it: on each
 /// edition `matched`, `{id, score}` or `null`, and on the work `kept_apart`,
-/// each `{id, split, series, volume, slug}`.
+/// each `{id, split, series, volume, volume_end, slug}`.
 fn with_marks(body: &mut serde_json::Value, marks: &matches::Marks) {
     if let Some(editions) = body["editions"].as_array_mut() {
         for edition in editions {
@@ -373,10 +390,91 @@ fn with_marks(body: &mut serde_json::Value, marks: &matches::Marks) {
                 "split": kept.split,
                 "series": kept.series,
                 "volume": kept.volume,
+                "volume_end": kept.volume_end,
                 "slug": kept.slug,
             }))
             .collect::<Vec<_>>()
     );
+}
+
+/// `copies` written into `body`, a work as [`work_json`] renders it: on each
+/// edition holding a spare, `copies`, the shown copy's files and then its
+/// spares as [`copy_json`] renders each. An edition with no spare gets no
+/// key, as it has no copy to choose.
+fn with_copies(
+    body: &mut serde_json::Value,
+    copies: &std::collections::BTreeMap<String, Vec<copies::CopyCard>>,
+) {
+    if let Some(editions) = body["editions"].as_array_mut() {
+        for edition in editions {
+            if let Some(listed) = edition["key"].as_str().and_then(|key| copies.get(key)) {
+                edition["copies"] = listed.iter().map(copy_json).collect();
+            }
+        }
+    }
+}
+
+/// `sets` written into `body`, a work as [`work_json`] renders it: on each
+/// edition of a set whose copies are each an edition of their own, `set`,
+/// `{key, sha256, picked, path, height, how, pair}`: the key the set's best
+/// keeps, the digest a pick of this edition's copy names, whether a pick
+/// names it, and its first file's path, its page height and how it came to
+/// the work, `pair` `{id, score}` or `null`, as a copy's row has them.
+fn with_sets(
+    body: &mut serde_json::Value,
+    sets: &std::collections::BTreeMap<String, copies::SetCard>,
+) {
+    if let Some(editions) = body["editions"].as_array_mut() {
+        for edition in editions {
+            if let Some(set) = edition["key"].as_str().and_then(|key| sets.get(key)) {
+                edition["set"] = serde_json::json!({
+                    "key": set.key,
+                    "sha256": set.sha256,
+                    "picked": set.picked,
+                    "path": set.path,
+                    "height": set.height,
+                    "how": set.how.as_str(),
+                    "pair": set.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+                });
+            }
+        }
+    }
+}
+
+/// `automatic` written into `body`, a work as [`work_json`] renders it: on
+/// each edition whose set a pick orders, `automatic`, the digest of the
+/// first file of the copy Automatic would show. An edition
+/// showing that copy already gets no key.
+fn with_automatic(
+    body: &mut serde_json::Value,
+    automatic: &std::collections::BTreeMap<String, String>,
+) {
+    if let Some(editions) = body["editions"].as_array_mut() {
+        for edition in editions {
+            if let Some(digest) = edition["key"].as_str().and_then(|key| automatic.get(key)) {
+                edition["automatic"] = serde_json::json!(digest);
+            }
+        }
+    }
+}
+
+/// One copy: `{sha256, path, pages, height, shown, how, pair, picked}`, with
+/// `pair` `{id, score}` or `null`, and on a shown file `shown_by` too.
+fn copy_json(copy: &copies::CopyCard) -> serde_json::Value {
+    let mut json = serde_json::json!({
+        "sha256": copy.sha256,
+        "path": copy.path,
+        "pages": copy.pages,
+        "height": copy.height,
+        "shown": copy.shown,
+        "how": copy.how.as_str(),
+        "pair": copy.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+        "picked": copy.picked,
+    });
+    if copy.shown {
+        json["shown_by"] = serde_json::json!(copy.shown_by.map(copies::ShownBy::as_str));
+    }
+    json
 }
 
 /// The `?q=` a search carries, and its optional `?library=`.

@@ -300,6 +300,76 @@ fn a_library_answers_its_own_switch_and_no_library_answers_none() {
     );
 }
 
+/// The copies switch is off for a library until an admin turns it on, is one
+/// library's alone, and leaves matching by content as it was.
+#[test]
+fn making_each_copy_an_edition_is_one_library_s_alone() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = create(&conn, "Manga").expect("creates");
+    let b = create(&conn, "Books").expect("creates");
+    let switches = |id: i64| {
+        let listed = list(&conn)
+            .expect("lists")
+            .into_iter()
+            .find(|l| l.id == id)
+            .expect("listed");
+        (listed.each_copy_an_edition, listed.match_by_content)
+    };
+    assert_eq!(
+        switches(a),
+        (false, true),
+        "Manga starts with copies spares"
+    );
+
+    set_each_copy_an_edition(&conn, a, true).expect("turns it on");
+    assert_eq!(
+        switches(a),
+        (true, true),
+        "Manga makes each copy an edition"
+    );
+    assert_eq!(switches(b), (false, true), "Books keeps its copies spares");
+
+    set_each_copy_an_edition(&conn, a, false).expect("turns it back off");
+    assert_eq!(
+        switches(a),
+        (false, true),
+        "Manga's copies are spares again"
+    );
+
+    assert_eq!(
+        set_each_copy_an_edition(&conn, 999, true),
+        Err(SwitchError::Missing(999))
+    );
+    assert_eq!(switches(a), (false, true), "an unknown id switched nothing");
+    assert_eq!(switches(b), (false, true), "an unknown id switched nothing");
+}
+
+#[test]
+fn a_library_answers_its_own_copies_switch_and_no_library_answers_none() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = create(&conn, "Manga").expect("creates");
+    let b = create(&conn, "Books").expect("creates");
+    set_each_copy_an_edition(&conn, a, true).expect("turns it on");
+
+    assert_eq!(
+        each_copy_an_edition_of(&conn, a),
+        Ok(Some(true)),
+        "Manga is on"
+    );
+    assert_eq!(
+        each_copy_an_edition_of(&conn, b),
+        Ok(Some(false)),
+        "Books is off"
+    );
+    assert_eq!(
+        each_copy_an_edition_of(&conn, 999),
+        Ok(None),
+        "there is no library 999"
+    );
+}
+
 /// Every library's name, by name.
 fn names(conn: &Connection) -> Vec<String> {
     list(conn)
