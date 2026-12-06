@@ -169,6 +169,19 @@ describe('wasmResolver', () => {
     expect(hoisted.init).toHaveBeenCalledTimes(1)
   })
 
+  // The warm-up the reader starts beside the sidecar read (`startup.ts`'s
+  // `warmWasm`) is the memo `wasmResolver` awaits, not one of its own: a
+  // second `once(init)` would run `init` a second time here, and race the
+  // first the way two bare calls do where the two overlap.
+  it('warms the module through the memo wasmResolver awaits', async () => {
+    hoisted.fromJson.mockReturnValue(fakeSidecar())
+    vi.resetModules()
+    const fresh = await import('../src/resolver')
+    await fresh.ensureWasmInit()
+    await fresh.wasmResolver('{}')
+    expect(hoisted.init).toHaveBeenCalledTimes(1)
+  })
+
   // "only the module initialisation is shared, not the parse" — each call
   // gets its own `WasmSidecar`, read from whichever fake `fromJson` was
   // told to return for that call.

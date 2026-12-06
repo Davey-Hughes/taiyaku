@@ -125,6 +125,21 @@ describe('tiles', () => {
     }
   })
 
+  // A tile's address names its page's member and offset, which only the
+  // slot can give: the two halves of a spread share a page and so a version.
+  it('adds each tile’s version, asked by its slot, to its address', () => {
+    const tileVersion = vi.fn((slot: number) => `m-${slot}-1-j1`)
+    const host = mount(<Filmstrip {...props({ tileVersion })} />)
+    expect(
+      [...host.querySelectorAll('img')].map((img) => img.getAttribute('src')),
+    ).toEqual(
+      slots.map(
+        ({ page }, slot) =>
+          `/api/works/gotoubun-v01/en-mono/pages/${page}/thumb?w=160&v=m-${slot}-1-j1`,
+      ),
+    )
+  })
+
   // The half badge and the half-aware alt text both exist so a joined
   // spread's two correction tiles — same thumbnail, same base alt text —
   // can be told apart. A slot with no half gets neither.

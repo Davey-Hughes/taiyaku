@@ -194,6 +194,12 @@ export interface FilmstripProps {
   /** Every slot of `edition`, in order — the same table the page renderer resolves from. */
   slots: Position[]
   /**
+   * The `?v=` of the tile `slot` shows (`assetVersion.ts`), or none, where
+   * its address carries no version. Asked by slot because only a slot names
+   * the member page a version is built from.
+   */
+  tileVersion?: (slot: number) => string | undefined
+  /**
    * `groups(slots, mode, reading)` while reading — reused, not re-derived, so
    * the tiles pair exactly as the page view does. While `correcting` is set,
    * this is `pairing.ts`'s `correctionTiles(slots)` instead: one tile per
@@ -323,6 +329,7 @@ export function Filmstrip({
   work,
   edition,
   slots,
+  tileVersion,
   groups,
   currentIndex,
   anchor,
@@ -697,14 +704,10 @@ export function Filmstrip({
 
   // Kept current after every render rather than listed as a dependency of
   // the effect below: `units` (`groups.map(tileUnits)`) is a new array on
-  // every render regardless of whether the tiles it describes changed —
-  // `App.tsx` computes `grouped` straight in its render body with no
-  // `useMemo`, so `groups` itself is a new reference on every `App`
-  // re-render, including one triggered by nothing more than the
-  // reading-time readout ticking. Depending on it directly would tear the
-  // scroll listener down and reattach it on nearly every one of those
-  // re-renders — the same per-event cost the rAF throttle below exists to
-  // avoid. `onScroll` only needs whichever `units` was current as of the
+  // every render of this component, whether or not the tiles it describes
+  // changed. Depending on it directly would tear the scroll listener down
+  // and reattach it on each of those renders — the same per-event cost the
+  // rAF throttle below exists to avoid. `onScroll` only needs whichever `units` was current as of the
   // frame it handles, so a ref updated after every render gives it that
   // without resubscribing.
   //
@@ -825,9 +828,9 @@ export function Filmstrip({
   // direction needed at all.
   //
   // Attached once per mount (empty deps) rather than re-attached whenever
-  // `groups` changes: `groups` is a new array on every `App` re-render (see
-  // `unitsRef` above), so keying off it would tear both listeners down and
-  // reattach them on essentially every render. `units` is read through
+  // `units` changes: `units` is a new array on every render (see `unitsRef`
+  // above), so keying off it would tear both listeners down and reattach
+  // them on every render. `units` is read through
   // `unitsRef`, so nothing render-scoped is captured and one mount's
   // listeners stay correct for the component's whole lifetime. `Filmstrip`
   // itself is unmounted and remounted whenever the chrome is toggled
@@ -1346,7 +1349,13 @@ export function Filmstrip({
                 }}
               >
                 <img
-                  src={thumbUrl(work, edition, page, tileEdge)}
+                  src={thumbUrl(
+                    work,
+                    edition,
+                    page,
+                    tileEdge,
+                    tileVersion?.(slot),
+                  )}
                   // 1-based — this is read by a person, and `page` itself
                   // (used for `thumbUrl` above) stays the zero-based value the
                   // server expects, the same boundary convention `App.tsx`'s

@@ -38,6 +38,7 @@ export function BookFootnote({
   work,
   edition,
   furigana,
+  imageVersion,
   lang,
   page,
   near,
@@ -49,6 +50,8 @@ export function BookFootnote({
   work: string
   edition: string
   furigana: boolean
+  /** `edition`'s `image_version`, which the note's images' addresses carry. */
+  imageVersion?: string
   lang?: string
   page?: string
   near?: { left: number; right: number; top: number; bottom: number }
@@ -137,6 +140,7 @@ export function BookFootnote({
             work={work}
             edition={edition}
             furigana={furigana}
+            imageVersion={imageVersion}
           />
         </p>
         <button type="button" className="reader-button" onClick={onGo}>

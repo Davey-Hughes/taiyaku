@@ -1,0 +1,160 @@
+/**
+ * The screens the routes draw from chunks of their own: both readers, and
+ * the screens a library's first paint never draws. `Routes.tsx` keeps the
+ * Library view, the series page and the shell in the entry chunk, so a tab
+ * opened on the library waits on no second fetch before its first paint;
+ * each screen here is fetched the first time its route draws it, and a
+ * reader's sooner, as the pointer or focus reaches a link to it, or as a
+ * tab opens at its address (`preloadReaderForPath`).
+ *
+ * `Search` stays in the entry chunk: it is a redirect to the Library view,
+ * which is there already.
+ */
+import {
+  type ComponentProps,
+  type ComponentType,
+  createElement,
+  type ReactNode,
+  useEffect,
+  useState,
+} from 'react'
+import { matchPath } from 'react-router'
+import type { AppProps } from './App'
+import type { BookReader } from './BookReader'
+import { PageNotLoaded, ReaderNotLoaded } from './ChunkFailed'
+import { READER_PATHS } from './keptPage'
+
+/** A screen drawn from its chunk, which `load` fetches. */
+export interface ChunkScreen<P> {
+  (props: P): ReactNode
+  /**
+   * Fetches the chunk, once however often it is asked while that fetch is
+   * out or once it has landed; a fetch that failed is made again.
+   */
+  load: () => Promise<ComponentType<P>>
+}
+
+/**
+ * The screen `fetch` brings, drawn from its chunk: `ground` until it lands,
+ * and in the render that reaches it once it has. **Nothing here suspends:**
+ * React reveals what replaces a committed Suspense fallback no sooner than
+ * 300 ms after that commit (`FALLBACK_THROTTLE_MS` in react-dom), however
+ * soon the chunk lands, so a reader that suspended on its chunk would open
+ * that much late. A state update made as it lands is drawn at once.
+ */
+function chunk<P extends object>(
+  fetch: () => Promise<ComponentType<P>>,
+  failed: ComponentType<P>,
+  ground: () => ReactNode = () => null,
+): ChunkScreen<P> {
+  let landed: ComponentType<P> | undefined
+  let fetching: Promise<ComponentType<P>> | undefined
+  const load = () => {
+    fetching ??= fetch().then(
+      (screen) => {
+        landed = screen
+        return screen
+      },
+      (error: unknown) => {
+        // Forgotten, so the next ask fetches again: a failed fetch made
+        // ahead of the route, by a hover, costs the route nothing.
+        fetching = undefined
+        throw error
+      },
+    )
+    return fetching
+  }
+  const Screen = (props: P) => {
+    // What this mount's own fetch brought. `landed` as well, for a chunk
+    // that landed before the mount, or while a hidden `Activity` held its
+    // effect back. The type goes from none to the screen (or `failed`)
+    // once, and never between screens, so the screen mounts once: a reader
+    // that mounted again would open its work twice.
+    const [arrived, setArrived] = useState<ComponentType<P>>()
+    const type = arrived ?? landed
+    useEffect(() => {
+      if (type) return
+      // An unmounted mount's answer is dropped, so a remount under
+      // `StrictMode` logs a failure once.
+      let live = true
+      load().then(
+        (screen) => {
+          if (live) setArrived(() => screen)
+        },
+        // A failed fetch the route made draws `failed`, which says to
+        // reload (`ChunkFailed.tsx` says why), and logs why: a module that
+        // throws as it is evaluated is a defect, which a reload does not
+        // mend.
+        (error: unknown) => {
+          if (!live) return
+          console.error(error)
+          setArrived(() => failed)
+        },
+      )
+      return () => {
+        live = false
+      }
+    }, [type])
+    return type ? createElement(type, props) : ground()
+  }
+  return Object.assign(Screen, { load })
+}
+
+export const LazyApp = chunk<AppProps>(
+  () => import('./App').then((module) => module.default),
+  ReaderNotLoaded,
+)
+
+// While its chunk loads, the book draws the root `BookReader` draws until
+// its book is read: empty, busy, and a `.reader`, which grounds the page
+// black from the first frame as `.reader-route` does a comic's.
+export const LazyBookReader = chunk<ComponentProps<typeof BookReader>>(
+  () => import('./BookReader').then((module) => module.BookReader),
+  ReaderNotLoaded,
+  () =>
+    createElement('main', {
+      className: 'reader book-reader',
+      'aria-busy': 'true',
+    }),
+)
+
+export const LazyConfig = chunk(
+  () => import('./Config').then((module) => module.Config),
+  PageNotLoaded,
+)
+
+export const LazyProposals = chunk(
+  () => import('./Proposals').then((module) => module.Proposals),
+  PageNotLoaded,
+)
+
+export const LazyAccount = chunk(
+  () => import('./Account').then((module) => module.Account),
+  PageNotLoaded,
+)
+
+export const LazyAbout = chunk(
+  () => import('./About').then((module) => module.About),
+  PageNotLoaded,
+)
+
+export const LazyLicence = chunk(
+  () => import('./Licence').then((module) => module.Licence),
+  PageNotLoaded,
+)
+
+/**
+ * Fetches the chunk of the reader `path` opens, where it is a reader's: a
+ * link to a work calls this as the pointer or focus reaches it, so the click
+ * that follows finds the reader landed. The chunk alone: what the reader
+ * reads is asked for only as it opens. A fetch that fails is left to the
+ * route, which fetches again.
+ */
+export function preloadReaderForPath(path: string): void {
+  const reader = matchPath(READER_PATHS[0], path)
+    ? LazyApp
+    : matchPath(READER_PATHS[1], path)
+      ? LazyBookReader
+      : undefined
+  reader?.load().catch(() => undefined)
+}

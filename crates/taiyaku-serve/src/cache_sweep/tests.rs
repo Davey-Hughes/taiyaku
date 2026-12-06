@@ -868,3 +868,46 @@ async fn the_sweep_of_a_state_reads_both_its_cache_directories() {
         assert!(!path.exists(), "{} goes", path.display());
     }
 }
+
+/// The sweep `serve` runs reaches the book cache beside the page caches: an
+/// orphan and a leftover there go by name, and under the cap the book file
+/// used longest ago goes first.
+#[tokio::test]
+async fn the_sweep_of_a_state_reads_its_book_cache_under_the_cap() {
+    let (_router, state, _fixture) =
+        crate::test_support::router_over_two_scanned_volumes_of_decodable_pages();
+    let held: String = state
+        .library
+        .conn()
+        .query_row("SELECT sha256 FROM member LIMIT 1", [], |row| row.get(0))
+        .expect("reads a member's digest");
+    let books = state.book_cache_dir();
+    std::fs::create_dir_all(&books).expect("makes the books directory");
+    let started = started();
+    let pins = "1".repeat(64);
+    let read = books.join(format!("{held}-read-v1.zst"));
+    let aligned = books.join(format!("{held}-{UNHELD}-{pins}-align-v1.zst"));
+    let orphan = books.join(format!("{UNHELD}-read-v1.zst"));
+    let leftover = taiyaku_read::atomic::temp_path(&read, "zst");
+    plant_used(&read, 400, started, 2);
+    plant_used(&aligned, 200, started, 1);
+    plant(&orphan, 50);
+    plant_used(&leftover, 10, started, 1);
+
+    let swept = sweep(&state, 300, started).expect("sweeps");
+
+    assert_eq!(
+        swept,
+        Swept {
+            orphans: tally(1, 50),
+            leftovers: tally(1, 10),
+            evicted: tally(1, 400),
+            left: tally(1, 200),
+            ..Swept::default()
+        }
+    );
+    assert!(aligned.exists(), "the book file used last stays");
+    for path in [&read, &orphan, &leftover] {
+        assert!(!path.exists(), "{} goes", path.display());
+    }
+}

@@ -8,11 +8,12 @@
  * `session.ts`, then `pairing.ts`, and finally an `<img src>` — or because it
  * pins a rule that lives in `App.tsx` itself and nowhere else (the six mirror
  * refs, the refs assigned during render, `resolver.dispose()` after a
- * correction lands and never before). The order the load's four reads happen
- * in is deliberately *not* pinned here: it is `startup.ts`'s property (see
- * that file's own `openWork` tests), and `STARTUP_PORTS` binds each read by
- * name with an incompatible type per field, so no change to `App.tsx` can put
- * them out of order without failing to compile.
+ * correction lands and never before). When the load's four reads are sent
+ * and what waits on which is deliberately *not* pinned here: it is
+ * `startup.ts`'s property (see that file's own `openWork` tests), and
+ * `STARTUP_PORTS` binds each read by name with an incompatible type per
+ * field, so no change to `App.tsx` can swap two of them without failing to
+ * compile.
  *
  * ### How this file reaches `App.tsx`
  *
@@ -60,10 +61,17 @@ import {
 } from 'vitest'
 import { deferred } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
-import { Unauthenticated, WorkMissing, WorkNotFound } from '../src/api'
+import {
+  OPENING_SAVE_WAIT_MS,
+  Unauthenticated,
+  WorkMissing,
+  WorkNotFound,
+} from '../src/api'
 import type { WorkDetail } from '../src/library'
 import type { NotesDoc } from '../src/notes'
+import { groups } from '../src/pairing'
 import type { Resolver } from '../src/resolver'
+import { allSlots } from '../src/startup'
 import { focused } from './support/focused'
 import { mount, rerender } from './support/mount'
 
@@ -90,6 +98,9 @@ const ports = vi.hoisted(() => ({
   listKeys: vi.fn(),
   listSessions: vi.fn(),
   wasmResolver: vi.fn(),
+  // `resolver.ts`'s `ensureWasmInit`, the warm-up `STARTUP_PORTS` starts
+  // beside the reads.
+  ensureWasmInit: vi.fn(),
   // `library.ts`'s `work()`: the top bar's title and the editions' labels
   // (spec 2026-09-17 §8.3), fetched once beside the load.
   workDetail: vi.fn(),
@@ -106,7 +117,21 @@ vi.mock('taiyaku-wasm', () => ({
   },
 }))
 
-vi.mock('../src/resolver', () => ({ wasmResolver: ports.wasmResolver }))
+vi.mock('../src/resolver', () => ({
+  wasmResolver: ports.wasmResolver,
+  ensureWasmInit: ports.ensureWasmInit,
+}))
+
+// Counted rather than replaced: both run for real, and what a render that
+// moves nothing costs is asserted on how often they ran.
+vi.mock('../src/startup', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/startup')>()
+  return { ...real, allSlots: vi.fn(real.allSlots) }
+})
+vi.mock('../src/pairing', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/pairing')>()
+  return { ...real, groups: vi.fn(real.groups) }
+})
 
 // `importOriginal` rather than a hand-written object: `pageUrl` and `thumbUrl`
 // are pure string builders and every `<img src>` assertion below is only worth
@@ -294,6 +319,7 @@ beforeEach(() => {
     }),
   )
   ports.wasmResolver.mockImplementation(async () => resolver)
+  ports.ensureWasmInit.mockResolvedValue(undefined)
   ports.workDetail.mockResolvedValue(libraryDetail())
 })
 
@@ -382,6 +408,30 @@ async function openGated(props: Opening = {}): Promise<HTMLElement> {
     <Gate>
       <App work={WORK} onLeave={noop} {...props} />
     </Gate>,
+  )
+  await settle()
+  return host
+}
+
+/**
+ * The server's half of a page's and a tile's `?v=`, as `GET /api/me` sends it
+ * (`asset_versions`). Its own account rather than `administrator`'s, so every
+ * other test here reads the addresses a reader builds without one.
+ */
+const versioned: Gated = {
+  ...administrator,
+  who: {
+    ...administrator.who,
+    asset_versions: { page: '2-j1', tile: '1-j1', jxl: '1' },
+  },
+}
+
+/** `open`, signed in as an account the server sends `asset_versions`. */
+async function openVersioned(): Promise<HTMLElement> {
+  const host = mount(
+    <GateContext value={versioned}>
+      <App work={WORK} onLeave={noop} />
+    </GateContext>,
   )
   await settle()
   return host
@@ -702,6 +752,23 @@ describe('opening a work', () => {
     expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/2')])
     expect(logged).toHaveBeenCalledWith(expect.any(Error))
     logged.mockRestore()
+  })
+
+  /**
+   * `STARTUP_PORTS` binds the warm-up beside the reads. Without it the reader
+   * still opens, `wasmResolver` awaiting the same memo, but fetches and
+   * compiles the module only once the sidecar has answered.
+   */
+  it('starts the wasm module beside the reads', async () => {
+    await open()
+    expect(ports.ensureWasmInit).toHaveBeenCalled()
+  })
+
+  /** A notes read the network holds open costs the reader their notes, never their pages. */
+  it('draws the first page while the notes read is still out', async () => {
+    ports.getNotes.mockReturnValue(new Promise(() => {}))
+    const host = await open()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/2')])
   })
 
   it('does not write the position back on the load that restored it', async () => {
@@ -2562,6 +2629,16 @@ describe('a borrowed page where the viewed edition has none', () => {
     expect(host.textContent).not.toContain('No en page for')
   })
 
+  it('draws the lender page at the lender’s version', async () => {
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    const host = await openVersioned()
+    press('2')
+    await settle()
+    expect(pages(host)).toEqual([
+      expect.stringMatching(/\/vol-01\/fan\/pages\/5\?w=\d+&v=fan-5-2-j1$/),
+    ])
+  })
+
   it('the mark reveals the Gap and its offers', async () => {
     const host = await swapOntoUnpaired()
     click(button(host, 'borrowed from fan page 6'))
@@ -2843,6 +2920,75 @@ describe('correcting a pairing', () => {
     // nothing here has been written.
     expect(host.textContent).toContain('Pair')
     expect(resolver.dispose).not.toHaveBeenCalled()
+  })
+})
+
+// ---- what a render that moves nothing costs ---------------------------------
+
+/**
+ * The slots, the credit pages, the set skipped and the grouping are read on
+ * every render — a pointer move, a bar shown, the reading clock's tick — and
+ * the first two cross the wasm boundary, once per slot for the slots. Each is
+ * remembered, and asked again only when what it was asked for changes.
+ */
+describe('what a render that moves nothing costs', () => {
+  const asked = () => [
+    vi.mocked(resolver.credits).mock.calls.length,
+    vi.mocked(allSlots).mock.calls.length,
+    vi.mocked(groups).mock.calls.length,
+  ]
+
+  /** Skipping on, so the set skipped is built on every render too, and a fresh one would regroup. */
+  it('asks the resolver and regroups nothing a render before it already answered', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.credits',
+      JSON.stringify({ skip: true, panel: true }),
+    )
+    vi.spyOn(resolver, 'credits')
+    const host = await open()
+    const before = asked()
+    expect(before.every((count) => count > 0)).toBe(true)
+
+    press('?')
+    expect(dialog(host, 'Keyboard help')).not.toBeNull()
+    await advance(30_000)
+    expect(asked()).toEqual(before)
+  })
+
+  it('asks again for the edition a swap moves to', async () => {
+    const credits = vi.spyOn(resolver, 'credits')
+    await open()
+    press('2')
+    await settle()
+    expect(credits).toHaveBeenLastCalledWith('en')
+    expect(allSlots).toHaveBeenLastCalledWith(resolver, 'en')
+  })
+
+  /**
+   * A stale correction's re-read installs a new resolver and leaves the
+   * reader on the edition they were on, every name the same: only the
+   * resolver's identity says the answers already in hand are the old one's.
+   */
+  it('asks the resolver a re-read installs, on the edition it was already on', async () => {
+    ports.patchAlignment.mockRejectedValue(
+      new Error('correcting vol-01: 412 this work changed since you read it'),
+    )
+    const host = await open()
+    const reread = disposable()
+    const credits = vi.spyOn(reread, 'credits')
+    ports.getSidecarWithEtag.mockResolvedValue({
+      json: sidecarJson('fragmented'),
+      etag: 's9',
+    })
+    ports.wasmResolver.mockResolvedValue(reread)
+    press('c')
+    pick(host, 3)
+    click(button(host, 'Confirm'))
+    await settle()
+    await settle()
+    expect(resolver.dispose).toHaveBeenCalledTimes(1)
+    expect(credits).toHaveBeenLastCalledWith('raw')
+    expect(allSlots).toHaveBeenCalledWith(reread, 'raw')
   })
 })
 
@@ -3916,6 +4062,131 @@ describe('prefetch', () => {
     expect(rung(drawn)).not.toBe(rung(before))
     expect(warmed).toContain(drawn)
   })
+
+  // The browser's decoded-image cache is keyed by the address: a `v` the
+  // drawn cell carries and the prefetch does not, or the other way round,
+  // warms an address no turn draws (O110).
+  it('warms the URL the next page is drawn at, its version included', async () => {
+    const requested = recordImages()
+    const host = await openVersioned()
+    const { warmed, drawn } = await turn(host, requested)
+    expect(drawn).toMatch(/\/raw\/pages\/3\?w=\d+&v=raw-3-2-j1$/)
+    expect(warmed).toContain(drawn)
+  })
+
+  it('warms at low priority, and decodes the page a turn lands on at high', async () => {
+    const asked: [string, string | undefined][] = []
+    class RecordingImage {
+      fetchPriority?: string
+      private url = ''
+      get src() {
+        return this.url
+      }
+      set src(value: string) {
+        this.url = value
+        asked.push([value, this.fetchPriority])
+      }
+      decode() {
+        return Promise.resolve()
+      }
+    }
+    vi.stubGlobal('Image', RecordingImage)
+    const host = await open()
+    const warmed = [...asked]
+    expect(warmed.length).toBeGreaterThan(0)
+    expect(new Set(warmed.map(([, priority]) => priority))).toEqual(
+      new Set(['low']),
+    )
+    press('ArrowLeft')
+    await settle()
+    const [drawn] = pages(host)
+    expect(asked.slice(warmed.length)).toContainEqual([drawn, 'high'])
+  })
+})
+
+// ---- a page's address, kept for good ----------------------------------------
+
+/**
+ * A page or a tile is kept by the browser for good only at the address whose
+ * `v` names its bytes: the member and the offset the core gives for its slot
+ * (`Resolver.memberPage`; the fake names the edition as the digest), and the
+ * server's half from `GET /api/me`.
+ */
+describe('a page’s address, kept for good', () => {
+  it('draws the page at the version of the member page its slot shows', async () => {
+    const host = await openVersioned()
+    expect(pages(host)).toEqual([
+      expect.stringMatching(/\/raw\/pages\/2\?w=\d+&v=raw-2-2-j1$/),
+    ])
+  })
+
+  it('draws a compared page at its own edition’s version', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    const host = await openVersioned()
+    expect(
+      [...(host.querySelector('.compared')?.querySelectorAll('img') ?? [])]
+        .map((img) => img.getAttribute('src') ?? '')
+        .map((src) => new URL(src, 'http://reader.test').searchParams.get('v'))
+        .sort(),
+    ).toEqual(['en-2-2-j1', 'raw-2-2-j1'])
+  })
+
+  it('draws each tile at its own tile version', async () => {
+    const host = await openVersioned()
+    press('Tab')
+    const tiles = [...host.querySelectorAll('img')]
+      .map((img) => img.getAttribute('src') ?? '')
+      .filter((src) => src.includes('/thumb'))
+    expect(tiles).toHaveLength(6)
+    for (const [page, src] of tiles.entries()) {
+      expect(src).toMatch(
+        new RegExp(`/raw/pages/${page}/thumb\\?w=\\d+&v=raw-${page}-1-j1$`),
+      )
+    }
+  })
+
+  // Correcting, the strip shows `pending.to`'s tiles, so their versions
+  // name that edition's member pages, not the edition read.
+  it('draws the tiles a correction picks from at that edition’s tile versions', async () => {
+    const host = await openVersioned()
+    press('c')
+    const tiles = [...host.querySelectorAll('img')]
+      .map((img) => img.getAttribute('src') ?? '')
+      .filter((src) => src.includes('/thumb'))
+    expect(tiles).toHaveLength(6)
+    for (const [page, src] of tiles.entries()) {
+      expect(src).toMatch(
+        new RegExp(`/en/pages/${page}/thumb\\?w=\\d+&v=en-${page}-1-j1$`),
+      )
+    }
+  })
+
+  it('builds no version for an account the server sends none', async () => {
+    const host = await open()
+    press('Tab')
+    for (const src of [...host.querySelectorAll('img')].map(
+      (img) => img.getAttribute('src') ?? '',
+    )) {
+      expect(src).not.toContain('v=')
+    }
+  })
+
+  // A render asks for every page and tile it draws, and each answer crosses
+  // the wasm boundary: one per slot, not one per render.
+  it('asks the resolver for a slot’s member page once, however many renders draw it', async () => {
+    const memberPage = vi.spyOn(resolver, 'memberPage')
+    const host = await openVersioned()
+    press('Tab')
+    const before = memberPage.mock.calls.length
+    expect(before).toBeGreaterThan(0)
+    press('?')
+    expect(dialog(host, 'Keyboard help')).not.toBeNull()
+    await advance(30_000)
+    expect(memberPage.mock.calls.length).toBe(before)
+  })
 })
 
 // ---- the panels' own controls ----------------------------------------------
@@ -4018,6 +4289,90 @@ describe('the panels, driven by pointer rather than key', () => {
     // The panel closes; the edits stay, because going to a note is not
     // finishing with the ones already touched.
     expect(dialog(host, 'All notes')).toBeNull()
+  })
+})
+
+// ---- notes that arrive after the first page — O564 ---------------------------
+
+describe('notes that arrive after the first page — O564', () => {
+  /**
+   * `n` waits for the notes read, as the book reader's note does: a note
+   * made before it answers would be lost, `writeGate` waiting for a document
+   * and nothing sending the note again once one arrives.
+   */
+  it('offers no note until the notes read has answered', async () => {
+    const held = deferred<{ doc: NotesDoc; etag: string }>()
+    ports.getNotes.mockReturnValue(held.promise)
+    const host = await open()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/2')])
+    expect(press('n').defaultPrevented).toBe(true)
+    expect(dialog(host, 'Note')).toBeNull()
+
+    await act(async () => {
+      held.resolve({ doc: emptyNotes(), etag: 'n1' })
+    })
+    await settle()
+    press('n')
+    type(host.querySelector('textarea') as HTMLTextAreaElement, 'kept')
+    await advance(700)
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    expect(ports.putNotes.mock.calls[0][1]).toBe('n1')
+  })
+})
+
+// ---- a reader opened again while its notes write is out — O657 -------------
+
+describe('a reader opened again while its notes write is out — O657', () => {
+  const reader = () => (
+    <GateContext value={administrator}>
+      <App work={WORK} onLeave={noop} />
+    </GateContext>
+  )
+
+  /** Closes the reader with a note still in its 700 ms, so closing sends it, held open. */
+  async function closedMidWrite() {
+    const write = deferred<{ doc: NotesDoc; etag: string }>()
+    const host = await open()
+    press('n')
+    type(host.querySelector('textarea') as HTMLTextAreaElement, 'kept')
+    ports.putNotes.mockReturnValue(write.promise)
+    rerender(null)
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    expect(ports.getNotes).toHaveBeenCalledTimes(1)
+    return { host, write }
+  }
+
+  /**
+   * Read before that write answers, the notes would be the document from
+   * before it, and the next edit would meet a 412 and merge a note just
+   * deleted back over it, told another device had written.
+   */
+  it("reads its notes once the closed reader's write has answered, drawing its page first", async () => {
+    const { host, write } = await closedMidWrite()
+    rerender(reader())
+    await settle()
+    expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/2')])
+    expect(ports.getNotes).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      write.resolve({ doc: emptyNotes(), etag: 'n2' })
+    })
+    await settle()
+    expect(ports.getNotes).toHaveBeenCalledTimes(2)
+  })
+
+  /** A write the network holds open does not keep the reader from its notes. */
+  it('reads them anyway once the opening wait has passed', async () => {
+    const { write } = await closedMidWrite()
+    rerender(reader())
+    await settle()
+    await advance(OPENING_SAVE_WAIT_MS - 1)
+    expect(ports.getNotes).toHaveBeenCalledTimes(1)
+    await advance(1)
+    expect(ports.getNotes).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      write.resolve({ doc: emptyNotes(), etag: 'n2' })
+    })
   })
 })
 

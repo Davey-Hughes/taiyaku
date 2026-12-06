@@ -517,7 +517,7 @@ pub fn load(
     user_id: i64,
     numbered: &Sidecar,
 ) -> Result<Option<Notes>, String> {
-    let conn = library.conn();
+    let conn = library.read();
     let Some(work_id) = works::find_row(&conn, work)? else {
         return Ok(None);
     };

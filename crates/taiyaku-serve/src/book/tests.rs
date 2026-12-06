@@ -108,6 +108,7 @@ async fn get(state: &Arc<crate::ServeState>, principal: crate::auth::Principal) 
     get_book(
         State(Arc::clone(state)),
         AxPath("t".to_string()),
+        axum::http::HeaderMap::new(),
         extensions,
     )
     .await
@@ -239,7 +240,13 @@ async fn misnamed_book(pick: fn(String, String) -> String) -> Response {
     let (state, book, comic) = crate::test_support::misnamed(&tmp);
     let mut extensions = axum::http::Extensions::new();
     extensions.insert(reader());
-    get_book(State(state), AxPath(pick(book, comic)), extensions).await
+    get_book(
+        State(state),
+        AxPath(pick(book, comic)),
+        axum::http::HeaderMap::new(),
+        extensions,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -265,7 +272,13 @@ async fn a_work_with_no_book_edition_is_a_book_of_none() {
     let state = crate::test_support::state(&tmp);
     let mut extensions = axum::http::Extensions::new();
     extensions.insert(reader());
-    let response = get_book(State(Arc::new(state)), AxPath("t".to_string()), extensions).await;
+    let response = get_book(
+        State(Arc::new(state)),
+        AxPath("t".to_string()),
+        axum::http::HeaderMap::new(),
+        extensions,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let book = json_of(response).await;
     assert_eq!(book["hub"], serde_json::Value::Null);
@@ -391,7 +404,20 @@ async fn pins_hold_only_against_the_works_own_hub() {
             books_of(&conn, &work).unwrap(),
         )
     };
-    let book = document(&work, &seen, "en", &pins, &books, &HashSet::new()).unwrap();
+    let characters = HashSet::new();
+    let (book, left_out) = document(
+        &tmp.join("books"),
+        &Inputs {
+            work: &work,
+            sidecar: &seen,
+            pinned_to: "en",
+            pins: &pins,
+            book_keys: &books,
+            characters: &characters,
+        },
+    )
+    .unwrap();
+    assert!(left_out.is_empty(), "{left_out:?}");
     assert_eq!(book["hub"], "fr");
     let to_ko = book["alignments"]
         .as_array()
@@ -559,49 +585,15 @@ fn shelf(dir: &std::path::Path, editions: &[(&str, &[&str])]) -> Arc<crate::Serv
     Arc::new(state)
 }
 
-/// While one is held, [`read`]'s cache is not emptied at [`KEPT`]
-/// ([`kept_whole`]).
-struct KeptWhole {
-    _holding: Holding,
-}
-
-/// How a [`KeptWhole`] holds [`HOLDING`], until it is dropped.
-enum Holding {
-    Shared {
-        _guard: std::sync::RwLockReadGuard<'static, ()>,
-    },
-    Alone {
-        _guard: std::sync::RwLockWriteGuard<'static, ()>,
-    },
-}
-
-/// Taken shared by each test that holds [`read`]'s cache whole, and alone by
-/// one whose own reads empty it ([`KeptWhole::alone`]), since the tests of
-/// one `cargo test` process share the cache and that test would empty the
-/// others' books out from under them.
-static HOLDING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// While one is held, [`read`]'s cache evicts nothing past [`KEPT`]
+/// ([`kept_whole`]). A test whose own reads evict reads into a cache of its
+/// own ([`read_cache`]), so it evicts no other test's books.
+struct KeptWhole;
 
 impl KeptWhole {
     fn hold() -> Self {
-        let held = HOLDING
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         KEEPING_WHOLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self {
-            _holding: Holding::Shared { _guard: held },
-        }
-    }
-
-    /// Held whole while no other test holds it, for a test that lets its own
-    /// reads empty it ([`HeldReads::emptying`]).
-    fn alone() -> Self {
-        let held = HOLDING
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        KEEPING_WHOLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self {
-            _holding: Holding::Alone { _guard: held },
-        }
+        Self
     }
 }
 
@@ -615,7 +607,7 @@ impl Drop for KeptWhole {
 async fn a_book_is_read_once_for_its_files_hash_and_again_for_a_new_one() {
     // The file is changed under the hash the scan recorded, so a second read
     // of it would send the changed text. The cache is held whole, so that
-    // other tests reading books in the same process cannot empty it between
+    // other tests reading books in the same process cannot evict it between
     // the requests and have the file read again.
     let _whole = KeptWhole::hold();
     let tmp = crate::test_support::Fixture::new("book-read-once");
@@ -853,6 +845,7 @@ async fn get_slug(state: &Arc<crate::ServeState>, slug: &str) -> serde_json::Val
     let response = get_book(
         State(Arc::clone(state)),
         AxPath(slug.to_string()),
+        axum::http::HeaderMap::new(),
         extensions,
     )
     .await;
@@ -960,6 +953,20 @@ fn illustrated_epub_at(
     body: &str,
     images: &[(&str, &[u8])],
 ) -> std::path::PathBuf {
+    epub_of(dir, name, (package, ""), &[(document, body)], images)
+}
+
+/// An EPUB at `dir/name`, its package at `{package}content.opf` holding the
+/// Dublin Core elements `dc` and reading `documents` in order, each a path
+/// from the package's directory and its body, beside `images`, each written
+/// at its archive path.
+fn epub_of(
+    dir: &std::path::Path,
+    name: &str,
+    (package, dc): (&str, &str),
+    documents: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+) -> std::path::PathBuf {
     use std::io::Write;
     let path = dir.join(name);
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create epub"));
@@ -974,16 +981,25 @@ fn illustrated_epub_at(
         format!(r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="{package}content.opf"/></rootfiles></container>"#)
             .as_bytes(),
     );
+    let (mut items, mut spine) = (String::new(), String::new());
+    for (n, (document, _)) in documents.iter().enumerate() {
+        items.push_str(&format!(
+            r#"<item id="t{n}" href="{document}" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="t{n}"/>"#));
+    }
     write(
         &format!("{package}content.opf"),
-        format!(r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"/><manifest><item id="t" href="{document}" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="t"/></spine></package>"#)
+        format!(r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">{dc}</metadata><manifest>{items}</manifest><spine>{spine}</spine></package>"#)
             .as_bytes(),
     );
-    write(
-        &format!("{package}{document}"),
-        format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#)
-            .as_bytes(),
-    );
+    for (document, body) in documents {
+        write(
+            &format!("{package}{document}"),
+            format!(r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>{body}</body></html>"#)
+                .as_bytes(),
+        );
+    }
     for (entry, bytes) in images {
         write(entry, bytes);
     }
@@ -1059,8 +1075,19 @@ fn illustrated(dir: &std::path::Path) -> Arc<crate::ServeState> {
 async fn image(
     state: &Arc<crate::ServeState>,
     principal: crate::auth::Principal,
+    at: (&str, &str),
+    if_none_match: Option<&str>,
+) -> Response {
+    image_at_version(state, principal, at, if_none_match, None).await
+}
+
+/// [`image`], its address carrying `?v=` where `version` is given.
+async fn image_at_version(
+    state: &Arc<crate::ServeState>,
+    principal: crate::auth::Principal,
     (edition, index): (&str, &str),
     if_none_match: Option<&str>,
+    version: Option<&str>,
 ) -> Response {
     let mut extensions = axum::http::Extensions::new();
     extensions.insert(principal);
@@ -1074,6 +1101,9 @@ async fn image(
     get_book_image(
         State(Arc::clone(state)),
         AxPath(("t".to_string(), edition.to_string(), index.to_string())),
+        axum::extract::Query(BookImageQuery {
+            v: version.map(str::to_string),
+        }),
         headers,
         extensions,
     )
@@ -1574,7 +1604,7 @@ impl HeldReads {
                     reads: 0,
                     failures: 0,
                     hold_failure: false,
-                    empties: false,
+                    evicts: false,
                 },
             );
         Self(sha256.to_string())
@@ -1594,18 +1624,28 @@ impl HeldReads {
         self
     }
 
-    /// Also has the hash's reads empty [`read`]'s cache at [`KEPT`] while
-    /// it is held whole, as they would outside a test ([`kept_whole`]).
-    fn emptying(self) -> Self {
+    /// Also has the hash's reads evict past [`KEPT`] while a test holds
+    /// [`read`]'s cache whole, as they would outside a test ([`kept_whole`]).
+    fn evicting(self) -> Self {
         if let Some(read) = HELD_READS
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&self.0)
         {
-            read.empties = true;
+            read.evicts = true;
         }
         self
+    }
+
+    /// How many callers have found the hash unread.
+    fn missed(&self) -> usize {
+        HELD_READS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.0)
+            .map_or(0, |read| read.missed)
     }
 
     /// How many reads of the hash have begun.
@@ -1653,14 +1693,18 @@ impl Drop for HeldReads {
     }
 }
 
-/// [`read`] of `path`, keyed `sha256`, from `n` threads at once.
+/// [`read`] of `path`, keyed `sha256`, from `n` threads at once, its
+/// books kept in `books`.
 fn read_together(
+    books: &std::path::Path,
     sha256: &str,
     path: &std::path::Path,
     n: usize,
 ) -> Vec<Result<Arc<ReadBook>, String>> {
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..n).map(|_| scope.spawn(|| read(sha256, path))).collect();
+        let threads: Vec<_> = (0..n)
+            .map(|_| scope.spawn(|| read(books, sha256, path)))
+            .collect();
         threads
             .into_iter()
             .map(|thread| thread.join().expect("a read does not panic"))
@@ -1676,7 +1720,7 @@ fn requests_for_one_book_that_miss_together_read_it_once() {
     let sha256 = crate::test_support::sha256_of(&path);
     let held = HeldReads::of(&sha256, 4);
 
-    let results = read_together(&sha256, &path, 4);
+    let results = read_together(&tmp.join("books"), &sha256, &path, 4);
 
     let first = results[0].as_ref().expect("the book reads");
     assert_eq!(first.book.blocks[0].text, "Read by four at once.");
@@ -1703,7 +1747,7 @@ fn a_read_that_fails_hands_its_error_to_the_requests_waiting_and_the_next_reques
     let sha256 = crate::test_support::sha256_of(&path);
     let held = HeldReads::of(&sha256, 4);
 
-    let results = read_together(&sha256, &path, 4);
+    let results = read_together(&tmp.join("books"), &sha256, &path, 4);
 
     let Err(first) = &results[0] else {
         panic!("a file that is no zip does not read");
@@ -1723,7 +1767,8 @@ fn a_read_that_fails_hands_its_error_to_the_requests_waiting_and_the_next_reques
 
     // The scan's hash is kept, as after a file repaired under it.
     taiyaku_read::test_support::epub(&tmp, "en.epub", &["Read again after it failed."]);
-    let again = read(&sha256, &path).expect("a failed read is not kept, so the file reads again");
+    let again = read(&tmp.join("books"), &sha256, &path)
+        .expect("a failed read is not kept, so the file reads again");
     assert_eq!(again.book.blocks[0].text, "Read again after it failed.");
     assert_eq!(held.reads(), 2, "the next request read the file again");
 }
@@ -1739,7 +1784,7 @@ fn a_request_late_to_take_out_its_failed_read_leaves_a_newer_read_in_the_cache()
         // Dropped before the scope joins its threads, a failure included, so
         // the late request is let go and the run does not wait on it.
         let held = HeldReads::of(&sha256, 1).holding_failure();
-        let late = scope.spawn(|| read(&sha256, &path));
+        let late = scope.spawn(|| read(&tmp.join("books"), &sha256, &path));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while held.failures() < 1 {
             assert!(
@@ -1751,21 +1796,25 @@ fn a_request_late_to_take_out_its_failed_read_leaves_a_newer_read_in_the_cache()
 
         // The late request is held with its failed slot still in the map, so
         // this one is handed the same error and takes that slot out.
-        assert!(read(&sha256, &path).is_err(), "the file does not read");
+        assert!(
+            read(&tmp.join("books"), &sha256, &path).is_err(),
+            "the file does not read"
+        );
         assert_eq!(
             held.reads(),
             1,
             "this request is handed the held slot's error"
         );
         taiyaku_read::test_support::epub(&tmp, "en.epub", &["Read into a newer slot."]);
-        let newer = read(&sha256, &path).expect("the next request reads the file again");
+        let newer = read(&tmp.join("books"), &sha256, &path)
+            .expect("the next request reads the file again");
         held.release();
         assert!(
             late.join().expect("a read does not panic").is_err(),
             "the late request is handed the failed read"
         );
 
-        let again = read(&sha256, &path).expect("the newer read is kept");
+        let again = read(&tmp.join("books"), &sha256, &path).expect("the newer read is kept");
         assert!(
             Arc::ptr_eq(&again, &newer),
             "the late request took out its own slot only, not the newer one"
@@ -1774,69 +1823,87 @@ fn a_request_late_to_take_out_its_failed_read_leaves_a_newer_read_in_the_cache()
     });
 }
 
+/// A cache for [`read_in`] of a test's own, which no other test's reads fill
+/// or evict from.
+fn read_cache() -> Mutex<ReadCache> {
+    Mutex::new(ReadCache::new(KEPT))
+}
+
+/// A cache for [`aligned_in`] of a test's own.
+fn align_cache() -> Mutex<Aligned> {
+    Mutex::new(Aligned::new(KEPT))
+}
+
 #[test]
-fn a_read_that_fails_with_the_cache_full_empties_nothing_and_a_book_read_then_empties_the_rest() {
-    // Held whole and alone, so no other test's read empties the cache and no
-    // test holding it whole runs while this one's reads empty it; the file
-    // that fails and the book read after it are let empty it, as outside a
-    // test.
-    let _whole = KeptWhole::alone();
+fn a_read_that_fails_with_the_cache_full_evicts_nothing_and_a_book_read_then_evicts_the_oldest() {
+    // A cache of the test's own, so its reads evict no other test's books,
+    // each hash let evict as outside a test.
     let tmp = crate::test_support::Fixture::new("book-read-fails-full");
-    let book = |name: &str, text: &str| {
-        let path = taiyaku_read::test_support::epub(&tmp, name, &[text]);
-        (crate::test_support::sha256_of(&path), path)
-    };
-    let (kept_sha, kept) = book("kept.epub", "Kept while another fails.");
-    let kept_reads = HeldReads::of(&kept_sha, 1);
-    read(&kept_sha, &kept).expect("the book reads");
-    for n in 1..KEPT {
-        let (sha256, path) = book(
-            &format!("{n}.epub"),
-            &format!("Book {n} of the full cache."),
+    let cache = read_cache();
+    let book = |name: &str| {
+        let path = taiyaku_read::test_support::epub(
+            &tmp,
+            &format!("{name}.epub"),
+            &[&format!("Book {name} of the full cache.")],
         );
-        read(&sha256, &path).expect("each book reads");
+        let sha256 = crate::test_support::sha256_of(&path);
+        let reads = HeldReads::of(&sha256, 0).evicting();
+        (sha256, path, reads)
+    };
+    let full: Vec<_> = (0..KEPT).map(|n| book(&n.to_string())).collect();
+    for (sha256, path, _) in &full {
+        read_in(&cache, None, sha256, path).expect("each book reads");
     }
 
     let broken = tmp.join("broken.epub");
     std::fs::write(&broken, b"no zip: a read that fails with the cache full").unwrap();
     let broken_sha = crate::test_support::sha256_of(&broken);
-    let _broken_reads = HeldReads::of(&broken_sha, 1).emptying();
+    let _broken_reads = HeldReads::of(&broken_sha, 0).evicting();
     assert!(
-        read(&broken_sha, &broken).is_err(),
+        read_in(&cache, None, &broken_sha, &broken).is_err(),
         "the file does not read"
     );
-    read(&kept_sha, &kept).expect("the book reads");
-    assert_eq!(
-        kept_reads.reads(),
-        1,
-        "a read that fails with the cache full leaves the books in it"
-    );
+    // Oldest first, so the books are used again in the order they were read.
+    for (n, (sha256, path, reads)) in full.iter().enumerate() {
+        read_in(&cache, None, sha256, path).expect("the book reads");
+        assert_eq!(
+            reads.reads(),
+            1,
+            "a read that fails with the cache full evicts nothing: book {n}"
+        );
+    }
 
-    let (next_sha, next) = book("next.epub", "Read into the full cache.");
-    let next_reads = HeldReads::of(&next_sha, 1).emptying();
-    read(&next_sha, &next).expect("the book reads");
-    read(&next_sha, &next).expect("the book reads");
+    let (next_sha, next, next_reads) = book("next");
+    read_in(&cache, None, &next_sha, &next).expect("the book reads");
+    read_in(&cache, None, &next_sha, &next).expect("the book reads");
     assert_eq!(
         next_reads.reads(),
         1,
         "a book read into the full cache is kept"
     );
-    read(&kept_sha, &kept).expect("the book reads");
+    for (n, (sha256, path, reads)) in full.iter().enumerate().skip(1).rev() {
+        read_in(&cache, None, sha256, path).expect("the book reads");
+        assert_eq!(reads.reads(), 1, "book {n} is still kept");
+    }
+    let (sha256, path, reads) = &full[0];
+    read_in(&cache, None, sha256, path).expect("the book reads");
     assert_eq!(
-        kept_reads.reads(),
+        reads.reads(),
         2,
-        "a book read into the full cache empties it of every other book"
+        "a book read into the full cache evicts the least recently used"
     );
 }
 
-/// Reads [`KEPT`] books into `cache` through [`read_in`], the last let empty
-/// it as outside a test ([`HeldReads::emptying`]), then the first again, and
-/// gives how many times the first was read. `label` is in each book's text,
-/// so two tests' books never share a hash, which [`HeldReads`] holds them by.
+/// Reads [`KEPT`] books into `cache` through [`read_in`], calling
+/// `after_first` once the first is read, the last let evict as outside a test
+/// ([`HeldReads::evicting`]), then the first again, and gives how many times
+/// the first was read. `label` is in each book's text, so two tests' books
+/// never share a hash, which [`HeldReads`] holds them by.
 fn first_of_kept_books_reads(
     dir: &std::path::Path,
-    cache: &Mutex<HashMap<(String, std::path::PathBuf), Slot>>,
+    cache: &Mutex<ReadCache>,
     label: &str,
+    after_first: impl FnOnce(),
 ) -> usize {
     let book = |n: usize| {
         let path = taiyaku_read::test_support::epub(
@@ -1848,33 +1915,34 @@ fn first_of_kept_books_reads(
     };
     let (first_sha, first) = book(1);
     let first_reads = HeldReads::of(&first_sha, 1);
-    read_in(cache, &first_sha, &first).expect("the book reads");
+    read_in(cache, None, &first_sha, &first).expect("the book reads");
+    after_first();
     for n in 2..KEPT {
         let (sha256, path) = book(n);
-        read_in(cache, &sha256, &path).expect("each book reads");
+        read_in(cache, None, &sha256, &path).expect("each book reads");
     }
     let (last_sha, last) = book(KEPT);
-    let _last_reads = HeldReads::of(&last_sha, 1).emptying();
-    read_in(cache, &last_sha, &last).expect("the book reads");
-    read_in(cache, &first_sha, &first).expect("the book reads");
+    let _last_reads = HeldReads::of(&last_sha, 1).evicting();
+    read_in(cache, None, &last_sha, &last).expect("the book reads");
+    read_in(cache, None, &first_sha, &first).expect("the book reads");
     first_reads.reads()
 }
 
 #[test]
-fn a_cache_holding_kept_books_empties_none_of_them() {
+fn a_cache_holding_kept_books_evicts_none_of_them() {
     let tmp = crate::test_support::Fixture::new("book-read-kept");
-    let cache = Mutex::default();
+    let cache = read_cache();
     assert_eq!(
-        first_of_kept_books_reads(&tmp, &cache, "all kept"),
+        first_of_kept_books_reads(&tmp, &cache, "all kept", || {}),
         1,
-        "a cache of KEPT books empties none of them"
+        "a cache of KEPT books evicts none of them"
     );
 }
 
 #[test]
 fn a_failed_read_still_in_the_cache_is_not_counted_among_its_books() {
     let tmp = crate::test_support::Fixture::new("book-read-kept-beside-a-failure");
-    let cache = Mutex::default();
+    let cache = read_cache();
     let broken = tmp.join("broken.epub");
     std::fs::write(&broken, b"no zip: a failed read beside KEPT books").unwrap();
     let broken_sha = crate::test_support::sha256_of(&broken);
@@ -1882,27 +1950,81 @@ fn a_failed_read_still_in_the_cache_is_not_counted_among_its_books() {
         // Dropped before the scope joins its threads, a failure included, so
         // the held request is let go and the run does not wait on it.
         let held = HeldReads::of(&broken_sha, 1).holding_failure();
-        let failing = scope.spawn(|| read_in(&cache, &broken_sha, &broken));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while held.failures() < 1 {
-            assert!(
-                std::time::Instant::now() < until,
-                "the failed read was never handed to its request"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-
+        let mut failing = None;
         // The failed read's slot stays in the cache while its request is
-        // held, so the books are read in beside it.
+        // held, so the books are read in beside it, and it is newer than the
+        // first: counted, it would take that book's place.
+        let first_reads = first_of_kept_books_reads(&tmp, &cache, "beside a failure", || {
+            failing = Some(scope.spawn(|| read_in(&cache, None, &broken_sha, &broken)));
+            wait_until(
+                || held.failures() >= 1,
+                "the failed read was never handed to its request",
+            );
+        });
         assert_eq!(
-            first_of_kept_books_reads(&tmp, &cache, "beside a failure"),
-            1,
+            first_reads, 1,
             "a failed read still in the cache is not counted among its books"
         );
         held.release();
         assert!(
-            failing.join().expect("a read does not panic").is_err(),
+            failing
+                .expect("the failing read was sent")
+                .join()
+                .expect("a read does not panic")
+                .is_err(),
             "the file does not read"
+        );
+    });
+}
+
+#[test]
+fn a_read_still_running_stays_in_the_cache_while_others_are_evicted() {
+    let tmp = crate::test_support::Fixture::new("book-read-running");
+    let cache = read_cache();
+    let running =
+        taiyaku_read::test_support::epub(&tmp, "running.epub", &["Read while others pass."]);
+    let running_sha = crate::test_support::sha256_of(&running);
+    let passing: Vec<_> = (0..=KEPT)
+        .map(|n| {
+            let path = taiyaku_read::test_support::epub(
+                &tmp,
+                &format!("{n}.epub"),
+                &[&format!("Book {n}, passing a read still running.")],
+            );
+            let sha256 = crate::test_support::sha256_of(&path);
+            let reads = HeldReads::of(&sha256, 0).evicting();
+            (sha256, path, reads)
+        })
+        .collect();
+    let read_running = || read_in(&cache, None, &running_sha, &running);
+    std::thread::scope(|scope| {
+        // Held until released: three callers are wanted, and two come.
+        let held = HeldReads::of(&running_sha, 3);
+        let first = scope.spawn(read_running);
+        wait_until(|| held.reads() == 1, "the first read never began");
+
+        // Enough other books to cross `KEPT` while the first, the oldest
+        // entry, is read.
+        for (sha256, path, _) in &passing {
+            read_in(&cache, None, sha256, path).expect("each book reads");
+        }
+        let second = scope.spawn(read_running);
+        wait_until(|| held.missed() == 2, "the second request never missed");
+        held.release();
+        let first = first.join().expect("a read does not panic");
+        let second = second.join().expect("a read does not panic");
+
+        assert_eq!(
+            held.reads(),
+            1,
+            "a request after others were evicted waits on the read still running"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &first.expect("the book reads"),
+                &second.expect("the book reads")
+            ),
+            "each is handed the one read"
         );
     });
 }
@@ -1916,7 +2038,7 @@ fn a_copy_still_there_is_read_from_its_own_path_while_a_copy_gone_fails() {
     let sha256 = crate::test_support::sha256_of(&there);
     std::thread::scope(|scope| {
         let held = HeldReads::of(&sha256, 2);
-        let reading_gone = scope.spawn(|| read(&sha256, &gone));
+        let reading_gone = scope.spawn(|| read(&tmp.join("books"), &sha256, &gone));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while held.reads() < 1 {
             assert!(
@@ -1928,7 +2050,8 @@ fn a_copy_still_there_is_read_from_its_own_path_while_a_copy_gone_fails() {
 
         // Sent while the gone copy's read is held, so it would wait on that
         // read if the two copies shared a slot.
-        let there_read = read(&sha256, &there).expect("the copy still there reads");
+        let there_read =
+            read(&tmp.join("books"), &sha256, &there).expect("the copy still there reads");
         assert_eq!(there_read.book.blocks[0].text, "The copy still there.");
         assert!(
             reading_gone.join().expect("a read does not panic").is_err(),
@@ -1948,11 +2071,13 @@ fn one_books_read_does_not_hold_up_anothers() {
         crate::test_support::sha256_of(&a),
         crate::test_support::sha256_of(&b),
     );
+    let books = tmp.join("books");
+    let books = books.as_path();
     std::thread::scope(|scope| {
         // Dropped before the scope joins its threads, a failure included, so
         // the held read is let go and the run does not wait on it.
         let held = HeldReads::of(&a_sha, 2);
-        let reading_a = scope.spawn(|| read(&a_sha, &a));
+        let reading_a = scope.spawn(|| read(books, &a_sha, &a));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while held.reads() < 1 {
             assert!(
@@ -1966,7 +2091,7 @@ fn one_books_read_does_not_hold_up_anothers() {
         // A send after the test gave up on B goes nowhere, and is no failure
         // of its own.
         scope.spawn(move || {
-            let _ = sent.send(read(&b_sha, &b));
+            let _ = sent.send(read(books, &b_sha, &b));
         });
         let read_b = got
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -2089,9 +2214,17 @@ fn wait_until(done: impl Fn() -> bool, never: &str) {
 
 #[test]
 fn requests_for_one_alignment_that_miss_together_align_it_once() {
-    let cache = Mutex::default();
+    let cache = align_cache();
     let (en, fr) = (blocks(&["One.", "Two."]), blocks(&["Un.", "Deux."]));
-    let align = || aligned_in(&cache, ("together-en", &en), ("together-fr", &fr), &[]);
+    let align = || {
+        aligned_in(
+            &cache,
+            None,
+            ("together-en", &en),
+            ("together-fr", &fr),
+            &[],
+        )
+    };
     let (held, first, second) = std::thread::scope(|scope| {
         // Taken inside the scope, so a failure lets the held alignment go
         // before the scope joins its threads.
@@ -2135,14 +2268,15 @@ fn requests_for_one_alignment_that_miss_together_align_it_once() {
 
 #[test]
 fn one_pairs_alignment_does_not_hold_up_anothers() {
-    let cache = Mutex::default();
+    let cache = align_cache();
     let (en, fr) = (blocks(&["Held while it aligns."]), blocks(&["Tenu."]));
     let (de, it) = (blocks(&["Aligned beside it."]), blocks(&["Accanto."]));
     std::thread::scope(|scope| {
         // Dropped before the scope joins its threads, a failure included, so
         // the held alignment is let go and the run does not wait on it.
         let held = HeldAlignments::of("apart-en", 2);
-        let first = scope.spawn(|| aligned_in(&cache, ("apart-en", &en), ("apart-fr", &fr), &[]));
+        let first =
+            scope.spawn(|| aligned_in(&cache, None, ("apart-en", &en), ("apart-fr", &fr), &[]));
         wait_until(|| held.alignments() == 1, "the first alignment never began");
 
         let (sent, got) = std::sync::mpsc::channel();
@@ -2150,7 +2284,13 @@ fn one_pairs_alignment_does_not_hold_up_anothers() {
         // A send after the test gave up goes nowhere, and is no failure of
         // its own.
         scope.spawn(move || {
-            let _ = sent.send(aligned_in(cache, ("apart-de", de), ("apart-it", it), &[]));
+            let _ = sent.send(aligned_in(
+                cache,
+                None,
+                ("apart-de", de),
+                ("apart-it", it),
+                &[],
+            ));
         });
         let other = got
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -2164,39 +2304,39 @@ fn one_pairs_alignment_does_not_hold_up_anothers() {
 }
 
 #[test]
-fn an_alignment_still_running_stays_in_the_cache_while_others_empty_it() {
-    let cache = Mutex::default();
+fn an_alignment_still_running_stays_in_the_cache_while_others_are_evicted() {
+    let cache = align_cache();
     let (en, fr) = (
         blocks(&["Aligned while others pass."]),
         blocks(&["Aligné."]),
     );
-    let align = || aligned_in(&cache, ("running-en", &en), ("running-fr", &fr), &[]);
+    let align = || aligned_in(&cache, None, ("running-en", &en), ("running-fr", &fr), &[]);
     std::thread::scope(|scope| {
         // Held until released: three callers are wanted, and two come.
         let held = HeldAlignments::of("running-en", 3);
         let first = scope.spawn(align);
         wait_until(|| held.alignments() == 1, "the first alignment never began");
 
-        // Enough other pairs to cross `KEPT` while the first is running.
+        // Enough other pairs to cross `KEPT` while the first, the oldest
+        // entry, is running.
         for n in 0..=KEPT {
             aligned_in(
                 &cache,
+                None,
                 (&format!("passing-{n}"), &en),
                 ("running-fr", &fr),
                 &[],
             );
         }
-        let (finished, running) = {
-            let cached = cache.lock().unwrap();
-            let finished = cached.values().filter(|kept| kept.get().is_some()).count();
-            let key = (
-                "running-en".to_string(),
-                "running-fr".to_string(),
-                Vec::new(),
-            );
+        let (kept, running, oldest_finished) = {
+            let mut cached = cache.lock().unwrap();
+            let key = |a: &str| (a.to_string(), "running-fr".to_string(), Vec::new());
             (
-                finished,
-                cached.get(&key).is_some_and(|kept| kept.get().is_none()),
+                cached.len(),
+                cached
+                    .get(&key("running-en"))
+                    .is_some_and(|kept| kept.get().is_none()),
+                cached.get(&key("passing-0")).is_some(),
             )
         };
 
@@ -2209,30 +2349,35 @@ fn an_alignment_still_running_stays_in_the_cache_while_others_empty_it() {
         assert_eq!(
             held.alignments(),
             1,
-            "a request after the cache emptied waits on the alignment still running"
+            "a request after others were evicted waits on the alignment still running"
         );
         assert!(
             Arc::ptr_eq(&first, &second),
             "each is handed the one alignment"
         );
         assert!(running, "the alignment still running is in the cache");
+        assert!(
+            !oldest_finished,
+            "past KEPT, the least recently used finished alignment goes"
+        );
         assert_eq!(
-            finished, 1,
-            "past KEPT, only the newest finished alignment stays"
+            kept,
+            KEPT + 1,
+            "KEPT finished alignments stay, and the one still running beside them"
         );
     });
 }
 
 #[test]
-fn an_empty_slot_a_panicked_alignment_leaves_goes_when_the_cache_empties() {
-    let cache = Mutex::default();
+fn an_empty_slot_a_panicked_alignment_leaves_is_evicted_past_kept() {
+    let cache = align_cache();
     let (en, fr) = (blocks(&["Panics while it aligns."]), blocks(&["Panique."]));
     let key = ("orphan-en".to_string(), "orphan-fr".to_string(), Vec::new());
     let held = HeldAlignments::of("orphan-en", 0);
     held.panic_once();
     let panicked = std::thread::scope(|scope| {
         scope
-            .spawn(|| aligned_in(&cache, ("orphan-en", &en), ("orphan-fr", &fr), &[]))
+            .spawn(|| aligned_in(&cache, None, ("orphan-en", &en), ("orphan-fr", &fr), &[]))
             .join()
     });
     assert!(panicked.is_err(), "the alignment panics");
@@ -2249,20 +2394,21 @@ fn an_empty_slot_a_panicked_alignment_leaves_goes_when_the_cache_empties() {
     for n in 0..=KEPT {
         aligned_in(
             &cache,
+            None,
             (&format!("orphan-passing-{n}"), &en),
             ("orphan-fr", &fr),
             &[],
         );
     }
     assert!(
-        !cache.lock().unwrap().contains_key(&key),
-        "an empty slot no request holds goes when the cache empties"
+        cache.lock().unwrap().get(&key).is_none(),
+        "an empty slot no request holds is evicted, as the oldest"
     );
 }
 
 #[test]
 fn an_alignment_is_kept_apart_by_its_second_file() {
-    let cache = Mutex::default();
+    let cache = align_cache();
     let en = blocks(&["One.", "Two.", "Three."]);
     let fr = blocks(&["Un et deux.", "Trois."]);
     let de = blocks(&["Eins.", "Zwei.", "Drei."]);
@@ -2273,8 +2419,8 @@ fn an_alignment_is_kept_apart_by_its_second_file() {
     );
     let held = HeldAlignments::of("partner-en", 0);
 
-    let to_fr = aligned_in(&cache, en, fr, &[]);
-    let to_de = aligned_in(&cache, en, de, &[]);
+    let to_fr = aligned_in(&cache, None, en, fr, &[]);
+    let to_de = aligned_in(&cache, None, en, de, &[]);
     assert_eq!(
         held.alignments(),
         2,
@@ -2284,14 +2430,14 @@ fn an_alignment_is_kept_apart_by_its_second_file() {
     assert_eq!(ends(&to_fr), Some((3, 2)), "{:?}", to_fr.blocks);
     assert_eq!(ends(&to_de), Some((3, 3)), "{:?}", to_de.blocks);
 
-    assert!(Arc::ptr_eq(&aligned_in(&cache, en, fr, &[]), &to_fr));
-    assert!(Arc::ptr_eq(&aligned_in(&cache, en, de, &[]), &to_de));
+    assert!(Arc::ptr_eq(&aligned_in(&cache, None, en, fr, &[]), &to_fr));
+    assert!(Arc::ptr_eq(&aligned_in(&cache, None, en, de, &[]), &to_de));
     assert_eq!(held.alignments(), 2, "each key is aligned once");
 }
 
 #[test]
 fn an_alignment_is_kept_apart_by_its_pins_and_by_which_file_comes_first() {
-    let cache = Mutex::default();
+    let cache = align_cache();
     let en = blocks(&["One.", "Two.", "Three."]);
     let fr = blocks(&["Un et deux.", "Trois."]);
     let (en, fr) = (("keys-en", en.as_slice()), ("keys-fr", fr.as_slice()));
@@ -2300,9 +2446,9 @@ fn an_alignment_is_kept_apart_by_its_pins_and_by_which_file_comes_first() {
         HeldAlignments::of("keys-fr", 0),
     );
 
-    let plain = aligned_in(&cache, en, fr, &[]);
-    let pinned = aligned_in(&cache, en, fr, &[(1, 1)]);
-    let reversed = aligned_in(&cache, fr, en, &[]);
+    let plain = aligned_in(&cache, None, en, fr, &[]);
+    let pinned = aligned_in(&cache, None, en, fr, &[(1, 1)]);
+    let reversed = aligned_in(&cache, None, fr, en, &[]);
     assert_eq!(en_held.alignments(), 2, "other pins align the pair again");
     assert_eq!(
         fr_held.alignments(),
@@ -2321,9 +2467,15 @@ fn an_alignment_is_kept_apart_by_its_pins_and_by_which_file_comes_first() {
         pinned.blocks
     );
 
-    assert!(Arc::ptr_eq(&aligned_in(&cache, en, fr, &[]), &plain));
-    assert!(Arc::ptr_eq(&aligned_in(&cache, en, fr, &[(1, 1)]), &pinned));
-    assert!(Arc::ptr_eq(&aligned_in(&cache, fr, en, &[]), &reversed));
+    assert!(Arc::ptr_eq(&aligned_in(&cache, None, en, fr, &[]), &plain));
+    assert!(Arc::ptr_eq(
+        &aligned_in(&cache, None, en, fr, &[(1, 1)]),
+        &pinned
+    ));
+    assert!(Arc::ptr_eq(
+        &aligned_in(&cache, None, fr, en, &[]),
+        &reversed
+    ));
     assert_eq!(
         (en_held.alignments(), fr_held.alignments()),
         (2, 1),
@@ -2368,4 +2520,1189 @@ async fn two_book_requests_that_miss_an_alignment_together_align_it_once() {
         1,
         "two requests that missed together align once"
     );
+}
+
+/// A book image's `?v=` is its edition's `cover::book_image_version`: an
+/// address that carries it is kept for good, `200` and `304` alike, and one
+/// carrying any other version, another edition's included, is revalidated.
+#[tokio::test]
+async fn book_image_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
+    let tmp = crate::test_support::Fixture::new("book-image-v");
+    let state = illustrated(&tmp);
+    let en =
+        crate::cover::book_image_version(&crate::test_support::sha256_of(&tmp.join("en.epub")));
+    let ko =
+        crate::cover::book_image_version(&crate::test_support::sha256_of(&tmp.join("ko.epub")));
+    let freshness = |response: &Response| {
+        response
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+
+    let matching = image_at_version(&state, reader(), ("en", "0"), None, Some(&en)).await;
+    assert_eq!(matching.status(), StatusCode::OK);
+    assert_eq!(
+        freshness(&matching).as_deref(),
+        Some(crate::routes::COVER_CACHE_CONTROL)
+    );
+    let tag = matching
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .expect("the image's tag")
+        .to_string();
+    let revalidated = image_at_version(&state, reader(), ("en", "0"), Some(&tag), Some(&en)).await;
+    assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        freshness(&revalidated).as_deref(),
+        Some(crate::routes::COVER_CACHE_CONTROL)
+    );
+
+    for version in [Some("stale"), Some(ko.as_str()), None] {
+        let response = image_at_version(&state, reader(), ("en", "0"), None, version).await;
+        assert_eq!(response.status(), StatusCode::OK, "{version:?}");
+        assert_eq!(
+            freshness(&response).as_deref(),
+            Some(crate::routes::PAGE_CACHE_CONTROL),
+            "{version:?}"
+        );
+    }
+}
+
+/// [`get`], sending `if_none_match` as `If-None-Match` where given.
+async fn get_if(
+    state: &Arc<crate::ServeState>,
+    principal: crate::auth::Principal,
+    if_none_match: Option<&str>,
+) -> Response {
+    let mut extensions = axum::http::Extensions::new();
+    extensions.insert(principal);
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(tag) = if_none_match {
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(tag).unwrap(),
+        );
+    }
+    get_book(
+        State(Arc::clone(state)),
+        AxPath("t".to_string()),
+        headers,
+        extensions,
+    )
+    .await
+}
+
+/// `response`'s header `name`, as text, `None` where it has none.
+fn header_of(response: &Response, name: axum::http::header::HeaderName) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn book_endpoint_returns_etag_no_cache_image_version_and_304() {
+    let tmp = crate::test_support::Fixture::new("book-etag");
+    let state = books(&tmp, "en", false);
+    let response = get(&state, reader()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        header_of(&response, axum::http::header::CACHE_CONTROL).as_deref(),
+        Some("private, no-cache")
+    );
+    let tag = header_of(&response, axum::http::header::ETAG).expect("the book's tag");
+    let book = json_of(response).await;
+    for key in ["en", "ko"] {
+        let sha256 = crate::test_support::sha256_of(&tmp.join(format!("{key}.epub")));
+        assert_eq!(
+            book["editions"][key]["image_version"],
+            crate::cover::book_image_version(&sha256),
+            "{key}"
+        );
+    }
+
+    let again = get_if(&state, reader(), Some(&tag)).await;
+    assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(header_of(&again, axum::http::header::ETAG), Some(tag));
+    assert_eq!(
+        header_of(&again, axum::http::header::CACHE_CONTROL).as_deref(),
+        Some("private, no-cache"),
+        "a 304 without it leaves the client's copy as stale as it was"
+    );
+    let body = axum::body::to_bytes(again.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(body.is_empty(), "a 304 sends no body");
+}
+
+#[tokio::test]
+async fn put_pin_changes_book_etag_and_invalidates_serialized_response_cache() {
+    let tmp = crate::test_support::Fixture::new("book-etag-pin");
+    let state = books(&tmp, "en", false);
+    let first = get(&state, reader()).await;
+    let tag = header_of(&first, axum::http::header::ETAG).expect("the book's tag");
+    assert_eq!(
+        json_of(first).await["alignments"][0]["pins"],
+        serde_json::json!([])
+    );
+
+    let pin = r#"{"edition": "ko", "hub": "en", "hub_block": 1, "block": 1}"#;
+    assert_eq!(put(&state, reader(), pin).await, StatusCode::NO_CONTENT);
+    let after = get_if(&state, reader(), Some(&tag)).await;
+    assert_eq!(
+        after.status(),
+        StatusCode::OK,
+        "a pin is seen on the very next read"
+    );
+    let moved = header_of(&after, axum::http::header::ETAG).expect("the book's tag");
+    assert_ne!(moved, tag, "a pin moves the book's tag");
+    assert_eq!(
+        json_of(after).await["alignments"][0]["pins"],
+        serde_json::json!([[1, 1]]),
+        "the document sent is the pinned one, not the one kept under the old tag"
+    );
+}
+
+#[test]
+fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
+    let tmp = crate::test_support::Fixture::new("book-kept-on-disk");
+    let books = tmp.join("books");
+    let en = taiyaku_read::test_support::epub(&tmp, "en.epub", &["Kept on disk.", "Read once."]);
+    let fr =
+        taiyaku_read::test_support::epub(&tmp, "fr.epub", &["Gardé sur disque.", "Lu une fois."]);
+    let (en_sha, fr_sha) = (
+        crate::test_support::sha256_of(&en),
+        crate::test_support::sha256_of(&fr),
+    );
+    let (en_reads, fr_reads) = (HeldReads::of(&en_sha, 0), HeldReads::of(&fr_sha, 0));
+    let alignments = HeldAlignments::of(&en_sha, 0);
+    let pins = [(1, 1)];
+    let (first_en, first_fr, first_found) = {
+        let (reads, aligns) = (read_cache(), align_cache());
+        let read_en = read_in(&reads, Some(&books), &en_sha, &en).expect("en reads");
+        let read_fr = read_in(&reads, Some(&books), &fr_sha, &fr).expect("fr reads");
+        let found = aligned_in(
+            &aligns,
+            Some(&books),
+            (&en_sha, &read_en.book.blocks),
+            (&fr_sha, &read_fr.book.blocks),
+            &pins,
+        );
+        (read_en, read_fr, found)
+    };
+    let version = BOOK_CACHE_VERSION;
+    for sha256 in [&en_sha, &fr_sha] {
+        assert!(
+            books
+                .join(format!("{sha256}-read-v{version}.zst"))
+                .is_file(),
+            "{sha256}'s read is kept on disk"
+        );
+    }
+    let kept: Vec<String> = std::fs::read_dir(&books)
+        .expect("the books directory")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(&format!("-align-v{version}.zst")))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(
+        kept[0].starts_with(&format!("{en_sha}-{fr_sha}-")),
+        "{kept:?}"
+    );
+    assert!(
+        matches!(
+            crate::cache_sweep::parse(&kept[0]),
+            Some(crate::cache_sweep::Parsed::Key { digest }) if digest == en_sha
+        ),
+        "the sweep reads the alignment's name as the hub's: {kept:?}"
+    );
+
+    // Spoiled under its hash, so a book read again rather than restored would
+    // fail; a restore reads nothing of the file.
+    std::fs::write(&en, "no zip: a restore reads nothing of the file").unwrap();
+    // Caches of their own, empty, as a restarted server's are.
+    let (reads, aligns) = (read_cache(), align_cache());
+    let again_en = read_in(&reads, Some(&books), &en_sha, &en).expect("en is restored");
+    let again_fr = read_in(&reads, Some(&books), &fr_sha, &fr).expect("fr is restored");
+    let again_found = aligned_in(
+        &aligns,
+        Some(&books),
+        (&en_sha, &again_en.book.blocks),
+        (&fr_sha, &again_fr.book.blocks),
+        &pins,
+    );
+    assert_eq!(
+        (en_reads.reads(), fr_reads.reads()),
+        (1, 1),
+        "each book is restored, not read again"
+    );
+    assert_eq!(
+        alignments.alignments(),
+        1,
+        "the alignment is restored, not aligned again"
+    );
+    assert_eq!(*again_en, *first_en);
+    assert_eq!(*again_fr, *first_fr);
+    assert_eq!(*again_found, *first_found);
+}
+
+#[test]
+fn book_lru_evicts_oldest_without_wiping_other_entries() {
+    let tmp = crate::test_support::Fixture::new("book-read-lru");
+    let cache = read_cache();
+    // One past `KEPT`, each let evict as outside a test ([`HeldReads::evicting`]).
+    let held: Vec<_> = (0..=KEPT)
+        .map(|n| {
+            let path = taiyaku_read::test_support::epub(
+                &tmp,
+                &format!("{n}.epub"),
+                &[&format!("Book {n} of an LRU of {KEPT}.")],
+            );
+            let sha256 = crate::test_support::sha256_of(&path);
+            let reads = HeldReads::of(&sha256, 0).evicting();
+            read_in(&cache, None, &sha256, &path).expect("each book reads");
+            (sha256, path, reads)
+        })
+        .collect();
+
+    // The newest first: a hit fills nothing, so it evicts nothing.
+    for (n, (sha256, path, reads)) in held.iter().enumerate().skip(1).rev() {
+        read_in(&cache, None, sha256, path).expect("the book reads");
+        assert_eq!(reads.reads(), 1, "book {n} is still kept");
+    }
+    let (sha256, path, reads) = &held[0];
+    read_in(&cache, None, sha256, path).expect("the book reads");
+    assert_eq!(reads.reads(), 2, "the oldest book went to make room");
+}
+
+#[test]
+fn a_book_kept_on_disk_is_not_restored_for_a_copy_whose_file_is_gone() {
+    let tmp = crate::test_support::Fixture::new("book-kept-copy-gone");
+    let books = tmp.join("books");
+    let there = taiyaku_read::test_support::epub(&tmp, "b.epub", &["The copy that read."]);
+    let gone = tmp.join("a.epub");
+    let sha256 = crate::test_support::sha256_of(&there);
+    read_in(&read_cache(), Some(&books), &sha256, &there).expect("the copy there reads");
+    assert!(
+        read_file(&books, &sha256).is_some_and(|file| file.is_file()),
+        "and is kept on disk"
+    );
+
+    // A cache of its own, as after a restart, so only the disk holds the book.
+    assert!(
+        read_in(&read_cache(), Some(&books), &sha256, &gone).is_err(),
+        "a copy gone since the scan is not handed the book its digest names"
+    );
+}
+
+#[test]
+fn a_kept_file_that_does_not_restore_is_read_afresh_and_written_again() {
+    let tmp = crate::test_support::Fixture::new("book-kept-spoiled");
+    let books = tmp.join("books");
+    let path =
+        taiyaku_read::test_support::epub(&tmp, "en.epub", &["Read again over a spoiled file."]);
+    let sha256 = crate::test_support::sha256_of(&path);
+    let reads = HeldReads::of(&sha256, 0);
+    let file = read_file(&books, &sha256).expect("a digest names a file");
+    std::fs::create_dir_all(&books).unwrap();
+    std::fs::write(&file, b"no zstd frame: a write cut short").unwrap();
+
+    let read = read_in(&read_cache(), Some(&books), &sha256, &path).expect("the book reads");
+    assert_eq!(read.book.blocks[0].text, "Read again over a spoiled file.");
+    assert_eq!(reads.reads(), 1, "the spoiled file is passed over");
+    let again = read_in(&read_cache(), Some(&books), &sha256, &path).expect("the book is restored");
+    assert_eq!(
+        reads.reads(),
+        1,
+        "the file written over the spoiled one restores"
+    );
+    assert_eq!(*again, *read);
+}
+
+#[test]
+fn a_digest_that_is_none_keeps_nothing_on_disk() {
+    // A sidecar is hand-editable, and a digest is put in a file's name.
+    let books = std::path::Path::new("/nowhere/books");
+    let digest = "a".repeat(64);
+    assert!(read_file(books, &digest).is_some());
+    for not_one in [
+        "../../etc/passwd",
+        "short",
+        &"A".repeat(64),
+        &format!("{digest}/x"),
+    ] {
+        assert_eq!(read_file(books, not_one), None, "{not_one}");
+        assert_eq!(align_file(books, not_one, &digest, &[]), None, "{not_one}");
+        assert_eq!(align_file(books, &digest, not_one, &[]), None, "{not_one}");
+    }
+}
+
+#[test]
+fn an_alignment_is_kept_on_disk_by_its_pins_in_any_order() {
+    let books = std::path::Path::new("/nowhere/books");
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let file = |pins: &[(usize, usize)]| align_file(books, &a, &b, pins).expect("a file");
+    assert_eq!(file(&[(1, 1), (3, 4)]), file(&[(3, 4), (1, 1)]));
+    assert_ne!(file(&[(1, 1)]), file(&[(1, 2)]));
+    assert_ne!(file(&[(1, 1)]), file(&[]));
+    assert_ne!(
+        align_file(books, &a, &b, &[]),
+        align_file(books, &b, &a, &[]),
+        "the pair the other way round is aligned on its own"
+    );
+}
+
+#[test]
+fn a_books_tag_moves_with_each_input_its_document_is_built_from() {
+    use taiyaku_library::book_pins::Pin;
+    let tmp = crate::test_support::Fixture::new("book-tag-inputs");
+    let (en, ko) = ("e".repeat(64), "c".repeat(64));
+    let sidecar = Sidecar::from_json(&format!(
+        r#"{{
+          "taiyaku": 1,
+          "work": {{ "title": "T", "reading": "ltr" }},
+          "editions": {{
+            "en": {{ "label": "English", "members": [
+              {{ "path": "en.epub", "sha256": "{en}", "pages": 3 }} ], "spreads": [] }},
+            "ko": {{ "label": "Korean", "members": [
+              {{ "path": "ko.epub", "sha256": "{ko}", "pages": 4 }} ], "spreads": [] }}
+          }},
+          "hub": "en",
+          "alignments": []
+        }}"#
+    ))
+    .unwrap();
+    let work = crate::Work::new("t".into(), tmp.join("taiyaku.json"), sidecar.clone());
+    let book_keys = HashSet::from(["en".to_string(), "ko".to_string(), "kr".to_string()]);
+    let pin = |edition: &str, hub_block, block| Pin {
+        edition: edition.into(),
+        hub_block,
+        block,
+    };
+    let pins = [pin("ko", 1, 1)];
+    let none = HashSet::new();
+    let tag = |sidecar: &Sidecar,
+               pinned_to: &str,
+               pins: &[Pin],
+               characters: &HashSet<String>,
+               gone: &[&str]| {
+        let inputs = Inputs {
+            work: &work,
+            sidecar,
+            pinned_to,
+            pins,
+            book_keys: &book_keys,
+            characters,
+        };
+        let editions: Vec<(&str, &taiyaku_core::Edition, bool)> = sidecar
+            .editions
+            .iter()
+            .map(|(key, edition)| (key.as_str(), edition, gone.contains(&key.as_str())))
+            .collect();
+        book_tag(&inputs, &editions)
+    };
+    let with = |change: fn(&mut Sidecar)| {
+        let mut changed = sidecar.clone();
+        change(&mut changed);
+        changed
+    };
+    let base = tag(&sidecar, "en", &pins, &none, &[]);
+    assert_eq!(
+        tag(&sidecar, "en", &pins, &none, &[]),
+        base,
+        "the same inputs give the same tag"
+    );
+
+    let moved = [
+        (
+            "title",
+            tag(
+                &with(|s| s.work.title = "U".into()),
+                "en",
+                &pins,
+                &none,
+                &[],
+            ),
+        ),
+        (
+            "hub sent",
+            tag(&with(|s| s.hub = "ko".into()), "en", &pins, &none, &[]),
+        ),
+        (
+            "label",
+            tag(
+                &with(|s| s.editions.get_mut("ko").unwrap().label = "Hangul".into()),
+                "en",
+                &pins,
+                &none,
+                &[],
+            ),
+        ),
+        (
+            "digest",
+            tag(
+                &with(|s| s.editions.get_mut("ko").unwrap().members[0].sha256 = "d".repeat(64)),
+                "en",
+                &pins,
+                &none,
+                &[],
+            ),
+        ),
+        (
+            "an edition fewer",
+            tag(
+                &with(|s| drop(s.editions.remove("ko"))),
+                "en",
+                &pins,
+                &none,
+                &[],
+            ),
+        ),
+        (
+            "an edition's key",
+            tag(
+                &with(|s| {
+                    let ko = s.editions.remove("ko").unwrap();
+                    s.editions.insert("kr".into(), ko);
+                }),
+                "en",
+                &pins,
+                &none,
+                &[],
+            ),
+        ),
+        ("pinned to", tag(&sidecar, "ko", &pins, &none, &[])),
+        ("no pin", tag(&sidecar, "en", &[], &none, &[])),
+        (
+            "a pin's edition",
+            tag(&sidecar, "en", &[pin("kr", 1, 1)], &none, &[]),
+        ),
+        (
+            "a pin's hub block",
+            tag(&sidecar, "en", &[pin("ko", 2, 1)], &none, &[]),
+        ),
+        (
+            "a pin's block",
+            tag(&sidecar, "en", &[pin("ko", 1, 2)], &none, &[]),
+        ),
+        (
+            "character data",
+            tag(&sidecar, "en", &pins, &HashSet::from([ko.clone()]), &[]),
+        ),
+        ("a file gone", tag(&sidecar, "en", &pins, &none, &["ko"])),
+    ];
+    for (input, moved) in &moved {
+        assert_ne!(*moved, base, "{input} moves the tag");
+    }
+}
+
+/// [`sent_book`] for [`get`]'s work in `state`, through `sent`: the
+/// document, serialized, and its tag, or the tag a `304` answers.
+fn sent_through(
+    sent: &Mutex<ResponseCache>,
+    state: &crate::ServeState,
+    if_none_match: Option<&str>,
+) -> (Option<bytes::Bytes>, Option<String>) {
+    let work = state.works.get("t").unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(tag) = if_none_match {
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(tag).unwrap(),
+        );
+    }
+    match sent_book(sent, state, &work, &work.sidecar(), &headers).expect("the book is sent") {
+        SentBook::Unchanged(tag) => (None, Some(tag)),
+        SentBook::Document { body, tag, .. } => (Some(body), tag),
+    }
+}
+
+/// The keys of the editions a serialized document sends.
+fn sent_editions(body: &[u8]) -> Vec<String> {
+    let book: serde_json::Value = serde_json::from_slice(body).unwrap();
+    book["editions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_document_kept_under_its_tag_is_sent_without_reading_a_book() {
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let (one, two) = (
+        crate::test_support::Fixture::new("book-sent-kept-one"),
+        crate::test_support::Fixture::new("book-sent-kept-two"),
+    );
+    let paragraphs: &[&str] = &["Sent again without a read."];
+    let (body, tag) = sent_through(&sent, &shelf(&one, &[("en", paragraphs)]), None);
+    let (body, tag) = (body.expect("a document"), tag.expect("its tag"));
+
+    // The same book in another directory, so its tag is the first's, spoiled
+    // under its digest: a read of it would fail.
+    let state = shelf(&two, &[("en", paragraphs)]);
+    std::fs::write(
+        two.join("en.epub"),
+        "no zip: a document kept is sent unread",
+    )
+    .unwrap();
+    let (again, again_tag) = sent_through(&sent, &state, None);
+    assert_eq!(again_tag.as_ref(), Some(&tag));
+    assert_eq!(again, Some(body), "the document kept is sent");
+}
+
+#[tokio::test]
+async fn a_document_that_left_an_edition_out_is_not_kept_and_its_tag_moves_when_the_file_returns() {
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let tmp = crate::test_support::Fixture::new("book-sent-file-back");
+    let state = three_pinned(&tmp, "left out, then back").await;
+    let ko = tmp.join("ko.epub");
+    let held = std::fs::read(&ko).unwrap();
+    std::fs::remove_file(&ko).unwrap();
+
+    let (body, tag) = sent_through(&sent, &state, None);
+    let tag = tag.expect("tagged: its editions are the ones its tag was taken over");
+    assert_eq!(sent_editions(&body.expect("a document")), ["en", "ja"]);
+    assert!(
+        sent.lock().unwrap().get(&tag).is_none(),
+        "a document that left an edition out is not kept"
+    );
+    assert_eq!(
+        sent_through(&sent, &state, Some(&tag)),
+        (None, Some(tag.clone())),
+        "while the file is gone, the copy sent stands"
+    );
+
+    std::fs::write(&ko, held).unwrap();
+    let (back, back_tag) = sent_through(&sent, &state, Some(&tag));
+    assert_ne!(back_tag, Some(tag), "the file back moves the tag");
+    assert_eq!(
+        sent_editions(&back.expect("a document")),
+        ["en", "ja", "ko"]
+    );
+}
+
+#[tokio::test]
+async fn a_document_whose_editions_are_not_the_ones_its_tag_was_taken_over_is_sent_untagged() {
+    // Held whole, so the book read while its file was there is still in the
+    // cache once the file is gone.
+    let _whole = KeptWhole::hold();
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let tmp = crate::test_support::Fixture::new("book-sent-untagged");
+    let state = three_pinned(&tmp, "read, then gone").await;
+    let (_, tag) = sent_through(&sent, &state, None);
+    assert!(
+        tag.is_some(),
+        "the book is tagged while its files are there"
+    );
+
+    // A document built now sends `ko` from the read kept of it, while its
+    // tag is taken over `ko`'s file gone.
+    std::fs::remove_file(tmp.join("ko.epub")).unwrap();
+    let mut fresh = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let (body, tag) = sent_through(&fresh, &state, None);
+    assert_eq!(
+        sent_editions(&body.expect("a document")),
+        ["en", "ja", "ko"]
+    );
+    assert_eq!(
+        tag, None,
+        "no copy of it is answered 304 for another document"
+    );
+    assert_eq!(fresh.get_mut().unwrap().len(), 0, "nor is it kept");
+}
+
+#[tokio::test]
+async fn a_book_images_tag_carries_its_format_version() {
+    let tmp = crate::test_support::Fixture::new("book-image-tag-version");
+    let state = illustrated(&tmp);
+    let response = image(&state, reader(), ("en", "0"), None).await;
+    let version =
+        crate::cover::book_image_version(&crate::test_support::sha256_of(&tmp.join("en.epub")));
+    let tag = header_of(&response, axum::http::header::ETAG).expect("the image's tag");
+    assert!(tag.contains(&version), "{tag} carries {version}");
+}
+
+/// The digest [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
+/// expects of its fixture under [`BOOK_CACHE_VERSION`].
+const KEPT_OUTPUT: (u32, &str) = (
+    1,
+    "87364c9292a8aeb2f05115548af69587e267e661c5bc9fc3d44b9200765abd10",
+);
+
+/// The aligner-only pair [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
+/// aligns: a 1:2 split (3), a 2:1 merge (4, 5), a block the translation lacks
+/// (6) and every anchor kind, set where the variance, the skip cost and the
+/// straight-quote rule each decide a link.
+const LONG_EN: [&str; 15] = [
+    "CHAPTER THREE",
+    "The night train left at 7 and nobody on the platform saw it go.",
+    "\"Where are you going?\" she asked. \"Home,\" he said, and did not look back.",
+    "The house stood at the end of a long road, past the mill and the river, where the fields gave out and the woods began, and every winter the snow shut it off from the town for weeks at a time, each year.",
+    "It was cold in the valley.",
+    "He was tired.",
+    "A note from the translator: the mill is gone now, and the river has run dry since.",
+    "\"Wait!\" she called. \"Wait for me!\"",
+    "He waited... and then he walked on.",
+    "\"Stay,\" she said.",
+    "She found the letter in the drawer, under 3 old maps and a photograph of a man she did not know, folded twice and tied with a red ribbon.",
+    "\"Who is he?\" she asked. Nobody answered.",
+    "The clock struck 12.",
+    "In the morning the snow had stopped, and the road was white as far as she could see by then.",
+    "They left together.",
+];
+
+/// [`LONG_EN`]'s translation.
+const LONG_FR: [&str; 15] = [
+    "Chapitre 3",
+    "Le train de nuit partit à 7 heures et personne sur le quai ne le vit partir.",
+    "“Où vas-tu ?” demanda-t-elle. “Chez moi”, dit-il, et il ne se retourna pas.",
+    "La maison se dressait au bout d’une longue route, après le moulin et la rivière, là où les champs s’arrêtaient et où commençaient les bois.",
+    "Chaque hiver, la neige la coupait de la ville pendant des semaines.",
+    "Il faisait froid et il était fatigué.",
+    "“Attends !” cria-t-elle. “Attends-moi !”",
+    "Il attendit… puis il reprit sa route.",
+    "“Reste avec moi ici”, dit-elle.",
+    "“Bien.” Il resta près du feu jusqu’à la fin de la nuit.",
+    "Elle trouva la lettre dans le tiroir, sous 3 vieilles cartes et la photographie d’un homme qu’elle ne connaissait pas.",
+    "“Qui est-ce ?” demanda-t-elle. Personne ne répondit.",
+    "L’horloge sonna 12 coups.",
+    "Au matin, la neige avait cessé, et la route était blanche à perte de vue.",
+    "Ils partirent ensemble.",
+];
+
+/// The French book of [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]:
+/// a page of its own, then a heading, bold, a superscript and a subscript, a
+/// note reference, an image in a link, two numbered verse lines and the note.
+const KEPT_FR: &str = concat!(
+    r#"<h1 id="top">Chapitre un</h1>"#,
+    r#"<p>😀 <b>é</b>, le 1<sup>er</sup> jour.</p>"#,
+    r#"<p>Un, puis deux. H<sub>2</sub>O.</p>"#,
+    r##"<p>Bouh<sup><a href="#n1">1</a></sup>, dehors, en haut.</p>"##,
+    r##"<p><a href="#top">Retour</a> ou <a href="#n1"><img src="g.png" alt="note"/></a>.</p>"##,
+    r#"<p>1 Chante, déesse, la colère</p>"#,
+    r#"<p>du fils de Pélée,</p>"#,
+    r#"<p>3 qui causa tant de maux.</p>"#,
+    r#"<aside epub:type="footnote" id="n1"><p>Une note.</p></aside>"#,
+);
+
+#[test]
+fn a_change_to_the_output_kept_on_disk_bumps_book_cache_version() {
+    use taiyaku_read::{LinkTarget, MarkKind};
+    // Books and alignments are restored from disk under the version alone, so
+    // a reading or an aligner that now makes something else of a file would
+    // go unseen until the version moves.
+    let tmp = crate::test_support::Fixture::new("book-kept-output");
+    let en = illustrated_epub(
+        &tmp,
+        "en.epub",
+        ILLUSTRATED,
+        &[("map.png", &png(200)), ("g.png", &png(10))],
+    );
+    let fr = epub_of(
+        &tmp,
+        "fr.epub",
+        (
+            "",
+            "<dc:title>Le livre</dc:title><dc:language>fr</dc:language>",
+        ),
+        &[
+            ("cover.xhtml", r#"<img src="cover.png" alt="Couverture"/>"#),
+            ("text.xhtml", KEPT_FR),
+        ],
+        &[("cover.png", &png(50)), ("g.png", &png(10))],
+    );
+    let read = |path: &std::path::Path| read_afresh(path).expect("the fixture reads").0;
+    let (en, fr) = (read(&en), read(&fr));
+    let found = align_afresh(&en.book.blocks, &fr.book.blocks, &[(1, 1)]);
+    let long = align_afresh(&blocks(&LONG_EN), &blocks(&LONG_FR), &[]);
+    let output = serde_json::to_string(&(&*en, &*fr, &*found, &*long)).expect("serializes");
+    assert_eq!(
+        (BOOK_CACHE_VERSION, hex_digest(output.as_bytes()).as_str()),
+        KEPT_OUTPUT,
+        "what the reading or the aligner makes of this fixture has changed: bump \
+         BOOK_CACHE_VERSION, so the books and alignments kept on disk under the old version \
+         are read and aligned again, and set KEPT_OUTPUT to the new version and digest in the \
+         same commit"
+    );
+
+    // Then what the fixture holds, so a reading or an aligner that changed
+    // fails on the version first, and a fixture that no longer holds a
+    // feature after the bump says which.
+    let marks: Vec<&MarkKind> = [&en, &fr]
+        .iter()
+        .flat_map(|read| &read.book.blocks)
+        .flat_map(|block| block.marks.iter().map(|mark| &mark.kind))
+        .collect();
+    let holds = |what: &str, found: bool| assert!(found, "the fixture holds {what}: {marks:?}");
+    holds(
+        "italic",
+        marks.iter().any(|m| matches!(m, MarkKind::Italic)),
+    );
+    holds("bold", marks.iter().any(|m| matches!(m, MarkKind::Bold)));
+    holds(
+        "a superscript",
+        marks.iter().any(|m| matches!(m, MarkKind::Sup)),
+    );
+    holds(
+        "a subscript",
+        marks.iter().any(|m| matches!(m, MarkKind::Sub)),
+    );
+    holds(
+        "ruby",
+        marks.iter().any(|m| matches!(m, MarkKind::Ruby { .. })),
+    );
+    for note in [false, true] {
+        holds(
+            "a link to a block, and one to a note",
+            marks.iter().any(
+                |m| matches!(m, MarkKind::Link { to: LinkTarget::Block(_), note: n } if *n == note),
+            ),
+        );
+    }
+    holds(
+        "a link to a URL",
+        marks.iter().any(|m| {
+            matches!(
+                m,
+                MarkKind::Link {
+                    to: LinkTarget::Url(_),
+                    ..
+                }
+            )
+        }),
+    );
+    for linked in [false, true] {
+        holds(
+            "an image alone, and one in a link",
+            marks
+                .iter()
+                .any(|m| matches!(m, MarkKind::Image { link, .. } if link.is_some() == linked)),
+        );
+    }
+    let every_block = || en.book.blocks.iter().chain(&fr.book.blocks);
+    holds(
+        "a heading",
+        every_block().any(|b| b.kind == taiyaku_read::BlockKind::Heading),
+    );
+    holds(
+        "a numbered verse line",
+        every_block().any(|b| b.line.is_some()),
+    );
+    holds("a page of its own", fr.book.figures.iter().any(|f| f.page));
+    holds(
+        "a title and a language",
+        fr.book.title.is_some() && fr.book.language.is_some(),
+    );
+
+    let shaped = |a: usize, b: usize| long.blocks.iter().any(|l| (l.a.len(), l.b.len()) == (a, b));
+    holds(
+        "a split, a merge and a block one side lacks",
+        shaped(1, 2) && shaped(2, 1) && shaped(1, 0),
+    );
+}
+
+#[test]
+fn a_book_whose_images_did_not_list_is_not_kept_on_disk() {
+    let tmp = crate::test_support::Fixture::new("book-images-unlisted");
+    let books = tmp.join("books");
+    // Past a 7-Zip signature the zip reader still finds the archive, while
+    // the listing refuses the file by its first bytes: the book reads and its
+    // images do not list.
+    let epub = illustrated_epub(
+        &tmp,
+        "plain.epub",
+        r#"<p>Read with its images unlisted.</p><img src="g.png" alt="*"/>"#,
+        &[("g.png", &png(10))],
+    );
+    let mut bytes = b"7z\xbc\xaf\x27\x1c".to_vec();
+    bytes.extend(std::fs::read(&epub).unwrap());
+    let path = tmp.join("en.epub");
+    std::fs::write(&path, bytes).unwrap();
+    assert!(
+        taiyaku_read::member_page_names(&path).is_err(),
+        "the listing fails"
+    );
+    let sha256 = crate::test_support::sha256_of(&path);
+
+    let read = read_in(&read_cache(), Some(&books), &sha256, &path).expect("the book reads");
+    assert_eq!(read.book.blocks[0].text, "Read with its images unlisted.");
+    assert!(read.images.is_empty(), "{:?}", read.images);
+    assert!(
+        !read_file(&books, &sha256).expect("a file name").exists(),
+        "a book whose images did not list is not kept on disk, where the failure would outlast \
+         the moment it happened in"
+    );
+}
+
+/// [`sent_book`] for [`get`]'s work in `state`, through `sent`, for a
+/// request whose `Accept-Encoding` is `accept`: the body, its coding and its
+/// tag.
+fn sent_in(
+    sent: &Mutex<ResponseCache>,
+    state: &crate::ServeState,
+    accept: &str,
+) -> (bytes::Bytes, Coding, Option<String>) {
+    let work = state.works.get("t").unwrap();
+    match sent_book(sent, state, &work, &work.sidecar(), &accepting(accept))
+        .expect("the book is sent")
+    {
+        SentBook::Document { body, coding, tag } => (body, coding, tag),
+        SentBook::Unchanged(tag) => panic!("no tag was sent, yet {tag} was answered 304"),
+    }
+}
+
+/// Headers whose `Accept-Encoding` is `accept`.
+fn accepting(accept: &str) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::ACCEPT_ENCODING,
+        axum::http::HeaderValue::from_str(accept).unwrap(),
+    );
+    headers
+}
+
+/// One edition of `paragraphs` paragraphs, long enough that compressing them
+/// is worth it.
+fn a_long_book(dir: &std::path::Path, paragraphs: usize) -> Arc<crate::ServeState> {
+    let text: Vec<String> = (0..paragraphs)
+        .map(|n| format!("Paragraph {n} says what the one before it said, at length."))
+        .collect();
+    let text: Vec<&str> = text.iter().map(String::as_str).collect();
+    shelf(dir, &[("en", &text)])
+}
+
+/// `body`, a JSON answer, as the router's compression layer sends it to a
+/// request whose `Accept-Encoding` is `accept`: its status, its coding and
+/// its bytes.
+async fn through_the_layer(
+    body: &bytes::Bytes,
+    accept: &str,
+) -> (StatusCode, Option<String>, bytes::Bytes) {
+    use tower::{Layer, ServiceExt};
+    let body = body.clone();
+    let answer = tower::service_fn(move |_: axum::http::Request<axum::body::Body>| {
+        let body = body.clone();
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+                    .into_response(),
+            )
+        }
+    });
+    let request = axum::http::Request::get("/")
+        .header(axum::http::header::ACCEPT_ENCODING, accept)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = crate::routes::compression()
+        .layer(answer)
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let coding = header_of_any(response.headers(), axum::http::header::CONTENT_ENCODING);
+    let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), usize::MAX)
+        .await
+        .unwrap();
+    (status, coding, bytes)
+}
+
+fn header_of_any(
+    headers: &axum::http::HeaderMap,
+    name: axum::http::header::HeaderName,
+) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// A document's first request in a coding compresses it, and every later one
+/// is sent what was kept: compressing a long book costs more than sending it.
+#[test]
+fn a_kept_document_is_compressed_once_in_each_coding_it_is_asked_in() {
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let tmp = crate::test_support::Fixture::new("book-sent-compressed-once");
+    let state = a_long_book(&tmp, 40);
+    let count = || COMPRESSIONS.with(std::cell::Cell::get);
+    let before = count();
+    let brotli = [sent_in(&sent, &state, "br"), sent_in(&sent, &state, "br")];
+    let after_brotli = count() - before;
+    let gzip = [
+        sent_in(&sent, &state, "gzip"),
+        sent_in(&sent, &state, "gzip"),
+    ];
+    assert_eq!(
+        [after_brotli, count() - before],
+        [1, 2],
+        "one compression per coding, however often it is asked in"
+    );
+    assert_eq!(
+        brotli[0], brotli[1],
+        "the second is sent what the first kept"
+    );
+    assert_eq!(gzip[0], gzip[1], "the second is sent what the first kept");
+    assert_eq!([brotli[0].1, gzip[0].1], [Coding::Brotli, Coding::Gzip]);
+}
+
+/// A document sent compressed is the document once decoded, byte for byte,
+/// and is the very bytes the compression layer would have sent for it, so
+/// keeping it compressed sends nothing larger.
+#[tokio::test]
+async fn a_document_sent_compressed_decodes_to_the_document_and_is_what_the_layer_sends() {
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let tmp = crate::test_support::Fixture::new("book-sent-decodes");
+    let state = a_long_book(&tmp, 400);
+    let (plain, coding, _) = sent_in(&sent, &state, "identity");
+    assert_eq!(coding, Coding::Identity);
+    let (brotli, coding, _) = sent_in(&sent, &state, "br");
+    assert_eq!(coding, Coding::Brotli);
+    let (gzip, coding, _) = sent_in(&sent, &state, "gzip");
+    assert_eq!(coding, Coding::Gzip);
+
+    let mut from_brotli = Vec::new();
+    std::io::Read::read_to_end(
+        &mut brotli_decompressor::Decompressor::new(&brotli[..], 4096),
+        &mut from_brotli,
+    )
+    .expect("a brotli stream");
+    let mut from_gzip = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gzip[..]), &mut from_gzip)
+        .expect("a gzip stream");
+    assert!(from_brotli == plain, "brotli decodes to the document");
+    assert!(from_gzip == plain, "gzip decodes to the document");
+    assert!(brotli.len() < plain.len() / 4, "and is compressed");
+
+    let layer_brotli = through_the_layer(&plain, "br").await;
+    let layer_gzip = through_the_layer(&plain, "gzip").await;
+    assert_eq!(layer_brotli.1.as_deref(), Some("br"));
+    assert_eq!(layer_gzip.1.as_deref(), Some("gzip"));
+    assert!(brotli == layer_brotli.2, "brotli as the layer sends it");
+    assert!(gzip == layer_gzip.2, "gzip as the layer sends it");
+}
+
+/// [`negotiated`] picks the coding the compression layer picks, for each way
+/// a request can weigh codings: weights and their order, a coding refused
+/// with `q=0`, identity alone or refused, the wildcard, codings the layer
+/// does not send, case and spaces, and weights that do not read.
+#[tokio::test]
+async fn the_coding_negotiated_is_the_one_the_compression_layer_picks() {
+    let body = bytes::Bytes::from(vec![b' '; 64]);
+    for accept in [
+        "",
+        "br",
+        "gzip",
+        "identity",
+        "gzip, deflate, br, zstd",
+        "br;q=0",
+        "br;q=0, gzip",
+        "gzip;q=0, br;q=0",
+        "gzip;q=0.5, br;q=0.8",
+        "gzip;q=0.8, br;q=0.5",
+        "gzip;q=0.999, br;q=0.998",
+        "gzip;q=1, br;q=1",
+        "identity;q=0",
+        "identity;q=0, gzip",
+        "identity, br;q=0.5",
+        "*",
+        "*;q=0",
+        "*;q=0, gzip",
+        "*;q=0, identity",
+        "br;q=0, *",
+        "*;q=0.5, gzip;q=1",
+        "*;q=0, identity;q=0",
+        "x-gzip",
+        "BR",
+        "Gzip;Q=0.9, br;q=0.1",
+        "deflate",
+        "zstd",
+        "zstd, gzip;q=0.1",
+        "unknown",
+        "br;q=0.0001, gzip;q=0.5",
+        "br;q=1.5, gzip;q=0.5",
+        "br;q= 0.5, gzip;q=0.1",
+        "br;q=1., gzip;q=0.5",
+        "br;q=.5, gzip;q=0.1",
+        " gzip\t; q=0.5 ,\tbr ;\tq=0.8\t",
+    ] {
+        let (status, layer, _) = through_the_layer(&body, accept).await;
+        let picked = (status != StatusCode::NOT_ACCEPTABLE).then(|| match layer.as_deref() {
+            None => Coding::Identity,
+            Some("gzip") => Coding::Gzip,
+            Some("br") => Coding::Brotli,
+            Some(other) => panic!("the layer sent {other}"),
+        });
+        assert_eq!(
+            negotiated(&accepting(accept)),
+            picked,
+            "Accept-Encoding: {accept}"
+        );
+    }
+}
+
+/// [`get`], asked with `Accept-Encoding: accept`.
+async fn get_accepting(state: &Arc<crate::ServeState>, accept: &str) -> Response {
+    let mut extensions = axum::http::Extensions::new();
+    extensions.insert(reader());
+    get_book(
+        State(Arc::clone(state)),
+        AxPath("t".to_string()),
+        accepting(accept),
+        extensions,
+    )
+    .await
+}
+
+/// A coding refused with `q=0` is not sent: another the request takes is,
+/// and where it takes no other, the document as it is.
+#[tokio::test]
+async fn a_coding_refused_with_a_zero_weight_is_not_sent() {
+    let tmp = crate::test_support::Fixture::new("book-coding-refused");
+    let state = a_long_book(&tmp, 40);
+    let gzip = get_accepting(&state, "br;q=0, gzip").await;
+    let plain = get_accepting(&state, "br;q=0").await;
+    assert_eq!(
+        [
+            header_of(&gzip, axum::http::header::CONTENT_ENCODING),
+            header_of(&plain, axum::http::header::CONTENT_ENCODING),
+        ],
+        [Some("gzip".to_string()), None]
+    );
+    assert_eq!(json_of(plain).await["hub"], "en");
+}
+
+/// A request that takes the document only as it is gets it so: no coding,
+/// the JSON itself, though the document is kept compressed for others.
+#[tokio::test]
+async fn a_request_taking_identity_alone_is_sent_the_document_as_it_is() {
+    let tmp = crate::test_support::Fixture::new("book-identity-alone");
+    let state = a_long_book(&tmp, 40);
+    let _ = get_accepting(&state, "br").await;
+    let plain = get_accepting(&state, "identity").await;
+    assert_eq!(
+        header_of(&plain, axum::http::header::CONTENT_ENCODING),
+        None
+    );
+    assert_eq!(json_of(plain).await["hub"], "en");
+}
+
+/// Through the router a book is sent in its coding once over: the layer
+/// leaves an answer that names its coding as it is. The answer keeps its tag,
+/// its `Cache-Control` and `Vary: accept-encoding`, and its tag is a `304`.
+#[tokio::test]
+async fn through_the_router_a_book_is_compressed_once_and_keeps_its_tag_and_vary() {
+    use tower::ServiceExt;
+    let tmp = crate::test_support::Fixture::new("book-router-coded");
+    let app = crate::routes::build_router(a_long_book(&tmp, 40));
+    let ask = |if_none_match: Option<&str>| {
+        let mut request = axum::http::Request::get("/api/works/t/book")
+            .header(axum::http::header::ACCEPT_ENCODING, "br")
+            .header(
+                axum::http::header::AUTHORIZATION,
+                crate::test_support::fixture_authorization(),
+            );
+        if let Some(tag) = if_none_match {
+            request = request.header(axum::http::header::IF_NONE_MATCH, tag);
+        }
+        let app = app.clone();
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, headers, body)
+        }
+    };
+    let (status, headers, body) = ask(None).await;
+    assert_eq!(status, StatusCode::OK);
+    let named = |name| header_of_any(&headers, name);
+    assert_eq!(
+        [
+            named(axum::http::header::CONTENT_ENCODING),
+            named(axum::http::header::VARY),
+            named(axum::http::header::CACHE_CONTROL),
+        ],
+        [
+            Some("br".to_string()),
+            Some("accept-encoding".to_string()),
+            Some(crate::routes::DOCUMENT_CACHE_CONTROL.to_string()),
+        ]
+    );
+    let mut json = Vec::new();
+    std::io::Read::read_to_end(
+        &mut brotli_decompressor::Decompressor::new(&body[..], 4096),
+        &mut json,
+    )
+    .expect("a brotli stream");
+    let book: serde_json::Value =
+        serde_json::from_slice(&json).expect("JSON once decoded, so compressed once");
+    assert_eq!(book["hub"], "en");
+
+    let tag = named(axum::http::header::ETAG).expect("a tag");
+    let (status, again, _) = ask(Some(&tag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        [
+            header_of_any(&again, axum::http::header::ETAG),
+            header_of_any(&again, axum::http::header::CACHE_CONTROL),
+        ],
+        [
+            Some(tag),
+            Some(crate::routes::DOCUMENT_CACHE_CONTROL.to_string())
+        ]
+    );
+}
+
+/// A document of megabytes, the size of the books kept compressed, is sent
+/// in brotli as the very bytes the compression layer sends for it, as
+/// brotli picks its settings by the size it is told the input is; and in
+/// gzip, which the layer feeds through a small buffer, in no more bytes.
+#[tokio::test]
+async fn a_large_document_is_compressed_into_no_more_than_the_layer_sends() {
+    let body: String = (0..60_000)
+        .map(|n| {
+            format!(
+                "{{\"block\":{n},\"text\":\"Sentence {n} of a long book, {}.\"}},",
+                n % 97
+            )
+        })
+        .collect();
+    let body = bytes::Bytes::from(format!("[{}]", body.trim_end_matches(',')));
+    assert!(body.len() > 3 << 20, "{} bytes", body.len());
+    let brotli = compressed(&body, Coding::Brotli);
+    let gzip = compressed(&body, Coding::Gzip);
+    let layer_brotli = through_the_layer(&body, "br").await.2;
+    let layer_gzip = through_the_layer(&body, "gzip").await.2;
+    assert_eq!(
+        brotli.len(),
+        layer_brotli.len(),
+        "brotli's size as the layer's"
+    );
+    assert!(brotli == layer_brotli, "brotli as the layer sends it");
+    assert!(
+        gzip.len() <= layer_gzip.len(),
+        "gzip in {} bytes, the layer's in {}",
+        gzip.len(),
+        layer_gzip.len()
+    );
+    assert!(gunzipped(&gzip) == body, "gzip decodes to the document");
+}
+
+/// `gzip`, decoded.
+fn gunzipped(gzip: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gzip), &mut plain)
+        .expect("a gzip stream");
+    plain
 }

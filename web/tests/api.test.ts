@@ -60,6 +60,24 @@ describe('url building', () => {
     // server would see no `w` at all.
     expect(thumbUrl('w', 'raw', 3, 320)).not.toContain('?w=320/thumb')
   })
+
+  // The version goes after the size, so a page's address with one is its
+  // address without one plus `v`: the drawn cell and the prefetch build it
+  // the same way, or the prefetch warms an address no cell asks for (O110).
+  it('appends ?v= or &v= to pageUrl and thumbUrl when version is supplied', () => {
+    expect(pageUrl('w', 'e', 0, undefined, 'abc-0-2-j1')).toBe(
+      '/api/works/w/e/pages/0?v=abc-0-2-j1',
+    )
+    expect(pageUrl('w', 'e', 0, 1024, 'abc-0-2-j1')).toBe(
+      '/api/works/w/e/pages/0?w=1024&v=abc-0-2-j1',
+    )
+    expect(thumbUrl('w', 'e', 2, 160, 'abc-2-1-j1')).toBe(
+      '/api/works/w/e/pages/2/thumb?w=160&v=abc-2-1-j1',
+    )
+    expect(thumbUrl('w', 'e', 2, undefined, 'abc-2-1-j1')).toBe(
+      '/api/works/w/e/pages/2/thumb?v=abc-2-1-j1',
+    )
+  })
 })
 
 // Mocks fetch directly rather than pulling in jsdom or MSW: these are plain

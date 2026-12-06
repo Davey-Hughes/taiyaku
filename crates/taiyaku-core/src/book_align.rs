@@ -26,7 +26,8 @@ use std::ops::Range;
 
 /// One step of an alignment: a run of A's blocks and the run of B's they pair
 /// with. One side is empty when the other side's block has no counterpart.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serializable so `taiyaku-serve` can keep an alignment on disk between runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockLink {
     pub a: Range<usize>,
     pub b: Range<usize>,

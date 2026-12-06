@@ -56,7 +56,7 @@ pub mod watch;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::Connection;
@@ -418,17 +418,26 @@ fn set_wal_within(conn: &Connection, budget: Duration) -> Result<(), String> {
 
 /// An open library.
 ///
-/// One shared connection behind a `Mutex`; a save or a long job opens its own.
-/// The write volume is a reading position and the occasional note; a pool would
-/// add a dependency and a failure mode to solve a contention problem nobody has.
+/// One shared connection behind a `Mutex` for writes, a save or a long job
+/// opening its own, and for a store in a file a pool of read-only ones ([`Self::read`]):
+/// under WAL a read waits on no write, and on another only once [`MAX_READERS`] are out.
 ///
-/// **That argument is about one process.** Contention *between* processes is
-/// real and expected — `serve` and `library import` share one default
-/// database — and is handled where it has to be, on the connection: see the
-/// busy timeout and transaction behaviour in [`Library::configure`].
+/// Contention *between* processes is real and expected — `serve` and
+/// `library import` share one default database — and is handled where it has
+/// to be, on the connection: see the busy timeout and transaction behaviour in
+/// `Library::configure`.
 #[derive(Debug)]
 pub struct Library {
     conn: Mutex<Connection>,
+    /// [`Self::read`]'s connections. One lock over the idle list and the
+    /// open count, so the two cannot disagree about the cap.
+    readers: Mutex<Readers>,
+    /// Signalled as a reader is returned or fails to open, for a
+    /// [`Self::read`] waiting at [`MAX_READERS`].
+    reader_freed: Condvar,
+    /// Whether a read connection has failed to open, so a pool that cannot
+    /// open says so once rather than on every request.
+    read_failure_said: AtomicBool,
     /// Where this library was opened from, or `None` for `:memory:`.
     ///
     /// Held so [`Self::working`] can open a *second* connection to the same
@@ -527,6 +536,9 @@ impl Library {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            readers: Mutex::new(Readers::default()),
+            reader_freed: Condvar::new(),
+            read_failure_said: AtomicBool::new(false),
             path,
             deriving: AtomicBool::new(false),
             progress_order: state::ProgressOrder::default(),
@@ -681,6 +693,101 @@ impl Library {
         require_fts5(conn)
     }
 
+    /// What a read connection needs: the grant's SQL function, the busy
+    /// timeout, and `query_only`, so a write sent to one by mistake fails
+    /// rather than racing the shared connection's.
+    fn configure_read(conn: &mut Connection) -> Result<(), String> {
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| format!("enabling foreign keys: {e}"))?;
+        browse::register_walk_reaches(conn)
+            .map_err(|e| format!("adding the grant's pattern test: {e}"))?;
+        conn.pragma_update(
+            None,
+            "busy_timeout",
+            i64::try_from(BUSY_TIMEOUT.as_millis()).unwrap_or(i64::MAX),
+        )
+        .map_err(|e| format!("setting the busy timeout: {e}"))?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(|e| format!("enabling query_only: {e}"))?;
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Deferred);
+        Ok(())
+    }
+
+    fn open_read(path: &Path) -> Result<Connection, String> {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| format!("opening a read connection to {}: {e}", path.display()))?;
+        Self::configure_read(&mut conn)?;
+        Ok(conn)
+    }
+
+    /// A connection for a query that writes nothing (O42): an idle one from the
+    /// pool, a new one while fewer than [`MAX_READERS`] are open, else the
+    /// next one returned.
+    ///
+    /// **The shared [`Self::conn`] where the pool has none to give**: for
+    /// `:memory:`, which a second connection cannot reach, and where one cannot
+    /// be opened, since the shared one may still answer and a refused session
+    /// read signs its reader out. So never call it holding `conn()` or another
+    /// `ReadGuard`, which may be that mutex or the last connection under the cap.
+    pub fn read(&self) -> ReadGuard<'_> {
+        let Some(path) = &self.path else {
+            return ReadGuard(Held::Shared(self.conn()));
+        };
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(conn) = readers.idle.pop() {
+                return ReadGuard(Held::Pooled {
+                    conn: Some(conn),
+                    library: self,
+                });
+            }
+            if readers.open < MAX_READERS {
+                break;
+            }
+            readers = self
+                .reader_freed
+                .wait(readers)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        readers.open += 1;
+        drop(readers);
+        match Self::open_read(path) {
+            Ok(conn) => ReadGuard(Held::Pooled {
+                conn: Some(conn),
+                library: self,
+            }),
+            Err(why) => {
+                self.readers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .open -= 1;
+                self.reader_freed.notify_one();
+                if !self
+                    .read_failure_said
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    // Not `eprintln!`, which panics when nothing reads stderr.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "taiyaku: {why}; reading through the shared connection instead"
+                    );
+                }
+                ReadGuard(Held::Shared(self.conn()))
+            }
+        }
+    }
+
+    /// How many read connections are open, idle or not.
+    #[cfg(test)]
+    pub(crate) fn readers_open(&self) -> usize {
+        self.readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+    }
+
     /// The connection, exclusively.
     ///
     /// A poisoned lock is taken rather than propagated, the same call
@@ -804,6 +911,74 @@ impl Library {
         self.path
             .as_deref()
             .is_some_and(|path| !own() && lease::held_elsewhere(path) && !own())
+    }
+}
+
+/// The most read connections [`Library::read`] holds open at once: enough for
+/// one request's reads and its neighbours' to run side by side, few enough that
+/// a burst of blocking threads waits for a returned one rather than each
+/// holding a file and a schema of its own.
+pub const MAX_READERS: usize = 6;
+
+/// [`Library::read`]'s pool.
+#[derive(Debug, Default)]
+struct Readers {
+    idle: Vec<Connection>,
+    /// Idle, checked out, or being opened.
+    open: usize,
+}
+
+/// A connection from [`Library::read`]; a pooled one goes back on drop.
+/// Private fields, so nothing outside can make one that holds none.
+#[derive(Debug)]
+pub struct ReadGuard<'a>(Held<'a>);
+
+#[derive(Debug)]
+enum Held<'a> {
+    Pooled {
+        conn: Option<Connection>,
+        library: &'a Library,
+    },
+    Shared(MutexGuard<'a, Connection>),
+}
+
+impl std::ops::Deref for ReadGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match &self.0 {
+            Held::Pooled { conn, .. } => {
+                conn.as_ref().expect("a pooled guard holds its connection")
+            }
+            Held::Shared(guard) => guard,
+        }
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        let Held::Pooled { conn, library } = &mut self.0 else {
+            return;
+        };
+        let Some(conn) = conn.take() else {
+            return;
+        };
+        let mut readers = library
+            .readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // One left inside a transaction would hand its snapshot to the next
+        // request, where a session closed since would still read as live.
+        let closing = if conn.is_autocommit() {
+            readers.idle.push(conn);
+            None
+        } else {
+            readers.open -= 1;
+            Some(conn)
+        };
+        drop(readers);
+        library.reader_freed.notify_one();
+        drop(closing);
     }
 }
 

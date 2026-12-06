@@ -21,6 +21,9 @@ zip = "9.1.3"
 # Strict XML for `book`: an EPUB's documents are XHTML, and one that does
 # not parse is refused rather than recovered by guessing.
 roxmltree = "0.21.2"
+# A read `Book` is kept on disk by `taiyaku-serve` between runs, so its types
+# serialize. The version and features taiyaku-core already resolves.
+serde = { version = "1.0.229", features = ["derive"] }
 # A page's height from its image header alone, for which copy of a volume an
 # edition shows: header parsing only, no codec, so no binary carries an image
 # decoder for it. Each format `pages::IMAGE_EXTENSIONS` names a page by, and

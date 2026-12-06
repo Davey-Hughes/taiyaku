@@ -1,103 +1,144 @@
 use super::*;
-use std::sync::atomic::Ordering;
 
-/// Two permits must allow two acquisitions to be held at once — proving the
-/// semaphore does not serialise its callers down to one, which would defeat
-/// the point of choosing more than one permit.
-#[test]
-fn a_semaphore_admits_its_configured_number_of_permits_at_once() {
-    use std::sync::Barrier;
-    use std::sync::atomic::AtomicUsize;
+#[tokio::test]
+async fn active_preempts_prefetch_and_background_waiters() {
+    use std::sync::Arc;
+    use tokio::sync::Mutex as AsyncMutex;
 
-    let sem = Semaphore::new(2);
-    let max_seen = AtomicUsize::new(0);
-    let inside = AtomicUsize::new(0);
-    // Sized to exactly the permit count: this can only complete if both
-    // permits are held at the same instant.
-    let both_held = Barrier::new(2);
+    let sem = Arc::new(PrioritySemaphore::new(1));
+    let held = sem.acquire(Priority::Active).await;
+    let order = Arc::new(AsyncMutex::new(Vec::<&'static str>::new()));
 
-    std::thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                let _permit = sem.acquire();
-                let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
-                max_seen.fetch_max(now, Ordering::SeqCst);
-                both_held.wait();
-                inside.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
-    });
+    let mut tasks = Vec::new();
+    for (label, prio) in [
+        ("background", Priority::Background),
+        ("prefetch", Priority::Prefetch),
+        ("active", Priority::Active),
+    ] {
+        let sem = Arc::clone(&sem);
+        let order = Arc::clone(&order);
+        tasks.push(tokio::spawn(async move {
+            let _permit = sem.acquire(prio).await;
+            order.lock().await.push(label);
+        }));
+        tokio::task::yield_now().await;
+    }
 
+    drop(held);
+    for t in tasks {
+        t.await.expect("task completes");
+    }
     assert_eq!(
-        max_seen.load(Ordering::SeqCst),
-        2,
-        "two permits must be usable at the same time"
+        *order.lock().await,
+        vec!["active", "prefetch", "background"]
     );
 }
 
-/// Acquiring takes a permit, and the count says so.
-///
-/// The direct, single-threaded half of the property the test below tries to
-/// observe through two threads, which is timing dependent. This one is not.
-#[test]
-fn acquiring_a_permit_decrements_the_available_count() {
-    let sem = Semaphore::new(2);
-    assert_eq!(*sem.available.lock().unwrap(), 2, "both permits free");
+#[tokio::test]
+async fn dropped_waiter_cancels_without_consuming_permit() {
+    use std::sync::Arc;
 
-    let first = sem.acquire();
-    assert_eq!(*sem.available.lock().unwrap(), 1, "one taken");
+    let sem = Arc::new(PrioritySemaphore::new(1));
+    let held = sem.acquire(Priority::Active).await;
 
-    let second = sem.acquire();
-    assert_eq!(*sem.available.lock().unwrap(), 0, "both taken");
+    let mut bg = Box::pin(sem.acquire(Priority::Background));
+    // Poll once so it registers as a pending waiter.
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(bg.as_mut().poll(&mut cx).is_pending());
+    drop(bg);
 
-    drop(second);
-    assert_eq!(*sem.available.lock().unwrap(), 1, "and released on drop");
-    drop(first);
-    assert_eq!(*sem.available.lock().unwrap(), 2);
+    let sem_active = Arc::clone(&sem);
+    let active_task = tokio::spawn(async move {
+        let _permit = sem_active.acquire(Priority::Active).await;
+    });
+    tokio::task::yield_now().await;
+
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(2), active_task)
+        .await
+        .expect("active waiter wakes immediately")
+        .expect("task joined");
+
+    // Permit was cleanly returned and not leaked by the dropped background waiter.
+    assert!(sem.try_acquire().is_some());
 }
 
-/// A second acquisition against a one-permit semaphore must not succeed until
-/// the held permit is released — the property that actually bounds what runs at
-/// once rather than merely allowing some.
-///
-/// **This test is timing dependent.** The second thread's `acquire()` can only
-/// return after `Drop` runs on the first thread's guard, which is strictly
-/// after `released.store(true, ..)` — true while `acquire` blocks, and the
-/// whole point is that a broken `acquire` does not. Once it returns early there
-/// is no ordering at all between that store and this load, so the mutant that
-/// stops permits decrementing is caught or missed by scheduling.
-///
-/// It is the only test that states the blocking property. What makes the mutant
-/// die reliably is `acquiring_a_permit_decrements_the_available_count` above.
+/// A waiter that `release` handed the permit to, dropped before it ran,
+/// gives the permit back: a request whose client left in that window would
+/// otherwise take one of the server's two generation permits with it.
 #[test]
-fn a_second_acquisition_waits_until_the_held_permit_is_released() {
-    use std::sync::Barrier;
-    use std::sync::atomic::AtomicBool;
+fn a_waiter_dropped_after_it_was_handed_the_permit_gives_it_back() {
+    let sem = PrioritySemaphore::new(1);
+    let held = sem.try_acquire().expect("the one permit");
+    let mut waiter = Box::pin(sem.acquire(Priority::Active));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        waiter.as_mut().poll(&mut cx).is_pending(),
+        "the fixture: the waiter queues behind the held permit"
+    );
 
-    let sem = Semaphore::new(1);
-    let released = AtomicBool::new(false);
-    let observed_after_release = AtomicBool::new(false);
-    let holder_ready = Barrier::new(2);
-
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _permit = sem.acquire();
-            holder_ready.wait();
-            // The other thread is now blocked in `acquire()`. Releasing
-            // happens when `_permit` drops, at the end of this closure —
-            // strictly after this store, in program order.
-            released.store(true, Ordering::SeqCst);
-        });
-
-        scope.spawn(|| {
-            holder_ready.wait();
-            let _permit = sem.acquire();
-            observed_after_release.store(released.load(Ordering::SeqCst), Ordering::SeqCst);
-        });
-    });
+    drop(held);
+    drop(waiter);
 
     assert!(
-        observed_after_release.load(Ordering::SeqCst),
-        "the second acquire must not succeed before the first permit was released"
+        sem.try_acquire().is_some(),
+        "the permit handed to a waiter that never ran is free again"
     );
+}
+
+/// An acquire that found a permit free took it at once; dropped before it
+/// was ever polled, it gives that permit back.
+#[test]
+fn an_acquire_granted_at_once_and_dropped_unpolled_gives_its_permit_back() {
+    let sem = PrioritySemaphore::new(1);
+    let granted = sem.acquire(Priority::Background);
+    assert!(
+        sem.try_acquire().is_none(),
+        "the fixture: the acquire took the one permit when it was made"
+    );
+
+    drop(granted);
+
+    assert!(
+        sem.try_acquire().is_some(),
+        "the permit of an acquire never polled is free again"
+    );
+}
+
+/// The app's own hint lowers a reading page to the prefetch lane, and only a
+/// reading page. A browser's RFC 9218 `Priority` header, which it sends on
+/// its own by its own reckoning, lowers nothing, at any urgency: read, it
+/// would put pages on screen in the prefetch lane.
+#[test]
+fn request_priority_reads_only_the_apps_own_header() {
+    let mut headers = axum::http::HeaderMap::new();
+    assert_eq!(
+        request_priority(&headers, Priority::Active),
+        Priority::Active
+    );
+    assert_eq!(
+        request_priority(&headers, Priority::Background),
+        Priority::Background
+    );
+
+    headers.insert("x-taiyaku-priority", "low".parse().unwrap());
+    assert_eq!(
+        request_priority(&headers, Priority::Active),
+        Priority::Prefetch
+    );
+    assert_eq!(
+        request_priority(&headers, Priority::Background),
+        Priority::Background
+    );
+
+    for urgency in ["u=5, i", "u=6", "u=7", "u=1"] {
+        let mut browser = axum::http::HeaderMap::new();
+        browser.insert("priority", urgency.parse().unwrap());
+        assert_eq!(
+            request_priority(&browser, Priority::Active),
+            Priority::Active,
+            "Priority: {urgency}"
+        );
+    }
 }

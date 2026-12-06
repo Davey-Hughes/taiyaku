@@ -24,20 +24,22 @@ import {
   useLocation,
   useParams,
 } from 'react-router'
-import { About } from './About'
-import { Account } from './Account'
-import App from './App'
 import { type Destination, useBack, useBackTracker } from './back'
-import { BookReader } from './BookReader'
 import { readsSeriesUnder } from './browseModule'
-import { Config } from './Config'
 import { useGate } from './gate'
 import { READER_PATHS, ReaderDrawn, readerAt, useKeptPages } from './keptPage'
 import { Library } from './Library'
 import { Reveals } from './pageSlot'
 import type { WorkDetail } from './library'
-import { Licence } from './Licence'
-import { Proposals } from './Proposals'
+import {
+  LazyAbout,
+  LazyAccount,
+  LazyApp,
+  LazyBookReader,
+  LazyConfig,
+  LazyLicence,
+  LazyProposals,
+} from './routeChunks'
 import { Search } from './Search'
 import { Series } from './Series'
 import { Shell } from './Shell'
@@ -56,11 +58,11 @@ function Reader() {
     <ReaderRoute
       draw={(work, way) => (
         // `.reader-route` blacks out the page from the first frame (spec
-        // 2026-09-17 §8.2): `App` draws nothing until its load answers, so
-        // its own `.reader` root is not there for `styles/reader.css`'s
-        // ground rule until then.
+        // 2026-09-17 §8.2): `App` draws nothing while its chunk loads or
+        // until its load answers, so its own `.reader` root is not there for
+        // `styles/reader.css`'s ground rule until then.
         <div className="reader-route">
-          <App key={work} work={work} {...way} />
+          <LazyApp key={work} work={work} {...way} />
         </div>
       )}
     />
@@ -71,7 +73,7 @@ function Reader() {
 function BookRoute() {
   return (
     <ReaderRoute
-      draw={(work, way) => <BookReader key={work} work={work} {...way} />}
+      draw={(work, way) => <LazyBookReader key={work} work={work} {...way} />}
     />
   )
 }
@@ -143,25 +145,30 @@ function WayOut({ work, draw }: { work: string; draw: DrawReader }) {
 function AccountScreen() {
   const gate = useGate()
   useDocumentTitle('Account')
-  return <Account placement="page" onSignedOut={() => gate?.signOut()} />
+  return <LazyAccount placement="page" onSignedOut={() => gate?.signOut()} />
 }
 
 /** About at a URL of its own, reached from the build's label above More. */
 function AboutScreen() {
   useDocumentTitle('About')
-  return <About />
+  return <LazyAbout />
 }
 
 /** The licence page, beneath About. */
 function LicenceScreen() {
   useDocumentTitle('Licence')
-  return <Licence />
+  return <LazyLicence />
 }
 
 /**
  * Every route but the readers', at module scope: the same element on each
  * render of `AppRoutes`, so a page hidden under a reader is not rendered
  * again as the reader's entry changes.
+ *
+ * A screen from a chunk of its own (`routeChunks.ts`) is drawn inside
+ * `Shell`, which stays the route's element as every page's is: the shell
+ * stays drawn while the chunk loads, and is the one shell, its `<main>`
+ * and that element's scroll with it, from page to page.
  */
 const PAGE_ROUTES = (
   <Routes>
@@ -187,7 +194,7 @@ const PAGE_ROUTES = (
       path="/proposals"
       element={
         <Shell>
-          <Proposals />
+          <LazyProposals />
         </Shell>
       }
     />
@@ -204,7 +211,7 @@ const PAGE_ROUTES = (
       path="/config/*"
       element={
         <Shell>
-          <Config />
+          <LazyConfig />
         </Shell>
       }
     />

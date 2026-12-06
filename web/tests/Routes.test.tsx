@@ -16,7 +16,13 @@ import { RESTORE_SCROLL } from '../src/scrollKeeper'
 import { flush } from './support/async'
 import { licenceTextsLanded } from './support/licence'
 import { mount } from './support/mount'
+import { landRouteChunks } from './support/routeChunks'
 import { fakeStorage } from './support/storage'
+
+// Every route's chunk landed first, so a route draws its screen in the
+// render that reaches it, which is the render the tests below read. What a
+// route draws while its chunk loads is `Routes.lazy.test.tsx`'s.
+await landRouteChunks()
 
 // Populated by the mocked `App` below, from a `useEffect` with an empty
 // dependency array — so it records one entry per *mount*, not per render.
