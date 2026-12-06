@@ -1,0 +1,304 @@
+//! Loose chapters in the match pass (chapters design §3): listed beside the
+//! volumes, and once the volumes are looked up, their sets closed and any
+//! derive their pairs started has ended, each chapter due is looked up on the
+//! same workers, over the volume files and the chapters reading its number. Its
+//! pairs from [`FLOOR`] up are stored apart from `content_match`
+//! ([`chapter_matches`]): no derive reads them, so none counts towards the
+//! pass's derive.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
+
+use rusqlite::Connection;
+use taiyaku_core::{Direction, Slot};
+use taiyaku_library::chapter_matches::{
+    self, Chapter, ChapterMark, FLOOR, IN_VOLUME_BAR, Kind, MIN_SLOTS, NewChapterPair,
+};
+use taiyaku_read::{ChapterName, same_chapter_number};
+
+use super::{Looking, locked, named, prints_of, say};
+use crate::chapter_match::{self, CHAPTER_SCORER_VERSION, ChapterEntry};
+use crate::fingerprint;
+use crate::volume_match::{self, Entry, Slots};
+
+/// What a listing reads of the chapters, in the snapshot it reads the
+/// volumes in.
+#[derive(Default)]
+pub(super) struct Read {
+    taking_part: Vec<Chapter>,
+    marks: HashMap<String, ChapterMark>,
+    scored: HashSet<(String, String)>,
+    /// The volume files each chapter, by digest, is inside at
+    /// [`IN_VOLUME_BAR`] in a pair scored under this build's versions.
+    inside: HashMap<String, Vec<String>>,
+}
+
+/// The chapters taking part, each chapter looked up with its mark, and the
+/// chapter pairs stored under this build's versions.
+pub(super) fn read(conn: &Connection) -> Result<Read, String> {
+    let current = chapter_matches::current(conn, fingerprint::VERSION, CHAPTER_SCORER_VERSION)?;
+    let mut inside: HashMap<String, Vec<String>> = HashMap::new();
+    for (kind, chapter, other, c) in &current {
+        if *kind == Kind::Volume && *c >= IN_VOLUME_BAR {
+            inside
+                .entry(chapter.clone())
+                .or_default()
+                .push(other.clone());
+        }
+    }
+    Ok(Read {
+        taking_part: chapter_matches::chapters(conn, fingerprint::VERSION)?,
+        marks: chapter_matches::marks(conn)?,
+        scored: (current.into_iter())
+            .map(|(_, chapter, other, _)| named(chapter, other))
+            .collect(),
+        inside,
+    })
+}
+
+/// The chapters a listing found.
+#[derive(Default)]
+pub(super) struct Chapters {
+    /// By digest, as [`chapter_matches::chapters`] lists them.
+    entries: Vec<ChapterEntry>,
+    /// Each entry's slot table, in the same order.
+    tables: Vec<Vec<Slot>>,
+    /// Each entry's page count, in the same order.
+    pages: Vec<u32>,
+    /// What each entry's name reads, in the same order.
+    names: Vec<ChapterName>,
+    /// The entries due a lookup ([`listed`]), in order.
+    pub(super) due: Vec<usize>,
+    /// The chapters marked looked up that take no part, whose marks the
+    /// listing forgets.
+    pub(super) absent: Vec<String>,
+    /// Each chapter pair stored under this build's versions, and each this
+    /// pass has scored since, the smaller digest first, so that no pair is
+    /// scored twice.
+    scored: Mutex<HashSet<(String, String)>>,
+    /// The digest of the volume files sharing a library with each set of
+    /// libraries a chapter has ([`chapter_match::volumes_seen`]): it reads
+    /// the set alone, so each set's is taken once.
+    seen: HashMap<BTreeSet<i64>, String>,
+}
+
+/// The chapters `read` found, each read into slots, beside `volumes`, the
+/// listing's volume files.
+///
+/// A chapter is due where it has no mark, or its mark was made under other
+/// versions, or reads another number than its name now does, which its
+/// candidates of one number came from. One no volume anchors is due too where
+/// the volume files sharing a library with it differ from those its mark
+/// records, as when a volume arrives or leaves: its leaders may be among them.
+pub(super) fn listed(read: Read, volumes: &[Entry]) -> Chapters {
+    let Read {
+        taking_part,
+        mut marks,
+        scored,
+        inside,
+    } = read;
+    let mut chapters = Chapters {
+        scored: Mutex::new(scored),
+        ..Chapters::default()
+    };
+    let at: HashMap<&str, usize> = (volumes.iter().enumerate())
+        .map(|(at, volume)| (volume.key.as_str(), at))
+        .collect();
+    for chapter in taking_part {
+        let Some(prints) = prints_of(&chapter.sha256, &chapter.prints) else {
+            continue;
+        };
+        // A loose chapter has no work to say which way it reads, so it reads
+        // the way derive writes every work: right to left. A series a library
+        // document sets left to right reads its volumes the other way, so its
+        // chapters' spreads pair their halves crossed and score lower.
+        let Slots { hashes, table } = volume_match::slots(&prints, Direction::RightToLeft);
+        if !chapters.seen.contains_key(&chapter.libraries) {
+            let seen = chapter_match::volumes_seen(volumes, &chapter.libraries);
+            chapters.seen.insert(chapter.libraries.clone(), seen);
+        }
+        // A volume anchors the chapter where the chapter, of `MIN_SLOTS` or
+        // more, is inside it at `IN_VOLUME_BAR`, the volume is listed and
+        // shares a library with it, and the chapter is no longer than it: a
+        // chapter longer than its volume holds the volume rather than sitting
+        // in it, as a pack of chapters holds a volume's pages. A pair of this
+        // build's print version was scored on these slots and the volume's as
+        // listed, so their counts are the pair's own.
+        let anchored = || {
+            u32::try_from(hashes.len()).unwrap_or(u32::MAX) >= MIN_SLOTS
+                && (inside.get(&chapter.sha256).into_iter().flatten())
+                    .filter_map(|volume| at.get(volume.as_str()).map(|&v| &volumes[v]))
+                    .any(|volume| {
+                        !volume.libraries.is_disjoint(&chapter.libraries)
+                            && hashes.len() <= volume.slots.len()
+                    })
+        };
+        // Taken out, so what is left names the chapters this listing lacks.
+        let due = marks.remove(&chapter.sha256).is_none_or(|mark| {
+            mark.fingerprint_version != fingerprint::VERSION
+                || mark.scorer_version != CHAPTER_SCORER_VERSION
+                || mark.reading != chapter.name.text()
+                || (mark.volumes != chapters.seen[&chapter.libraries] && !anchored())
+        });
+        if due {
+            chapters.due.push(chapters.entries.len());
+        }
+        chapters.tables.push(table);
+        chapters
+            .pages
+            .push(u32::try_from(prints.len()).unwrap_or(u32::MAX));
+        chapters.names.push(chapter.name);
+        chapters.entries.push(ChapterEntry {
+            key: chapter.sha256,
+            slots: hashes,
+            libraries: chapter.libraries,
+            volume_hint: chapter.name.volume_hint.map(f64::from),
+        });
+    }
+    chapters.absent = marks.into_keys().collect();
+    chapters
+}
+
+impl Chapters {
+    /// The other chapters sharing a library with `at` whose names read its
+    /// number, in order: two chapters of two numbers are never copies, so a
+    /// chapter's copies are found by number, not by votes, which a copy's
+    /// twin in the same volume would take.
+    fn of_its_number(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+        let (entry, name) = (&self.entries[at], &self.names[at]);
+        (0..self.entries.len()).filter(move |&other| {
+            other != at
+                && !self.entries[other].libraries.is_disjoint(&entry.libraries)
+                && same_chapter_number(name, &self.names[other])
+        })
+    }
+}
+
+/// What a chapter is scored against.
+#[derive(Debug, Clone, Copy)]
+enum Other {
+    /// A volume file, by its index in the listing's entries.
+    Volume(usize),
+    /// Another chapter, by its index in the listing's chapters.
+    Chapter(usize),
+}
+
+impl Looking<'_> {
+    /// Look up every chapter due on the settings' workers, in order; return
+    /// once every worker has stopped.
+    pub(super) fn chapters(&self) {
+        let due = &self.listing.chapters.due;
+        self.on_workers("match-chapter", due, &self.next_chapter, |at| {
+            self.chapter(at);
+        });
+    }
+
+    /// Look chapter `at` up: score it against its leaders among the volume
+    /// files, then against the chapters [`Chapters::of_its_number`], and store
+    /// the pairs from the floor up with its mark once the job lock is free, a
+    /// cancel or not, as a volume's lookup is stored.
+    fn chapter(&self, at: usize) {
+        let chapters = &self.listing.chapters;
+        let entry = &chapters.entries[at];
+        let leaders = chapter_match::leaders(&self.listing.entries, entry);
+        let found: Vec<NewChapterPair> = (leaders.into_iter().map(Other::Volume))
+            .chain(chapters.of_its_number(at).map(Other::Chapter))
+            .filter_map(|other| self.chapter_pair(at, other))
+            .collect();
+        self.until_the_lock_is_free();
+        let mark = ChapterMark {
+            reading: chapters.names[at].text(),
+            volumes: chapters.seen[&entry.libraries].clone(),
+            fingerprint_version: fingerprint::VERSION,
+            scorer_version: CHAPTER_SCORER_VERSION,
+        };
+        let stored = (self.state.library.working())
+            .and_then(|conn| chapter_matches::store(&conn, &entry.key, &found, &mark));
+        if let Err(why) = stored {
+            say(&why);
+        }
+        self.settings.looked_up(&entry.key);
+    }
+
+    /// Chapter `at` and `other` scored, as [`chapter_matches::store`] takes
+    /// them, where no stored pair and no pair this pass has scored is the two
+    /// and they reach the floor.
+    fn chapter_pair(&self, at: usize, other: Other) -> Option<NewChapterPair> {
+        let (listing, chapters) = (self.listing, &self.listing.chapters);
+        let (kind, key, slots, table, pages) = match other {
+            Other::Volume(v) => (
+                Kind::Volume,
+                &listing.entries[v].key,
+                &listing.entries[v].slots,
+                &listing.tables[v],
+                listing.pages[v],
+            ),
+            Other::Chapter(c) => (
+                Kind::SameNumber,
+                &chapters.entries[c].key,
+                &chapters.entries[c].slots,
+                &chapters.tables[c],
+                chapters.pages[c],
+            ),
+        };
+        let chapter = &chapters.entries[at];
+        let pair = named(chapter.key.clone(), key.clone());
+        if !locked(&chapters.scored).insert(pair.clone()) {
+            return None;
+        }
+        self.settings.scoring(&pair);
+        let scored = volume_match::score(
+            (
+                &chapter.key,
+                &Slots {
+                    hashes: chapter.slots.clone(),
+                    table: chapters.tables[at].clone(),
+                },
+            ),
+            (
+                key,
+                &Slots {
+                    hashes: slots.clone(),
+                    table: table.clone(),
+                },
+            ),
+        );
+        if scored.c < FLOOR {
+            return None;
+        }
+        // The scorer's runs go from the shorter side, so the chapter's own
+        // figures are A's only where it went first.
+        let chapter_is_a = !scored.swapped;
+        let (chapter_slots, other_slots) = if chapter_is_a {
+            (scored.a_slots, scored.b_slots)
+        } else {
+            (scored.b_slots, scored.a_slots)
+        };
+        let runs = if chapter_is_a {
+            volume_match::page_runs(&scored.runs, &chapters.tables[at], table)
+        } else {
+            (volume_match::page_runs(&scored.runs, table, &chapters.tables[at]).into_iter())
+                .map(|(volume, chapter)| (chapter, volume))
+                .collect()
+        };
+        let volume_pages = match kind {
+            Kind::Volume => chapter_match::volume_pages(&scored.runs, !chapter_is_a, table),
+            Kind::SameNumber => None,
+        };
+        Some(NewChapterPair {
+            kind,
+            chapter: chapter.key.clone(),
+            other: key.clone(),
+            c: scored.c,
+            long_paired: scored.long_paired,
+            span: scored.span_b,
+            chapter_slots,
+            other_slots,
+            chapter_pages: chapters.pages[at],
+            other_pages: pages,
+            floor: scored.floor,
+            runs,
+            volume_pages,
+        })
+    }
+}

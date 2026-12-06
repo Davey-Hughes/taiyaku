@@ -26,7 +26,7 @@ use crate::volume_match::{self, SCORER_VERSION, Scored, Slots};
 /// A hash about half of whose 256 bits are set and unlike any other seed's:
 /// every slot is informative, and two unrelated slots differ in about half
 /// their bits, far under the solver's floor.
-fn hash(seed: u64) -> PageHash {
+pub(super) fn hash(seed: u64) -> PageHash {
     let mut state = seed;
     PageHash(std::array::from_fn(|_| {
         // splitmix64's step.
@@ -39,12 +39,12 @@ fn hash(seed: u64) -> PageHash {
 }
 
 /// Forty pages' hashes in reading order, drawn from seed `from` on.
-fn pool(from: u64) -> Vec<PageHash> {
+pub(super) fn pool(from: u64) -> Vec<PageHash> {
     (from..from + 40).map(hash).collect()
 }
 
 /// An ordinary page.
-fn page(hash: PageHash) -> PagePrint {
+pub(super) fn page(hash: PageHash) -> PagePrint {
     PagePrint {
         width: 1000,
         height: 1500,
@@ -55,7 +55,7 @@ fn page(hash: PageHash) -> PagePrint {
 
 /// A joined spread, twice an ordinary page's width, its whole hash drawn from
 /// `seed` and its halves' hashes `left` and `right` as the image holds them.
-fn spread(seed: u64, left: PageHash, right: PageHash) -> PagePrint {
+pub(super) fn spread(seed: u64, left: PageHash, right: PageHash) -> PagePrint {
     PagePrint {
         width: 2000,
         height: 1500,
@@ -174,7 +174,7 @@ fn count(pages: &[PagePrint]) -> u32 {
 }
 
 /// A whole read of `pages` stored under `digest`.
-fn plant_prints(conn: &Connection, digest: &str, pages: &[PagePrint]) {
+pub(super) fn plant_prints(conn: &Connection, digest: &str, pages: &[PagePrint]) {
     let prints: Vec<Option<PagePrint>> = pages.iter().copied().map(Some).collect();
     conn.execute(
         "INSERT INTO fingerprint (sha256, version, outcome, pages, prints)
@@ -190,7 +190,7 @@ fn plant_prints(conn: &Connection, digest: &str, pages: &[PagePrint]) {
 }
 
 /// The default settings, polling every [`POLL`].
-fn polling() -> PassSettings {
+pub(super) fn polling() -> PassSettings {
     PassSettings {
         poll: POLL,
         ..PassSettings::default()
@@ -198,7 +198,7 @@ fn polling() -> PassSettings {
 }
 
 /// A hook that records each digest it is asked with.
-fn noting_digests(into: &Arc<Mutex<Vec<String>>>) -> DigestHook {
+pub(super) fn noting_digests(into: &Arc<Mutex<Vec<String>>>) -> DigestHook {
     let into = Arc::clone(into);
     Arc::new(move |digest: &str| {
         into.lock()
@@ -208,7 +208,7 @@ fn noting_digests(into: &Arc<Mutex<Vec<String>>>) -> DigestHook {
 }
 
 /// A hook that records each pair it is asked with.
-fn noting_pairs(into: &Arc<Mutex<Vec<(String, String)>>>) -> PairHook {
+pub(super) fn noting_pairs(into: &Arc<Mutex<Vec<(String, String)>>>) -> PairHook {
     let into = Arc::clone(into);
     Arc::new(move |a: &str, b: &str| {
         into.lock()
@@ -218,13 +218,13 @@ fn noting_pairs(into: &Arc<Mutex<Vec<(String, String)>>>) -> PairHook {
 }
 
 /// Kick the pass and wait for it to end.
-fn kicked(state: &Arc<ServeState>) {
+pub(super) fn kicked(state: &Arc<ServeState>) {
     kick(state);
     assert!(state.matches.settle(SETTLE), "the pass ends");
 }
 
 /// Every stored pair by its two digests, the smaller first.
-fn stored(library: &Library) -> BTreeMap<(String, String), NewPair> {
+pub(super) fn stored(library: &Library) -> BTreeMap<(String, String), NewPair> {
     matches::pairs(&library.conn())
         .expect("reads the pairs")
         .into_iter()
@@ -763,7 +763,7 @@ fn a_lookup_is_stored_once_the_job_lock_is_free() {
 }
 
 /// A hook that counts each call.
-fn counting(into: &Arc<AtomicUsize>) -> Hook {
+pub(super) fn counting(into: &Arc<AtomicUsize>) -> Hook {
     let into = Arc::clone(into);
     Arc::new(move || {
         into.fetch_add(1, Ordering::SeqCst);
@@ -977,16 +977,28 @@ fn a_pair_the_pass_stores_at_the_bar_joins_at_its_derive() {
 
 /// A file [`scanned_with_prints`] shelves: its directory's name and its
 /// edition key and kind, its path there, and the prints planted for it.
-type Shelved<'a> = (&'a str, (&'a str, &'a str), &'a str, Vec<PagePrint>);
+pub(super) type Shelved<'a> = (&'a str, (&'a str, &'a str), &'a str, Vec<PagePrint>);
 
 /// `files`, each an archive of as many pages as its prints and of bytes its
 /// own, in its directory under `fixture`, each directory of library `Manga`,
 /// which matches by content, scanned and derived, and each file's prints
 /// planted under its digest. Answers the store and each file's digest by its
 /// path.
-fn scanned_with_prints(
+pub(super) fn scanned_with_prints(
     fixture: &Fixture,
     files: &[Shelved<'_>],
+) -> (Arc<Library>, BTreeMap<String, String>) {
+    scanned_with_prints_in(fixture, files, &[])
+}
+
+/// [`scanned_with_prints`], each directory `libraries` names filed under the
+/// library it gives, created with matching on, rather than under `Manga`. A
+/// file derive leaves without a digest, a loose chapter, is given the one the
+/// fingerprint pass would record, since no derive hashes a chapter.
+pub(super) fn scanned_with_prints_in(
+    fixture: &Fixture,
+    files: &[Shelved<'_>],
+    libraries: &[(&str, &str)],
 ) -> (Arc<Library>, BTreeMap<String, String>) {
     let library = test_support::library();
     let mut digests = BTreeMap::new();
@@ -1001,7 +1013,10 @@ fn scanned_with_prints(
             if roots.contains_key(name) {
                 continue;
             }
-            let root = scan::add_root_in(&conn, &at, scan::InLibrary::Named("Manga"))
+            let filed = (libraries.iter())
+                .find(|(dir, _)| dir == name)
+                .map_or("Manga", |(_, library)| *library);
+            let root = scan::add_root_in(&conn, &at, scan::InLibrary::Named(filed))
                 .expect("adds the directory");
             conn.execute(
                 "UPDATE root SET edition_key = ?2, default_kind = ?3, default_language = ?2
@@ -1021,13 +1036,14 @@ fn scanned_with_prints(
         }
         derive::derive(&conn).expect("derives each file a work of its own");
         for (name, _, file, prints) in files {
-            let digest: String = conn
+            let recorded: Option<String> = conn
                 .query_row(
                     "SELECT sha256 FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
                     rusqlite::params![roots[name], file],
                     |r| r.get(0),
                 )
                 .unwrap_or_else(|e| panic!("{file}'s digest: {e}"));
+            let digest = recorded.unwrap_or_else(|| digest_recorded(&conn, roots[name], file));
             plant_prints(&conn, &digest, prints);
             digests.insert((*file).to_owned(), digest);
         }
@@ -1035,9 +1051,26 @@ fn scanned_with_prints(
     (library, digests)
 }
 
+/// The digest of the file at `rel_path` under directory `root`, taken and
+/// recorded on its entry as the fingerprint pass takes and records one.
+pub(super) fn digest_recorded(conn: &Connection, root: i64, rel_path: &str) -> String {
+    let unit = fingerprints::due(conn, fingerprint::VERSION, None)
+        .expect("lists the files due a read")
+        .into_iter()
+        .find(|unit| unit.root_id == root && unit.rel_path == rel_path)
+        .unwrap_or_else(|| panic!("{rel_path} is due a read"));
+    let digest = taiyaku_read::member_digest(&unit.path)
+        .unwrap_or_else(|why| panic!("hashes {rel_path}: {why}"));
+    assert!(
+        fingerprints::record_digest(conn, &unit, &digest).expect("records the digest"),
+        "{rel_path}'s digest is recorded"
+    );
+    digest
+}
+
 /// `pages` with the bits of `mask` flipped in each, as another scan of the
 /// same art differs: as many bits from them as `mask` sets.
-fn nudged(pages: &[PageHash], mask: u64) -> Vec<PageHash> {
+pub(super) fn nudged(pages: &[PageHash], mask: u64) -> Vec<PageHash> {
     let flip = |PageHash(mut words): PageHash| {
         words[0] ^= mask;
         PageHash(words)
@@ -1855,7 +1888,7 @@ fn each_copy_made_an_edition(library: &Library) {
     derive::derive(&conn).expect("derives each copy an edition");
 }
 
-fn pair_of(a: &str, b: &str) -> (String, String) {
+pub(super) fn pair_of(a: &str, b: &str) -> (String, String) {
     if a < b {
         (a.to_owned(), b.to_owned())
     } else {
@@ -1865,12 +1898,12 @@ fn pair_of(a: &str, b: &str) -> (String, String) {
 
 /// The rows the store's one connection has changed since it opened: an
 /// in-memory store hands the pass that connection, so the pass's writes count.
-fn changes(library: &Library) -> u64 {
+pub(super) fn changes(library: &Library) -> u64 {
     library.conn().total_changes()
 }
 
 /// A derive of `library` as it stands writes nothing.
-fn a_second_derive_writes_nothing(library: &Library) {
+pub(super) fn a_second_derive_writes_nothing(library: &Library) {
     let conn = library.conn();
     let before = conn.total_changes();
     derive::derive(&conn).expect("derives again");
@@ -5019,7 +5052,7 @@ const RAW_V01_03_AS_A_VOLUME: &str = "Oshinoko/Oshinoko v07.cbz";
 /// `renames` under `fixture`'s directory `dir`, each from its first path to
 /// its second, then the directory scanned again and the store derived, as a
 /// scan's end derives.
-fn renamed(library: &Library, fixture: &Fixture, dir: &str, renames: &[(&str, &str)]) {
+pub(super) fn renamed(library: &Library, fixture: &Fixture, dir: &str, renames: &[(&str, &str)]) {
     let at = fixture.join(dir);
     for (from, to) in renames {
         std::fs::rename(at.join(from), at.join(to))

@@ -4802,9 +4802,11 @@ fn drawn(pool: &[PageHash], rng: &mut Rng, start: usize, len: usize) -> Vec<Page
     pages
 }
 
-/// The serve tests' fixtures, 20 pairs drawn from one pool (every fifth cut to
-/// equal lengths and named both ways round), and a side holding spreads against
-/// the pool's pages one a slot.
+/// The serve tests' fixtures, two chapters inside a volume (one with the
+/// volume's own pages between its two long runs, one with a short run before
+/// them), 20 pairs drawn from one pool (every fifth cut to equal lengths and
+/// named both ways round), and a side holding spreads against the pool's pages
+/// one a slot.
 fn agreement_pairs() -> Vec<(Side, Side, taiyaku_core::Direction)> {
     use taiyaku_core::Direction;
 
@@ -4830,6 +4832,38 @@ fn agreement_pairs() -> Vec<(Side, Side, taiyaku_core::Direction)> {
             direction,
         ));
     }
+
+    let (chapter, between) = (hashes(12, 16), hashes(13, 16));
+    let volume = [
+        &between[..5],
+        &chapter[..8],
+        &between[5..11],
+        &chapter[8..],
+        &between[11..],
+    ]
+    .concat();
+    pairs.push((
+        portrait_side("gap chapter", &chapter),
+        portrait_side("gap volume", &volume),
+        rtl,
+    ));
+
+    let (chapter, between) = (hashes(14, 17), hashes(15, 15));
+    let volume = [
+        &between[..2],
+        &chapter[..3],
+        &between[2..8],
+        &chapter[5..11],
+        &between[8..12],
+        &chapter[11..],
+        &between[12..],
+    ]
+    .concat();
+    pairs.push((
+        portrait_side(SHORT_RUN_CHAPTER, &chapter),
+        portrait_side("short-run volume", &volume),
+        rtl,
+    ));
 
     let shared = hashes(1, 7);
     let noise = hashes(2, 10);
@@ -4892,8 +4926,11 @@ fn agreement_pairs() -> Vec<(Side, Side, taiyaku_core::Direction)> {
     pairs
 }
 
-/// The server's scorer is a copy, so the bar frozen on this module's scorer
-/// holds for it only while the two agree: on the slots a file's prints make,
+/// The fixture whose short run comes before its long ones in B.
+const SHORT_RUN_CHAPTER: &str = "short-run chapter";
+
+/// The server's scorer is a copy, so the bars frozen on this module's scorer
+/// hold for it only while the two agree: on the slots a file's prints make,
 /// and on every figure a pair's row keeps.
 #[test]
 fn the_server_scorer_agrees_with_the_frozen_one() {
@@ -4901,6 +4938,7 @@ fn the_server_scorer_agrees_with_the_frozen_one() {
 
     let pairs = agreement_pairs();
     let (mut with_long_runs, mut at_long_run, mut equal_swapped, mut with_halves) = (0, 0, 0, 0);
+    let (mut c_not_v, mut spread_out, mut short_run_spans) = (0, 0, None);
     for (x, y, direction) in &pairs {
         let name = format!("{} against {} ({direction:?})", x.0, y.0);
         let mut frozen = Vec::new();
@@ -4936,6 +4974,8 @@ fn the_server_scorer_agrees_with_the_frozen_one() {
         assert_eq!(scored.b_slots, features.b_slots, "{name}");
         assert_eq!(scored.long_paired, features.long_paired, "{name}");
         assert_eq!(scored.v.to_bits(), features.volume.to_bits(), "{name}");
+        assert_eq!(scored.span_b, features.span_b, "{name}");
+        assert_eq!(scored.c.to_bits(), features.containment.to_bits(), "{name}");
         assert_eq!(scored.runs, runs, "{name}");
         let floor = taiyaku_core::calibrate(first.1, second.1)
             .filter(taiyaku_core::Calibration::accepted)
@@ -4948,6 +4988,14 @@ fn the_server_scorer_agrees_with_the_frozen_one() {
             .filter(|run| run.b.is_some() && run.a.len() == LONG_RUN)
             .count();
         equal_swapped += usize::from(scored.swapped && scored.a_slots == scored.b_slots);
+        c_not_v += usize::from(features.containment.to_bits() != features.volume.to_bits());
+        spread_out += usize::from(features.span_b > features.long_paired);
+        if x.0 == SHORT_RUN_CHAPTER {
+            let paired: Vec<PageRange> = runs.iter().filter_map(|run| run.b).collect();
+            let every_run = (paired.first().zip(paired.last()))
+                .map_or(0, |(first, last)| last.end - first.start + 1);
+            short_run_spans = Some((features.span_b, every_run));
+        }
     }
     let total = pairs.len();
     assert!(
@@ -4963,6 +5011,16 @@ fn the_server_scorer_agrees_with_the_frozen_one() {
         "no equal-length pair named larger key first"
     );
     assert!(with_halves >= 3, "{with_halves} sides with halves");
+    assert!(c_not_v > 0, "no pair where C and V differ");
+    assert!(
+        spread_out > 0,
+        "no pair with B's own pages between its long runs"
+    );
+    let (long_span, every_span) = short_run_spans.expect("the short-run fixture is scored");
+    assert!(
+        long_span < every_span,
+        "the long runs span {long_span} of B and every run {every_span}: the short run is not paired"
+    );
 }
 
 /// The lookup's rules are copies too: the server's `hamming` against the CLI's,

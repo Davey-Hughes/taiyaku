@@ -5380,20 +5380,32 @@ fn resolved_metadata(candidates: &[Candidate]) -> ResolvedMetadata {
     }
 }
 
-/// Every chapter-organised directory across every root — resolved a chapter
-/// but no volume, after [`nested_in_claim`]'s suppression — paired with
-/// the series it resolved to.
+/// A loose chapter: an entry the rules give a chapter and no volume, which no
+/// entry above it claims. Derive makes nothing of it; the match pass matches
+/// it by content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loose {
+    pub root_id: i64,
+    pub rel_path: String,
+    pub series: String,
+    /// Its `scan_entry.sha256`. No derive hashes a chapter, so only a
+    /// fingerprint pass records one.
+    pub sha256: Option<String>,
+}
+
+/// Every loose chapter across every root, by root and then path.
 ///
-/// **Shared with `proposals::raise` rather than walked a second time.** A
-/// second implementation of "which directory is chapter-organised" is
-/// exactly how two mechanisms come to disagree — the same argument this
-/// module's own doc comment makes about `series` and `edition` rows. This
-/// function reuses [`entries`], [`admit`], [`Seen::claims_subtree`] and
-/// [`nested_in_claim`], the same primitives [`derive`] itself walks with,
-/// rather than restating their judgement: the suppression in particular is
-/// the part a second implementation would have to get identically right to
-/// avoid flagging a perfectly attached volume's own chapter subdirectories
-/// (§7's case, recorded on [`nested_in_claim`]).
+/// **Shared with `proposals::raise` (through [`unattached_chapter_dirs`])
+/// and the match pass rather than walked a second time.** A second
+/// implementation of "which entry is a loose chapter" is exactly how two
+/// mechanisms come to disagree — the same argument this module's own doc
+/// comment makes about `series` and `edition` rows. This function reuses
+/// [`entries`], [`admit`], [`Seen::claims_subtree`] and [`nested_in_claim`],
+/// the same primitives [`derive`] itself walks with, rather than restating
+/// their judgement: the suppression in particular is the part a second
+/// implementation would have to get identically right to avoid flagging a
+/// perfectly attached volume's own chapter subdirectories (§7's case, recorded
+/// on [`nested_in_claim`]).
 ///
 /// **That sharing is why [`Seen::claims_subtree`] does not consult the
 /// digest.** Were the claim "became a member", this function could only
@@ -5401,21 +5413,15 @@ fn resolved_metadata(candidates: &[Candidate]) -> ResolvedMetadata {
 /// `proposals::raise` — and would have to approximate instead, which is the
 /// second implementation this paragraph exists to refuse.
 ///
-/// The map is keyed by `(root_id, directory rel_path)` — the same identity
-/// [`classify`]'s own `chapter_dirs` set uses — with the series name
-/// attached, which that set does not carry.
-///
 /// # Errors
 ///
 /// Returns an error under the same conditions [`derive`] does: the rules or
 /// roots cannot be read, or a `scan_entry` row will not project.
-pub(crate) fn unattached_chapter_dirs(
-    conn: &Connection,
-) -> Result<BTreeMap<(i64, String), String>, String> {
+pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
     let (engine, _complaints) = Engine::load(conn)?;
     let roots = crate::scan::roots(conn)?;
     let mut report = DeriveReport::default();
-    let mut dirs: BTreeMap<(i64, String), String> = BTreeMap::new();
+    let mut loose = Vec::new();
 
     for root in &roots {
         let mut seen = Vec::new();
@@ -5431,14 +5437,41 @@ pub(crate) fn unattached_chapter_dirs(
                 continue;
             }
             if admitted.resolved.volume.is_none() && admitted.resolved.chapter.is_some() {
-                dirs.insert(
-                    (root.id, parent_of(&admitted.entry.rel_path).to_string()),
-                    admitted.series.clone(),
-                );
+                loose.push(Loose {
+                    root_id: root.id,
+                    rel_path: admitted.entry.rel_path,
+                    series: admitted.series,
+                    sha256: admitted.entry.sha256,
+                });
             }
         }
     }
-    Ok(dirs)
+    Ok(loose)
+}
+
+/// Every chapter-organised directory across every root, the directory of a
+/// [`loose_chapters`] entry, paired with the series it resolved to: what
+/// `proposals::raise` asks.
+///
+/// The map is keyed by `(root_id, directory rel_path)` — the same identity
+/// [`classify`]'s own `chapter_dirs` set uses — with the series name
+/// attached, which that set does not carry.
+///
+/// # Errors
+///
+/// As [`loose_chapters`].
+pub(crate) fn unattached_chapter_dirs(
+    conn: &Connection,
+) -> Result<BTreeMap<(i64, String), String>, String> {
+    Ok(loose_chapters(conn)?
+        .into_iter()
+        .map(|loose| {
+            (
+                (loose.root_id, parent_of(&loose.rel_path).to_string()),
+                loose.series,
+            )
+        })
+        .collect())
 }
 
 /// One entry a derive claims: it speaks for everything beneath it, and
@@ -5455,7 +5488,7 @@ pub struct Claimed {
 /// Every claimed entry across every root, by root and then path: the files and
 /// folders a fingerprint pass reads.
 ///
-/// Asked with the helpers `unattached_chapter_dirs` shares with [`derive()`],
+/// Asked with the helpers `loose_chapters` shares with [`derive()`],
 /// so a pass reads exactly the entries the derive takes as members or as
 /// unattached chapters, and a rule edit that moves a claim moves what is read.
 ///
