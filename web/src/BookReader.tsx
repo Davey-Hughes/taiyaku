@@ -22,12 +22,14 @@ import {
   memo,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react'
+import { BookImageLoading, bookImageLoading } from './bookImageLoading'
 import { Account } from './Account'
 import {
   getProgress,
@@ -814,6 +816,7 @@ export function BookReader({
       block: peek.block,
       work,
       edition: to,
+      imageVersion: other.image_version,
       furigana,
       label: other.label,
       language: other.language,
@@ -872,11 +875,9 @@ export function BookReader({
   // columns already share the width. Vertical, only where the browser has an
   // engine setting for it; elsewhere the choice is kept and its switch says
   // why it does nothing.
-  const spread =
-    pagedPref &&
-    twoPages === true &&
-    !comparing &&
-    (!vertical || canSpreadVertically())
+  const spreadable =
+    pagedPref && !comparing && (!vertical || canSpreadVertically())
+  const spread = spreadable && twoPages === true
   const [revealed, setRevealed] = useState<ReadonlySet<number>>(new Set())
   // Each sentence's translation, worked out once an edition rather than a
   // sentence at a time, since an interlinear book sets one under every one.
@@ -887,6 +888,7 @@ export function BookReader({
             map: sentenceMap(book, shownEdition, other),
             texts: sentenceExcerpts(book.editions[other]),
             edition: other,
+            imageVersion: book.editions[other].image_version,
             language: book.editions[other].language,
           }
         : undefined,
@@ -983,6 +985,7 @@ export function BookReader({
           revealed={revealedIn.get(i) ?? NONE_REVEALED}
           work={work}
           edition={editionKey}
+          imageVersion={edition.image_version}
           furigana={furigana}
           vertical={vertical}
         />
@@ -995,6 +998,7 @@ export function BookReader({
           figures={figuresAt.get(edition.blocks.length)}
           work={work}
           edition={editionKey}
+          imageVersion={edition.image_version}
         />
       </>
     )
@@ -1045,6 +1049,7 @@ export function BookReader({
       [from, to]: [number, number],
     ) => {
       const blocks = book.editions[key].blocks
+      const imageVersion = book.editions[key].image_version
       const first = firstsOf[key]
       const figures = figuresOf[key]
       // The first two columns are the two a pin joins.
@@ -1064,6 +1069,7 @@ export function BookReader({
                   figures={figures.get(from + i)}
                   work={work}
                   edition={key}
+                  imageVersion={imageVersion}
                 />
                 <Block
                   data-pick={`${side}:${from + i}`}
@@ -1075,6 +1081,7 @@ export function BookReader({
                     highlights={[]}
                     work={work}
                     edition={key}
+                    imageVersion={imageVersion}
                     furigana={furigana}
                     lit={litIn(key)}
                     found={
@@ -1090,7 +1097,12 @@ export function BookReader({
           })}
           {/* Drawn by the row holding the last block, not an empty one after. */}
           {to === blocks.length && from < to && (
-            <Figures figures={figures.get(to)} work={work} edition={key} />
+            <Figures
+              figures={figures.get(to)}
+              work={work}
+              edition={key}
+              imageVersion={imageVersion}
+            />
           )}
         </div>
       )
@@ -1469,11 +1481,11 @@ export function BookReader({
   // Vertical turned on or off, a layout, paging or two pages switched, or a
   // docked panel opened or closed where `book.css` sets the text in beside
   // one lays the text out afresh, so it goes back to the anchor taken before.
-  // Not where a new place came with it, as an edition swap's and a setting's
-  // kept anchor do: that is shown already. A panel's set-in redraws the same
-  // boxes at another width, so of these it alone keeps the anchor's `into`;
-  // the rest are placed `whole`. In the phone layout a panel goes over the
-  // text, which is not laid out again, so nothing is placed again either.
+  // Not where a new place came with it, as a swap's, a setting's and the
+  // two-pages key's kept anchor do: that is shown already. A panel's set-in
+  // redraws the same boxes at another width, so of these it alone keeps the
+  // anchor's `into`; the rest are placed `whole`. In the phone layout a panel
+  // goes over the text, which is not laid out again, so nothing is placed.
   const setIn = docked && sidebarLayout()
   const setInBefore = useRef(setIn)
   // biome-ignore lint/correctness/useExhaustiveDependencies: the layout's own keys are triggers, not reads: the text they set out is what is laid out again.
@@ -1867,6 +1879,19 @@ export function BookReader({
       if (own?.intent === LOOKUP_TOGGLE) setPrefs(lookupToggled)
       // Only while paged, where its switch is drawn to show what it changed.
       if (own?.intent === TWO_PAGES_INTENT && pagedPref) {
+        // Where the switch lays the text out again, the place goes with it in
+        // one commit, as a setting's does: left to the layout effect that
+        // keeps it otherwise, the reader is drawn once more before the frame.
+        if (spreadable) {
+          setPlace(
+            (p) =>
+              p && {
+                edition: p.edition,
+                ...whole(anchor.current),
+                relaid: true,
+              },
+          )
+        }
         setPrefs(twoPagesToggled)
       }
       if (own?.intent === UNDO_INTENT) notes.undo()
@@ -1908,6 +1933,7 @@ export function BookReader({
     vertical,
     resizeText,
     pagedPref,
+    spreadable,
   ])
 
   // The route hears once that the text is drawn (`onDrawn`): `book` and
@@ -2621,7 +2647,9 @@ export function BookReader({
             follow(link)
           }}
         >
-          {compared ?? paragraphs}
+          <BookImageLoading value={bookImageLoading(pagedPref)}>
+            {compared ?? paragraphs}
+          </BookImageLoading>
         </div>
       </div>
       {bars && (
@@ -2900,6 +2928,7 @@ export function BookReader({
           work={work}
           edition={footnote.edition}
           furigana={furigana}
+          imageVersion={book.editions[footnote.edition].image_version}
           lang={book.editions[footnote.edition].language ?? undefined}
           page={typeset.page}
           near={footnote.near}
@@ -3155,6 +3184,7 @@ const BookBlock = memo(function BookBlock({
   revealed,
   work,
   edition,
+  imageVersion,
   furigana,
   vertical,
 }: {
@@ -3174,6 +3204,7 @@ const BookBlock = memo(function BookBlock({
   revealed: ReadonlySet<number>
   work: string
   edition: string
+  imageVersion: string | undefined
   furigana: boolean
   vertical: boolean
 }) {
@@ -3183,7 +3214,12 @@ const BookBlock = memo(function BookBlock({
     .map(({ note }) => note)
   return (
     <>
-      <Figures figures={figures} work={work} edition={edition} />
+      <Figures
+        figures={figures}
+        work={work}
+        edition={edition}
+        imageVersion={imageVersion}
+      />
       <Block
         data-block={index}
         data-line={block.line ?? undefined}
@@ -3207,6 +3243,7 @@ const BookBlock = memo(function BookBlock({
             highlights={highlights}
             work={work}
             edition={edition}
+            imageVersion={imageVersion}
             furigana={furigana}
             lit={
               litSentence === undefined
@@ -3254,14 +3291,23 @@ function Figures({
   figures,
   work,
   edition,
+  imageVersion,
 }: {
   figures: Figure[] | undefined
   work: string
   edition: string
+  /** `edition`'s `image_version`, which its images' addresses carry. */
+  imageVersion?: string
 }) {
+  const loading = useContext(BookImageLoading)
   return figures?.map((figure, k) => {
     const image = (
-      <img src={bookImageUrl(work, edition, figure.image)} alt={figure.alt} />
+      <img
+        src={bookImageUrl(work, edition, figure.image, imageVersion)}
+        alt={figure.alt}
+        loading={loading}
+        decoding="async"
+      />
     )
     return (
       <figure
@@ -3351,6 +3397,7 @@ export function Sentences({
   highlights,
   work,
   edition,
+  imageVersion,
   furigana,
   lit,
   found,
@@ -3362,13 +3409,15 @@ export function Sentences({
   highlights: Note[]
   work: string
   edition: string
+  /** `edition`'s `image_version`, which its images' addresses carry. */
+  imageVersion?: string
   furigana: boolean
   lit?: [number, number]
   found?: [number, number]
   upright?: boolean
   asideAfter?: (n: number) => ReactNode
 }) {
-  const drawn = { work, edition, furigana }
+  const drawn = { work, edition, furigana, imageVersion }
   return pieces(
     block.text,
     block.sentences,
@@ -3412,6 +3461,7 @@ function Interlinear({
     map: [number, number][]
     texts: Excerpt[]
     edition: string
+    imageVersion: string | undefined
     language: string | null
   }
   work: string
@@ -3435,6 +3485,7 @@ function Interlinear({
         texts={under.texts.slice(start, end)}
         work={work}
         edition={under.edition}
+        imageVersion={under.imageVersion}
         furigana={furigana}
       />
     </span>
@@ -3446,11 +3497,13 @@ function Excerpts({
   texts,
   work,
   edition,
+  imageVersion,
   furigana,
 }: {
   texts: Excerpt[]
   work: string
   edition: string
+  imageVersion: string | undefined
   furigana: boolean
 }) {
   return texts.map((t, i) => (
@@ -3460,6 +3513,7 @@ function Excerpts({
         runs={pieces(t.text, [], [], t.marks).flatMap((p) => p.runs)}
         work={work}
         edition={edition}
+        imageVersion={imageVersion}
         furigana={furigana}
       />
     </Fragment>
@@ -3473,6 +3527,7 @@ function Peek({
   texts,
   work,
   edition,
+  imageVersion,
   furigana,
 }: {
   label: string
@@ -3480,6 +3535,7 @@ function Peek({
   texts: Excerpt[][]
   work: string
   edition: string
+  imageVersion: string | undefined
   furigana: boolean
 }) {
   return (
@@ -3498,6 +3554,7 @@ function Peek({
                 texts={t}
                 work={work}
                 edition={edition}
+                imageVersion={imageVersion}
                 furigana={furigana}
               />
             </span>

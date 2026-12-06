@@ -782,6 +782,26 @@ pub(crate) fn state_with_tall_pages() -> (std::sync::Arc<ServeState>, Fixture) {
 /// [`state_with_tall_pages`], its one member recorded with `sha256` as its
 /// hash: a sidecar's hash is its own text, which need not be hex.
 pub(crate) fn state_with_tall_pages_hashed(sha256: &str) -> (std::sync::Arc<ServeState>, Fixture) {
+    let (work, fixture) = work_with_tall_pages(sha256);
+    (local_state(work, &fixture), fixture)
+}
+
+/// [`state_with_tall_pages_hashed`], reading through a [`GatedSource`] that
+/// holds page 0's read until the returned [`Gate`] opens.
+pub(crate) fn state_with_tall_pages_gated_at_page_0(
+    sha256: &str,
+) -> (std::sync::Arc<ServeState>, Fixture, Gate) {
+    let (work, fixture) = work_with_tall_pages(sha256);
+    let (source, gate) = GatedSource::at("a1.cbz", 0);
+    (
+        state_over(work, &fixture, std::sync::Arc::new(source)),
+        fixture,
+        gate,
+    )
+}
+
+/// The work and the archive behind [`state_with_tall_pages_hashed`].
+fn work_with_tall_pages(sha256: &str) -> (Work, Fixture) {
     let fixture = Fixture::new("tall-pages");
     let root = fixture.path();
     let page = png(image::RgbImage::from_pixel(
@@ -821,7 +841,196 @@ pub(crate) fn state_with_tall_pages_hashed(sha256: &str) -> (std::sync::Arc<Serv
         path,
         taiyaku_core::Sidecar::from_json(&json).unwrap(),
     );
-    (local_state(work, &fixture), fixture)
+    (work, fixture)
+}
+
+/// Work `j`, edition `x`: one member, `j.cbz`, recorded as `jxl-pages`,
+/// holding two JPEG XL pages, `lossy.jxl` both, read through a
+/// [`GatedSource`] that holds page 0's read until the returned [`Gate`] opens.
+pub(crate) fn state_with_jpeg_xl_pages_gated_at_page_0()
+-> (std::sync::Arc<ServeState>, Fixture, Gate) {
+    crate::jxl::register();
+    let fixture = Fixture::new("jxl-pages");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(fixture.path().join("j.cbz")).unwrap());
+    for n in 1..=2 {
+        zip.start_file(
+            format!("p{n}.jxl"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(jxl_fixture("lossy.jxl")).unwrap();
+    }
+    zip.finish().unwrap();
+    let json = r#"{
+          "taiyaku": 1,
+          "work": { "title": "J", "reading": "rtl" },
+          "editions": {
+            "x": { "label": "X", "members": [
+              { "path": "j.cbz", "sha256": "jxl-pages", "pages": 2 }
+            ], "spreads": [] }
+          },
+          "hub": "x",
+          "alignments": []
+        }"#;
+    let path = fixture.path().join("taiyaku.json");
+    std::fs::write(&path, json).unwrap();
+    let work = Work::new(
+        "j".into(),
+        path,
+        taiyaku_core::Sidecar::from_json(json).unwrap(),
+    );
+    let (source, gate) = GatedSource::at("j.cbz", 0);
+    (
+        state_over(work, &fixture, std::sync::Arc::new(source)),
+        fixture,
+        gate,
+    )
+}
+
+/// `LocalLibrary`, holding one page's read until its [`Gate`] opens.
+///
+/// A request that must not run yet is seen to wait without being timed: one
+/// that reaches this page's read parks there, holding whatever it took first.
+/// The hold ends after ten seconds whatever happens, so a test that fails
+/// before it opens the gate ends rather than hangs.
+#[derive(Debug)]
+pub(crate) struct GatedSource {
+    member: String,
+    within: u32,
+    gate: Gate,
+}
+
+impl GatedSource {
+    pub(crate) fn at(member: &str, within: u32) -> (Self, Gate) {
+        let gate = Gate::default();
+        (
+            Self {
+                member: member.to_string(),
+                within,
+                gate: gate.clone(),
+            },
+            gate,
+        )
+    }
+}
+
+impl crate::PageSource for GatedSource {
+    fn page(
+        &self,
+        root: &std::path::Path,
+        member: &taiyaku_core::Member,
+        within: u32,
+    ) -> Result<crate::ServedPage, String> {
+        if member.path == self.member && within == self.within {
+            self.gate.wait();
+        }
+        crate::PageSource::page(&crate::LocalLibrary, root, member, within)
+    }
+}
+
+/// What a [`GatedSource`] waits on, until [`Gate::open`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Gate(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Gate {
+    pub(crate) fn open(&self) {
+        let (open, opened) = &*self.0;
+        *open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        opened.notify_all();
+    }
+
+    fn wait(&self) {
+        let (open, opened) = &*self.0;
+        let guard = open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = opened
+            .wait_timeout_while(guard, std::time::Duration::from_secs(10), |open| !*open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// Every generation permit, held until the returned guards drop, and the lock
+/// that keeps two tests from each taking half of them.
+///
+/// The permits are the process-wide `GENERATION_LIMIT`. Under nextest each
+/// test is its own process, so no other test waits on them. Under plain
+/// `cargo test`, which `.cargo/mutants.toml` uses for every sweep, the tests
+/// share one process, and another test's generation waits while they are held.
+///
+/// **`ONE_HOLDER` is what keeps two callers from hanging each other.** The
+/// permits are taken one at a time. Without the lock, two tests could each
+/// take one permit and wait forever for the second, and every test needing a
+/// permit would then queue behind them.
+pub(crate) fn hold_every_permit() -> (
+    std::sync::MutexGuard<'static, ()>,
+    Vec<crate::limit::PriorityPermit<'static>>,
+) {
+    hold_permits(crate::cover::MAX_CONCURRENT_GENERATIONS)
+}
+
+/// `count` generation permits, held until the returned guards drop, under
+/// `hold_every_permit`'s lock and for its reason: a caller holding fewer than
+/// all of them still takes them one at a time.
+pub(crate) fn hold_permits(
+    count: usize,
+) -> (
+    std::sync::MutexGuard<'static, ()>,
+    Vec<crate::limit::PriorityPermit<'static>>,
+) {
+    static ONE_HOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one_holder = ONE_HOLDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let permits = (0..count)
+        .map(|_| crate::cover::GENERATION_LIMIT.acquire_blocking(crate::limit::Priority::Active))
+        .collect();
+    (one_holder, permits)
+}
+
+/// Every generation permit, held on a thread of its own until
+/// [`HeldPermits::let_one_go`] gives them back one at a time, or until this
+/// drops, for an async test: [`hold_every_permit`]'s lock is not to be held
+/// across an `await`.
+pub(crate) struct HeldPermits {
+    let_go: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeldPermits {
+    pub(crate) fn every() -> Self {
+        let (held, are_held) = std::sync::mpsc::channel();
+        let (let_go, let_one_go) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let (_one_holder, mut permits) = hold_every_permit();
+            let _ = held.send(());
+            while !permits.is_empty() && let_one_go.recv().is_ok() {
+                permits.pop();
+            }
+        });
+        are_held.recv().expect("every permit is held");
+        Self {
+            let_go: Some(let_go),
+            holder: Some(holder),
+        }
+    }
+
+    pub(crate) fn let_one_go(&self) {
+        if let Some(let_go) = &self.let_go {
+            let _ = let_go.send(());
+        }
+    }
+}
+
+impl Drop for HeldPermits {
+    fn drop(&mut self) {
+        drop(self.let_go.take());
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+    }
 }
 
 /// `work` read from disk by `LocalLibrary`, caching under `fixture`'s
@@ -3247,6 +3456,61 @@ pub(crate) async fn the_runtime_stalls_on(
     watchdog.join().unwrap();
 
     (rescued_by_deadline.load(Ordering::SeqCst), response)
+}
+
+/// [`the_runtime_stalls_on`] for a work's document (O122): `work`'s lock held
+/// for writing through [`crate::Work::update`], as a correction holds it, while
+/// `call` runs, and whether the runtime then polled nothing else until the
+/// hold gave up, half a second on.
+///
+/// # Panics
+///
+/// As [`the_runtime_stalls_on`].
+#[expect(
+    clippy::result_large_err,
+    reason = "the closure `update` takes answers a `Response` for its refusal, as at its \
+              other call sites"
+)]
+pub(crate) async fn the_runtime_stalls_on_the_work<T: Send + 'static>(
+    work: &std::sync::Arc<crate::Work>,
+    call: impl std::future::Future<Output = T> + Send + 'static,
+) -> (bool, T) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let canary_ran = std::sync::Arc::new(AtomicBool::new(false));
+    let (lock_taken_tx, lock_taken_rx) = std::sync::mpsc::channel();
+    let watchdog = {
+        let work = std::sync::Arc::clone(work);
+        let canary_ran = std::sync::Arc::clone(&canary_ran);
+        std::thread::spawn(move || {
+            let mut rescued_by_deadline = false;
+            let _ = work.update(|held| {
+                lock_taken_tx
+                    .send(())
+                    .expect("the test thread is still waiting on this channel");
+                let mut waited = 0;
+                while !canary_ran.load(Ordering::SeqCst) && waited < 50 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    waited += 1;
+                }
+                rescued_by_deadline = !canary_ran.load(Ordering::SeqCst);
+                Ok((std::sync::Arc::clone(held), ()))
+            });
+            rescued_by_deadline
+        })
+    };
+    lock_taken_rx
+        .recv()
+        .expect("the watchdog thread is still running");
+
+    let request = tokio::spawn(call);
+    let canary = tokio::spawn({
+        let canary_ran = std::sync::Arc::clone(&canary_ran);
+        async move { canary_ran.store(true, Ordering::SeqCst) }
+    });
+    let answer = request.await.expect("the call did not panic");
+    canary.await.unwrap();
+    (watchdog.join().unwrap(), answer)
 }
 
 /// Wrap a router so every request presents a real **browser session** — the

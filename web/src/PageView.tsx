@@ -44,8 +44,17 @@ import {
  * `docs/superpowers/specs/2026-08-08-fit-seam-and-help-design.md` specifies.
  */
 
-/** `() => new Image()` — a detached, off-DOM `HTMLImageElement`. Kept out of `decode.ts` so that module stays free of every DOM reference; this is the one place a real one is ever constructed. */
-const newImage: ImageFactory = () => new Image()
+/**
+ * `() => new Image()` — a detached, off-DOM `HTMLImageElement`. Kept out of `decode.ts` so that module stays free of every DOM reference.
+ *
+ * `high`, as the page on screen is: what it decodes is the page a turn lands
+ * on, which goes ahead of the prefetch window's `low` images.
+ */
+const newImage: ImageFactory = () => {
+  const image = new Image()
+  image.fetchPriority = 'high'
+  return image
+}
 
 export interface PageViewProps {
   src: string
@@ -249,12 +258,15 @@ export function PageView({
         one mounted image. When `buffered` is true, `src` here is `shown`,
         which `presentWhenDecoded` only ever sets to an already-decoded,
         cache-warm value, so there is nothing left for the browser's own
-        loading heuristic to defer.
+        loading heuristic to defer. `fetchPriority` `high` while buffered,
+        the page on screen ahead of the prefetch window's `low`; none in
+        scroll mode, where every page is mounted and none is first.
       */}
       <img
         src={displayed}
         alt={alt}
         loading={buffered ? undefined : 'lazy'}
+        fetchPriority={buffered ? 'high' : undefined}
         style={style}
         draggable={false}
       />

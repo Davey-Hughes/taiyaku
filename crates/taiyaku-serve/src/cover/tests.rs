@@ -1,9 +1,113 @@
 use super::*;
 use crate::test_support::{
-    Mark, drawn_marks, jxl_fixture, marked_jpeg, marks_of, with_exif_orientation,
+    Mark, drawn_marks, hold_every_permit, hold_permits, jxl_fixture, marked_jpeg, marks_of,
+    with_exif_orientation,
 };
 use std::sync::atomic::Ordering;
 use taiyaku_read::header_exif_segments;
+
+/// Runs `future` to its end on a runtime of its own: the generations are
+/// `async`, and these tests hold permits from plain threads, where waiting is
+/// allowed.
+fn run<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+        .block_on(future)
+}
+
+/// What a generation came to, with a panic in it raised again here, so a test
+/// fails with the message it panicked with.
+fn ran<T>(offloaded: Offloaded<T>) -> Result<T, String> {
+    offloaded.unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+}
+
+/// [`super::cached_or_generated`], at a cover's priority.
+fn cached_or_generated(
+    dir: &Path,
+    sha256: &str,
+    page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) -> Result<Vec<u8>, String> {
+    ran(run(super::cached_or_generated(
+        dir,
+        sha256,
+        Priority::Background,
+        page,
+    )))
+}
+
+/// [`super::cached_or_generated_thumb`], at a tile's priority.
+fn cached_or_generated_thumb(
+    dir: &Path,
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) -> Result<Vec<u8>, String> {
+    ran(run(super::cached_or_generated_thumb(
+        dir,
+        sha256,
+        offset,
+        long_edge,
+        Priority::Background,
+        page,
+    )))
+}
+
+/// [`super::cached_or_generated_page`], at a reading page's priority.
+fn cached_or_generated_page<P: AsRef<[u8]> + Send + 'static>(
+    dir: &Path,
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    page: impl FnOnce() -> Result<P, String> + Send + 'static,
+) -> Result<Fitted<P>, String> {
+    ran(run(super::cached_or_generated_page(
+        dir,
+        sha256,
+        offset,
+        long_edge,
+        Priority::Active,
+        page,
+    )))
+}
+
+/// [`super::cached_or_generated_jxl_jpeg`], at a reading page's priority.
+fn cached_or_generated_jxl_jpeg(
+    dir: &Path,
+    sha256: &str,
+    offset: u32,
+    page: &[u8],
+) -> Result<Vec<u8>, String> {
+    ran(run(super::cached_or_generated_jxl_jpeg(
+        dir,
+        sha256,
+        offset,
+        Priority::Active,
+        page.to_vec(),
+    )))
+}
+
+/// [`super::page_resized_by`], at a reading page's priority.
+fn page_resized_by(
+    dir: &Path,
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    resize: impl FnOnce(&[u8], u32) -> Result<Vec<u8>, String> + Send + 'static,
+) -> Result<Fitted<Vec<u8>>, String> {
+    ran(run(super::page_resized_by(
+        dir,
+        sha256,
+        offset,
+        long_edge,
+        Priority::Active,
+        page,
+        resize,
+    )))
+}
 
 /// A pixel channel value synthesized for a fixture image below.
 ///
@@ -184,12 +288,13 @@ fn a_cache_hit_reads_back_the_same_bytes_without_regenerating() {
     let scratch = crate::test_support::Fixture::new("cover-cache-hit");
     let dir = scratch.join("covers");
 
-    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let page = real_page_bytes();
 
-    let first = cached_or_generated(&dir, "deadbeef", || {
-        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(page.clone())
+    let (counting, fetched) = (std::sync::Arc::clone(&calls), page.clone());
+    let first = cached_or_generated(&dir, "deadbeef", move || {
+        counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(fetched)
     })
     .unwrap();
     assert_eq!(
@@ -295,7 +400,8 @@ fn a_cover_survives_a_cache_directory_that_cannot_be_created() {
     let dir = blocker.join("covers");
 
     let page = real_page_bytes();
-    let result = cached_or_generated(&dir, "deadbeef", || Ok(page.clone()));
+    let fetched = page.clone();
+    let result = cached_or_generated(&dir, "deadbeef", move || Ok(fetched));
 
     let bytes = result.expect("an unwritable cache must not fail the request");
     assert!(
@@ -401,17 +507,16 @@ fn changing_any_tile_parameter_changes_the_tile_path() {
 #[test]
 fn a_cached_tile_is_not_regenerated() {
     let dir = tempdir_for_test();
-    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let page = || {
-        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(real_page_bytes())
+        let calls = std::sync::Arc::clone(&calls);
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(real_page_bytes())
+        }
     };
-    let first = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, page).unwrap();
-    let second = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, || {
-        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(real_page_bytes())
-    })
-    .unwrap();
+    let first = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, page()).unwrap();
+    let second = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, page()).unwrap();
     assert_eq!(first, second);
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
@@ -471,11 +576,14 @@ fn a_broken_cached_cover_is_regenerated_and_replaced() {
         let dir = tempdir_for_test();
         let path = cache_path(dir.path(), "abc");
         std::fs::write(&path, &broken).unwrap();
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let served = cached_or_generated(dir.path(), "abc", || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(real_page_bytes())
+        let served = cached_or_generated(dir.path(), "abc", {
+            let calls = std::sync::Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(real_page_bytes())
+            }
         })
         .unwrap();
 
@@ -486,7 +594,7 @@ fn a_broken_cached_cover_is_regenerated_and_replaced() {
             expected,
             "{kind}: must replace the broken file"
         );
-        let again = cached_or_generated(dir.path(), "abc", || {
+        let again = cached_or_generated(dir.path(), "abc", move || {
             panic!("{kind}: the replacement must be a hit")
         })
         .unwrap();
@@ -502,11 +610,14 @@ fn a_broken_cached_tile_is_regenerated_and_replaced() {
         let dir = tempdir_for_test();
         let path = thumb_cache_path(dir.path(), "abc", 7, THUMB_LONG_EDGE);
         std::fs::write(&path, &broken).unwrap();
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let served = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(real_page_bytes())
+        let served = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, {
+            let calls = std::sync::Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(real_page_bytes())
+            }
         })
         .unwrap();
 
@@ -517,7 +628,7 @@ fn a_broken_cached_tile_is_regenerated_and_replaced() {
             expected,
             "{kind}: must replace the broken file"
         );
-        let again = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, || {
+        let again = cached_or_generated_thumb(dir.path(), "abc", 7, THUMB_LONG_EDGE, move || {
             panic!("{kind}: the replacement must be a hit")
         })
         .unwrap();
@@ -535,11 +646,14 @@ fn a_broken_cached_reading_page_is_regenerated_and_replaced() {
         let dir = tempdir_for_test();
         let path = page_cache_path(dir.path(), "abc", 3, 8);
         std::fs::write(&path, &broken).unwrap();
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let served = cached_or_generated_page(dir.path(), "abc", 3, 8, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(real_page_bytes())
+        let served = cached_or_generated_page(dir.path(), "abc", 3, 8, {
+            let calls = std::sync::Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(real_page_bytes())
+            }
         })
         .unwrap();
 
@@ -554,52 +668,17 @@ fn a_broken_cached_reading_page_is_regenerated_and_replaced() {
             expected,
             "{kind}: must replace the broken file"
         );
-        let again = cached_or_generated_page(dir.path(), "abc", 3, 8, || -> Result<Vec<u8>, _> {
-            panic!("{kind}: the replacement must be a hit")
-        })
-        .unwrap();
+        let again =
+            cached_or_generated_page(dir.path(), "abc", 3, 8, move || -> Result<Vec<u8>, _> {
+                panic!("{kind}: the replacement must be a hit")
+            })
+            .unwrap();
         assert_eq!(
             again,
             Fitted::Resized(expected.clone()),
             "{kind}: must serve the replacement"
         );
     }
-}
-
-/// Every generation permit, held until the returned guards drop, and the lock
-/// that keeps two tests from each taking half of them.
-///
-/// The permits are the process-wide `GENERATION_LIMIT`. Under nextest each
-/// test is its own process, so no other test waits on them. Under plain
-/// `cargo test`, which `.cargo/mutants.toml` uses for every sweep, the tests
-/// share one process, and another test's generation waits while they are held.
-///
-/// **`ONE_HOLDER` is what keeps two callers from hanging each other.** The
-/// permits are taken one at a time. Without the lock, two tests could each
-/// take one permit and wait forever for the second, and every test needing a
-/// permit would then queue behind them.
-fn hold_every_permit() -> (
-    std::sync::MutexGuard<'static, ()>,
-    Vec<crate::limit::SemaphoreGuard<'static>>,
-) {
-    hold_permits(MAX_CONCURRENT_GENERATIONS)
-}
-
-/// `count` generation permits, held until the returned guards drop, under
-/// `hold_every_permit`'s lock and for its reason: a caller holding fewer than
-/// all of them still takes them one at a time.
-fn hold_permits(
-    count: usize,
-) -> (
-    std::sync::MutexGuard<'static, ()>,
-    Vec<crate::limit::SemaphoreGuard<'static>>,
-) {
-    static ONE_HOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let one_holder = ONE_HOLDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let permits = (0..count).map(|_| GENERATION_LIMIT.acquire()).collect();
-    (one_holder, permits)
 }
 
 /// The step a generation is held at, for
@@ -642,7 +721,7 @@ fn a_permit_was_free_while_a_generation_was_held(generate: impl FnOnce(HeldStep)
             .recv_timeout(std::time::Duration::from_secs(5))
             .is_ok();
         scope.spawn(move || {
-            let _permit = GENERATION_LIMIT.acquire();
+            let _permit = GENERATION_LIMIT.acquire_blocking(crate::limit::Priority::Active);
             probe_took.store(true, Ordering::SeqCst);
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -694,15 +773,15 @@ fn served_while_every_permit_is_held<T: Send>(request: impl FnOnce() -> T + Send
 /// for that to show. The permits are released before the thread is joined,
 /// so a correct implementation cannot hang this.
 fn flagged_while_every_permit_is_held(
-    generate: impl FnOnce(&std::sync::atomic::AtomicBool) + Send,
+    generate: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) + Send,
 ) -> (bool, bool) {
-    let flag = std::sync::atomic::AtomicBool::new(false);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (_one_holder, held) = hold_every_permit();
-    let seen = &flag;
+    let seen = std::sync::Arc::clone(&flag);
     let early = std::thread::scope(|scope| {
         scope.spawn(move || generate(seen));
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let early = seen.load(Ordering::SeqCst);
+        let early = flag.load(Ordering::SeqCst);
         drop(held);
         early
     });
@@ -770,7 +849,7 @@ fn a_cold_cover_waits_for_a_generation_permit() {
     let dir = tempdir_for_test();
 
     let (early, finally) = flagged_while_every_permit_is_held(|fetched| {
-        cached_or_generated(dir.path(), "abc", || {
+        cached_or_generated(dir.path(), "abc", move || {
             fetched.store(true, Ordering::SeqCst);
             Ok(real_page_bytes())
         })
@@ -813,6 +892,40 @@ fn a_cold_reading_page_that_needs_resizing_waits_for_a_generation_permit() {
     assert!(finally, "and must be once a permit is free");
 }
 
+/// A library cover is a page asked for at `Background`, and it waits for its
+/// permit before it fetches, as a tile does: it queues behind reading pages,
+/// and a page fetched first would be held in memory through that wait, one
+/// per cover in a cold grid.
+#[test]
+fn a_cold_background_page_waits_for_a_permit_before_it_fetches() {
+    let dir = tempdir_for_test();
+
+    let (early, finally) = flagged_while_every_permit_is_held(|fetched| {
+        let served = ran(run(super::cached_or_generated_page(
+            dir.path(),
+            "abc",
+            3,
+            8,
+            Priority::Background,
+            move || {
+                fetched.store(true, Ordering::SeqCst);
+                Ok(real_page_bytes())
+            },
+        )))
+        .unwrap();
+        assert!(
+            matches!(served, Fitted::Resized(_)),
+            "a 16x16 page asked for at 8 is resized"
+        );
+    });
+
+    assert!(
+        !early,
+        "a background page must not fetch while every permit is held"
+    );
+    assert!(finally, "and must fetch once a permit is free");
+}
+
 /// O111: a page that already fits never waits for a generation permit.
 ///
 /// Learning that it fits takes the fetch and a header parse. Neither decodes
@@ -841,20 +954,30 @@ fn a_page_that_already_fits_is_served_while_every_generation_permit_is_held() {
 #[test]
 fn a_page_is_resized_only_when_its_long_edge_exceeds_the_request() {
     let page = real_page_bytes();
-    assert!(fits_within(&page, 16).unwrap(), "16x16 fits 16");
-    assert!(!fits_within(&page, 15).unwrap(), "16x16 does not fit 15");
+    assert!(
+        fits_within("boundary", 0, &page, 16).unwrap(),
+        "16x16 fits 16"
+    );
+    assert!(
+        !fits_within("boundary", 0, &page, 15).unwrap(),
+        "16x16 does not fit 15"
+    );
     let resized = resize_to_long_edge(&page, 15).unwrap();
     let decoded = image::load_from_memory(&resized).unwrap();
     assert_eq!(decoded.width().max(decoded.height()), 15);
 
     let dir = tempdir_for_test();
     assert_eq!(
-        cached_or_generated_page(dir.path(), "abc", 3, 16, || Ok(page.clone())).unwrap(),
+        cached_or_generated_page(dir.path(), "abc", 3, 16, {
+            let page = page.clone();
+            move || Ok(page)
+        })
+        .unwrap(),
         Fitted::Original(page.clone()),
         "a page equal to the request is handed back"
     );
     assert_eq!(
-        cached_or_generated_page(dir.path(), "abc", 3, 15, || Ok(page.clone())).unwrap(),
+        cached_or_generated_page(dir.path(), "abc", 3, 15, move || Ok(page)).unwrap(),
         Fitted::Resized(resized),
         "a page a pixel over it is resized, to what `resize_to_long_edge` makes"
     );
@@ -900,9 +1023,10 @@ fn a_page_that_already_fits_is_fetched_once_and_handed_back() {
     }
 
     let dir = tempdir_for_test();
-    let calls = std::sync::atomic::AtomicUsize::new(0);
-    let fitted = cached_or_generated_page(dir.path(), "abc", 3, 16, || {
-        calls.fetch_add(1, Ordering::SeqCst);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = std::sync::Arc::clone(&calls);
+    let fitted = cached_or_generated_page(dir.path(), "abc", 3, 16, move || {
+        counting.fetch_add(1, Ordering::SeqCst);
         Ok(Fetched {
             bytes: real_page_bytes(),
             content_type: "image/png",
@@ -1730,9 +1854,11 @@ fn a_resized_reading_page_is_drawn_as_a_viewer_draws_the_page() {
     for (orientation, size) in [(2, (48, 80)), (6, (80, 48))] {
         let page = with_exif_orientation(&marked_jpeg(96, 160), orientation);
         let sha = format!("o{orientation}");
-        let Fitted::Resized(resized) =
-            cached_or_generated_page(dir.path(), &sha, 0, 80, || Ok(page.clone())).unwrap()
-        else {
+        let Fitted::Resized(resized) = cached_or_generated_page(dir.path(), &sha, 0, 80, {
+            let page = page.clone();
+            move || Ok(page)
+        })
+        .unwrap() else {
             panic!("orientation {orientation}: a page over 80 is resized");
         };
         let decoded = image::load_from_memory(&resized).unwrap();
@@ -1752,7 +1878,11 @@ fn a_resized_reading_page_is_drawn_as_a_viewer_draws_the_page() {
             "orientation {orientation}: resized, no EXIF"
         );
         assert_eq!(
-            cached_or_generated_page(dir.path(), &sha, 0, 160, || Ok(page.clone())).unwrap(),
+            cached_or_generated_page(dir.path(), &sha, 0, 160, {
+                let page = page.clone();
+                move || Ok(page)
+            })
+            .unwrap(),
             Fitted::Original(page.clone()),
             "orientation {orientation}: a page that fits is its own bytes"
         );
@@ -1796,10 +1926,11 @@ fn exif_that_cannot_be_read_turns_nothing_and_refuses_nothing() {
             );
             assert_eq!(marks_of(&served), drawn_marks(1), "{kind} at {long_edge}");
         }
-        let Fitted::Resized(resized) =
-            cached_or_generated_page(dir.path(), kind, 0, 80, || Ok(tagged.clone()))
-                .unwrap_or_else(|e| panic!("{kind}, a reading page: {e}"))
-        else {
+        let Fitted::Resized(resized) = cached_or_generated_page(dir.path(), kind, 0, 80, {
+            let tagged = tagged.clone();
+            move || Ok(tagged)
+        })
+        .unwrap_or_else(|e| panic!("{kind}, a reading page: {e}")) else {
             panic!("{kind}: a page over 80 is resized");
         };
         assert_eq!(marks_of(&resized), drawn_marks(1), "{kind}, a reading page");
@@ -1878,9 +2009,11 @@ fn a_jpeg_with_stray_bytes_between_its_header_segments_is_drawn_by_its_orientati
                 "{what}: a tile at {long_edge}"
             );
         }
-        let Fitted::Resized(resized) =
-            cached_or_generated_page(dir.path(), what, 0, 80, || Ok(page.clone())).unwrap()
-        else {
+        let Fitted::Resized(resized) = cached_or_generated_page(dir.path(), what, 0, 80, {
+            let page = page.clone();
+            move || Ok(page)
+        })
+        .unwrap() else {
             panic!("{what}: a page over 80 is resized");
         };
         assert_eq!(
@@ -1918,13 +2051,23 @@ fn a_rendering_cached_before_orientation_was_applied_is_not_served() {
     }
     let page = with_exif_orientation(&marked_jpeg(96, 160), 6);
 
-    let cover = cached_or_generated(dir, sha, || Ok(page.clone())).unwrap();
+    let cover = cached_or_generated(dir, sha, {
+        let page = page.clone();
+        move || Ok(page)
+    })
+    .unwrap();
     assert_eq!(marks_of(&cover), drawn_marks(6), "the cover");
-    let tile = cached_or_generated_thumb(dir, sha, 0, 80, || Ok(page.clone())).unwrap();
+    let tile = cached_or_generated_thumb(dir, sha, 0, 80, {
+        let page = page.clone();
+        move || Ok(page)
+    })
+    .unwrap();
     assert_eq!(marks_of(&tile), drawn_marks(6), "the tile");
-    let Fitted::Resized(reading) =
-        cached_or_generated_page(dir, sha, 0, 80, || Ok(page.clone())).unwrap()
-    else {
+    let Fitted::Resized(reading) = cached_or_generated_page(dir, sha, 0, 80, {
+        let page = page.clone();
+        move || Ok(page)
+    })
+    .unwrap() else {
         panic!("a page over 80 is resized");
     };
     assert_eq!(marks_of(&reading), drawn_marks(6), "the reading page");
@@ -2064,10 +2207,11 @@ fn a_tile_rung_above_its_page_caches_the_page_at_its_own_size() {
     let png = page_of(12, 20, image::ImageFormat::Png);
     let jpeg = whole_jpeg_of(12, 20);
 
+    let (png_page, jpeg_page) = (png.clone(), jpeg.clone());
     let from_png =
-        cached_or_generated_thumb(dir.path(), "abc", 1, 480, || Ok(png.clone())).unwrap();
+        cached_or_generated_thumb(dir.path(), "abc", 1, 480, move || Ok(png_page)).unwrap();
     let from_jpeg =
-        cached_or_generated_thumb(dir.path(), "abc", 2, 480, || Ok(jpeg.clone())).unwrap();
+        cached_or_generated_thumb(dir.path(), "abc", 2, 480, move || Ok(jpeg_page)).unwrap();
 
     assert!(
         std::fs::read(thumb_cache_path(dir.path(), "abc", 1, 480)).unwrap() == from_png,
@@ -2152,4 +2296,71 @@ fn a_reading_page_holds_its_generation_permit_while_it_is_resized() {
         "a permit was free while the page was being resized: its guard was dropped as soon \
          as it was taken"
     );
+}
+
+#[test]
+fn cached_fits_within_bypasses_generation_limit_when_saturated() {
+    let sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    remember_dimensions(sha, 0, (800, 1200));
+    assert_eq!(cached_dimensions(sha, 0), Some((800, 1200)));
+    assert!(within_long_edge(800, 1200, 1536));
+    assert!(!within_long_edge(800, 1200, 1024));
+
+    let (_lock, _held) = hold_every_permit();
+    // Even with all generation permits held, a cached fits_within hit resolves immediately.
+    assert!(cached_fits_within(sha, 0, 1536));
+    assert!(!cached_fits_within(sha, 0, 1024));
+}
+
+/// The reader builds a page's and a tile's `?v=` as
+/// `{sha256}-{offset}-{suffix}` from `GET /api/me`'s `asset_versions`; each
+/// must be exactly the version the routes compare it against, or every
+/// address the reader builds is revalidated and none is kept.
+#[test]
+fn the_versions_the_reader_builds_from_api_me_are_the_ones_the_routes_check() {
+    for (sha, offset) in [("abc", 0), ("0f".repeat(32).as_str(), 41)] {
+        assert_eq!(
+            format!("{sha}-{offset}-{}", page_version_suffix()),
+            cover_version(sha, offset)
+        );
+        assert_eq!(
+            format!("{sha}-{offset}-{}", tile_version_suffix()),
+            tile_version(sha, offset)
+        );
+    }
+    assert_eq!(
+        tile_version("abc", 7),
+        cover_version_at("abc", 7, FORMAT_VERSION, JXL_JPEG_VERSION),
+        "a tile is versioned by how tiles are made, not by how pages are"
+    );
+}
+
+/// O106 for a tile: its tag is its cache file's name, so every parameter of the
+/// one is a parameter of the other.
+#[test]
+fn a_tile_tag_is_its_cache_file_name() {
+    let dir = Path::new("/cache");
+    assert_eq!(
+        thumb_cache_path(dir, "abc", 7, 320),
+        dir.join(format!("{}.jpg", tile_key("abc", 7, 320)))
+    );
+    let current = tile_key_at("abc", 7, 320, FORMAT_VERSION);
+    for changed in [
+        tile_key_at("abd", 7, 320, FORMAT_VERSION),
+        tile_key_at("abc", 8, 320, FORMAT_VERSION),
+        tile_key_at("abc", 7, 480, FORMAT_VERSION),
+        tile_key_at("abc", 7, 320, FORMAT_VERSION + 1),
+    ] {
+        assert_ne!(changed, current);
+    }
+}
+
+/// A book image's version names its member and how book images are sent.
+#[test]
+fn a_book_image_version_names_the_member_and_the_format() {
+    assert_eq!(
+        book_image_version("abc"),
+        format!("abc-b{}", crate::book::BOOK_CACHE_VERSION)
+    );
+    assert_ne!(book_image_version("abc"), book_image_version("abd"));
 }

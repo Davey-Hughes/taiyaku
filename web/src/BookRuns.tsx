@@ -3,8 +3,9 @@
  * text is drawn: the reader's blocks, the compare columns, the peek, the
  * interlinear line and the footnote popup.
  */
-import { Fragment, type ReactNode } from 'react'
+import { Fragment, type ReactNode, useContext } from 'react'
 import { bookImageUrl, imageLinkLabel, type LinkTo, type Mark } from './book'
+import { BookImageLoading } from './bookImageLoading'
 import type { Segment } from './bookNotes'
 import { noteColour } from './palette'
 
@@ -22,12 +23,16 @@ export function Runs({
   work,
   edition,
   furigana,
+  imageVersion,
 }: {
   runs: Segment[]
   work: string
   edition: string
   furigana: boolean
+  /** `edition`'s `image_version`, which its images' addresses carry. */
+  imageVersion?: string
 }): ReactNode {
+  const loading = useContext(BookImageLoading)
   return runs.map((run, j) => {
     const has = (kind: Mark['kind']) => run.marks.some((m) => m.kind === kind)
     const ruby = run.rubyStart
@@ -74,8 +79,10 @@ export function Runs({
           const drawn = (
             <img
               className="book-inline-image"
-              src={bookImageUrl(work, edition, image.image)}
+              src={bookImageUrl(work, edition, image.image, imageVersion)}
               alt={image.alt}
+              loading={loading}
+              decoding="async"
             />
           )
           return (

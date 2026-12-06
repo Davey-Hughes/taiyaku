@@ -11,6 +11,12 @@ import { AppRoutes } from '../src/Routes'
 import { scroller } from '../src/scrollKeeper'
 import { ABOUT } from './support/about'
 import { mount, rerender } from './support/mount'
+import { landRouteChunks } from './support/routeChunks'
+
+// Every route's chunk landed first, so a route draws its screen in the
+// render that reaches it, which is the render the tests below read. What a
+// route draws while its chunk loads is `Routes.lazy.test.tsx`'s.
+await landRouteChunks()
 
 /**
  * The page under a reader, under the router the app runs (`BrowserRouter`),

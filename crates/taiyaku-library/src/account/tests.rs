@@ -2548,3 +2548,43 @@ fn a_refused_slide_leaves_the_connection_waiting_for_the_lock_as_before() {
         "(the busy timeout in ms, a write while the lock is held for 300 ms more)"
     );
 }
+
+#[test]
+fn session_owner_checked_sets_needs_slide_only_past_throttle_window() {
+    let lib = crate::Library::open_in_memory().expect("opens");
+    let conn = lib.conn();
+    let token = crate::credential::mint_token();
+    open_session(&conn, 1, &token, None, None).expect("opens session");
+
+    let fresh = session_owner_checked(&conn, &token)
+        .expect("checks fresh")
+        .expect("found");
+    assert_eq!(fresh.account.id, 1);
+    assert!(!fresh.needs_slide, "fresh session does not need slide");
+
+    let hashed = crate::credential::token_sha256(&token);
+    conn.execute(
+        "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
+        rusqlite::params![hashed],
+    )
+    .expect("backdates last_seen");
+
+    let stale = session_owner_checked(&conn, &token)
+        .expect("checks stale")
+        .expect("found");
+    assert!(stale.needs_slide, "session older than 15m needs slide");
+
+    assert!(slide_session(&conn, &token), "slides");
+    let slid = session_owner_checked(&conn, &token)
+        .expect("checks after slide")
+        .expect("found");
+    assert!(!slid.needs_slide, "slid session is fresh again");
+
+    close_session(&conn, &token).expect("logs out");
+    assert!(
+        session_owner_checked(&conn, &token)
+            .expect("checks logged out")
+            .is_none(),
+        "logout takes effect immediately"
+    );
+}

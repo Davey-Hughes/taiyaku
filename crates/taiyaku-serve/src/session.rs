@@ -461,7 +461,10 @@ pub(crate) fn token_of(headers: &axum::http::HeaderMap) -> Option<String> {
 
 /// What a session cookie came to.
 pub(crate) enum FromCookie {
-    Resolved(Principal),
+    Resolved {
+        principal: Principal,
+        slid: bool,
+    },
     /// No such session, or an expired one.
     Unknown,
     /// A real session, on a state-changing request from elsewhere. Kept apart
@@ -483,17 +486,34 @@ pub(crate) fn from_cookie(
     // `origin_is_acceptable` decides which, not a `?` on the host here.
     // The session is resolved first, so "no such session" and "a real session
     // from elsewhere" can be told apart — the whole point of the distinction.
-    let conn = state.library.conn();
-    let Ok(Some(found)) = taiyaku_library::account::session_owner(&conn, token) else {
+    let checked = {
+        let conn = state.library.read();
+        match taiyaku_library::account::session_owner_checked(&conn, token) {
+            Ok(Some(check)) => {
+                if !origin_is_acceptable(method, origin, host) {
+                    return FromCookie::CrossSite;
+                }
+                let Ok(access) = taiyaku_library::account::access_for(&conn, check.account.id)
+                else {
+                    return FromCookie::Unknown;
+                };
+                Some((
+                    Principal::from_account(&check.account, access),
+                    check.needs_slide,
+                ))
+            }
+            Ok(None) => None,
+            Err(_) => return FromCookie::Unknown,
+        }
+    };
+    let Some((principal, needs_slide)) = checked else {
+        taiyaku_library::account::sweep_expired_session(&state.library.conn(), token);
         return FromCookie::Unknown;
     };
-    if !origin_is_acceptable(method, origin, host) {
-        return FromCookie::CrossSite;
-    }
-    let Ok(access) = taiyaku_library::account::access_for(&conn, found.id) else {
-        return FromCookie::Unknown;
-    };
-    FromCookie::Resolved(Principal::from_account(&found, access))
+    // On the shared connection, as a read one refuses writes, and only once
+    // the window has passed, so most cookie requests never wait for it.
+    let slid = needs_slide && taiyaku_library::account::slide_session(&state.library.conn(), token);
+    FromCookie::Resolved { principal, slid }
 }
 
 /// The origin check, for the two routes that sit **outside** the guard.
@@ -1307,9 +1327,13 @@ fn shut() -> Response {
 /// `GET /api/me` — who the guard resolved this request to.
 ///
 /// **Behind the guard**, so a 401 here is the reader's signal to show its login
-/// screen. That is the whole of its job: the reader calls it on load and routes
+/// screen. That is its first job: the reader calls it on load and routes
 /// on the answer rather than discovering it is signed out halfway through
 /// fetching a page.
+///
+/// `asset_versions` is the server's half of a page's and a tile's `?v=`
+/// (`cover::page_version_suffix`, `cover::tile_version_suffix`), which the
+/// reader completes from the sidecar, so the sidecar carries no versions.
 pub(crate) async fn whoami(request: Request) -> Response {
     let Some(principal) = request.extensions().get::<Principal>() else {
         // Unreachable behind the guard, which inserts one or refuses. Answered
@@ -1324,6 +1348,11 @@ pub(crate) async fn whoami(request: Request) -> Response {
     "can_download": principal.can_download,
     "can_stream": principal.can_stream,
     "can_stamp": principal.can_stamp,
+    "asset_versions": {
+        "page": crate::cover::page_version_suffix(),
+        "tile": crate::cover::tile_version_suffix(),
+        "jxl": crate::cover::JXL_JPEG_VERSION.to_string(),
+    },
     })),)
         .into_response()
 }

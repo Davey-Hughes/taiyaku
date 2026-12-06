@@ -16,6 +16,7 @@ use std::{
 };
 
 use crate::format::Format;
+use crate::index_cache::{FileStamp, HeldZip};
 use crate::naming::natural_cmp;
 #[cfg(rar)]
 use crate::rar::backend;
@@ -234,7 +235,20 @@ fn skipped(path: &Path) -> String {
 
 /// The paths of a directory's pages, in reading order, without reading them.
 pub(crate) fn directory_page_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut found: Vec<PathBuf> = directory_files(root)?
+    directory_page_paths_walked(root, &mut |_| {})
+}
+
+/// [`directory_page_paths`], showing `on_dir` each directory it walks, the
+/// root and every nested one, just before that directory is read.
+/// [`crate::index_cache`] stamps each one there: a stamp taken before the read
+/// is older than any change the read missed, so the change moves the
+/// directory away from its stamp. A stamp taken after the read would record
+/// the changed directory as the one that was listed.
+pub(crate) fn directory_page_paths_walked(
+    root: &Path,
+    on_dir: &mut dyn FnMut(&Path),
+) -> Result<Vec<PathBuf>, String> {
+    let mut found: Vec<PathBuf> = directory_walk(root, on_dir)?
         .into_iter()
         .filter(|path| is_page_name(&path.to_string_lossy()))
         .collect();
@@ -245,9 +259,15 @@ pub(crate) fn directory_page_paths(root: &Path) -> Result<Vec<PathBuf>, String> 
 /// Every file under a directory, in no order, less dotfiles and whatever sits
 /// in a dot-directory.
 fn directory_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    directory_walk(root, &mut |_| {})
+}
+
+/// [`directory_files`], showing `on_dir` each directory before it is read.
+fn directory_walk(root: &Path, on_dir: &mut dyn FnMut(&Path)) -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        on_dir(&dir);
         let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -322,8 +342,8 @@ fn unsupported_container(bytes: &[u8]) -> Option<&'static str> {
 /// a re-download, say). Two handles on two different files agreeing only by
 /// name is a silent content mismatch, not a clean error, so this is the one
 /// place — for both listing and reading — that decides archive page order.
-pub(crate) fn page_names_from<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
-    let mut names: Vec<String> = (0..zip.len())
+pub(crate) fn page_entries_from<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<(String, usize)> {
+    let mut entries: Vec<(String, usize)> = (0..zip.len())
         .filter_map(|i| {
             // From the central directory the open already parsed, never the
             // entry's local header: `by_index` seeks to each local header, a
@@ -339,12 +359,19 @@ pub(crate) fn page_names_from<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<S
             // A change to what this listing skips or reads must change
             // `reader_signature` too, or a zip counted before it keeps its old
             // count.
-            is_listed_page(&name).then_some(name)
+            is_listed_page(&name).then_some((name, i))
         })
         .collect();
     // Central-directory order is not guaranteed to be page order.
-    names.sort_by(|a, b| natural_cmp(a, b));
-    names
+    entries.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
+    entries
+}
+
+pub(crate) fn page_names_from<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
+    page_entries_from(zip)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// Whether a name is a resource fork or a dotfile, which the archive listing
@@ -424,18 +451,40 @@ pub(crate) enum Archive {
 /// perfectly good RAR file as an unreadable cbz — and `member_pages`, which
 /// lists rather than reads, is the path `align` takes when it records a member.
 pub(crate) fn open_archive(path: &Path) -> Result<Archive, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    open_archive_stamped(path).map(|(archive, _)| archive)
+}
+
+/// [`open_archive`], with the stamp of the file it opened.
+fn open_archive_stamped(path: &Path) -> Result<(Archive, FileStamp), String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    archive_of(file, path)
+}
+
+/// The archive in `file`, opened from `path`, and `file`'s stamp.
+///
+/// The stamp comes from this handle, never from `path`: it vouches for the
+/// central directory parsed here, and a file renamed over `path` after the
+/// open would otherwise pair this file's listing and handle with that file's
+/// stamp, so every later read of the new file would be served the old one's
+/// pages (O384's race, on a zip). Taken before the parse, so a write that
+/// lands during the parse moves the file away from the stamp rather than
+/// under it.
+fn archive_of(mut file: File, path: &Path) -> Result<(Archive, FileStamp), String> {
+    let stamp = file
+        .metadata()
+        .map(|meta| FileStamp::from_metadata(&meta))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
 
     // Look at the bytes before handing them to the zip reader, so an archive in
     // another format is named rather than reported as a corrupt zip.
     match refuse_unsupported_container(&mut file, path)? {
         #[cfg(rar)]
-        crate::Format::Rar => Ok(Archive::Rar),
+        crate::Format::Rar => Ok((Archive::Rar, stamp)),
         _ => {
             file.rewind()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             zip::ZipArchive::new(BufReader::with_capacity(ARCHIVE_BUFFER, file))
-                .map(Archive::Zip)
+                .map(|zip| (Archive::Zip(zip), stamp))
                 .map_err(|e| format!("{}: not a readable cbz: {e}", path.display()))
         }
     }
@@ -580,7 +629,7 @@ pub fn member_page_names(path: &Path) -> Result<Vec<String>, String> {
 pub fn member_page(path: &Path, index: u32) -> Result<Page, String> {
     let i = index as usize;
     if path.is_dir() {
-        let paths = directory_page_paths(path)?;
+        let paths = crate::index_cache::dir_page_paths(path)?;
         let page = paths
             .get(i)
             .ok_or_else(|| format!("{}: no page {index}", path.display()))?;
@@ -594,16 +643,44 @@ pub fn member_page(path: &Path, index: u32) -> Result<Page, String> {
             bytes,
         });
     }
-    let mut zip = match open_archive(path)? {
-        Archive::Zip(zip) => zip,
+    if let Some(held) = crate::index_cache::checkout_zip(path) {
+        return zip_member_page(path, held, i);
+    }
+    match open_archive_stamped(path)? {
+        (Archive::Zip(zip), stamp) => zip_member_page(
+            path,
+            HeldZip {
+                stamp,
+                zip,
+                entries: None,
+            },
+            i,
+        ),
         #[cfg(rar)]
-        Archive::Rar => return rar_member_page(path, i),
-    };
-    let name = page_names_from(&zip)
-        .get(i)
-        .cloned()
+        (Archive::Rar, _) => rar_member_page(path, i),
+    }
+}
+
+/// Page `index` of the zip `held` holds open, listed from its own central
+/// directory (or the index cached under its stamp), and the handle given
+/// back to the pool after the read.
+fn zip_member_page(path: &Path, held: HeldZip, index: usize) -> Result<Page, String> {
+    let HeldZip {
+        stamp,
+        mut zip,
+        entries,
+    } = held;
+    let entries =
+        entries.unwrap_or_else(|| crate::index_cache::zip_page_entries(path, stamp, &zip));
+    let (name, at) = entries
+        .get(index)
         .ok_or_else(|| format!("{}: no page {index}", path.display()))?;
-    entry_page(&mut zip, path, name)
+    let entry = zip
+        .by_index(*at)
+        .map_err(|e| format!("{}: {name}: {e}", path.display()))?;
+    let page = read_entry(entry, path, name.clone())?;
+    crate::index_cache::checkin_zip(path.to_path_buf(), stamp, zip, Some(entries));
+    Ok(page)
 }
 
 /// One page of the archive at `path`, by the name [`member_page_names`]
@@ -621,12 +698,21 @@ pub fn member_page(path: &Path, index: u32) -> Result<Page, String> {
 /// archive holds no entry of that name, or if its compressed data does not
 /// decode.
 pub fn archive_page(path: &Path, name: &str) -> Result<Page, String> {
-    match open_archive(path)? {
-        Archive::Zip(mut zip) => entry_page(&mut zip, path, name.to_string()),
+    if let Some(mut held) = crate::index_cache::checkout_zip(path) {
+        let page = entry_page(&mut held.zip, path, name.to_string())?;
+        crate::index_cache::checkin_zip(path.to_path_buf(), held.stamp, held.zip, held.entries);
+        return Ok(page);
+    }
+    match open_archive_stamped(path)? {
+        (Archive::Zip(mut zip), stamp) => {
+            let page = entry_page(&mut zip, path, name.to_string())?;
+            crate::index_cache::checkin_zip(path.to_path_buf(), stamp, zip, None);
+            Ok(page)
+        }
         // Listed first, so it is refused as the listings refuse it: a read by
         // name stops at its entry, before a cut or a refused entry after it.
         #[cfg(rar)]
-        Archive::Rar => {
+        (Archive::Rar, _) => {
             rar_entries(path)?;
             rar_page(path, name.to_string())
         }
@@ -639,9 +725,18 @@ fn entry_page(
     path: &Path,
     name: String,
 ) -> Result<Page, String> {
-    let mut entry = zip
+    let entry = zip
         .by_name(&name)
         .map_err(|e| format!("{}: {name}: {e}", path.display()))?;
+    read_entry(entry, path, name)
+}
+
+/// `entry`, the page `name` of the archive at `path`, read whole.
+fn read_entry(
+    mut entry: zip::read::ZipFile<'_, BufReader<File>>,
+    path: &Path,
+    name: String,
+) -> Result<Page, String> {
     // Same reasoning as `read_archive` above: `entry.size()` is unverified
     // archive metadata, clamped to `MAX_ENTRY_CAPACITY_HINT` so the hint it
     // drives is bounded by construction; `read_to_end` still grows the

@@ -96,7 +96,9 @@ fn looked_up(
     tap: &Tap,
     access: &Access,
 ) -> Result<Option<Answer>, String> {
-    let Some(document) = crate::book::document_at(sha256, path, tap.block)? else {
+    let Some(document) =
+        crate::book::document_at(&state.book_cache_dir(), sha256, path, tap.block)?
+    else {
         return Ok(None);
     };
     if state.library.cards_off().is_some() {

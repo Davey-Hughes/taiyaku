@@ -118,12 +118,12 @@ export interface Resolver {
  * state and in active use, which is how a resolver that was working a moment
  * earlier starts throwing `RuntimeError: memory access out of bounds`.
  *
- * The fix has to live here and not in the caller: a caller can only skip a
- * *redundant* call it knows about (e.g. one it's about to discard), and that
- * still leaves two genuinely concurrent callers — both wanting a resolver,
- * neither redundant — racing the same way.
+ * The fix has to live here and not in a caller, which can only skip a
+ * redundant call it knows about. Exported for `startup.ts`'s `warmWasm`,
+ * which starts the module beside the sidecar read: that warm-up overlaps
+ * `wasmResolver` on every open, so it has to be this memo, not a second one.
  */
-const ensureWasmInit = once(init)
+export const ensureWasmInit = once(init)
 
 /**
  * Parse a sidecar into a `Resolver`. Safe to call concurrently — see

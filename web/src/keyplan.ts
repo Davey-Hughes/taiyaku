@@ -13,7 +13,7 @@
  * read through, and one `switch` of one-line calls.
  */
 import type { ControlKind, Intent } from './keys'
-import { REVIEW_INTENT } from './modules/annotations'
+import { NEW_INTENT, REVIEW_INTENT } from './modules/annotations'
 import { PANEL_INTENT } from './modules/credits'
 import { TOGGLE_INTENT as HELP_TOGGLE_INTENT } from './modules/help'
 import {
@@ -45,6 +45,14 @@ export interface Guards {
   submitting: boolean
   /** A note write is on the wire. */
   notesBusy: boolean
+  /**
+   * The notes read has answered, with a document or with a failure. The page
+   * is drawn before it does (`startup.ts`'s `notesReady`), and a note made
+   * before it would be lost: `writeGate` waits for a document, and nothing
+   * sends the note again once one arrives (O564's rule, which the book reader
+   * keeps through `useBookNotes`'s `ready`).
+   */
+  notesRead: boolean
   /** `keys.ts`'s `controlKind(event.target)` — which keys the focused element keeps. */
   control: ControlKind
   /** Whether the account panel is open over the reader.
@@ -170,6 +178,8 @@ function moduleKeyLive(intent: string, guards: Guards): boolean {
       // branch stands down: swapping the panel would tell the reader the note
       // was abandoned while it is still going to land.
       return !guards.notesBusy
+    case NEW_INTENT:
+      return guards.notesRead
     default:
       return true
   }

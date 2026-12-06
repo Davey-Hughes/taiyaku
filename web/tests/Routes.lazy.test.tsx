@@ -1,0 +1,825 @@
+/**
+ * The routes whose screens come from chunks of their own (`routeChunks.ts`),
+ * with a chunk held back: what a route draws while its chunk loads, once it
+ * lands and when it does not; that no way into a reader commits a Suspense
+ * fallback; which chunk a link to a reader fetches before it is followed;
+ * and that a comic drawn from its chunk still draws page 1
+ * over the page kept under it, and tells the route it has, whatever the
+ * notes read does.
+ *
+ * **Every module is loaded afresh for each test** (`vi.resetModules`), and
+ * the chunks' modules are mocked again for it (`vi.doMock`): a chunk lands
+ * once per module graph, so a second test in one graph would find it landed
+ * already. vitest keeps a `vi.mock`'s module across the reset, so the
+ * hoisted ports below are the ones every graph calls; anything a test hands
+ * a graph by identity, such as `GateContext`, is taken from that graph.
+ *
+ * The comic reader is the real `App`, with `resolver.ts` and `taiyaku-wasm`
+ * mocked for the reason `App.test.tsx` gives. The book reader is a stand-in:
+ * what is asked of it here is only whether and when the route draws it.
+ */
+import { act, type ReactNode, type SuspenseProps } from 'react'
+import {
+  type InitialEntry,
+  MemoryRouter,
+  type NavigateFunction,
+  useNavigate,
+} from 'react-router'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BENEATH, BENEATH_ADDRESS, CAME_FROM } from '../src/back'
+import type { SeriesCard, WorkCard, WorkDetail } from '../src/library'
+import { ABOUT } from './support/about'
+import { settleUntil } from './support/async'
+import { fakeResolver, whole } from './support/fixtures'
+import { mount } from './support/mount'
+import { fakeStorage } from './support/storage'
+
+const ports = vi.hoisted(() => ({
+  getSidecarWithEtag: vi.fn(),
+  getProgress: vi.fn(),
+  getNotes: vi.fn(),
+  putNotes: vi.fn(),
+  putProgress: vi.fn(),
+  wasmResolver: vi.fn(),
+  ensureWasmInit: vi.fn(),
+  work: vi.fn(),
+  status: vi.fn(),
+  home: vi.fn(),
+  grid: vi.fn(),
+  oneSeries: vi.fn(),
+  about: vi.fn(),
+}))
+
+/** How many Suspense fallbacks have committed in this test. */
+const fallbacks = vi.hoisted(() => ({ committed: 0 }))
+
+// Every `Suspense` drawn here, with a fallback that counts its commits. React
+// holds the reveal after a fallback for 300 ms from that fallback's commit
+// (`FALLBACK_THROTTLE_MS` in react-dom), which jsdom cannot time: a way into
+// a reader that commits no fallback has no such hold.
+vi.mock('react', async (importOriginal) => {
+  const react = await importOriginal<typeof import('react')>()
+  function Counted({ children }: { children?: ReactNode }) {
+    react.useLayoutEffect(() => {
+      fallbacks.committed += 1
+    }, [])
+    return children
+  }
+  return {
+    ...react,
+    Suspense: ({ fallback, ...props }: SuspenseProps) =>
+      react.createElement(react.Suspense, {
+        ...props,
+        fallback: react.createElement(Counted, null, fallback),
+      }),
+  }
+})
+
+vi.mock('taiyaku-wasm', () => ({
+  default: async () => undefined,
+  WasmSidecar: {
+    fromJson: () => {
+      throw new Error(
+        'taiyaku-wasm is mocked: nothing here may build a real sidecar',
+      )
+    },
+  },
+}))
+vi.mock('../src/resolver', () => ({
+  wasmResolver: ports.wasmResolver,
+  ensureWasmInit: ports.ensureWasmInit,
+}))
+vi.mock('../src/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/api')>()),
+  getSidecarWithEtag: ports.getSidecarWithEtag,
+  getProgress: ports.getProgress,
+  getNotes: ports.getNotes,
+  putNotes: ports.putNotes,
+  putProgress: ports.putProgress,
+}))
+vi.mock('../src/library', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/library')>()),
+  work: ports.work,
+  status: ports.status,
+  home: ports.home,
+  grid: ports.grid,
+  oneSeries: ports.oneSeries,
+}))
+vi.mock('../src/about', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/about')>()),
+  about: ports.about,
+}))
+
+/**
+ * How long a test waits for what a chunk brings. A chunk's module is fetched
+ * from vitest's server, which on a loaded machine can take seconds, so every
+ * test in the file has room for a few of these.
+ */
+const WAIT = 20_000
+vi.setConfig({ testTimeout: 3 * WAIT })
+
+// jsdom carries neither; stubbed as `App.test.tsx` stubs them.
+class StubResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+globalThis.ResizeObserver ??=
+  StubResizeObserver as unknown as typeof ResizeObserver
+Element.prototype.scrollIntoView ??= () => {}
+
+/** A chunk's module, held until `open` is called, as a slow fetch holds it. */
+interface Held {
+  readonly landed: Promise<void>
+  readonly open: () => void
+}
+
+function held(): Held {
+  let open!: () => void
+  const landed = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  return { landed, open }
+}
+
+/** The chunks this file holds back, how often each was fetched, and which fail. */
+let chunks: {
+  app: Held
+  book: Held
+  config: Held
+  appAsked: number
+  bookAsked: number
+  bookFails: boolean
+  configFails: boolean
+}
+
+/** A comic in one edition of six pages. */
+const SIDECAR = JSON.stringify({
+  work: { reading: 'rtl' },
+  editions: { raw: {} },
+  hub: 'raw',
+  alignments: [],
+})
+
+/** Volume `n`, read in the book reader where `book` says so. */
+const volume = (n: number, book = false): WorkCard => ({
+  id: n,
+  slug: `v${n}`,
+  title: `Volume ${n}`,
+  volume: n,
+  aligned: false,
+  pages: 6,
+  editions: [
+    {
+      key: 'raw',
+      label: 'Raw',
+      members: 1,
+      pages: 6,
+      missing: 0,
+      cover: `/api/works/v${n}/raw/pages/0/thumb?v=${n}`,
+      ...(book && { book: true }),
+    },
+  ],
+  opens: 'raw',
+  unread: true,
+})
+
+const SEVEN_CARD: SeriesCard = {
+  id: 7,
+  title: 'Seven',
+  works: 2,
+  editions: 1,
+  aligned: 0,
+  added: 7,
+  unread: 2,
+  cover: '/api/works/v1/raw/pages/0/thumb?v=1',
+}
+
+/** `/api/library/works/v1`: in no series, so the reader names none. */
+const DETAIL: WorkDetail = {
+  ...volume(1),
+  series: null,
+  alignments: [],
+}
+
+const ADMIN = {
+  who: {
+    user_id: 1,
+    admin: true,
+    can_download: true,
+    can_stream: true,
+    can_stamp: false,
+  },
+  signOut: () => {},
+}
+
+beforeEach(() => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  fallbacks.committed = 0
+  vi.stubGlobal('localStorage', fakeStorage())
+  chunks = {
+    app: held(),
+    book: held(),
+    config: held(),
+    appAsked: 0,
+    bookAsked: 0,
+    bookFails: false,
+    configFails: false,
+  }
+  vi.doMock('../src/App', async (importOriginal) => {
+    chunks.appAsked += 1
+    await chunks.app.landed
+    return importOriginal()
+  })
+  vi.doMock('../src/BookReader', async () => {
+    chunks.bookAsked += 1
+    await chunks.book.landed
+    if (chunks.bookFails) throw new Error('no such chunk')
+    // The book reader: what it was handed, and its way out.
+    return {
+      BookReader: ({
+        work,
+        onLeave,
+      }: {
+        work: string
+        onLeave: () => void
+      }) => (
+        <div data-testid="book">
+          {work}
+          <button type="button" onClick={onLeave}>
+            leave
+          </button>
+        </div>
+      ),
+    }
+  })
+  vi.doMock('../src/Config', async (importOriginal) => {
+    await chunks.config.landed
+    if (chunks.configFails) throw new Error('no such chunk')
+    return importOriginal()
+  })
+  ports.getSidecarWithEtag.mockResolvedValue({ json: SIDECAR, etag: 's1' })
+  ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 0 })
+  ports.getNotes.mockResolvedValue({
+    doc: { work: 'v1', notes: [] },
+    etag: 'n1',
+  })
+  ports.putProgress.mockResolvedValue(undefined)
+  ports.putNotes.mockImplementation(async (_w, _e, doc) => ({
+    doc,
+    etag: 'n2',
+  }))
+  ports.wasmResolver.mockImplementation(async () =>
+    fakeResolver({ raw: whole(6) }, {}),
+  )
+  ports.ensureWasmInit.mockResolvedValue(undefined)
+  ports.work.mockResolvedValue(DETAIL)
+  ports.status.mockResolvedValue({
+    libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    restricted: false,
+  })
+  ports.home.mockResolvedValue({
+    continuing: [volume(1), volume(2, true)],
+    added: [],
+    read: [],
+  })
+  ports.grid.mockResolvedValue({ series: [SEVEN_CARD], unfiled: [volume(9)] })
+  ports.oneSeries.mockResolvedValue({
+    series: { ...SEVEN_CARD, titles: [] },
+    works: [volume(1), volume(2, true)],
+  })
+  ports.about.mockResolvedValue(ABOUT)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+/** Lets what is in flight land, inside `act`. */
+async function settle() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
+}
+
+/**
+ * What draws `AppRoutes` from this test's module graph at a list of
+ * entries, the last current, in one render. Handed back rather than drawn
+ * here, so a test can look at that render before anything else runs.
+ */
+async function routes(): Promise<(entries: InitialEntry[]) => HTMLElement> {
+  const [{ AppRoutes }, { GateContext }] = await Promise.all([
+    import('../src/Routes'),
+    import('../src/gate'),
+  ])
+  // Declared here: `useComponentExportOnlyModules` refuses one at module scope.
+  function Nav() {
+    navigate = useNavigate()
+    return null
+  }
+  return (entries) =>
+    mount(
+      <GateContext value={ADMIN}>
+        <MemoryRouter
+          initialEntries={entries}
+          initialIndex={entries.length - 1}
+        >
+          <AppRoutes />
+          <Nav />
+        </MemoryRouter>
+      </GateContext>,
+    )
+}
+
+/** The router's `navigate`, from the routes last drawn. */
+let navigate: NavigateFunction | undefined
+
+/** `AppRoutes` at `entries`, with what it reads landed. */
+async function at(entries: InitialEntry[]): Promise<HTMLElement> {
+  const host = (await routes())(entries)
+  await settle()
+  await settle()
+  return host
+}
+
+function need<T extends Element = HTMLElement>(
+  host: ParentNode,
+  selector: string,
+): T {
+  const found = host.querySelector<T>(selector)
+  if (!found) throw new Error(`no ${selector}`)
+  return found
+}
+
+/** Waits, outside `act`, until `holds`; throws naming `what` after `WAIT`. */
+async function outsideAct(what: string, holds: () => boolean) {
+  const end = performance.now() + WAIT
+  while (!holds()) {
+    if (performance.now() > end) throw new Error(`${what}: not drawn`)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+/** The pages the comic reader draws, by `src`. */
+const pages = (host: HTMLElement) =>
+  [...host.querySelectorAll('.reader-route .page-area img')].map(
+    (img) => img.getAttribute('src') ?? '',
+  )
+
+/** What the black ground holds: `undefined` with no ground drawn. */
+const ground = (host: HTMLElement) =>
+  host.querySelector('.reader-route')?.childElementCount
+
+/** The notes read answering as `how` says. */
+function notesRead(how: string) {
+  if (how === 'fails')
+    ports.getNotes.mockRejectedValue(new Error('notes are down'))
+  else ports.getNotes.mockReturnValue(new Promise(() => {}))
+}
+
+const NOTES = ['fails', 'never answers']
+
+describe('a comic opened while its chunk loads', () => {
+  it.each(NOTES)(
+    'keeps the black ground over the series page hidden under it, then draws page 1 when the notes read %s',
+    async (how) => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+      notesRead(how)
+      const host = await at(['/series/7'])
+      await act(async () => {
+        need<HTMLAnchorElement>(host, '.volumes a[href="/read/v1"]').click()
+      })
+      await settle()
+      const loading = {
+        ground: ground(host),
+        page: need(host, '.library').style.display,
+        asked: chunks.appAsked,
+      }
+      chunks.app.open()
+      await settleUntil('page 1', () => pages(host).length > 0, WAIT)
+      expect([
+        loading,
+        pages(host),
+        need(host, '.library').style.display,
+        host.querySelector('.reader-route > main.reader') !== null,
+      ]).toEqual([
+        { ground: 0, page: 'none', asked: 1 },
+        [expect.stringContaining('/v1/raw/pages/0')],
+        'none',
+        true,
+      ])
+      logged.mockRestore()
+    },
+  )
+
+  it.each(NOTES)(
+    'tells the route once page 1 has loaded, which builds the series page its mark names, hidden, when the notes read %s',
+    async (how) => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+      notesRead(how)
+      const host = await at([
+        { pathname: '/series/7', state: { [CAME_FROM]: '/' } },
+        {
+          pathname: '/read/v1',
+          state: { [BENEATH]: '/series/7', [BENEATH_ADDRESS]: '/series/7' },
+        },
+      ])
+      const loading = {
+        ground: ground(host),
+        page: host.querySelector('.library'),
+      }
+      chunks.app.open()
+      await settleUntil('page 1', () => pages(host).length > 0, WAIT)
+      const unbuilt = host.querySelector('.library')
+      act(() => {
+        need(host, '.reader-route .page-area img').dispatchEvent(
+          new Event('load'),
+        )
+      })
+      await settleUntil(
+        'the series page',
+        () => host.querySelector('.library') !== null,
+        WAIT,
+      )
+      expect([
+        loading,
+        unbuilt,
+        ports.oneSeries.mock.calls,
+        need(host, '.library').style.display,
+        pages(host),
+      ]).toEqual([
+        { ground: 0, page: null },
+        null,
+        [[7, undefined]],
+        'none',
+        [expect.stringContaining('/v1/raw/pages/0')],
+      ])
+      logged.mockRestore()
+    },
+  )
+
+  it('draws a comic whose chunk has landed in the render that reaches it', async () => {
+    chunks.app.open()
+    const { LazyApp } = await import('../src/routeChunks')
+    await LazyApp.load()
+    const draw = await routes()
+    const host = draw(['/read/v1'])
+    const asked = ports.getSidecarWithEtag.mock.calls.length
+    await settleUntil('page 1', () => pages(host).length > 0, WAIT)
+    expect(asked).toBe(1)
+  })
+
+  // React's development build, which every test project and `pnpm dev`
+  // run, draws a chunk that lands while the route's lazy screen waits under
+  // that lazy screen. A real click, outside `act`, with the chunk's module
+  // already in this graph, lands it so; the reader naming its series then
+  // draws the route again, which must not mount the reader again.
+  it('opens a comic whose chunk lands as the route first draws it once, though the route draws again', async () => {
+    ports.work.mockResolvedValue({
+      ...DETAIL,
+      series: { id: 7, title: 'Seven' },
+    })
+    chunks.app.open()
+    await import('../src/App')
+    const host = await at(['/series/7'])
+    const actEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false
+    let reader: Element | null = null
+    try {
+      need<HTMLAnchorElement>(host, '.volumes a[href="/read/v1"]').click()
+      await outsideAct('page 1', () => pages(host).length > 0)
+      reader = host.querySelector('.reader-route > main.reader')
+      await outsideAct('the work read', () => ports.work.mock.calls.length > 0)
+      await new Promise((resolve) => setTimeout(resolve, 300))
+    } finally {
+      globalThis.IS_REACT_ACT_ENVIRONMENT = actEnvironment
+    }
+    expect([
+      ports.getSidecarWithEtag.mock.calls.length,
+      reader !== null &&
+        host.querySelector('.reader-route > main.reader') === reader,
+    ]).toEqual([1, true])
+  })
+})
+
+/** Each way into a reader whose chunk has not landed, and the reader it opens. */
+const WAYS_IN = [
+  { way: 'a comic opened at its address', entries: ['/read/v1'], comic: true },
+  { way: 'a book opened at its address', entries: ['/book/v2'], comic: false },
+  {
+    way: 'a tap on a comic’s link',
+    entries: ['/series/7'],
+    link: '/read/v1',
+    comic: true,
+  },
+  {
+    way: 'a tap on a book’s link',
+    entries: ['/series/7'],
+    link: '/book/v2',
+    comic: false,
+  },
+]
+
+describe('the way into a reader whose chunk has not landed', () => {
+  it.each(WAYS_IN)(
+    'draws the reader’s ground and commits no fallback, for $way, then the reader',
+    async ({ entries, link, comic }) => {
+      const host = await at(entries)
+      if (link !== undefined) {
+        await act(async () => {
+          need<HTMLAnchorElement>(host, `.volumes a[href="${link}"]`).click()
+        })
+        await settle()
+      }
+      const loading = {
+        ground: comic
+          ? ground(host) === 0
+          : host.querySelector('main.reader.book-reader[aria-busy="true"]') !==
+            null,
+        fallbacks: fallbacks.committed,
+      }
+      if (comic) chunks.app.open()
+      else chunks.book.open()
+      await settleUntil(
+        'the reader',
+        () =>
+          comic
+            ? pages(host).length > 0
+            : host.querySelector('[data-testid="book"]') !== null,
+        WAIT,
+      )
+      expect([loading, fallbacks.committed]).toEqual([
+        { ground: true, fallbacks: 0 },
+        0,
+      ])
+    },
+  )
+
+  it('reads the sidecar once for a comic opened at its address before its chunk lands, though the route draws again', async () => {
+    ports.work.mockResolvedValue({
+      ...DETAIL,
+      series: { id: 7, title: 'Seven' },
+    })
+    const host = await at(['/read/v1'])
+    chunks.app.open()
+    await settleUntil('page 1', () => pages(host).length > 0, WAIT)
+    const reader = host.querySelector('.reader-route > main.reader')
+    await settleUntil(
+      'the work read',
+      () => ports.work.mock.calls.length > 0,
+      WAIT,
+    )
+    await settle()
+    expect([
+      ports.getSidecarWithEtag.mock.calls.length,
+      reader !== null &&
+        host.querySelector('.reader-route > main.reader') === reader,
+    ]).toEqual([1, true])
+  })
+})
+
+describe('a book opened while its chunk loads', () => {
+  it('draws the reader’s busy root, which grounds the page black, until the chunk lands', async () => {
+    const host = await at(['/book/v2'])
+    const loading = [
+      host.querySelector('main.reader.book-reader[aria-busy="true"]') !== null,
+      host.querySelector('[data-testid="book"]'),
+    ]
+    chunks.book.open()
+    await settleUntil(
+      'the book',
+      () => host.querySelector('[data-testid="book"]') !== null,
+      WAIT,
+    )
+    expect([
+      loading,
+      host.querySelector('main[aria-busy]'),
+      need(host, '[data-testid="book"]').textContent,
+    ]).toEqual([[true, null], null, 'v2leave'])
+  })
+})
+
+describe('a page opened while its chunk loads', () => {
+  it('opens in the shell the page before it drew, its main the same element', async () => {
+    chunks.config.open()
+    const host = await at(['/'])
+    const main = need(host, '.library > main')
+    await act(async () => {
+      await navigate?.('/config')
+    })
+    await settleUntil(
+      'the page',
+      () => host.querySelector('.library > main .config') !== null,
+      WAIT,
+    )
+    expect(need(host, '.library > main')).toBe(main)
+  })
+
+  it('keeps the shell drawn, its main empty, until the chunk lands', async () => {
+    const host = await at(['/config'])
+    const loading = [
+      host.querySelector('.sidebar') !== null,
+      need(host, '.library > main').childElementCount,
+    ]
+    chunks.config.open()
+    await settleUntil(
+      'the page',
+      () => host.querySelector('.library > main .config') !== null,
+      WAIT,
+    )
+    expect(loading).toEqual([true, 0])
+  })
+})
+
+describe('a chunk that does not load', () => {
+  it('says on the reader’s black that the reader was not loaded, with its way out', async () => {
+    chunks.bookFails = true
+    chunks.book.open()
+    const host = await at(['/', '/book/v2'])
+    await settleUntil(
+      'the alert',
+      () => host.querySelector('[role="alert"]') !== null,
+      WAIT,
+    )
+    const said = need(host, 'main.reader [role="alert"]').textContent
+    await act(async () => {
+      need<HTMLButtonElement>(host, 'main.reader button').click()
+    })
+    await settle()
+    expect([
+      said,
+      host.querySelector('main.reader'),
+      host.querySelector('.library') !== null,
+    ]).toEqual([
+      'The reader was not loaded; reload the page to try again.',
+      null,
+      true,
+    ])
+  })
+
+  it('logs why a reader’s chunk did not load', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    chunks.bookFails = true
+    chunks.book.open()
+    const host = await at(['/book/v2'])
+    await settleUntil(
+      'the alert',
+      () => host.querySelector('[role="alert"]') !== null,
+      WAIT,
+    )
+    // vitest hands a failing mock's error on as the cause of its own.
+    const names = (said: unknown): boolean =>
+      said instanceof Error &&
+      (said.message.includes('no such chunk') || names(said.cause))
+    const why = logged.mock.calls.flat().find(names)
+    logged.mockRestore()
+    expect(why).toBeInstanceOf(Error)
+  })
+
+  it('says in the shell, which stays drawn, that a page was not loaded', async () => {
+    chunks.configFails = true
+    chunks.config.open()
+    const host = await at(['/config'])
+    await settleUntil(
+      'the alert',
+      () => host.querySelector('[role="alert"]') !== null,
+      WAIT,
+    )
+    expect([
+      host.querySelector('.sidebar') !== null,
+      need(host, '.library > main [role="alert"]').textContent,
+    ]).toEqual([
+      true,
+      'This page was not loaded; reload the page to try again.',
+    ])
+  })
+
+  it('fetches a reader’s chunk again at its route once a fetch ahead of it failed', async () => {
+    chunks.bookFails = true
+    chunks.book.open()
+    const { LazyBookReader, preloadReaderForPath } = await import(
+      '../src/routeChunks'
+    )
+    preloadReaderForPath('/book/v2')
+    const ahead = await LazyBookReader.load().then(
+      () => 'landed',
+      () => 'failed',
+    )
+    chunks.bookFails = false
+    const host = await at(['/book/v2'])
+    await settleUntil(
+      'the book',
+      () => host.querySelector('[data-testid="book"]') !== null,
+      WAIT,
+    )
+    expect([ahead, chunks.bookAsked]).toEqual(['failed', 2])
+  })
+})
+
+describe('preloadReaderForPath', () => {
+  it('fetches the comic reader’s chunk for /read/…, the book reader’s for /book/…, each once, and no chunk for any other address', async () => {
+    chunks.app.open()
+    chunks.book.open()
+    const { preloadReaderForPath } = await import('../src/routeChunks')
+    const asked = () => [chunks.appAsked, chunks.bookAsked]
+    for (const path of ['/', '/series/7', '/config', '/read', '/book/']) {
+      preloadReaderForPath(path)
+    }
+    preloadReaderForPath('/read/v1')
+    await settleUntil('the comic’s chunk', () => chunks.appAsked > 0, WAIT)
+    const comic = asked()
+    preloadReaderForPath('/book/v2')
+    await settleUntil('the book’s chunk', () => chunks.bookAsked > 0, WAIT)
+    const book = asked()
+    preloadReaderForPath('/read/v1')
+    preloadReaderForPath('/book/v2')
+    await settle()
+    expect([comic, book, asked()]).toEqual([
+      [1, 0],
+      [1, 1],
+      [1, 1],
+    ])
+  })
+})
+
+/** Each link that opens a reader, where it is drawn, and the reader it opens. */
+const LINKS = [
+  {
+    link: 'a Continue card',
+    address: '/',
+    selector: '.continue a[href="/read/v1"]',
+    comic: true,
+  },
+  {
+    link: 'a book’s Continue card',
+    address: '/',
+    selector: '.continue a[href="/book/v2"]',
+    comic: false,
+  },
+  {
+    link: 'a work in no series, in the library’s grid',
+    address: '/',
+    selector: '.grid a[href="/read/v9"]',
+    comic: true,
+  },
+  {
+    link: 'a volume in the series page’s grid',
+    address: '/series/7',
+    selector: '.volumes a[href="/book/v2"]',
+    comic: false,
+  },
+  {
+    link: 'a volume in the series page’s table',
+    address: '/series/7',
+    selector: 'table.editions a[href="/read/v1"]',
+    comic: true,
+    layout: 'table',
+  },
+]
+
+describe('a link to a reader', () => {
+  /** The chunk `event` on the link fetched, by the reader it is for. */
+  async function fetchedOn(
+    { address, selector, layout }: (typeof LINKS)[number],
+    event: 'pointer' | 'focus',
+  ) {
+    chunks.app.open()
+    chunks.book.open()
+    if (layout !== undefined) {
+      localStorage.setItem('taiyaku.prefs.browse', JSON.stringify({ layout }))
+    }
+    const host = await at([address])
+    const link = need<HTMLAnchorElement>(host, selector)
+    act(() => {
+      if (event === 'focus') link.focus()
+      else
+        link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    })
+    await settleUntil(
+      'a chunk',
+      () => chunks.appAsked + chunks.bookAsked > 0,
+      WAIT,
+    )
+    await settle()
+    return { comic: chunks.appAsked, book: chunks.bookAsked }
+  }
+
+  it.each(LINKS)(
+    'fetches its reader’s chunk as the pointer reaches $link',
+    async (site) => {
+      expect(await fetchedOn(site, 'pointer')).toEqual(
+        site.comic ? { comic: 1, book: 0 } : { comic: 0, book: 1 },
+      )
+    },
+  )
+
+  it.each(LINKS)(
+    'fetches its reader’s chunk as focus reaches $link',
+    async (site) => {
+      expect(await fetchedOn(site, 'focus')).toEqual(
+        site.comic ? { comic: 1, book: 0 } : { comic: 0, book: 1 },
+      )
+    },
+  )
+})

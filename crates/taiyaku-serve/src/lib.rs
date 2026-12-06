@@ -41,6 +41,7 @@ mod libraries_api;
 pub mod library_api;
 mod library_job;
 mod limit;
+pub(crate) mod lru;
 mod match_pass;
 mod metadata;
 /// A work's notes, beside its sidecar.
@@ -290,6 +291,12 @@ impl ServeState {
     #[must_use]
     pub fn thumb_cache_dir(&self) -> std::path::PathBuf {
         self.cache_dir.with_file_name("thumbs")
+    }
+
+    /// Sibling directory holding persisted parsed/aligned ebook caches (O298).
+    #[must_use]
+    pub fn book_cache_dir(&self) -> std::path::PathBuf {
+        self.cache_dir.with_file_name("books")
     }
 
     /// The work a route names, for code running on a runtime worker.
@@ -718,9 +725,7 @@ pub async fn serve(
             None => stop.await,
         }
     };
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("{addr}: {e}"))?;
+    let listener = listen(addr).await.map_err(|e| format!("{addr}: {e}"))?;
     eprintln!("taiyaku serve listening on http://{addr}");
 
     // O8: after the bind, deliberately — including the order of these two
@@ -809,6 +814,27 @@ pub async fn serve(
         log.close();
     }
     served
+}
+
+/// What [`serve`] accepts connections from: its address, bound, every
+/// connection it accepts handed to [`no_delay`] first.
+type Listening = axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)>;
+
+/// `addr` bound, for [`serve`] to accept from.
+async fn listen(addr: &str) -> std::io::Result<Listening> {
+    use axum::serve::ListenerExt;
+    Ok(tokio::net::TcpListener::bind(addr)
+        .await?
+        .tap_io(no_delay as fn(&mut tokio::net::TcpStream)))
+}
+
+/// Sets `TCP_NODELAY` on an accepted connection. Without it, Nagle's
+/// algorithm holds a small write back until the client acknowledges the one
+/// before, and a client delays that acknowledgement, so an answer's small
+/// last write waits out the client's delayed ACK. A connection that refuses
+/// the option is served as it is.
+fn no_delay(stream: &mut tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
 }
 
 /// Record in `library` that this server stopped cleanly

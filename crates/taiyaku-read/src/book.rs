@@ -26,7 +26,7 @@ use std::{
 
 use self::styles::Styles;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub id: BlockId,
     pub kind: BlockKind,
@@ -42,14 +42,14 @@ pub struct Block {
 }
 
 /// A part of a block's text the book sets apart, and how.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mark {
     /// Byte offsets into [`Block::text`], always on character boundaries.
     pub range: std::ops::Range<usize>,
     pub kind: MarkKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkKind {
     Italic,
     Bold,
@@ -76,14 +76,14 @@ pub enum MarkKind {
 /// The link an image is set in. It rides on the image, not on a
 /// [`MarkKind::Link`], because a link's range covers text and an image takes
 /// none: a link holding only an image would cover nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImageLink {
     pub to: LinkTarget,
     /// As [`MarkKind::Link`]'s `note`.
     pub note: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LinkTarget {
     /// An index into [`Book::blocks`].
     Block(usize),
@@ -91,7 +91,7 @@ pub enum LinkTarget {
 }
 
 /// An image standing between blocks rather than inside one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Figure {
     /// The index into [`Book::blocks`] of the block it comes before, the block
     /// count where it comes after the last.
@@ -112,14 +112,16 @@ pub struct Figure {
 ///
 /// Stable within one file and no further: a re-published edition may number
 /// its blocks differently.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct BlockId {
     /// The document's path inside the EPUB archive, as resolved from the package.
     pub document: String,
     pub ordinal: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BlockKind {
     /// `h1` to `h6`. Only markup decides this: a heading dressed as a `<p>`
     /// stays a paragraph, which is why the aligner must not lean on structure.
@@ -128,7 +130,7 @@ pub enum BlockKind {
 }
 
 /// An EPUB's text, in reading order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Book {
     /// The package's first `dc:title`, or `None` if it has none.
     pub title: Option<String>,
@@ -201,7 +203,8 @@ const SOFT_HYPHEN: char = '\u{ad}';
 pub fn read_book(path: &Path) -> Result<Book, String> {
     let named = |e: String| format!("{}: {e}", path.display());
     let file = File::open(path).map_err(|e| named(e.to_string()))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| named(e.to_string()))?;
+    let reader = std::io::BufReader::with_capacity(crate::pages::ARCHIVE_BUFFER, file);
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| named(e.to_string()))?;
     read_archive(&mut archive).map_err(named)
 }
 

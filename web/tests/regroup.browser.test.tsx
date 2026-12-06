@@ -47,7 +47,10 @@ vi.mock('taiyaku-wasm', () => ({
   },
 }))
 
-vi.mock('../src/resolver', () => ({ wasmResolver: ports.wasmResolver }))
+vi.mock('../src/resolver', () => ({
+  wasmResolver: ports.wasmResolver,
+  ensureWasmInit: async () => undefined,
+}))
 
 vi.mock('../src/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/api')>()),

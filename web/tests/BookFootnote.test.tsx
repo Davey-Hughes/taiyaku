@@ -244,3 +244,28 @@ describe('BookFootnote', () => {
     ).toBe('ja')
   })
 })
+
+describe('a footnote’s inline image', () => {
+  const pictured: Block = {
+    text: '1. See the map.',
+    heading: false,
+    sentences: [[0, 15]],
+    marks: [{ kind: 'image', start: 3, end: 3, image: 5, alt: 'a map' }],
+  }
+
+  it('is drawn lazily at its edition’s version', () => {
+    const { dialog } = opened({ block: pictured, imageVersion: 'sha-b1' })
+    const image = dialog.querySelector('img')
+    expect(image?.getAttribute('src')).toBe(
+      '/api/works/w/ja/book/images/5?v=sha-b1',
+    )
+    expect(image?.getAttribute('loading')).toBe('lazy')
+  })
+
+  it('is addressed without a version where it is given none', () => {
+    const { dialog } = opened({ block: pictured })
+    expect(dialog.querySelector('img')?.getAttribute('src')).toBe(
+      '/api/works/w/ja/book/images/5',
+    )
+  })
+})

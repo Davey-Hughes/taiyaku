@@ -386,13 +386,19 @@ pub(crate) async fn works(
         Ok(visible) => visible,
         Err(refusal) => return refusal,
     };
-    works_feed(
-        &state,
-        visible.as_ref(),
-        "taiyaku:works",
-        "Works",
-        "/opds/v1.2/works",
-    )
+    // On the blocking pool, as each work's document is read under its lock,
+    // which a correction holds across a file write (O122).
+    tokio::task::spawn_blocking(move || {
+        works_feed(
+            &state,
+            visible.as_ref(),
+            "taiyaku:works",
+            "Works",
+            "/opds/v1.2/works",
+        )
+    })
+    .await
+    .unwrap_or_else(|why| crate::routes::panicked("listing works", &why))
 }
 
 /// The feed `/opds/v1.2/works` writes, over `visible` (`None`: every edition
@@ -788,11 +794,14 @@ pub(crate) async fn stream_page(
         ));
     }
 
-    let fetched = tokio::task::spawn_blocking(move || {
-        let page = state.page(&view, index)?;
-        crate::routes::as_variant(&state, page, &sha256, offset, variant)
-    })
-    .await;
+    let priority = crate::limit::request_priority(&headers, crate::limit::Priority::Active);
+    let reading = Arc::clone(&state);
+    let fetched = match tokio::task::spawn_blocking(move || reading.page(&view, index)).await {
+        Ok(Ok(page)) => {
+            crate::routes::as_variant(&state, page, &sha256, offset, variant, priority).await
+        }
+        other => other,
+    };
 
     match fetched {
         Ok(Ok(page)) => crate::routes::vary_on_accept(
@@ -846,11 +855,13 @@ pub(crate) async fn cover(
         Ok((member, _within)) => member.sha256.clone(),
         Err(message) => return missing(message),
     };
-    let fetched = tokio::task::spawn_blocking(move || {
-        crate::cover::cached_or_generated(&state.cache_dir, &sha256, || {
-            state.page(&view, first).map(|p| p.bytes)
-        })
-    })
+    let reading = Arc::clone(&state);
+    let fetched = crate::cover::cached_or_generated(
+        &state.cache_dir,
+        &sha256,
+        crate::limit::Priority::Background,
+        move || reading.page(&view, first).map(|p| p.bytes),
+    )
     .await;
 
     match fetched {

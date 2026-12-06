@@ -124,6 +124,24 @@ impl Work {
         }
     }
 
+    /// Async-safe sidecar read (O122): takes the uncontended `try_read()` fast
+    /// path directly, offloading to `spawn_blocking` only if a writer currently
+    /// holds the lock.
+    pub(crate) async fn sidecar_async(self: &std::sync::Arc<Self>) -> std::sync::Arc<Sidecar> {
+        let fast = match self.sidecar.try_read() {
+            Ok(held) => Some(held.clone()),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().clone()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(sc) = fast {
+            return sc;
+        }
+        let work = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || work.sidecar())
+            .await
+            .unwrap_or_else(|_| self.sidecar())
+    }
+
     /// Read, change and replace under one exclusive lock.
     ///
     /// The whole read-modify-write happens inside the guard, which is what

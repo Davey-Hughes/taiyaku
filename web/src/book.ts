@@ -109,6 +109,12 @@ export interface Edition {
   figures?: Figure[]
   /** Sent only where the server holds character data for this edition's book, which a look-up then asks for. */
   characters?: true
+  /**
+   * The `?v=` of every image of this edition's book (`bookImageUrl`): an
+   * address carrying it is kept by the browser for good, since `/book` is
+   * revalidated and sends a new one when the file or its numbering changes.
+   */
+  image_version?: string
 }
 
 export interface Book {
@@ -136,14 +142,19 @@ export function getBook(work: string): Promise<Book> {
 /**
  * Where `edition`'s image `image` is served: its place among the archive's
  * images, as a mark or figure numbers it, since the book's own paths name
- * files the server does not hand out by name.
+ * files the server does not hand out by name. `version` is the edition's
+ * `image_version`, where it sends one.
  */
 export function bookImageUrl(
   work: string,
   edition: string,
   image: number,
+  version?: string,
 ): string {
-  return `/api/works/${encodeURIComponent(work)}/${encodeURIComponent(edition)}/book/images/${image}`
+  const path = `/api/works/${encodeURIComponent(work)}/${encodeURIComponent(edition)}/book/images/${image}`
+  return version === undefined
+    ? path
+    : `${path}?v=${encodeURIComponent(version)}`
 }
 
 /**

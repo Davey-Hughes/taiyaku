@@ -5,10 +5,20 @@ import type { Segment } from '../src/bookNotes'
 import { mount } from './support/mount'
 
 /** `runs` drawn as the reader draws a block's words, inside a paragraph. */
-function drawn(runs: Segment[], furigana = true): HTMLElement {
+function drawn(
+  runs: Segment[],
+  furigana = true,
+  imageVersion?: string,
+): HTMLElement {
   const host = mount(
     <p>
-      <Runs runs={runs} work="w" edition="ja" furigana={furigana} />
+      <Runs
+        runs={runs}
+        work="w"
+        edition="ja"
+        furigana={furigana}
+        imageVersion={imageVersion}
+      />
     </p>,
   )
   return host.querySelector('p') as HTMLElement
@@ -72,5 +82,30 @@ describe('a run’s numbers set upright', () => {
 
   it('leave a run with none its words alone', () => {
     expect(children(drawn([{ text: '第12話', marks: [] }]))).toEqual(['第12話'])
+  })
+})
+
+describe('a run’s inline image', () => {
+  const pictured: Segment[] = [
+    {
+      text: 'ab',
+      marks: [],
+      images: [{ kind: 'image', start: 0, end: 0, image: 3, alt: 'a map' }],
+    },
+  ]
+
+  it('renders inline book images with loading="lazy", decoding="async", and ?v= when image_version is present', () => {
+    const image = drawn(pictured, true, 'sha-b1').querySelector('img')
+    expect(image?.getAttribute('loading')).toBe('lazy')
+    expect(image?.getAttribute('decoding')).toBe('async')
+    expect(image?.getAttribute('src')).toBe(
+      '/api/works/w/ja/book/images/3?v=sha-b1',
+    )
+  })
+
+  it('is addressed without a version where the edition sends none', () => {
+    const image = drawn(pictured).querySelector('img')
+    expect(image?.getAttribute('src')).toBe('/api/works/w/ja/book/images/3')
+    expect(image?.getAttribute('loading')).toBe('lazy')
   })
 })

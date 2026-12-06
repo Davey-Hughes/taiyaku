@@ -293,26 +293,33 @@ pub(crate) fn vary_on_accept(mut response: Response) -> Response {
 /// JPEG made for it, from the cache or made once, and every other page passes
 /// unchanged. A JPEG XL page that does not decode is an error, as any page that
 /// cannot be read is, and leaves no cache file.
-pub(crate) fn as_variant(
+///
+/// The JPEG is made under `GENERATION_LIMIT` at `priority`, the request's own,
+/// so a reader's page is not queued behind a filmstrip and a cover cannot go
+/// ahead of one.
+pub(crate) async fn as_variant(
     state: &ServeState,
     page: crate::source::ServedPage,
     sha256: &str,
     offset: u32,
     variant: PageVariant,
-) -> Result<crate::source::ServedPage, String> {
+    priority: crate::limit::Priority,
+) -> crate::cover::Offloaded<crate::source::ServedPage> {
     if variant == PageVariant::Stored || page.content_type != "image/jxl" {
-        return Ok(page);
+        return Ok(Ok(page));
     }
-    let bytes = crate::cover::cached_or_generated_jxl_jpeg(
+    let made = crate::cover::cached_or_generated_jxl_jpeg(
         &state.thumb_cache_dir(),
         sha256,
         offset,
-        &page.bytes,
-    )?;
-    Ok(crate::source::ServedPage {
+        priority,
+        page.bytes,
+    )
+    .await?;
+    Ok(made.map(|bytes| crate::source::ServedPage {
         bytes,
         content_type: "image/jpeg".to_string(),
-    })
+    }))
 }
 
 /// Whether a request's `If-None-Match` already names `tag`.
@@ -379,21 +386,32 @@ pub(crate) fn if_none_match_hits(headers: &HeaderMap, tag: &str) -> bool {
 /// rather than none; the alternative is a client that cannot be told it is
 /// looking at the wrong book.
 ///
-/// A cover whose address carries the version of the bytes it serves is the
-/// one exception: `COVER_CACHE_CONTROL`.
+/// An address that carries the version of the bytes it serves is the one
+/// exception: `COVER_CACHE_CONTROL`.
 pub(crate) const PAGE_CACHE_CONTROL: &str = "private, no-cache";
 
-/// A library cover whose `?v=` is the `cover::cover_version` of the bytes it
-/// serves: kept for good, never revalidated.
+/// A cover, page, tile or book image whose `?v=` names the bytes it serves
+/// (`cover::cover_version`, `tile_version`, `book_image_version`): kept for
+/// good, never revalidated.
 ///
 /// `PAGE_CACHE_CONTROL`'s reason for `no-cache` is that its URL does not name
-/// its bytes. This address does: the version is the cover's `ETag` without the
-/// size, so a replaced member or a new `PAGE_FORMAT_VERSION` gives the cover a
-/// new address, and the kept one is not asked for again. A `v` that names
-/// other bytes than these is answered with `PAGE_CACHE_CONTROL`, so no address
-/// is kept for good over bytes it does not name. `private` keeps it out of a
-/// shared cache: a cover is answered only to an account whose grants show it.
+/// its bytes. This address does, so a replaced member or a new format version
+/// gives the image a new address. A `v` that names other bytes, or a `w` that
+/// does not name the size sent, is answered `PAGE_CACHE_CONTROL`.
+/// `private` keeps it out of a shared cache: an image is answered only to an
+/// account whose grants show it.
 pub(crate) const COVER_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+
+/// A document a write route rewrites, kept by the client and asked about on
+/// every use: the sidecar, which `PATCH /alignments` rewrites.
+///
+/// `no-cache` rather than a lifetime, so a correction is seen on the very next
+/// read; it still lets the client store the body, so an unchanged document
+/// comes back as a bodiless `304` rather than the whole of it again.
+/// `private` for `per_reader_by_default`'s reason. Its own constant though
+/// equal to `PAGE_CACHE_CONTROL`: a page could be given a lifetime, and a
+/// document never can.
+pub(crate) const DOCUMENT_CACHE_CONTROL: &str = "private, no-cache";
 
 /// The reply to a validator that already matches: the tag, and no body —
 /// sending the very bytes the header exists to avoid transferring would
@@ -405,16 +423,16 @@ pub(crate) const COVER_CACHE_CONTROL: &str = "private, max-age=31536000, immutab
 /// it asks again. For a page that is `PAGE_CACHE_CONTROL`: omitting it would
 /// leave the entry exactly as stale as it was and cost a round trip on the very
 /// next read, so a revalidation that carries no freshness buys one response and
-/// no more. For a cover whose `?v=` names its bytes it is `COVER_CACHE_CONTROL`,
-/// or the `304` would put a cover kept for good back to asking on every visit.
-/// For a sidecar or a notes document it is `None`, and that is not a smaller
-/// version of the same thing — those two are rewritten by `PATCH /alignments`
-/// and `PUT /notes`, so a freshness lifetime on either says a reader may go a
-/// day without seeing a correction they made themselves.
+/// no more. For a versioned image it is `COVER_CACHE_CONTROL`, or the `304`
+/// would put an image kept for good back to asking on every visit. For a
+/// sidecar it is `DOCUMENT_CACHE_CONTROL`, which has no lifetime, and for a
+/// notes document `None`: those two are rewritten by `PATCH /alignments` and
+/// `PUT /notes`, so a freshness lifetime on either says a reader may go a day
+/// without seeing a correction they made themselves.
 ///
 /// Written as an argument each caller must supply rather than a default one
 /// of them overrides, because `get_sidecar` and `get_notes` share this function
-/// and want the opposite answer from a page's. A caller that has to say which
+/// and must not inherit a page's answer. A caller that has to say which
 /// it is cannot inherit the wrong one by being written later.
 pub(crate) fn not_modified(tag: &str, freshness: Option<&str>) -> Response {
     let mut response =
@@ -437,9 +455,15 @@ pub(crate) fn not_modified(tag: &str, freshness: Option<&str>) -> Response {
 /// sidecar is tens of kilobytes and this route is asked once per page load,
 /// against a `PATCH` path where being wrong costs a lost correction.
 pub(crate) fn sidecar_etag(sidecar: &taiyaku_core::Sidecar) -> String {
+    sidecar_etag_from_json(&sidecar.to_json())
+}
+
+/// [`sidecar_etag`] over a document already serialised, so `get_sidecar`
+/// serialises once and tags exactly the bytes it sends.
+fn sidecar_etag_from_json(json: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(sidecar.to_json().as_bytes());
+    hasher.update(json.as_bytes());
     let digest = hasher.finalize();
     let hex = digest.iter().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
@@ -580,7 +604,7 @@ async fn list_works(
     // A SELECT per work against `state.library` — `serve_page`'s reasoning
     // about the async worker applies unchanged.
     let built = tokio::task::spawn_blocking(move || {
-        let conn = state.library.conn();
+        let conn = state.library.read();
         let visible = if access == Access::Every {
             None
         } else {
@@ -656,7 +680,7 @@ pub(crate) async fn on_the_grant<T: Send + 'static>(
     }
     let state = Arc::clone(state);
     let principal = principal.clone();
-    tokio::task::spawn_blocking(move || check(&state.library.conn(), &principal))
+    tokio::task::spawn_blocking(move || check(&state.library.read(), &principal))
         .await
         .map_err(|e| panicked("checking the grant", &e))
 }
@@ -865,16 +889,18 @@ async fn get_sidecar(
     // Only a caller `administers` admits reaches `patch_alignments`, and it is
     // sent the view's own document, whose tag that route checks `If-Match`
     // against.
-    let tag = sidecar_etag(sidecar);
+    let json = sidecar.to_json();
+    let tag = sidecar_etag_from_json(&json);
     if if_none_match_hits(&headers, &tag) {
-        return not_modified(&tag, None);
+        return not_modified(&tag, Some(DOCUMENT_CACHE_CONTROL));
     }
     (
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::ETAG, tag.as_str()),
+            (header::CACHE_CONTROL, DOCUMENT_CACHE_CONTROL),
         ],
-        sidecar.to_json(),
+        json,
     )
         .into_response()
 }
@@ -910,7 +936,7 @@ pub(crate) fn missing_reason(slug: &str) -> String {
 /// waits on, and the bitmap is what the browser evicts under memory pressure.
 ///
 /// A query parameter rather than a separate route, unlike `get_thumb`: a tile
-/// is a different *thing* — always JPEG, cropped for a strip, no validator —
+/// is a different *thing* — always JPEG, cropped for a strip, its own tag —
 /// where this is the same page at a different size, wanting the same
 /// `If-None-Match` fast path and the same freshness. Absent `w` is the page at
 /// full size, what `zoom` asks for: its stored bytes, or the JPEG made for a
@@ -918,6 +944,10 @@ pub(crate) fn missing_reason(slug: &str) -> String {
 #[derive(Debug, serde::Deserialize)]
 struct PageQuery {
     w: Option<u32>,
+    /// The page's `cover::cover_version`, which the reader builds from the
+    /// sidecar's member `sha256` and page offset and `GET /api/me`'s
+    /// `asset_versions.page`; `serve_page` decides whether it names the bytes.
+    v: Option<String>,
 }
 
 async fn get_page(
@@ -955,9 +985,39 @@ async fn get_page(
         .w
         .filter(|edge| *edge > 1)
         .map(|edge| edge.min(crate::cover::MAX_FIT_LONG_EDGE));
+    // A `w` past the ceiling is sent the page at the ceiling, so its address
+    // does not name the size sent: kept for good, it would go on holding that
+    // size after the ceiling moved. It is answered as an address with no `v`.
+    let version = query
+        .v
+        .as_deref()
+        .filter(|_| query.w.is_none_or(|w| w <= crate::cover::MAX_FIT_LONG_EDGE));
 
     let variant = page_variant(&headers);
-    vary_on_accept(serve_page(state, view, index, long_edge, None, variant, &headers).await)
+    let priority = crate::limit::request_priority(&headers, crate::limit::Priority::Active);
+    vary_on_accept(
+        serve_page(
+            state,
+            view,
+            index,
+            PageRequest {
+                long_edge,
+                version,
+                variant,
+                priority,
+            },
+            &headers,
+        )
+        .await,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct PageRequest<'a> {
+    long_edge: Option<u32>,
+    version: Option<&'a str>,
+    variant: PageVariant,
+    priority: crate::limit::Priority,
 }
 
 /// A page, at `long_edge` or at full size, after whatever refusals the route
@@ -969,19 +1029,23 @@ async fn get_page(
 /// exactly the image, the cache file and the validator the page route would
 /// have given it.
 ///
-/// `version` is a cover's `?v=`, and only `get_thumb`'s cover passes one: a
-/// version equal to the `cover::cover_version` of the page located here makes
-/// both the `200` and the `304` `COVER_CACHE_CONTROL`, and any other `200` or
-/// `304` is `PAGE_CACHE_CONTROL`.
+/// `version` is the `?v=` of a cover (`get_thumb`) or of a page (`get_page`):
+/// a version equal to the `cover::cover_version` of the page located here
+/// makes both the `200` and the `304` `COVER_CACHE_CONTROL`, and any other
+/// `200` or `304` is `PAGE_CACHE_CONTROL`.
 async fn serve_page(
     state: Arc<ServeState>,
     view: crate::view::EditionView,
     index: u32,
-    long_edge: Option<u32>,
-    version: Option<&str>,
-    variant: PageVariant,
+    req: PageRequest<'_>,
     headers: &HeaderMap,
 ) -> Response {
+    let PageRequest {
+        long_edge,
+        version,
+        variant,
+        priority,
+    } = req;
     // O1: the validator comes from what the sidecar already holds in
     // memory — the member's recorded `sha256` and this page's offset within
     // it — so it can be checked here, on the async worker, before
@@ -1021,47 +1085,56 @@ async fn serve_page(
     // Reading a page blocks: a zip decompression from disk, or an HTTP round
     // trip to Stump. On a tokio worker that stalls the whole worker, and this
     // corpus holds pages of 430 MB — with the prefetching the filmstrip and
-    // swap both need, one reader would occupy several of them.
+    // swap both need, one reader would occupy several of them. So does a
+    // cache hit, a whole file read: `cover::cached_or_generated_page` probes
+    // its cache on the blocking pool too.
     //
-    // Resizing blocks harder still — it decodes — so it belongs on this same
-    // thread rather than in a second `spawn_blocking` behind it. A cache hit
-    // never reaches the fetch at all: `cached_or_generated_page` reads the
-    // cached file first, and only a miss pays for the member. A miss reads the
-    // member once, whether the page is then resized or already fits.
+    // A miss reads the member once, whether the page is then resized or
+    // already fits; a reading page that fits waits for no permit (O111), and
+    // a library cover takes one before it fetches.
     //
     // `PageSource` stays synchronous deliberately. The boundary belongs here,
     // where there is exactly one of it, rather than in each implementation.
-    let fetched = tokio::task::spawn_blocking(move || {
-        let page = match long_edge {
-            None => state.page(&view, index)?,
-            Some(edge) => {
-                let dir = state.thumb_cache_dir();
-                let fitted =
-                    crate::cover::cached_or_generated_page(&dir, &sha256, offset, edge, || {
-                        state.page(&view, index)
-                    })?;
-                match fitted {
-                    // A resize always writes JPEG, and says so rather than
-                    // echoing whatever the archive held.
-                    crate::cover::Fitted::Resized(bytes) => {
-                        return Ok(crate::source::ServedPage {
-                            bytes,
-                            content_type: "image/jpeg".to_string(),
-                        });
-                    }
-                    // Already within the requested edge: the page as the fetch
-                    // above read it, with the content type its source gave it.
-                    // That read is the one that decided it fits, so serving it
-                    // costs no second one.
-                    crate::cover::Fitted::Original(page) => page,
+    let fetched = match long_edge {
+        // A page whose size is not yet known to fit: the cache, or the page
+        // resized, or the page itself once its header says it fits.
+        Some(edge) if !crate::cover::cached_fits_within(&sha256, offset, edge) => {
+            let reading = Arc::clone(&state);
+            let fitted = crate::cover::cached_or_generated_page(
+                &state.thumb_cache_dir(),
+                &sha256,
+                offset,
+                edge,
+                priority,
+                move || reading.page(&view, index),
+            )
+            .await;
+            match fitted {
+                Ok(Ok(crate::cover::Fitted::Resized(bytes))) => Ok(Ok(crate::source::ServedPage {
+                    bytes,
+                    content_type: "image/jpeg".to_string(),
+                })),
+                // A cover's fetch gave its permit back with the page, so a
+                // JPEG XL page 0 queues again, at the same priority, for its
+                // JPEG: asking for a second permit while holding the first
+                // would let two such covers hold both and wait for each other.
+                Ok(Ok(crate::cover::Fitted::Original(page))) => {
+                    as_variant(&state, page, &sha256, offset, variant, priority).await
                 }
+                Ok(Err(why)) => Ok(Err(why)),
+                Err(panic) => Err(panic),
             }
-        };
-        // A page that fits is the page as stored, as a full-size read is, so
-        // a JPEG XL one is no more drawable by a client that does not name it.
-        as_variant(&state, page, &sha256, offset, variant)
-    })
-    .await;
+        }
+        // The page at full size, or one whose remembered size already fits:
+        // its own bytes, with no cache probe, no header and no permit.
+        _ => {
+            let reading = Arc::clone(&state);
+            match tokio::task::spawn_blocking(move || reading.page(&view, index)).await {
+                Ok(Ok(page)) => as_variant(&state, page, &sha256, offset, variant, priority).await,
+                other => other,
+            }
+        }
+    };
 
     match fetched {
         Ok(Ok(page)) => (
@@ -1130,11 +1203,11 @@ fn tile_edge(w: Option<&str>) -> Option<u32> {
 /// page route's answer, so a page 0 already within the size is the archive's
 /// own bytes and type, but for a JPEG XL page 0, which is the JPEG made for it.)
 ///
-/// The tile sends `Cache-Control` and **no `ETag`**: none is defined for it.
-/// One would have to name the tile's long edge and `cover::FORMAT_VERSION`,
-/// as `cover::page_key` names a resized page's (O106). Its member and offset
-/// are located before the read, as `serve_page` locates them, so one could
-/// answer a `304` first. A library cover does carry one: `serve_page` serves it.
+/// The tile's `ETag` is its cache file's name, `cover::tile_key`, which names
+/// its long edge and `cover::FORMAT_VERSION` as `cover::page_key` names a
+/// resized page's (O106). Its member and offset are located before the read,
+/// as `serve_page` locates them, so a matching `If-None-Match` is answered
+/// `304` before any page is read. A library cover's is `serve_page`'s.
 ///
 /// **`?w=` makes page 0 a library cover** (O133): at 256, 512 or 768 px on its
 /// long edge (`cover::COVER_LONG_EDGES`) it is served by `serve_page`, exactly
@@ -1146,10 +1219,10 @@ fn tile_edge(w: Option<&str>) -> Option<u32> {
 /// that size (O134), for a caller that may stream (`tile_edge`); every other
 /// `w` is the 160 px tile.
 ///
-/// **`?v=` is read on a cover alone**, and `serve_page` decides whether it
-/// names the bytes. A cover's version is made from `serve_page`'s rendering
-/// (`cover::cover_version`), so it names no tile's bytes, and a tile with a `v`
-/// is the tile.
+/// **`?v=` is read against each branch's own version.** A cover's is
+/// `cover::cover_version`, and `serve_page` decides whether it names the bytes;
+/// a tile's is `cover::tile_version`, since a tile is made as no page is, and
+/// is kept for good only where its `w` names the size sent as well.
 async fn get_thumb(
     State(state): State<Arc<ServeState>>,
     AxPath((id, edition, raw)): AxPath<(String, String, String)>,
@@ -1175,9 +1248,12 @@ async fn get_thumb(
             state,
             view,
             index,
-            Some(edge),
-            version,
-            PageVariant::JxlAsJpeg,
+            PageRequest {
+                long_edge: Some(edge),
+                version,
+                variant: PageVariant::JxlAsJpeg,
+                priority: crate::limit::Priority::Background,
+            },
             &headers,
         )
         .await;
@@ -1188,7 +1264,8 @@ async fn get_thumb(
     // from `refuse_if_cannot_stream` (see `get_thumb`'s doc) from becoming a
     // way to read pages: an account without it is served the 160 px tile, the
     // same fallback an unrecognised `w` gets.
-    let edge = tile_edge(first_query_value(&query, "w"))
+    let asked = tile_edge(first_query_value(&query, "w"));
+    let edge = asked
         .filter(|_| can_stream(&request_extensions))
         .unwrap_or(crate::cover::THUMB_LONG_EDGE);
     let what = page_named(&view, index);
@@ -1202,22 +1279,41 @@ async fn get_thumb(
         Ok((member, offset)) => (member.sha256.clone(), offset),
         Err(message) => return not_found(message),
     };
-    // Decoding blocks and can allocate up to `MAX_DECODE_ALLOC`; `serve_page`'s
-    // reasoning applies unchanged, and so does its reason to locate in the
-    // sidecar `view` checked.
-    let fetched = tokio::task::spawn_blocking(move || {
-        let dir = state.thumb_cache_dir();
-        crate::cover::cached_or_generated_thumb(&dir, &sha, offset, edge, || {
-            state.page(&view, index).map(|p| p.bytes)
-        })
-    })
+    let tag = format!("\"{}\"", crate::cover::tile_key(&sha, offset, edge));
+    // Kept for good only where the address names these bytes: `v` the page's
+    // tile and how tiles are made, and `w` the size sent. An account without
+    // `can_stream` that asks a rung is sent the 160 px tile at that rung's
+    // address, which it must not keep once granted the capability; a tile
+    // asked with no rung would be kept over whatever `THUMB_LONG_EDGE` later
+    // names.
+    let named = asked == Some(edge)
+        && first_query_value(&query, "v")
+            .is_some_and(|v| v == crate::cover::tile_version(&sha, offset));
+    let freshness = if named {
+        COVER_CACHE_CONTROL
+    } else {
+        PAGE_CACHE_CONTROL
+    };
+    if if_none_match_hits(&headers, &tag) {
+        return not_modified(&tag, Some(freshness));
+    }
+    let reading = Arc::clone(&state);
+    let fetched = crate::cover::cached_or_generated_thumb(
+        &state.thumb_cache_dir(),
+        &sha,
+        offset,
+        edge,
+        crate::limit::Priority::Background,
+        move || reading.page(&view, index).map(|p| p.bytes),
+    )
     .await;
 
     match fetched {
         Ok(Ok(bytes)) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, PAGE_CACHE_CONTROL),
+                (header::ETAG, tag.as_str()),
+                (header::CACHE_CONTROL, freshness),
             ],
             bytes,
         )
@@ -1242,22 +1338,22 @@ pub(crate) async fn get_copy_thumb(
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
-    /// Why no tile was made.
-    enum NoTile {
+    /// Why no copy was found.
+    enum NoCopy {
         /// No member or spare holds the digest.
         Absent,
         /// The store refused the read.
         Store(String),
-        /// The file would not give its first page.
-        Unread(String),
     }
-    // `get_thumb`'s reasoning: the read and the decode block.
+    // The lookup blocks on the store, so it runs on the blocking pool; the
+    // read and the decode then wait in the tile's queue, as `get_thumb`'s do.
     let wanted = sha256.clone();
-    let fetched = tokio::task::spawn_blocking(move || {
+    let looking = Arc::clone(&state);
+    let found = tokio::task::spawn_blocking(move || {
         use rusqlite::OptionalExtension as _;
-        let (path, pages) = state
+        looking
             .library
-            .conn()
+            .read()
             .query_row(
                 "SELECT path, pages FROM member WHERE sha256 = ?1
                  UNION ALL
@@ -1267,30 +1363,39 @@ pub(crate) async fn get_copy_thumb(
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
             )
             .optional()
-            .map_err(|e| NoTile::Store(e.to_string()))?
-            .ok_or(NoTile::Absent)?;
-        // A member's and a spare's path are absolute, so the source reads
-        // the file wherever its directory is.
-        let member = taiyaku_core::Member {
-            path,
-            sha256: wanted.clone(),
-            pages,
-        };
-        let dir = state.thumb_cache_dir();
-        crate::cover::cached_or_generated_thumb(
-            &dir,
-            &wanted,
-            0,
-            crate::cover::THUMB_LONG_EDGE,
-            || {
-                state
-                    .source
-                    .page(std::path::Path::new("/"), &member, 0)
-                    .map(|page| page.bytes)
-            },
-        )
-        .map_err(NoTile::Unread)
+            .map_err(|e| NoCopy::Store(e.to_string()))?
+            .ok_or(NoCopy::Absent)
     })
+    .await;
+    let (path, pages) = match found {
+        Ok(Ok(found)) => found,
+        Ok(Err(NoCopy::Absent)) => return not_found(format!("no copy holds {sha256}")),
+        Ok(Err(NoCopy::Store(why))) => {
+            return store_failed(&format!("reading the copy {sha256}: {why}"));
+        }
+        Err(e) => return panicked("copy lookup", &e),
+    };
+    // A member's and a spare's path are absolute, so the source reads the file
+    // wherever its directory is.
+    let member = taiyaku_core::Member {
+        path,
+        sha256: sha256.clone(),
+        pages,
+    };
+    let reading = Arc::clone(&state);
+    let fetched = crate::cover::cached_or_generated_thumb(
+        &state.thumb_cache_dir(),
+        &sha256,
+        0,
+        crate::cover::THUMB_LONG_EDGE,
+        crate::limit::Priority::Background,
+        move || {
+            reading
+                .source
+                .page(std::path::Path::new("/"), &member, 0)
+                .map(|page| page.bytes)
+        },
+    )
     .await;
 
     match fetched {
@@ -1302,9 +1407,7 @@ pub(crate) async fn get_copy_thumb(
             bytes,
         )
             .into_response(),
-        Ok(Err(NoTile::Absent)) => not_found(format!("no copy holds {sha256}")),
-        Ok(Err(NoTile::Store(why))) => store_failed(&format!("reading the copy {sha256}: {why}")),
-        Ok(Err(NoTile::Unread(why))) => unreadable("the copy's first page", &why),
+        Ok(Err(why)) => unreadable("the copy's first page", &why),
         Err(e) => panicked("thumbnail read", &e),
     }
 }
@@ -1552,7 +1655,7 @@ async fn put_notes(
         // note's stored anchor, which a stamp re-keyed: a tab read before the
         // stamp names the digest it replaced (O240).
         {
-            let conn = state.library.conn();
+            let conn = state.library.read();
             let work_id = crate::works::find_row(&conn, &found).map_err(NoNotes::Failed)?;
             for note in &mut incoming.notes {
                 let Some(at) = &note.at else {
@@ -1596,8 +1699,10 @@ async fn put_notes(
         // at an edition a re-solve renamed from refusing every write that
         // follows it — including the one that would remove it. See
         // `notes::validate_against`.
-        let books =
-            crate::book::books_of(&state.library.conn(), &found).map_err(NoNotes::Failed)?;
+        let books = {
+            let conn = state.library.read();
+            crate::book::books_of(&conn, &found).map_err(NoNotes::Failed)?
+        };
         let visible = view.visible_editions_in_full();
         crate::notes::validate_against(
             &merged,
@@ -1605,7 +1710,9 @@ async fn put_notes(
             &visible,
             &current,
             &books,
-            &mut |key, block| crate::book::block_units(&found, &visible, key, block),
+            &mut |key, block| {
+                crate::book::block_units(&state.book_cache_dir(), &found, &visible, key, block)
+            },
         )?;
 
         crate::notes::store(
@@ -1981,7 +2088,7 @@ async fn put_progress(
                 let at = if stored == Some(at) {
                     at.clone()
                 } else {
-                    let conn = state.library.conn();
+                    let conn = state.library.read();
                     let work_id =
                         crate::works::find_row(&conn, &found).map_err(NoProgress::Failed)?;
                     crate::works::past_stamps(&conn, work_id, &view, &body.edition, at)
@@ -3649,6 +3756,64 @@ async fn security_headers(
     response
 }
 
+/// Whether an answer's type is text worth compressing on the way out: JSON,
+/// HTML, CSS, JavaScript, XML and its Atom and SVG kinds, and WebAssembly.
+///
+/// **What to compress, not what to skip.** A type left off is only sent as it
+/// is. One let through wrongly costs more than the CPU: `tower-http` drops
+/// `Content-Length` and `Accept-Ranges` from what it compresses, which a
+/// download needs for its progress and to resume, and downloads go out under
+/// several types (`download::sent_as`), a new one with each format it learns.
+fn compressible(
+    _: StatusCode,
+    _: axum::http::Version,
+    headers: &HeaderMap,
+    _: &axum::http::Extensions,
+) -> bool {
+    let Some(content_type) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("text/")
+        || essence.ends_with("+json")
+        || essence.ends_with("+xml")
+        || matches!(
+            essence.as_str(),
+            "application/json" | "application/javascript" | "application/xml" | "application/wasm"
+        )
+}
+
+/// The quality [`compression`] compresses at, and `book.rs` its documents.
+///
+/// Set for gzip's sake: tower-http already sends brotli at 4 by default, but
+/// gzip at its own default, 6, which is slower, and an answer is compressed
+/// afresh on every `200` but where its route keeps it compressed. Gzip is
+/// what a client that does not offer brotli is sent.
+pub(crate) const COMPRESSION_QUALITY: i32 = 4;
+
+/// The layer that compresses the router's answers, in the coding a request
+/// prefers among brotli and gzip, those [`compressible`] lets through. It
+/// leaves an answer that carries a `Content-Encoding` as it is, so a route
+/// may send one it compressed itself (`book::negotiated`).
+pub(crate) fn compression()
+-> tower_http::compression::CompressionLayer<impl tower_http::compression::predicate::Predicate> {
+    use tower_http::compression::{
+        CompressionLayer, CompressionLevel,
+        predicate::{DefaultPredicate, Predicate},
+    };
+    CompressionLayer::new()
+        .quality(CompressionLevel::Precise(COMPRESSION_QUALITY))
+        .compress_when(DefaultPredicate::new().and(compressible))
+}
+
 /// Build the router. Separate from `serve` so tests can drive it with
 /// `oneshot` and never open a socket.
 pub fn build_router(state: Arc<ServeState>) -> Router {
@@ -3687,9 +3852,9 @@ pub(crate) fn build_router_serving(
         // the default: they get no `Set-Cookie` and so lack even the accident
         // that makes most proxies decline to cache an authenticated response.
         //
-        // A response that has already set `Cache-Control` keeps it: the page and
-        // thumbnail routes state their own, `PAGE_CACHE_CONTROL` or a versioned
-        // cover's `COVER_CACHE_CONTROL`, and mean it. Everything else gets
+        // A response that has already set `Cache-Control` keeps it: an image
+        // route's `PAGE_CACHE_CONTROL` or `COVER_CACHE_CONTROL`, and the
+        // sidecar's `DOCUMENT_CACHE_CONTROL`, are meant. Everything else gets
         // `private, no-store`, so a proxy — which spec A2 §11 puts in front —
         // cannot store one reader's notes, position or catalogue and replay
         // them to another. RFC 9111's bar on caching authenticated responses
@@ -3727,6 +3892,10 @@ pub(crate) fn build_router_serving(
     // pages without the policy. **Inside the log layer**, which then logs the
     // answer as it was sent.
     app = app.layer(axum::middleware::from_fn(security_headers));
+    // **Inside the log layer**, which then counts the bytes as they were sent.
+    // A tag passes through unchanged, so `PATCH /alignments` compares its
+    // `If-Match` against the very tag a compressed sidecar was sent with.
+    app = app.layer(compression());
 
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {

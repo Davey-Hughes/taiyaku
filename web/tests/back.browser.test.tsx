@@ -25,6 +25,12 @@ import { fakeResolver, whole } from './support/fixtures'
 import { BROWSE_KEY } from './support/homePage'
 import { beforeUnmount, mount, rerender } from './support/mount'
 import { coarseRulesOn } from './support/pointer'
+import { landRouteChunks } from './support/routeChunks'
+
+// Every route's chunk landed first, so a route draws its screen in the
+// render that reaches it, which is the render the tests below read. What a
+// route draws while its chunk loads is `Routes.lazy.test.tsx`'s.
+await landRouteChunks()
 
 /**
  * Back goes where you came from, else the library: the reader's way out and
@@ -78,7 +84,10 @@ vi.mock('taiyaku-wasm', () => ({
     },
   },
 }))
-vi.mock('../src/resolver', () => ({ wasmResolver: vi.fn() }))
+vi.mock('../src/resolver', () => ({
+  wasmResolver: vi.fn(),
+  ensureWasmInit: async () => undefined,
+}))
 vi.mock('../src/about', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/about')>()),
   about: vi.fn(),
