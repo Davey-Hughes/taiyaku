@@ -106,6 +106,7 @@ const derived = (over: Partial<config.Derived> = {}): config.Derived => ({
     by_format: {},
     uncounted: [],
     vanished: [],
+    unmeasured: [],
     no_pages: 0,
   },
   suppressed: 0,
@@ -140,6 +141,13 @@ const derived = (over: Partial<config.Derived> = {}): config.Derived => ({
   unwritten_alignments: 0,
   moved_editions: 0,
   unmoved_editions: 0,
+  spares: 0,
+  copy_editions: 0,
+  ranged: 0,
+  retired_editions: 0,
+  unretired_editions: 0,
+  dropped_page_flags: 0,
+  dropped_alignments: 0,
   ...over,
 })
 

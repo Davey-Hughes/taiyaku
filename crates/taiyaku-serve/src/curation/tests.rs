@@ -360,6 +360,8 @@ async fn every_curation_route_refuses_a_reader() {
         (Method::DELETE, "/api/library/proposals/1/dismiss"),
         (Method::POST, "/api/library/matches/1/split"),
         (Method::DELETE, "/api/library/matches/1/split"),
+        (Method::POST, "/api/library/copies/1/pick"),
+        (Method::DELETE, "/api/library/copies/1/pick"),
     ] {
         let response = send_json(&router, method.clone(), path, &body).await;
         assert_eq!(
@@ -1895,6 +1897,41 @@ async fn no_curation_route_stalls_the_runtime() {
         "DELETE /api/library/matches/{{id}}/split ran on the async worker"
     );
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // A pick and its undoing name a copy this store does not hold, as Split
+    // and Undo name a pair.
+    let (stalled, response) = test_support::the_runtime_stalls_on(
+        &library,
+        crate::curation::pick_copy(
+            State(Arc::clone(&state)),
+            Extension(an_administrator()),
+            crate::test_support::from_a_browser(),
+            AxPath("0".repeat(64)),
+            axum::Json(serde_json::json!({ "work": "any", "edition": "en" })),
+        ),
+    )
+    .await;
+    assert!(
+        !stalled,
+        "POST /api/library/copies/{{sha256}}/pick ran on the async worker"
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let (stalled, response) = test_support::the_runtime_stalls_on(
+        &library,
+        crate::curation::unpick_copy(
+            State(Arc::clone(&state)),
+            Extension(an_administrator()),
+            crate::test_support::from_a_browser(),
+            AxPath("0".repeat(64)),
+        ),
+    )
+    .await;
+    assert!(
+        !stalled,
+        "DELETE /api/library/copies/{{sha256}}/pick ran on the async worker"
+    );
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 // --- Split and Undo ---------------------------------------------------------
@@ -1930,6 +1967,21 @@ fn shelved(
     test_support::Fixture,
     std::collections::BTreeMap<String, String>,
 ) {
+    shelved_with(label, directories, |_| None)
+}
+
+/// [`shelved`], each file `heights` gives heights for written as one PNG page
+/// per height, so the pick's height step reads it.
+fn shelved_with(
+    label: &str,
+    directories: &[Directory<'_>],
+    heights: impl Fn(&str) -> Option<&'static [u32]>,
+) -> (
+    axum::Router,
+    std::sync::Arc<crate::ServeState>,
+    test_support::Fixture,
+    std::collections::BTreeMap<String, String>,
+) {
     use taiyaku_library::scan::{self, InLibrary};
 
     let fixture = test_support::Fixture::new(label);
@@ -1946,6 +1998,10 @@ fn shelved(
                 let dir = path.parent().expect("a file sits in a directory");
                 std::fs::create_dir_all(dir).expect("makes the volume's directory");
                 seed += 10;
+                if let Some(pages) = heights(file) {
+                    tall_pages(&path, pages, seed);
+                    continue;
+                }
                 taiyaku_read::test_support::cbz_pages(
                     dir,
                     &path.file_name().expect("a file name").to_string_lossy(),
@@ -2277,7 +2333,7 @@ async fn split_on_a_triangle_splits_every_pair_tying_the_file_to_its_work() {
     );
 
     let (hosts, raws) = (slug(&t.state, host), slug(&t.state, freed));
-    let kept = |id: i64, series: &str, slug: &str| serde_json::json!({ "id": id, "split": official_raw, "series": series, "volume": 1.0, "slug": slug });
+    let kept = |id: i64, series: &str, slug: &str| serde_json::json!({ "id": id, "split": official_raw, "series": series, "volume": 1.0, "volume_end": null, "slug": slug });
     let raw_panel = get_json(&t.router, &format!("/api/library/works/{raws}")).await;
     assert_eq!(
         raw_panel["kept_apart"],
@@ -2703,7 +2759,7 @@ async fn split_answers_409_while_another_derive_holds_the_lease() {
 /// Each request names what the store does not hold as a Split needs it, and
 /// is a 404 that splits nothing: pair 9999, on both routes; the raw's edition
 /// under Oshi v02, whose work holds no `ja` edition (by key alone, Oshi v01's
-/// would be found); the fan's edition of two files, which no derive marks, so
+/// would be found); the fan's edition of two chapters, which no derive marks, so
 /// it is marked here with the pair naming one of them and only its count
 /// refuses it; Oshi v02's English edition, which no pair joined; and the
 /// Korean scanlation, which moved with the raw's group and carries the pair
@@ -2711,8 +2767,8 @@ async fn split_answers_409_while_another_derive_holds_the_lease() {
 #[tokio::test]
 async fn a_split_naming_what_the_store_does_not_hold_is_a_404_and_splits_nothing() {
     const OSHI_2: &str = "Oshi/v02/Oshi v02.cbz";
-    const SCANS_A: &str = "Oshi Scans/v01/Oshi Scans v01 a.cbz";
-    const SCANS_B: &str = "Oshi Scans/v01/Oshi Scans v01 b.cbz";
+    const SCANS_A: &str = "Oshi Scans/v01/Oshi Scans v01 c001.cbz";
+    const SCANS_B: &str = "Oshi Scans/v01/Oshi Scans v01 c002.cbz";
     let (router, state, _fixture, digests) = shelved(
         "split-not-found",
         &[
@@ -2912,4 +2968,2042 @@ async fn a_split_leaves_a_pair_under_the_bar_and_a_pair_with_another_work_scored
         joined_editions(&state, second),
         [keyed("en", None), keyed("ja", Some(elsewhere))]
     );
+}
+
+// --- The admin's pick -------------------------------------------------------
+
+const OSHI_B: &str = "Oshi/v01/Oshi v01b.cbz";
+const OSHI_V02: &str = "Oshi/v02/Oshi v02.cbz";
+
+/// Oshi v01 and v01b, three pages each, so v01 shows by its name and v01b is
+/// its spare, beside Oshi v02, a work of its own: the router, the store, and
+/// the three digests.
+fn two_copies(
+    label: &str,
+) -> (
+    axum::Router,
+    std::sync::Arc<crate::ServeState>,
+    test_support::Fixture,
+    (String, String, String),
+) {
+    let (router, state, fixture, digests) =
+        shelved(label, &[("Volumes", VOLUMES, &[OSHI, OSHI_B, OSHI_V02])]);
+    let (v01, v01b, v02) = (
+        digests[&at("Volumes", OSHI)].clone(),
+        digests[&at("Volumes", OSHI_B)].clone(),
+        digests[&at("Volumes", OSHI_V02)].clone(),
+    );
+    let work = holder(&state, &v01);
+    assert_ne!(
+        work,
+        holder(&state, &v02),
+        "the fixture: v02 is another work"
+    );
+    assert_eq!(
+        (shown(&state, work), spared(&state, work)),
+        (vec![v01.clone()], vec![v01b.clone()]),
+        "the fixture: v01 shows and v01b is its spare"
+    );
+    (router, state, fixture, (v01, v01b, v02))
+}
+
+/// The digests work `work`'s editions show, by key and order.
+fn shown(state: &crate::ServeState, work: i64) -> Vec<String> {
+    let conn = state.library.conn();
+    conn.prepare(
+        "SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+          WHERE e.work_id = ?1 ORDER BY e.key, m.ordinal",
+    )
+    .and_then(|mut stmt| stmt.query_map([work], |r| r.get(0))?.collect())
+    .expect("the work's members")
+}
+
+/// The digests work `work`'s editions hold as spares.
+fn spared(state: &crate::ServeState, work: i64) -> Vec<String> {
+    let conn = state.library.conn();
+    conn.prepare(
+        "SELECT s.sha256 FROM spare s JOIN edition e ON e.id = s.edition_id
+          WHERE e.work_id = ?1 ORDER BY e.key, s.ordinal",
+    )
+    .and_then(|mut stmt| stmt.query_map([work], |r| r.get(0))?.collect())
+    .expect("the work's spares")
+}
+
+/// Every pick, as its digest and who made it, oldest first.
+fn picks_stored(state: &crate::ServeState) -> Vec<(String, Option<i64>)> {
+    let conn = state.library.conn();
+    conn.prepare("SELECT sha256, picked_by FROM copy_pick ORDER BY id")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("the picks")
+}
+
+/// A copy chosen in the panel: a pick of `digest` naming edition `key` of the work at
+/// `slug`, its status and body.
+async fn show_copy(
+    router: &axum::Router,
+    digest: &str,
+    slug: &str,
+    key: &str,
+) -> (StatusCode, String) {
+    let body = serde_json::json!({ "work": slug, "edition": key });
+    let response = send_json(
+        router,
+        Method::POST,
+        &format!("/api/library/copies/{digest}/pick"),
+        &body,
+    )
+    .await;
+    let status = response.status();
+    (status, test_support::body_string(response).await)
+}
+
+/// Automatic chosen in the panel: the pick of `digest` deleted, its status and
+/// body.
+async fn use_the_automatic_pick(router: &axum::Router, digest: &str) -> (StatusCode, String) {
+    let response = send_json(
+        router,
+        Method::DELETE,
+        &format!("/api/library/copies/{digest}/pick"),
+        &serde_json::Value::Null,
+    )
+    .await;
+    let status = response.status();
+    (status, test_support::body_string(response).await)
+}
+
+/// The answer is the library the next page load shows: v01b shows before
+/// any later derive, and the set holds one pick, the admin's of v01b, where
+/// an earlier pick of v01 stood.
+#[tokio::test]
+async fn showing_a_copy_derives_at_once() {
+    let (router, state, _fixture, (v01, v01b, _)) = two_copies("pick-at-once");
+    let work = holder(&state, &v01);
+    taiyaku_library::copies::put_pick(&state.library.conn(), &v01, None, &[])
+        .expect("an earlier pick of v01");
+    derived(&state);
+    assert_eq!(
+        picks_stored(&state),
+        [(v01.clone(), None)],
+        "the fixture: v01's pick"
+    );
+
+    let (status, body) = show_copy(&router, &v01b, &slug(&state, work), "en").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        json_of(&body)["derive"]["spares"],
+        1,
+        "the derive's report: {body}"
+    );
+    assert_eq!(
+        (shown(&state, work), spared(&state, work)),
+        (vec![v01b.clone()], vec![v01]),
+        "v01b shows and v01 is its spare"
+    );
+    assert_eq!(
+        picks_stored(&state),
+        [(v01b, ADMIN)],
+        "one pick, the admin's"
+    );
+}
+
+// --- A route that derives answers once a reader is served what it wrote ----
+
+/// A router over `state`'s store through a live registry, as `serve` runs
+/// one, where [`shelved`] serves a fixed one. No refresher ticks here, so
+/// what a page load reads after an answer is what the route refreshed.
+fn served_live(
+    state: &crate::ServeState,
+    fixture: &test_support::Fixture,
+) -> (axum::Router, std::sync::Arc<crate::ServeState>) {
+    let works = crate::Works::library(&state.library).expect("a live registry");
+    test_support::router_over(std::sync::Arc::clone(&state.library), works, fixture)
+}
+
+/// The document a reader is sent for the work at `slug`: each edition's key
+/// and its members' digests.
+async fn the_readers_document(router: &axum::Router, slug: &str) -> Vec<(String, Vec<String>)> {
+    let document = get_json(router, &format!("/api/works/{slug}")).await;
+    let editions = (document["editions"].as_object())
+        .unwrap_or_else(|| panic!("a work's document: {document}"));
+    (editions.iter())
+        .map(|(key, edition)| {
+            let members = (edition["members"].as_array().into_iter().flatten())
+                .map(|member| member["sha256"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            (key.clone(), members)
+        })
+        .collect()
+}
+
+/// The edition `key` showing `digests`, as [`the_readers_document`] reads it.
+fn showing(key: &str, digests: &[&str]) -> (String, Vec<String>) {
+    (
+        key.to_owned(),
+        digests.iter().map(|&d| d.to_owned()).collect(),
+    )
+}
+
+/// The fixture account's places on the work at `slug` as it is answered:
+/// each one's edition, slot and the page its `at` names.
+async fn the_readers_places(
+    router: &axum::Router,
+    slug: &str,
+) -> Vec<(String, u64, serde_json::Value)> {
+    let answer = get_json(router, &format!("/api/works/{slug}/progress")).await;
+    (answer["positions"].as_array().into_iter().flatten())
+        .map(|place| {
+            (
+                place["edition"].as_str().unwrap_or_default().to_owned(),
+                place["slot"].as_u64().unwrap_or(u64::MAX),
+                place["at"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// Page `page` of the file `digest`, as a place's `at` names it.
+fn page_of(digest: &str, page: u32) -> serde_json::Value {
+    serde_json::json!({ "sha256": digest, "nth": 0, "page": page })
+}
+
+/// The fixture account's place on work `work`'s edition `key` at slot 2, its
+/// row naming page 2 (index 1) of `digest`. The stored slot is not that
+/// page's, as after a stitched edition's upgrade, so a place opened from a
+/// document that does not hold the page shows: it opens slot 2, not 1.
+fn a_place_on_page_2(state: &crate::ServeState, work: i64, key: &str, digest: &str) {
+    state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, at_sha256, at_nth, at_page)
+             VALUES (1, ?1, ?2, 2, ?3, 0, 1)
+             ON CONFLICT (user_id, work_id, edition) DO UPDATE
+             SET slot = 2, at_sha256 = ?3, at_nth = 0, at_page = 1",
+            rusqlite::params![work, key, digest],
+        )
+        .expect("writes the place");
+}
+
+/// A pick answers once a reader is served the copy it shows: the
+/// work's document holds v01b alone, and a place on v01b's page 2 opens that
+/// page's slot, 1. From the document before the pick it would open slot 2,
+/// as the page is then neither a member's there nor a spare's in the store.
+#[tokio::test]
+async fn once_a_pick_answers_the_reader_is_served_the_picked_copy() {
+    let (_, fixed, fixture, (v01, v01b, _)) = two_copies("pick-served");
+    let work = holder(&fixed, &v01);
+    a_place_on_page_2(&fixed, work, "en", &v01b);
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01])],
+        "the fixture: v01 shows"
+    );
+
+    let (status, body) = show_copy(&router, &v01b, &slug, "en").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01b])],
+        "the reader's document shows v01b"
+    );
+    assert_eq!(
+        the_readers_places(&router, &slug).await,
+        [("en".to_owned(), 1, page_of(&v01b, 1))],
+        "the place opens v01b's page 2"
+    );
+}
+
+/// Undoing the pick answers once a reader is served the copy the order picks,
+/// v01, and a place on v01's page 2 opens slot 1.
+#[tokio::test]
+async fn once_the_automatic_pick_answers_the_reader_is_served_its_copy() {
+    let (_, fixed, fixture, (v01, v01b, _)) = two_copies("unpick-served");
+    let work = holder(&fixed, &v01);
+    taiyaku_library::copies::put_pick(&fixed.library.conn(), &v01b, ADMIN, &[])
+        .expect("a pick of v01b");
+    derived(&fixed);
+    a_place_on_page_2(&fixed, work, "en", &v01);
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01b])],
+        "the fixture: the pick shows v01b"
+    );
+
+    let (status, body) = use_the_automatic_pick(&router, &v01b).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01])],
+        "the reader's document shows v01"
+    );
+    assert_eq!(
+        the_readers_places(&router, &slug).await,
+        [("en".to_owned(), 1, page_of(&v01, 1))],
+        "the place opens v01's page 2"
+    );
+}
+
+/// The copies switch answers once a reader is served each copy as an edition:
+/// v01 keyed `en` and v01b `en-2`, and a place waiting on `en-2` at v01b's
+/// page 2 opens slot 1. From the document before the switch it would open
+/// its stored slot, 2, on a key that document does not hold.
+#[tokio::test]
+async fn once_the_copies_switch_answers_the_reader_is_served_each_copy() {
+    let (_, fixed, fixture, (v01, v01b, _)) = two_copies("switch-served");
+    let work = holder(&fixed, &v01);
+    a_place_on_page_2(&fixed, work, "en-2", &v01b);
+    let library = manga(&fixed);
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+
+    let response = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/library/libraries/{library}"),
+        &serde_json::json!({ "each_copy_an_edition": true }),
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01]), showing("en-2", &[&v01b])],
+        "the reader's document shows each copy"
+    );
+    assert_eq!(
+        the_readers_places(&router, &slug).await,
+        [("en-2".to_owned(), 1, page_of(&v01b, 1))],
+        "the place opens v01b's page 2"
+    );
+}
+
+/// Library `Manga`'s id.
+fn manga(state: &crate::ServeState) -> i64 {
+    state
+        .library
+        .conn()
+        .query_row("SELECT id FROM library WHERE name = 'Manga'", [], |r| {
+            r.get(0)
+        })
+        .expect("the library")
+}
+
+/// The copies switch turned off answers once a reader is served the shown
+/// copy alone: `en-2` is retired, its copy a spare again, so the document
+/// holds `en` and v01, and the place on `en-2` waits at its stored slot,
+/// answered without the page it names, a spare's. From the document before
+/// the switch a reader would be served v01b, a spare, through an edition the
+/// store no longer holds.
+#[tokio::test]
+async fn once_the_copies_switch_is_turned_off_the_reader_is_served_the_shown_copy_alone() {
+    let (_, fixed, fixture, (v01, v01b, _)) = two_copies("switch-off-served");
+    let work = holder(&fixed, &v01);
+    let library = manga(&fixed);
+    taiyaku_library::libraries::set_each_copy_an_edition(&fixed.library.conn(), library, true)
+        .expect("each copy an edition");
+    derived(&fixed);
+    a_place_on_page_2(&fixed, work, "en-2", &v01b);
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+    assert_eq!(
+        (
+            the_readers_document(&router, &slug).await,
+            the_readers_places(&router, &slug).await
+        ),
+        (
+            vec![showing("en", &[&v01]), showing("en-2", &[&v01b])],
+            vec![("en-2".to_owned(), 1, page_of(&v01b, 1))]
+        ),
+        "the fixture: each copy an edition, the place on v01b's page 2"
+    );
+
+    let response = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/library/libraries/{library}"),
+        &serde_json::json!({ "each_copy_an_edition": false }),
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (shown(&state, work), spared(&state, work)),
+        (vec![v01.clone()], vec![v01b.clone()]),
+        "the store: v01 shows and v01b is its spare again"
+    );
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01])],
+        "the reader's document shows v01 alone"
+    );
+    assert_eq!(
+        the_readers_places(&router, &slug).await,
+        [("en-2".to_owned(), 2, serde_json::Value::Null)],
+        "the place waits on the retired key at its stored slot, its page unnamed: v01b is a spare"
+    );
+}
+
+/// A rule save answers once a reader is served what its derive wrote: a rule
+/// keying v01b `b` takes it out of v01's set, so the document holds both
+/// editions and a place waiting on `b` at v01b's page 2 opens slot 1.
+#[tokio::test]
+async fn once_a_rule_save_answers_the_reader_is_served_what_it_derived() {
+    let (_, fixed, fixture, (v01, v01b, _)) = two_copies("rules-served");
+    let work = holder(&fixed, &v01);
+    a_place_on_page_2(&fixed, work, "b", &v01b);
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01])],
+        "the fixture: v01 shows"
+    );
+    let mut rules = get_json(&router, "/api/library/rules").await["rules"].clone();
+    (rules.as_array_mut().expect("the rule list")).push(serde_json::json!({
+        "ordinal": 99, "enabled": true, "root_id": null, "kind": "regex",
+        "pattern": "v01b", "match_on": "name", "set_edition_key": "b",
+    }));
+
+    let response = send_json(
+        &router,
+        Method::PUT,
+        "/api/library/rules",
+        &serde_json::json!({ "rules": rules }),
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("b", &[&v01b]), showing("en", &[&v01])],
+        "the reader's document shows v01b under its own key"
+    );
+    assert_eq!(
+        the_readers_places(&router, &slug).await,
+        [("b".to_owned(), 1, page_of(&v01b, 1))],
+        "the place opens v01b's page 2"
+    );
+}
+
+/// Removing the directory of the shown copy answers once a reader is served
+/// the copy left: v01 sat in `More` and showed, v01b in `Volumes` its spare,
+/// so the document holds v01b and a place on v01b's page 2 opens slot 1. From
+/// the document before the removal a reader would be sent a file the store
+/// no longer holds.
+#[tokio::test]
+async fn once_a_directory_removal_answers_the_reader_is_served_the_copy_left() {
+    let (_, fixed, fixture, digests) = shelved(
+        "directory-removal-served",
+        &[
+            ("Volumes", VOLUMES, &[OSHI_B, OSHI_V02]),
+            ("More", VOLUMES, &[OSHI]),
+        ],
+    );
+    let (v01, v01b) = (
+        digests[&at("More", OSHI)].clone(),
+        digests[&at("Volumes", OSHI_B)].clone(),
+    );
+    let work = holder(&fixed, &v01);
+    assert_eq!(
+        (shown(&fixed, work), spared(&fixed, work)),
+        (vec![v01.clone()], vec![v01b.clone()]),
+        "the fixture: v01 shows and v01b is its spare"
+    );
+    a_place_on_page_2(&fixed, work, "en", &v01b);
+    let more: i64 = (fixed.library.conn())
+        .query_row("SELECT id FROM root WHERE path LIKE '%/More'", [], |r| {
+            r.get(0)
+        })
+        .expect("the directory");
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01])],
+        "the fixture: the reader is served v01"
+    );
+
+    let response = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/library/roots/{more}"),
+        &serde_json::Value::Null,
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01b])],
+        "the reader's document shows v01b"
+    );
+    assert_eq!(
+        the_readers_places(&router, &slug).await,
+        [("en".to_owned(), 1, page_of(&v01b, 1))],
+        "the place opens v01b's page 2"
+    );
+}
+
+/// Removing the library answers once its works are gone from what a reader
+/// is served: the work's document is a 404, where the registry from before
+/// the removal still answered it.
+#[tokio::test]
+async fn once_a_library_removal_answers_its_works_are_served_no_more() {
+    let (_, fixed, fixture, (v01, _, _)) = two_copies("library-removal-served");
+    let work = holder(&fixed, &v01);
+    let library = manga(&fixed);
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01])],
+        "the fixture: the reader is served v01"
+    );
+
+    let response = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/library/libraries/{library}"),
+        &serde_json::Value::Null,
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        test_support::get(&router, &format!("/api/works/{slug}"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND,
+        "the work's document is served no more"
+    );
+}
+
+/// Library `Kids`, holding no directory, and `kid`, an account granted it
+/// alone: both ids.
+fn kids_and_its_reader(state: &crate::ServeState) -> (i64, i64) {
+    let conn = state.library.conn();
+    conn.execute("INSERT INTO library (name) VALUES ('Kids')", [])
+        .expect("makes Kids");
+    let kids = conn.last_insert_rowid();
+    let kid = taiyaku_library::account::add(&conn, "kid", "pw", "user").expect("adds kid");
+    taiyaku_library::account::grant_library(&conn, kid, kids).expect("grants Kids");
+    (kids, kid)
+}
+
+/// The id of [`shelved`]'s directory `name`.
+fn directory(state: &crate::ServeState, name: &str) -> i64 {
+    (state.library.conn())
+        .query_row(
+            "SELECT id FROM root WHERE path LIKE '%/' || ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .expect("the directory")
+}
+
+/// Work `work`'s editions as stored: each key and its members' digests.
+fn the_editions(state: &crate::ServeState, work: i64) -> Vec<(String, Vec<String>)> {
+    let conn = state.library.conn();
+    let keys: Vec<String> = conn
+        .prepare("SELECT key FROM edition WHERE work_id = ?1 ORDER BY key")
+        .and_then(|mut stmt| stmt.query_map([work], |r| r.get(0))?.collect())
+        .expect("the work's editions");
+    (keys.into_iter())
+        .map(|key| {
+            let members = conn
+                .prepare(
+                    "SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+                      WHERE e.work_id = ?1 AND e.key = ?2 ORDER BY m.ordinal",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(rusqlite::params![work, key], |r| r.get(0))?
+                        .collect()
+                })
+                .expect("the edition's members");
+            (key, members)
+        })
+        .collect()
+}
+
+/// Each edition key and member digest library `library` reaches through a
+/// directory holding the member's file.
+fn reached_by(state: &crate::ServeState, library: i64) -> Vec<(String, String)> {
+    let conn = state.library.conn();
+    conn.prepare(
+        "SELECT DISTINCT e.key, m.sha256 FROM member m
+           JOIN edition e ON e.id = m.edition_id
+           JOIN member_root mr ON mr.member_id = m.id
+           JOIN library_root lr ON lr.root_id = mr.root_id
+          WHERE lr.library_id = ?1 ORDER BY e.key, m.sha256",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([library], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    })
+    .expect("the members the library reaches")
+}
+
+/// A router over `state` signed in as account `user`.
+fn signed_in_as(state: &std::sync::Arc<crate::ServeState>, user: i64) -> axum::Router {
+    let router = crate::build_router(std::sync::Arc::clone(state));
+    test_support::authenticating_as(router, &state.library, user)
+}
+
+/// A derive of the store as it stands writes nothing.
+fn a_second_derive_writes_nothing(state: &crate::ServeState) {
+    let before = changes(state);
+    derived(state);
+    assert_eq!(changes(state), before, "a second derive writes nothing");
+}
+
+/// A move answers once a reader of the library it joins is served the copy
+/// it brought: `More`'s v01b is v01's spare while `Manga`, which reaches
+/// v01 too, holds it; moved into `Kids`, which reaches v01b alone, v01b is
+/// an edition of its own, `en-2`, which Kids reaches and its reader is
+/// served. From the store before the move that reader is served nothing.
+#[tokio::test]
+async fn once_a_move_answers_the_library_it_joins_is_served_the_copy_it_brought() {
+    let (_, fixed, fixture, digests) = shelved(
+        "move-served",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let (v01, v01b) = (
+        digests[&at("Volumes", OSHI)].clone(),
+        digests[&at("More", OSHI_B)].clone(),
+    );
+    let work = holder(&fixed, &v01);
+    assert_eq!(
+        (shown(&fixed, work), spared(&fixed, work)),
+        (vec![v01.clone()], vec![v01b.clone()]),
+        "the fixture: v01 shows and v01b is its spare"
+    );
+    let (kids, kid) = kids_and_its_reader(&fixed);
+    let (more, from) = (directory(&fixed, "More"), manga(&fixed));
+    let (router, state) = served_live(&fixed, &fixture);
+    let reader = signed_in_as(&state, kid);
+    let slug = slug(&state, work);
+    assert_eq!(
+        get(&reader, &format!("/api/works/{slug}")).await.status(),
+        StatusCode::NOT_FOUND,
+        "the fixture: Kids' reader is served no edition of the work"
+    );
+
+    let response = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/library/roots/{more}/move"),
+        &serde_json::json!({ "from": from, "library": kids }),
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (the_editions(&state, work), spared(&state, work)),
+        (
+            vec![showing("en", &[&v01]), showing("en-2", &[&v01b])],
+            vec![]
+        ),
+        "v01b is an edition of its own and no file is a spare"
+    );
+    assert_eq!(
+        reached_by(&state, kids),
+        [("en-2".to_owned(), v01b.clone())],
+        "Kids reaches v01b's member"
+    );
+    assert_eq!(
+        the_readers_document(&reader, &slug).await,
+        [showing("en-2", &[&v01b])],
+        "Kids' reader is served en-2"
+    );
+    a_second_derive_writes_nothing(&state);
+}
+
+/// Remove from this library answers once a reader of the library it leaves
+/// is served the copy that library still reaches: `Kids` and `Manga` each
+/// hold `Volumes` and `More`, so v01b is v01's spare; with `Volumes`
+/// removed from Kids, Kids reaches v01b alone, an edition of its own,
+/// `en-2`, which its reader is served in v01's place. From the store before
+/// the unlink that reader is served v01, a file Kids no longer reaches.
+#[tokio::test]
+async fn once_an_unlink_answers_the_library_it_leaves_is_served_the_copy_it_reaches() {
+    let (_, fixed, fixture, digests) = shelved(
+        "unlink-served",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let (v01, v01b) = (
+        digests[&at("Volumes", OSHI)].clone(),
+        digests[&at("More", OSHI_B)].clone(),
+    );
+    let work = holder(&fixed, &v01);
+    let (kids, kid) = kids_and_its_reader(&fixed);
+    (fixed.library.conn())
+        .execute(
+            "INSERT INTO library_root (library_id, root_id) SELECT ?1, id FROM root",
+            [kids],
+        )
+        .expect("Kids holds both directories");
+    derived(&fixed);
+    assert_eq!(
+        (shown(&fixed, work), spared(&fixed, work)),
+        (vec![v01.clone()], vec![v01b.clone()]),
+        "the fixture: v01 shows and v01b is its spare"
+    );
+    let volumes = directory(&fixed, "Volumes");
+    let (router, state) = served_live(&fixed, &fixture);
+    let reader = signed_in_as(&state, kid);
+    let slug = slug(&state, work);
+    assert_eq!(
+        the_readers_document(&reader, &slug).await,
+        [showing("en", &[&v01])],
+        "the fixture: Kids' reader is served v01"
+    );
+
+    let response = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/library/libraries/{kids}/dirs/{volumes}"),
+        &serde_json::Value::Null,
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (the_editions(&state, work), spared(&state, work)),
+        (
+            vec![showing("en", &[&v01]), showing("en-2", &[&v01b])],
+            vec![]
+        ),
+        "v01b is an edition of its own and no file is a spare"
+    );
+    assert_eq!(
+        reached_by(&state, kids),
+        [("en-2".to_owned(), v01b.clone())],
+        "Kids reaches v01b's member"
+    );
+    assert_eq!(
+        the_readers_document(&reader, &slug).await,
+        [showing("en-2", &[&v01b])],
+        "Kids' reader is served en-2"
+    );
+    a_second_derive_writes_nothing(&state);
+}
+
+/// Adding a directory another library holds answers once a reader of the
+/// library it joins is served the copy it brought: `Manga` holds `Volumes`
+/// and `More`, so v01b is v01's spare; with More linked into `Kids`, which
+/// reaches v01b alone, v01b is an edition of its own, `en-2`, which Kids
+/// reaches and its reader is served. From the store before the link that
+/// reader is served nothing.
+#[tokio::test]
+async fn once_a_link_answers_the_library_it_joins_is_served_the_copy_it_brought() {
+    let (_, fixed, fixture, digests) = shelved(
+        "link-served",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let (v01, v01b) = (
+        digests[&at("Volumes", OSHI)].clone(),
+        digests[&at("More", OSHI_B)].clone(),
+    );
+    let work = holder(&fixed, &v01);
+    assert_eq!(
+        (shown(&fixed, work), spared(&fixed, work)),
+        (vec![v01.clone()], vec![v01b.clone()]),
+        "the fixture: v01 shows and v01b is its spare"
+    );
+    let (kids, kid) = kids_and_its_reader(&fixed);
+    let more = directory(&fixed, "More");
+    let more_path: String = (fixed.library.conn())
+        .query_row("SELECT path FROM root WHERE id = ?1", [more], |r| r.get(0))
+        .expect("More's path");
+    let (router, state) = served_live(&fixed, &fixture);
+    let reader = signed_in_as(&state, kid);
+    let slug = slug(&state, work);
+    assert_eq!(
+        get(&reader, &format!("/api/works/{slug}")).await.status(),
+        StatusCode::NOT_FOUND,
+        "the fixture: Kids' reader is served no edition of the work"
+    );
+
+    let response = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/library/libraries/{kids}/dirs"),
+        &serde_json::json!({ "path": more_path }),
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (the_editions(&state, work), spared(&state, work)),
+        (
+            vec![showing("en", &[&v01]), showing("en-2", &[&v01b])],
+            vec![]
+        ),
+        "v01b is an edition of its own and no file is a spare"
+    );
+    assert_eq!(
+        reached_by(&state, kids),
+        [("en-2".to_owned(), v01b.clone())],
+        "Kids reaches v01b's member"
+    );
+    assert_eq!(
+        the_readers_document(&reader, &slug).await,
+        [showing("en-2", &[&v01b])],
+        "Kids' reader is served en-2"
+    );
+    a_second_derive_writes_nothing(&state);
+}
+
+/// Making a library with a directory another library holds answers once a
+/// reader of the new library is served the copy that directory brought, as
+/// an add of the same directory does: `Manga` holds `Volumes` and `More`, so
+/// v01b is v01's spare; `Kids`, made with More alone, reaches v01b alone, so
+/// v01b is an edition of its own, `en-2`, which Kids reaches and its reader is
+/// served. From the store before the creation that reader would be served
+/// nothing (a 404).
+#[tokio::test]
+async fn once_a_library_made_with_a_held_directory_answers_its_reader_is_served_that_copy() {
+    let (_, fixed, fixture, digests) = shelved(
+        "create-link-served",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let (v01, v01b) = (
+        digests[&at("Volumes", OSHI)].clone(),
+        digests[&at("More", OSHI_B)].clone(),
+    );
+    let work = holder(&fixed, &v01);
+    assert_eq!(
+        (shown(&fixed, work), spared(&fixed, work)),
+        (vec![v01.clone()], vec![v01b.clone()]),
+        "the fixture: v01 shows and v01b is its spare"
+    );
+    let kid = taiyaku_library::account::add(&fixed.library.conn(), "kid", "pw", "user")
+        .expect("adds kid");
+    let more_path = path_of(&fixed, "More");
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+
+    let response = send_json(
+        &router,
+        Method::POST,
+        "/api/library/libraries",
+        &serde_json::json!({ "name": "Kids", "dirs": [more_path] }),
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let kids = library_called(&state, "Kids").expect("Kids is made");
+    taiyaku_library::account::grant_library(&state.library.conn(), kid, kids).expect("grants Kids");
+    let reader = signed_in_as(&state, kid);
+    assert_eq!(
+        (the_editions(&state, work), spared(&state, work)),
+        (
+            vec![showing("en", &[&v01]), showing("en-2", &[&v01b])],
+            vec![]
+        ),
+        "v01b is an edition of its own and no file is a spare"
+    );
+    assert_eq!(
+        reached_by(&state, kids),
+        [("en-2".to_owned(), v01b.clone())],
+        "Kids reaches v01b's member"
+    );
+    assert_eq!(
+        the_readers_document(&reader, &slug).await,
+        [showing("en-2", &[&v01b])],
+        "Kids' reader is served en-2"
+    );
+    a_second_derive_writes_nothing(&state);
+}
+
+/// Making a library with a directory another library holds derives the whole
+/// store, so it tries the job lock once and refuses while a scan or another
+/// library job holds it, as an add of the same directory does: no library is
+/// made and nothing is written. With the lock free, the same request makes it.
+#[tokio::test]
+async fn making_a_library_with_a_held_directory_answers_409_while_the_job_lock_is_held() {
+    let (router, state, _fixture, digests) = shelved(
+        "create-link-busy",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let work = holder(&state, &digests[&at("Volumes", OSHI)]);
+    let asked = serde_json::json!({ "name": "Kids", "dirs": [path_of(&state, "More")] });
+    let stored = || {
+        (
+            the_links(&state),
+            the_editions(&state, work),
+            spared(&state, work),
+        )
+    };
+    let before = stored();
+    let held = test_support::holding_the_job(&state);
+
+    let response = send_json(&router, Method::POST, "/api/library/libraries", &asked).await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    let refused: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    assert_eq!(
+        (status, refused["error"].as_str()),
+        (
+            StatusCode::CONFLICT,
+            Some("a scan or another library job is running; make the library once it has finished")
+        ),
+        "{body}"
+    );
+    assert_eq!(library_called(&state, "Kids"), None, "no library is made");
+    assert_eq!(stored(), before, "no link is made and nothing is derived");
+
+    drop(held);
+    let response = send_json(&router, Method::POST, "/api/library/libraries", &asked).await;
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(library_called(&state, "Kids").is_some(), "Kids is made");
+}
+
+/// Making a library with new directories alone derives nothing, as before:
+/// each new directory is derived at the end of its scan. So it takes no job
+/// lock and is made while a scan or another library job holds it, with each
+/// directory's watch probe in its answer. Made with a new directory beside a
+/// held one, the new one is still answered with its probe, which runs after
+/// the store has committed.
+#[tokio::test]
+async fn making_a_library_with_new_directories_alone_takes_no_job_lock() {
+    let (router, state, fixture, _) = shelved(
+        "create-new-unchanged",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let new = |name: &str| {
+        let at = fixture.path().join(name);
+        std::fs::create_dir_all(&at).expect("makes the new directory");
+        at.to_string_lossy().into_owned()
+    };
+    let made = |status: StatusCode, body: &str| {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let made: serde_json::Value = serde_json::from_str(body).expect("an answer");
+        (made["added"].as_array().into_iter().flatten())
+            .map(|added| {
+                (
+                    added["watching"].is_boolean(),
+                    added["also_in"].as_array().map_or(0, Vec::len),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let held = test_support::holding_the_job(&state);
+
+    let response = send_json(
+        &router,
+        Method::POST,
+        "/api/library/libraries",
+        &serde_json::json!({ "name": "Fresh", "dirs": [new("Fresh")] }),
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(
+        made(status, &body),
+        [(true, 0)],
+        "made while the lock is held, its new directory probed"
+    );
+    drop(held);
+    let response = send_json(
+        &router,
+        Method::POST,
+        "/api/library/libraries",
+        &serde_json::json!({ "name": "Mixed", "dirs": [new("Mixed"), path_of(&state, "More")] }),
+    )
+    .await;
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(
+        made(status, &body),
+        [(true, 0), (false, 1)],
+        "beside a link, the new directory probed and the held one linked"
+    );
+}
+
+/// The path of [`shelved`]'s directory `name`, as a request names it.
+fn path_of(state: &crate::ServeState, name: &str) -> String {
+    let id = directory(state, name);
+    (state.library.conn())
+        .query_row("SELECT path FROM root WHERE id = ?1", [id], |r| r.get(0))
+        .expect("the directory's path")
+}
+
+/// Each library's name with each directory it holds, by id.
+fn the_links(state: &crate::ServeState) -> Vec<(String, i64)> {
+    (state.library.conn())
+        .prepare(
+            "SELECT l.name, lr.root_id FROM library l
+               JOIN library_root lr ON lr.library_id = l.id
+              ORDER BY l.name, lr.root_id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("the links")
+}
+
+/// The id of the library called `name`, if one is.
+fn library_called(state: &crate::ServeState, name: &str) -> Option<i64> {
+    (state.library.conn())
+        .query_row("SELECT id FROM library WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .ok()
+}
+
+/// Removing a library whose every directory another library holds answers
+/// once the copy it alone reached is a spare again: `Manga` holds `Volumes`
+/// and `More` and `Kids` holds More, so v01b is an edition of its own,
+/// `en-2`; with Kids removed, every library reaching v01b reaches v01, so
+/// v01b is v01's spare and en-2 is retired, and the reader is served `en`
+/// alone. From the store before the removal the reader is served en-2 too.
+#[tokio::test]
+async fn once_a_removal_that_only_unlinks_answers_the_copy_it_reached_is_a_spare() {
+    let (_, fixed, fixture, digests) = shelved(
+        "library-unlinked-served",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let (v01, v01b) = (
+        digests[&at("Volumes", OSHI)].clone(),
+        digests[&at("More", OSHI_B)].clone(),
+    );
+    let work = holder(&fixed, &v01);
+    let (kids, _) = kids_and_its_reader(&fixed);
+    let more = directory(&fixed, "More");
+    (fixed.library.conn())
+        .execute(
+            "INSERT INTO library_root (library_id, root_id) VALUES (?1, ?2)",
+            [kids, more],
+        )
+        .expect("Kids holds More");
+    derived(&fixed);
+    assert_eq!(
+        (the_editions(&fixed, work), spared(&fixed, work)),
+        (
+            vec![showing("en", &[&v01]), showing("en-2", &[&v01b])],
+            vec![]
+        ),
+        "the fixture: v01b is an edition of its own"
+    );
+    let (router, state) = served_live(&fixed, &fixture);
+    let slug = slug(&state, work);
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01]), showing("en-2", &[&v01b])],
+        "the fixture: the reader is served en and en-2"
+    );
+
+    let response = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/library/libraries/{kids}"),
+        &serde_json::Value::Null,
+    )
+    .await;
+
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (the_editions(&state, work), spared(&state, work)),
+        (vec![showing("en", &[&v01])], vec![v01b.clone()]),
+        "v01b is v01's spare and en-2 is retired"
+    );
+    assert_eq!(
+        the_readers_document(&router, &slug).await,
+        [showing("en", &[&v01])],
+        "the reader is served en alone"
+    );
+    a_second_derive_writes_nothing(&state);
+}
+
+/// The dry run of a removal that only unlinks rehearses its derive: `Manga`
+/// holds `Volumes` and `More` and `Kids` holds More, so v01b is an edition of
+/// its own, `en-2`, where Kids' reader has a place. Removing Kids makes v01b
+/// v01's spare and retires en-2, which takes that place's page. The dry run
+/// answers, field by field, what the removal then answers, and leaves both
+/// editions standing.
+#[tokio::test]
+async fn a_removal_that_only_unlinks_answers_what_its_dry_run_said() {
+    let (_, fixed, fixture, digests) = shelved(
+        "library-unlinked-dry-run",
+        &[("Volumes", VOLUMES, &[OSHI]), ("More", VOLUMES, &[OSHI_B])],
+    );
+    let (v01, v01b) = (
+        digests[&at("Volumes", OSHI)].clone(),
+        digests[&at("More", OSHI_B)].clone(),
+    );
+    let work = holder(&fixed, &v01);
+    let (kids, kid) = kids_and_its_reader(&fixed);
+    let more = directory(&fixed, "More");
+    (fixed.library.conn())
+        .execute(
+            "INSERT INTO library_root (library_id, root_id) VALUES (?1, ?2)",
+            [kids, more],
+        )
+        .expect("Kids holds More");
+    derived(&fixed);
+    (fixed.library.conn())
+        .execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, at_sha256, at_nth, at_page)
+             VALUES (?1, ?2, 'en-2', 2, ?3, 0, 1)",
+            rusqlite::params![kid, work, v01b],
+        )
+        .expect("a place on en-2");
+    let standing = (the_editions(&fixed, work), spared(&fixed, work));
+    assert_eq!(
+        standing,
+        (
+            vec![showing("en", &[&v01]), showing("en-2", &[&v01b])],
+            vec![]
+        ),
+        "the fixture: v01b is an edition of its own"
+    );
+    let (router, state) = served_live(&fixed, &fixture);
+    let removing = |dry: bool| {
+        let router = router.clone();
+        async move {
+            let query = if dry { "?dry_run=true" } else { "" };
+            let path = format!("/api/library/libraries/{kids}{query}");
+            let response =
+                send_json(&router, Method::DELETE, &path, &serde_json::Value::Null).await;
+            let status = response.status();
+            let body = test_support::body_string(response).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<serde_json::Value>(&body).expect("a JSON answer")
+        }
+    };
+
+    let dry = removing(true).await;
+    assert_eq!(
+        (the_editions(&state, work), spared(&state, work)),
+        standing,
+        "the dry run leaves both editions standing"
+    );
+    let removed = removing(false).await;
+
+    let fields = |part: &str| {
+        let named = |answer: &serde_json::Value| {
+            (answer[part].as_object().cloned())
+                .unwrap_or_else(|| panic!("{part} in {answer}"))
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let (dry, removed) = (named(&dry), named(&removed));
+        let mut names: Vec<&String> = dry.keys().chain(removed.keys()).collect();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter(|name| dry.get(*name) != removed.get(*name))
+            .map(|name| {
+                (
+                    name.clone(),
+                    dry.get(name).cloned(),
+                    removed.get(name).cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (fields("removed"), fields("derive")),
+        (vec![], vec![]),
+        "each field the dry run answers, against the removal's"
+    );
+    assert_eq!(
+        [
+            &dry["derive"]["retired_editions"],
+            &dry["derive"]["spares"],
+            &dry["removed"]["positions_page_gone"]
+        ],
+        [
+            &serde_json::json!(1),
+            &serde_json::json!(1),
+            &serde_json::json!(1)
+        ],
+        "the dry run: en-2 retired, v01b a spare, and the place's page gone"
+    );
+    assert_eq!(
+        (the_editions(&state, work), spared(&state, work)),
+        (vec![showing("en", &[&v01])], vec![v01b.clone()]),
+        "the removal: v01b is v01's spare and en-2 is retired"
+    );
+    a_second_derive_writes_nothing(&state);
+}
+
+/// A Split answers once a reader is served the file it sent back: the
+/// mover's work, which waited with no edition, shows its file, and its
+/// reader's place, anchored at that file's page 2, opens slot 1. Undo answers
+/// once the file, a spare again, is served from no edition of that work: its
+/// document is the one from before the Split, and the place waits again.
+#[tokio::test]
+async fn once_a_split_or_its_undo_answers_the_reader_is_served_what_it_left() {
+    let s = spelled("split-served");
+    a_place_on_page_2(&s.state, s.mover, "ja", &s.moved);
+    let live = test_support::Fixture::new("split-served-live");
+    let (router, state) = served_live(&s.state, &live);
+    let before = the_readers_document(&router, &s.mover_slug).await;
+    let waiting = the_readers_places(&router, &s.mover_slug).await;
+    assert_eq!(
+        (before.clone(), waiting.clone()),
+        (vec![], vec![("ja".to_owned(), 2, page_of(&s.moved, 1))]),
+        "the fixture: the mover's work shows no edition, its place waiting at its stored slot"
+    );
+
+    let (status, body) = split(&router, &state, s.pair, s.host, "ja").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        the_readers_document(&router, &s.mover_slug).await,
+        [showing("ja", &[&s.moved])],
+        "the mover's work shows its file"
+    );
+    assert_eq!(
+        the_readers_places(&router, &s.mover_slug).await,
+        [("ja".to_owned(), 1, page_of(&s.moved, 1))],
+        "the place opens the file's page 2"
+    );
+
+    let (status, body) = undo(&router, s.pair).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        the_readers_document(&router, &s.mover_slug).await,
+        before,
+        "the mover's work shows no edition again, the spare served from none"
+    );
+    assert_eq!(
+        the_readers_places(&router, &s.mover_slug).await,
+        waiting,
+        "the place waits again at its stored slot"
+    );
+}
+
+/// Deleting the pick answers with the derive that shows the copy the order
+/// picks, v01 by its name, and no pick is left.
+#[tokio::test]
+async fn using_the_automatic_pick_derives_at_once() {
+    let (router, state, _fixture, (v01, v01b, _)) = two_copies("unpick-at-once");
+    let work = holder(&state, &v01);
+    taiyaku_library::copies::put_pick(&state.library.conn(), &v01b, ADMIN, &[])
+        .expect("a pick of v01b");
+    derived(&state);
+    assert_eq!(
+        shown(&state, work),
+        [v01b.as_str()],
+        "the fixture: the pick shows v01b"
+    );
+
+    let (status, body) = use_the_automatic_pick(&router, &v01b).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        json_of(&body)["derive"]["spares"],
+        1,
+        "the derive's report: {body}"
+    );
+    assert_eq!(
+        (shown(&state, work), spared(&state, work)),
+        (vec![v01], vec![v01b]),
+        "v01 shows again and v01b is its spare"
+    );
+    assert_eq!(picks_stored(&state), [], "no pick");
+}
+
+/// Each request names a copy the store does not hold where it says, and is a
+/// 404 that picks nothing: an edition the work does not hold (`ja`); a work
+/// the store does not hold; v02, a file of another work; v01b named under
+/// v02's work, a spare of v01's edition and no copy of v02's; and the
+/// undoing of a pick no row names.
+#[tokio::test]
+async fn a_pick_naming_what_the_store_does_not_hold_is_a_404_and_picks_nothing() {
+    let (router, state, _fixture, (v01, v01b, v02)) = two_copies("pick-absent");
+    let (work, other) = (holder(&state, &v01), holder(&state, &v02));
+    let (here, there) = (slug(&state, work), slug(&state, other));
+
+    for (digest, at, key, what) in [
+        (
+            &v01b,
+            here.as_str(),
+            "ja",
+            "an edition the work does not hold",
+        ),
+        (
+            &v01b,
+            "no-such-work",
+            "en",
+            "a work the store does not hold",
+        ),
+        (&v02, here.as_str(), "en", "another work's file"),
+        (&v01b, there.as_str(), "en", "another work's spare"),
+    ] {
+        let (status, body) = show_copy(&router, digest, at, key).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{what}: {body}");
+    }
+    let (status, body) = use_the_automatic_pick(&router, &v01b).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no pick names v01b: {body}");
+
+    assert_eq!(picks_stored(&state), [], "nothing picked");
+    assert_eq!(shown(&state, work), [v01], "v01 still shows");
+}
+
+/// A pick and its undoing derive, so each refuses while the job lock is
+/// held, in the lock's words, and changes nothing until it is free.
+#[tokio::test]
+async fn pick_answers_409_while_the_job_lock_is_held() {
+    let (router, state, _fixture, (v01, v01b, _)) = two_copies("pick-busy");
+    let work = holder(&state, &v01);
+    taiyaku_library::copies::put_pick(&state.library.conn(), &v01, None, &[])
+        .expect("a pick of v01 to undo");
+    derived(&state);
+    let held = test_support::holding_the_job(&state);
+
+    let refused = [
+        show_copy(&router, &v01b, &slug(&state, work), "en").await,
+        use_the_automatic_pick(&router, &v01).await,
+    ];
+
+    assert_eq!(
+        refused,
+        [
+            (
+                StatusCode::CONFLICT,
+                "a scan or another library job is running; show this copy again once it has \
+                 finished"
+                    .to_owned()
+            ),
+            (
+                StatusCode::CONFLICT,
+                "a scan or another library job is running; use the automatic pick again once \
+                 it has finished"
+                    .to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        picks_stored(&state),
+        [(v01.clone(), None)],
+        "the pick stands"
+    );
+    assert_eq!(shown(&state, work), [v01], "v01 still shows");
+
+    drop(held);
+    let (status, body) = show_copy(&router, &v01b, &slug(&state, work), "en").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The derive lease covers a derive another process runs (O51): a pick and
+/// its undoing refuse while it is held, as beside the job lock.
+#[tokio::test]
+async fn pick_answers_409_while_another_derive_holds_the_lease() {
+    let (router, state, _fixture, (v01, v01b, _)) = two_copies("pick-leased");
+    let work = holder(&state, &v01);
+    taiyaku_library::copies::put_pick(&state.library.conn(), &v01, None, &[])
+        .expect("a pick of v01 to undo");
+    derived(&state);
+    let held = test_support::holding_the_lease(&state.library);
+
+    let refused = [
+        show_copy(&router, &v01b, &slug(&state, work), "en").await.0,
+        use_the_automatic_pick(&router, &v01).await.0,
+    ];
+
+    assert_eq!(refused, [StatusCode::CONFLICT, StatusCode::CONFLICT]);
+    assert_eq!(
+        picks_stored(&state),
+        [(v01.clone(), None)],
+        "the pick stands"
+    );
+    assert_eq!(shown(&state, work), [v01], "v01 still shows");
+
+    drop(held);
+    let (status, body) = show_copy(&router, &v01b, &slug(&state, work), "en").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A pick whose derive fails is a 500 in a store fault's words, not the 409
+/// a held job lock gets, and picks nothing: the pick and its derive are one
+/// transaction.
+#[tokio::test]
+async fn a_pick_whose_derive_fails_is_a_500_and_picks_nothing() {
+    let (router, state, _fixture, (v01, v01b, _)) = two_copies("pick-derive-fault");
+    let work = holder(&state, &v01);
+    test_support::a_derive_fault(&state);
+
+    let (status, body) = show_copy(&router, &v01b, &slug(&state, work), "en").await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    the_store_failed("a pick whose derive fails", &body);
+    assert_eq!(picks_stored(&state), [], "nothing picked");
+    assert_eq!(shown(&state, work), [v01], "v01 still shows");
+}
+
+// --- Split and Undo of a copy found by content --------------------------------
+
+/// v05 under the spelling the host's series has.
+const SPACED: &str = "Kaguya-sama Zunousen/Kaguya-sama Zunousen v05.cbz";
+/// The same volume under the spelling the mover's series has.
+const UNDERSCORED: &str = "Kaguya-sama_Zunousen/Kaguya-sama_Zunousen v05.cbz";
+
+/// The two spellings, each read once by its own work, then paired at 0.97 and
+/// derived, so the mover's copy is a spare by content of the host's, and the
+/// mover's work waits with a reader's place at slot 2 and a note there.
+struct Spelled {
+    router: axum::Router,
+    state: std::sync::Arc<crate::ServeState>,
+    _fixture: test_support::Fixture,
+    moved: String,
+    pair: i64,
+    host: i64,
+    mover: i64,
+    mover_slug: String,
+}
+
+/// A work's readers' rows: each place's edition and slot, and each note's id.
+type Rows = (Vec<(String, u32)>, Vec<String>);
+
+fn rows_on(state: &crate::ServeState, work: i64) -> Rows {
+    let conn = state.library.conn();
+    let places = conn
+        .prepare("SELECT edition, slot FROM progress WHERE work_id = ?1 ORDER BY edition")
+        .and_then(|mut stmt| {
+            stmt.query_map([work], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads the places");
+    let notes = conn
+        .prepare("SELECT id FROM note WHERE work_id = ?1 ORDER BY id")
+        .and_then(|mut stmt| stmt.query_map([work], |r| r.get(0))?.collect())
+        .expect("reads the notes");
+    (places, notes)
+}
+
+/// The mover's rows as [`spelled`] leaves them.
+fn the_movers_rows() -> Rows {
+    (vec![("ja".to_owned(), 2)], vec!["on-b".to_owned()])
+}
+
+/// Each spare holding `digest`: its work, how it was found and its pair.
+fn spare_holders(state: &crate::ServeState, digest: &str) -> Vec<(i64, String, Option<i64>)> {
+    let conn = state.library.conn();
+    conn.prepare(
+        "SELECT e.work_id, s.how, s.pair_id FROM spare s JOIN edition e ON e.id = s.edition_id
+          WHERE s.sha256 = ?1 ORDER BY e.work_id",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([digest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    })
+    .expect("the spares holding the file")
+}
+
+/// The keys of a work's editions, or `None` where no such work stands.
+fn edition_keys(state: &crate::ServeState, work: i64) -> Option<Vec<String>> {
+    let conn = state.library.conn();
+    let stands: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM work WHERE id = ?1)",
+            [work],
+            |r| r.get(0),
+        )
+        .expect("reads the work");
+    stands.then(|| {
+        conn.prepare("SELECT key FROM edition WHERE work_id = ?1 ORDER BY key")
+            .and_then(|mut stmt| stmt.query_map([work], |r| r.get(0))?.collect())
+            .expect("reads the editions")
+    })
+}
+
+fn spelled(label: &str) -> Spelled {
+    use taiyaku_library::{Note, Notes, Progress, state as rows};
+
+    let (router, state, fixture, digests) =
+        shelved(label, &[("A", RAW, &[SPACED]), ("B", RAW, &[UNDERSCORED])]);
+    let (hosted, moved) = (
+        digests[&at("A", SPACED)].clone(),
+        digests[&at("B", UNDERSCORED)].clone(),
+    );
+    let (host, mover) = (holder(&state, &hosted), holder(&state, &moved));
+    assert_ne!(host, mover, "the fixture: each spelling its own work");
+    let mover_slug = slug(&state, mover);
+    {
+        let conn = state.library.conn();
+        rows::put_progress(
+            &conn,
+            mover,
+            1,
+            &Progress {
+                edition: "ja".into(),
+                slot: 2,
+            },
+        )
+        .expect("a place on the mover's work");
+        rows::put_notes(
+            &conn,
+            mover,
+            1,
+            &Notes {
+                taiyaku_notes: taiyaku_library::NOTES_VERSION,
+                work: mover_slug.clone(),
+                notes: vec![Note {
+                    text: None,
+                    id: "on-b".into(),
+                    edition: "ja".into(),
+                    slot: 2,
+                    region: None,
+                    color: None,
+                    body: "a note on the mover's page".into(),
+                    created: "2026-11-23T00:00:00Z".into(),
+                    updated: "2026-11-23T00:00:00Z".into(),
+                    stale: false,
+                    at: None,
+                }],
+            },
+        )
+        .expect("a note on the mover's work");
+    }
+    let id = pair(&state, &hosted, &moved, 0.97);
+    derived(&state);
+    assert_eq!(
+        (
+            spare_holders(&state, &moved),
+            edition_keys(&state, mover),
+            rows_on(&state, mover)
+        ),
+        (
+            vec![(host, "content".to_owned(), Some(id))],
+            Some(vec![]),
+            the_movers_rows()
+        ),
+        "the fixture: a spare by content of the host's, its work waiting with its rows"
+    );
+    Spelled {
+        router,
+        state,
+        _fixture: fixture,
+        moved,
+        pair: id,
+        host,
+        mover,
+        mover_slug,
+    }
+}
+
+/// Split names the host's edition and the pair, which names a spare there and
+/// none of its members: 200, the pair split, and the spare's file back on the
+/// work its own spelling had, a spare nowhere.
+#[tokio::test]
+async fn split_of_a_spare_found_by_content() {
+    let s = spelled("split-content-spare");
+
+    let (status, body) = split(&s.router, &s.state, s.pair, s.host, "ja").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        json_of(&body)["split"],
+        serde_json::json!([s.pair]),
+        "{body}"
+    );
+    assert_eq!(pair_states(&s.state), [split_by_the_admin(s.pair)]);
+    assert_eq!(holder(&s.state, &s.moved), s.mover, "back on its own work");
+    assert_eq!(spare_holders(&s.state, &s.moved), [], "a spare nowhere");
+}
+
+/// The file a Split sends back returns to the work it left, the same id and
+/// slug, with its reader's place and note, and none of them on the host's.
+#[tokio::test]
+async fn split_brings_the_file_and_its_rows_back() {
+    let s = spelled("split-rows-back");
+
+    let (status, body) = split(&s.router, &s.state, s.pair, s.host, "ja").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (holder(&s.state, &s.moved), slug(&s.state, s.mover)),
+        (s.mover, s.mover_slug.clone()),
+        "the same work and slug"
+    );
+    assert_eq!(edition_keys(&s.state, s.mover), Some(vec!["ja".to_owned()]));
+    assert_eq!(rows_on(&s.state, s.mover), the_movers_rows());
+    assert_eq!(
+        rows_on(&s.state, s.host),
+        (vec![], vec![]),
+        "none on the host's"
+    );
+}
+
+/// Undo of that Split moves the file into the host's set again at once, a
+/// spare by content, and its work waits again with its rows.
+#[tokio::test]
+async fn undo_moves_it_again() {
+    let s = spelled("undo-content-spare");
+    let (status, body) = split(&s.router, &s.state, s.pair, s.host, "ja").await;
+    assert_eq!(status, StatusCode::OK, "the fixture: split: {body}");
+
+    let (status, body) = undo(&s.router, s.pair).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(pair_states(&s.state), [scored(s.pair)]);
+    assert_eq!(
+        spare_holders(&s.state, &s.moved),
+        [(s.host, "content".to_owned(), Some(s.pair))]
+    );
+    assert_eq!(
+        edition_keys(&s.state, s.mover),
+        Some(vec![]),
+        "its work waits"
+    );
+    assert_eq!(
+        rows_on(&s.state, s.mover),
+        the_movers_rows(),
+        "with its rows"
+    );
+}
+
+/// A cbz at `path` of one PNG page per height in `heights`, its pixels moved
+/// by `seed` so two files of one height list are two copies.
+fn tall_pages(path: &std::path::Path, heights: &[u32], seed: u32) {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates the cbz"));
+    for (at, &height) in (0u32..).zip(heights) {
+        zip.start_file(
+            format!("{at:03}.png"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .expect("starts a page");
+        zip.write_all(&taiyaku_read::test_support::print_page(
+            4,
+            height,
+            [0; 4],
+            seed + at,
+        ))
+        .expect("writes a page");
+    }
+    zip.finish().expect("finishes the cbz");
+}
+
+/// v05b of the mover's spelling, beside its paired v05.
+const UNDERSCORED_B: &str = "Kaguya-sama_Zunousen/Kaguya-sama_Zunousen v05b.cbz";
+
+/// The set shows a copy the mover held beside its paired file: `B`'s v05b
+/// (4 pages at 1610) is within 3% of `A`'s copy (3 at 1650) and longer, and
+/// the paired v05 (5 at 1580) is not, so v05b shows, its edition joined by
+/// the pair, which names v05 and not v05b. Split on that edition answers 200
+/// and sends v05, with v05b, back to the mover's work; taking the edition's
+/// member, which the pair does not name, would split nothing and answer 404.
+#[tokio::test]
+async fn split_of_a_set_showing_the_movers_other_copy() {
+    let heights = |file: &str| -> Option<&'static [u32]> {
+        match file {
+            SPACED => Some(&[1650; 3][..]),
+            UNDERSCORED => Some(&[1580; 5][..]),
+            UNDERSCORED_B => Some(&[1610; 4][..]),
+            _ => None,
+        }
+    };
+    let (router, state, _fixture, digests) = shelved_with(
+        "split-other-copy",
+        &[
+            ("A", RAW, &[SPACED]),
+            ("B", RAW, &[UNDERSCORED, UNDERSCORED_B]),
+        ],
+        heights,
+    );
+    let (hosted, paired_copy, other) = (
+        digests[&at("A", SPACED)].clone(),
+        digests[&at("B", UNDERSCORED)].clone(),
+        digests[&at("B", UNDERSCORED_B)].clone(),
+    );
+    let (host, mover) = (holder(&state, &hosted), holder(&state, &paired_copy));
+    let id = pair(&state, &hosted, &paired_copy, 0.97);
+    derived(&state);
+    assert_eq!(
+        (
+            holder(&state, &other),
+            joined_editions(&state, host),
+            spare_holders(&state, &paired_copy),
+            spare_holders(&state, &hosted)
+        ),
+        (
+            host,
+            vec![keyed("ja", Some(id))],
+            vec![(host, "content".to_owned(), Some(id))],
+            vec![(host, "name".to_owned(), None)]
+        ),
+        "the fixture: v05b shown on the host's work, joined by the pair naming v05"
+    );
+
+    let (status, body) = split(&router, &state, id, host, "ja").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json_of(&body)["split"], serde_json::json!([id]), "{body}");
+    assert_eq!(
+        (
+            holder(&state, &hosted),
+            holder(&state, &paired_copy),
+            spare_holders(&state, &other)
+        ),
+        (host, mover, vec![(mover, "name".to_owned(), None)]),
+        "each spelling back on its own work"
+    );
+}
+
+// --- A content link belongs to its copy set ----------------------------------
+
+/// The raw's second copy of volume 1, beside [`OSHINOKO`].
+const OSHINOKO_B: &str = "Oshinoko/v01/Oshinoko v01b.cbz";
+
+/// English volume 1 and the raw's two copies of it, three pages each, so
+/// `v01` shows by its name; with `each_copy_an_edition`, the library shows
+/// each copy as an edition, `v01` keyed `ja` and `v01b` `ja-2`. The raw copy
+/// at `paired` is paired with the English volume at 0.95 and derived, so the
+/// raw's set joins the English work.
+struct RawSet {
+    router: axum::Router,
+    state: std::sync::Arc<crate::ServeState>,
+    _fixture: test_support::Fixture,
+    en: String,
+    v01: String,
+    v01b: String,
+    pair: i64,
+    english: i64,
+}
+
+fn raw_set(label: &str, each_copy_an_edition: bool, paired: &str) -> RawSet {
+    let (router, state, fixture, digests) = shelved(
+        label,
+        &[
+            ("Volumes", VOLUMES, &[OSHI]),
+            ("Raw", RAW, &[OSHINOKO, OSHINOKO_B]),
+        ],
+    );
+    if each_copy_an_edition {
+        let conn = state.library.conn();
+        let library: i64 = conn
+            .query_row("SELECT id FROM library WHERE name = 'Manga'", [], |r| {
+                r.get(0)
+            })
+            .expect("the library");
+        taiyaku_library::libraries::set_each_copy_an_edition(&conn, library, true)
+            .expect("turns the switch on");
+    }
+    let en = digests[&at("Volumes", OSHI)].clone();
+    let id = pair(&state, &en, &digests[&at("Raw", paired)], 0.95);
+    derived(&state);
+    let english = holder(&state, &en);
+    RawSet {
+        router,
+        state,
+        _fixture: fixture,
+        en,
+        v01: digests[&at("Raw", OSHINOKO)].clone(),
+        v01b: digests[&at("Raw", OSHINOKO_B)].clone(),
+        pair: id,
+        english,
+    }
+}
+
+/// Edition `key`'s copies on the work API's panel of work `work`: each
+/// file's digest, whether it is shown, how it was found and the id of the
+/// pair it shows, in the panel's order.
+async fn copies_listed(
+    set: &RawSet,
+    work: i64,
+    key: &str,
+) -> Vec<(String, bool, String, Option<i64>)> {
+    let panel = get_json(
+        &set.router,
+        &format!("/api/library/works/{}", slug(&set.state, work)),
+    )
+    .await;
+    let edition = panel["editions"]
+        .as_array()
+        .and_then(|editions| editions.iter().find(|edition| edition["key"] == key))
+        .unwrap_or_else(|| panic!("edition {key} on the panel: {panel}"));
+    edition["copies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("edition {key} lists its copies: {edition}"))
+        .iter()
+        .map(|copy| {
+            (
+                copy["sha256"].as_str().expect("a digest").to_owned(),
+                copy["shown"].as_bool().expect("shown or not"),
+                copy["how"].as_str().expect("how it was found").to_owned(),
+                copy["pair"]["id"].as_i64(),
+            )
+        })
+        .collect()
+}
+
+/// Why each edition of work `work` shows its copy, by key.
+fn shown_by(state: &crate::ServeState, work: i64) -> Vec<(String, Option<String>)> {
+    let conn = state.library.conn();
+    conn.prepare("SELECT key, shown_by FROM edition WHERE work_id = ?1 ORDER BY key")
+        .and_then(|mut stmt| {
+            stmt.query_map([work], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("the work's reasons")
+}
+
+/// The raw's set joined English volume 1 through `v01`, and the admin
+/// shows `v01b`, which no pair names: the set stays on the English work,
+/// whose panel lists `v01b` shown and `v01` a spare by content holding the
+/// pair, the row a Split is offered on. Split on the raw's edition answers
+/// 200 and sends the whole set to a work of its own in the raw's series,
+/// `v01b` shown there by the pick and `v01` its spare by name; the English
+/// work keeps its own edition alone.
+#[tokio::test]
+async fn split_of_a_set_showing_a_copy_its_pair_does_not_name() {
+    let set = raw_set("split-shown-unpaired", false, OSHINOKO);
+    let english_slug = slug(&set.state, set.english);
+    let (status, body) = show_copy(&set.router, &set.v01b, &english_slug, "ja").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            shown(&set.state, set.english),
+            joined_editions(&set.state, set.english),
+            copies_listed(&set, set.english, "ja").await
+        ),
+        (
+            vec![set.en.clone(), set.v01b.clone()],
+            vec![keyed("en", None), keyed("ja", Some(set.pair))],
+            vec![
+                (set.v01b.clone(), true, "content".to_owned(), None),
+                (set.v01.clone(), false, "content".to_owned(), Some(set.pair)),
+            ]
+        ),
+        "the fixture: v01b shown on the English work, v01 its spare holding the pair"
+    );
+
+    let (status, body) = split(&set.router, &set.state, set.pair, set.english, "ja").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        json_of(&body)["split"],
+        serde_json::json!([set.pair]),
+        "{body}"
+    );
+    let own = holder(&set.state, &set.v01b);
+    assert_eq!(
+        (
+            placed(&set.state, own),
+            shown(&set.state, own),
+            spare_holders(&set.state, &set.v01),
+            shown_by(&set.state, own)
+        ),
+        (
+            ("Oshinoko".to_owned(), Some(1.0)),
+            vec![set.v01b.clone()],
+            vec![(own, "name".to_owned(), None)],
+            vec![("ja".to_owned(), Some("pick".to_owned()))]
+        ),
+        "the whole set on the raw's own work, v01b shown by the pick, v01 its spare by name"
+    );
+    assert_eq!(
+        (
+            shown(&set.state, set.english),
+            joined_editions(&set.state, set.english)
+        ),
+        (vec![set.en.clone()], vec![keyed("en", None)]),
+        "the English work keeps its own edition alone"
+    );
+}
+
+/// With the library's copies switch on, the raw's `v01` is edition `ja`
+/// and `v01b` `ja-2`; only `v01b` is paired with English volume 1, and `ja`
+/// joins the English work beside it, brought along by its name. Split on
+/// `ja-2` answers 200 and sends both editions to a work of their own in the
+/// raw's series, `ja` as well as `ja-2`, whose file alone the pair names.
+#[tokio::test]
+async fn split_of_one_copy_edition_sends_every_copy_of_its_set_back() {
+    let set = raw_set("split-copy-editions", true, OSHINOKO_B);
+    assert_eq!(
+        (
+            shown(&set.state, set.english),
+            joined_editions(&set.state, set.english)
+        ),
+        (
+            vec![set.en.clone(), set.v01.clone(), set.v01b.clone()],
+            vec![
+                keyed("en", None),
+                keyed("ja", Some(set.pair)),
+                keyed("ja-2", Some(set.pair))
+            ]
+        ),
+        "the fixture: both copy editions on the English work, ja-2 paired"
+    );
+
+    let (status, body) = split(&set.router, &set.state, set.pair, set.english, "ja-2").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        json_of(&body)["split"],
+        serde_json::json!([set.pair]),
+        "{body}"
+    );
+    let own = holder(&set.state, &set.v01b);
+    assert_eq!(
+        (
+            placed(&set.state, own),
+            shown(&set.state, own),
+            joined_editions(&set.state, own)
+        ),
+        (
+            ("Oshinoko".to_owned(), Some(1.0)),
+            vec![set.v01.clone(), set.v01b.clone()],
+            vec![keyed("ja", None), keyed("ja-2", None)]
+        ),
+        "both copy editions on the raw's own work, ja-2 and ja alike"
+    );
+    assert_eq!(
+        (
+            shown(&set.state, set.english),
+            joined_editions(&set.state, set.english)
+        ),
+        (vec![set.en.clone()], vec![keyed("en", None)]),
+        "the English work keeps its own edition alone"
+    );
+}
+
+/// With the copies switch on, `ja` shows v01 and `ja-2` v01b on the
+/// English work. A pick of v01 naming `ja`, then one of v01b naming
+/// `ja-2`, leave the set one pick, v01b's, which shows it under `ja`: Use
+/// the automatic pick on v01b then hands the set back to the automatic order
+/// rather than to v01's pick.
+#[tokio::test]
+async fn a_pick_of_a_copy_edition_drops_the_picks_of_its_sets_other_editions() {
+    let set = raw_set("pick-copy-editions", true, OSHINOKO_B);
+    let work = slug(&set.state, set.english);
+    let (status, body) = show_copy(&set.router, &set.v01, &work, "ja").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = show_copy(&set.router, &set.v01b, &work, "ja-2").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        picks_stored(&set.state)
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&set.v01b),
+        "the set holds v01b's pick alone"
+    );
+    assert_eq!(
+        shown(&set.state, set.english),
+        [set.en.clone(), set.v01b.clone(), set.v01.clone()],
+        "v01b shows under ja, v01 under ja-2"
+    );
+}
+
+/// The official English v05, in a series of its own.
+const KAGUYA_ENGLISH: &str = "Kaguya English/Kaguya English v05.cbz";
+
+/// v05 spelled two ways, paired at 0.97, so the mover's copy is a spare by
+/// content in the host's set; the official English v05 paired with the
+/// mover's copy at 0.95, so the set joins the English work through that
+/// spare. Each link keeps a place offering its Split: the spare's row the
+/// spellings' pair, the edition the English pair, and a Split of either
+/// answers 200 and sends the set off the English work. Written over by the
+/// English pair, the spellings' pair would sit on no row, and its Split
+/// would answer 404.
+#[tokio::test]
+async fn each_link_of_a_set_joined_through_its_content_spare_keeps_a_split() {
+    for split_english in [false, true] {
+        let (router, state, _fixture, digests) = shelved(
+            "split-content-spare-joined",
+            &[
+                ("A", RAW, &[SPACED]),
+                ("B", RAW, &[UNDERSCORED]),
+                ("E", VOLUMES, &[KAGUYA_ENGLISH]),
+            ],
+        );
+        let (hosted, moved, en) = (
+            digests[&at("A", SPACED)].clone(),
+            digests[&at("B", UNDERSCORED)].clone(),
+            digests[&at("E", KAGUYA_ENGLISH)].clone(),
+        );
+        let spellings = pair(&state, &hosted, &moved, 0.97);
+        derived(&state);
+        let english = pair(&state, &en, &moved, 0.95);
+        derived(&state);
+        let work = holder(&state, &en);
+        let panel = get_json(
+            &router,
+            &format!("/api/library/works/{}", slug(&state, work)),
+        )
+        .await;
+        let raw = panel["editions"]
+            .as_array()
+            .and_then(|editions| editions.iter().find(|edition| edition["key"] == "ja"))
+            .unwrap_or_else(|| panic!("the raw on the English work: {panel}"));
+        let rows: Vec<(String, Option<i64>)> = raw["copies"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the raw lists its copies: {raw}"))
+            .iter()
+            .map(|copy| {
+                (
+                    copy["sha256"].as_str().expect("a digest").to_owned(),
+                    copy["pair"]["id"].as_i64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            (holder(&state, &hosted), raw["matched"]["id"].as_i64(), rows),
+            (
+                work,
+                Some(english),
+                vec![(hosted.clone(), None), (moved.clone(), Some(spellings))]
+            ),
+            "the fixture: the edition marked by the English pair, the spare's row by the spellings'"
+        );
+        let id = if split_english { english } else { spellings };
+
+        let (status, body) = split(&router, &state, id, work, "ja").await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "split english {split_english}: {body}"
+        );
+        assert_eq!(
+            joined_editions(&state, work),
+            [keyed("en", None)],
+            "split english {split_english}: the set left the English work"
+        );
+    }
 }

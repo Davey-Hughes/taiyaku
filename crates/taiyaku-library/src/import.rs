@@ -616,24 +616,38 @@ fn unique_slug(conn: &Connection, title: &str) -> Result<String, String> {
 }
 
 /// Mint `work_id`'s slug from its row (O282): [`slug_base`] over its series'
-/// name, volume and title, through [`first_free`], written and returned.
+/// name, volume, range's end and title, through [`first_free`], written and
+/// returned.
 ///
 /// Read from the row, not from a document: the series and volume a person
 /// set by hand are there, and nowhere else. The row's own slug is not counted
 /// as taken, since it is the one being replaced.
 pub(crate) fn mint_slug(conn: &Connection, work_id: i64) -> Result<String, String> {
-    let (series_id, volume, title): (Option<i64>, Option<f64>, String) = conn
+    mint_slug_with_end(conn, work_id, "volume_end")
+}
+
+/// [`mint_slug`] for migration 23's re-make, which runs before migration 34
+/// adds `work.volume_end`: reading the column there fails the migration, and
+/// no work has a range yet.
+pub(crate) fn mint_slug_before_ranges(conn: &Connection, work_id: i64) -> Result<String, String> {
+    mint_slug_with_end(conn, work_id, "NULL")
+}
+
+/// [`mint_slug`], the range's end read as `end`: a column or `NULL`, always
+/// one of the two literals above, never caller text.
+fn mint_slug_with_end(conn: &Connection, work_id: i64, end: &str) -> Result<String, String> {
+    let (series_id, volume, through, title): (Option<i64>, Option<f64>, Option<f64>, String) = conn
         .query_row(
-            "SELECT series_id, volume, title FROM work WHERE id = ?1",
+            &format!("SELECT series_id, volume, {end}, title FROM work WHERE id = ?1"),
             [work_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|e| format!("reading work {work_id} to mint its slug: {e}"))?;
     let series = match series_id {
         Some(id) => series_name(conn, id)?,
         None => None,
     };
-    let base = slug_base(series.as_deref(), volume, &title);
+    let base = slug_base(series.as_deref(), volume, through, &title);
     let slug = first_free(conn, &base, Some(work_id))?;
     conn.execute(
         "UPDATE work SET slug = ?1 WHERE id = ?2",
@@ -695,12 +709,24 @@ pub(crate) fn archive_stem(name: &str) -> Option<&str> {
 ///
 /// **Otherwise the title rule, [`slugify`].** A series whose name has no
 /// letter or digit would leave the volume alone (`v01`), and a non-finite
-/// volume has no rendering (`vinf`); both, like no series or no volume,
-/// fall back to the title.
-pub(crate) fn slug_base(series: Option<&str>, volume: Option<f64>, title: &str) -> String {
+/// volume or end has no rendering (`vinf`); each, like no series or no
+/// volume, falls back to the title.
+pub(crate) fn slug_base(
+    series: Option<&str>,
+    volume: Option<f64>,
+    through: Option<f64>,
+    title: &str,
+) -> String {
     match (series, volume) {
-        (Some(series), Some(volume)) if volume.is_finite() && !slug_token(series).is_empty() => {
-            slug_token(&format!("{series} v{}", volume_text(volume)))
+        (Some(series), Some(volume))
+            if volume.is_finite()
+                && through.is_none_or(f64::is_finite)
+                && !slug_token(series).is_empty() =>
+        {
+            // A range's end as its first volume is written (`oshinoko-v01-03`),
+            // so it never takes its first volume's slug with a `-2`.
+            let end = through.map_or_else(String::new, |last| format!("-{}", volume_text(last)));
+            slug_token(&format!("{series} v{}{end}", volume_text(volume)))
         }
         _ => slugify(title),
     }
@@ -986,13 +1012,13 @@ fn replace_editions(
                 .map_err(|e| format!("clearing editions of work {work_id}: {e}"))?;
         }
         // **Only the editions this scan actually named.** "The scan never saw
-        // this edition" and "a rule edit removed it" are different facts and
-        // nothing here can tell them apart, so this must not act as though it
-        // can: deleting a hand-aligned edition is unrecoverable, while an
-        // orphaned one is visible and fixable. The cost is that a rule edit
-        // renaming an edition key leaves the old edition standing, which is
-        // why `DeriveReport::kept_editions` counts them — an orphan reported
-        // rather than discovered.
+        // this edition" and "a rule edit removed it" are different facts that
+        // nothing here can tell apart, and a deleted hand-aligned edition is
+        // unrecoverable where an orphan is visible and fixable: a rule edit
+        // renaming a key leaves the old edition standing, counted as
+        // `DeriveReport::kept_editions`. Derive itself retires one holding a
+        // spare whose other files are spares, shown or gone (`derive::retire`),
+        // as standing it would serve a spare's pages.
         Scope::Scan => {
             for key in doc.editions.keys() {
                 conn.execute(
@@ -1128,7 +1154,9 @@ fn replace_editions(
                 }
             }
             // A scan's document says nothing about either list, so what the
-            // library already held is what stands.
+            // library already held is what stands, less the flags derive
+            // dropped off a copy the edition no longer shows
+            // (`derive::drop_flags_off_old_copies`).
             Scope::Scan => {
                 for (kind, page) in held_flags.get(key).into_iter().flatten() {
                     conn.execute(
@@ -1366,12 +1394,11 @@ impl HeldMember {
 /// of two editions of one work: not the `Sidecar`/`Edition`/`Member` types,
 /// not JSON parsing, and not the schema (`member_by_sha` indexes `sha256`
 /// with no uniqueness constraint). A repack or omnibus edition that shares a
-/// literal file with a standalone edition produces exactly this, and so do
-/// two byte-identical files under one directory, which the derive keeps as
-/// two members of one edition. When it happens, only one of the held rows can
-/// survive into this map, keyed as it is by hash alone — so the query below
-/// carries an explicit `ORDER BY edition.id, member.ordinal`, and building the
-/// map with `or_insert` keeps only the first row seen in that order: the
+/// literal file with a standalone edition produces exactly this. When it
+/// happens, only one of the held rows can survive into this map, keyed as it
+/// is by hash alone — so the query below carries an explicit
+/// `ORDER BY edition.id, member.ordinal`, and building the map with
+/// `or_insert` keeps only the first row seen in that order: the
 /// earliest-inserted edition (lowest `edition.id`, i.e. first in the
 /// document), and within it the earliest member (lowest `ordinal`).
 ///

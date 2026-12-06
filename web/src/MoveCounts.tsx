@@ -3,9 +3,9 @@
  * and the kept report's after the move are this one rendering, so they cannot
  * drift apart.
  *
- * **A move changes only which library holds the directory** (spec §3.5), so
- * what it says is who gains sight of the directory or a directory inside it,
- * who loses it, and the library it empties.
+ * **A move's answer reports which library holds the directory, and no
+ * derive** (spec §3.5), so what it says is who gains sight of the directory
+ * or a directory inside it, who loses it, and the library it empties.
  *
  * **Both lists are said, an empty one as no account**: a sentence that leaves
  * one out reads as a list that could not be read. Where both are empty, that

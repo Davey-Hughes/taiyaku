@@ -58,6 +58,18 @@ describe('titleLines', () => {
     )
   })
 
+  it('names a range book by both its ends', () => {
+    expect(
+      titleLines(detail({ volume: 1, volume_end: 3 }), 'raw').editionLine,
+    ).toBe('Vol. 1–3 · Raw, monochrome')
+    expect(
+      titleLines(detail({ volume: 10.5, volume_end: 12 }), 'raw').editionLine,
+    ).toBe('Vol. 10.5–12 · Raw, monochrome')
+    expect(
+      titleLines(detail({ volume: 1, volume_end: null }), 'raw').editionLine,
+    ).toBe('Vol. 1 · Raw, monochrome')
+  })
+
   it('falls back to the key for an edition the library did not list', () => {
     expect(titleLines(detail(), 'en-fan').editionLine).toBe('Vol. 1 · en-fan')
   })

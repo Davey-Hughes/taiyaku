@@ -1227,6 +1227,88 @@ async fn get_thumb(
     }
 }
 
+/// `GET /api/library/copies/{sha256}/thumb`: the first page of the file
+/// whose digest is `sha256`, a member's or a spare's, as `get_thumb`'s
+/// 160 px tile and through its cache, for an administrator's list of an
+/// edition's copies (copies spec §8). Admin-only: a spare reaches no reader,
+/// and the digest names a file whatever grant holds it. 404 where no member
+/// or spare holds the digest.
+pub(crate) async fn get_copy_thumb(
+    State(state): State<Arc<ServeState>>,
+    axum::Extension(principal): axum::Extension<crate::auth::Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(sha256): AxPath<String>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    /// Why no tile was made.
+    enum NoTile {
+        /// No member or spare holds the digest.
+        Absent,
+        /// The store refused the read.
+        Store(String),
+        /// The file would not give its first page.
+        Unread(String),
+    }
+    // `get_thumb`'s reasoning: the read and the decode block.
+    let wanted = sha256.clone();
+    let fetched = tokio::task::spawn_blocking(move || {
+        use rusqlite::OptionalExtension as _;
+        let (path, pages) = state
+            .library
+            .conn()
+            .query_row(
+                "SELECT path, pages FROM member WHERE sha256 = ?1
+                 UNION ALL
+                 SELECT path, pages FROM spare WHERE sha256 = ?1
+                 LIMIT 1",
+                [&wanted],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+            )
+            .optional()
+            .map_err(|e| NoTile::Store(e.to_string()))?
+            .ok_or(NoTile::Absent)?;
+        // A member's and a spare's path are absolute, so the source reads
+        // the file wherever its directory is.
+        let member = taiyaku_core::Member {
+            path,
+            sha256: wanted.clone(),
+            pages,
+        };
+        let dir = state.thumb_cache_dir();
+        crate::cover::cached_or_generated_thumb(
+            &dir,
+            &wanted,
+            0,
+            crate::cover::THUMB_LONG_EDGE,
+            || {
+                state
+                    .source
+                    .page(std::path::Path::new("/"), &member, 0)
+                    .map(|page| page.bytes)
+            },
+        )
+        .map_err(NoTile::Unread)
+    })
+    .await;
+
+    match fetched {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, PAGE_CACHE_CONTROL),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(NoTile::Absent)) => not_found(format!("no copy holds {sha256}")),
+        Ok(Err(NoTile::Store(why))) => store_failed(&format!("reading the copy {sha256}: {why}")),
+        Ok(Err(NoTile::Unread(why))) => unreadable("the copy's first page", &why),
+        Err(e) => panicked("thumbnail read", &e),
+    }
+}
+
 /// Why a notes request could not be answered.
 ///
 /// `NoProgress`'s split, for the same reason: a work this server does not hold
@@ -2555,6 +2637,15 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
             "/api/library/matches/{id}/split",
             axum::routing::post(crate::curation::split_match).delete(crate::curation::undo_split),
         ),
+        // The admin's pick of the copy an edition shows, and its undoing,
+        // admin-only as Split is: the same test drives both methods for a 403.
+        (
+            "/api/library/copies/{sha256}/pick",
+            axum::routing::post(crate::curation::pick_copy).delete(crate::curation::unpick_copy),
+        ),
+        // A copy's first page, for the same list of copies, admin-only as a
+        // spare's path and digest are.
+        ("/api/library/copies/{sha256}/thumb", get(get_copy_thumb)),
         // **Spec C3 §5's metadata-editing routes, closing O44.** Merged onto
         // the same two paths `library_api::work`/`one_series` already
         // registered above (a `GET` and a `PATCH` on one path merge into one
@@ -2980,6 +3071,24 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
                           library the same way",
             },
         ),
+        (
+            "/api/library/copies/{sha256}/pick",
+            GrantIndependent {
+                reason: "chooses the copy an edition shows and derives the whole \
+                          store: which copy shows is the library's structure for \
+                          every account, so no grant could scope it. The DELETE \
+                          half hands the choice back to the automatic order, for \
+                          the whole library the same way",
+            },
+        ),
+        (
+            "/api/library/copies/{sha256}/thumb",
+            GrantIndependent {
+                reason: "an administrator's look at a copy, a spare's included, \
+                          by its digest: every caller it admits holds every \
+                          library, so there is no grant to scope it by",
+            },
+        ),
         // **Spec C3 §5's metadata-editing routes (I8) — `GrantIndependent`,
         // not `Refuses`.** `Principal::from_account` drops an administrator's
         // grant outright (O86), so every caller these routes admit holds
@@ -3391,6 +3500,15 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/proposals/{id}/accept", ADMIN),
         ("/api/library/proposals/{id}/dismiss", ADMIN),
         ("/api/library/matches/{id}/split", ADMIN),
+        ("/api/library/copies/{sha256}/pick", ADMIN),
+        (
+            "/api/library/copies/{sha256}/thumb",
+            NoPages {
+                reason: "a copy's file by its digest, never an edition's page by \
+                          index, to administrators only, and an administrator is \
+                          never narrowed",
+            },
+        ),
         ("/api/library/works/{slug}", ADMIN),
         ("/api/library/series/{id}", ADMIN),
         ("/api/library/editions/{id}", ADMIN),

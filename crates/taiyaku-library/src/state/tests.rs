@@ -2385,3 +2385,650 @@ fn the_plain_reads_answer_no_page() {
         vec![("raw".to_string(), 2, None)]
     );
 }
+
+// --- anchors past spares (copies spec §6) --------------------------------------
+
+/// Work `T`, read rtl, with a spare on each of its two editions, the spare
+/// rows set by SQL as a derive writes them. `raw` shows `aa` (10 pages, page 3
+/// a spread, so page 7 is slot 8) then `xx` (4 pages: its page 1 is edition
+/// page 11, slot 12), and holds `sp` (12 pages) and a second file of `xx`'s
+/// bytes as its spares. `small` shows `bb` (6 pages, slots 0-5) and holds
+/// `sq` (12 pages).
+fn a_work_with_spares(conn: &Connection) -> i64 {
+    let json = r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
+        "editions":{
+          "raw":{"label":"R","members":[
+            {"path":"raw/v01.cbz","sha256":"aa","pages":10},
+            {"path":"raw/v01 extra.cbz","sha256":"xx","pages":4}],
+            "spreads":[3]},
+          "small":{"label":"S","members":[
+            {"path":"small/v01.cbz","sha256":"bb","pages":6}]}},
+        "hub":"raw","alignments":[]}"#;
+    let doc = taiyaku_core::Sidecar::from_json(json).expect("parses");
+    let work_id = crate::import::sidecar(conn, &doc, Path::new("/x/taiyaku.json")).expect("import");
+    for (key, sha256, path, pages, how, ordinal) in [
+        ("raw", "sp", "/x/raw/v01b.cbz", 12, "name", 0),
+        ("raw", "xx", "/x/raw/again/v01 extra.cbz", 4, "bytes", 1),
+        ("small", "sq", "/x/small/v01b.cbz", 12, "name", 0),
+    ] {
+        conn.execute(
+            "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal)
+             SELECT id, ?3, ?4, ?5, ?6, ?7 FROM edition WHERE work_id = ?1 AND key = ?2",
+            params![work_id, key, sha256, path, pages, how, ordinal],
+        )
+        .expect("a spare");
+    }
+    work_id
+}
+
+/// Reader `user_id`'s position on edition `key`, stored at `slot` and anchored
+/// on page `page` of `sha256`: a place written while that file showed.
+fn a_place_on(
+    conn: &Connection,
+    (work_id, user_id): (i64, i64),
+    key: &str,
+    slot: u32,
+    at: (&str, u32),
+) {
+    conn.execute(
+        "INSERT OR IGNORE INTO user (id, name, password_hash, role)
+         VALUES (?1, 'reader ' || ?1, '!', 'user')",
+        [user_id],
+    )
+    .expect("the reader");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated, at_sha256, at_nth, at_page)
+         VALUES (?1, ?2, ?3, ?4, '2026-11-22 00:00:00', ?5, 0, ?6)",
+        params![user_id, work_id, key, slot, at.0, at.1],
+    )
+    .expect("the place");
+}
+
+/// Reader `user_id`'s position on edition `key` as [`progress`] answers it,
+/// and the page that slot shows in the store's layout.
+fn opens(conn: &Connection, work_id: i64, user_id: i64, key: &str) -> (u32, Option<MemberPage>) {
+    let slot = progress(conn, work_id, user_id)
+        .expect("reads the positions")
+        .into_iter()
+        .find(|position| position.edition == key)
+        .expect("a position on the edition")
+        .slot;
+    let (edition, reading) = crate::project::layout(conn, work_id, key)
+        .expect("reads the layout")
+        .expect("the edition");
+    (slot, edition.member_page(slot, reading))
+}
+
+/// Copies spec §6: a place on a spare of its own edition opens that page number
+/// of the shown copy, clamped; no other anchor moves, and each stored slot
+/// differs from what a wrong reading gives. Reader 1 on `sp`'s page 7 in `raw`:
+/// `aa`'s page 7, slot 8, not the stored 2; on `sq`'s page 9 in `small`, past
+/// `bb`'s six pages: the last slot, 5, not the stored 1. Reader 2 on page 1 of
+/// `xx`, a member and a spare alike: its own page, slot 12, not the edition's
+/// page 1; on `sp`'s page 2 in `small`, a spare of `raw` only: the stored 4.
+/// Reader 3 on the left half of `sp`'s page 3: that half of `aa`'s spread, 4.
+#[test]
+fn a_position_on_a_spare_opens_its_page_on_the_shown_copy() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    a_place_on(&conn, (work, 1), "raw", 2, ("sp", 7));
+    a_place_on(&conn, (work, 1), "small", 1, ("sq", 9));
+    a_place_on(&conn, (work, 2), "raw", 2, ("xx", 1));
+    a_place_on(&conn, (work, 2), "small", 4, ("sp", 2));
+    a_place_on(&conn, (work, 3), "raw", 0, ("sp", 3));
+    conn.execute("UPDATE progress SET at_half = 'left' WHERE user_id = 3", [])
+        .expect("on the left half of the spare's page 3");
+
+    assert_eq!(
+        opens(&conn, work, 1, "raw"),
+        (8, Some(an_anchor("aa", 0, 7, None))),
+        "the spare's page 7: the shown copy's page 7"
+    );
+    assert_eq!(
+        opens(&conn, work, 1, "small"),
+        (5, Some(an_anchor("bb", 0, 5, None))),
+        "the spare's page 9, past the shown copy's end: its last page"
+    );
+    assert_eq!(
+        opens(&conn, work, 2, "raw"),
+        (12, Some(an_anchor("xx", 0, 1, None))),
+        "a member's page whose bytes are also a spare: that member's own page"
+    );
+    assert_eq!(
+        opens(&conn, work, 2, "small"),
+        (4, Some(an_anchor("bb", 0, 4, None))),
+        "another edition's spare: the stored slot"
+    );
+    assert_eq!(
+        opens(&conn, work, 3, "raw"),
+        (4, Some(an_anchor("aa", 0, 3, Some(Half::Left)))),
+        "a half of the spare's page: that half of the shown copy's spread"
+    );
+}
+
+/// Copies spec §6: a place on a spare's page past the shown copy's first file
+/// opens that page of its second, the first of that file's bytes in the
+/// edition: reader 4 on `sp`'s page 11 in `raw` opens `xx`'s page 1, slot
+/// 12, not the stored 2.
+#[test]
+fn a_position_on_a_spares_page_past_the_first_member_opens_the_next_members_page() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    a_place_on(&conn, (work, 4), "raw", 2, ("sp", 11));
+
+    assert_eq!(
+        opens(&conn, work, 4, "raw"),
+        (12, Some(an_anchor("xx", 0, 1, None))),
+        "the spare's page 11: page 1 of the shown copy's second file"
+    );
+}
+
+/// Copies spec §6: a note on a spare's page stays at its stored slot, `stale`,
+/// as a note never moves to a page it was not written on. On `sp`'s page 7,
+/// stored at slot 2, where a position opens slot 8.
+#[test]
+fn a_note_on_a_spares_page_is_stale_at_its_slot() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    hold_notes(&conn, work, vec![a_raw_note("on-sp", 2)]);
+    conn.execute(
+        "UPDATE note SET at_sha256 = 'sp', at_nth = 0, at_page = 7, at_half = NULL
+          WHERE id = 'on-sp'",
+        [],
+    )
+    .expect("anchors the note on the spare's page 7");
+
+    assert_eq!(
+        note_slots(&conn, work),
+        vec![on("on-sp", "raw", 2, true)],
+        "its stored slot, stale"
+    );
+}
+
+/// [`a_work_with_spares`]' `raw` with a copy shown as an edition of its own,
+/// the rows set by SQL as a derive with the copies switch on writes them:
+/// `raw-2`, a copy of `raw`, shows `cc` (12 pages) and holds `cs` (12 pages)
+/// as its spare.
+fn a_copy_edition_of_raw(conn: &Connection, work_id: i64) {
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label, copy_of) VALUES (?1, 'raw-2', 'R', 'raw')",
+        [work_id],
+    )
+    .expect("the copy's edition");
+    let edition = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages)
+         VALUES (?1, 0, '/x/raw/v01c.cbz', 'cc', 12)",
+        [edition],
+    )
+    .expect("its member");
+    conn.execute(
+        "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal)
+         VALUES (?1, 'cs', '/x/raw/v01d.cbz', 12, 'name', 0)",
+        [edition],
+    )
+    .expect("its spare");
+}
+
+/// Copies spec §6 with each copy an edition (§5): a place on a page of a copy
+/// shown as an edition of its own opens that page number of the edition it
+/// copies, as while the copy is its spare. Reader 1 on `raw`, at page 7 of
+/// `cc`, `raw-2`'s member: `aa`'s page 7, slot 8, not the stored 2 nor the
+/// last slot. Reader 2 on `raw`, at page 9 of `cs`, `raw-2`'s spare: slot 10.
+/// Reader 3 on `small`, at `cc`'s page 2: `raw-2` is no copy of `small`, so
+/// the stored 4. Reader 4 on `raw-2`, at page 7 of `aa`, which it copies: a
+/// row on a key whose file went to another keeps its slot (§5), the stored 3.
+#[test]
+fn a_position_on_a_copy_editions_page_opens_its_page_on_the_edition_it_copies() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    a_copy_edition_of_raw(&conn, work);
+    a_place_on(&conn, (work, 1), "raw", 2, ("cc", 7));
+    a_place_on(&conn, (work, 2), "raw", 2, ("cs", 9));
+    a_place_on(&conn, (work, 3), "small", 4, ("cc", 2));
+    a_place_on(&conn, (work, 4), "raw-2", 3, ("aa", 7));
+
+    assert_eq!(
+        opens(&conn, work, 1, "raw"),
+        (8, Some(an_anchor("aa", 0, 7, None))),
+        "the copy edition's page 7: the shown copy's page 7"
+    );
+    assert_eq!(
+        opens(&conn, work, 2, "raw"),
+        (10, Some(an_anchor("aa", 0, 9, None))),
+        "its spare's page 9: the shown copy's page 9"
+    );
+    assert_eq!(
+        opens(&conn, work, 3, "small"),
+        (4, Some(an_anchor("bb", 0, 4, None))),
+        "a copy of another edition: the stored slot"
+    );
+    assert_eq!(
+        opens(&conn, work, 4, "raw-2"),
+        (3, Some(an_anchor("cc", 0, 3, None))),
+        "the copied edition's own member, read from its copy: the stored slot"
+    );
+}
+
+/// A copy made an edition of its own costs no place: `sp`, a spare of `raw`
+/// with reader 1 on its page 7, becomes the member of `raw-2`, a copy of
+/// `raw`, as the copies switch makes it, and the place still resolves, so a
+/// removal's count of the places it lost ([`resolving`]) does not take the
+/// switch for a loss. A note there is stale at its slot before and after.
+#[test]
+fn a_spare_made_an_edition_of_its_own_loses_no_place() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    a_place_on(&conn, (work, 1), "raw", 2, ("sp", 7));
+    hold_notes(&conn, work, vec![a_raw_note("on-sp", 2)]);
+    conn.execute(
+        "UPDATE note SET at_sha256 = 'sp', at_nth = 0, at_page = 7, at_half = NULL
+          WHERE id = 'on-sp'",
+        [],
+    )
+    .expect("anchors the note on the spare's page 7");
+    let before = resolving(&conn).expect("reads what resolves");
+    assert_eq!(
+        (
+            opens(&conn, work, 1, "raw").0,
+            note_slots(&conn, work),
+            before.positions.values().collect::<Vec<_>>(),
+        ),
+        (8, vec![on("on-sp", "raw", 2, true)], vec![&true]),
+        "the fixture: on a spare, the place opens page 7 and resolves"
+    );
+
+    conn.execute_batch(
+        "DELETE FROM spare WHERE sha256 = 'sp';
+         INSERT INTO edition (work_id, key, label, copy_of)
+           SELECT work_id, 'raw-2', 'R', 'raw' FROM edition WHERE key = 'raw';
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages)
+           SELECT id, 0, '/x/raw/v01b.cbz', 'sp', 12 FROM edition WHERE key = 'raw-2';",
+    )
+    .expect("the spare becomes raw-2's member");
+
+    let after = resolving(&conn).expect("reads what resolves");
+    assert_eq!(
+        (
+            opens(&conn, work, 1, "raw"),
+            note_slots(&conn, work),
+            after.lost_since(&before),
+        ),
+        (
+            (8, Some(an_anchor("aa", 0, 7, None))),
+            vec![on("on-sp", "raw", 2, true)],
+            (0, 0)
+        ),
+        "(the place, the note, the rows lost)"
+    );
+}
+
+/// Copies spec §6: an undone pick sends the anchor back to its file. Reader 1
+/// stands on page 4 of v01 (5 pages, shown by its pages). A pick of v01b (3
+/// pages) makes v01 a spare, so the place opens v01b's last page, page 2. Once
+/// the pick is undone v01 shows again and the place opens its own page 4,
+/// slot 4, where an anchor rewritten onto v01b would open slot 2. The stored
+/// anchor never moves.
+#[test]
+fn an_undone_pick_sends_the_anchor_back() {
+    let dir = crate::tests::tempdir("state-undone-pick");
+    let foo = dir.path().join("Foo");
+    crate::scan::tests::write_archive(&foo.join("Foo v01.cbz"), 5);
+    crate::scan::tests::write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, dir.path()).expect("adds the directory");
+    crate::scan::scan_root(&conn, &root).expect("walks it");
+    crate::derive::derive(&conn).expect("derives");
+    let digest = |rel_path: &str| -> String {
+        conn.query_row(
+            "SELECT sha256 FROM scan_entry WHERE rel_path = ?1",
+            [rel_path],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|e| panic!("{rel_path} is hashed: {e}"))
+    };
+    let (v01, v01b) = (digest("Foo/Foo v01.cbz"), digest("Foo/Foo v01b.cbz"));
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |r| r.get(0))
+        .expect("one work");
+    a_place_on(&conn, (work, 1), "raw", 4, (&v01, 4));
+    let stored = |conn: &Connection| -> (String, u32) {
+        conn.query_row(
+            "SELECT at_sha256, at_page FROM progress WHERE user_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("the place")
+    };
+    assert_eq!(
+        opens(&conn, work, 1, "raw"),
+        (4, Some(an_anchor(&v01, 0, 4, None))),
+        "the fixture: v01 shows, and the place is its page 4"
+    );
+
+    crate::copies::put_pick(&conn, &v01b, None, &[]).expect("picks v01b");
+    crate::derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        opens(&conn, work, 1, "raw"),
+        (2, Some(an_anchor(&v01b, 0, 2, None))),
+        "v01 a spare: v01b's last page"
+    );
+    assert_eq!(stored(&conn), (v01.clone(), 4), "the anchor stays on v01");
+
+    assert_eq!(
+        crate::copies::drop_pick(&conn, &v01b),
+        Ok(true),
+        "undoes the pick"
+    );
+    crate::derive::derive(&conn).expect("derives the automatic pick");
+
+    assert_eq!(
+        opens(&conn, work, 1, "raw"),
+        (4, Some(an_anchor(&v01, 0, 4, None))),
+        "v01 shows again: its own page 4"
+    );
+    assert_eq!(stored(&conn), (v01, 4), "never rewritten");
+}
+
+/// `Foo/<name>` under `dir`, of `pages` pages each.
+fn foo_files(dir: &Path, files: &[(&str, usize)]) {
+    for (name, pages) in files {
+        crate::scan::tests::write_archive(&dir.join("Foo").join(name), *pages);
+    }
+}
+
+/// The digest the walk stored for `rel_path`.
+fn walked_digest(conn: &Connection, rel_path: &str) -> String {
+    conn.query_row(
+        "SELECT sha256 FROM scan_entry WHERE rel_path = ?1",
+        [rel_path],
+        |r| r.get(0),
+    )
+    .unwrap_or_else(|e| panic!("{rel_path} is hashed: {e}"))
+}
+
+/// The one work in the store.
+fn the_work(conn: &Connection) -> i64 {
+    conn.query_row("SELECT id FROM work", [], |r| r.get(0))
+        .expect("one work")
+}
+
+/// The chapters `Foo v03 c09.cbz` and `Foo v03 c10.cbz` (3 pages each)
+/// derived as volume 3's one copy, and reader 1 on c10's page 1: the copy's
+/// page 4, slot 4. Answers the work.
+fn on_c10s_first_page(conn: &Connection) -> i64 {
+    crate::derive::derive(conn).expect("derives the chapters");
+    let work = the_work(conn);
+    let c10 = walked_digest(conn, "Foo/Foo v03 c10.cbz");
+    a_place_on(conn, (work, 1), "raw", 4, (&c10, 1));
+    assert_eq!(
+        opens(conn, work, 1, "raw"),
+        (4, Some(an_anchor(&c10, 0, 1, None))),
+        "the fixture: the chapters show, and the place is c10's page 1"
+    );
+    work
+}
+
+/// `Foo v03.cbz` (7 pages) arrives after the place, and shows by its pages.
+fn a_better_copy(conn: &Connection, dir: &Path, root: &crate::scan::Root) -> i64 {
+    foo_files(dir, &[("Foo v03 c09.cbz", 3), ("Foo v03 c10.cbz", 3)]);
+    crate::scan::scan_root(conn, root).expect("walks the chapters");
+    let work = on_c10s_first_page(conn);
+    foo_files(dir, &[("Foo v03.cbz", 7)]);
+    crate::scan::scan_root(conn, root).expect("walks v03");
+    crate::derive::derive(conn).expect("derives v03");
+    work
+}
+
+/// `Foo v03.cbz` (5 pages) stands beside the chapters, which show by their
+/// pages until an admin picks it.
+fn a_pick_of_the_whole_file(conn: &Connection, dir: &Path, root: &crate::scan::Root) -> i64 {
+    foo_files(
+        dir,
+        &[
+            ("Foo v03 c09.cbz", 3),
+            ("Foo v03 c10.cbz", 3),
+            ("Foo v03.cbz", 5),
+        ],
+    );
+    crate::scan::scan_root(conn, root).expect("walks the three files");
+    let work = on_c10s_first_page(conn);
+    let v03 = walked_digest(conn, "Foo/Foo v03.cbz");
+    crate::copies::put_pick(conn, &v03, None, &[]).expect("picks v03");
+    crate::derive::derive(conn).expect("derives the pick");
+    work
+}
+
+/// The library shows each copy as an edition, and `Foo v03.cbz` (7 pages)
+/// arrives: it shows as `raw`, and the chapters are `raw-2`'s members.
+fn the_copies_switch_on(conn: &Connection, dir: &Path, root: &crate::scan::Root) -> i64 {
+    the_switch_on_beside(conn, dir, root, false)
+}
+
+/// As [`the_copies_switch_on`], with c10's bytes again beside it, its spare
+/// in `raw-2`, named to follow c10 in walk order.
+fn the_copies_switch_on_beside_c10s_bytes(
+    conn: &Connection,
+    dir: &Path,
+    root: &crate::scan::Root,
+) -> i64 {
+    the_switch_on_beside(conn, dir, root, true)
+}
+
+fn the_switch_on_beside(
+    conn: &Connection,
+    dir: &Path,
+    root: &crate::scan::Root,
+    bytes_again: bool,
+) -> i64 {
+    foo_files(dir, &[("Foo v03 c09.cbz", 3), ("Foo v03 c10.cbz", 3)]);
+    crate::scan::scan_root(conn, root).expect("walks the chapters");
+    let work = on_c10s_first_page(conn);
+    let library = *root.libraries.first().expect("a directory is in a library");
+    crate::libraries::set_each_copy_an_edition(conn, library, true).expect("switches it on");
+    foo_files(dir, &[("Foo v03.cbz", 7)]);
+    if bytes_again {
+        let c10 = dir.join("Foo").join("Foo v03 c10.cbz");
+        crate::scan::tests::write_archive_labelled(
+            &dir.join("Foo").join("Foo v03 c10b.cbz"),
+            3,
+            "jpg",
+            &c10.to_string_lossy(),
+        );
+    }
+    crate::scan::scan_root(conn, root).expect("walks v03");
+    crate::derive::derive(conn).expect("derives v03");
+    let copy: Vec<(String, String, bool)> = conn
+        .prepare(
+            "SELECT e.key, m.path, 0 FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.copy_of = 'raw'
+             UNION ALL
+             SELECT e.key, s.path, 1 FROM spare s JOIN edition e ON e.id = s.edition_id
+              WHERE e.copy_of = 'raw'
+             ORDER BY 3, 2",
+        )
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .expect("reads raw-2");
+    let named: Vec<(&str, String, bool)> = copy
+        .iter()
+        .map(|(key, path, spare)| {
+            let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+            (key.as_str(), name, *spare)
+        })
+        .collect();
+    let mut expected = vec![
+        ("raw-2", "Foo v03 c09.cbz".to_owned(), false),
+        ("raw-2", "Foo v03 c10.cbz".to_owned(), false),
+    ];
+    if bytes_again {
+        expected.push(("raw-2", "Foo v03 c10b.cbz".to_owned(), true));
+    }
+    assert_eq!(named, expected, "the fixture: the chapters are raw-2's");
+    work
+}
+
+/// A store from before copies: `Foo v03.cbz` (7 pages) and the chapters
+/// stitched into one edition of three members, and reader 1 on c10's page 1,
+/// slot 11. The first derive after the upgrade shows v03 and files the
+/// chapters as its spares.
+fn the_first_derive_after_the_upgrade(
+    conn: &Connection,
+    dir: &Path,
+    root: &crate::scan::Root,
+) -> i64 {
+    foo_files(
+        dir,
+        &[
+            ("Foo v03 c09.cbz", 3),
+            ("Foo v03 c10.cbz", 3),
+            ("Foo v03.cbz", 7),
+        ],
+    );
+    crate::scan::scan_root(conn, root).expect("walks the three files");
+    crate::derive::derive(conn).expect("derives");
+    let work = the_work(conn);
+    conn.execute_batch(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, 1 + ordinal, path, sha256, pages, root_id FROM spare;
+         DELETE FROM spare;
+         UPDATE edition SET shown_by = NULL;",
+    )
+    .expect("stitches the chapters in after v03");
+    let stitched = crate::project::sidecar(conn, work).expect("projects the stitched work");
+    conn.execute(
+        "UPDATE work SET content_key = ?1 WHERE id = ?2",
+        params![
+            crate::identity::content_key(&stitched).expect("hashes it"),
+            work
+        ],
+    )
+    .expect("the key a stitched store hashed");
+    let c10 = walked_digest(conn, "Foo/Foo v03 c10.cbz");
+    a_place_on(conn, (work, 1), "raw", 11, (&c10, 1));
+    assert_eq!(
+        opens(conn, work, 1, "raw"),
+        (11, Some(an_anchor(&c10, 0, 1, None))),
+        "the fixture: stitched, the place is c10's page 1, slot 11"
+    );
+    crate::derive::derive(conn).expect("the first derive after the upgrade");
+    work
+}
+
+/// Copies spec §6 for a copy of several files: a place on a file after the
+/// first opens its page within the whole copy, the pages of the copy's files
+/// before it added, through each route that makes the copy one its edition
+/// does not show. Reader 1 stands on c10's page 1 of the chapters
+/// `Foo v03 c09.cbz` and `Foo v03 c10.cbz`: page 4 of their copy, which opens
+/// page 4 of `Foo v03.cbz`, slot 4. Read as c10's own page 1 it opens slot 1.
+/// Each work keeps its id, and a second derive writes nothing.
+#[test]
+fn a_place_on_a_later_file_of_a_copy_of_several_files_opens_its_page_in_the_copy() {
+    type Route = fn(&Connection, &Path, &crate::scan::Root) -> i64;
+    let cases: [(&str, Route); 5] = [
+        ("a better copy", a_better_copy),
+        ("a pick of the whole file", a_pick_of_the_whole_file),
+        ("the copies switch on", the_copies_switch_on),
+        (
+            "the switch on beside c10's bytes",
+            the_copies_switch_on_beside_c10s_bytes,
+        ),
+        (
+            "the first derive after the upgrade",
+            the_first_derive_after_the_upgrade,
+        ),
+    ];
+    let (mut answers, mut expected) = (Vec::new(), Vec::new());
+    for (at, (route, run)) in cases.into_iter().enumerate() {
+        let dir = crate::tests::tempdir(&format!("state-chapters-place-{at}"));
+        let library = Library::open_in_memory().expect("library");
+        let conn = library.conn();
+        let root = crate::scan::add_root(&conn, dir.path()).expect("adds the directory");
+
+        let work = run(&conn, dir.path(), &root);
+
+        let shown: Vec<String> = conn
+            .prepare(
+                "SELECT m.path FROM member m JOIN edition e ON e.id = m.edition_id
+                  WHERE e.key = 'raw' ORDER BY m.ordinal",
+            )
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .expect("reads raw");
+        let v03 = walked_digest(&conn, "Foo/Foo v03.cbz");
+        let (slot, page) = opens(&conn, work, 1, "raw");
+        let kept = the_work(&conn) == work;
+        let changes = conn.total_changes();
+        crate::derive::derive(&conn).expect("derives again");
+        answers.push((
+            route,
+            shown
+                .iter()
+                .map(|path| path.ends_with("Foo v03.cbz"))
+                .collect::<Vec<_>>(),
+            kept,
+            slot,
+            page,
+            conn.total_changes() - changes,
+        ));
+        expected.push((
+            route,
+            vec![true],
+            true,
+            4,
+            Some(an_anchor(&v03, 0, 4, None)),
+            0,
+        ));
+    }
+
+    assert_eq!(
+        answers, expected,
+        "(the route, v03 alone shows as raw, the work keeps its id, the slot, its page, \
+         the rows a second derive changes)"
+    );
+}
+
+/// The digests of each spare of each edition of a work, and of no other
+/// work's: `d-c`, spared by two editions of work 7, is read once.
+#[test]
+fn spare_digests_are_each_spare_of_each_of_the_works_editions() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 'foo-1', 'Foo 1', 'rtl', 'raw'),
+                (8, 'k8', 'foo-2', 'Foo 2', 'rtl', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (70, 7, 'raw', 'Raw'), (71, 7, 'en', 'English'), (80, 8, 'raw', 'Raw');
+         INSERT INTO spare (edition_id, sha256, path, pages, how, pair_id, ordinal) VALUES
+           (70, 'd-b', '/srv/raw/Foo v01b.cbz', 213, 'name', NULL, 0),
+           (70, 'd-c', '/srv/raw/Foo v01c.cbz', 200, 'name', NULL, 1),
+           (71, 'd-c', '/srv/en/Foo v01c.cbz', 200, 'bytes', NULL, 0),
+           (71, 'd-e', '/srv/en/Foo v01 (1).cbz', 190, 'name', NULL, 1),
+           (80, 'd-f', '/srv/raw/Foo v02b.cbz', 180, 'name', NULL, 0);",
+    )
+    .expect("seeds two works and their spares");
+
+    assert_eq!(
+        spare_digests_of(&conn, 7),
+        Ok(BTreeSet::from([
+            "d-b".to_owned(),
+            "d-c".to_owned(),
+            "d-e".to_owned()
+        ])),
+        "work 7's spares, and not work 8's"
+    );
+    assert_eq!(
+        spare_digests_of(&conn, 9),
+        Ok(BTreeSet::new()),
+        "no work 9, so no spares"
+    );
+}

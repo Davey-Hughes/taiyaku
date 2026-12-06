@@ -182,6 +182,8 @@ it mutates only changed code and takes minutes.
 | 2026-11-23 | O314's T9b, a start takes up a scan a stop cut whatever the directory's schedule, `--since` the commit before the restart work, so over its first two commits (17 mutants, 21 m), with no `RUST_TEST_THREADS` | **16 caught, 1 unviable, 0 missed, 0 timeouts; the unmutated baseline passed.** The unviable is `scheduled` as `Ok(vec![Default::default()])` (`Scheduled` derives no `Default`); its `Ok(vec![])` and its six operator mutants were caught. cargo-mutants makes no mutant of SQL text or of a call statement, so the held mark's writes (`mark_held` and `unmark_held` asking the id alone, `interrupt_derives` marking no row or every row), migration 032's backfill without `interrupted`, and the scan job's marking and clearing (no mark, a mark per walk, no clearing, no clearing after a cancel) were put wrong by hand; each failed a named test. None is baselined. The fix round after it, by a ruling before review, dropped the backfill and `interrupt_derives`' mark and moved the queued scan's mark into `mark_queued`'s write: SQL alone, of which no mutant is made, and no sweep ran over it. The review's fix round then added Rust no sweep ran over either, `scan_jobs::unmark_cancelled` and the cancel route's call to it; two mutants were put in by hand, the call removed and `unmark_cancelled`'s in-memory check inverted, and each failed `scan_feed::tests::a_cancel_accepted_before_a_stop_leaves_nothing_the_next_start_takes_up` |
 | 2026-11-25 | character cards, `--since main` on the branch after its whole-branch review's fix round, started 13:49 UTC (141 mutants, 85 m), with no `RUST_TEST_THREADS` | **103 caught, 35 unviable, 3 missed, 0 timeouts; the unmutated baseline passed.** `answer`'s whole-body mutant is unviable, `Answer` deriving no `Default`, and so are the only mutants of eight functions: `Library::from_connection`, `Answer::unknown`, `Titles::of`, `BookTitles::at`, `Chapters::at`, `card`, `card_name` and the server's `book_edition`; the sweep proved nothing about those eight. The three missed: `backup.rs:386:52`, `opens_at`'s `\|` as `^` between its open flags, equivalent and accepted below; `backup.rs:395:71`, `opens_at`'s `>` as `>=`, under which a database nobody has migrated passes for a library under a haiyaku backup's name, killed by `a_database_nobody_migrated_under_a_haiyaku_backups_name_does_not_stand_for_the_library`; and `characters.rs:430:38`, `first_letters`' `&&` as `\|\|`, under which every letter of a word before the tap is a place to read a name from, killed by `a_name_inside_a_word_before_the_tap_is_no_place_to_read_from`. cargo-mutants run again on those two alone, with `RUST_TEST_THREADS=8`, caught both, each failing its new test and no other; it also ran `characters.rs:345:13`, a field deletion that cargo-mutants 27.1.0 runs whatever `--re` says, and caught it. By a ruling made during the branch's run, in place of the plan's hand-applied list, the defects cargo-mutants cannot make were listed and traced by reading, not applied: `answer` as `Answer::unknown()`, a JSON key renamed, `titleSex` left out, the book's flag left out, `earlier` read as always on, and the whole-branch review's X1, X2 and X4 each fail a named test. Its X12, `opens_at` reading a copy without haiyaku's tables as no version rather than 0, failed none; `a_whole_copy_of_a_library_from_before_haiyaku_stands_for_it` now holds it. cargo-mutants makes no such mutant, so that test was watched failing with haiyaku's version 1 planted in its copy, under which `opens_at`'s haiyaku comparison fails as X12 makes it fail for a copy with no haiyaku table |
 | 2026-11-27 | the RAR integrity PR (O383, O351), `--since origin/main` on the branch rebased onto #309, started 15:54 UTC (65 mutants, 48 s), with `RUST_TEST_THREADS=8` | **55 caught, 8 unviable, 2 missed, 0 timeouts; the unmutated baseline passed, and no survivor outside the baseline: exit 0.** The two missed are the equivalents below, `headers.rs:518:30` and `:571:62`. The eight unviable replace a whole body with a `Default` that does not compile there, in `list`, `iterate`, `decoder`, `Walk::listed`, `rar5_file`, `rar4_block`, `rar4_fields` and `rar4_file`. Each but `iterate` and `decoder` has other mutants caught, and those two were put wrong by hand: `iterate` through `from_read`, libarchive's own decoder, fails `a_rar4_name_in_a_legacy_code_page_reads_under_its_cp437_name` and `a_rar4_name_whose_backslash_may_be_half_a_character_refuses_the_archive`, and `decoder` giving a RAR5's names to `names::rar4` fails `a_walk_of_a_rar4_alone_decodes_names_as_code_page_437` |
+| 2026-12-02 | content copies (PR 4a), `--since main` over the whole branch before its survivors were triaged, started 18:09 UTC and ended 2026-12-03 08:24 UTC (978 mutants, 14 h 16 m) | **837 caught, 92 unviable, 39 missed, 10 timeouts; the unmutated baseline passed.** The 39 missed were triaged by hand in four batches: 36 are killed by tests the branch added and 3 are equivalent, accepted below: `write_work`'s guard, `shown_now`'s `>` and `marked_at`'s `<`. The first workspace-wide sweep's two UNTRIAGED `marked_number` entries, `naming.rs:230:40` and `:230:56`, are dropped: the branch moved that code into `number_at`, where this run caught the first at `233:36` and `a_number_ends_before_a_point_no_digit_follows` kills the second at `233:52`. Fourteen of the 36 were already killed by `taiyaku-serve`'s tests (O87); the new tests hold them in `taiyaku-library`. The 10 timeouts each stop a loop's index advancing, nine in `naming.rs`'s scans and one in `next_key`. Of the 92 unviable, 65 replace a body with a `Default` the type does not derive; 8 are `guarded_routes`' `MethodRouter`, a name `routes.rs` does not import (O88's first cause; the function keeps one viable mutant, caught); 4 make a let chain's `&&` a `||`, which Rust refuses; and the other 15 are replacements the types refuse: 6 a constructor `Outcome` lacks, 5 a value that is no iterator, 2 a `String` where `Copy` is needed, and 2 a deleted match arm, `retire`'s leaving a type unsized (E0277) and `write_alignments`' leaving one unknown (E0282). Fourteen functions had no viable mutant, so the sweep proved nothing about them: `Placed::of`, `page_order`, `move_edition`, `Resolved::empty`, `Engine::resolve`, `Reach::read`, `facts_of`, `by_name`, `curation::deriving`, `Listing::under`, and the `busy` and `failed` refusals of `NoAnswer` and of `AdminAnswer`. Put wrong by hand on 2026-12-04, eight of them fail tests: `Placed::of` reading no range, `page_order` and `by_name` reversed, `Resolved::empty` starting with a title, `Reach::read` inverting the switch, `Listing::under` naming no copies, and each `busy` answering `Failed`. The two `failed` refusals, each answering busy instead, failed no test; `a_pick_whose_derive_fails_is_a_500_and_picks_nothing` and `switching_copies_whose_derive_fails_is_a_500_and_writes_nothing` now kill them. Put wrong by hand the same day, `move_edition` refusing every move between two works, `facts_of` counting every copy measured and `deriving` answering a held job lock as a store fault fail tests; `Engine::resolve` setting a range where `set_number` refused the volume failed none, and `a_later_refused_volume_leaves_the_earlier_range` kills it. |
+| 2026-12-03 | content copies' final fix waves, `--since` the commit the row above swept, started 08:26 UTC (43 mutants, 41 m) | **28 caught, 13 unviable, 2 missed, 0 timeouts; the unmutated baseline passed.** The 2 missed are `apply_library_removal`'s `!` (`scan.rs:2262:38`), under which a removal that takes a directory derives only after its commit and one that only unlinks derives inside it, and its `derives_here` guard made `true` (`:2285:25`), the second half of that. `a_library_removal_that_only_unlinks_reports_the_edition_its_derive_retires` kills both and `a_library_removal_whose_derive_fails_in_its_transaction_takes_nothing` the first; `taiyaku-serve`'s `a_removal_that_only_unlinks_answers_what_its_dry_run_said` already killed both (O87). Of the 13 unviable, 8 replace a body with a `Default` the type does not derive, 3 guess a constructor `Outcome` lacks, and 2 make a let chain's `&&` a `||`. Six functions had no viable mutant: `derive_in`, `curation::deriving` and `deriving_holding`, `relocate::MoveError`'s `busy` and `failed` refusals, and `unlink_refused`. Put wrong by hand on 2026-12-04, the last three fail tests: the move tests hold both refusals and the unlink refusal tests hold `unlink_refused`. Put wrong by hand the same day, `derive_in` dropping the editions whose shown copy changed, `deriving` answering a held job lock as a store fault and `deriving_holding` kicking no fingerprint pass fail tests. |
 
 <!-- entries -->
 
@@ -697,6 +699,27 @@ it mutates only changed code and takes minutes.
   hasher built from anything but this module's constants is caught the moment
   they differ from the crate's defaults.
 
+### `crates/taiyaku-library/src/derive.rs`
+
+- `crates/taiyaku-library/src/derive.rs:3186:21: replace match guard !placed.ranged.is_empty() with true in write_work`
+  Equivalent. `ranges_on` keeps only the work's member paths that
+  `placed.ranged` holds, so with `placed.ranged` empty it answers the empty
+  set the guard's other arm gives, and `ranges_before` is the same either
+  way; the guard only spares that read. Hand-applied on 2026-12-03, as the
+  sweep's `:3172:21`, it passed every `taiyaku-library` and `taiyaku-serve`
+  test.
+
+### `crates/taiyaku-library/src/derive/copy_sets.rs`
+
+- `crates/taiyaku-library/src/derive/copy_sets.rs:987:65: replace > with >= in shown_now`
+  Equivalent. The tuple holds the edition's id, so two tuples are equal only
+  when one edition is found for two copies, and an edition is found for a
+  copy only where its members are exactly that copy's digests. `copies_of`
+  puts each candidate in one copy and `place` keeps one candidate per digest,
+  so no two copies share a digest and no edition matches two of them.
+  Hand-applied on 2026-12-03, as the sweep's `:981:65`, it passed every
+  `taiyaku-library` and `taiyaku-serve` test.
+
 ### `crates/taiyaku-library/src/derive/fill.rs`
 
 - `crates/taiyaku-library/src/derive/fill.rs:37:9: replace <impl std::fmt::Debug for Cadence<'_>>::fmt -> std::fmt::Result with Ok(Default::default())`
@@ -1170,24 +1193,12 @@ it mutates only changed code and takes minutes.
 
 ### `crates/taiyaku-read/src/naming.rs`
 
-- `crates/taiyaku-read/src/naming.rs:230:40: replace && with || in marked_number`
-  UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
-  examined. Nothing is known about this mutant beyond the fact that it survived.
-
-  It is here so a dispatched run's diff stays readable, **not** because anybody has
-  judged it acceptable — `scripts/mutants-baseline.mjs` counts these separately
-  and prints the total on every run for exactly that reason. Triaging one means
-  deciding which of three it is: an equivalent mutant, a decision inside output
-  nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-read/src/naming.rs:230:56: replace + with - in marked_number`
-  UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
-  examined. Nothing is known about this mutant beyond the fact that it survived.
-
-  It is here so a dispatched run's diff stays readable, **not** because anybody has
-  judged it acceptable — `scripts/mutants-baseline.mjs` counts these separately
-  and prints the total on every run for exactly that reason. Triaging one means
-  deciding which of three it is: an equivalent mutant, a decision inside output
-  nobody asserts on, or a missing assertion. Only the third is work on the tests.
+- `crates/taiyaku-read/src/naming.rs:247:14: replace < with <= in marked_at`
+  Equivalent. The one more pass it allows starts at `at == chars.len()`,
+  where `number_at` answers `None` at once, so that pass only steps `at`
+  past the end and the loop ends having read nothing; nothing after the loop
+  reads `at`. Hand-applied on 2026-12-04, it passed every `taiyaku-read`
+  (all features), `taiyaku-library`, `taiyaku-serve` and `taiyaku-cli` test.
 
 ### `crates/taiyaku-read/src/pages.rs`
 

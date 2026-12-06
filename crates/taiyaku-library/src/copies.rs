@@ -1,0 +1,435 @@
+//! The copies store: the spares derive writes beside an edition's member, the
+//! admin's picks, and each file's page height. Design:
+//! `docs/superpowers/specs/2026-11-22-content-matching-copies-design.md`, §1,
+//! §3 and §7.
+//!
+//! A pick and a height are known by digest, so each holds wherever derive
+//! files the bytes. A spare is known by its edition and path, as a member is.
+
+use std::collections::{BTreeMap, HashMap};
+
+use rusqlite::Connection;
+
+use crate::Nested;
+
+/// How derive found a spare to be a copy of its edition's shown copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Its name gives the same series, volume and key.
+    Name,
+    /// It holds the shown copy's bytes.
+    Bytes,
+    /// A stored pair scored it as the same pages.
+    Content,
+}
+
+impl How {
+    /// The `spare.how` value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Bytes => "bytes",
+            Self::Content => "content",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        [Self::Name, Self::Bytes, Self::Content]
+            .into_iter()
+            .find(|how| how.as_str() == value)
+    }
+}
+
+/// The step of §3's order that put an edition's shown copy ahead of the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownBy {
+    Pick,
+    Height,
+    Pages,
+    Name,
+}
+
+impl ShownBy {
+    /// The `edition.shown_by` value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Height => "height",
+            Self::Pages => "pages",
+            Self::Name => "name",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [Self::Pick, Self::Height, Self::Pages, Self::Name]
+            .into_iter()
+            .find(|by| by.as_str() == value)
+    }
+}
+
+/// One spare of an edition, as `spare` holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpareRow {
+    pub sha256: String,
+    pub path: String,
+    pub pages: u32,
+    pub how: How,
+    /// The pair that found it, where `how` is [`How::Content`].
+    pub pair: Option<i64>,
+    /// Its place in pick order among the edition's spares.
+    pub ordinal: u32,
+}
+
+/// Pick the copy holding `sha256`, by account `by`, and drop the picks on
+/// `others`, the other copies of its set, so the set holds one pick. The row
+/// for `sha256` is written anew rather than updated, so its id is the
+/// highest and it wins over any pick left in its set.
+///
+/// # Errors
+///
+/// If the store refuses a write; then none is kept.
+pub fn put_pick(
+    conn: &Connection,
+    sha256: &str,
+    by: Option<i64>,
+    others: &[String],
+) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("picking the copy {sha256}: {e}");
+    let tx = Nested::open(conn, "copies_put_pick").map_err(failed)?;
+    {
+        let mut unpick = tx
+            .prepare("DELETE FROM copy_pick WHERE sha256 = ?1")
+            .map_err(failed)?;
+        for other in others.iter().map(String::as_str).chain([sha256]) {
+            unpick.execute([other]).map_err(failed)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO copy_pick (sha256, picked_by) VALUES (?1, ?2)",
+        rusqlite::params![sha256, by],
+    )
+    .map_err(failed)?;
+    tx.commit().map_err(failed)
+}
+
+/// Drop the pick of `sha256`, so derive picks its set's copy again by the
+/// rest of the order. Whether there was one.
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn drop_pick(conn: &Connection, sha256: &str) -> Result<bool, String> {
+    conn.execute("DELETE FROM copy_pick WHERE sha256 = ?1", [sha256])
+        .map(|dropped| dropped > 0)
+        .map_err(|e| format!("dropping the pick of {sha256}: {e}"))
+}
+
+/// Every pick's id, by digest. Of two picks in one set the higher id is the
+/// later and wins.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub fn picks(conn: &Connection) -> Result<BTreeMap<String, i64>, String> {
+    conn.prepare("SELECT sha256, id FROM copy_pick")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| format!("reading the picks: {e}"))
+}
+
+/// Every measured file's page height, by digest: `None` for a file whose
+/// page headers read nothing. A digest never measured has no entry.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub fn heights(conn: &Connection) -> Result<HashMap<String, Option<u32>>, String> {
+    conn.prepare("SELECT sha256, height FROM page_height")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| format!("reading the page heights: {e}"))
+}
+
+/// Store `sha256`'s page height, `None` where no page header read. A digest
+/// measured again holds the later height.
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub(crate) fn put_height(
+    conn: &Connection,
+    sha256: &str,
+    height: Option<u32>,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO page_height (sha256, height) VALUES (?1, ?2)
+         ON CONFLICT (sha256) DO UPDATE SET height = excluded.height, measured_at = datetime('now')",
+        rusqlite::params![sha256, height],
+    )
+    .map(drop)
+    .map_err(|e| format!("storing the page height of {sha256}: {e}"))
+}
+
+/// Work `work_id`'s spares, by edition key, each edition's in pick order. An
+/// edition with no spare has no entry.
+///
+/// # Errors
+///
+/// If the store refuses the read, or a row holds a `how` this build does not
+/// know.
+pub fn spares_of(
+    conn: &Connection,
+    work_id: i64,
+) -> Result<BTreeMap<String, Vec<SpareRow>>, String> {
+    let failed = |e: rusqlite::Error| format!("reading the spares of work {work_id}: {e}");
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.key, s.sha256, s.path, s.pages, s.how, s.pair_id, s.ordinal
+               FROM spare s JOIN edition e ON e.id = s.edition_id
+              WHERE e.work_id = ?1
+              ORDER BY s.ordinal, s.path",
+        )
+        .map_err(failed)?;
+    let mut rows = stmt.query([work_id]).map_err(failed)?;
+    let mut spares: BTreeMap<String, Vec<SpareRow>> = BTreeMap::new();
+    while let Some(row) = rows.next().map_err(failed)? {
+        let path: String = row.get(2).map_err(failed)?;
+        let how: String = row.get(4).map_err(failed)?;
+        let spare = SpareRow {
+            sha256: row.get(1).map_err(failed)?,
+            pages: row.get(3).map_err(failed)?,
+            how: How::parse(&how)
+                .ok_or_else(|| format!("the spare {path} has an unknown how {how}"))?,
+            pair: row.get(5).map_err(failed)?,
+            ordinal: row.get(6).map_err(failed)?,
+            path,
+        };
+        spares
+            .entry(row.get(0).map_err(failed)?)
+            .or_default()
+            .push(spare);
+    }
+    Ok(spares)
+}
+
+/// One file of an edition's copies, as an admin's list of them shows it
+/// (spec §8): a file of the copy the edition shows, or a spare.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyCard {
+    pub sha256: String,
+    pub path: String,
+    pub pages: u32,
+    /// Its page height, `None` where no derive has measured it or none of
+    /// its page headers read.
+    pub height: Option<u32>,
+    /// A file of the shown copy rather than a spare.
+    pub shown: bool,
+    /// On a shown file, the step that showed it; `None` on a spare, and on
+    /// an edition no derive has written one for.
+    pub shown_by: Option<ShownBy>,
+    /// A spare's `spare.how`. A shown file is [`How::Content`] where a
+    /// stored pair joined its edition to the work, and [`How::Name`] where
+    /// its name filed it there.
+    pub how: How,
+    /// The stored pair that scored this file, and its score: only a pair
+    /// naming the file's digest. Every file a moving edition brings, and the
+    /// edition showing one of them, carry the pair that linked the set, which
+    /// may name another file; shown on this one, it would read as the score
+    /// of pages it never compared, and a Split from its row would split a
+    /// pair that never scored it.
+    pub pair: Option<(i64, f64)>,
+    /// Whether an admin's pick names its digest.
+    pub picked: bool,
+}
+
+/// Work `work_id`'s copies, by edition key, for each edition holding a
+/// spare: the shown copy's files in member order, then the spares in pick
+/// order. An edition with no spare has no entry, as it has no copy to choose.
+///
+/// # Errors
+///
+/// If the store refuses the read, or a row holds a `how` or `shown_by` this
+/// build does not know.
+pub fn copies_of(
+    conn: &Connection,
+    work_id: i64,
+) -> Result<BTreeMap<String, Vec<CopyCard>>, String> {
+    let failed = |e: rusqlite::Error| format!("reading the copies of work {work_id}: {e}");
+    // One statement, so the members and the spares are read from one state
+    // of the store. A pair is joined only where it names the file's digest.
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.key, 0 AS spare, m.ordinal, m.path, m.sha256, m.pages,
+                    CASE WHEN e.joined_by IS NULL THEN 'name' ELSE 'content' END,
+                    e.shown_by, cm.id, cm.v, ph.height,
+                    EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = m.sha256)
+               FROM edition e
+               JOIN member m ON m.edition_id = e.id
+               LEFT JOIN content_match cm
+                      ON cm.id = e.joined_by AND m.sha256 IN (cm.sha_a, cm.sha_b)
+               LEFT JOIN page_height ph ON ph.sha256 = m.sha256
+              WHERE e.work_id = ?1
+                AND EXISTS (SELECT 1 FROM spare s WHERE s.edition_id = e.id)
+             UNION ALL
+             SELECT e.key, 1, s.ordinal, s.path, s.sha256, s.pages, s.how,
+                    NULL, cm.id, cm.v, ph.height,
+                    EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = s.sha256)
+               FROM spare s
+               JOIN edition e ON e.id = s.edition_id
+               LEFT JOIN content_match cm
+                      ON cm.id = s.pair_id AND s.sha256 IN (cm.sha_a, cm.sha_b)
+               LEFT JOIN page_height ph ON ph.sha256 = s.sha256
+              WHERE e.work_id = ?1
+              ORDER BY 1, 2, 3, 4",
+        )
+        .map_err(failed)?;
+    let mut rows = stmt.query([work_id]).map_err(failed)?;
+    let mut copies: BTreeMap<String, Vec<CopyCard>> = BTreeMap::new();
+    while let Some(row) = rows.next().map_err(failed)? {
+        let path: String = row.get(3).map_err(failed)?;
+        let how: String = row.get(6).map_err(failed)?;
+        let shown_by: Option<String> = row.get(7).map_err(failed)?;
+        let pair: Option<i64> = row.get(8).map_err(failed)?;
+        let card = CopyCard {
+            sha256: row.get(4).map_err(failed)?,
+            pages: row.get(5).map_err(failed)?,
+            height: row.get(10).map_err(failed)?,
+            shown: !row.get::<_, bool>(1).map_err(failed)?,
+            shown_by: shown_by
+                .map(|by| {
+                    ShownBy::parse(&by)
+                        .ok_or_else(|| format!("the copy {path} is shown by an unknown {by}"))
+                })
+                .transpose()?,
+            how: How::parse(&how)
+                .ok_or_else(|| format!("the copy {path} has an unknown how {how}"))?,
+            pair: match pair {
+                Some(id) => Some((id, row.get(9).map_err(failed)?)),
+                None => None,
+            },
+            picked: row.get(11).map_err(failed)?,
+            path,
+        };
+        copies
+            .entry(row.get(0).map_err(failed)?)
+            .or_default()
+            .push(card);
+    }
+    Ok(copies)
+}
+
+/// An edition of a set whose copies are each an edition of their own
+/// (copies spec §5), as an admin's panel shows it, so the panel can name
+/// every edition of the set a Split takes, and offer the plain key from each
+/// with what a copy's row tells of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetCard {
+    /// The key the set's best copy keeps: the edition's own on that copy.
+    pub key: String,
+    /// The digest of the edition's first member, which a pick of its copy
+    /// names.
+    pub sha256: String,
+    /// Whether an admin's pick names one of its members.
+    pub picked: bool,
+    /// The first member's path.
+    pub path: String,
+    /// The page height §3 reads for the copy: its largest member's, `None`
+    /// where none is measured or no page header read.
+    pub height: Option<u32>,
+    /// [`How::Content`] where a stored pair joined the edition to the work,
+    /// and [`How::Name`] where its name filed it there, as a shown file's.
+    pub how: How,
+    /// The pair that joined it, and its score, where that pair names one of
+    /// its members, as on a copy's row.
+    pub pair: Option<(i64, f64)>,
+}
+
+/// Work `work_id`'s editions that are a set's copies each shown apart, and
+/// the edition keeping that set's key, by key. An edition of no such set has
+/// no entry.
+///
+/// # Errors
+///
+/// If the store refuses the read, or a row holds a `how` this build does not
+/// know.
+pub fn sets_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<String, SetCard>, String> {
+    let failed = |e: rusqlite::Error| format!("reading the copy editions of work {work_id}: {e}");
+    // An edition with no member shows no copy to pick, so the join to its
+    // first member leaves it out.
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.key, COALESCE(e.copy_of, e.key), m.sha256, m.path,
+                    (SELECT ph.height FROM member l
+                       LEFT JOIN page_height ph ON ph.sha256 = l.sha256
+                      WHERE l.edition_id = e.id
+                      ORDER BY l.pages DESC, l.ordinal LIMIT 1),
+                    CASE WHEN e.joined_by IS NULL THEN 'name' ELSE 'content' END,
+                    cm.id, cm.v,
+                    EXISTS (SELECT 1 FROM member p JOIN copy_pick c ON c.sha256 = p.sha256
+                             WHERE p.edition_id = e.id)
+               FROM edition e
+               JOIN member m
+                 ON m.id = (SELECT f.id FROM member f WHERE f.edition_id = e.id
+                             ORDER BY f.ordinal LIMIT 1)
+               LEFT JOIN content_match cm
+                      ON cm.id = e.joined_by
+                     AND EXISTS (SELECT 1 FROM member n WHERE n.edition_id = e.id
+                                    AND n.sha256 IN (cm.sha_a, cm.sha_b))
+              WHERE e.work_id = ?1
+                AND (e.copy_of IS NOT NULL
+                     OR EXISTS (SELECT 1 FROM edition c
+                                 WHERE c.work_id = e.work_id AND c.copy_of = e.key))",
+        )
+        .map_err(failed)?;
+    let mut rows = stmt.query([work_id]).map_err(failed)?;
+    let mut sets = BTreeMap::new();
+    while let Some(row) = rows.next().map_err(failed)? {
+        let key: String = row.get(0).map_err(failed)?;
+        let path: String = row.get(3).map_err(failed)?;
+        let how: String = row.get(5).map_err(failed)?;
+        let pair: Option<i64> = row.get(6).map_err(failed)?;
+        let card = SetCard {
+            key: row.get(1).map_err(failed)?,
+            sha256: row.get(2).map_err(failed)?,
+            picked: row.get(8).map_err(failed)?,
+            height: row.get(4).map_err(failed)?,
+            how: How::parse(&how)
+                .ok_or_else(|| format!("the copy edition {path} has an unknown how {how}"))?,
+            pair: match pair {
+                Some(id) => Some((id, row.get(7).map_err(failed)?)),
+                None => None,
+            },
+            path,
+        };
+        sets.insert(key, card);
+    }
+    Ok(sets)
+}
+
+/// Work `work_id`'s editions whose set a pick orders, each with the digest
+/// of the first file of the copy Automatic would show, by key
+/// (`edition.automatic`). Every other edition shows that copy already, and
+/// has no entry.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub fn automatic_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<String, String>, String> {
+    let failed =
+        |e: rusqlite::Error| format!("reading the automatic copies of work {work_id}: {e}");
+    conn.prepare("SELECT key, automatic FROM edition WHERE work_id = ?1 AND automatic IS NOT NULL")
+        .map_err(failed)?
+        .query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(failed)?
+        .collect::<Result<_, _>>()
+        .map_err(failed)
+}
+
+#[cfg(test)]
+mod tests;

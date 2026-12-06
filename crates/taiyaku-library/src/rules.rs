@@ -270,9 +270,19 @@ pub struct Resolved {
     /// a file where its name puts it against a match by content (spec §4 of
     /// `2026-11-19-content-matching-volume-joins-design.md`).
     pub series_was_captured: bool,
+    /// Private so only the engine writes it, keeping a range with the volume
+    /// that read it; see [`Resolved::through`].
+    through: Option<f64>,
 }
 
 impl Resolved {
+    /// The last volume of a range (`v01-03` is volume 1 through 3), read by
+    /// the built-in volume rule with `volume`. Any later rule that sets the
+    /// volume clears it, since a range belongs to the volume read with it.
+    pub fn through(&self) -> Option<f64> {
+        self.through
+    }
+
     fn empty() -> Self {
         Self {
             series: None,
@@ -284,6 +294,7 @@ impl Resolved {
             title: None,
             provenance: BTreeMap::new(),
             series_was_captured: false,
+            through: None,
         }
     }
 
@@ -328,16 +339,20 @@ impl Resolved {
     /// `inf` and `NaN` are genuinely *different* resolutions, so treating every
     /// non-finite pair as one answer would suppress a real disagreement to hide
     /// a rendering problem.
-    fn set_number(&mut self, field: Field, rule_id: i64, value: f64) {
+    fn set_number(&mut self, field: Field, rule_id: i64, value: f64) -> bool {
         if !value.is_finite() {
-            return;
+            return false;
         }
         match field {
-            Field::Volume => self.volume = Some(value),
+            Field::Volume => {
+                self.volume = Some(value);
+                self.through = None;
+            }
             Field::Chapter => self.chapter = Some(value),
             _ => unreachable!("only volume and chapter are set through `set_number`"),
         }
         self.provenance.insert(field, rule_id);
+        true
     }
 }
 
@@ -488,7 +503,13 @@ impl Engine {
                 }
                 RuleKind::BuiltinVolume => match taiyaku_read::volume_number_marked(target) {
                     Some(v) => {
-                        resolved.set_number(Field::Volume, rule.id, v);
+                        if resolved.set_number(Field::Volume, rule.id, v) {
+                            // A range goes only on a volume `set_number` took,
+                            // and a non-finite end is refused as a volume is.
+                            resolved.through = taiyaku_read::volume_range_marked(target)
+                                .map(|(_, last)| last)
+                                .filter(|last| last.is_finite());
+                        }
                         (true, None)
                     }
                     None => (false, None),

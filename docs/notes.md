@@ -34148,6 +34148,22 @@ file is, through Raw2's Scan.
   Alpha's file while paused on the branch and Beta's in that second form
   (the same two logs).
 
+*Corrected 2026-12-02, for content matching PR 4a (copies), where a second
+file of the bytes under one directory is a spare, not a member. The
+duplicate test above is renamed
+`a_pass_leaves_a_volume_beside_a_joined_file_moved_while_its_duplicate_stands`
+and asserts a hold: raw 5's moved member, its duplicate a spare, is a stray,
+no pass writes raw 4, and the job ends with raw 5's member at its new path
+beside its spare. Put wrong by hand there, the lookup read from the member's
+own path passes it and Q's arm disabled fails it. With per directory
+removed, the frozen-duplicate test and the other-directory duplicate test
+both pass, as no member of the bytes is at home anywhere, and Q's arm
+disabled fails both. The frozen read's change removed passes the
+frozen-duplicate test, Raw2 holding no member path, and fails
+`derive/tests.rs`'
+`a_copy_added_to_a_paused_directory_and_hashed_before_the_cancel_waits_for_the_scan`,
+whose copy ends as Foo's spare after the Scan.*
+
 ## Character cards from haiyaku (2026-11-25)
 
 A tap on a name in the book reader's look-up mode shows who that is, as of the
@@ -36112,3 +36128,275 @@ leaves the window where it was" holds it.
 **Not covered.** A click on tile 61 is another path: the press focuses the
 tile, and the window is rebuilt around it before the click turns the page.
 No case drives it.
+
+## Content matching PR 4a: copies (2026-12-05)
+
+The copies spec,
+`docs/superpowers/specs/2026-11-22-content-matching-copies-design.md`, says
+what this PR builds, and `docs/status.md` says what it changed and left:
+O338, O343, O401 and O582 narrowed, lines on O54, O89, O238, O239, O243,
+O256, O336, O392, O395, O551, O583 and O584, and O698 to O700, O716 to O720
+and O762 to O764 opened. This section holds what was measured, the rulings
+made while it was built, and the choices the code holds that the spec leaves
+to it.
+
+### The names on the NAS
+
+One listing of the NAS's manga share gave 68678 paths, against 64767 in the
+test library. The parser changed the volume or chapter of none of them: it
+adds ranges and parts only. Four Zelda names of the form
+`v01 - Ocarina of Time - Part 1` first read as parts; the parser now reads a
+part only where nothing but separators lies between the part marker and the
+volume number, since an arc title is not a part. 21 chapter ranges, such as
+the directory `ch01-15`, read as their first chapter, and are left so:
+chapter-only directories make no work, which is PR 5's. JoJo's Parts 1 to 7
+make seven series, one per part, on this branch and on main alike; only a
+rule giving their directory one series name would make their same-numbered
+volumes copies (the spec's §1).
+
+### The branch on a copy of main's store
+
+Task 20 served the branch on a copy of main's store of the test library,
+against a prediction written before the first run (Task 19), five times.
+Runs 1 to 3 found defects that fix rounds then closed. Runs 4 and 5 found
+none: in each, 435 of the prediction's 446 rows match and 11 differ, 6 where
+the prediction was wrong and 5 undecided, none a defect of the branch, and
+run 5's 11 are run 4's. Run 5 ran at the head fix rounds 14 to 16 left.
+
+- **Start order.** The server, started first on the upgraded store, looked
+  nothing up until the startup scan's derive paid the derive the migration
+  records as owed: in run 4 `derive_owed` held its row from 10:21:42.963 to
+  10:21:44.559, with 0 files looked up and 0 pairs added. The first match
+  pass then looked up 418 files, added 44 pairs, 32 of them at the bar, and
+  kept all 223 of main's; in run 5 its marks ran from 11:52:05 to 11:52:14,
+  loadavg 63.51 at the first mark and 65.87 at the 418th.
+- **The upgrade's one lookup of every file.** Fix round 10 measured that
+  pass twice, each on a copy of main's store: 418 files looked up, 44 pairs
+  added, 32 at the bar, 223 kept; first to last mark took 27.351 s and
+  11.749 s, at loads of about 60-69 and 44-48. The time is load-bound here
+  and says little of the NAS; the counts are stable.
+- **Quiet Scans and the switch** (run 5). With each copy an edition off, two
+  Scans looked nothing up: `match_lookup` stayed 418 rows, pairs 267 and
+  `structure_version` 8104. Turned on, the first Scan looked up 52 files,
+  each copy of the 26 two-copy sets once, and pairs went from 267 to 332;
+  the second looked up 0. Turned off, the first Scan looked up 26, the shown
+  copies, forgot the 26 spares' marks and stored nothing; the second looked
+  up 0. So each turn of the switch looks the copy sets' files up once more,
+  as any change to a set's copies looks each other copy up once more.
+  Run 5's head started no pass at the switch, so these lookups waited for
+  the first Scan after it; the switch now starts the pass once its derive
+  commits, so they come at the switch.
+- **Copies paired with the switch on** (run 4). The Scan stored 65 pairs, 47
+  at the bar, and 48 alignments on `-2` keys: 37 sound, 10 fragmented and 1
+  refused.
+  Oshi no Ko v01's two copies pair at V 0.892377, fragmented 213/223, and
+  v12's at V 0.990244, sound 203/205; with the switch off neither pair is
+  stored. English Kobayashi v08 to v08b, a folder of 82 double-page images,
+  is fragmented, 2 of 160, and v08's `ja>ja-2` is the refused one, 0 of 162:
+  stored runs are whole pages, so theirs are empty, though `taiyaku align`
+  on the two folders gives one sound run (O395).
+- **A pick.** Picking v19b, a Scan, undoing the pick, the switch on and a
+  Scan end identical, line by line, to the switch on and a Scan alone; v19
+  and v19b pair at V 0.992157, their alignment sound 254 of 255 (run 5).
+- **Memory and time** (run 4). The server's VmRSS read 108,976 kB at its
+  startup peak (loadavg 47.63) and 43,032 kB 30 s later (loadavg 40.23).
+  Across run 5's three identical startups the peak varied widely, which was
+  not looked into, so no bound is claimed. The CLI's first derive, on a copy
+  of the store, took 3.239 s of 4.335 s elapsed, maxrss 21,180 kB, loadavg
+  47.26 before and 49.40 after. A second Scan wrote nothing.
+
+### Rulings the spec does not hold
+
+- **Flags on a copy no longer shown.** When an edition's shown copy changes
+  (a pick, a better copy, the upgrade over a stitched edition, a renumbered
+  `<key>-N`), derive drops the page flags, spreads and credit pages alike,
+  that sat on the old copy's pages and counts them (`dropped_page_flags`); a
+  flag measures one file's page, and moved by page number it would mark
+  another file's. Credits naming a person, on no page, stay. A copy's hand
+  flags do not follow it to a new key, though positions do.
+- **A replaced file is not a change of copy.** A shown copy replaced in one
+  scan by a file its edition never held inherits the old file's flags by
+  page, as on main, since derive cannot tell it from a rename and a repack.
+- **Ties and holds.** Of two stored editions holding equally much of a set
+  while a copy is paused, the frozen hold keeps the lower edition id. A pick
+  wins over the frozen hold.
+- **Editions left standing.** An edition holding a spare beside a file the
+  derive places nowhere, such as bytes that are no archive, stands and
+  serves the spare, counted in `unretired_editions`, rather than going over
+  a read that may fail only for now. A `<key>-N` edition on a work whose
+  files all show under `<key>` there is retired and counted, even where a
+  rule made it.
+- **Libraries.** A library that reaches copies without the best makes each
+  copy its own edition, even with its switch off (§5's letter).
+- **Removal and content.** Only a spare found by name or bytes keeps a work
+  through a directory's removal; a spare found by content returns to its own
+  series' work at the next derive, as a Split sends it. Two copies are
+  linked by content only where their volume and range end are equal. A
+  content move's old edition goes once every file it holds is filed in a set
+  on another work, and its work stands with no edition and its readers'
+  rows.
+- **Works no group writes.** One loses every edition once each of its files
+  still scanned is a member of other works, two or more; a file gone from
+  the scan does not hold it back, and a file under a paused directory that
+  the frozen derive cannot read holds every edition back, all or none
+  (O698). Its spare rows are those of the derive that last wrote it, so each
+  derive, after its folds, deletes such a row whose file is gone from the
+  scan or that it wrote as another work's member or spare: standing, the row
+  would list a file the work does not hold, or one path as a member and a
+  spare at once. An edition left with no spare shows no copy over another.
+  A paused directory's rows stay, and so does a spare whose directory was
+  removed, unless the derive wrote its path, as no scan can say its file is
+  gone. The clear comes after the folds because a fold places a reader
+  anchored on the folded work's spare at the slot of the page that spare
+  opens, which it reads from the spare row (tested).
+- **Retire's early return.** A derive that filed no spare and brought no
+  file by a content move, on a store where no key is a `<key>-N` and a
+  group wrote every work holding an edition, reads no member row to retire
+  (`may_retire`). A missing work, or one imported from a `taiyaku.json`, is
+  a work no group writes, so on a store holding one each derive reads every
+  member row and asks the scan whether files of such a work that it wrote
+  nowhere are gone. That costs time only, and was not measured.
+- **A rule beside the switch.** With each copy an edition, a rule that takes
+  a copy out of its set retires the copy's edition, and its readers' rows
+  wait on the old work and key until the rule is undone; by reading, a later
+  derive that keys another copy with that key gives that copy the waiting
+  place. Main, with no copies, stitches the two files into one edition and
+  moves both old editions onto that work with their readers' rows; with
+  copies only the shown copy's old edition moves, and the other's rows wait.
+  With three copies, the two orders end with different keys, as the spec's
+  §5 keeps a copy's key; works, members and spares agree.
+- **Titles and shapes.** The shape ruling covers a hand volume, one volume
+  in shape, as the pass reads it. A range a person numbers by hand keeps
+  "Volumes N–M". One volume renamed to another with the same bytes keeps its
+  file-name title, as on main.
+- **A spare's digest in a progress answer.** Before a Split and after its
+  Undo, the mover's place names the moved file, then a spare on the host's
+  work, and a progress answer's `at` can carry it, as `state::spare_digests_of`
+  withholds only the spares of the work asked about. The reader wrote that
+  anchor, so nothing new reaches them. By reading, a rule does the same: once
+  it files a reader's anchored file under another series whose taller copy
+  makes it a spare there, the digest is no spare of the reader's work and no
+  member of its document, so `View::anchor_sent` sends it as stored, another
+  work's spare. The reader saved it while it was a member they read, as main
+  sends a lost file's anchor.
+- **The registry after a request.** Every pick, Split, switch, rules save,
+  move, Remove from this library, link, and removal of a directory or a
+  library reads every work into the registry again before it answers, so a
+  page read at once is served what the request wrote. A move, Remove from
+  this library and a link, the add of a directory another library holds or
+  a New library made with one, derive before they answer, as does a library
+  removal that takes or unlinks a directory, since the links decide which
+  copies are spares (the spec's §5): a library left reaching a copy without
+  its shown copy is served it at once as an edition of its own. A rehearsal
+  writes nothing. Those four routes take the job lock and the derive lease, so each answers 409 while
+  another library job or derive runs, or while a scan is reserved on a
+  directory of a library it leaves or joins; a new directory is derived at
+  the end of its first scan. A link, Remove from this library, a move, a
+  library removal that derives, Remove this directory, a pick and its Undo,
+  a Split and its Undo, a change of the switch and a rules save each kick
+  the fingerprint pass once their derive commits, as a scan's end does: the
+  fingerprint pass reads any file the route brought into a library with
+  matching on, and its idle end starts the match pass, which looks up each
+  file whose mark no longer fits and forgets the marks of files that take
+  no part now, a spare's among them, without a Scan. Remove this directory
+  and a library removal kick only where the removal answers Ok: one that
+  commits and then fails its reconciling derive answers 500 and starts no
+  pass, and the match pass waits for the next kick: a scan's end, another
+  route's, or the server's start. A rehearsal starts no pass. A rules save
+  of the rules as stored kicks too, and its match pass lists once and looks
+  nothing up.
+- **Pairs after a move.** A move can leave no library reaching both copies
+  of a set, as moving a spare's directory into a library that does not reach
+  its shown copy does. The match pass after the move looks both copies up,
+  the copy now an edition of its own and the shown copy whose set changed,
+  and does not pair them: a lookup, a Scan's as well, is offered only files
+  that share a library with matching on with the file it looks up. Pairing
+  copies no library reaches together would change that rule, not the move.
+- **A Split's lookup.** A file's mark records the other copies of its set
+  that take part, and a spare takes no part, so what a Split of a copy
+  joined by content and its Undo look up turns on whether the join made the
+  mover a spare. With each copy an edition off it did: the Split looks up
+  only the mover, where the host stays shown (tested), since the host's
+  mark, recording no copy beside it, still fits after the Split, and the
+  mover's went when the join made it a spare; the Undo makes it a spare
+  again, its mark forgotten, and looks nothing up. With the switch on the
+  join made the mover an edition of the host's work, a copy of the host's
+  edition, so each copy's mark records the other: the Split takes the mover
+  out of the host's set, so neither mark fits and it looks both copies up,
+  and the Undo puts it back and looks both up again, each mark recording the
+  other once more (by reading).
+- **The pass after its own derive.** The derive the match pass runs once a
+  listing has stored a pair at the bar can make files due: a join by content
+  puts two copies in one set, so with each copy an edition on neither copy's
+  mark fits, and with it off one copy becomes a spare, whose mark a listing
+  forgets. The pass lists again after that derive, as after a kick, and ends
+  once a listing finds nothing due, so the same files give the same pairs
+  whatever is pressed after, and a pass with nothing changed looks nothing up
+  and writes nothing (`match_pass/tests.rs`'
+  `a_pass_looks_up_what_its_own_derive_makes_due` and
+  `the_same_files_give_the_same_pairs_whatever_was_pressed_before`). It ends
+  because a derive that changes nothing makes nothing due, and the pass
+  derives only after a lookup has stored a pair not stored before. A pass
+  that derives therefore lists once more than one that does not.
+- **A library removal that only unlinks.** Its rehearsal derives the unlinks
+  in the transaction it rolls back, so the dialog's "What re-deriving
+  without this library would find" says what the removal's derive finds, but
+  for its document lines. The rehearsal derives with documents skipped, as
+  any removal's dry run does, since a reconcile writes and renames hand
+  documents under `<root>/.taiyaku/` and a rollback does not undo a write to
+  disk; so it never fills `repaired_documents`, `unwritable_documents`,
+  `orphan_documents`, `declined_documents` or `stale_documents`, which the
+  removal's reconciling derive after its commit fills. Where every library
+  left reaching a copy reaches its shown copy too and has each copy an
+  edition off, that derive makes the copy a spare and retires its edition:
+  the edition's flags and credits go and its readers' rows wait on its key.
+  The rehearsal counts the positions and notes whose page that retirement
+  takes, and the removal counts them after its own derive, so the counts the
+  dialog draws are the removal's, its document lines aside.
+- **Resuming a pass.** A copy's looked-up mark waits for its set's closing,
+  so a cancel or a restart before the closing leaves the copies due, and the
+  next pass looks them up again, scoring only pairs not stored; a cancelled
+  closing scores again, on the next pass, the set's pairs that fell under
+  the floor. The migration adds the mark's record of a set and a range after
+  forgetting every mark, so no mark is left without them; a mark recording
+  neither, which only `matches::store` writes, in tests, is looked up once
+  more.
+- **The plan's Task 9 fixture text** is wrong under the spec's §5: library B
+  must reach the shown copy too. The plan stays as written.
+
+### Choices the code holds
+
+- A copy within 3% of the tallest copy's page height stays in at §3's height
+  step (`copy_sets::HEIGHT_MARGIN`).
+- A book's panel in the library grid holds its press in the page, not in
+  `SeriesGrid`, which Library draws anew at a letter in the search box, a
+  chip that empties the grid and a load: `volumeTile.ts`'s `useGridPanel`,
+  called by `Library.tsx` beside the Continue row's hook, so a press out, the
+  choice held behind it and a refusal landing later outlive the grid drawn.
+  The grid and the row keep a hook each, as main's `on-select` draws a
+  card's panel and a book's at once; a press answered in either drops the
+  other's detail of that book, or reads it again where that panel is open
+  (`onDerived`, `forget`).
+- A page's height is the height it is drawn at. A JPEG whose EXIF
+  orientation is 5 to 8 is measured by its stored width, the orientation read
+  from its headers by `taiyaku_read::exif_orientation`, which serve draws
+  tiles, covers and resized pages by (O679), so a copy is measured as it is
+  drawn; two EXIF segments, or an orientation outside 1 to 8, measure as
+  stored.
+- A part is spelled `part1`, `part 1`, `pt1`, `pt. 1` or `(1 of 3)`, the
+  last only where its total is 2 or more and its number no larger.
+- A range book is titled "Volumes 1–3", an en dash and no leading zeros, and
+  its slug is `<series>-v01-03`.
+- Two series names agree for a content copy once each is folded to its
+  lowercase letters and digits.
+- A place on a later file of a copy of several files opens its page within
+  the whole copy: each spare row keeps the pages of its copy before it
+  (`spare.pages_before`), a copy edition's member counts them over its
+  members before it, and the same bytes at two places open at the first.
+- A copy with a page file that does not open, or a read of its page or
+  archive the system fails, when it is measured is left unmeasured and
+  measured again at the next derive that wants it; a page that gives no
+  height, as a zip entry the reader refuses, a header no parser reads or
+  bytes that do not decode (a corrupt zstd or LZMA entry, a RAR page off its
+  checksum or refused by its decoder), is skipped, and a copy with no page
+  that gives one is stored as measured with none.

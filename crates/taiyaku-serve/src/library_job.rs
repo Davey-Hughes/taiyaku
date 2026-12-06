@@ -12,12 +12,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// [`crate::ServeState::library_job`]'s lock, which these jobs take one at a
 /// time across the whole store. A scan of any library (`scan_jobs::run`) and
-/// the match pass's derive wait for it. A rule save (`config_api::save_rules`),
-/// a stamp (`stamp::perform`), a move (`libraries_api::move_dir`), a removal
-/// from a library (`libraries_api::unlink_dir`), and a Split and its Undo
-/// (`curation::split_match`, `undo_split`) try it once and refuse in
-/// `waits_for_the_job`'s words. A directory's page holds Move… and Remove from
-/// this library while [`LibraryJob::is_held`] says the lock is held.
+/// the match pass's derive wait for it. A rule save, a stamp, a move, a removal
+/// from a library, a link, a Split, a pick of a copy, their undoing and the
+/// copies switch (`save_rules`, `stamp::perform`, `libraries_api`'s `move_dir`,
+/// `unlink_dir`, `add_dir` and `create_library`, `curation::deriving`) try it
+/// once and refuse in `waits_for_the_job`'s words. A directory's page holds
+/// Move… and Remove from this library while [`LibraryJob::is_held`] says so.
 #[derive(Debug, Default)]
 pub struct LibraryJob {
     lock: Mutex<()>,

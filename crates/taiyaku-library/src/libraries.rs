@@ -36,6 +36,9 @@ pub struct Listed {
     /// Whether the files it reaches are matched by content: on unless an
     /// admin turned it off.
     pub match_by_content: bool,
+    /// Whether each copy of a volume it reaches is an edition of its own
+    /// rather than a spare: off unless an admin turned it on.
+    pub each_copy_an_edition: bool,
 }
 
 /// Every library, by name.
@@ -45,7 +48,10 @@ pub struct Listed {
 /// Returns an error if a read fails.
 pub fn list(conn: &Connection) -> Result<Vec<Listed>, String> {
     let mut libraries = conn
-        .prepare("SELECT id, name, match_by_content FROM library ORDER BY name, id")
+        .prepare(
+            "SELECT id, name, match_by_content, each_copy_an_edition FROM library
+              ORDER BY name, id",
+        )
         .map_err(|e| format!("listing libraries: {e}"))?;
     let rows = libraries
         .query_map([], |r| {
@@ -53,6 +59,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Listed>, String> {
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, bool>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         })
         .map_err(|e| format!("listing libraries: {e}"))?
@@ -66,7 +73,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Listed>, String> {
         )
         .map_err(|e| format!("listing a library's directories: {e}"))?;
     let mut listed = Vec::with_capacity(rows.len());
-    for (id, name, match_by_content) in rows {
+    for (id, name, match_by_content, each_copy_an_edition) in rows {
         let works = works_under(conn, &crate::reach::of_libraries(&roots, &[id]))
             .map_err(|e| format!("counting the works of `{name}`: {e}"))?;
         let paths = dirs
@@ -81,6 +88,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Listed>, String> {
             dirs: paths,
             works,
             match_by_content,
+            each_copy_an_edition,
         });
     }
     Ok(listed)
@@ -250,7 +258,8 @@ pub fn rename(conn: &Connection, id: i64, name: &str) -> Result<String, RenameEr
     }
 }
 
-/// Why [`set_match_by_content`] would not switch a library.
+/// Why [`set_match_by_content`] or [`set_each_copy_an_edition`] would not
+/// switch a library.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SwitchError {
     /// No library has this id.
@@ -286,6 +295,42 @@ pub fn set_match_by_content(conn: &Connection, id: i64, on: bool) -> Result<(), 
 pub fn match_by_content_of(conn: &Connection, id: i64) -> Result<Option<bool>, String> {
     conn.query_row(
         "SELECT match_by_content FROM library WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("looking up library {id}: {e}"))
+}
+
+/// Make each copy of a volume library `id` reaches an edition of its own, or
+/// a spare again, for that library alone. A copy is a spare only while every
+/// library that reaches it has this off.
+///
+/// # Errors
+///
+/// See [`SwitchError`].
+pub fn set_each_copy_an_edition(conn: &Connection, id: i64, on: bool) -> Result<(), SwitchError> {
+    match conn.execute(
+        "UPDATE library SET each_copy_an_edition = ?2 WHERE id = ?1",
+        rusqlite::params![id, on],
+    ) {
+        Ok(0) => Err(SwitchError::Missing(id)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(SwitchError::Failed(format!(
+            "switching each copy an edition for library {id}: {e}"
+        ))),
+    }
+}
+
+/// Whether library `id` makes each copy an edition of its own, if there is
+/// one.
+///
+/// # Errors
+///
+/// Returns an error if the read fails.
+pub fn each_copy_an_edition_of(conn: &Connection, id: i64) -> Result<Option<bool>, String> {
+    conn.query_row(
+        "SELECT each_copy_an_edition FROM library WHERE id = ?1",
         [id],
         |r| r.get(0),
     )

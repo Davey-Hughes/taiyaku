@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 
 use super::{
-    DeriveReport, Documents, Entry, Group, GroupKey, Mode, Placed, Setup, derive_in, digest,
-    held_work, own_key_of, parent_of, read_input, series_id_of, setup,
+    Candidate, DeriveReport, Documents, Entry, Group, GroupKey, Mode, Placed, Setup, derive_in,
+    digest, held_work, own_key_of, parent_of, read_input, series_id_of, setup,
 };
 use crate::progress::{Outcome, Step, Watch};
 use crate::scan::Root;
@@ -288,24 +288,42 @@ impl Watch for Quiet<'_> {
 }
 
 /// The groups an early pass writes, of every group it placed: those keeping
-/// design §7's three rules, so a volume a reader sees early is written once,
-/// whole, where the full derive leaves it. 1: no entry still to hash names it
-/// by its own key, so it holds every member and the hub one derive gives it, a
-/// copy aside ([`super::own_key_of`]). 2: no work holds it ([`address_held`],
-/// [`bytes_held`]), so its write is an insert and the pass counts new volumes
-/// alone. 3: none of its files sits in a directory a stored match names
-/// ([`named_directories`]), so no join or follow at the end moves it.
+/// design §7's three rules and the copies' fourth, so a volume a reader sees
+/// early is written once, whole, where the full derive leaves it. 1: no entry
+/// still to hash names it by its own key, so it holds every member and the hub
+/// one derive gives it, a copy aside ([`super::own_key_of`]). 2: no work holds
+/// it ([`address_held`], [`bytes_held`]), so its write is an insert and the
+/// pass counts new volumes alone. 3: none of its files sits in a directory a
+/// stored match names ([`named_directories`]), so no join or follow moves it.
 pub(super) fn early_writes(
     conn: &Connection,
     groups: &BTreeMap<GroupKey, Group>,
     waiting: &super::Waiting,
+    named_before: &BTreeSet<GroupKey>,
+    unmeasured: &HashSet<String>,
     placed: &Placed,
 ) -> Result<BTreeSet<GroupKey>, String> {
     let named = named_directories(conn, &waiting.entries, &waiting.frozen)?;
     let mut series: HashMap<&str, Option<i64>> = HashMap::new();
     let mut writes = BTreeSet::new();
     for (key, group) in groups {
-        if waiting.keys.contains(key) || in_a_named_directory(group, &named) {
+        // Rule 3 over the groups as placed too ([`named_groups`]), as the pick
+        // reads heights a pass has not measured.
+        if waiting.keys.contains(key)
+            || named_before.contains(key)
+            || in_a_named_directory(group, &named)
+        {
+            continue;
+        }
+        // The copies' fourth rule: a pass measures nothing, so a set whose
+        // order waits on a height the store lacks waits for the full derive,
+        // whose height step could show another copy of it.
+        if group
+            .editions
+            .values()
+            .flatten()
+            .any(|candidate| unmeasured.contains(&candidate.path))
+        {
             continue;
         }
         let series_id = if let Some(id) = series.get(group.series.as_str()) {
@@ -354,10 +372,11 @@ fn address_held(
         })
 }
 
-/// Whether any member holds the bytes of one of `group`'s files, a copy's
-/// being its primary's. Such bytes wait for the full derive to say where they
-/// go: its import finds a work by content before its address, so a pass
-/// writing them could take a work from under its own address.
+/// Whether any member holds the bytes of one of `group`'s files
+/// ([`held_files`]), a copy's being its primary's. Such bytes wait for the
+/// full derive to say where they go: its import finds a work by content before
+/// its address, so a pass writing them could take a work from under its own
+/// address.
 fn bytes_held(conn: &Connection, group: &Group) -> Result<bool, String> {
     let mut held = conn
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM member WHERE sha256 = ?1)")
@@ -367,7 +386,7 @@ fn bytes_held(conn: &Connection, group: &Group) -> Result<bool, String> {
                 group.series
             )
         })?;
-    for candidate in group.editions.values().flatten() {
+    for candidate in held_files(group) {
         if held
             .query_row([&candidate.sha256], |r| r.get(0))
             .map_err(|e| format!("looking for a member holding `{}`: {e}", candidate.path))?
@@ -376,6 +395,23 @@ fn bytes_held(conn: &Connection, group: &Group) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// The key of every group, as `place` filed them, holding a file in a
+/// directory [`named_directories`] answers. The content step can move such a
+/// group's edition out, seated by heights an early pass has not measured, and
+/// leave the group in no named directory, where the full derive moves nothing.
+pub(super) fn named_groups(
+    conn: &Connection,
+    groups: &BTreeMap<GroupKey, Group>,
+    waiting: &super::Waiting,
+) -> Result<BTreeSet<GroupKey>, String> {
+    let named = named_directories(conn, &waiting.entries, &waiting.frozen)?;
+    Ok(groups
+        .iter()
+        .filter(|(_, group)| in_a_named_directory(group, &named))
+        .map(|(key, _)| key.clone())
+        .collect())
 }
 
 /// Every directory (root, then parent path) holding a file a stored match
@@ -462,10 +498,10 @@ fn named_directories(
     Ok(named)
 }
 
-/// Whether one of `group`'s files, a primary or a copy, sits in a directory
-/// [`named_directories`] answered.
+/// Whether one of `group`'s files ([`held_files`]), or a copy of one, sits in
+/// a directory [`named_directories`] answered.
 fn in_a_named_directory(group: &Group, named: &HashMap<i64, HashSet<String>>) -> bool {
-    group.editions.values().flatten().any(|candidate| {
+    held_files(group).any(|candidate| {
         std::iter::once((candidate.root_id, &candidate.rel_path))
             .chain(
                 candidate
@@ -478,6 +514,14 @@ fn in_a_named_directory(group: &Group, named: &HashMap<i64, HashSet<String>>) ->
                     .get(&root_id)
                     .is_some_and(|directories| directories.contains(parent_of(rel_path)))
             })
+    })
+}
+
+/// Every file `group` holds: each one its editions show, and each spare they
+/// keep, which a reader never sees but the full derive places with the rest.
+fn held_files(group: &Group) -> impl Iterator<Item = &Candidate> {
+    group.editions.values().flatten().flat_map(|candidate| {
+        std::iter::once(candidate).chain(candidate.spares.iter().map(|spare| &spare.candidate))
     })
 }
 

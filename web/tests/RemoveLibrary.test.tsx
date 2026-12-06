@@ -189,10 +189,10 @@ describe('RemoveLibrary', () => {
     )
   })
 
-  it('says a removal takes only what no other library holds, changes no archive, and says where a staying work’s documents go (O256)', async () => {
+  it('says a removal takes what no other library holds, works out again the copies and matches by content of what stays, changes no archive, and says where a staying work’s documents go (O256)', async () => {
     const host = await shown()
     expect(host.querySelector('.irreversible')?.textContent).toBe(
-      "Nothing here can be undone from this screen. What goes is everything derived from files no other library's directories hold, and everything anybody recorded against a work that goes. No archive on disk is changed. A work that stays takes its documents under .taiyaku/ to the directory that now holds its files, if that directory keeps documents; the report after the removal lists any left behind as orphaned documents.",
+      "Nothing here can be undone from this screen. What goes is everything derived from files no other library's directories hold, and everything anybody recorded against a work that goes. What stays has its copies and matches by content worked out again, which can retire an edition or drop what was set on one. No archive on disk is changed. A work that stays takes its documents under .taiyaku/ to the directory that now holds its files, if that directory keeps documents; the report after the removal lists any left behind as orphaned documents.",
     )
   })
 

@@ -116,7 +116,7 @@ describe('UnlinkRoot', () => {
       ],
       [
         'kept',
-        'Kids keeps the directory, its works and everything recorded against them; none of it is deleted.',
+        'Kids keeps the directory and its works. Its copies and matches by content are worked out again, which can retire an edition or drop what was set on one.',
       ],
       ['Remove from Manga', 'Cancel'],
     ])
@@ -151,7 +151,7 @@ describe('UnlinkRoot', () => {
       ],
       [
         'kept',
-        'Kids and Teens keep the directory, its works and everything recorded against them; none of it is deleted.',
+        'Kids and Teens keep the directory and its works. Its copies and matches by content are worked out again, which can retire an edition or drop what was set on one.',
       ],
       ['Remove from Manga', 'Cancel'],
     ])

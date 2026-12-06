@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_thirty_three() {
-    assert_eq!(SCHEMA_VERSION, 33);
+fn the_schema_version_is_thirty_six() {
+    assert_eq!(SCHEMA_VERSION, 36);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4129,6 +4129,406 @@ fn migration_33_counts_nothing_a_held_directory_included() {
     );
 }
 
+/// Every table, index and trigger with its SQL, but the edition table, whose
+/// definition a migration adding one of its columns rewrites.
+fn schema_but_edition(conn: &Connection) -> Vec<Vec<String>> {
+    rows_of(
+        conn,
+        "SELECT type, name, sql FROM sqlite_master WHERE name <> 'edition'
+          ORDER BY type, name",
+    )
+}
+
+/// Migration `to` adds `column` to `edition` and nothing else: the
+/// editions stored stand, the column NULL on each, and it takes a value.
+fn adds_one_edition_column(to: usize, column: &str) {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..to - 1]).expect("migrates to the one before");
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 'alpha-1', 'Alpha 1', 'rtl', 'raw');
+         INSERT INTO edition (id, work_id, key, label, shown_by)
+         VALUES (70, 7, 'raw', 'Raw', 'pages'), (71, 7, 'raw-2', 'Raw', NULL);",
+    )
+    .expect("seeds a work and two editions");
+    let columns = columns_of(&conn, "edition");
+    let rest = schema_but_edition(&conn);
+
+    migrate_with(&conn, &MIGRATIONS[..to]).expect("migrates");
+
+    assert_eq!(
+        version(&conn).expect("reads the version"),
+        u32::try_from(to).expect("a version")
+    );
+    let mut with = columns.clone();
+    with.push(column.to_owned());
+    assert_eq!(columns_of(&conn, "edition"), with, "one column more");
+    assert_eq!(schema_but_edition(&conn), rest, "and nothing else");
+    assert_eq!(
+        rows_of(
+            &conn,
+            &format!("SELECT id, key, shown_by, {column} FROM edition ORDER BY id")
+        ),
+        [
+            ["Integer(70)", "Text(\"raw\")", "Text(\"pages\")", "Null"],
+            ["Integer(71)", "Text(\"raw-2\")", "Null", "Null"],
+        ],
+        "each edition stands, the new column NULL"
+    );
+    assert_eq!(
+        conn.execute(
+            &format!("UPDATE edition SET {column} = 'raw' WHERE id = 71"),
+            []
+        ),
+        Ok(1),
+        "it takes a value"
+    );
+}
+
+/// **Migration 35 adds `copy_of`**, the key a copy edition's set keeps.
+#[test]
+fn migration_35_adds_copy_of_and_nothing_else() {
+    adds_one_edition_column(35, "copy_of");
+}
+
+/// **Migration 36 adds `automatic`**, the copy the automatic order would show
+/// beside a pick.
+#[test]
+fn migration_36_adds_automatic_and_nothing_else() {
+    adds_one_edition_column(36, "automatic");
+}
+
+/// **Migration 34 forgets every lookup and keeps every pair.** From this
+/// version a lookup offers a file only files of its own shape, and each mark
+/// stored before it is from a lookup that offered range books as their first
+/// volumes, so every file is due again. A pair is kept as stored, a split
+/// one too, since a pair is known by its digests and never scored again.
+#[test]
+fn migration_34_forgets_every_lookup_and_keeps_every_pair() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..33]).expect("migrates to 33");
+    conn.execute_batch(
+        "INSERT INTO content_match
+           (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, runs)
+         VALUES (5, 'd-a', 'd-c', 0.7, 28, 40, 40, 40, 40, '[[0,27,0,27]]'),
+                (6, 'd-c', 'd-d', 0.97, 39, 40, 40, 40, 40, '[]');
+         UPDATE content_match SET state = 'split', split_group = 6 WHERE id = 6;
+         INSERT INTO match_lookup (sha256, fingerprint_version, scorer_version)
+         VALUES ('d-a', 1, 1), ('d-b', 1, 1), ('d-c', 1, 1), ('d-d', 1, 1);",
+    )
+    .expect("seeds a schema-33 store's pairs and marks");
+    let pairs = rows_of(&conn, "SELECT * FROM content_match ORDER BY id");
+    assert_eq!(
+        (
+            pairs.len(),
+            rows_of(&conn, "SELECT sha256 FROM match_lookup").len()
+        ),
+        (2, 4),
+        "the fixture: two pairs and four marks"
+    );
+
+    migrate_with(&conn, &MIGRATIONS[..34]).expect("migrates to 34");
+
+    assert_eq!(version(&conn).expect("reads the version"), 34);
+    assert_eq!(
+        rows_of(&conn, "SELECT sha256 FROM match_lookup"),
+        Vec::<Vec<String>>::new(),
+        "no file is marked looked up"
+    );
+    assert_eq!(
+        rows_of(&conn, "SELECT * FROM content_match ORDER BY id"),
+        pairs,
+        "each pair as it was stored"
+    );
+}
+
+/// **Migration 34 records that a derive is owed where a work is stored.**
+/// Each work stored reads a NULL range end until a derive writes it, so the
+/// match pass waits for that derive. A store holding no work, as every store
+/// made new does, has no end to wait for and holds no row.
+#[test]
+fn migration_34_records_a_derive_owed_where_a_work_is_stored() {
+    let owed_after = |seed: &str| {
+        let conn = Connection::open_in_memory().expect("in-memory connection");
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys on, as `Library::open` sets them");
+        migrate_with(&conn, &MIGRATIONS[..33]).expect("migrates to 33");
+        conn.execute_batch(seed).expect("seeds a schema-33 store");
+        migrate_with(&conn, &MIGRATIONS[..34]).expect("migrates to 34");
+        rows_of(&conn, "SELECT id FROM derive_owed")
+    };
+
+    assert_eq!(
+        owed_after(
+            "INSERT INTO work (id, content_key, slug, title, reading, hub)
+             VALUES (7, 'k7', 'alpha-1', 'Alpha 1', 'rtl', 'raw');"
+        ),
+        [["Integer(1)"]],
+        "a store holding a work: a derive is owed"
+    );
+    assert_eq!(
+        owed_after(""),
+        Vec::<Vec<String>>::new(),
+        "a store holding no work: none is"
+    );
+    let new = Connection::open_in_memory().expect("in-memory connection");
+    migrate(&new).expect("migrates a new store");
+    assert_eq!(
+        rows_of(&new, "SELECT id FROM derive_owed"),
+        Vec::<Vec<String>>::new(),
+        "a store made new: none is"
+    );
+}
+
+/// **Migration 34 adds the copies' tables and columns.** A spare is found by
+/// one of three hows, goes with its edition and outlives its directory and its
+/// pair; a pick is one per digest and outlives its account; a page height may
+/// be unknown but always names a digest; `shown_by` names one of the four
+/// steps; the copies switch is off and boolean. Every row already stored
+/// stands, each new column NULL or off.
+#[test]
+fn migration_34_adds_the_copies_tables_and_columns() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..33]).expect("migrates to 33");
+    conn.execute_batch(
+        "INSERT INTO library (id, name) VALUES (70, 'Shelf');
+         INSERT INTO root (id, path) VALUES (7, '/srv/manga');
+         INSERT INTO library_root (library_id, root_id) VALUES (70, 7);
+         INSERT INTO user (id, name, password_hash, every_library) VALUES (2, 'a', 'x', 1);
+         INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 'alpha-1', 'Alpha 1', 'rtl', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (70, 7, 'raw', 'Raw'), (71, 7, 'en', 'English');
+         INSERT INTO content_match
+           (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, runs)
+         VALUES (5, 'd-a', 'd-b', 0.97, 1, 1, 1, 1, 1, '[]');",
+    )
+    .expect("seeds a schema-33 library, work, editions and pair");
+
+    migrate_with(&conn, &MIGRATIONS[..34]).expect("migrates to 34");
+
+    assert_eq!(version(&conn).expect("reads the version"), 34);
+    assert_eq!(
+        rows_of(&conn, "SELECT id, shown_by FROM edition ORDER BY id"),
+        [["Integer(70)", "Null"], ["Integer(71)", "Null"]],
+        "each edition stands, shown by no step"
+    );
+    assert_eq!(
+        rows_of(&conn, "SELECT id, volume_end FROM work"),
+        [["Integer(7)", "Null"]],
+        "the work stands, a book of one volume"
+    );
+    conn.execute("INSERT INTO library (id, name) VALUES (80, 'Later')", [])
+        .expect("a library made after the migration");
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id, each_copy_an_edition FROM library ORDER BY id"
+        ),
+        [["Integer(70)", "Integer(0)"], ["Integer(80)", "Integer(0)"]],
+        "Shelf, and a library made later, keep their copies spares"
+    );
+    assert_eq!(
+        columns_of(&conn, "spare"),
+        [
+            "id",
+            "edition_id",
+            "sha256",
+            "root_id",
+            "path",
+            "pages",
+            "how",
+            "pair_id",
+            "ordinal",
+            "pages_before"
+        ]
+    );
+    assert_eq!(
+        columns_of(&conn, "copy_pick"),
+        ["id", "sha256", "picked_by", "picked_at"]
+    );
+    assert_eq!(
+        columns_of(&conn, "page_height"),
+        ["sha256", "height", "measured_at"]
+    );
+
+    let spare =
+        "INSERT INTO spare (edition_id, sha256, root_id, path, pages, how, pair_id, ordinal)
+                 VALUES (?1, 'd-x', 7, ?2, 10, ?3, ?4, 0)";
+    for (edition, path, how, pair, why) in [
+        (70, "/srv/manga/a/v01b.cbz", "name", None, "a spare by name"),
+        (
+            70,
+            "/srv/manga/a/v01c.cbz",
+            "bytes",
+            None,
+            "a spare by bytes",
+        ),
+        (
+            71,
+            "/srv/manga/b/v01.cbz",
+            "content",
+            Some(5),
+            "a spare by its pair",
+        ),
+        (
+            71,
+            "/srv/manga/a/v01b.cbz",
+            "name",
+            None,
+            "a path in a second edition",
+        ),
+    ] {
+        assert_eq!(
+            conn.execute(spare, rusqlite::params![edition, path, how, pair]),
+            Ok(1),
+            "{why} is stored"
+        );
+    }
+    for (path, how, why) in [
+        ("/srv/manga/a/v01d.cbz", "other", "a how none of the three"),
+        (
+            "/srv/manga/a/v01b.cbz",
+            "name",
+            "a path twice in one edition",
+        ),
+    ] {
+        let wrote = conn.execute(spare, rusqlite::params![70, path, how, None::<i64>]);
+        assert!(wrote.is_err(), "{why} is refused: {wrote:?}");
+    }
+    assert_eq!(
+        rows_of(&conn, "SELECT DISTINCT pages_before FROM spare"),
+        [["Integer(0)"]],
+        "a spare stored with no pages before it counts none, as a copy of one file"
+    );
+    let before = conn.execute(
+        "UPDATE spare SET pages_before = -1 WHERE path = '/srv/manga/a/v01c.cbz'",
+        [],
+    );
+    assert!(
+        before.is_err(),
+        "no copy has fewer than no pages before a file: {before:?}"
+    );
+
+    let shown_by = "UPDATE edition SET shown_by = ?1 WHERE id = 70";
+    for step in ["pick", "height", "pages", "name"] {
+        assert_eq!(conn.execute(shown_by, [step]), Ok(1), "{step} is a step");
+    }
+    assert!(
+        conn.execute(shown_by, ["other"]).is_err(),
+        "no other step is stored"
+    );
+    let switch = "UPDATE library SET each_copy_an_edition = ?1 WHERE id = 70";
+    for on in [1, 0] {
+        assert_eq!(conn.execute(switch, [on]), Ok(1), "{on} is a switch");
+    }
+    assert!(
+        conn.execute(switch, [2]).is_err(),
+        "the switch is 0 or 1 and nothing else"
+    );
+
+    let pick = "INSERT INTO copy_pick (sha256, picked_by) VALUES (?1, 2)";
+    assert_eq!(conn.execute(pick, ["d-a"]), Ok(1), "a pick of d-a");
+    assert!(
+        conn.execute(pick, ["d-a"]).is_err(),
+        "a second row for d-a is refused"
+    );
+    let height = "INSERT INTO page_height (sha256, height) VALUES (?1, ?2)";
+    assert_eq!(
+        conn.execute(height, rusqlite::params!["d-a", 1600]),
+        Ok(1),
+        "a height"
+    );
+    assert_eq!(
+        conn.execute(height, rusqlite::params!["d-b", None::<i64>]),
+        Ok(1),
+        "a file measured whose headers read nothing"
+    );
+    assert!(
+        conn.execute(height, rusqlite::params![None::<String>, 1600])
+            .is_err(),
+        "no height is stored without a digest"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT sha256, picked_by, picked_at IS NOT NULL FROM copy_pick"
+        ),
+        [[r#"Text("d-a")"#, "Integer(2)", "Integer(1)"]],
+        "the pick names its account and its time"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT sha256, height, measured_at IS NOT NULL FROM page_height ORDER BY sha256"
+        ),
+        [
+            [r#"Text("d-a")"#, "Integer(1600)", "Integer(1)"],
+            [r#"Text("d-b")"#, "Null", "Integer(1)"]
+        ],
+        "each height names its time"
+    );
+
+    conn.execute("DELETE FROM user WHERE id = 2", [])
+        .expect("the account goes");
+    conn.execute("DELETE FROM content_match WHERE id = 5", [])
+        .expect("the pair goes");
+    conn.execute("DELETE FROM root WHERE id = 7", [])
+        .expect("the directory goes");
+    assert_eq!(
+        rows_of(&conn, "SELECT sha256, picked_by FROM copy_pick"),
+        [[r#"Text("d-a")"#, "Null"]],
+        "the pick stands, made by no account"
+    );
+    let spares = "SELECT edition_id, path, root_id, pair_id FROM spare ORDER BY edition_id, path";
+    assert_eq!(
+        rows_of(&conn, spares),
+        [
+            [
+                "Integer(70)",
+                r#"Text("/srv/manga/a/v01b.cbz")"#,
+                "Null",
+                "Null"
+            ],
+            [
+                "Integer(70)",
+                r#"Text("/srv/manga/a/v01c.cbz")"#,
+                "Null",
+                "Null"
+            ],
+            [
+                "Integer(71)",
+                r#"Text("/srv/manga/a/v01b.cbz")"#,
+                "Null",
+                "Null"
+            ],
+            [
+                "Integer(71)",
+                r#"Text("/srv/manga/b/v01.cbz")"#,
+                "Null",
+                "Null"
+            ],
+        ],
+        "every spare stands, under no directory and found by no pair"
+    );
+    conn.execute("DELETE FROM edition WHERE id = 70", [])
+        .expect("the raw edition goes");
+    assert_eq!(
+        rows_of(&conn, "SELECT edition_id, path FROM spare ORDER BY path"),
+        [
+            ["Integer(71)", r#"Text("/srv/manga/a/v01b.cbz")"#],
+            ["Integer(71)", r#"Text("/srv/manga/b/v01.cbz")"#]
+        ],
+        "the raw edition's spares went with it and the English stand"
+    );
+}
+
 /// An entry no member names holds no reading: a reading held here is what a
 /// paused directory's derive reads in place of the entry's own (O320), and no
 /// work was written from one.
@@ -4559,5 +4959,75 @@ fn a_directory_shared_by_two_libraries_takes_the_one_it_was_the_last_of() {
         rows_of(&conn, LINKS),
         links(&[(70, 7), (70, 8)]),
         "Shelf keeps its own two"
+    );
+}
+
+/// A store as the build before copies left it stops at version 33, short of
+/// `034_copies.sql`'s tables, and [`migrate`] upgrades it as it does a real
+/// one: its lookup marks are forgotten, a store holding a work owes a derive,
+/// and each library starts with each copy an edition off.
+#[test]
+fn a_store_from_before_copies_stops_short_of_them_and_migrates_to_them() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    let tables = |conn: &Connection| -> Vec<String> {
+        conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+                AND name IN ('spare', 'copy_pick', 'page_height', 'derive_owed')
+              ORDER BY name",
+        )
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the tables")
+    };
+
+    migrate_to_before_copies(&conn).expect("migrates to before copies");
+
+    assert_eq!(
+        (version(&conn), tables(&conn)),
+        (Ok(33), Vec::<String>::new()),
+        "the version before copies, and none of their tables"
+    );
+    conn.execute_batch(
+        "INSERT INTO library (id, name) VALUES (70, 'Shelf');
+         INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 'foo-1', 'Foo 1', 'rtl', 'raw');
+         INSERT INTO match_lookup (sha256, fingerprint_version, scorer_version)
+         VALUES ('d-a', 1, 1);",
+    )
+    .expect("a library, a work and a lookup mark in that schema");
+
+    migrate(&conn).expect("upgrades");
+
+    assert_eq!(
+        (version(&conn), tables(&conn)),
+        (
+            Ok(SCHEMA_VERSION),
+            ["copy_pick", "derive_owed", "page_height", "spare"]
+                .map(str::to_owned)
+                .to_vec()
+        ),
+        "this build's version, and the copies' tables"
+    );
+    let read = |sql: &str| -> Vec<(i64, Option<f64>)> {
+        conn.prepare(sql)
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    assert_eq!(
+        (
+            read("SELECT count(*), NULL FROM match_lookup"),
+            read("SELECT id, NULL FROM derive_owed"),
+            read("SELECT id, each_copy_an_edition FROM library"),
+            read("SELECT id, volume_end FROM work"),
+        ),
+        (
+            vec![(0, None)],
+            vec![(1, None)],
+            vec![(70, Some(0.0))],
+            vec![(7, None)]
+        ),
+        "no mark, a derive owed, the switch off, and no range's end"
     );
 }

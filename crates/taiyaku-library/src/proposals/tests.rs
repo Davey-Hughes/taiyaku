@@ -3053,19 +3053,20 @@ fn works_moved_counts_moving_members_not_work_rows_that_change_series() {
     // `derive` regroups after the rule lands, and a work whose two members sit
     // in two different roots can shed one of them and keep its own `series_id`.
     //
-    // Both roots below hold the same colour volume — `write_pages` bakes the
-    // absolute directory into its bytes, so the two copies have different
-    // digests and become two members of one work rather than colliding. The
-    // rule is scoped to root A, the shape `preview` writes, so it moves
-    // exactly one of the two.
+    // Both roots below hold a chapter of the same colour volume, c001 under A
+    // and c002 under B, so they become two members of one work. The rule is
+    // scoped to root A, the shape `preview` writes, so it moves exactly one of
+    // the two.
     let a = crate::tests::tempdir("proposals-moved-members-a");
     let b = crate::tests::tempdir("proposals-moved-members-b");
-    for base in [&a, &b] {
+    for (base, chapter) in [(&a, "c001"), (&b, "c002")] {
         write_pages(
             &base
                 .path()
                 .join("Go-Toubun no Hanayome - Full Color Edition")
-                .join("Go-Toubun no Hanayome - Full Color Edition - v01"),
+                .join(format!(
+                    "Go-Toubun no Hanayome - Full Color Edition - v01 - {chapter}"
+                )),
             2,
         );
     }
@@ -3920,9 +3921,9 @@ fn evidence_answers_for_a_target_whose_volumes_span_two_directories() {
     );
 }
 
-/// A library whose volume 1 is held **twice** — as a directory of page images
-/// and as a `.cbz` of the same volume — which `derive` groups into one edition
-/// with two members, and a colour sibling for the proposal to be about.
+/// A library whose volume 1 is **two chapters** — `c001` a directory of page
+/// images and `c002` a `.cbz` — which `derive` groups into one edition with
+/// two members, and a colour sibling for the proposal to be about.
 ///
 /// **Two members and two formats is the point.** Against a fixture giving every
 /// edition exactly one member, a `page_count` summed over the members and a
@@ -3933,8 +3934,8 @@ fn evidence_answers_for_a_target_whose_volumes_span_two_directories() {
 fn library_whose_volume_one_is_a_directory_and_an_archive() -> (crate::tests::TempDir, Library) {
     let dir = crate::tests::tempdir("proposals-evidence-two-members");
     let series = dir.path().join("Go-Toubun no Hanayome");
-    write_pages(&series.join("Go-Toubun no Hanayome - v01"), 2);
-    crate::scan::tests::write_archive(&series.join("Go-Toubun no Hanayome - v01.cbz"), 3);
+    write_pages(&series.join("Go-Toubun no Hanayome - v01 - c001"), 2);
+    crate::scan::tests::write_archive(&series.join("Go-Toubun no Hanayome - v01 - c002.cbz"), 3);
     write_pages(
         &dir.path()
             .join("Go-Toubun no Hanayome - Full Color Edition")
@@ -4160,6 +4161,60 @@ fn evidence_shows_the_lowest_numbered_volume_rather_than_an_unnumbered_one_shot(
     assert_eq!(
         first.page_count, 2,
         "which is the two-page directory rather than the five-page one-shot",
+    );
+}
+
+/// A single volume 1 beside a book of volumes 1 to 3 that a derive wrote
+/// first, so the range holds the lower id: `volume` ties them at 1, and the
+/// heading must name the single volume rather than the book that begins
+/// with it.
+#[test]
+fn evidence_shows_a_single_volume_one_rather_than_a_range_starting_at_one() {
+    let dir = crate::tests::tempdir("proposals-evidence-range-first");
+    let series = dir.path().join("Go-Toubun no Hanayome");
+    write_pages(&series.join("Go-Toubun no Hanayome - v01-03"), 5);
+    write_pages(
+        &dir.path()
+            .join("Go-Toubun no Hanayome - Full Color Edition")
+            .join("Go-Toubun no Hanayome - Full Color Edition - v01"),
+        3,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("add root");
+    scan::scan_root(&conn, &root).expect("scan");
+    derive::derive(&conn).expect("derives the range");
+    write_pages(&series.join("Go-Toubun no Hanayome - v01"), 2);
+    scan::scan_root(&conn, &root).expect("scans volume 1");
+    derive::derive(&conn).expect("derives volume 1");
+    proposals::raise(&conn).expect("raise");
+    let proposal = proposals::open(&conn, 0.0)
+        .expect("open")
+        .into_iter()
+        .find(|p| p.kind == "edition-of")
+        .expect("an edition-of proposal");
+
+    let ev = proposals::evidence(&conn, proposal.id).expect("evidence");
+
+    let target = ev.target.expect("the base series is the target");
+    let work_at = |end: &str| -> (i64, String) {
+        conn.query_row(
+            &format!(
+                "SELECT id, slug FROM work WHERE series_id = ?1 AND volume = 1.0 AND volume_end {end}"
+            ),
+            [target.series_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("a work at volume 1")
+    };
+    let (range, _) = work_at("= 3.0");
+    let (single, slug) = work_at("IS NULL");
+    assert!(range < single, "the fixture: the range holds the lower id");
+    let first = target.first_volume.expect("volume 1");
+    assert_eq!(
+        (first.work_slug, first.page_count),
+        (slug, 2),
+        "the two-page volume 1, not the five-page book of volumes 1 to 3"
     );
 }
 
@@ -4483,9 +4538,9 @@ fn interior_indices_land_inside_every_length_they_are_asked_for() {
 /// directory, plus a colour edition under the first root so an `edition-of`
 /// proposal exists to expand.
 ///
-/// The base's volume 1 is walked from *two* roots — root A's copy and root
-/// B's copy each become their own `member` row on the same edition, both
-/// `dir`. That is the shape `edition_formats` answers a set for: as a list
+/// The base's volume 1 is walked from *two* roots — root A's chapter 1 and
+/// root B's chapter 2 each become their own `member` row on the same edition,
+/// both `dir`. That is the shape `edition_formats` answers a set for: as a list
 /// of each member's format, this edition's `formats` would be `["dir", "dir"]`.
 ///
 /// Returns both `TempDir`s: each must outlive every use of `library`.
@@ -4496,7 +4551,7 @@ fn library_whose_only_volume_is_walked_as_a_directory_from_two_roots()
     write_pages(
         &a.path()
             .join("Go-Toubun no Hanayome")
-            .join("Go-Toubun no Hanayome - v01"),
+            .join("Go-Toubun no Hanayome - v01 - c001"),
         2,
     );
     write_pages(
@@ -4508,7 +4563,7 @@ fn library_whose_only_volume_is_walked_as_a_directory_from_two_roots()
     write_pages(
         &b.path()
             .join("Go-Toubun no Hanayome")
-            .join("Go-Toubun no Hanayome - v01"),
+            .join("Go-Toubun no Hanayome - v01 - c002"),
         4,
     );
     let library = Library::open_in_memory().expect("open");
@@ -4945,7 +5000,7 @@ fn edition_formats_are_ascending_whichever_member_holds_which_format() {
     let conn = library.conn();
     let edition: i64 = conn
         .query_row(
-            "SELECT edition_id FROM member WHERE path LIKE '%v01.cbz'",
+            "SELECT edition_id FROM member WHERE path LIKE '%c002.cbz'",
             [],
             |r| r.get(0),
         )
@@ -4955,12 +5010,12 @@ fn edition_formats_are_ascending_whichever_member_holds_which_format() {
 
     store_format(
         &conn,
-        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01",
+        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 - c001",
         "zip",
     );
     store_format(
         &conn,
-        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01.cbz",
+        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 - c002.cbz",
         "dir",
     );
 
@@ -5142,6 +5197,19 @@ fn dir_of(label: &str, titles: &[&str]) -> crate::tests::TempDir {
         write_pages(&dir.path().join(title).join(format!("{title} - v01")), n);
     }
     dir
+}
+
+/// `title`'s volume 1 in `dir`, as [`dir_of`] wrote it, renamed to its
+/// chapter `chapter`: two directories each holding a chapter of one volume make
+/// one edition of two members, where two holding the volume itself would make
+/// two copies of it.
+fn as_chapter(dir: &crate::tests::TempDir, title: &str, chapter: u32) {
+    let series = dir.path().join(title);
+    std::fs::rename(
+        series.join(format!("{title} - v01")),
+        series.join(format!("{title} - v01 - c{chapter:03}")),
+    )
+    .expect("renames the volume to a chapter of it");
 }
 
 /// A store holding `dirs`, each filed as it says and scanned in the order
@@ -5337,6 +5405,8 @@ fn a_subject_in_directories_of_two_libraries_is_refused_in_common_directory_patt
     let colour = "Foo - Color";
     let one = dir_of("proposals-lib-spread-one", &["Foo", colour]);
     let other = dir_of("proposals-lib-spread-other", &[colour]);
+    as_chapter(&one, colour, 1);
+    as_chapter(&other, colour, 2);
     let (library, dirs) = derived_from(&[(&one, APART), (&other, APART)]);
     let conn = library.conn();
     let asked = open_of_kind(&conn, "edition-of");
@@ -5469,6 +5539,8 @@ fn accepting_reads_the_subjects_directories_wherever_they_are() {
     let colour = "Base - Full Color";
     let other = dir_of("proposals-lib-accept-other", &[colour]);
     let own = dir_of("proposals-lib-accept-own", &["Base", colour]);
+    as_chapter(&other, colour, 1);
+    as_chapter(&own, colour, 2);
     let (library, dirs) = derived_from(&[(&other, APART), (&own, APART)]);
     let conn = library.conn();
     let subject = series_in(&conn, colour);
@@ -5510,6 +5582,8 @@ fn accepting_reads_the_subjects_directories_wherever_they_are() {
 fn a_dry_run_counts_a_title_two_series_hold_as_its_oldest_series() {
     let one = dir_of("proposals-lib-reach-one", &["Series"]);
     let other = dir_of("proposals-lib-reach-other", &["Series"]);
+    as_chapter(&one, "Series", 1);
+    as_chapter(&other, "Series", 2);
     let (library, _) = derived_from(&[(&one, APART), (&other, APART)]);
     let conn = library.conn();
     let older = series_in(&conn, "Series");

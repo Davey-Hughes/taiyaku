@@ -12,6 +12,8 @@ pub mod atomic;
 mod book;
 mod format;
 mod naming;
+mod orientation;
+mod page_height;
 mod pages;
 #[cfg(rar)]
 mod rar;
@@ -20,7 +22,12 @@ pub use book::{
     Block, BlockId, BlockKind, Book, Figure, ImageLink, LinkTarget, Mark, MarkKind, read_book,
 };
 pub use format::{Format, sniff};
-pub use naming::{chapter_number, natural_cmp, volume_number, volume_number_marked};
+pub use naming::{
+    chapter_number, natural_cmp, part_number, volume_number, volume_number_marked,
+    volume_range_marked,
+};
+pub use orientation::{exif_orientation, header_exif_segments};
+pub use page_height::median_page_height;
 pub use pages::{
     Page, PageEntry, PageGuard, archive_page, for_each_member_page, is_page_name, member_digest,
     member_digest_guarded, member_entry, member_page, member_page_entries, member_page_names,

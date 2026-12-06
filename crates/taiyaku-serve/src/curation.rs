@@ -1,6 +1,8 @@
-//! The `/api/library/proposals/*` handlers (spec C3 §7), and content
-//! matching's Split and Undo on `/api/library/matches/{id}/split` (spec
-//! 2026-11-19-content-matching-volume-joins §5).
+//! The `/api/library/proposals/*` handlers (spec C3 §7), content matching's
+//! Split and Undo on `/api/library/matches/{id}/split` (spec
+//! 2026-11-19-content-matching-volume-joins §5), and the admin's pick of the
+//! copy an edition shows on `/api/library/copies/{sha256}/pick` (spec
+//! 2026-11-22-content-matching-copies §7).
 //!
 //! Thin by design, like `library_api`: parse, call
 //! [`taiyaku_library::proposals`], serialise. Every decision about what an
@@ -53,15 +55,16 @@
 //! apart, which is what `proposals::Reason`'s own doc comment refuses to make
 //! anyone do.
 //!
-//! # Split and Undo
+//! # Split and Undo, and the pick
 //!
-//! Each writes every pair of one Split and derives the whole store in one
-//! transaction, so the answer is the library the next page load shows: a Split
-//! that waited for the next scan would look like it did nothing. A derive
-//! beside another would write works from a store the other is rewriting, so
-//! each tries the job lock and the derive lease once and answers **409** while
-//! either is held, as `config_api::save_rules` does. A pair, work or edition
-//! the request names that the store does not hold that way is **404**.
+//! Each writes every pair of one Split, or one pick, and derives the whole
+//! store in one transaction, so the answer is the library the next page load
+//! shows: a Split or a pick that waited for the next scan would look like it
+//! did nothing. A derive beside another would write works from a store the
+//! other is rewriting, so each tries the job lock and the derive lease once and
+//! answers **409** while either is held, as `config_api::save_rules` does. A
+//! pair, work, edition, copy or pick the request names that the store does not
+//! hold that way is **404**.
 
 use std::sync::Arc;
 
@@ -73,7 +76,7 @@ use axum::{
 };
 use taiyaku_library::derive::{self, DeriveReport};
 use taiyaku_library::proposals::{self, Filter, Offer, ProposedRule};
-use taiyaku_library::{lease, matches};
+use taiyaku_library::{copies, lease, matches};
 
 use crate::{ServeState, auth::Principal};
 
@@ -118,8 +121,8 @@ enum NoAnswer {
     /// SQLite refuses at a position as the message, the whole statement and
     /// the offset.
     Failed(String),
-    /// The caller's own text: a body this module could not read as a rule or
-    /// a Split, or a rule the engine could not evaluate.
+    /// The caller's own text: a body this module could not read as a rule, a
+    /// Split or a pick, or a rule the engine could not evaluate.
     ///
     /// **All are decided before any store call**, which is what makes that
     /// sentence true. [`taiyaku_library::proposals::resolves`] folds a rule it
@@ -127,13 +130,14 @@ enum NoAnswer {
     /// `Err(String)`, and mapping that `Err` here would answer 400 for a broken
     /// database — see this module's own doc comment. The rule half is asked by
     /// [`taiyaku_library::proposals::evaluable`], which takes no connection, so
-    /// only it, [`rule_from_json`] and [`split_from_json`] reach this variant.
+    /// only it, [`rule_from_json`] and [`edition_from_json`] reach this variant.
     Unusable(String),
-    /// A pair, or the work and edition a Split names, that the store does not
-    /// hold as the request names it — 404. The sentence says which.
+    /// A pair, the work and edition a Split or a pick names, the copy a pick
+    /// names or the pick an undoing names, that the store does not hold as the
+    /// request names it — 404. The sentence says which.
     Absent(String),
-    /// The job lock or the derive lease is held, so a Split or an Undo would
-    /// derive beside another job — 409, in
+    /// The job lock or the derive lease is held, so a Split, a pick or the
+    /// undoing of either would derive beside another job — 409, in
     /// [`crate::library_job::waits_for_the_job`]'s words.
     Busy(String),
 }
@@ -662,11 +666,12 @@ pub(crate) async fn reopen(
 /// `POST /api/library/matches/{id}/split` — keep a file joined by content
 /// apart from the work pair `id` joined it to, and derive.
 ///
-/// The body names the file, `{"work": <slug>, "edition": <key>}`: an edition
-/// of one file that pair `id` names and joined, the pair its mark shows, as
-/// both the pair's files sit in the work it joined. 200 `{"split": [ids],
-/// "derive": <report>}`, `ids` being each pair [`matches::splits_for`] sets
-/// apart.
+/// The body names the file by its edition, `{"work": <slug>, "edition":
+/// <key>}`: an edition of one file that pair `id` names and joined, the pair
+/// its mark shows, or one holding a spare pair `id` found and names (copies
+/// spec §4), as both the pair's files sit in the work it joined. 200
+/// `{"split": [ids], "derive": <report>}`, `ids` being each pair
+/// [`matches::splits_for`] sets apart.
 pub(crate) async fn split_match(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -677,7 +682,7 @@ pub(crate) async fn split_match(
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
-    let (work, edition) = match split_from_json(&body) {
+    let (work, edition) = match edition_from_json(&body, "a Split") {
         Ok(named) => named,
         Err(why) => return NoAnswer::Unusable(why).into_response(),
     };
@@ -699,7 +704,7 @@ pub(crate) async fn split_match(
             })?;
             matches::set_state(conn, &ids, matches::State::Split, Some(by))
                 .map_err(NoAnswer::Failed)?;
-            Ok(ids)
+            Ok::<_, NoAnswer>(ids)
         })
     })
     .await;
@@ -737,7 +742,7 @@ pub(crate) async fn undo_split(
             let together = matches::split_together(conn, id).map_err(NoAnswer::Failed)?;
             matches::set_state(conn, &together, matches::State::Scored, None)
                 .map_err(NoAnswer::Failed)?;
-            Ok(())
+            Ok::<_, NoAnswer>(())
         })
     })
     .await;
@@ -752,20 +757,152 @@ pub(crate) async fn undo_split(
     }
 }
 
-/// A Split body's work slug and edition key.
-fn split_from_json(body: &serde_json::Value) -> Result<(String, String), String> {
+/// The work slug and edition key of a body naming one edition, `what` the
+/// request in the words its refusal uses ("a Split").
+fn edition_from_json(body: &serde_json::Value, what: &str) -> Result<(String, String), String> {
     let named = |field: &str| {
         body.get(field)
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| {
                 format!(
-                    "a Split names the work by its slug and the edition by its key: \
+                    "{what} names the work by its slug and the edition by its key: \
                      `{field}` is missing or not a string"
                 )
             })
     };
     Ok((named("work")?, named("edition")?))
+}
+
+/// `POST /api/library/copies/{sha256}/pick` — a copy chosen in the panel: pick the copy
+/// holding `sha256` for the edition the body names, drop the picks on that
+/// edition's other copies so its set holds one, and derive (copies spec §7).
+///
+/// The body names the edition, `{"work": <slug>, "edition": <key>}`, and
+/// `sha256` is the digest of one of its members or spares: the panel offers
+/// the pick on an edition's copies, and an edition is what tells the set's
+/// other copies apart from every other file. 200 `{"derive": <report>}`.
+pub(crate) async fn pick_copy(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(sha256): AxPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    let (work, edition) = match edition_from_json(&body, "a pick") {
+        Ok(named) => named,
+        Err(why) => return NoAnswer::Unusable(why).into_response(),
+    };
+    let by = principal.user_id;
+
+    // `split_match`'s reasoning.
+    let picked = tokio::task::spawn_blocking(move || {
+        deriving(&state, "show this copy again", |conn| {
+            let others = others_in_the_set(conn, &work, &edition, &sha256)?.ok_or_else(|| {
+                NoAnswer::Absent(format!(
+                    "edition {edition} of work {work} holds no copy {sha256}"
+                ))
+            })?;
+            copies::put_pick(conn, &sha256, Some(by), &others).map_err(NoAnswer::Failed)
+        })
+    })
+    .await;
+
+    match picked {
+        Ok(Ok(((), report))) => Json(serde_json::json!({
+            "derive": crate::config_api::derive_report_json(&report),
+        }))
+        .into_response(),
+        Ok(Err(no_answer)) => no_answer.into_response(),
+        Err(why) => panicked("picking a copy", &why),
+    }
+}
+
+/// `DELETE /api/library/copies/{sha256}/pick` — Automatic chosen in the panel: drop
+/// the pick of `sha256` and derive, so its set shows the copy the rest of §3's
+/// order picks. 404 when no pick names `sha256`. 200 `{"derive": <report>}`.
+pub(crate) async fn unpick_copy(
+    State(state): State<Arc<ServeState>>,
+    Extension(principal): Extension<Principal>,
+    extensions: axum::http::Extensions,
+    AxPath(sha256): AxPath<String>,
+) -> Response {
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
+    }
+    // `split_match`'s reasoning.
+    let unpicked = tokio::task::spawn_blocking(move || {
+        deriving(&state, "use the automatic pick again", |conn| {
+            if copies::drop_pick(conn, &sha256).map_err(NoAnswer::Failed)? {
+                Ok(())
+            } else {
+                Err(NoAnswer::Absent(format!("no pick names the copy {sha256}")))
+            }
+        })
+    })
+    .await;
+
+    match unpicked {
+        Ok(Ok(((), report))) => Json(serde_json::json!({
+            "derive": crate::config_api::derive_report_json(&report),
+        }))
+        .into_response(),
+        Ok(Err(no_answer)) => no_answer.into_response(),
+        Err(why) => panicked("undoing a pick", &why),
+    }
+}
+
+/// The digests of the copies in edition `key` of work `slug`'s set besides
+/// `sha256`, members' and spares', where `sha256` is one of that edition's:
+/// with the set's copies each an edition of their own, every edition of the
+/// set's, so a pick from any of them leaves the set one pick, and Use the
+/// automatic pick hands it to the automatic order rather than to an older
+/// pick. `None` where the store holds no such edition or it holds no copy
+/// of `sha256`.
+fn others_in_the_set(
+    conn: &rusqlite::Connection,
+    slug: &str,
+    key: &str,
+    sha256: &str,
+) -> Result<Option<Vec<String>>, NoAnswer> {
+    let read = |sql: &str| -> Result<Vec<String>, NoAnswer> {
+        conn.prepare(sql)
+            .and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params![slug, key], |r| r.get(0))?
+                    .collect()
+            })
+            .map_err(|e| NoAnswer::Failed(format!("reading edition {key} of work {slug}: {e}")))
+    };
+    let held = read(
+        "SELECT m.sha256 FROM work w
+           JOIN edition e ON e.work_id = w.id
+           JOIN member m ON m.edition_id = e.id
+          WHERE w.slug = ?1 AND e.key = ?2
+         UNION
+         SELECT s.sha256 FROM work w
+           JOIN edition e ON e.work_id = w.id
+           JOIN spare s ON s.edition_id = e.id
+          WHERE w.slug = ?1 AND e.key = ?2",
+    )?;
+    if !held.iter().any(|digest| digest == sha256) {
+        return Ok(None);
+    }
+    let set = read(
+        "WITH chosen AS (SELECT e.work_id, COALESCE(e.copy_of, e.key) AS set_key
+                           FROM work w JOIN edition e ON e.work_id = w.id
+                          WHERE w.slug = ?1 AND e.key = ?2),
+              apart AS (SELECT e.id FROM edition e JOIN chosen c ON c.work_id = e.work_id
+                         WHERE e.key = c.set_key OR e.copy_of = c.set_key)
+         SELECT m.sha256 FROM member m WHERE m.edition_id IN (SELECT id FROM apart)
+         UNION
+         SELECT s.sha256 FROM spare s WHERE s.edition_id IN (SELECT id FROM apart)",
+    )?;
+    Ok(Some(
+        set.into_iter().filter(|digest| digest != sha256).collect(),
+    ))
 }
 
 /// `Ok` where pair `id` is stored.
@@ -784,63 +921,132 @@ fn matched(conn: &rusqlite::Connection, id: i64) -> Result<(), NoAnswer> {
     }
 }
 
-/// The digest of the one file of edition `key` of work `slug`, where pair `id`
-/// joined that edition; `None` where the work holds no such edition, another
-/// pair or none joined it, or it holds more files than one. A Split answers the
-/// mark the panel shows, which is the edition's `joined_by`, and a pair names
-/// one file.
+/// The digest of the file pair `id` joined to edition `key` of work `slug`:
+/// the edition's one file, where the pair joined the edition and names that
+/// file, the mark the panel shows being the edition's `joined_by`; else a
+/// spare the pair found or joined the edition through, and names, the least
+/// digest where it names two, as either Split sends the same pair apart.
+/// `None` where neither is so. A pair names one file, so the edition's other
+/// files say nothing.
 fn joined_file(
     conn: &rusqlite::Connection,
     slug: &str,
     key: &str,
     id: i64,
 ) -> Result<Option<String>, NoAnswer> {
+    let failed =
+        |e: rusqlite::Error| NoAnswer::Failed(format!("reading edition {key} of work {slug}: {e}"));
+    let named: [String; 2] = conn
+        .query_row(
+            "SELECT sha_a, sha_b FROM content_match WHERE id = ?1",
+            [id],
+            |r| Ok([r.get(0)?, r.get(1)?]),
+        )
+        .map_err(failed)?;
+    let member = conn
+        .query_row(
+            "SELECT min(m.sha256), count(*)
+               FROM work w
+               JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id
+              WHERE w.slug = ?1 AND e.key = ?2 AND e.joined_by = ?3",
+            rusqlite::params![slug, key, id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .map(|(file, files)| file.filter(|_| files == 1))
+        .map_err(failed)?;
+    if let Some(file) = member.filter(|file| named.contains(file)) {
+        return Ok(Some(file));
+    }
     conn.query_row(
-        "SELECT min(m.sha256), count(*)
+        "SELECT min(s.sha256)
            FROM work w
            JOIN edition e ON e.work_id = w.id
-           JOIN member m ON m.edition_id = e.id
-          WHERE w.slug = ?1 AND e.key = ?2 AND e.joined_by = ?3",
-        rusqlite::params![slug, key, id],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+           JOIN spare s ON s.edition_id = e.id
+          WHERE w.slug = ?1 AND e.key = ?2 AND s.sha256 IN (?4, ?5)
+            AND ((s.how = 'content' AND s.pair_id = ?3) OR e.joined_by = ?3)",
+        rusqlite::params![slug, key, id, named[0], named[1]],
+        |r| r.get(0),
     )
-    .map(|(file, files)| file.filter(|_| files == 1))
-    .map_err(|e| NoAnswer::Failed(format!("reading edition {key} of work {slug}: {e}")))
+    .map_err(failed)
+}
+
+/// How a route's own refusal says what [`deriving`] refuses: the job lock
+/// or the derive lease held, in [`crate::library_job::waits_for_the_job`]'s
+/// words, and a store fault.
+pub(crate) trait Refusal {
+    fn busy(why: String) -> Self;
+    fn failed(why: String) -> Self;
+}
+
+impl Refusal for NoAnswer {
+    fn busy(why: String) -> Self {
+        Self::Busy(why)
+    }
+
+    fn failed(why: String) -> Self {
+        Self::Failed(why)
+    }
 }
 
 /// `write`, then a derive of the whole store, in one transaction under the
 /// job lock and the derive lease, each tried once (this module's own doc
-/// says why); `again` is what the refusal tells the caller to do.
-fn deriving<T>(
-    state: &ServeState,
+/// says why); `again` is what the refusal tells the caller to do. Every
+/// route that writes and derives at once takes the lock here, or holds it
+/// already ([`deriving_holding`]), so none derives beside another job.
+/// **Blocks**: once committed, it reads the works into the registry again
+/// before it returns, and kicks the fingerprint pass.
+pub(crate) fn deriving<T, E: Refusal>(
+    state: &Arc<ServeState>,
     again: &str,
-    write: impl FnOnce(&rusqlite::Connection) -> Result<T, NoAnswer>,
-) -> Result<(T, DeriveReport), NoAnswer> {
-    let busy = || NoAnswer::Busy(crate::library_job::waits_for_the_job(again));
-    let _job = match state.library_job.try_lock() {
+    write: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+) -> Result<(T, DeriveReport), E> {
+    let job = match state.library_job.try_lock() {
         Ok(guard) => guard,
-        Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(E::busy(crate::library_job::waits_for_the_job(again)));
+        }
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
-    let working = state.library.working().map_err(NoAnswer::Failed)?;
+    let working = state.library.working().map_err(E::failed)?;
+    deriving_holding(state, &job, working, again, write)
+}
+
+/// [`deriving`] for a route that took the job lock, `_job`, before checks
+/// of its own, read through `working`: in memory that is the one connection,
+/// so the write and the derive go through it too.
+pub(crate) fn deriving_holding<T, E: Refusal>(
+    state: &Arc<ServeState>,
+    _job: &crate::JobGuard<'_>,
+    working: taiyaku_library::Working<'_>,
+    again: &str,
+    write: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+) -> Result<(T, DeriveReport), E> {
+    let busy = || E::busy(crate::library_job::waits_for_the_job(again));
     let Some(lease) = state
         .library
         .derive_lease(lease::Wait::No)
-        .map_err(NoAnswer::Failed)?
+        .map_err(E::failed)?
     else {
         return Err(busy());
     };
-    lease.holding(|| {
+    let derived = lease.holding(|| {
         let tx = working
             .unchecked_transaction()
-            .map_err(|e| NoAnswer::Failed(format!("starting the transaction: {e}")))?;
+            .map_err(|e| E::failed(format!("starting the transaction: {e}")))?;
         let written = write(&tx)?;
-        let report =
-            derive::derive_with(&tx, derive::Documents::Reconcile).map_err(NoAnswer::Failed)?;
+        let report = derive::derive_with(&tx, derive::Documents::Reconcile).map_err(E::failed)?;
         tx.commit()
-            .map_err(|e| NoAnswer::Failed(format!("committing the derive: {e}")))?;
+            .map_err(|e| E::failed(format!("committing the derive: {e}")))?;
         Ok((written, report))
-    })
+    })?;
+    crate::registry::refresh_before_a_route_answers(state, working);
+    // As a scan's end does: a link, a pick or a Split changes which copies a
+    // set shows or holds, and a link can bring files with no prints, so the
+    // fingerprint pass reads them and its idle end starts the match pass,
+    // which looks the sets up now rather than at the next Scan.
+    crate::fingerprint_pass::kick(state);
+    Ok(derived)
 }
 
 #[cfg(test)]

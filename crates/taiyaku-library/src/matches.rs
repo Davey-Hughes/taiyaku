@@ -101,8 +101,15 @@ pub struct Participant {
     /// Its `fingerprint.prints`.
     pub prints: Vec<u8>,
     pub work_id: i64,
+    /// The key its edition's set of copies goes by, the edition's own or the
+    /// one it is a copy of (`edition.copy_of`): with `work_id`, which files
+    /// are copies of one another.
+    pub set_key: String,
     pub series_id: Option<i64>,
     pub volume: f64,
+    /// Its work's range end, `None` for a single volume: the lookup offers a
+    /// file only files of its shape (copies spec §2).
+    pub volume_end: Option<f64>,
     /// Its work's, which orders a spread's halves.
     pub reading: Direction,
     /// Each library with matching on that reaches one of its directories.
@@ -171,7 +178,8 @@ pub fn participants(
     }
     let mut stmt = conn
         .prepare(
-            "SELECT m.id, m.sha256, f.prints, w.id, w.series_id, w.volume, w.reading
+            "SELECT m.id, m.sha256, f.prints, w.id, w.series_id, w.volume, w.reading,
+                    w.volume_end, COALESCE(e.copy_of, e.key)
                FROM member m
                JOIN edition e ON e.id = m.edition_id
                JOIN work w ON w.id = e.work_id
@@ -196,8 +204,10 @@ pub fn participants(
         taking_part.push(Participant {
             prints: row.get(2).map_err(failed)?,
             work_id: row.get(3).map_err(failed)?,
+            set_key: row.get(8).map_err(failed)?,
             series_id: row.get(4).map_err(failed)?,
             volume: row.get(5).map_err(failed)?,
+            volume_end: row.get(7).map_err(failed)?,
             reading: match reading.as_str() {
                 "rtl" => Direction::RightToLeft,
                 "ltr" => Direction::LeftToRight,
@@ -212,15 +222,80 @@ pub fn participants(
     Ok(taking_part)
 }
 
-/// Every digest the match pass has looked up.
+/// What a lookup read of its file beside its prints, kept with the file's
+/// mark: a lookup offers a file its copies' partners and only files of its
+/// shape, so a mark holds only while both stand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Under {
+    /// The other copies of its set taking part, by digest, in order.
+    pub copies: Vec<String>,
+    /// A range book's first and last volume; `None` for a single volume, as
+    /// every single volume is of one shape.
+    pub range: Option<(f64, f64)>,
+}
+
+/// A file to mark looked up, by digest, with what its lookup read; `None`
+/// says nothing of it, so the match pass looks the file up once more.
+pub type Mark<'a> = (&'a str, Option<&'a Under>);
+
+/// Every digest the match pass has looked up, with what its lookup read, or
+/// `None` where its mark does not say ([`store`]).
 ///
 /// # Errors
 ///
 /// If the store refuses the read.
-pub fn looked_up(conn: &Connection) -> Result<HashSet<String>, String> {
-    conn.prepare("SELECT sha256 FROM match_lookup")
-        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+pub fn looked_up(conn: &Connection) -> Result<HashMap<String, Option<Under>>, String> {
+    conn.prepare("SELECT sha256, copies, range_start, range_end FROM match_lookup")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                let copies: Option<String> = r.get(1)?;
+                let range = (r.get::<_, Option<f64>>(2)?).zip(r.get::<_, Option<f64>>(3)?);
+                let under = copies.map(|copies| Under {
+                    copies: copies.split_whitespace().map(str::to_owned).collect(),
+                    range,
+                });
+                Ok((r.get(0)?, under))
+            })?
+            .collect()
+        })
         .map_err(|e| format!("listing the files looked up: {e}"))
+}
+
+/// Whether no derive has run since the upgrade to copies (`034_copies.sql`),
+/// so every work's range end may still read NULL and a listing would offer a
+/// range book as its first volume: the match pass lists nothing until then.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub fn awaiting_a_derive(conn: &Connection) -> Result<bool, String> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM derive_owed)", [], |r| {
+        r.get(0)
+    })
+    .map_err(|e| format!("reading whether a derive is owed: {e}"))
+}
+
+/// Forget that each of `digests` was looked up, all in one transaction: for
+/// the marks of files that take no part now. A lookup offers a file only the
+/// files taking part beside it, so a file whose mark outlived its absence
+/// would come back never due, and never offered to a file looked up while it
+/// was away.
+///
+/// # Errors
+///
+/// If the store refuses a write; then no mark is forgotten.
+pub fn forget(conn: &Connection, digests: &[String]) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("forgetting lookups: {e}");
+    let tx = Nested::open(conn, "matches_forget").map_err(failed)?;
+    {
+        let mut stmt = tx
+            .prepare("DELETE FROM match_lookup WHERE sha256 = ?1")
+            .map_err(failed)?;
+        for digest in digests {
+            stmt.execute([digest]).map_err(failed)?;
+        }
+    }
+    tx.commit().map_err(failed)
 }
 
 /// Every stored pair's `(sha_a, sha_b)`, the smaller digest first, split or
@@ -240,8 +315,8 @@ pub fn scored(conn: &Connection) -> Result<HashSet<(String, String)>, String> {
 
 /// Store one file's lookup: `pairs`, each turned to put its smaller digest
 /// first, and the mark that `looked_up` was looked up under these versions,
-/// all in one transaction. A pair already stored keeps its row, a Split
-/// included.
+/// saying nothing of what the lookup read ([`Mark`]), all in one
+/// transaction. A pair already stored keeps its row, a Split included.
 ///
 /// # Errors
 ///
@@ -254,6 +329,30 @@ pub fn store(
     fingerprint_version: u32,
     scorer_version: u32,
 ) -> Result<(), String> {
+    store_marking(
+        conn,
+        pairs,
+        &[(looked_up, None)],
+        fingerprint_version,
+        scorer_version,
+    )
+}
+
+/// [`store`] with a mark for each of `looked_up`, none included, with what
+/// its lookup read, all in one transaction: a copy's lookup stores its pairs with no mark, and its set's
+/// closing stores its own pairs with the marks the set's lookups left, so a
+/// pass stopped between the two leaves the copies due.
+///
+/// # Errors
+///
+/// As [`store`]'s; a refusal writes no pair and no mark.
+pub fn store_marking(
+    conn: &Connection,
+    pairs: &[NewPair],
+    looked_up: &[Mark<'_>],
+    fingerprint_version: u32,
+    scorer_version: u32,
+) -> Result<(), String> {
     let kept = |pair: &NewPair| pair.v >= FLOOR;
     if let Some(under) = pairs.iter().find(|&pair| !kept(pair)) {
         return Err(format!(
@@ -261,7 +360,7 @@ pub fn store(
             under.sha_a, under.sha_b, under.v
         ));
     }
-    let failed = |e: rusqlite::Error| format!("storing the pairs of {looked_up}: {e}");
+    let failed = |e: rusqlite::Error| format!("storing pairs and marking {looked_up:?}: {e}");
     let tx = Nested::open(conn, "matches_store").map_err(failed)?;
     for pair in pairs {
         let pair = if pair.sha_a > pair.sha_b {
@@ -295,15 +394,28 @@ pub fn store(
         )
         .map_err(failed)?;
     }
-    tx.execute(
-        "INSERT INTO match_lookup (sha256, fingerprint_version, scorer_version)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT (sha256) DO UPDATE SET
-           fingerprint_version = excluded.fingerprint_version,
-           scorer_version = excluded.scorer_version, looked_at = datetime('now')",
-        rusqlite::params![looked_up, fingerprint_version, scorer_version],
-    )
-    .map_err(failed)?;
+    for &(digest, under) in looked_up {
+        let range = under.and_then(|under| under.range);
+        tx.execute(
+            "INSERT INTO match_lookup
+               (sha256, fingerprint_version, scorer_version, copies, range_start, range_end)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (sha256) DO UPDATE SET
+               fingerprint_version = excluded.fingerprint_version,
+               scorer_version = excluded.scorer_version, copies = excluded.copies,
+               range_start = excluded.range_start, range_end = excluded.range_end,
+               looked_at = datetime('now')",
+            rusqlite::params![
+                digest,
+                fingerprint_version,
+                scorer_version,
+                under.map(|under| under.copies.join(" ")),
+                range.map(|(start, _)| start),
+                range.map(|(_, end)| end),
+            ],
+        )
+        .map_err(failed)?;
+    }
     tx.commit().map_err(failed)
 }
 
@@ -412,9 +524,11 @@ pub fn set_state(
 /// What a Split of file `sha256` on pair `id` sets apart: `id`, then by id
 /// every other pair from [`BAR`] up, not split, between `sha256` and a file
 /// of a work holding it, any of which would join it to that work again at the
-/// next derive (spec §5's triangle). `None` where no pair is `id` or `sha256`
-/// is neither of its files. The file is named because the pair cannot say
-/// which leaves: two files of one work can both carry `id` as `joined_by`.
+/// next derive (spec §5's triangle). A spare is one of its work's files, as a
+/// copy a pair found is its set's spare and a pair to it joins that set.
+/// `None` where no pair is `id` or `sha256` is neither of its files. The
+/// file is named because the pair cannot say which leaves: two files of one
+/// work can both carry `id` as `joined_by`.
 ///
 /// # Errors
 ///
@@ -435,11 +549,14 @@ pub fn splits_for(conn: &Connection, id: i64, sha256: &str) -> Result<Option<Vec
     }
     let others: Vec<i64> = conn
         .prepare(
-            "WITH mates AS (SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
-                             WHERE m.sha256 <> ?2
-                               AND e.work_id IN (SELECT e.work_id FROM member m
-                                                   JOIN edition e ON e.id = m.edition_id
-                                                  WHERE m.sha256 = ?2))
+            "WITH files AS (SELECT e.work_id, m.sha256 FROM member m
+                              JOIN edition e ON e.id = m.edition_id
+                            UNION
+                            SELECT e.work_id, s.sha256 FROM spare s
+                              JOIN edition e ON e.id = s.edition_id),
+                  mates AS (SELECT sha256 FROM files
+                             WHERE sha256 <> ?2
+                               AND work_id IN (SELECT work_id FROM files WHERE sha256 = ?2))
              SELECT id FROM content_match
               WHERE id <> ?1 AND state <> ?3 AND v >= ?4
                 AND ((sha_a = ?2 AND sha_b IN mates) OR (sha_b = ?2 AND sha_a IN mates))
@@ -488,10 +605,10 @@ pub fn split_together(conn: &Connection, id: i64) -> Result<Vec<i64>, String> {
 /// What an admin is shown of one work's content matches (spec §6).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Marks {
-    /// Each edition a join brought in by its own file, by key, with the pair
-    /// that brought it and the pair's V. An edition that moved only because
-    /// its group did carries a pair naming another file: Split on it would
-    /// split a pair it is not in, so it has no mark.
+    /// Each edition a join brought in by its own file, shown or spare, by
+    /// key, with the pair that brought it and the pair's V. An edition that
+    /// moved only because its group did carries a pair naming another file:
+    /// Split on it would split a pair it is not in, so it has no mark.
     pub matched: BTreeMap<String, (i64, f64)>,
     /// Each split pair one of the work's files is in, by pair id.
     pub kept_apart: Vec<KeptApart>,
@@ -509,11 +626,15 @@ pub struct KeptApart {
     /// title where it is in no series.
     pub series: String,
     pub volume: Option<f64>,
+    /// That work's range end, so the panel names a range by both its ends.
+    pub volume_end: Option<f64>,
     pub slug: String,
 }
 
-/// Work `work_id`'s [`Marks`]. A split pair whose other file no work holds
-/// any more names nothing, so it is left out.
+/// Work `work_id`'s [`Marks`]. A split pair is the work's where one of its
+/// members or spares is in it, as a file a Split sent back may be its own
+/// set's spare; one whose other file no work holds any more names nothing,
+/// so it is left out.
 ///
 /// # Errors
 ///
@@ -527,8 +648,10 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
                FROM edition e
                JOIN content_match cm ON cm.id = e.joined_by
               WHERE e.work_id = ?1
-                AND EXISTS (SELECT 1 FROM member m
-                             WHERE m.edition_id = e.id AND m.sha256 IN (cm.sha_a, cm.sha_b))",
+                AND (EXISTS (SELECT 1 FROM member m
+                              WHERE m.edition_id = e.id AND m.sha256 IN (cm.sha_a, cm.sha_b))
+                     OR EXISTS (SELECT 1 FROM spare s
+                                 WHERE s.edition_id = e.id AND s.sha256 IN (cm.sha_a, cm.sha_b)))",
         )
         .and_then(|mut stmt| {
             stmt.query_map([work_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
@@ -536,11 +659,14 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
         })
         .map_err(failed)?;
     // The other file's work is its first member's, as [`participants`] picks
-    // one per digest, and its series is titled as `browse::series` titles it,
-    // so the panel names the series the grid shows.
+    // one per digest, else its first spare's, and its series is titled as
+    // `browse::series` titles it, so the panel names the series the grid shows.
     let kept_apart = conn
         .prepare(
             "WITH here AS (SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+                            WHERE e.work_id = ?1
+                           UNION
+                           SELECT s.sha256 FROM spare s JOIN edition e ON e.id = s.edition_id
                             WHERE e.work_id = ?1),
                   kept AS (SELECT cm.id, coalesce(cm.split_group, cm.id) AS split,
                                   CASE WHEN cm.sha_a IN (SELECT sha256 FROM here)
@@ -549,7 +675,7 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
                             WHERE cm.state = 'split'
                               AND (cm.sha_a IN (SELECT sha256 FROM here)
                                    OR cm.sha_b IN (SELECT sha256 FROM here)))
-             SELECT k.id, k.split, w.volume, w.slug,
+             SELECT k.id, k.split, w.volume, w.volume_end, w.slug,
                     COALESCE((SELECT MAX(title) FROM series_title
                                WHERE series_id = w.series_id AND is_primary = 1),
                              (SELECT title FROM series_title WHERE series_id = w.series_id
@@ -557,9 +683,13 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
                              (SELECT sort_title FROM series WHERE id = w.series_id),
                              w.title)
                FROM kept k
-               JOIN work w ON w.id = (SELECT e.work_id FROM member m
-                                        JOIN edition e ON e.id = m.edition_id
-                                       WHERE m.sha256 = k.other ORDER BY m.id LIMIT 1)
+               JOIN work w ON w.id = coalesce(
+                                 (SELECT e.work_id FROM member m
+                                    JOIN edition e ON e.id = m.edition_id
+                                   WHERE m.sha256 = k.other ORDER BY m.id LIMIT 1),
+                                 (SELECT e.work_id FROM spare s
+                                    JOIN edition e ON e.id = s.edition_id
+                                   WHERE s.sha256 = k.other ORDER BY s.id LIMIT 1))
               ORDER BY k.id",
         )
         .and_then(|mut stmt| {
@@ -568,8 +698,9 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
                     id: r.get(0)?,
                     split: r.get(1)?,
                     volume: r.get(2)?,
-                    slug: r.get(3)?,
-                    series: r.get(4)?,
+                    volume_end: r.get(3)?,
+                    slug: r.get(4)?,
+                    series: r.get(5)?,
                 })
             })?
             .collect()

@@ -1709,6 +1709,33 @@ async fn a_cover_address_for_a_hash_that_is_not_hex_is_kept_for_good() {
     );
 }
 
+/// A work card carries a range's end under its own key, and `null` for a
+/// single volume, so a screen can name a range by both its ends.
+#[test]
+fn a_work_card_carries_the_end_of_its_range() {
+    let card = |volume_end| taiyaku_library::browse::WorkCard {
+        id: 7,
+        slug: "w".into(),
+        title: "W".into(),
+        volume: Some(1.0),
+        volume_end,
+        editions: Vec::new(),
+        aligned: false,
+        pages: 2,
+        opens: "en".into(),
+        unread: true,
+    };
+    assert_eq!(
+        (
+            super::work_json(&card(Some(3.0)))
+                .get("volume_end")
+                .cloned(),
+            super::work_json(&card(None)).get("volume_end").cloned()
+        ),
+        (Some(serde_json::json!(3.0)), Some(serde_json::Value::Null)),
+    );
+}
+
 /// A series row's `cover` is null when the series has no cover edition, or
 /// when that edition holds no page; an edition card's is null when it holds no
 /// page. Otherwise each is its page 0's address.
@@ -1759,6 +1786,7 @@ fn a_cover_with_no_page_zero_is_null() {
         slug: "w".into(),
         title: "W".into(),
         volume: Some(1.0),
+        volume_end: None,
         editions: vec![
             card("en", None),
             card("fr", Some("abc")),
@@ -2235,15 +2263,15 @@ mod content_matches {
     use crate::test_support::{self, Fixture, get_json};
 
     /// The official English volumes: key, edition kind and language.
-    const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
+    pub(super) const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
     /// The Japanese raws.
-    const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
+    pub(super) const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
     /// A Korean edition, under a key the English work lacks.
     const KOREAN: (&str, &str, &str) = ("ko", "official", "ko");
 
     /// A cbz at `path` of three pages, each naming `path`, so no two files
     /// share bytes.
-    fn archive(path: &Path) {
+    pub(super) fn archive(path: &Path) {
         std::fs::create_dir_all(path.parent().expect("a file under a directory"))
             .expect("makes its directory");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates the cbz"));
@@ -2261,32 +2289,73 @@ mod content_matches {
     /// Directories of one library, `Manga`, which matches by content (its
     /// default), laid out as `taiyaku-library`'s join tests lay theirs out:
     /// `Series/vNN/Series vNN.cbz`.
-    struct Shelf {
-        fixture: Fixture,
-        library: std::sync::Arc<taiyaku_library::Library>,
+    pub(super) struct Shelf {
+        pub(super) fixture: Fixture,
+        pub(super) library: std::sync::Arc<taiyaku_library::Library>,
+        /// Moves each [`Self::directory_of`] page's pixels, so two files of
+        /// one height list are two copies, not one file's bytes twice.
+        seed: std::cell::Cell<u32>,
     }
 
     impl Shelf {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             Self {
                 fixture: Fixture::new(label),
                 library: test_support::library(),
+                seed: std::cell::Cell::new(0),
             }
         }
 
         /// Directory `name` of `Manga`, its files falling back to the
         /// edition key, kind and language given, holding `files`, added and
         /// scanned.
-        fn directory(
+        pub(super) fn directory(
             &self,
             name: &str,
-            (key, kind, language): (&str, &str, &str),
+            labels: (&str, &str, &str),
             files: &[&str],
         ) -> Root {
-            let at = self.fixture.join(name);
             for file in files {
-                archive(&at.join(file));
+                archive(&self.fixture.join(name).join(file));
             }
+            self.added(name, labels)
+        }
+
+        /// [`Self::directory`], each file written as one PNG page per height
+        /// it lists, so the pick's height step reads it.
+        pub(super) fn directory_of(
+            &self,
+            name: &str,
+            labels: (&str, &str, &str),
+            files: &[(&str, &[u32])],
+        ) -> Root {
+            for (file, heights) in files {
+                let path = self.fixture.join(name).join(file);
+                std::fs::create_dir_all(path.parent().expect("a file under a directory"))
+                    .expect("makes its directory");
+                let mut zip =
+                    zip::ZipWriter::new(std::fs::File::create(&path).expect("creates the cbz"));
+                for (at, &height) in (0u32..).zip(*heights) {
+                    let seed = self.seed.replace(self.seed.get() + 1);
+                    zip.start_file(
+                        format!("{at:03}.png"),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .expect("starts a page");
+                    zip.write_all(&taiyaku_read::test_support::print_page(
+                        4, height, [0; 4], seed,
+                    ))
+                    .expect("writes a page");
+                }
+                zip.finish().expect("finishes the cbz");
+            }
+            self.added(name, labels)
+        }
+
+        /// Directory `name` of `Manga`, as written already, its files falling
+        /// back to the edition key, kind and language given, added and scanned.
+        pub(super) fn added(&self, name: &str, (key, kind, language): (&str, &str, &str)) -> Root {
+            let at = self.fixture.join(name);
             let conn = self.library.conn();
             let root = scan::add_root_in(&conn, &at, InLibrary::Named("Manga")).expect("adds it");
             conn.execute(
@@ -2299,12 +2368,12 @@ mod content_matches {
             root
         }
 
-        fn derive(&self) {
+        pub(super) fn derive(&self) {
             taiyaku_library::derive::derive(&self.library.conn()).expect("derives");
         }
 
         /// The digest of `file` under `root`, which a derive wrote back.
-        fn digest(&self, root: &Root, file: &str) -> String {
+        pub(super) fn digest(&self, root: &Root, file: &str) -> String {
             self.library
                 .conn()
                 .query_row(
@@ -2317,7 +2386,7 @@ mod content_matches {
 
         /// `one` and `two` read whole and stored as a pair at `v`, as the
         /// match pass stores one: the pair's id.
-        fn pair(&self, one: &str, two: &str, v: f64) -> i64 {
+        pub(super) fn pair(&self, one: &str, two: &str, v: f64) -> i64 {
             let conn = self.library.conn();
             for digest in [one, two] {
                 conn.execute(
@@ -2349,7 +2418,7 @@ mod content_matches {
         }
 
         /// The slug of the one work holding `digest`.
-        fn slug(&self, digest: &str) -> String {
+        pub(super) fn slug(&self, digest: &str) -> String {
             let conn = self.library.conn();
             let slugs: Vec<String> = conn
                 .prepare(
@@ -2365,7 +2434,7 @@ mod content_matches {
         }
 
         /// A router as the fixture account, an administrator in a browser.
-        fn serve(&self) -> axum::Router {
+        pub(super) fn serve(&self) -> axum::Router {
             let works = crate::works::from_library(&self.library).expect("projects the works");
             let (router, _state) = test_support::router_over(
                 std::sync::Arc::clone(&self.library),
@@ -2377,7 +2446,7 @@ mod content_matches {
 
         /// The fixture account made a reader of every library, as
         /// `test_support::router_over_a_scanned_work_as_a_reader` makes one.
-        fn demote(&self) {
+        pub(super) fn demote(&self) {
             let demoted = self
                 .library
                 .conn()
@@ -2512,11 +2581,11 @@ mod content_matches {
         for (panel, other) in [
             (
                 &english,
-                serde_json::json!({"id": id, "split": id, "series": "Oshinoko", "volume": 2.0, "slug": raw}),
+                serde_json::json!({"id": id, "split": id, "series": "Oshinoko", "volume": 2.0, "volume_end": null, "slug": raw}),
             ),
             (
                 &raw,
-                serde_json::json!({"id": id, "split": id, "series": "Oshi", "volume": 1.0, "slug": english}),
+                serde_json::json!({"id": id, "split": id, "series": "Oshi", "volume": 1.0, "volume_end": null, "slug": english}),
             ),
         ] {
             let work = get_json(&router, &format!("/api/library/works/{panel}")).await;
@@ -2607,6 +2676,774 @@ mod content_matches {
                 ("ko".to_owned(), Some(serde_json::Value::Null)),
             ]),
             "the raw carries the mark, the Korean beside it none: {work}"
+        );
+    }
+}
+
+/// Spec Checks 2 on the browse routes, over
+/// [`test_support::router_over_an_edition_with_a_spare`]: one work of one
+/// edition, counted and covered by the shown copy, and no answer names the
+/// spare.
+mod spares {
+    use crate::test_support::{self, DrawnFrom, EditionWithASpare};
+
+    /// An edition card as its key, members and pages, and the page its cover
+    /// is drawn from.
+    type Card = (String, u64, u64, Option<(DrawnFrom, u8)>);
+
+    /// Each edition card of `work`.
+    async fn editions(spared: &EditionWithASpare, work: &serde_json::Value) -> Vec<Card> {
+        let mut cards = Vec::new();
+        for edition in work["editions"].as_array().expect("editions") {
+            let cover = edition["cover"].as_str().expect("a cover address");
+            cards.push((
+                edition["key"].as_str().expect("a key").to_string(),
+                edition["members"].as_u64().expect("members"),
+                edition["pages"].as_u64().expect("pages"),
+                spared.image_at(cover).await,
+            ));
+        }
+        cards
+    }
+
+    /// `raw` as one member of the shown copy's 5 pages, covered by its first.
+    fn shown_alone() -> Vec<Card> {
+        vec![("raw".to_string(), 1, 5, Some((DrawnFrom::Shown, 0)))]
+    }
+
+    /// Each series tile of `listing` as its works and editions, and the page
+    /// its cover is drawn from; first stating that no work is unfiled.
+    async fn tiles(
+        spared: &EditionWithASpare,
+        listing: &serde_json::Value,
+    ) -> Vec<(u64, u64, Option<(DrawnFrom, u8)>)> {
+        assert_eq!(
+            listing["unfiled"].as_array().map(Vec::len),
+            Some(0),
+            "{listing}"
+        );
+        let mut tiles = Vec::new();
+        for tile in listing["series"].as_array().expect("series") {
+            let cover = tile["cover"].as_str().expect("a cover address");
+            tiles.push((
+                tile["works"].as_u64().expect("works"),
+                tile["editions"].as_u64().expect("editions"),
+                spared.image_at(cover).await,
+            ));
+        }
+        tiles
+    }
+
+    #[tokio::test]
+    async fn the_work_route_names_the_shown_copy_alone() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let work = spared
+            .get_json(&format!("/api/library/works/{}", spared.slug))
+            .await;
+        spared.assert_names_no_spare(&work, "/api/library/works/{slug}");
+        assert_eq!(editions(&spared, &work).await, shown_alone(), "{work}");
+    }
+
+    /// The grid, and the series page its one tile leads to.
+    #[tokio::test]
+    async fn the_series_listings_hold_one_work_of_one_edition() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let grid = spared.get_json("/api/library/series").await;
+        spared.assert_names_no_spare(&grid, "/api/library/series");
+        assert_eq!(
+            tiles(&spared, &grid).await,
+            [(1, 1, Some((DrawnFrom::Shown, 0)))],
+            "{grid}"
+        );
+        let uri = format!("/api/library/series/{}", grid["series"][0]["id"]);
+        let one = spared.get_json(&uri).await;
+        spared.assert_names_no_spare(&one, &uri);
+        let works = one["works"].as_array().expect("works");
+        let slugs: Vec<&str> = works
+            .iter()
+            .map(|work| work["slug"].as_str().expect("a slug"))
+            .collect();
+        assert_eq!(slugs, [spared.slug.as_str()], "{one}");
+        assert_eq!(editions(&spared, &works[0]).await, shown_alone(), "{one}");
+    }
+
+    #[tokio::test]
+    async fn search_finds_one_work_of_one_edition() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let found = spared.get_json("/api/library/search?q=Foo").await;
+        spared.assert_names_no_spare(&found, "/api/library/search?q=Foo");
+        assert_eq!(
+            tiles(&spared, &found).await,
+            [(1, 1, Some((DrawnFrom::Shown, 0)))],
+            "{found}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_series_cover_is_the_shown_copys_first_page() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let grid = spared.get_json("/api/library/series").await;
+        let cover = format!("/api/library/series/{}/cover", grid["series"][0]["id"]);
+        assert_eq!(
+            spared.image_at(&cover).await,
+            Some((DrawnFrom::Shown, 0)),
+            "{cover}"
+        );
+    }
+}
+
+/// Each edition's copies on the work route: sent to an administrator, the
+/// shown copy first and its spares after it in pick order, and to no reader.
+/// Spec §8 of `docs/superpowers/specs/2026-11-22-content-matching-copies-design.md`.
+mod copies {
+    use std::collections::BTreeMap;
+
+    use taiyaku_library::scan::Root;
+
+    use super::content_matches::{RAW, Shelf, VOLUMES, archive};
+    use crate::test_support::get_json;
+
+    /// Every field a copy is sent with.
+    const FIELDS: [&str; 9] = [
+        "sha256", "path", "pages", "height", "shown", "shown_by", "how", "pair", "picked",
+    ];
+
+    /// One copy as the route sends it, each field read on its own:
+    /// `shown_by` is `None` where the copy carries no such key, and `pair`
+    /// is the pair's id and score.
+    #[derive(Debug, PartialEq)]
+    struct Copy {
+        sha256: String,
+        path: String,
+        pages: u64,
+        height: Option<u64>,
+        shown: bool,
+        shown_by: Option<Option<String>>,
+        how: String,
+        pair: Option<(i64, f64)>,
+        picked: bool,
+    }
+
+    fn copy(value: &serde_json::Value) -> Copy {
+        let fields = value
+            .as_object()
+            .unwrap_or_else(|| panic!("a copy: {value}"));
+        for key in fields.keys() {
+            assert!(
+                FIELDS.contains(&key.as_str()),
+                "{key} is no field of a copy: {value}"
+            );
+        }
+        let field = |name: &str| {
+            fields
+                .get(name)
+                .unwrap_or_else(|| panic!("no {name}: {value}"))
+        };
+        let text = |name: &str| {
+            field(name)
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: {value}"))
+                .to_owned()
+        };
+        let flag = |name: &str| {
+            field(name)
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name}: {value}"))
+        };
+        Copy {
+            sha256: text("sha256"),
+            path: text("path"),
+            pages: field("pages")
+                .as_u64()
+                .unwrap_or_else(|| panic!("pages: {value}")),
+            height: match field("height") {
+                serde_json::Value::Null => None,
+                height => Some(height.as_u64().unwrap_or_else(|| panic!("height: {value}"))),
+            },
+            shown: flag("shown"),
+            shown_by: fields.get("shown_by").map(|by| match by {
+                serde_json::Value::Null => None,
+                by => Some(
+                    by.as_str()
+                        .unwrap_or_else(|| panic!("shown_by: {value}"))
+                        .to_owned(),
+                ),
+            }),
+            how: text("how"),
+            pair: match field("pair") {
+                serde_json::Value::Null => None,
+                pair => Some((
+                    pair["id"]
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("the pair's id: {value}")),
+                    pair["score"]
+                        .as_f64()
+                        .unwrap_or_else(|| panic!("the pair's score: {value}")),
+                )),
+            },
+            picked: flag("picked"),
+        }
+    }
+
+    /// Each edition's copies by key, `None` where the edition carries no
+    /// `copies` key.
+    fn copies(work: &serde_json::Value) -> BTreeMap<String, Option<Vec<Copy>>> {
+        work["editions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("editions: {work}"))
+            .iter()
+            .map(|edition| {
+                (
+                    edition["key"].as_str().expect("a key").to_owned(),
+                    edition.get("copies").map(|listed| {
+                        listed
+                            .as_array()
+                            .unwrap_or_else(|| panic!("copies: {edition}"))
+                            .iter()
+                            .map(copy)
+                            .collect()
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    /// `rel` under `root` as a spare found by name that no pick names, of
+    /// `pages` pages at `height`; a test sets what else it expects.
+    fn spare(shelf: &Shelf, root: &Root, rel: &str, pages: u64, height: Option<u64>) -> Copy {
+        Copy {
+            sha256: shelf.digest(root, rel),
+            path: root.path.join(rel).display().to_string(),
+            pages,
+            height,
+            shown: false,
+            shown_by: None,
+            how: "name".to_owned(),
+            pair: None,
+            picked: false,
+        }
+    }
+
+    /// `rel` under `root` as the shown copy, shown by `by`.
+    fn shown(
+        shelf: &Shelf,
+        root: &Root,
+        rel: &str,
+        (pages, height): (u64, Option<u64>),
+        by: &str,
+    ) -> Copy {
+        Copy {
+            shown: true,
+            shown_by: Some(Some(by.to_owned())),
+            ..spare(shelf, root, rel, pages, height)
+        }
+    }
+
+    /// Three copies of Foo v01 under one key: v01b (5 pages at 1560) shows,
+    /// as its height is within 3% of v01c's 1600 and it holds the most
+    /// pages; v01c (4) is its first spare and v01 (3, at 1580) its second,
+    /// where name order would list v01 first. Each copy's every field is its
+    /// own, so a field read from another copy fails.
+    #[tokio::test]
+    async fn an_admin_sees_each_editions_copies_and_a_reader_sees_no_key() {
+        let shelf = Shelf::new("copies-admin-reader");
+        let raw = shelf.directory_of(
+            "Raw",
+            RAW,
+            &[
+                ("Foo/Foo v01.cbz", &[1580; 3]),
+                ("Foo/Foo v01b.cbz", &[1560; 5]),
+                ("Foo/Foo v01c.cbz", &[1600; 4]),
+            ],
+        );
+        shelf.derive();
+        let slug = shelf.slug(&shelf.digest(&raw, "Foo/Foo v01b.cbz"));
+        let router = shelf.serve();
+
+        let administered = get_json(&router, &format!("/api/library/works/{slug}")).await;
+
+        assert_eq!(
+            copies(&administered),
+            BTreeMap::from([(
+                "ja".to_owned(),
+                Some(vec![
+                    shown(&shelf, &raw, "Foo/Foo v01b.cbz", (5, Some(1560)), "pages"),
+                    spare(&shelf, &raw, "Foo/Foo v01c.cbz", 4, Some(1600)),
+                    spare(&shelf, &raw, "Foo/Foo v01.cbz", 3, Some(1580)),
+                ])
+            )]),
+            "{administered}"
+        );
+
+        shelf.demote();
+        let read = get_json(&router, &format!("/api/library/works/{slug}")).await;
+        assert_eq!(
+            copies(&read),
+            BTreeMap::from([("ja".to_owned(), None)]),
+            "a reader sees the edition and no `copies` on it: {read}"
+        );
+        assert_eq!(read.get("copies"), None, "nor on the work: {read}");
+    }
+
+    /// With the copies switch on, Foo v01b (5 pages) keeps `ja` and v01c (4)
+    /// and v01 (3) are editions of their own. Each of the three names the key
+    /// its set keeps, the digest of the file it shows and whether a pick names
+    /// it, and that file's path, page height and how it was found, as a copy's
+    /// row does. Once a pick shows v01, `ja` names it, picked, and names v01b
+    /// as the copy the automatic order would show, which no edition names
+    /// before the pick. A reader is sent no `set` and no `automatic`.
+    #[tokio::test]
+    async fn each_copy_edition_names_its_set_to_an_admin_and_to_no_reader() {
+        let shelf = Shelf::new("copies-sets");
+        let raw = shelf.directory_of(
+            "Raw",
+            RAW,
+            &[
+                ("Foo/Foo v01.cbz", &[1600; 3]),
+                ("Foo/Foo v01b.cbz", &[1600; 5]),
+                ("Foo/Foo v01c.cbz", &[1600; 4]),
+            ],
+        );
+        {
+            let conn = shelf.library.conn();
+            let manga: i64 = conn
+                .query_row("SELECT id FROM library WHERE name = 'Manga'", [], |r| {
+                    r.get(0)
+                })
+                .expect("the library");
+            taiyaku_library::libraries::set_each_copy_an_edition(&conn, manga, true)
+                .expect("turns the switch on");
+        }
+        shelf.derive();
+        let [v01, v01b, v01c] = ["Foo/Foo v01.cbz", "Foo/Foo v01b.cbz", "Foo/Foo v01c.cbz"]
+            .map(|file| shelf.digest(&raw, file));
+        let slug = shelf.slug(&v01b);
+        let router = shelf.serve();
+        let address = format!("/api/library/works/{slug}");
+        // Each edition's key and its `set`, or null where it has none.
+        let sets = |work: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
+            work["editions"]
+                .as_array()
+                .expect("editions")
+                .iter()
+                .map(|edition| {
+                    (
+                        edition["key"].as_str().expect("a key").to_owned(),
+                        edition.get("set").cloned().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        };
+        let at = |rel: &str| raw.path.join(rel).display().to_string();
+        let set = |sha256: &str, rel: &str, picked: bool| {
+            serde_json::json!({
+                "key": "ja",
+                "sha256": sha256,
+                "picked": picked,
+                "path": at(rel),
+                "height": 1600,
+                "how": "name",
+                "pair": null,
+            })
+        };
+        // Each edition's key and its `automatic`, or null where it has none.
+        let automatic = |work: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
+            work["editions"]
+                .as_array()
+                .expect("editions")
+                .iter()
+                .map(|edition| {
+                    (
+                        edition["key"].as_str().expect("a key").to_owned(),
+                        edition.get("automatic").cloned().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        };
+
+        let administered = get_json(&router, &address).await;
+        assert_eq!(
+            sets(&administered),
+            [
+                ("ja".to_owned(), set(&v01b, "Foo/Foo v01b.cbz", false)),
+                ("ja-2".to_owned(), set(&v01c, "Foo/Foo v01c.cbz", false)),
+                ("ja-3".to_owned(), set(&v01, "Foo/Foo v01.cbz", false)),
+            ],
+            "{administered}"
+        );
+        assert!(
+            automatic(&administered).iter().all(|(_, of)| of.is_null()),
+            "no pick, so no edition names an automatic copy: {administered}"
+        );
+
+        taiyaku_library::copies::put_pick(&shelf.library.conn(), &v01, None, &[])
+            .expect("picks v01");
+        shelf.derive();
+        let picked = get_json(&router, &address).await;
+        let mut after = sets(&picked);
+        assert_eq!(
+            after.first(),
+            Some(&("ja".to_owned(), set(&v01, "Foo/Foo v01.cbz", true))),
+            "{picked}"
+        );
+        let mut others: Vec<serde_json::Value> =
+            after.split_off(1).into_iter().map(|(_, set)| set).collect();
+        others.sort_by_key(|set| set["sha256"].as_str().map(str::to_owned));
+        let mut expected = vec![
+            set(&v01b, "Foo/Foo v01b.cbz", false),
+            set(&v01c, "Foo/Foo v01c.cbz", false),
+        ];
+        expected.sort_by_key(|set| set["sha256"].as_str().map(str::to_owned));
+        assert_eq!(others, expected, "{picked}");
+        let named: Vec<(String, serde_json::Value)> = automatic(&picked)
+            .into_iter()
+            .filter(|(_, of)| !of.is_null())
+            .collect();
+        assert_eq!(
+            named,
+            [("ja".to_owned(), serde_json::json!(v01b))],
+            "the plain key names v01b, which the automatic order shows: {picked}"
+        );
+
+        shelf.demote();
+        let read = get_json(&router, &address).await;
+        assert!(
+            sets(&read).iter().all(|(_, set)| set.is_null()),
+            "a reader is sent no `set`: {read}"
+        );
+        assert!(
+            automatic(&read).iter().all(|(_, of)| of.is_null()),
+            "nor any `automatic`: {read}"
+        );
+    }
+
+    /// A copy edition a stored pair joined, the pair naming its file, names
+    /// to an admin how it came, by content, and that pair: as the shelf of
+    /// three copies above, with a pair written onto `ja-2`, v01c's edition.
+    #[tokio::test]
+    async fn a_copy_edition_joined_by_content_names_its_pair() {
+        let shelf = Shelf::new("copies-sets-content");
+        let raw = shelf.directory_of(
+            "Raw",
+            RAW,
+            &[
+                ("Foo/Foo v01.cbz", &[1600; 3]),
+                ("Foo/Foo v01b.cbz", &[1600; 5]),
+                ("Foo/Foo v01c.cbz", &[1600; 4]),
+            ],
+        );
+        {
+            let conn = shelf.library.conn();
+            let manga: i64 = conn
+                .query_row("SELECT id FROM library WHERE name = 'Manga'", [], |r| {
+                    r.get(0)
+                })
+                .expect("the library");
+            taiyaku_library::libraries::set_each_copy_an_edition(&conn, manga, true)
+                .expect("turns the switch on");
+        }
+        shelf.derive();
+        let v01c = shelf.digest(&raw, "Foo/Foo v01c.cbz");
+        let other = "f".repeat(64);
+        shelf
+            .library
+            .conn()
+            .execute_batch(&format!(
+                "INSERT INTO content_match
+                   (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, runs)
+                 VALUES (41, '{v01c}', '{other}', 0.93, 4, 4, 4, 4, 4, '[]');
+                 UPDATE edition SET joined_by = 41 WHERE key = 'ja-2';"
+            ))
+            .expect("a pair joins ja-2");
+        let slug = shelf.slug(&v01c);
+        let router = shelf.serve();
+
+        let work = get_json(&router, &format!("/api/library/works/{slug}")).await;
+
+        let set = work["editions"]
+            .as_array()
+            .expect("editions")
+            .iter()
+            .find(|edition| edition["key"] == "ja-2")
+            .map(|edition| edition["set"].clone())
+            .expect("ja-2");
+        assert_eq!(
+            (
+                set["sha256"].clone(),
+                set["how"].clone(),
+                set["pair"].clone()
+            ),
+            (
+                serde_json::json!(v01c),
+                serde_json::json!("content"),
+                serde_json::json!({"id": 41, "score": 0.93})
+            ),
+            "{work}"
+        );
+    }
+
+    /// Foo v01 in English, one file, beside the raw's two copies of it: the
+    /// raw lists both copies and the English carries no `copies` key, where
+    /// an empty list or the shown copy alone would read as a list to draw.
+    #[tokio::test]
+    async fn an_edition_without_spares_has_no_copies_key() {
+        let shelf = Shelf::new("copies-none");
+        let volumes = shelf.directory_of("Volumes", VOLUMES, &[("Foo/Foo v01.cbz", &[1600; 3])]);
+        let raw = shelf.directory_of(
+            "Raw",
+            RAW,
+            &[
+                ("Foo/Foo v01.cbz", &[1600; 3]),
+                ("Foo/Foo v01b.cbz", &[1600; 5]),
+            ],
+        );
+        shelf.derive();
+        let slug = shelf.slug(&shelf.digest(&volumes, "Foo/Foo v01.cbz"));
+        assert_eq!(
+            shelf.slug(&shelf.digest(&raw, "Foo/Foo v01b.cbz")),
+            slug,
+            "the fixture: names put both editions in one work"
+        );
+
+        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+
+        assert_eq!(
+            copies(&work),
+            BTreeMap::from([
+                ("en".to_owned(), None),
+                (
+                    "ja".to_owned(),
+                    Some(vec![
+                        shown(&shelf, &raw, "Foo/Foo v01b.cbz", (5, Some(1600)), "pages"),
+                        spare(&shelf, &raw, "Foo/Foo v01.cbz", 3, Some(1600)),
+                    ])
+                ),
+            ]),
+            "{work}"
+        );
+    }
+
+    /// Four volumes of two copies each, every one shown by a step of its
+    /// own: v01b by its pages, v02 by its name, v03b by its height past the
+    /// margin, and v04b, which loses every other step, by the admin's pick.
+    /// Only the shown copy carries `shown_by`, and only the picked one
+    /// reads `picked`.
+    #[tokio::test]
+    async fn shown_by_names_the_step() {
+        let shelf = Shelf::new("copies-shown-by");
+        let raw = shelf.directory_of(
+            "Raw",
+            RAW,
+            &[
+                ("Foo/Foo v01.cbz", &[1600; 3]),
+                ("Foo/Foo v01b.cbz", &[1600; 5]),
+                ("Foo/Foo v02.cbz", &[1600; 3]),
+                ("Foo/Foo v02b.cbz", &[1600; 3]),
+                ("Foo/Foo v03.cbz", &[1200; 5]),
+                ("Foo/Foo v03b.cbz", &[1600; 3]),
+                ("Foo/Foo v04.cbz", &[1600; 5]),
+                ("Foo/Foo v04b.cbz", &[1600; 3]),
+            ],
+        );
+        shelf.derive();
+        let loser = shelf.digest(&raw, "Foo/Foo v04b.cbz");
+        taiyaku_library::copies::put_pick(&shelf.library.conn(), &loser, Some(1), &[])
+            .expect("picks v04b");
+        shelf.derive();
+        let router = shelf.serve();
+
+        let picked = |copy: Copy| Copy {
+            picked: true,
+            ..copy
+        };
+        for (shows, why, spares) in [
+            (
+                shown(&shelf, &raw, "Foo/Foo v01b.cbz", (5, Some(1600)), "pages"),
+                "pages",
+                vec![spare(&shelf, &raw, "Foo/Foo v01.cbz", 3, Some(1600))],
+            ),
+            (
+                shown(&shelf, &raw, "Foo/Foo v02.cbz", (3, Some(1600)), "name"),
+                "name",
+                vec![spare(&shelf, &raw, "Foo/Foo v02b.cbz", 3, Some(1600))],
+            ),
+            (
+                shown(&shelf, &raw, "Foo/Foo v03b.cbz", (3, Some(1600)), "height"),
+                "height",
+                vec![spare(&shelf, &raw, "Foo/Foo v03.cbz", 5, Some(1200))],
+            ),
+            (
+                picked(shown(
+                    &shelf,
+                    &raw,
+                    "Foo/Foo v04b.cbz",
+                    (3, Some(1600)),
+                    "pick",
+                )),
+                "pick",
+                vec![spare(&shelf, &raw, "Foo/Foo v04.cbz", 5, Some(1600))],
+            ),
+        ] {
+            let slug = shelf.slug(&shows.sha256);
+            let work = get_json(&router, &format!("/api/library/works/{slug}")).await;
+            let mut want = vec![shows];
+            want.extend(spares);
+            assert_eq!(
+                copies(&work),
+                BTreeMap::from([("ja".to_owned(), Some(want))]),
+                "shown by {why}: {work}"
+            );
+        }
+    }
+
+    /// The two spellings of copy_sets' content tests.
+    const SPACED: &str = "Kaguya-sama Zunousen";
+    const UNDERSCORED: &str = "Kaguya-sama_Zunousen";
+
+    /// `series`'s v05, or the copy `suffix` names, as a path under its
+    /// directory.
+    fn v05(series: &str, suffix: &str) -> String {
+        format!("{series}/{series} v05{suffix}.cbz")
+    }
+
+    /// `A`'s v05 and `B`'s, three pages each, paired at 0.97; `B` also
+    /// holds v05b and its v05's bytes again as `Zzz v09`. `A`'s shows by its
+    /// name and `B`'s edition joins its set, bringing all three as spares by
+    /// content. The pair names `B`'s v05 and so its bytes again, and those two
+    /// carry it with its score; it does not name v05b, which carries none, as
+    /// that pair never scored it.
+    #[tokio::test]
+    async fn a_content_spare_carries_its_pair_and_score() {
+        let shelf = Shelf::new("copies-content-spare");
+        let again = "Zzz/Zzz v09.cbz";
+        for (dir, rel) in [
+            ("A", v05(SPACED, "")),
+            ("B", v05(UNDERSCORED, "")),
+            ("B", v05(UNDERSCORED, "b")),
+        ] {
+            archive(&shelf.fixture.join(dir).join(rel));
+        }
+        std::fs::create_dir_all(shelf.fixture.join("B").join("Zzz")).expect("mkdir Zzz");
+        std::fs::copy(
+            shelf.fixture.join("B").join(v05(UNDERSCORED, "")),
+            shelf.fixture.join("B").join(again),
+        )
+        .expect("copies B's v05");
+        let a = shelf.added("A", RAW);
+        let b = shelf.added("B", RAW);
+        shelf.derive();
+        let host = shelf.digest(&a, &v05(SPACED, ""));
+        let id = shelf.pair(&host, &shelf.digest(&b, &v05(UNDERSCORED, "")), 0.97);
+        shelf.derive();
+        let slug = shelf.slug(&host);
+
+        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+
+        let by_content = |copy: Copy, pair: Option<(i64, f64)>| Copy {
+            how: "content".to_owned(),
+            pair,
+            ..copy
+        };
+        assert_eq!(
+            copies(&work),
+            BTreeMap::from([(
+                "ja".to_owned(),
+                Some(vec![
+                    shown(&shelf, &a, &v05(SPACED, ""), (3, None), "name"),
+                    by_content(
+                        spare(&shelf, &b, &v05(UNDERSCORED, ""), 3, None),
+                        Some((id, 0.97))
+                    ),
+                    by_content(spare(&shelf, &b, again, 3, None), Some((id, 0.97))),
+                    by_content(spare(&shelf, &b, &v05(UNDERSCORED, "b"), 3, None), None),
+                ])
+            )]),
+            "{work}"
+        );
+    }
+
+    /// `A`'s v05, 5 pages at 1200, and `B`'s, 3 at 1600, paired at 0.97:
+    /// `B`'s shows by its height on an edition the pair joined, and as the
+    /// pair names it, the shown copy is found by content and carries the
+    /// pair, as `A`'s spare does.
+    #[tokio::test]
+    async fn a_shown_copy_its_pair_names_carries_it() {
+        let shelf = Shelf::new("copies-shown-named");
+        let a = shelf.directory_of("A", RAW, &[(&v05(SPACED, ""), &[1200; 5])]);
+        let b = shelf.directory_of("B", RAW, &[(&v05(UNDERSCORED, ""), &[1600; 3])]);
+        shelf.derive();
+        let moved = shelf.digest(&b, &v05(UNDERSCORED, ""));
+        let id = shelf.pair(&shelf.digest(&a, &v05(SPACED, "")), &moved, 0.97);
+        shelf.derive();
+        let slug = shelf.slug(&moved);
+
+        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+
+        assert_eq!(
+            copies(&work),
+            BTreeMap::from([(
+                "ja".to_owned(),
+                Some(vec![
+                    Copy {
+                        how: "content".to_owned(),
+                        pair: Some((id, 0.97)),
+                        ..shown(&shelf, &b, &v05(UNDERSCORED, ""), (3, Some(1600)), "height")
+                    },
+                    Copy {
+                        how: "content".to_owned(),
+                        pair: Some((id, 0.97)),
+                        ..spare(&shelf, &a, &v05(SPACED, ""), 5, Some(1200))
+                    },
+                ])
+            )]),
+            "{work}"
+        );
+    }
+
+    /// `A`'s v05 (3 pages at 1650) paired at 0.97 with `B`'s v05 (5 at
+    /// 1580), beside which `B` holds v05b (4 at 1610): v05b shows, by its
+    /// pages over `A`'s copy within the height margin, on an edition the pair
+    /// joined. The pair names `B`'s v05, which carries it, and not v05b, so
+    /// the shown copy is found by content and carries no pair; `A`'s copy,
+    /// on its own work, is a spare by name.
+    #[tokio::test]
+    async fn a_shown_copy_its_pair_does_not_name_carries_none() {
+        let shelf = Shelf::new("copies-shown-unnamed");
+        let a = shelf.directory_of("A", RAW, &[(&v05(SPACED, ""), &[1650; 3])]);
+        let b = shelf.directory_of(
+            "B",
+            RAW,
+            &[
+                (&v05(UNDERSCORED, ""), &[1580; 5]),
+                (&v05(UNDERSCORED, "b"), &[1610; 4]),
+            ],
+        );
+        shelf.derive();
+        let host = shelf.digest(&a, &v05(SPACED, ""));
+        let id = shelf.pair(&host, &shelf.digest(&b, &v05(UNDERSCORED, "")), 0.97);
+        shelf.derive();
+        let slug = shelf.slug(&shelf.digest(&b, &v05(UNDERSCORED, "b")));
+
+        let work = get_json(&shelf.serve(), &format!("/api/library/works/{slug}")).await;
+
+        assert_eq!(
+            copies(&work),
+            BTreeMap::from([(
+                "ja".to_owned(),
+                Some(vec![
+                    Copy {
+                        how: "content".to_owned(),
+                        ..shown(&shelf, &b, &v05(UNDERSCORED, "b"), (4, Some(1610)), "pages")
+                    },
+                    spare(&shelf, &a, &v05(SPACED, ""), 3, Some(1650)),
+                    Copy {
+                        how: "content".to_owned(),
+                        pair: Some((id, 0.97)),
+                        ..spare(&shelf, &b, &v05(UNDERSCORED, ""), 5, Some(1580))
+                    },
+                ])
+            )]),
+            "{work}"
         );
     }
 }

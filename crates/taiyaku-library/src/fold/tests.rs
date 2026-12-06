@@ -3463,6 +3463,247 @@ fn the_slot_a_fold_writes_names_the_page_the_row_answers() {
     );
 }
 
+/// **A position anchored on a spare is placed from the page it opens on the
+/// shown copy** (copies spec §6). The folded work's `colour` shows `bbb` (8
+/// pages) and holds `sss` as its spare. A place was written on `sss`'s page 5
+/// at slot 5, while that file showed, and `bbb`'s page 2 was joined after, so
+/// the stored 5 names `bbb`'s page 4 and the place answers page 5's slot, 6.
+/// The twin keeps its own flag on page 6, where page 5 is slot 5 and page 4
+/// slot 4. Planned from its stored 5, as a place whose page is gone is, its
+/// slot would be written as 4, page 4.
+#[test]
+fn a_fold_places_a_position_on_a_spare_by_the_page_it_opens() {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "target",
+        "rtl",
+        &[("raw", "aaa", 8, &[]), ("full-color", "bbb", 8, &[6])],
+    );
+    seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 8, &[])]);
+    seed_spare(&conn, 2, "colour", "sss", "name");
+    place(&conn, 2, 1, "colour", 5);
+    conn.execute(
+        "UPDATE progress SET at_sha256 = 'sss' WHERE work_id = 2",
+        [],
+    )
+    .expect("anchors the place on sss's page 5");
+    join_spread(&conn, 2, "colour", 2);
+    assert_eq!(
+        (
+            page_at(&conn, 2, "colour", 5),
+            answered_position(&conn, 2, "colour"),
+        ),
+        (Some(whole(4)), 6),
+        "the fixture: the stored 5 names page 4, and the place answers page 5's slot"
+    );
+
+    folded(&conn, 2, 1);
+
+    let slot = position_slot(&conn, 1, 1, "full-color");
+    assert_eq!(
+        (
+            page_at(&conn, 1, "full-color", slot),
+            answered_position(&conn, 1, "full-color"),
+        ),
+        (Some(whole(5)), 5),
+        "the place is written on page 5 of the twin, and answers it"
+    );
+    assert_eq!(
+        position_anchor(&conn, 1, "full-color"),
+        (Some("sss".to_string()), Some(0), Some(5), None),
+        "its anchor still names the spare"
+    );
+}
+
+/// **A position of the work folded into, anchored on one of its own spares,
+/// is placed from the page it opens on the shown copy** (copies spec §6). The
+/// twin's `full-color` shows `bbb` (8 pages) and holds `ttt` as its spare; a
+/// place there names `ttt`'s page 5 and is stored at slot 3, page 3. The twin
+/// takes the folded edition's flag on page 2, so page 5 moves from slot 5 to 6.
+/// Planned from its stored 3, the place would be written as 4, page 3.
+#[test]
+fn a_fold_places_a_twin_position_on_its_own_spare_by_the_page_it_opens() {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "target",
+        "rtl",
+        &[("raw", "aaa", 8, &[]), ("full-color", "bbb", 8, &[])],
+    );
+    seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 8, &[2])]);
+    seed_spare(&conn, 1, "full-color", "ttt", "name");
+    place(&conn, 1, 1, "full-color", 3);
+    conn.execute(
+        "UPDATE progress SET at_sha256 = 'ttt', at_page = 5 WHERE work_id = 1",
+        [],
+    )
+    .expect("anchors the place on ttt's page 5");
+    assert_eq!(
+        (
+            page_at(&conn, 1, "full-color", 3),
+            answered_position(&conn, 1, "full-color"),
+        ),
+        (Some(whole(3)), 5),
+        "the fixture: the stored 3 names page 3, and the place answers page 5's slot"
+    );
+
+    folded(&conn, 2, 1);
+
+    let slot = position_slot(&conn, 1, 1, "full-color");
+    assert_eq!(
+        (
+            spreads_on(&conn, 1, "full-color"),
+            page_at(&conn, 1, "full-color", slot),
+            answered_position(&conn, 1, "full-color"),
+        ),
+        (vec![2], Some(whole(5)), 6),
+        "the twin takes the flag, and the place is written on page 5, and answers it"
+    );
+}
+
+/// **A position of the work folded into, anchored on a copy shown as an
+/// edition of its own, is placed from the page it opens on the edition it is
+/// a copy of** (copies spec §5 and §6), as `state::` reads it. The twin's
+/// `full-color` shows `bbb` (8 pages), and `full-color-2`, a copy of it, shows
+/// `ttt`; a place on `full-color` names `ttt`'s page 5 and is stored at slot
+/// 3, page 3. The twin takes the folded edition's flag on page 2, so page 5
+/// moves from slot 5 to 6. Planned from its stored 3, the place would be
+/// written as 4, page 3.
+#[test]
+fn a_fold_places_a_twin_position_on_a_copy_editions_page_by_the_page_it_opens() {
+    let conn = open();
+    seed_paged_work(
+        &conn,
+        1,
+        "target",
+        "rtl",
+        &[
+            ("raw", "aaa", 8, &[]),
+            ("full-color", "bbb", 8, &[]),
+            ("full-color-2", "ttt", 8, &[]),
+        ],
+    );
+    conn.execute(
+        "UPDATE edition SET copy_of = 'full-color' WHERE work_id = 1 AND key = 'full-color-2'",
+        [],
+    )
+    .expect("full-color-2 is a copy of full-color");
+    seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 8, &[2])]);
+    place(&conn, 1, 1, "full-color", 3);
+    conn.execute(
+        "UPDATE progress SET at_sha256 = 'ttt', at_page = 5 WHERE work_id = 1",
+        [],
+    )
+    .expect("anchors the place on ttt's page 5");
+    assert_eq!(
+        (
+            page_at(&conn, 1, "full-color", 3),
+            answered_position(&conn, 1, "full-color"),
+        ),
+        (Some(whole(3)), 5),
+        "the fixture: the stored 3 names page 3, and the place answers page 5's slot"
+    );
+
+    folded(&conn, 2, 1);
+
+    let slot = position_slot(&conn, 1, 1, "full-color");
+    assert_eq!(
+        (
+            spreads_on(&conn, 1, "full-color"),
+            page_at(&conn, 1, "full-color", slot),
+            answered_position(&conn, 1, "full-color"),
+        ),
+        (vec![2], Some(whole(5)), 6),
+        "the twin takes the flag, and the place is written on page 5, and answers it"
+    );
+}
+
+/// **A twin position on a later file of a copy of several files is placed
+/// from its page within that copy** (copies spec §6), the copy the twin's
+/// spares or an edition of its own copying it. The twin's `full-color` shows
+/// `bbb` (8 pages), and the chapters `t09` and `t10` (3 pages each) are its
+/// copy; a place there names `t10`'s page 1, the copy's page 4, and is stored
+/// at slot 3, page 3. The twin takes the folded edition's flag on page 2, so
+/// page 4 moves from slot 4 to 5. Read as `t10`'s own page 1, the place
+/// would be written as 1, page 1.
+#[test]
+fn a_fold_places_a_twin_position_on_a_later_file_of_a_copy_by_its_page_in_the_copy() {
+    type Copy = fn(&Connection);
+    let cases: [(&str, Copy); 2] = [
+        ("an edition copying the twin", |conn| {
+            conn.execute(
+                "INSERT INTO edition (work_id, key, label, copy_of)
+                 VALUES (1, 'full-color-2', 'full-color-2', 'full-color')",
+                [],
+            )
+            .expect("full-color-2 is a copy of full-color");
+            for (ordinal, sha256) in [(0, "t09"), (1, "t10")] {
+                conn.execute(
+                    "INSERT INTO member (edition_id, ordinal, path, sha256, pages)
+                     SELECT id, ?1, 'archive/' || ?2, ?2, 3
+                       FROM edition WHERE work_id = 1 AND key = 'full-color-2'",
+                    params![ordinal, sha256],
+                )
+                .expect("a chapter of full-color-2");
+            }
+        }),
+        ("the twin's spares", |conn| {
+            for (ordinal, sha256, before) in [(0, "t09", 0), (1, "t10", 3)] {
+                conn.execute(
+                    "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before)
+                     SELECT id, ?2, 'archive/' || ?2, 3, 'name', ?1, ?3
+                       FROM edition WHERE work_id = 1 AND key = 'full-color'",
+                    params![ordinal, sha256, before],
+                )
+                .expect("a chapter spare of full-color");
+            }
+        }),
+    ];
+    let (mut answers, mut expected) = (Vec::new(), Vec::new());
+    for (copy, seed) in cases {
+        let conn = open();
+        seed_paged_work(
+            &conn,
+            1,
+            "target",
+            "rtl",
+            &[("raw", "aaa", 8, &[]), ("full-color", "bbb", 8, &[])],
+        );
+        seed(&conn);
+        seed_paged_work(&conn, 2, "superseded", "rtl", &[("colour", "bbb", 8, &[2])]);
+        place(&conn, 1, 1, "full-color", 3);
+        conn.execute(
+            "UPDATE progress SET at_sha256 = 't10', at_page = 1 WHERE work_id = 1",
+            [],
+        )
+        .expect("anchors the place on t10's page 1");
+        assert_eq!(
+            page_at(&conn, 1, "full-color", 3),
+            Some(whole(3)),
+            "{copy}: the fixture: the stored 3 names page 3"
+        );
+
+        folded(&conn, 2, 1);
+
+        let slot = position_slot(&conn, 1, 1, "full-color");
+        answers.push((
+            copy,
+            spreads_on(&conn, 1, "full-color"),
+            page_at(&conn, 1, "full-color", slot),
+            answered_position(&conn, 1, "full-color"),
+        ));
+        expected.push((copy, vec![2], Some(whole(4)), 5));
+    }
+
+    assert_eq!(
+        answers, expected,
+        "(the copy, the twin's flags, the page the place is written on, the slot it answers)"
+    );
+}
+
 /// **A fold places a position and a note each by its own rule** (O244,
 /// decision 6). Both were written on page 2's left half, and the folded
 /// edition's flag on page 2 was cleared after, so each stored 3 names page 3.
@@ -4667,4 +4908,148 @@ fn what_the_edition_delete_takes_by_hand_is_counted_per_table() {
 
         assert_eq!(moved.discarded, 1, "{table}: `en`'s row alone");
     }
+}
+
+// --- An edition whose file is a spare of the target's (copies spec §1) -------
+
+/// A spare row on work `work_id`'s edition `key`: `sha256`, found `how`.
+fn seed_spare(conn: &Connection, work_id: i64, key: &str, sha256: &str, how: &str) {
+    conn.execute(
+        "INSERT INTO spare (edition_id, sha256, root_id, path, pages, how, ordinal)
+         SELECT id, ?3, NULL, 'archive/' || ?3, 1, ?4, 0
+           FROM edition WHERE work_id = ?1 AND key = ?2",
+        params![work_id, key, sha256, how],
+    )
+    .expect("seeding a spare");
+}
+
+/// Work 2's `raw` holds `bbb`, and work 1's `raw` shows `aaa` with `bbb` a
+/// spare of it found by `how`.
+fn folded_onto_a_spare(how: &str) -> Connection {
+    let conn = open();
+    seed_work(&conn, 1, "target", &[("raw", &["aaa"])]);
+    seed_spare(&conn, 1, "raw", "bbb", how);
+    seed_work(&conn, 2, "superseded", &[("raw", &["bbb"])]);
+    conn
+}
+
+/// The copy work 2's `raw` showed is a spare of work 1's `raw`, found by
+/// name, so that is the edition its reader's position lands on.
+#[test]
+fn an_edition_folds_onto_one_holding_its_file_as_a_spare() {
+    let conn = folded_onto_a_spare("name");
+    put_progress(
+        &conn,
+        2,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 0,
+        },
+    )
+    .expect("the reader's place on the superseded work");
+
+    let moved = folded(&conn, 2, 1);
+
+    let held: Vec<(String, u32)> = progress(&conn, 1, 1)
+        .expect("reading back")
+        .into_iter()
+        .map(|p| (p.edition, p.slot))
+        .collect();
+    assert_eq!(held, [("raw".to_string(), 0)], "on work 1's raw");
+    assert_eq!(moved.positions, 1);
+}
+
+/// A spare found by content is no counterpart (copies spec §4): its readers'
+/// rows stay on the old work, so the fold is refused.
+#[test]
+fn a_spare_found_by_content_is_no_counterpart() {
+    let conn = folded_onto_a_spare("content");
+
+    let outcome = absorb(&conn, 2, 1).expect("absorbing");
+
+    assert!(
+        matches!(&outcome, Outcome::Refused(why) if why.contains("no digest-identical edition")),
+        "{outcome:?}"
+    );
+}
+
+/// The spread flag on work 2's `raw` measured `bbb`'s page, a spare on work
+/// 1, whose `raw` shows `aaa` and holds none: it is not carried onto
+/// `aaa`'s page, and is counted with what the fold's delete takes.
+#[test]
+fn a_spread_flag_of_an_edition_folded_onto_a_spare_is_not_carried() {
+    let conn = folded_onto_a_spare("name");
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', 0 FROM edition WHERE work_id = 2",
+        [],
+    )
+    .expect("a spread flag on bbb's page");
+
+    let moved = folded(&conn, 2, 1);
+
+    let flags: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM page_flag f JOIN edition e ON e.id = f.edition_id
+              WHERE e.work_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("counting work 1's flags");
+    assert_eq!(flags, 0, "no flag on aaa's page");
+    assert_eq!(moved.discarded, 1, "{moved:?}");
+}
+
+/// Work 2's `raw` holds `aaa` then `bbb`; work 1's `raw` shows `aaa` with
+/// `bbb` a spare found by name, so it holds each of work 2's files as a
+/// member or a spare, and the position lands on it.
+#[test]
+fn an_edition_folds_onto_one_holding_its_files_as_a_member_and_a_spare() {
+    let conn = open();
+    seed_work(&conn, 1, "target", &[("raw", &["aaa"])]);
+    seed_spare(&conn, 1, "raw", "bbb", "name");
+    seed_work(&conn, 2, "superseded", &[("raw", &["aaa", "bbb"])]);
+    put_progress(
+        &conn,
+        2,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 0,
+        },
+    )
+    .expect("the reader's place on the superseded work");
+
+    let moved = folded(&conn, 2, 1);
+
+    assert_eq!(moved.positions, 1, "{moved:?}");
+    assert_eq!(
+        progress(&conn, 1, 1)
+            .expect("reading back")
+            .into_iter()
+            .map(|p| p.edition)
+            .collect::<Vec<_>>(),
+        ["raw"],
+        "on work 1's raw"
+    );
+}
+
+/// Work 2's `raw` holds `aaa` alone, which work 1's `raw` holds beside `ccc`,
+/// with `bbb` an unrelated spare: none of work 2's files is a spare there, so
+/// it is a run of a larger edition's members, which O243 leaves standing, and
+/// a spare on the larger one does not change that.
+#[test]
+fn an_edition_holding_no_file_as_a_spare_of_a_larger_one_is_no_counterpart() {
+    let conn = open();
+    seed_work(&conn, 1, "target", &[("raw", &["aaa", "ccc"])]);
+    seed_spare(&conn, 1, "raw", "bbb", "name");
+    seed_work(&conn, 2, "superseded", &[("raw", &["aaa"])]);
+
+    let outcome = absorb(&conn, 2, 1).expect("absorbing");
+
+    assert!(
+        matches!(&outcome, Outcome::Refused(why) if why.contains("no digest-identical edition")),
+        "{outcome:?}"
+    );
 }

@@ -76,8 +76,17 @@ and reading logic runs in the browser and, later, inside a native shell.
 # `taiyaku library libraries` lists the libraries. The derive that follows
 # reads every directory whichever library holds it, so a chapter release
 # whose files name their volume joins that volume's work: as another edition
-# where the two directories' edition keys differ, and as more pages of the
-# volume's edition where they share a key, as both do by default (`raw`)
+# where the two directories' edition keys differ, and as another copy of the
+# volume where they share a key, as both do by default (`raw`). Of a volume's
+# copies under one key one is shown: an administrator's pick, else the taller
+# pages, else the more pages, else the first name. The rest are spares, which
+# a reader never sees and an administrator lists and picks from on the series
+# page, unless a library reaching one does not reach the copy shown or makes
+# each copy an edition of its own: that copy is then an edition of its own
+# (`raw-2`, …). With matching by content on, a copy whose series name differs
+# only in case, spaces or punctuation joins its volume's copies too where its
+# pages match. A ranged name (`v01-03`) is a book of its own, "Volumes 1–3",
+# listed after volume 1
 taiyaku library scan --add /srv/manga
 
 # pair a Japanese raw against an English release and write the sidecar
@@ -699,9 +708,13 @@ directories are added on the library's page with Add directory…. Two
 directories, `/media/Manga/Volumes` and `/media/Manga/Chapters` say, are derived
 together whichever libraries hold them, so a chapter release whose files name
 their volume joins that volume's work: as another edition where the two
-directories' edition keys differ, and as more pages of the volume's edition
-where they share a key, as both do by default (`raw`). Scan library on a
-library's page walks each directory the library shows and derives once.
+directories' edition keys differ, and as another copy of the volume where they
+share a key, as both do by default (`raw`). One copy is shown; another is a
+spare a reader never sees where every library reaching it reaches the shown
+copy too and has "Show each copy as an edition of its own" off on its page,
+and is otherwise an edition of its own (`raw-2`, …), which its readers see.
+Scan library on a library's page walks each directory the library shows and
+derives once.
 
 To set a new directory's edition key or patterns on its page before its first
 scan, tick "Don’t scan yet (schedule Off)" as you add it, on New library or

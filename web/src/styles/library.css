@@ -950,6 +950,97 @@
   gap: var(--space-2);
 }
 
+/* An edition's copies, an administrator's only (copies spec §8), and a set's
+ * copies each an edition of its own: one radio group each, as only one copy
+ * is shown. The line naming it, Automatic, then each copy in pick order, the
+ * shown copy's first, spaced as a mark's line is. A fieldset's own floor is
+ * its content's min-content width, which a path with no break in it would
+ * push past the panel (O274). */
+.match-marks .copies {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.match-marks .copies > legend {
+  padding: 0;
+  margin-block-end: var(--space-2);
+}
+
+.match-marks .copy-automatic {
+  margin: 0;
+}
+
+.match-marks .copy-automatic label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* One grid for every row, so the radios, the first pages and the lines each
+ * keep one column, and a row whose bytes an earlier row offers, which has no
+ * radio, still starts its first page where the others do. */
+.match-marks .copies ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: auto 3rem minmax(0, 1fr);
+  column-gap: var(--space-2);
+  row-gap: var(--space-3);
+}
+
+.match-marks .copy {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+}
+
+.match-marks .copy-radio {
+  align-self: center;
+  margin: 0;
+}
+
+/* The first page and the lines label the radio, so a press anywhere on the
+ * row chooses it. */
+.match-marks .copy-body {
+  display: grid;
+  grid-column: 2 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+}
+
+/* The first page takes the row's middle, as its radio does, so the two meet
+ * whatever height the lines beside them take; the lines keep the top. */
+.match-marks .copy-thumb {
+  align-self: center;
+  width: 100%;
+  height: auto;
+}
+
+.match-marks .copy-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+/* The copy a reader is served stands out from its spares by weight alone,
+ * as an edition's key does in a mark. */
+.match-marks .copy[data-shown] .copy-facts {
+  font-weight: 600;
+}
+
+.match-marks .copy-path,
+.match-marks .copy-how {
+  color: var(--muted);
+}
+
 /* Why Write ComicInfo.xml's confirm is held (O51), muted as the directory
  * page's why-line is: it goes as the hold ends, and is no fault to act on. */
 .stamp-waits {

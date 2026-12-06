@@ -189,6 +189,7 @@ fn entry(key: &str, slots: &[PageHash]) -> Entry {
         libraries: BTreeSet::from([1]),
         series: None,
         volume: None,
+        volume_end: None,
     }
 }
 
@@ -303,6 +304,65 @@ fn uninformative_slots_neither_vote_nor_draw_votes() {
     ];
     assert_eq!(leaders(&entries, 2), Vec::<usize>::new());
     assert_eq!(leaders(&entries, 3), [1]);
+}
+
+/// `entry` as a range book from volume `first` to `last`.
+fn ranged(first: f64, last: f64, key: &str, slots: &[PageHash]) -> Entry {
+    Entry {
+        volume: Some(first),
+        volume_end: Some(last),
+        ..entry(key, slots)
+    }
+}
+
+/// c is a single volume of three pages; d, its partner by content, holds
+/// each 4 bits off, as a translation over the same art does; a and b are
+/// range books holding c's pages unchanged among pages of their own. Each of
+/// c's slots is nearest a's copy, and each of d's is as near a's as c's, a
+/// tie a takes by its digest, so with range books offered neither c nor d
+/// would lead the other. A single volume votes only among single volumes.
+#[test]
+fn a_volume_beside_two_range_books_of_its_pages_leads_its_partner() {
+    let pages = hashes(15, 3);
+    let own = hashes(16, 6);
+    let book: Vec<PageHash> = (own[..3].iter().chain(&pages).chain(&own[3..]))
+        .copied()
+        .collect();
+    let shorter: Vec<PageHash> = pages.iter().chain(&own[..3]).copied().collect();
+    let partner: Vec<PageHash> = pages.iter().map(|&h| flipped(h, 4)).collect();
+    let entries = [
+        ranged(1.0, 3.0, "a", &book),
+        ranged(1.0, 2.0, "b", &shorter),
+        entry("c", &pages),
+        entry("d", &partner),
+    ];
+    assert_eq!(leaders(&entries, 2), [3], "c leads d alone");
+    assert_eq!(leaders(&entries, 3), [2], "d leads c alone");
+}
+
+/// a is a range book of volumes 1 to 3; f, a copy of that range, holds each
+/// of its pages 4 bits off. b (volumes 1 to 4) and e (2 to 3) hold a's pages
+/// unchanged, and c, a single volume 1, holds a's first three: each is nearer
+/// than f on the pages it holds, as is d, a single volume holding all nine.
+/// A range book votes only among copies of its range, and f is the one leader.
+#[test]
+fn a_range_book_leads_only_copies_of_its_range() {
+    let pages = hashes(17, 9);
+    let more = hashes(18, 3);
+    let longer: Vec<PageHash> = pages.iter().chain(&more).copied().collect();
+    let copy: Vec<PageHash> = pages.iter().map(|&h| flipped(h, 4)).collect();
+    let entries = [
+        ranged(1.0, 3.0, "a", &pages),
+        ranged(1.0, 4.0, "b", &longer),
+        Entry {
+            volume: Some(1.0),
+            ..entry("c", &pages[..3])
+        },
+        entry("d", &pages),
+        ranged(2.0, 3.0, "e", &pages),
+        ranged(1.0, 3.0, "f", &copy),
+    ];
+    assert_eq!(leaders(&entries, 0), [5]);
 }
 
 fn range(start: u32, end: u32) -> PageRange {

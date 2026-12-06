@@ -9,13 +9,15 @@
 //! fingerprint pass runs: a coordinator lists the files due, and a few workers
 //! look them up. A file's pairs and its looked-up mark are stored in one
 //! transaction as its lookup ends, so a pass stopped partway, by a cancel or a
-//! restart, resumes at the next file.
+//! restart, resumes at the next file. A copy's mark waits for its set's
+//! closing once the listing's lookups end ([`Looking::close`]), so a pass
+//! stopped before then looks the copy up again and closes its set.
 //!
 //! The fingerprint pass starts it as it goes idle uncancelled. Where a listing
 //! stored a pair at the bar, the pass derives once its lookups end, as a scan
 //! derives: a pair joins only at a derive (spec §2, "After").
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use taiyaku_core::Slot;
-use taiyaku_library::matches::{self, BAR, FLOOR, NewPair, Participant};
+use taiyaku_library::matches::{self, BAR, FLOOR, NewPair, Participant, Under};
 use taiyaku_library::progress::Step;
 use taiyaku_library::{derive, fingerprints, lease};
 
@@ -57,10 +59,13 @@ pub(crate) struct PassSettings {
     /// Asked with the line the pass says once each derive it runs has ended.
     #[cfg(test)]
     pub(crate) after_line: Option<LineHook>,
+    /// Asked as each listing begins, before it reads the store.
+    #[cfg(test)]
+    pub(crate) before_listing: Option<Hook>,
 }
 
-/// What [`PassSettings::while_deriving`] and [`PassSettings::after_derive`]
-/// call.
+/// What [`PassSettings::while_deriving`], [`PassSettings::after_derive`] and
+/// [`PassSettings::before_listing`] call.
 #[cfg(test)]
 pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
@@ -93,6 +98,8 @@ impl Default for PassSettings {
             after_derive: None,
             #[cfg(test)]
             after_line: None,
+            #[cfg(test)]
+            before_listing: None,
         }
     }
 }
@@ -137,6 +144,16 @@ impl PassSettings {
 
     #[cfg(not(test))]
     fn derived(&self) {}
+
+    #[cfg(test)]
+    fn listing(&self) {
+        if let Some(hook) = &self.before_listing {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn listing(&self) {}
 
     /// Says `line`, the pass's line once a derive has ended. One body in both
     /// builds, so the call a test reads through `after_line` is the call that
@@ -214,6 +231,10 @@ struct State {
     again: bool,
     /// The running pass's job, or the last one's.
     job: Option<Arc<Job>>,
+    /// The last listing found a derive owed since the upgrade to copies
+    /// ([`matches::awaiting_a_derive`]), so the derive that pays it starts
+    /// a pass ([`after_a_route_derive`]).
+    owed: bool,
 }
 
 impl std::fmt::Debug for Pass {
@@ -300,9 +321,26 @@ pub(crate) fn kick(state: &Arc<ServeState>) {
     }
 }
 
+/// Start a pass once a route's derive has paid the derive owed since the
+/// upgrade to copies, where the last listing found it owed: no pass lists
+/// again otherwise until a scan's end or the fingerprint pass going idle, so
+/// matching would wait on a press the payment does not need. Where the derive
+/// paid nothing, this starts none.
+pub(crate) fn after_a_route_derive(state: &Arc<ServeState>) {
+    if !locked(&state.matches.state).owed {
+        return;
+    }
+    let owed = (state.library.working()).and_then(|conn| matches::awaiting_a_derive(&conn));
+    match owed {
+        Ok(false) => kick(state),
+        Ok(true) => {}
+        Err(why) => say(&why),
+    }
+}
+
 /// The coordinator: list what is due, look it up, derive where a pair reached
-/// the bar, list again at a kick, and end the job once a listing that no kick
-/// has outdated is done.
+/// the bar, list again at a kick or after its own derive, and end the job once
+/// a listing that neither has outdated is done.
 fn coordinate(state: &Arc<ServeState>) {
     let pass = &state.matches;
     let mut ending = Ending {
@@ -318,7 +356,9 @@ fn coordinate(state: &Arc<ServeState>) {
     }
     let counts = Mutex::new(Counts::default());
     loop {
-        if let Some(listing) = listed(state) {
+        settings.listing();
+        let mut derived = false;
+        if let Some(listing) = listed(state, settings.poll, ending.job.as_deref()) {
             let job = Arc::clone(ending.job.get_or_insert_with(|| started(state)));
             if !job.cancelling() {
                 let looking = Looking {
@@ -329,15 +369,18 @@ fn coordinate(state: &Arc<ServeState>) {
                     counts: &counts,
                     next: AtomicUsize::new(0),
                     at_bar: AtomicUsize::new(0),
+                    kept: Mutex::default(),
+                    unmarked: Mutex::default(),
                 };
                 looking.all();
+                looking.close();
                 let at_bar = looking.at_bar.load(Ordering::SeqCst);
                 if at_bar > 0 {
-                    derive_aside(state, &job, at_bar);
+                    derived = derive_aside(state, &job, at_bar);
                 }
             }
         }
-        match ending.what_next() {
+        match ending.what_next(derived) {
             Next::Idle => return,
             Next::Again => {}
             Next::Fresh => *locked(&counts) = Counts::default(),
@@ -354,41 +397,58 @@ struct Listing {
     tables: Vec<Vec<Slot>>,
     /// Each entry's page count, in the same order.
     pages: Vec<u32>,
-    /// The entries no lookup has marked, in order.
+    /// Each entry's other copies, the entries of its work whose editions go
+    /// by its set's key (`edition.copy_of`), in the same order.
+    copies: Vec<Vec<usize>>,
+    /// Each entry's partners in the pairs stored as it was listed, in the
+    /// same order: read once, so which files a lookup is offered turns on no
+    /// other lookup of the same listing, whichever worker ends first.
+    partners: Vec<Vec<usize>>,
+    /// The entries no lookup has marked under the set and shape they list
+    /// under now, in order.
     due: Vec<usize>,
     /// Each pair stored, the smaller digest first, and each this pass has
     /// scored since, so that no pair is scored twice.
     scored: Mutex<HashSet<(String, String)>>,
 }
 
-/// Every file taking part, where any is due a lookup; `None` where none is
-/// or the store refuses a read. Each file's prints are read into slots and
-/// let go, so a pass holds slots, not blobs.
-fn listed(state: &ServeState) -> Option<Listing> {
+/// Every file taking part, where any is due a lookup; `None` where none is,
+/// the store awaits its first derive since the upgrade to copies
+/// ([`matches::awaiting_a_derive`]), the store refuses a read, or the marks
+/// of the files taking no part could not be forgotten ([`forgotten`]). Each
+/// file's prints are read into slots and let go, so a pass holds slots, not
+/// blobs.
+fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listing> {
     let read = state.library.working().and_then(|conn| {
-        Ok((
+        let owed = matches::awaiting_a_derive(&conn)?;
+        locked(&state.matches.state).owed = owed;
+        if owed {
+            return Ok(None);
+        }
+        Ok(Some((
             matches::participants(&conn, fingerprint::VERSION)?,
             matches::looked_up(&conn)?,
             matches::scored(&conn)?,
-        ))
+        )))
     });
-    let (taking_part, looked_up, scored) = read.map_err(|why| say(&why)).ok()?;
+    let (taking_part, mut looked_up, scored) = read.map_err(|why| say(&why)).ok().flatten()?;
     let mut listing = Listing {
         entries: Vec::with_capacity(taking_part.len()),
         tables: Vec::with_capacity(taking_part.len()),
         pages: Vec::with_capacity(taking_part.len()),
+        copies: Vec::new(),
+        partners: Vec::new(),
         due: Vec::new(),
         scored: Mutex::new(scored),
     };
+    let mut sets = Vec::with_capacity(taking_part.len());
     for participant in taking_part {
         let Some(prints) = prints_of(&participant) else {
             continue;
         };
         let Slots { hashes, table } = volume_match::slots(&prints, participant.reading);
-        if !looked_up.contains(&participant.sha256) {
-            listing.due.push(listing.entries.len());
-        }
         listing.tables.push(table);
+        sets.push((participant.work_id, participant.set_key));
         listing
             .pages
             .push(u32::try_from(prints.len()).unwrap_or(u32::MAX));
@@ -398,9 +458,92 @@ fn listed(state: &ServeState) -> Option<Listing> {
             libraries: participant.libraries,
             series: participant.series_id,
             volume: Some(participant.volume),
+            volume_end: participant.volume_end,
         });
     }
+    listing.copies = copies_of(&sets);
+    listing.partners = partners_of(&listing.entries, &locked(&listing.scored));
+    for at in 0..listing.entries.len() {
+        // Taken out, so what is left names the files this listing lacks. A
+        // mark from another set or shape is none: its lookup was offered
+        // other copies' partners and other files than this listing would.
+        let read = looked_up.remove(&listing.entries[at].key).flatten();
+        if read.is_none_or(|read| read != listing.under(at)) {
+            listing.due.push(at);
+        }
+    }
+    let absent: Vec<String> = looked_up.into_keys().collect();
+    if !absent.is_empty() && !forgotten(state, poll, job, &absent) {
+        return None;
+    }
     (!listing.due.is_empty()).then_some(listing)
+}
+
+impl Listing {
+    /// What a lookup of `entries[at]` reads beside its prints, as its mark
+    /// records it.
+    fn under(&self, at: usize) -> Under {
+        let entry = &self.entries[at];
+        Under {
+            copies: (self.copies[at].iter())
+                .map(|&copy| self.entries[copy].key.clone())
+                .collect(),
+            range: entry.volume.zip(entry.volume_end),
+        }
+    }
+}
+
+/// For each entry, the other entries of its set, `sets` naming each entry's
+/// work and set key.
+fn copies_of(sets: &[(i64, String)]) -> Vec<Vec<usize>> {
+    let mut by_set: HashMap<&(i64, String), Vec<usize>> = HashMap::new();
+    for (at, set) in sets.iter().enumerate() {
+        by_set.entry(set).or_default().push(at);
+    }
+    (sets.iter().enumerate())
+        .map(|(at, set)| {
+            (by_set[set].iter().copied())
+                .filter(|&other| other != at)
+                .collect()
+        })
+        .collect()
+}
+
+/// For each of `entries`, the entries a pair in `stored` names beside it,
+/// in order.
+fn partners_of(entries: &[Entry], stored: &HashSet<(String, String)>) -> Vec<Vec<usize>> {
+    let at: HashMap<&str, usize> = (entries.iter().enumerate())
+        .map(|(at, entry)| (entry.key.as_str(), at))
+        .collect();
+    let mut partners = vec![Vec::new(); entries.len()];
+    for (a, b) in stored {
+        if let (Some(&a), Some(&b)) = (at.get(a.as_str()), at.get(b.as_str())) {
+            partners[a].push(b);
+            partners[b].push(a);
+        }
+    }
+    for each in &mut partners {
+        each.sort_unstable();
+    }
+    partners
+}
+
+/// Whether the marks of `absent`, the files looked up that the listing
+/// lacks, are forgotten. This listing's lookups offer none of them to any
+/// file, so one that kept its mark would come back never due and never
+/// offered to the files looked up meanwhile: the listing is not looked up
+/// unless they are forgotten first. The write waits for the job lock as a
+/// lookup's does; `false` where `job` is cancelled while it waits, or the
+/// store refuses, said.
+fn forgotten(state: &ServeState, poll: Duration, job: Option<&Job>, absent: &[String]) -> bool {
+    while state.library_job.is_held() {
+        if job.is_some_and(Job::cancelling) {
+            return false;
+        }
+        std::thread::sleep(poll);
+    }
+    let forgot = (state.library.working()).and_then(|conn| matches::forget(&conn, absent));
+    forgot.map_err(|why| say(&why)).is_ok()
 }
 
 /// `participant`'s pages, or `None`, said, where its blob does not decode
@@ -457,8 +600,14 @@ struct Looking<'a> {
     counts: &'a Mutex<Counts>,
     /// The next of `listing.due` a worker takes.
     next: AtomicUsize,
-    /// The pairs from [`BAR`] up that this listing's lookups stored.
+    /// The pairs from [`BAR`] up that this listing's lookups and its closing
+    /// stored.
     at_bar: AtomicUsize,
+    /// Each pair this listing's lookups stored, by entry, for the closing.
+    kept: Mutex<Vec<(usize, usize)>>,
+    /// The copies whose lookups stored their pairs and left their marks to
+    /// the closing.
+    unmarked: Mutex<Vec<usize>>,
 }
 
 impl Looking<'_> {
@@ -507,29 +656,151 @@ impl Looking<'_> {
         }
     }
 
-    /// Look `query` up: score it against each of its leaders, and store the
-    /// pairs from the floor up with its mark once the job lock is free, a
-    /// cancel or not: a cancel stops new work, and the next pass would only
-    /// score the file again.
+    /// Look `query` up: score it against each file it is offered
+    /// ([`Self::offered`]), and store the pairs from the floor up with its
+    /// mark once the job lock is free, a cancel or not: a cancel stops new
+    /// work, and the next pass would only score the file again. A copy's mark
+    /// is left to its set's closing ([`Self::close`]).
     fn one(&self, query: usize) {
         let entries = &self.listing.entries;
-        let found: Vec<NewPair> = volume_match::leaders(entries, query)
-            .into_iter()
-            .filter_map(|leader| self.pair(query, leader))
-            .collect();
+        let (partners, found): (Vec<usize>, Vec<NewPair>) = (self.offered(query).into_iter())
+            .filter_map(|leader| Some((leader, self.pair(query, leader)?)))
+            .unzip();
+        let a_copy = !self.listing.copies[query].is_empty();
         self.until_the_lock_is_free();
         let digest = &entries[query].key;
+        let under = self.listing.under(query);
+        let mark = [(digest.as_str(), Some(&under))];
+        let marks: &[matches::Mark<'_>] = if a_copy { &[] } else { &mark };
         let stored = self.state.library.working().and_then(|conn| {
-            matches::store(&conn, &found, digest, fingerprint::VERSION, SCORER_VERSION)
+            matches::store_marking(&conn, &found, marks, fingerprint::VERSION, SCORER_VERSION)
         });
         match stored {
             Ok(()) => {
-                let at_bar = found.iter().filter(|pair| pair.v >= BAR).count();
-                self.at_bar.fetch_add(at_bar, Ordering::SeqCst);
+                self.at_bar.fetch_add(at_bar(&found), Ordering::SeqCst);
+                locked(&self.kept).extend(partners.into_iter().map(|partner| (query, partner)));
+                if a_copy {
+                    locked(&self.unmarked).push(query);
+                }
             }
             Err(why) => say(&why),
         }
         self.settings.looked_up(digest);
+    }
+
+    /// Close each copy set this listing's lookups stored pairs for, once they
+    /// have all ended uncancelled: score each copy against every file a pair,
+    /// as listed or stored since, links to any copy of the set, and every
+    /// other copy of each such file, where it [`Self::fits`]; then store those
+    /// pairs with the marks the set's lookups left, in one transaction. A
+    /// lookup follows only the pairs stored as listed, so copies due together
+    /// would miss each other's, and a set's pairs would turn on which passes
+    /// its copies came in. On the coordinator alone: no worker's timing counts.
+    fn close(&self) {
+        let listing = self.listing;
+        let mut unmarked = locked(&self.unmarked).clone();
+        if unmarked.is_empty() || self.job.cancelling() {
+            return;
+        }
+        unmarked.sort_unstable();
+        let mut sets = BTreeSet::new();
+        for &copy in &unmarked {
+            let mut set = listing.copies[copy].clone();
+            set.push(copy);
+            set.sort_unstable();
+            sets.insert(set);
+        }
+        let mut partners = listing.partners.clone();
+        for &(a, b) in locked(&self.kept).iter() {
+            partners[a].push(b);
+            partners[b].push(a);
+        }
+        let mut found = Vec::new();
+        for set in &sets {
+            // Each copy is offered what any copy is linked to and every copy
+            // of those files, so the pairs this stores link a copy only to
+            // files every copy is offered: one round closes the set. A copy's
+            // own lookup may never have scored a linked file's copies: its
+            // votes can go elsewhere, and a pair under the floor is not
+            // followed.
+            let offered: BTreeSet<usize> = (set.iter())
+                .flat_map(|&copy| partners[copy].iter().copied())
+                .flat_map(|file| std::iter::once(file).chain(listing.copies[file].iter().copied()))
+                .collect();
+            for &copy in set {
+                for &other in offered.iter().filter(|&&other| self.fits(copy, other)) {
+                    // Nothing stored and no mark: the copies stay due, so the
+                    // next pass looks them up again and closes their sets.
+                    if self.job.cancelling() {
+                        return;
+                    }
+                    if let Some(pair) = self.pair(copy, other) {
+                        found.push(pair);
+                    }
+                }
+            }
+        }
+        if self.job.cancelling() {
+            return;
+        }
+        self.until_the_lock_is_free();
+        let read: Vec<Under> = (unmarked.iter()).map(|&copy| listing.under(copy)).collect();
+        let marks: Vec<matches::Mark<'_>> = (unmarked.iter().zip(&read))
+            .map(|(&copy, under)| (listing.entries[copy].key.as_str(), Some(under)))
+            .collect();
+        let stored = self.state.library.working().and_then(|conn| {
+            matches::store_marking(&conn, &found, &marks, fingerprint::VERSION, SCORER_VERSION)
+        });
+        match stored {
+            Ok(()) => {
+                self.at_bar.fetch_add(at_bar(&found), Ordering::SeqCst);
+            }
+            Err(why) => say(&why),
+        }
+    }
+
+    /// The files `query` is scored against, each once: its leaders, and what
+    /// [`Self::widened`] adds from the pairs stored as the listing read them.
+    /// A translation from one copy's scans takes every vote that copy casts,
+    /// so by votes alone a set's pairs would turn on which copy was looked up
+    /// while the other was a spare, which a pick decides. With the copies
+    /// switch off a set has one copy taking part: the leaders alone remain.
+    fn offered(&self, query: usize) -> Vec<usize> {
+        let leaders = volume_match::leaders(&self.listing.entries, query);
+        self.widened(query, leaders, &self.listing.partners)
+    }
+
+    /// `first`, then, whatever their votes, the other copies of `query`'s
+    /// set, the files `partners` links to those copies, and the other copies
+    /// of each file so offered, each where it [`Self::fits`]; each once.
+    fn widened(&self, query: usize, first: Vec<usize>, partners: &[Vec<usize>]) -> Vec<usize> {
+        let listing = self.listing;
+        let fits = |at: &usize| self.fits(query, *at);
+        let own: Vec<usize> = (listing.copies[query].iter().copied())
+            .filter(fits)
+            .collect();
+        let mut offered = first;
+        offered.extend(&own);
+        offered.extend(
+            (own.iter())
+                .flat_map(|&copy| partners[copy].iter().copied())
+                .filter(fits),
+        );
+        let theirs: Vec<usize> = (offered.iter())
+            .flat_map(|&file| listing.copies[file].iter().copied())
+            .filter(fits)
+            .collect();
+        offered.extend(theirs);
+        let mut once = HashSet::new();
+        offered.retain(|&at| once.insert(at));
+        offered
+    }
+
+    /// Whether `query` may be scored against `at` beside its leaders: another
+    /// file, sharing a library with it and of its shape, as the leaders are.
+    fn fits(&self, query: usize, at: usize) -> bool {
+        let (q, e) = (&self.listing.entries[query], &self.listing.entries[at]);
+        at != query && !e.libraries.is_disjoint(&q.libraries) && volume_match::same_shape(e, q)
     }
 
     /// `query` and `leader` scored, as [`matches::store`] takes them, where
@@ -586,8 +857,8 @@ impl Looking<'_> {
 }
 
 /// [`derive_after`] on the pass's [`Deriver`], returning once it has ended,
-/// so the coordinator lists again only after the derive.
-fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, at_bar: usize) {
+/// so the coordinator lists again only after the derive; whether one ran.
+fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, at_bar: usize) -> bool {
     let (deriving, job) = (Arc::clone(state), Arc::clone(job));
     let (done, ended) = mpsc::channel::<()>();
     let work: Work = Box::new(move || {
@@ -604,11 +875,17 @@ fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, at_bar: usize) {
              join at the next derive",
             pairs(at_bar)
         ));
-        return;
+        return false;
     }
     // An error is a panic past `derive_after`'s own catch, which the derive's
     // thread has said.
     let _ = ended.recv();
+    true
+}
+
+/// How many of `found` reach [`BAR`].
+fn at_bar(found: &[NewPair]) -> usize {
+    found.iter().filter(|pair| pair.v >= BAR).count()
 }
 
 /// "pair" or "pairs", for `count` of them.
@@ -756,13 +1033,20 @@ enum Next {
 
 impl Ending<'_> {
     /// What comes next, decided under the one lock, so a kick either finds the
-    /// pass busy and is read here, or finds it idle and starts another.
-    fn what_next(&mut self) -> Next {
+    /// pass busy and is read here, or finds it idle and starts another;
+    /// `derived`, whether the listing just looked up ended in the pass's own
+    /// derive.
+    fn what_next(&mut self, derived: bool) -> Next {
         let mut held = locked(&self.pass.state);
         // Under the lock [`Pass::cancel`] takes, so a cancel lands wholly
         // before this decision, and the job ends cancelled, or finds it ended.
         let cancelling = self.job.as_ref().is_some_and(|job| job.cancelling());
-        if held.again {
+        // The pass's own derive can make files due, as a join puts copies in
+        // one set and a mark holds only under its set's copies, so they are
+        // looked up now and not at the next press. This ends: a derive that
+        // changes nothing makes nothing due, and a listing that finds nothing
+        // due derives nothing.
+        if held.again || (derived && !cancelling) {
             held.again = false;
             if !cancelling {
                 return Next::Again;

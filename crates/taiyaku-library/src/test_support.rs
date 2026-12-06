@@ -51,6 +51,23 @@ pub fn plant_root(conn: &Connection, id: i64, path: &str) -> i64 {
         .unwrap_or_else(|e| panic!("files root {id} under a library of its own: {e}"))
 }
 
+/// A store file at `path` as the build before copies left it: migrated to
+/// the version before `034_copies.sql` and no further, so the next
+/// [`Library::open`] of `path` upgrades it. Answers its connection, for a
+/// fixture to plant rows in that schema.
+///
+/// # Panics
+///
+/// If the file cannot be opened or migrated.
+#[must_use]
+pub fn store_before_copies(path: &Path) -> Connection {
+    let conn = Connection::open(path)
+        .unwrap_or_else(|e| panic!("opens a store at {}: {e}", path.display()));
+    crate::schema::migrate_to_before_copies(&conn)
+        .unwrap_or_else(|e| panic!("migrates {} to before copies: {e}", path.display()));
+    conn
+}
+
 /// The lowest library directory `root_id` is linked to: its one library,
 /// while a directory is in one.
 ///

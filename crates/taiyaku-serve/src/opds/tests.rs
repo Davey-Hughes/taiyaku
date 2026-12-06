@@ -3045,3 +3045,138 @@ mod a_turned_jpeg_page {
         }
     }
 }
+
+/// Spec Checks 2 on the OPDS routes, over
+/// [`crate::test_support::router_over_an_edition_with_a_spare`]: the feed,
+/// the PSE stream, the cover and the catalogue hold the shown copy alone.
+mod spares {
+    use super::*;
+    use crate::test_support::{self, DrawnFrom, EditionWithASpare};
+
+    /// The `<entry>` elements of the feed at `uri`, each first checked to
+    /// name no spare.
+    async fn entries(spared: &EditionWithASpare, uri: &str) -> Vec<String> {
+        let response = spared.get(uri).await;
+        let feed = String::from_utf8_lossy(response.body()).into_owned();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}: {feed}");
+        let entries: Vec<String> = feed
+            .split("<entry>")
+            .skip(1)
+            .map(|entry| {
+                entry
+                    .split("</entry>")
+                    .next()
+                    .expect("an entry")
+                    .to_string()
+            })
+            .collect();
+        for entry in &entries {
+            assert!(
+                !spared.names_the_spare(entry),
+                "{uri}: an entry names the spare: {entry}"
+            );
+        }
+        entries
+    }
+
+    /// The text of `entry`'s first `element`.
+    fn element<'e>(entry: &'e str, element: &str) -> &'e str {
+        entry
+            .split(&format!("<{element}"))
+            .nth(1)
+            .and_then(|rest| rest.split_once('>'))
+            .and_then(|(_, rest)| rest.split(&format!("</{element}>")).next())
+            .unwrap_or_else(|| panic!("no <{element}> in {entry}"))
+    }
+
+    /// `attribute` of `entry`'s link of relation `rel`.
+    fn link<'e>(entry: &'e str, rel: &str, attribute: &str) -> &'e str {
+        entry
+            .split("<link ")
+            .find(|link| link.contains(&format!(r#"rel="{rel}""#)))
+            .and_then(|link| link.split(&format!(r#"{attribute}=""#)).nth(1))
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no {attribute} on a {rel} link in {entry}"))
+    }
+
+    /// One entry, `raw`, of the shown copy's 5 pages; its acquisition is the
+    /// shown copy's file and its thumbnail the shown copy's first page.
+    #[tokio::test]
+    async fn the_feed_lists_the_shown_copy_alone() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let entries = entries(&spared, &format!("/opds/v1.2/works/{}", spared.slug)).await;
+        let ids: Vec<&str> = entries.iter().map(|entry| element(entry, "id")).collect();
+        let raw = format!("taiyaku:edition:{}:raw", spared.slug);
+        assert_eq!(ids, [raw.as_str()]);
+        let entry = &entries[0];
+        assert_eq!(element(entry, "content"), "5 pages");
+        assert_eq!(
+            link(entry, "http://vaemendis.net/opds-pse/stream", "pse:count"),
+            "5"
+        );
+        let acquisition = link(entry, "http://opds-spec.org/acquisition", "href");
+        let sent = spared.get(acquisition).await;
+        assert_eq!(sent.status(), StatusCode::OK, "{acquisition}");
+        assert!(
+            *sent.body() == std::fs::read(&spared.shown).expect("reads the shown copy"),
+            "{acquisition} sends the shown copy byte for byte"
+        );
+        let thumbnail = link(entry, "http://opds-spec.org/image/thumbnail", "href");
+        assert_eq!(
+            spared.image_at(thumbnail).await,
+            Some((DrawnFrom::Shown, 0)),
+            "{thumbnail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pse_stream_sends_the_shown_copys_pages() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let page = |number: u8| format!("/opds/v1.2/works/{}/raw/pages/{number}", spared.slug);
+        for number in 0..EditionWithASpare::SHOWN_PAGES {
+            assert_eq!(
+                spared.image_at(&page(number)).await,
+                Some((DrawnFrom::Shown, number)),
+                "{}",
+                page(number)
+            );
+        }
+        let past = page(EditionWithASpare::SHOWN_PAGES);
+        assert_eq!(
+            spared.get(&past).await.status(),
+            StatusCode::NOT_FOUND,
+            "{past}: past the shown copy's last page"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cover_is_the_shown_copys_first_page() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        let cover = format!("/opds/v1.2/works/{}/raw/cover", spared.slug);
+        assert_eq!(
+            spared.image_at(&cover).await,
+            Some((DrawnFrom::Shown, 0)),
+            "{cover}"
+        );
+    }
+
+    /// The catalogue, whole and by each library: `B` reaches the spare's
+    /// second path and lists no more than `A`.
+    #[tokio::test]
+    async fn the_catalogue_lists_one_work_of_one_edition() {
+        let spared = test_support::router_over_an_edition_with_a_spare();
+        for uri in [
+            "/opds/v1.2/works",
+            "/opds/v1.2/libraries/70/works",
+            "/opds/v1.2/libraries/80/works",
+        ] {
+            let entries = entries(&spared, uri).await;
+            let listed: Vec<(&str, &str)> = entries
+                .iter()
+                .map(|entry| (element(entry, "id"), element(entry, "content")))
+                .collect();
+            let work = format!("taiyaku:work:{}", spared.slug);
+            assert_eq!(listed, [(work.as_str(), "1 editions")], "{uri}");
+        }
+    }
+}

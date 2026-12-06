@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import adminSource from '../../src/styles/admin.css?raw'
 import settingsSource from '../../src/styles/settings.css?raw'
-import { rules, selectors, subject, withoutComments } from '../support/css'
+import {
+  atRulesOf,
+  rules,
+  selectors,
+  subject,
+  valuesOf,
+  withoutComments,
+} from '../support/css'
 
 /**
  * `admin.css` holds neither of the two pre-token idioms the style pass replaced
@@ -225,7 +232,41 @@ describe('admin.css lets a path break and its list drop under its label', () => 
     ).toBe(true)
   })
 
-  it('wraps a row that holds a list, and no other row', () => {
+  // A row under the pointer is lit with the token a table's lit row takes,
+  // and only where the pointer can hover, so a tap lights none. The tint
+  // reaches a quarter rem past the row, as a shadow so nothing moves,
+  // rounded at its corners.
+  it('tints a scan report’s row under the pointer with the surface, a quarter rem past its box, on a pointer that hovers alone', () => {
+    expect(
+      atRulesOf(
+        adminSource,
+        '.scan-report .count:hover, .scan-report .paths:hover',
+      ).map(({ at, body }) => [
+        at,
+        valuesOf(body, 'background'),
+        valuesOf(body, 'box-shadow'),
+        valuesOf(body, 'border-radius'),
+      ]),
+    ).toEqual([
+      [
+        '@media (hover: hover) and (not (any-pointer: coarse))',
+        ['var(--surface)'],
+        ['0 0 0 0.25rem var(--surface)'],
+        ['var(--radius-control)'],
+      ],
+    ])
+  })
+
+  // The row's number keeps the right of its column, so its list has no
+  // place beside its label and takes a line of its own, the row's whole
+  // width, under it; no row wraps.
+  it('drops a row’s list under its label, across the row, and wraps no row', () => {
+    expect(
+      declares(
+        '.scan-report .paths > dd + dd',
+        /(?:^|;)\s*grid-column:\s*1\s*\/\s*-1/,
+      ),
+    ).toBe(true)
     const wrapping = rules(adminSource)
       .filter(({ body }) => /(?:^|;)\s*flex-wrap:\s*wrap/.test(body))
       .flatMap(({ prelude }) => selectors(prelude))
@@ -233,18 +274,15 @@ describe('admin.css lets a path break and its list drop under its label', () => 
         (selector) =>
           selector.startsWith('.scan-report') || selector.includes('.paths'),
       )
-    expect(wrapping).toEqual(['.scan-report .paths:not([data-zero])'])
+    expect(wrapping).toEqual([])
   })
 
-  // A wrapped row shares its spare height between its lines unless told not
-  // to, and in the two-column grid a row has spare height whenever the row
-  // beside it is taller: the list then starts far below its label.
+  // A row is stretched to the height of the row beside it in the report's
+  // grid, and shares that spare height between its lines unless told not
+  // to: the list then starts far below its label.
   it('keeps a dropped list at the top of a row taller than it needs', () => {
     expect(
-      declares(
-        '.scan-report .paths:not([data-zero])',
-        /(?:^|;)\s*align-content:\s*flex-start/,
-      ),
+      declares('.scan-report .paths', /(?:^|;)\s*align-content:\s*start/),
     ).toBe(true)
   })
 })

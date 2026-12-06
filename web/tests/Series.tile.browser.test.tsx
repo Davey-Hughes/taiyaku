@@ -12,6 +12,7 @@ import { Series } from '../src/Series'
 import { Shell } from '../src/Shell'
 import { ABOUT } from './support/about'
 import { settleUntil } from './support/async'
+import { GridWithPanel } from './support/grid'
 import { BROWSE_KEY, storedBrowse } from './support/homePage'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
@@ -203,6 +204,61 @@ async function clickAt(el: Element) {
   await real(() => mouse.release())
 }
 
+/**
+ * Two series' tiles in the library grid, their covers carrying "⇄ 2" and
+ * "⇄ 1", as `SeriesGrid` draws them, after a button that keyboard focus can
+ * leave from.
+ */
+const libraryGrid = () =>
+  mount(
+    <MemoryRouter>
+      <div className="library">
+        <div className="sidebar-column" />
+        <main>
+          <button type="button">Before</button>
+          <GridWithPanel
+            tiles={[
+              {
+                kind: 'series',
+                series: {
+                  id: 9,
+                  title: 'A series',
+                  works: 3,
+                  editions: 3,
+                  aligned: 2,
+                  added: 1,
+                  unread: 3,
+                  cover: null,
+                },
+              },
+              {
+                kind: 'series',
+                series: {
+                  id: 10,
+                  title: 'Another series',
+                  works: 2,
+                  editions: 2,
+                  aligned: 1,
+                  added: 2,
+                  unread: 2,
+                  cover: null,
+                },
+              },
+            ]}
+          />
+        </main>
+      </div>
+    </MemoryRouter>,
+  )
+
+/** The library grid's `index`th series link and the ⇄ on its cover. */
+const gridTile = (grid: Element, index = 0) => {
+  const link = grid.querySelectorAll<HTMLAnchorElement>('.grid > li > a')[index]
+  const mark = link?.querySelector<HTMLElement>('.cover-box .aligned')
+  if (link === undefined || mark == null) throw new Error('no series tile')
+  return { link, mark, cover: link.querySelector('.cover-box') as Element }
+}
+
 /** `box` sits 0.25rem in from the bottom-right corner of `cover`. */
 const inBottomRight = (box: DOMRect, cover: DOMRect) => {
   expect(box.right).toBeCloseTo(cover.right - 4, 0)
@@ -250,6 +306,35 @@ describe('a volume tile’s controls on its cover (O283)', () => {
     expect(mark.top).toBeCloseTo(cover.top + 4, 0)
     expect(mark.right).toBeCloseTo(cover.right - 4, 0)
     expect(overlapOf(areaOf(mark), areaOf(rect(iOf(tiles[0]))))).toBe(0)
+
+    // A series' ⇄ in the library grid takes the same corner, at the same
+    // offset, size and look.
+    const grid = libraryGrid()
+    const tile = gridTile(grid)
+    const gridCover = rect(tile.cover)
+    const gridMark = rect(tile.mark)
+    expect(
+      Math.abs(gridMark.top - gridCover.top - (mark.top - cover.top)),
+    ).toBeLessThanOrEqual(1)
+    expect(
+      Math.abs(gridCover.right - gridMark.right - (cover.right - mark.right)),
+    ).toBeLessThanOrEqual(1)
+    expect(Math.abs(gridMark.height - mark.height)).toBeLessThanOrEqual(1)
+    const look = (el: Element) => {
+      const style = getComputedStyle(el)
+      return [
+        style.fontSize,
+        style.lineHeight,
+        style.padding,
+        style.border,
+        style.borderRadius,
+        style.backgroundColor,
+        style.color,
+      ]
+    }
+    expect(look(tile.mark)).toEqual(
+      look(tiles[0].querySelector('.cover-box .aligned') as Element),
+    )
   })
 
   it.each([
@@ -636,7 +721,7 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
     expect(opacities(marksIn(host))).toEqual(['0', '0'])
   })
 
-  it('leaves the series table’s ⇄ shown, the pointer off it', async () => {
+  it('leaves the series table’s ⇄ shown, the pointer off it, where the library grid’s waits', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const table = await seriesPage({
       width: 1280,
@@ -654,6 +739,17 @@ describe('⇄ on a volume’s cover, where every pointer hovers (O416)', () => {
       '1',
       'auto',
     ])
+    const grid = libraryGrid()
+    // The pointer on neither, whichever case ran before.
+    await real(() => mouse.moveTo(0, 0))
+    const marks = [
+      grid.querySelector('.grid .aligned'),
+      table.querySelector('.editions .aligned'),
+    ].map((mark) => {
+      if (mark === null) throw new Error('a mark is not drawn')
+      return mark
+    })
+    expect(opacities(marks)).toEqual(['0', '1'])
   })
 
   it.each([
@@ -780,6 +876,81 @@ describe('the editions mark on a volume’s cover', () => {
     )
     expect(fades()).toEqual(['0s', '0s'])
   })
+})
+
+describe('a series tile’s ⇄ in the library grid', () => {
+  /** Where each part of the grid's tile is drawn. */
+  const placed = (grid: Element) =>
+    [...grid.querySelectorAll('.grid > li, .grid > li *')].map((el) => {
+      const box = rect(el)
+      return [box.left, box.top, box.width, box.height]
+    })
+
+  it('waits until its tile is hovered, then shows, moving nothing, and keeps its text in the link', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    await page.viewport(1280, 900)
+    const grid = libraryGrid()
+    const { link, mark } = gridTile(grid)
+    const before = grid.querySelector('button') as HTMLElement
+    await pointAt(before)
+    expect(settled(mark).opacity).toBe('0')
+    expect(settled(mark).pointerEvents).toBe('none')
+    // Unseen and still read: drawn, in the link, hidden from nothing.
+    expect(mark.textContent).toBe('⇄ 2')
+    expect(mark.closest('[aria-hidden="true"]')).toBeNull()
+    expect(settled(mark).visibility).toBe('visible')
+    expect(link.textContent).toContain('⇄ 2')
+    const at = placed(grid)
+
+    await pointAt(link)
+    expect(settled(mark).opacity).toBe('1')
+    expect(placed(grid)).toEqual(at)
+
+    await pointAt(before)
+    expect(settled(mark).opacity).toBe('0')
+  })
+
+  it('shows while its tile’s link holds keyboard focus', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const grid = libraryGrid()
+    const { link, mark } = gridTile(grid)
+    const before = grid.querySelector('button') as HTMLElement
+    await pointAt(before)
+    before.focus()
+    expect(settled(mark).opacity).toBe('0')
+    await real(() => userEvent.keyboard('{Tab}'))
+    expect(document.activeElement).toBe(link)
+    expect(settled(mark).opacity).toBe('1')
+  })
+
+  it('hides again when the pointer leaves after a real press on its link, which leaves mouse focus behind', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    await page.viewport(1280, 900)
+    const grid = libraryGrid()
+    const { link, mark } = gridTile(grid)
+    const before = grid.querySelector('button') as HTMLElement
+    await clickAt(link)
+    expect(document.activeElement).toBe(link)
+    expect(settled(mark).opacity).toBe('1')
+    await pointAt(before)
+    expect(document.activeElement).toBe(link)
+    expect(settled(mark).opacity).toBe('0')
+  })
+
+  it.each([
+    ['phone', 390],
+    ['touch laptop', 1280],
+  ] as const)(
+    'stays shown on a %s, the pointer off it, as a volume tile’s i does',
+    async (device, width) => {
+      onTestFinished(pointerRulesAs(device))
+      await page.viewport(width, 844)
+      const grid = libraryGrid()
+      const { mark } = gridTile(grid)
+      await pointAt(grid.querySelector('button') as HTMLElement)
+      expect(settled(mark).opacity).toBe('1')
+    },
+  )
 })
 
 describe('i and ↓ after a press, where every pointer hovers (O420)', () => {

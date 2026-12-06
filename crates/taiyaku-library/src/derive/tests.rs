@@ -43,6 +43,18 @@ fn chaptered() -> crate::tests::TempDir {
     dir
 }
 
+/// [`chaptered`]'s two chapters, each name marking its part of the volume as
+/// well: with no rule reading a chapter, two files of one volume and key that
+/// mark neither a chapter nor a part are two copies of it, not one page
+/// sequence.
+fn chaptered_in_parts() -> crate::tests::TempDir {
+    let dir = crate::tests::tempdir("derive-chaptered-parts");
+    let series = dir.path().join("Chaptered");
+    write_pages(&series.join("Chaptered - v03 - part1 - c9"), 1);
+    write_pages(&series.join("Chaptered - v03 - part2 - c10"), 2);
+    dir
+}
+
 /// A root whose one member sits directly under it, with no series directory
 /// above — the layout seeded rule 4 exists for, `^(?<series>.+?)[ _-]+v` over
 /// the *name*, since a filename does not always repeat what a directory would
@@ -503,7 +515,7 @@ fn a_hand_set_chapter_number_outlives_a_re_derive_that_no_longer_resolves_one() 
     // behind, and that clear is scoped by `chapter_source` precisely so it
     // cannot reach a number a person entered — which no re-derive could
     // recover, and which is why `member.chapter_declared` is in migration 1.
-    let tree = chaptered();
+    let tree = chaptered_in_parts();
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = scan::add_root(&conn, tree.path()).expect("add");
@@ -2160,23 +2172,25 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
     // the title too, two editions of volume 2 titled differently would be two
     // works.
     assert_eq!(
-        derive::own_key("Alpha", Some(2.0), Some("Ignored"), "a/x.cbz"),
-        ("Alpha".to_string(), Some(2.0f64.to_bits()), None),
+        derive::own_key("Alpha", Some(2.0), None, Some("Ignored"), "a/x.cbz"),
+        ("Alpha".to_string(), Some(2.0f64.to_bits()), None, None),
     );
     // With no volume, the captured title comes before the path, so two
     // translations a rule titles alike are one work.
     assert_eq!(
-        derive::own_key("Alpha", None, Some("Book"), "a/y.cbz"),
+        derive::own_key("Alpha", None, None, Some("Book"), "a/y.cbz"),
         (
             "Alpha".to_string(),
+            None,
             None,
             Some(derive::Alone::Titled("Book".to_string())),
         ),
     );
     assert_eq!(
-        derive::own_key("Alpha", None, None, "a/z.cbz"),
+        derive::own_key("Alpha", None, None, None, "a/z.cbz"),
         (
             "Alpha".to_string(),
+            None,
             None,
             Some(derive::Alone::Path("a/z.cbz".to_string())),
         ),
@@ -2192,7 +2206,12 @@ fn own_keys_sort_volume_less_first_then_by_volume_and_keep_half_volumes_apart() 
     let volumes = [None, Some(10.0), Some(2.0), Some(1.5), Some(1.0)];
     let mut keyed: Vec<_> = volumes
         .iter()
-        .map(|&volume| (derive::own_key("Alpha", volume, None, "a/x.cbz"), volume))
+        .map(|&volume| {
+            (
+                derive::own_key("Alpha", volume, None, None, "a/x.cbz"),
+                volume,
+            )
+        })
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     let order: Vec<Option<f64>> = keyed.into_iter().map(|(_, volume)| volume).collect();
@@ -2200,8 +2219,84 @@ fn own_keys_sort_volume_less_first_then_by_volume_and_keep_half_volumes_apart() 
     // A half-volume is a volume of its own ("omnibus and half-volumes exist"),
     // not more pages of the whole one below it.
     assert_ne!(
-        derive::own_key("Alpha", Some(1.0), None, "a/x.cbz"),
-        derive::own_key("Alpha", Some(1.5), None, "a/x.cbz"),
+        derive::own_key("Alpha", Some(1.0), None, None, "a/x.cbz"),
+        derive::own_key("Alpha", Some(1.5), None, None, "a/x.cbz"),
+    );
+}
+
+/// The own key an early pass holds a group back by is the key `place` files
+/// the entry under (O314 design §7), so a waiting file holds back the group it
+/// will join. Over a range beside the volume it starts, two copies of that
+/// volume under one key and a volume-less file, every candidate `place`
+/// files sits under its own key. A copy or a spare by bytes goes to its
+/// primary's group instead, so the fixture holds none.
+#[test]
+fn every_candidate_place_files_sits_under_its_own_key() {
+    let tree = crate::tests::tempdir("own-key-place");
+    let files = [
+        ("Alpha/Alpha Extras.cbz", 1),
+        ("Alpha/Alpha v01-03.cbz", 2),
+        ("Alpha/Alpha v01.cbz", 3),
+        ("Alpha/Alpha v01b.cbz", 4),
+    ];
+    for (rel_path, pages) in files {
+        write_archive(&tree.path().join(rel_path), pages);
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+    let (engine, _) = crate::rules::Engine::load(&conn).expect("rules");
+    let roots = scan::roots(&conn).expect("lists");
+    let frozen = std::collections::HashSet::new();
+    let mut report = derive::DeriveReport::default();
+    let watch = &crate::progress::Unwatched;
+    let Outcome::Done(input) =
+        derive::read_input(&conn, &engine, &roots, &frozen, watch, &mut report, false)
+            .expect("reads")
+    else {
+        panic!("nothing cancels the read");
+    };
+    let own: BTreeMap<String, derive::GroupKey> = input
+        .iter()
+        .flat_map(|(_, kept)| kept)
+        .map(|(seen, _)| (seen.entry.rel_path.clone(), derive::own_key_of(seen)))
+        .collect();
+    let Outcome::Done(grouped) = derive::grouped(
+        &conn,
+        &engine,
+        &roots,
+        &frozen,
+        watch,
+        derive::Mode::Full,
+        &mut report,
+    )
+    .expect("groups") else {
+        panic!("nothing cancels the grouping");
+    };
+
+    let mut filed: Vec<(String, bool)> = grouped
+        .groups
+        .iter()
+        .flat_map(|(key, group)| {
+            group.editions.values().flatten().map(|candidate| {
+                (
+                    candidate.rel_path.clone(),
+                    own.get(&candidate.rel_path) == Some(key),
+                )
+            })
+        })
+        .collect();
+    filed.sort();
+
+    assert_eq!(
+        filed,
+        files.map(|(rel_path, _)| (rel_path.to_string(), true)),
+        "each file under its own key"
+    );
+    assert_eq!(
+        grouped.groups.len(),
+        3,
+        "the fixture: the range, volume 1 and the volume-less file are three groups"
     );
 }
 
@@ -2450,6 +2545,567 @@ fn a_book_renumbered_by_hand_keeps_its_slug() {
         "the slug it was minted with, the hand volume, and the rule's kind — \
          proof the second derive wrote the row rather than leaving it"
     );
+}
+
+/// The range and volume 1 of one series under one key, as the test library
+/// holds them: before ranges, both read volume 1 and were stitched into one
+/// edition.
+const RANGE_AND_FIRST: [&str; 2] = ["Oshinoko/Oshinoko v01.cbz", "Oshinoko/Oshinoko v01-03.cbz"];
+
+/// A fresh library over a root holding a three-page archive at each of
+/// `rel_paths`, scanned.
+fn ranged_library(label: &str, rel_paths: &[&str]) -> (crate::tests::TempDir, Library, scan::Root) {
+    let tree = archives(label, rel_paths);
+    let library = Library::open_in_memory().expect("open");
+    let root = {
+        let conn = library.conn();
+        let root = scan::add_root(&conn, tree.path()).expect("add");
+        scan::scan_root(&conn, &root).expect("scan");
+        root
+    };
+    (tree, library, root)
+}
+
+/// A rule after the built-in volume rule that reads `v01-03` as volume 1 and
+/// so clears the range: the store every derive before ranges wrote. Two files
+/// it reads as one volume under one key are copies now, one shown and the
+/// other its spare, so [`stitch_as_before_copies`] makes them the one edition
+/// of two members that store held.
+fn read_ranges_as_their_first_volume(conn: &Connection) {
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on)
+         VALUES (99, 'regex', '^Oshinoko v(?<volume>\\d+)-\\d+', 'name')",
+        [],
+    )
+    .expect("a rule that reads a range as its first volume");
+}
+
+/// That rule gone, so the next derive reads ranges.
+fn read_ranges_again(conn: &Connection) {
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("drops the rule");
+}
+
+/// Each work's slug, volume and range end, by slug.
+fn volumes_and_ends(conn: &Connection) -> Vec<(String, Option<f64>, Option<f64>)> {
+    conn.prepare("SELECT slug, volume, volume_end FROM work ORDER BY slug")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .expect("reads the works")
+}
+
+/// **The derive owed since the upgrade to copies is paid by the first derive
+/// to reach its end**, once every work holds its range end again, in a
+/// commit of its own beside the range book's; a cancelled derive leaves it
+/// owed, and a second derive commits nothing. The store as the upgrade left
+/// it: the range book's end NULL and the row standing (`034_copies.sql`).
+#[test]
+fn the_first_derive_after_the_copies_upgrade_pays_the_derive_owed_and_a_second_writes_nothing() {
+    let (_tree, library, _root) = ranged_library("derive-owed", &RANGE_AND_FIRST);
+    let mut conn = library.conn();
+    derive::derive(&conn).expect("derives");
+    let derived = volumes_and_ends(&conn);
+    assert_eq!(
+        derived,
+        [
+            ("oshinoko-v01".to_owned(), Some(1.0), None),
+            ("oshinoko-v01-03".to_owned(), Some(1.0), Some(3.0)),
+        ],
+        "the fixture: volume 1 and the range book"
+    );
+    conn.execute_batch(
+        "UPDATE work SET volume_end = NULL; INSERT INTO derive_owed (id) VALUES (1);",
+    )
+    .expect("leaves the store as the upgrade does");
+    let owed = |conn: &Connection| crate::matches::awaiting_a_derive(conn).expect("reads it");
+
+    let cancelled = derive::derive_watched(&conn, derive::Documents::Reconcile, &[], &Stopped)
+        .expect("a cancelled derive");
+    assert!(
+        matches!(cancelled, Outcome::Cancelled(_)),
+        "the fixture: the derive stopped"
+    );
+    assert!(owed(&conn), "a cancelled derive leaves the derive owed");
+
+    let (commits, report) = commits_during(&mut conn, derive::derive);
+    report.expect("derives");
+    assert_eq!(
+        volumes_and_ends(&conn),
+        derived,
+        "each work holds its end again"
+    );
+    assert!(!owed(&conn), "and the derive is paid");
+    assert_eq!(
+        commits, 2,
+        "one commit for the range book's work and one for the derive owed"
+    );
+
+    let before = conn.total_changes();
+    let (commits, report) = commits_during(&mut conn, derive::derive);
+    report.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes() - before),
+        (0, 0),
+        "a second derive writes nothing"
+    );
+}
+
+/// Work `work`'s spares stitched back into their edition after its shown
+/// copy, keyed as a store before copies hashed it, as
+/// `a_stitched_store_upgrades_onto_its_works` builds that store. Left keyed
+/// by its shown copy alone, the work would be found by the content of a group
+/// holding only that file, which no store before copies could hold.
+fn stitch_as_before_copies(conn: &Connection, work: i64) {
+    conn.execute_batch(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, 1 + ordinal, path, sha256, pages, root_id FROM spare;
+         DELETE FROM spare;
+         UPDATE edition SET shown_by = NULL;",
+    )
+    .expect("stitches the spares back in");
+    let stitched = crate::project::sidecar(conn, work).expect("projects the stitched work");
+    conn.execute(
+        "UPDATE work SET content_key = ?1 WHERE id = ?2",
+        rusqlite::params![
+            crate::identity::content_key(&stitched).expect("hashes it"),
+            work
+        ],
+    )
+    .expect("the key a stitched store hashed");
+}
+
+/// The one work holding a member named `file`.
+fn holder(conn: &Connection, file: &str) -> i64 {
+    match holders_of(conn, file)[..] {
+        [id] => id,
+        ref held => panic!("{file} is held by {held:?}, not by one work"),
+    }
+}
+
+type BookRow = ((Option<f64>, Option<f64>, String, String), Vec<String>);
+
+/// Work `id`'s `(volume, volume_end, slug, title)`, and its members' file
+/// names in edition and page order.
+fn book(conn: &Connection, id: i64) -> BookRow {
+    let row = conn
+        .query_row(
+            "SELECT volume, volume_end, slug, title FROM work WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or_else(|e| panic!("work {id}: {e}"));
+    let paths: Vec<String> = conn
+        .prepare(
+            "SELECT m.path FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1 ORDER BY e.key, m.ordinal",
+        )
+        .expect("prepare")
+        .query_map([id], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("collect");
+    let files = paths
+        .iter()
+        .map(|path| path.rsplit('/').next().unwrap_or_default().to_string())
+        .collect();
+    (row, files)
+}
+
+fn book_row(volume: f64, end: Option<f64>, slug: &str, title: &str, files: &[&str]) -> BookRow {
+    (
+        (Some(volume), end, slug.into(), title.into()),
+        files.iter().map(|file| (*file).to_string()).collect(),
+    )
+}
+
+/// The range is a book of its own beside volume 1, titled and slugged by its
+/// range and counted; volume 1 holds its own file and nothing else. A second
+/// derive commits nothing, so the end reads back as it was written.
+#[test]
+fn a_ranged_file_is_its_own_book() {
+    let (_tree, library, _root) = ranged_library("derive-ranged", &RANGE_AND_FIRST);
+    let mut conn = library.conn();
+
+    let report = derive::derive(&conn).expect("derive");
+
+    let (first, range) = (
+        holder(&conn, "Oshinoko v01.cbz"),
+        holder(&conn, "Oshinoko v01-03.cbz"),
+    );
+    assert_ne!(first, range, "two works");
+    assert_eq!(
+        book(&conn, first),
+        book_row(
+            1.0,
+            None,
+            "oshinoko-v01",
+            "Oshinoko v01",
+            &["Oshinoko v01.cbz"]
+        ),
+        "volume 1 as before, holding its own file only"
+    );
+    assert_eq!(
+        book(&conn, range),
+        book_row(
+            1.0,
+            Some(3.0),
+            "oshinoko-v01-03",
+            "Volumes 1–3",
+            &["Oshinoko v01-03.cbz"]
+        ),
+        "the range, titled and slugged by its range"
+    );
+    assert_eq!((report.works, report.ranged), (2, 1), "{report:?}");
+
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, again.expect("derives again").ranged),
+        (0, 1),
+        "a second derive commits nothing and counts the range again"
+    );
+}
+
+/// The range repacked under its name: its bytes change, so its work is found
+/// by its address, which is the range's and not volume 1's, though volume
+/// 1's work was written first and sits at the same volume.
+#[test]
+fn a_range_keeps_its_work_on_a_rescan() {
+    let (tree, library, root) = ranged_library("derive-range-rescanned", &RANGE_AND_FIRST);
+    let conn = library.conn();
+    derive::derive(&conn).expect("first derive");
+    let (first, range) = (
+        holder(&conn, "Oshinoko v01.cbz"),
+        holder(&conn, "Oshinoko v01-03.cbz"),
+    );
+    assert!(first < range, "the fixture: volume 1's work written first");
+    write_archive(&tree.path().join("Oshinoko/Oshinoko v01-03.cbz"), 4);
+    scan::scan_root(&conn, &root).expect("rescans");
+
+    let report = derive::derive(&conn).expect("derives the repacked range");
+
+    assert_eq!(
+        (
+            holder(&conn, "Oshinoko v01.cbz"),
+            holder(&conn, "Oshinoko v01-03.cbz")
+        ),
+        (first, range),
+        "each file on the work it had"
+    );
+    assert_eq!(
+        book(&conn, range),
+        book_row(
+            1.0,
+            Some(3.0),
+            "oshinoko-v01-03",
+            "Volumes 1–3",
+            &["Oshinoko v01-03.cbz"]
+        ),
+        "the range's work, holding the repacked range"
+    );
+    assert_eq!(
+        report.rekeyed, 1,
+        "the range's work followed its bytes: {report:?}"
+    );
+}
+
+/// A store written before ranges, the range stitched into volume 1's
+/// edition and naming it (`v01-03` sorts first): volume 1's work, where a
+/// reader's place on volume 1 is, keeps volume 1 and is titled by it again,
+/// and the range takes a work of its own rather than that one. A derive
+/// after that commits nothing.
+#[test]
+fn a_range_never_takes_its_first_volumes_work() {
+    let (_tree, library, _root) = ranged_library("derive-range-stitched", &RANGE_AND_FIRST);
+    let mut conn = library.conn();
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    stitch_as_before_copies(&conn, holder(&conn, "Oshinoko v01-03.cbz"));
+    let stitched = holder(&conn, "Oshinoko v01.cbz");
+    assert_eq!(
+        (
+            holder(&conn, "Oshinoko v01-03.cbz"),
+            book(&conn, stitched).1.len(),
+            book(&conn, stitched).0.3
+        ),
+        (stitched, 2, "Oshinoko v01-03".to_string()),
+        "the fixture: the range stitched into volume 1's edition, naming it"
+    );
+    read_ranges_again(&conn);
+
+    derive::derive(&conn).expect("derives with ranges");
+
+    let range = holder(&conn, "Oshinoko v01-03.cbz");
+    assert_eq!(
+        holder(&conn, "Oshinoko v01.cbz"),
+        stitched,
+        "volume 1 keeps its work"
+    );
+    assert_ne!(range, stitched, "the range takes a work of its own");
+    assert_eq!(
+        book(&conn, stitched),
+        book_row(
+            1.0,
+            None,
+            "oshinoko-v01",
+            "Oshinoko v01",
+            &["Oshinoko v01.cbz"]
+        ),
+        "volume 1's work: volume 1, no end, its slug, titled by its own file"
+    );
+    assert_eq!(
+        book(&conn, range),
+        book_row(
+            1.0,
+            Some(3.0),
+            "oshinoko-v01-03",
+            "Volumes 1–3",
+            &["Oshinoko v01-03.cbz"]
+        ),
+        "the range's own work"
+    );
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(commits, 0, "a derive after the upgrade commits nothing");
+}
+
+/// The same store with a title a person set on volume 1's work: the range
+/// leaves it as before, and the hand title stays as written, over a derived
+/// title naming volume 1's file, which it falls back to when cleared.
+#[test]
+fn a_hand_title_on_volume_1_outlives_its_range_leaving() {
+    let (_tree, library, _root) = ranged_library("derive-range-hand-title", &RANGE_AND_FIRST);
+    let conn = library.conn();
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    stitch_as_before_copies(&conn, holder(&conn, "Oshinoko v01-03.cbz"));
+    let stitched = holder(&conn, "Oshinoko v01.cbz");
+    conn.execute(
+        "UPDATE work SET title_hand = 'Oshi no Ko 1', title = 'Oshi no Ko 1' WHERE id = ?1",
+        [stitched],
+    )
+    .expect("a person titles volume 1");
+    read_ranges_again(&conn);
+
+    derive::derive(&conn).expect("derives with ranges");
+
+    let titles: (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT title, title_hand, title_derived FROM work WHERE id = ?1",
+            [stitched],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("volume 1's titles");
+    assert_eq!(
+        (
+            holders_of(&conn, "Oshinoko v01.cbz"),
+            holders_of(&conn, "Oshinoko v01-03.cbz").contains(&stitched),
+            titles
+        ),
+        (
+            vec![stitched],
+            false,
+            (
+                "Oshi no Ko 1".to_string(),
+                Some("Oshi no Ko 1".to_string()),
+                Some("Oshinoko v01".to_string())
+            )
+        ),
+        "the range left volume 1's work, whose hand title stands over volume 1's own"
+    );
+}
+
+/// Volume 1's file deleted and the range repacked in one rescan: volume 1's
+/// work is no group's now, so nothing this derive writes claims its row,
+/// which sits at the range's first volume. Only the range's end in its
+/// address keeps the range off that row, where volume 1's readers are.
+#[test]
+fn a_range_never_takes_the_work_of_its_first_volume_gone_from_disk() {
+    let (tree, library, root) = ranged_library("derive-range-first-gone", &RANGE_AND_FIRST);
+    let conn = library.conn();
+    derive::derive(&conn).expect("first derive");
+    let (first, range) = (
+        holder(&conn, "Oshinoko v01.cbz"),
+        holder(&conn, "Oshinoko v01-03.cbz"),
+    );
+    assert!(first < range, "the fixture: volume 1's work written first");
+    std::fs::remove_file(tree.path().join("Oshinoko/Oshinoko v01.cbz")).expect("deletes volume 1");
+    write_archive(&tree.path().join("Oshinoko/Oshinoko v01-03.cbz"), 4);
+    scan::scan_root(&conn, &root).expect("rescans");
+
+    derive::derive(&conn).expect("derives without volume 1");
+
+    assert_eq!(
+        (
+            holders_of(&conn, "Oshinoko v01.cbz"),
+            holders_of(&conn, "Oshinoko v01-03.cbz")
+        ),
+        (vec![first], vec![range]),
+        "volume 1's work keeps its file; the range stays on its own work"
+    );
+}
+
+/// A file renamed under its work keeps the work's derived title: a scan
+/// leaves the title a work was minted with, as `import::update_work` leaves
+/// a scanned work's, and only a range leaving retitles one.
+#[test]
+fn a_renamed_file_keeps_its_works_derived_title() {
+    let tree = archives("derive-renamed-keeps-title", &["Foo/Foo v01.cbz"]);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    let title = |conn: &Connection| -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT title, title_derived FROM work WHERE id = ?1",
+            [work],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("reads the title")
+    };
+    assert_eq!(
+        title(&conn),
+        ("Foo v01".to_owned(), Some("Foo v01".to_owned())),
+        "the fixture: titled by its file"
+    );
+    std::fs::rename(
+        tree.path().join("Foo/Foo v01.cbz"),
+        tree.path().join("Foo/Foo v01 (fixed).cbz"),
+    )
+    .expect("renames v01");
+    scan::scan_root(&conn, &root).expect("rescans");
+
+    derive::derive(&conn).expect("derives the rename");
+
+    assert_eq!(
+        holders_of(&conn, "Foo v01 (fixed).cbz"),
+        [work],
+        "the same work holds the renamed file"
+    );
+    assert_eq!(
+        title(&conn),
+        ("Foo v01".to_owned(), Some("Foo v01".to_owned())),
+        "its title as it was"
+    );
+}
+
+/// A range a derive before ranges wrote alone, as volume 1 with no end and
+/// titled by its file: its bytes have not changed, so only the end tells the
+/// work it is a range, and the work gains it, titled by its range as a range
+/// written new is (copies spec §2). The slug stays, as a scan leaves it. A
+/// second derive writes nothing.
+#[test]
+fn a_range_written_before_ranges_gains_its_end() {
+    let (_tree, library, _root) =
+        ranged_library("derive-range-upgraded", &["Oshinoko/Oshinoko v01-03.cbz"]);
+    let mut conn = library.conn();
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    let range = holder(&conn, "Oshinoko v01-03.cbz");
+    assert_eq!(
+        (book(&conn, range), titles(&conn, range)),
+        (
+            book_row(
+                1.0,
+                None,
+                "oshinoko-v01",
+                "Oshinoko v01-03",
+                &["Oshinoko v01-03.cbz"]
+            ),
+            (None, Some("Oshinoko v01-03".to_string()))
+        ),
+        "the fixture: volume 1, no end, titled by its file"
+    );
+    read_ranges_again(&conn);
+
+    derive::derive(&conn).expect("derives with ranges");
+
+    assert_eq!(holder(&conn, "Oshinoko v01-03.cbz"), range, "the same work");
+    assert_eq!(
+        (book(&conn, range), titles(&conn, range)),
+        (
+            book_row(
+                1.0,
+                Some(3.0),
+                "oshinoko-v01",
+                "Volumes 1–3",
+                &["Oshinoko v01-03.cbz"]
+            ),
+            (None, Some("Volumes 1–3".to_string()))
+        ),
+        "its end written and its title and derived title the range's; its slug as it was"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// A volume set by hand is the book's whole number, as a later rule's volume
+/// is, so the range's end goes with it; a derive after that writes nothing.
+#[test]
+fn a_hand_volume_clears_a_ranges_end() {
+    let (_tree, library, _root) =
+        ranged_library("derive-range-renumbered", &["Oshinoko/Oshinoko v01-03.cbz"]);
+    let mut conn = library.conn();
+    derive::derive(&conn).expect("first derive");
+    let range = holder(&conn, "Oshinoko v01-03.cbz");
+    conn.execute(
+        "UPDATE work SET volume_hand = 4, volume = 4 WHERE id = ?1",
+        [range],
+    )
+    .expect("a person renumbers it");
+
+    derive::derive(&conn).expect("derives the renumbered range");
+
+    let ((volume, end, _, _), _) = book(&conn, range);
+    assert_eq!((volume, end), (Some(4.0), None), "volume 4, no end");
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(commits, 0, "a second derive commits nothing");
+}
+
+/// The range is the only file of its edition in a work with a volume, so it
+/// takes part in matching, as volume 1 does; stitched into one edition,
+/// neither did.
+#[test]
+fn a_range_takes_part_in_matching() {
+    let (_tree, library, _root) = ranged_library("derive-range-matching", &RANGE_AND_FIRST);
+    let conn = library.conn();
+    derive::derive(&conn).expect("derive");
+    let digest = |file: &str| -> String {
+        conn.query_row(
+            "SELECT sha256 FROM member WHERE path LIKE ?1",
+            [format!("%/{file}")],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|e| panic!("{file}'s digest: {e}"))
+    };
+    for file in ["Oshinoko v01.cbz", "Oshinoko v01-03.cbz"] {
+        conn.execute(
+            "INSERT INTO fingerprint (sha256, version, outcome, pages, prints)
+             VALUES (?1, 1, 'whole', 3, x'00')",
+            [digest(file)],
+        )
+        .unwrap_or_else(|e| panic!("reads {file} whole: {e}"));
+    }
+
+    let taking_part = crate::matches::participants(&conn, 1).expect("lists the participants");
+
+    for file in ["Oshinoko v01.cbz", "Oshinoko v01-03.cbz"] {
+        let sha256 = digest(file);
+        assert_eq!(
+            taking_part
+                .iter()
+                .find(|p| p.sha256 == sha256)
+                .map(|p| (p.work_id, p.volume)),
+            Some((holder(&conn, file), 1.0)),
+            "{file} takes part, on its own work"
+        );
+    }
 }
 
 #[test]
@@ -2779,7 +3435,9 @@ fn a_book_whose_hub_file_goes_keeps_its_work_and_what_was_read_on_it() {
 fn translations_a_rule_parts_once_the_hub_file_goes_each_keep_a_work_of_their_own() {
     // Two groups each hold a file of the book's row and neither holds its
     // hub's. Neither may take the row: one of them would be a guess, and both
-    // would write over one row in turn on every derive.
+    // would write over one row in turn on every derive. With the hub's file
+    // gone and the parts on two works, the row keeps no edition, so no file
+    // is a member of two works.
     let (tree, library, root) = translations("derive-hub-gone-parted", &["en", "ja", "ko"]);
     let conn = library.conn();
     let work: i64 = conn
@@ -2802,10 +3460,25 @@ fn translations_a_rule_parts_once_the_hub_file_goes_each_keep_a_work_of_their_ow
     );
     let (ja, ko) = &parted;
     assert!(
-        ja.len() == 2 && ko.len() == 2 && ja[0] == work && ko[0] == work && ja[1] != ko[1],
-        "each part on a work of its own, the book's row keeping both as it was: {parted:?}"
+        ja.len() == 1 && ko.len() == 1 && ja[0] != work && ko[0] != work && ja[0] != ko[0],
+        "each part a member of a work of its own and of no other: {parted:?}"
+    );
+    assert_eq!(
+        (
+            scalar(
+                &conn,
+                &format!("SELECT count(*) FROM work WHERE id = {work}")
+            ),
+            scalar(
+                &conn,
+                &format!("SELECT count(*) FROM edition WHERE work_id = {work}")
+            ),
+        ),
+        (1, 0),
+        "the book's row stands with no edition"
     );
 
+    let changes = conn.total_changes();
     let again = derive::derive(&conn).expect("derive again");
     assert_eq!(
         (
@@ -2815,15 +3488,19 @@ fn translations_a_rule_parts_once_the_hub_file_goes_each_keep_a_work_of_their_ow
         parted,
         "the next derive leaves each part where it is"
     );
-    assert_eq!(again.rekeyed, 0, "and rewrites no work's key");
+    assert_eq!(
+        (again.rekeyed, conn.total_changes() - changes),
+        (0, 0),
+        "and rewrites no work's key, writing nothing"
+    );
 }
 
 #[test]
 fn a_translation_left_with_the_bytes_of_another_works_hub_leaves_no_key_to_rewrite() {
-    // The Korean left when the book's hub file goes is, byte for byte, the
-    // hub of a work of its own. Content decides before the address, so the
-    // Korean is that work's; taking the book's row as well would leave the
-    // row's key behind, and every derive would rewrite it again.
+    // The Korean's bytes again under Strays are the Korean's spare, never a
+    // work of their own, so when the book's hub file goes the Korean is the
+    // book's alone, and no row's key is left behind for every derive to
+    // rewrite again.
     let (tree, library, root) = translations("derive-hub-gone-copy", &["en", "ko"]);
     let conn = library.conn();
     let korean = tree.path().join("Rowling/Stone [ko]/Stone [ko].cbz");
@@ -2836,9 +3513,15 @@ fn a_translation_left_with_the_bytes_of_another_works_hub_leaves_no_key_to_rewri
     scan::scan_root(&conn, &root).expect("rescan");
     derive::derive(&conn).expect("derive the copy");
     assert_eq!(
-        scalar(&conn, "SELECT count(*) FROM work"),
-        2,
-        "the copy's own work"
+        (
+            scalar(&conn, "SELECT count(*) FROM work"),
+            scalar(
+                &conn,
+                "SELECT count(*) FROM member WHERE path LIKE '%Strays%'"
+            ),
+        ),
+        (1, 0),
+        "the copy is a spare, not a work or a member"
     );
 
     std::fs::remove_dir_all(tree.path().join("Rowling/Stone [en]")).expect("the hub's file goes");
@@ -3783,10 +4466,11 @@ fn the_unreadable_sums_count_every_cause_once() {
         uncounted: named(7),
         no_pages: 11,
         vanished: named(13),
+        unmeasured: named(17),
     };
 
     assert_eq!(unreadable.refused_format(), 5);
-    assert_eq!(unreadable.total(), 5 + 7 + 11 + 13);
+    assert_eq!(unreadable.total(), 5 + 7 + 11 + 13 + 17);
     assert_eq!(derive::Unreadable::default().total(), 0);
 }
 
@@ -3933,13 +4617,13 @@ fn a_volume_renumbered_by_its_name_keeps_its_work_from_the_volume_taking_its_num
 fn a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive() {
     // Content decides before the known address, which is the order `sidecar`
     // has always used for `sidecar_path` and the order that keeps this from
-    // being a hard error. A duplicate download gives two volumes the same
-    // bytes and so the same `content_key`; probing the address first would
-    // then write that key onto a second row and hit
+    // being a hard error. Alpha's volume moved over Beta's: Beta's group then
+    // hashes to the `content_key` Alpha's row holds, and probing the address
+    // first would write that key onto Beta's row and hit
     // `UNIQUE constraint failed: work.content_key`, failing the derive of an
-    // entire library over one repeated file. Which work the duplicate lands
-    // on is degenerate-corpus behaviour rather than a designed outcome — what
-    // is pinned here is that the scan survives it.
+    // entire library over one moved file. A copy left beside its original is
+    // the original's spare, no group of its own (`place`), so it is the move
+    // that reaches this; what is pinned is that the scan survives it.
     let tree = crate::tests::tempdir("derive-duplicate");
     write_pages(&tree.path().join("Alpha").join("Alpha - v01"), 3);
     let beta = tree.path().join("Beta").join("Beta - v01");
@@ -3954,8 +4638,23 @@ fn a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive() {
     // explicitly rather than written by a second `write_pages` call, because
     // `write_pages` bakes its own directory into every page's bytes precisely
     // so two calls can never collide by accident. Deliberate duplication
-    // belongs at the call site that wants it.
+    // belongs at the call site that wants it. Alpha's own then goes.
     let alpha = tree.path().join("Alpha").join("Alpha - v01");
+    let alpha_work: i64 = conn
+        .query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path LIKE '%Alpha - v01'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("Alpha's work");
+    let alpha_sha: String = conn
+        .query_row(
+            "SELECT sha256 FROM scan_entry WHERE rel_path = 'Alpha/Alpha - v01'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("alpha digest");
     std::fs::remove_dir_all(&beta).expect("remove");
     std::fs::create_dir_all(&beta).expect("mkdir");
     for page in 0..3 {
@@ -3965,6 +4664,7 @@ fn a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive() {
         )
         .expect("copy");
     }
+    std::fs::remove_dir_all(&alpha).expect("Alpha's volume goes");
     // **The rescan has to be able to see the change.** `scan::due` compares
     // `(size, mtime)`, a directory's size is its block size whether it holds
     // three entries or five, and `mtime` has second resolution — so a rebuild
@@ -3983,31 +4683,39 @@ fn a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive() {
         .expect("stamp it as changed");
     scan::scan_root(&conn, &root).expect("rescan");
 
-    derive::derive(&conn).expect("a repeated file is not a failed derive");
+    derive::derive(&conn).expect("a moved file is not a failed derive");
 
     // **Pins the collision itself, not only that the derive survived it.**
     // Without this, a derive that took some unrelated path — Beta simply
     // re-keyed at its own address, never touching Alpha's row at all — would
     // pass every assertion below just as well, proving nothing about the
     // `UNIQUE constraint failed: work.content_key` case this test exists for.
-    let (alpha_sha, beta_sha): (String, String) = (
-        conn.query_row(
-            "SELECT sha256 FROM scan_entry WHERE rel_path = 'Alpha/Alpha - v01'",
-            [],
-            |r| r.get(0),
-        )
-        .expect("alpha digest"),
-        conn.query_row(
+    let beta_sha: String = conn
+        .query_row(
             "SELECT sha256 FROM scan_entry WHERE rel_path = 'Beta/Beta - v01'",
             [],
             |r| r.get(0),
         )
-        .expect("beta digest"),
-    );
+        .expect("beta digest");
     assert_eq!(
-        alpha_sha, beta_sha,
+        beta_sha, alpha_sha,
         "the copy must actually collide with Alpha's content, or nothing below tests the \
          scenario this function exists for"
+    );
+    let at_betas_address: Vec<i64> = conn
+        .prepare(
+            "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id
+              WHERE s.sort_title = 'Beta' AND w.volume = 1 ORDER BY w.id",
+        )
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads Beta's address");
+    assert_eq!(
+        (
+            at_betas_address.len(),
+            at_betas_address.contains(&alpha_work)
+        ),
+        (2, true),
+        "Alpha's row, found by content, sits at Beta's address beside Beta's own"
     );
 
     let works: i64 = conn
@@ -4061,19 +4769,22 @@ fn the_token_side_readability_test_agrees_with_the_enums_own() {
     assert!(!super::is_readable(None));
 }
 
-/// Two roots holding the same volume produce **one work with two editions**,
-/// and each edition's members carry the root they actually came from.
+/// Two roots each holding a chapter of one volume produce **one work**, and
+/// each member carries the root it actually came from.
 ///
 /// This is the shape `work.root_id` could not have represented, and the
 /// reason spec C1 §5.1 put the column on `member` instead. If this test ever
-/// reads one root id for both editions, the grouping has changed and the
+/// reads one root id for both members, the grouping has changed and the
 /// filter is filtering something else.
 #[test]
 fn a_work_spanning_two_roots_gives_each_member_its_own_root() {
     let english = crate::tests::tempdir("derive-root-en");
-    write_pages(&english.path().join("Series").join("Series - v01"), 2);
+    write_pages(
+        &english.path().join("Series").join("Series - v01 - c001"),
+        2,
+    );
     let raw = crate::tests::tempdir("derive-root-raw");
-    write_pages(&raw.path().join("Series").join("Series - v01"), 2);
+    write_pages(&raw.path().join("Series").join("Series - v01 - c002"), 2);
 
     let library = Library::open_in_memory().expect("in-memory library");
     let conn = library.conn();
@@ -4283,7 +4994,8 @@ fn a_work_whose_material_all_moved_is_superseded() {
 
     let written = BTreeSet::from([1_i64]);
     let written_editions = BTreeSet::from([(1_i64, "full-color".to_string())]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert_eq!(found, vec![(2, 1)], "work 2's material is all under work 1");
 }
 
@@ -4304,7 +5016,8 @@ fn a_work_that_kept_some_of_its_material_is_not_superseded() {
 
     let written = BTreeSet::from([1_i64]);
     let written_editions = BTreeSet::from([(1_i64, "full-color".to_string())]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert!(
         found.is_empty(),
         "ccc is held by nothing else, got {found:?}"
@@ -4323,7 +5036,8 @@ fn a_work_with_no_root_is_left_alone() {
 
     let written = BTreeSet::from([1_i64]);
     let written_editions = BTreeSet::from([(1_i64, "full-color".to_string())]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert!(
         found.is_empty(),
         "an imported work has no root, got {found:?}"
@@ -4331,19 +5045,19 @@ fn a_work_with_no_root_is_left_alone() {
 }
 
 /// The same absolute file reachable under two registered roots is not
-/// evidence of a fold, even though it satisfies every other condition.
+/// evidence of a fold by a member, even though it satisfies every other
+/// condition; a copy this derive read under the other root is, by that
+/// root's id, and none is passed here ([`super::superseded`]'s condition 2).
 ///
-/// `scan::add_root` canonicalises and inserts with no containment check, and
-/// `scan_entry` is unique on `(root_id, rel_path)` — so registering `/r` and
-/// then `/r/extras` walks everything under `extras` twice, as two rows with
-/// different `rel_path`s but the identical absolute `path` and `sha256`. The
-/// rules can resolve those two rows into two different works. Nothing here
-/// moved: both `root` rows still exist, so condition 4 excludes neither side,
-/// and `path`/`sha256` alone match exactly as they would for a real fold.
-/// Only the two members' `root_id`s tell them apart — work 1's covering
-/// member sits under root 2, work 2's own member sits under root 1.
+/// Registering `/r` and then `/r/extras` walks everything under `extras`
+/// twice, as two rows with different `rel_path`s but the identical absolute
+/// `path` and `sha256`, which a store from before copies can hold as two
+/// works. Nothing here moved: both `root` rows still exist, so condition 4
+/// excludes neither side, and `path`/`sha256` alone match as a real fold's
+/// do. Only the members' `root_id`s tell them apart: work 1's covering member
+/// sits under root 2, work 2's own under root 1.
 #[test]
-fn nested_roots_covering_the_same_path_are_not_superseded() {
+fn nested_roots_covering_the_same_path_are_not_superseded_by_a_member() {
     let conn = Connection::open_in_memory().expect("in-memory database");
     crate::schema::migrate(&conn).expect("migrating");
     conn.execute(
@@ -4371,7 +5085,8 @@ fn nested_roots_covering_the_same_path_are_not_superseded() {
 
     let written = BTreeSet::from([1_i64]);
     let written_editions = BTreeSet::from([(1_i64, "full-color".to_string())]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert!(
         found.is_empty(),
         "same path and digest under two different roots is not a fold, got {found:?}"
@@ -4407,7 +5122,8 @@ fn a_byte_identical_file_at_a_different_path_is_not_superseded() {
 
     let written = BTreeSet::from([1_i64]);
     let written_editions = BTreeSet::from([(1_i64, "raw".to_string())]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert!(
         found.is_empty(),
         "same bytes, different path — nothing moved, got {found:?}"
@@ -4442,7 +5158,8 @@ fn a_stale_edition_on_a_written_work_is_not_evidence() {
     // Only `full-color` was actually written this pass — `raw` is standing
     // from an earlier one, exactly as `kept_editions` describes.
     let written_editions = BTreeSet::from([(1_i64, "full-color".to_string())]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert!(
         found.is_empty(),
         "the only covering member sits on an edition this derive did not write, got {found:?}"
@@ -4484,7 +5201,8 @@ fn a_target_found_by_intersection_a_single_owner_map_would_miss() {
         (5_i64, "raw".to_string()),
         (5_i64, "full-color".to_string()),
     ]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert_eq!(
         found,
         vec![(2, 5)],
@@ -4515,7 +5233,8 @@ fn two_works_covering_the_same_material_leave_the_candidate_standing() {
 
     let written = BTreeSet::from([1_i64, 3_i64]);
     let written_editions = BTreeSet::from([(1_i64, "raw".to_string()), (3_i64, "raw".to_string())]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert!(
         found.is_empty(),
         "work 1 and work 3 both cover the candidate — no single target, got {found:?}"
@@ -4548,7 +5267,8 @@ fn a_written_work_holding_unrelated_material_is_never_a_candidate() {
         (1_i64, "full-color".to_string()),
         (5_i64, "raw".to_string()),
     ]);
-    let found = super::superseded(&conn, &written, &written_editions).expect("detecting");
+    let found =
+        super::superseded(&conn, &written, &written_editions, &BTreeMap::new()).expect("detecting");
     assert_eq!(
         found,
         vec![(2, 1)],
@@ -6254,7 +6974,11 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
     let mut group = super::Group {
         series: "Series".to_string(),
         volume: Some(1.0),
+        through: None,
         editions: std::collections::BTreeMap::new(),
+        shown_by: BTreeMap::new(),
+        copy_of: BTreeMap::new(),
+        automatic: BTreeMap::new(),
         hub_hint: None,
     };
     group.editions.insert(
@@ -6271,11 +6995,14 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
             root_id: root.id,
             sha256: "0".repeat(64),
             pages: 1,
+            format: taiyaku_read::Format::Dir,
             chapter: None,
+            part: None,
             title: None,
             kind: None,
             language: None,
             copies: Vec::new(),
+            spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
             joined_by: None,
@@ -6359,7 +7086,11 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
     let mut group = super::Group {
         series: "Series".to_string(),
         volume: Some(1.0),
+        through: None,
         editions: std::collections::BTreeMap::new(),
+        shown_by: BTreeMap::new(),
+        copy_of: BTreeMap::new(),
+        automatic: BTreeMap::new(),
         hub_hint: None,
     };
     group.editions.insert(
@@ -6376,11 +7107,14 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
             root_id: root.id,
             sha256: "0".repeat(64),
             pages: 1,
+            format: taiyaku_read::Format::Dir,
             chapter: None,
+            part: None,
             title: None,
             kind: None,
             language: None,
             copies: Vec::new(),
+            spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
             joined_by: None,
@@ -7871,11 +8605,12 @@ fn a_volume_held_in_two_libraries_is_one_work_of_one_member() {
     }
 }
 
-/// Two byte-identical files under one directory stay two members of one
-/// page sequence: a `member_root` row is per directory, so a second copy
-/// there would have nothing to record it.
+/// Two byte-identical files under one directory are a member and a spare:
+/// as two members their pages would show twice. The first in walk order,
+/// `Foo v01 again.cbz`, is the member, with the one `member_root` row, and
+/// `Foo v01.cbz` its spare by bytes, not by name.
 #[test]
-fn two_byte_identical_files_under_one_directory_stay_two_members() {
+fn two_byte_identical_files_under_one_directory_are_a_member_and_a_spare() {
     let dir = crate::tests::tempdir("derive-copy-one-directory");
     let archive = dir.path().join("Foo").join("Foo v01.cbz");
     crate::scan::tests::write_archive(&archive, 3);
@@ -7887,11 +8622,37 @@ fn two_byte_identical_files_under_one_directory_stay_two_members() {
     let report = derive::derive(&conn).expect("derives");
 
     assert_eq!(
-        (report.members, report.merged),
-        (2, 1),
-        "two members, one merge"
+        (report.members, report.spares, report.merged),
+        (1, 1, 0),
+        "members, spares, merged"
     );
-    assert_eq!(member_root_ids(&conn), vec![root.id, root.id], "a row each");
+    assert_eq!(
+        member_paths(&conn),
+        [dir.path()
+            .join("Foo")
+            .join("Foo v01 again.cbz")
+            .to_string_lossy()
+            .into_owned()]
+    );
+    assert_eq!(member_root_ids(&conn), vec![root.id], "one row");
+    assert_eq!(
+        spare_rows_of(&conn, the_work(&conn)),
+        [(
+            "raw".to_owned(),
+            0,
+            dir.path()
+                .join("Foo")
+                .join("Foo v01.cbz")
+                .to_string_lossy()
+                .into_owned(),
+            hashed(&conn, root.id, "Foo/Foo v01.cbz"),
+            Some(root.id),
+            3,
+            "bytes".to_owned(),
+            None
+        )],
+        "Foo v01.cbz, its spare by bytes"
+    );
 }
 
 /// A directory of the library called `library` for `dir`, with its edition
@@ -9125,7 +9886,11 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
     let mut group = super::Group {
         series: "Foo".to_string(),
         volume: Some(1.0),
+        through: None,
         editions: BTreeMap::new(),
+        shown_by: BTreeMap::new(),
+        copy_of: BTreeMap::new(),
+        automatic: BTreeMap::new(),
         hub_hint: None,
     };
     let (sha256, pages): (String, u32) = conn
@@ -9141,7 +9906,9 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
             root_id: primary.0,
             sha256,
             pages,
+            format: taiyaku_read::Format::Zip,
             chapter: None,
+            part: None,
             title: None,
             kind: None,
             language: None,
@@ -9151,6 +9918,7 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
                 rel_path: "Foo/Foo v01.cbz".to_string(),
                 frozen: false,
             }],
+            spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
             joined_by: None,
@@ -9200,6 +9968,7 @@ fn keep_primaries_reads_the_candidates_own_edition() {
                 candidate,
                 series: "Foo".to_string(),
                 volume: Some(1.0),
+                through: None,
                 edition_key: derive::DEFAULT_EDITION_KEY.to_string(),
                 titled: None,
             }
@@ -9215,6 +9984,487 @@ fn keep_primaries_reads_the_candidates_own_edition() {
         (first.root_id, first.path.as_str()),
         (2, "/b/Foo/Foo v01.cbz"),
         "the primary is the copy raw holds"
+    );
+}
+
+/// An entry of `sha256` at `path` under directory `root_id`, keyed `raw`.
+fn staged_at(root_id: i64, path: &str, sha256: &str) -> super::Staged {
+    super::Staged {
+        candidate: super::Candidate {
+            path: path.to_string(),
+            rel_path: path
+                .splitn(3, '/')
+                .nth(2)
+                .expect("under a root")
+                .to_string(),
+            root_id,
+            sha256: sha256.to_string(),
+            pages: 1,
+            format: taiyaku_read::Format::Zip,
+            chapter: None,
+            part: None,
+            title: None,
+            kind: None,
+            language: None,
+            copies: Vec::new(),
+            spares: Vec::new(),
+            frozen: false,
+            held_by_rule: false,
+            joined_by: None,
+        },
+        series: "Foo".to_string(),
+        volume: Some(1.0),
+        through: None,
+        edition_key: derive::DEFAULT_EDITION_KEY.to_string(),
+        titled: None,
+    }
+}
+
+/// Walk order decides between directories, and a member's own path only in
+/// the first, the primary's (copies spec §1). A store from before copies
+/// holds a member of the bytes under a and one under b, each at its own path.
+/// Under a the member's file leads the one walked before it; under b the file
+/// walked first leads the member's, as it will once b's member is folded.
+#[test]
+fn keep_primaries_reads_a_members_own_path_in_the_primarys_directory_only() {
+    let conn = Connection::open_in_memory().expect("in-memory database");
+    crate::schema::migrate(&conn).expect("migrating");
+    conn.execute(
+        "INSERT INTO root (id, path) VALUES (1, '/a'), (2, '/b')",
+        [],
+    )
+    .expect("roots");
+    let key = derive::DEFAULT_EDITION_KEY;
+    seed_work_at(
+        &conn,
+        1,
+        "a",
+        &[(key, "/a/Foo/Foo v01.cbz", "same")],
+        Some(1),
+    );
+    seed_work_at(
+        &conn,
+        2,
+        "b",
+        &[(key, "/b/Spare/Spare v01.cbz", "same")],
+        Some(2),
+    );
+    let staged = [
+        (1, "/a/Bar/Foo v01.cbz"),
+        (1, "/a/Foo/Foo v01.cbz"),
+        (2, "/b/Other/Other v01.cbz"),
+        (2, "/b/Spare/Spare v01.cbz"),
+    ]
+    .map(|(root_id, path)| staged_at(root_id, path, "same"));
+    let mut at = [0, 1, 2, 3];
+
+    super::keep_primaries(&conn, "same", &staged, &mut at).expect("reads");
+
+    assert_eq!(
+        at.map(|i| staged[i].candidate.path.as_str()),
+        [
+            "/a/Foo/Foo v01.cbz",
+            "/a/Bar/Foo v01.cbz",
+            "/b/Other/Other v01.cbz",
+            "/b/Spare/Spare v01.cbz"
+        ],
+        "under a the file at its member's path, then the one walked before it, then b's in walk \
+         order"
+    );
+}
+
+/// Where each file of `sha256` sits: its edition's key, its name, and its
+/// spare's `how`, `None` for a member.
+fn where_the_bytes_sit(conn: &Connection, sha256: &str) -> Vec<(String, String, Option<String>)> {
+    conn.prepare(
+        "SELECT e.key, m.path, NULL FROM member m JOIN edition e ON e.id = m.edition_id
+          WHERE m.sha256 = ?1
+         UNION ALL
+         SELECT e.key, s.path, s.how FROM spare s JOIN edition e ON e.id = s.edition_id
+          WHERE s.sha256 = ?1
+         ORDER BY 1, 2",
+    )
+    .and_then(|mut s| {
+        s.query_map([sha256], |r| {
+            let path: String = r.get(1)?;
+            let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+            Ok((r.get(0)?, name, r.get(2)?))
+        })?
+        .collect()
+    })
+    .expect("reads where the bytes sit")
+}
+
+/// A directory added as a root, named `name`, and its root.
+fn a_root_named(conn: &Connection, name: &str) -> (crate::tests::TempDir, crate::scan::Root) {
+    let dir = crate::tests::tempdir(name);
+    let root = scan::add_root(conn, dir.path()).expect("adds the directory");
+    (dir, root)
+}
+
+/// Writes c10's bytes again as `Foo v03 c10 again.cbz` beside it.
+fn c10_again(dir: &std::path::Path) {
+    let foo = dir.join("Foo");
+    write_archive_labelled(
+        &foo.join("Foo v03 c10 again.cbz"),
+        3,
+        "jpg",
+        &foo.join("Foo v03 c10.cbz").to_string_lossy(),
+    );
+}
+
+/// The copies switch of the library holding `root`.
+fn copies_switch(conn: &Connection, root: &crate::scan::Root, on: bool) {
+    let library = *root.libraries.first().expect("a directory is in a library");
+    crate::libraries::set_each_copy_an_edition(conn, library, on).expect("sets the switch");
+}
+
+/// The digest the walk stored for `rel_path`.
+fn walked(conn: &Connection, rel_path: &str) -> String {
+    conn.query_row(
+        "SELECT sha256 FROM scan_entry WHERE rel_path = ?1",
+        [rel_path],
+        |r| r.get(0),
+    )
+    .unwrap_or_else(|e| panic!("{rel_path} is hashed: {e}"))
+}
+
+/// A file its group's stored state holds keeps its place over its bytes
+/// again arriving under its directory and named first in walk order, as a
+/// copy edition's member (the copies switch on) or a spare by name (off),
+/// the bytes arriving with `Foo v03.cbz`, which makes c10 so, or after it:
+/// c10 stays, `Foo v03 c10 again.cbz` is its bytes spare, and a second
+/// derive writes nothing. Held as a member of `raw` alone, c10 trades
+/// places with it at the derive after it stops being one.
+#[test]
+fn a_held_file_keeps_its_place_over_its_bytes_again_wherever_its_group_holds_it() {
+    let cases = [
+        ("switch on, with v03", true, true),
+        ("switch on, after v03", true, false),
+        ("switch off, with v03", false, true),
+        ("switch off, after v03", false, false),
+    ];
+    let (mut answers, mut expected) = (Vec::new(), Vec::new());
+    for (at, (case, on, with_v03)) in cases.into_iter().enumerate() {
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let (dir, root) = a_root_named(&conn, &format!("derive-held-bytes-{at}"));
+        let foo = dir.path().join("Foo");
+        write_archive(&foo.join("Foo v03 c09.cbz"), 3);
+        write_archive(&foo.join("Foo v03 c10.cbz"), 3);
+        scan::scan_root(&conn, &root).expect("walks the chapters");
+        derive::derive(&conn).expect("derives the chapters");
+        copies_switch(&conn, &root, on);
+        write_archive(&foo.join("Foo v03.cbz"), 7);
+        if !with_v03 {
+            scan::scan_root(&conn, &root).expect("walks v03");
+            derive::derive(&conn).expect("derives v03");
+        }
+        c10_again(dir.path());
+        scan::scan_root(&conn, &root).expect("walks the bytes again");
+        derive::derive(&conn).expect("derives their arrival");
+        let c10 = walked(&conn, "Foo/Foo v03 c10.cbz");
+        let arrived = where_the_bytes_sit(&conn, &c10);
+        let changes = conn.total_changes();
+        derive::derive(&conn).expect("derives again");
+        answers.push((
+            case,
+            arrived,
+            conn.total_changes() - changes,
+            where_the_bytes_sit(&conn, &c10),
+        ));
+        let (key, how) = if on {
+            ("raw-2", None)
+        } else {
+            ("raw", Some("name"))
+        };
+        let kept = vec![
+            (
+                key.to_owned(),
+                "Foo v03 c10 again.cbz".to_owned(),
+                Some("bytes".to_owned()),
+            ),
+            (
+                key.to_owned(),
+                "Foo v03 c10.cbz".to_owned(),
+                how.map(str::to_owned),
+            ),
+        ];
+        expected.push((case, kept.clone(), 0, kept));
+    }
+
+    assert_eq!(
+        answers, expected,
+        "(the case, where c10's bytes sit after their arrival, the rows a second derive changes, \
+         where they sit after it)"
+    );
+}
+
+/// The same four files derived from scratch give one answer whatever was
+/// pressed before: walk order names `Foo v03 c10 again.cbz` first, so it
+/// holds the place and c10 is its bytes spare, with the switch set from the
+/// start or set after a derive the other way, and a second derive writes
+/// nothing.
+#[test]
+fn the_same_files_from_scratch_give_one_answer_whatever_was_pressed_before() {
+    let cases = [
+        ("off", &[false][..]),
+        ("on", &[true][..]),
+        ("off, then on", &[false, true][..]),
+        ("on, then off", &[true, false][..]),
+    ];
+    let (mut answers, mut expected) = (Vec::new(), Vec::new());
+    for (at, (case, presses)) in cases.into_iter().enumerate() {
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let (dir, root) = a_root_named(&conn, &format!("derive-scratch-bytes-{at}"));
+        let foo = dir.path().join("Foo");
+        write_archive(&foo.join("Foo v03 c09.cbz"), 3);
+        write_archive(&foo.join("Foo v03 c10.cbz"), 3);
+        write_archive(&foo.join("Foo v03.cbz"), 7);
+        c10_again(dir.path());
+        scan::scan_root(&conn, &root).expect("walks the four files");
+        for &on in presses {
+            copies_switch(&conn, &root, on);
+            derive::derive(&conn).expect("derives");
+        }
+        let c10 = walked(&conn, "Foo/Foo v03 c10.cbz");
+        let derived = where_the_bytes_sit(&conn, &c10);
+        let changes = conn.total_changes();
+        derive::derive(&conn).expect("derives again");
+        answers.push((case, derived, conn.total_changes() - changes));
+        let on = presses.last().copied().unwrap_or_default();
+        let (key, how) = if on {
+            ("raw-2", None)
+        } else {
+            ("raw", Some("name"))
+        };
+        expected.push((
+            case,
+            vec![
+                (
+                    key.to_owned(),
+                    "Foo v03 c10 again.cbz".to_owned(),
+                    how.map(str::to_owned),
+                ),
+                (
+                    key.to_owned(),
+                    "Foo v03 c10.cbz".to_owned(),
+                    Some("bytes".to_owned()),
+                ),
+            ],
+            0,
+        ));
+    }
+
+    assert_eq!(
+        answers, expected,
+        "(the switch's presses, where c10's bytes sit, the rows a second derive changes)"
+    );
+}
+
+/// A spare whose bytes sit under two directories is shown again where it was
+/// held, whatever was pressed before: `Foo v01.cbz` held under b, its bytes
+/// arriving later under a, then `Foo v01b.cbz`, a page longer, under both.
+/// v01 is picked back at once, or after v01b was shown and picked; or, the
+/// copies switch on, it stays `raw-2` or the switch goes off and on again.
+/// Each time v01 is the member at b's path, the document is under its hub's
+/// first member's directory, the work keeps its id and a derive after each
+/// derive writes nothing.
+#[test]
+fn a_spare_under_two_directories_is_shown_again_where_it_was_held_whatever_was_pressed_before() {
+    #[derive(Clone, Copy)]
+    enum Press {
+        Pick(&'static str),
+        Derive,
+        Switch(bool),
+    }
+    let histories: [(&str, bool, &[Press]); 4] = [
+        (
+            "pick v01 at once",
+            false,
+            &[Press::Pick("v01"), Press::Derive],
+        ),
+        (
+            "v01b shown and picked, then v01 picked",
+            false,
+            &[
+                Press::Derive,
+                Press::Pick("v01b"),
+                Press::Derive,
+                Press::Pick("v01"),
+                Press::Derive,
+            ],
+        ),
+        ("the switch on", true, &[Press::Derive]),
+        (
+            "the switch on, off, on",
+            true,
+            &[
+                Press::Derive,
+                Press::Switch(false),
+                Press::Derive,
+                Press::Switch(true),
+                Press::Derive,
+            ],
+        ),
+    ];
+    let (mut answers, mut expected) = (Vec::new(), Vec::new());
+    for (case, on, presses) in histories {
+        let (first, second) = crate::tests::a_copy_of("Foo v01.cbz");
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let v01_at_a = first.path().join("Foo").join("Foo v01.cbz");
+        let aside = crate::tests::tempdir("derive-two-dirs-aside");
+        std::fs::rename(&v01_at_a, aside.path().join("Foo v01.cbz")).expect("set aside");
+        let roots = [first.path(), second.path()].map(|dir| {
+            scan::add_root_in(&conn, dir, scan::InLibrary::Named("Manga")).expect("adds")
+        });
+        let [a, b] = &roots;
+        for root in &roots {
+            scan::scan_root(&conn, root).expect("walks");
+        }
+        derive::derive(&conn).expect("derives v01 under b");
+        std::fs::rename(aside.path().join("Foo v01.cbz"), &v01_at_a).expect("arrives under a");
+        scan::scan_root(&conn, a).expect("walks a");
+        derive::derive(&conn).expect("derives its bytes under a");
+        let work_id = scalar(&conn, "SELECT id FROM work");
+        let v01 = walked(&conn, "Foo/Foo v01.cbz");
+        // v01b is hashed by the first derive that reads it.
+        let digest = |rel_path: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT MAX(sha256) FROM scan_entry WHERE rel_path = ?1",
+                [rel_path],
+                |r| r.get(0),
+            )
+            .expect("reads a digest")
+        };
+        if on {
+            copies_switch(&conn, a, true);
+        }
+        let v01b_at_b = second.path().join("Foo").join("Foo v01b.cbz");
+        write_archive(&v01b_at_b, 4);
+        std::fs::copy(&v01b_at_b, first.path().join("Foo").join("Foo v01b.cbz"))
+            .expect("v01b under a too");
+        for root in &roots {
+            scan::scan_root(&conn, root).expect("walks v01b");
+        }
+        let mut again = Vec::new();
+        for &press in presses {
+            match press {
+                Press::Pick(name) => {
+                    let (picked, other) = if name == "v01" {
+                        (Some(v01.clone()), digest("Foo/Foo v01b.cbz"))
+                    } else {
+                        (digest("Foo/Foo v01b.cbz"), Some(v01.clone()))
+                    };
+                    let picked = picked.expect("a copy hashed before its pick");
+                    let others: Vec<String> = other.into_iter().collect();
+                    crate::copies::put_pick(&conn, &picked, None, &others).expect("picks");
+                }
+                Press::Derive => {
+                    derive::derive(&conn).expect("derives");
+                    let changes = conn.total_changes();
+                    derive::derive(&conn).expect("derives again");
+                    again.push(conn.total_changes() - changes);
+                }
+                Press::Switch(on) => copies_switch(&conn, a, on),
+            }
+        }
+        let under = |path: &std::path::Path| -> (&str, String) {
+            let (letter, root) = if path.starts_with(&a.path) {
+                ("a", &a.path)
+            } else {
+                ("b", &b.path)
+            };
+            let rest = path.strip_prefix(root).expect("under a directory");
+            (letter, rest.to_string_lossy().into_owned())
+        };
+        let sits = |sha256: &str| -> Vec<(String, String, &str, String)> {
+            let mut rows: Vec<(String, String, String)> = conn
+                .prepare(
+                    "SELECT 'member', e.key, m.path FROM member m
+                       JOIN edition e ON e.id = m.edition_id WHERE m.sha256 = ?1
+                     UNION ALL
+                     SELECT s.how, e.key, s.path FROM spare s
+                       JOIN edition e ON e.id = s.edition_id WHERE s.sha256 = ?1",
+                )
+                .and_then(|mut q| {
+                    q.query_map([sha256], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect()
+                })
+                .expect("reads where the bytes sit");
+            rows.sort();
+            rows.into_iter()
+                .map(|(kind, key, path)| {
+                    let (letter, rest) = under(std::path::Path::new(&path));
+                    (kind, key, letter, rest)
+                })
+                .collect()
+        };
+        let v01b = walked(&conn, "Foo/Foo v01b.cbz");
+        let held: i64 = conn
+            .query_row(
+                "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+                  WHERE m.sha256 = ?1",
+                [&v01],
+                |r| r.get(0),
+            )
+            .expect("v01 is a member");
+        let key: String = conn
+            .query_row("SELECT content_key FROM work WHERE id = ?1", [held], |r| {
+                r.get(0)
+            })
+            .expect("the work's key");
+        let address = crate::hand::path_for(&conn, held)
+            .expect("reads the address")
+            .expect("an address");
+        let (letter, rest) = under(&address);
+        answers.push((
+            case,
+            sits(&v01),
+            sits(&v01b),
+            (letter, rest == format!(".taiyaku/{key}.library.json")),
+            held == work_id,
+            again,
+        ));
+        let row = |kind: &str, key: &str, dir: &'static str, name: &str| {
+            (kind.to_owned(), key.to_owned(), dir, format!("Foo/{name}"))
+        };
+        let (v01_sits, v01b_sits, hub) = if on {
+            (
+                vec![row("member", "raw-2", "b", "Foo v01.cbz")],
+                vec![row("member", "raw", "a", "Foo v01b.cbz")],
+                "a",
+            )
+        } else {
+            (
+                vec![row("member", "raw", "b", "Foo v01.cbz")],
+                vec![
+                    row("name", "raw", "a", "Foo v01b.cbz"),
+                    row("name", "raw", "b", "Foo v01b.cbz"),
+                ],
+                "b",
+            )
+        };
+        let derives = presses
+            .iter()
+            .filter(|press| matches!(press, Press::Derive))
+            .count();
+        expected.push((
+            case,
+            v01_sits,
+            v01b_sits,
+            (hub, true),
+            true,
+            vec![0; derives],
+        ));
+    }
+
+    assert_eq!(
+        answers, expected,
+        "(the presses, where v01's bytes sit, where v01b's sit, (the document's directory, at \
+         the work's key), the work kept, the rows a derive after each derive changes)"
     );
 }
 
@@ -10581,6 +11831,13 @@ pub(super) fn member_paths(conn: &Connection) -> Vec<String> {
         .expect("reads the members")
 }
 
+/// Every spare's path, in path order.
+fn spare_paths(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT path FROM spare ORDER BY path")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the spares")
+}
+
 #[test]
 fn a_derive_of_another_directory_hashes_none_of_a_paused_one() {
     let (tree, _) = three_undigested_archives("frozen-not-hashed");
@@ -11429,19 +12686,21 @@ fn a_file_gone_from_a_paused_directory_is_marked_missing_and_returns_with_its_wo
 
 /// A copy at another path than its primary's has a row of its own: writing
 /// the work drops that row's held reading, and while the copy's directory is
-/// frozen it keeps it.
+/// frozen it keeps it. X's files are chapters, so X's new chapter joins the
+/// page sequence and rewrites the work.
 #[test]
 fn a_copy_at_another_path_has_its_own_rows_held_reading_dropped_or_kept() {
+    const X_C001: &str = "Foo/Foo - v01 - c001.cbz";
     let x_dir = crate::tests::tempdir("frozen-copy-path-x");
     let r_dir = crate::tests::tempdir("frozen-copy-path-r");
-    write_archive_labelled(&x_dir.path().join(FOO), 3, "jpg", "first");
+    write_archive_labelled(&x_dir.path().join(X_C001), 3, "jpg", "first");
     write_archive_labelled(&r_dir.path().join(BAR), 3, "jpg", "first");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let x = scanned_root(&conn, x_dir.path(), None);
     let r = scanned_root(&conn, r_dir.path(), None);
     derive::derive(&conn).expect("derives");
-    write_archive_labelled(&x_dir.path().join(FOO), 4, "jpg", "second");
+    write_archive_labelled(&x_dir.path().join(X_C001), 4, "jpg", "second");
     write_archive_labelled(&r_dir.path().join(BAR), 4, "jpg", "second");
     scan::scan_root(&conn, &x).expect("walks X again");
     scan::scan_root(&conn, &r).expect("walks R again");
@@ -11560,6 +12819,10 @@ fn a_paused_copy_at_the_same_path_keeps_its_held_reading_when_the_others_goes() 
         scan::scan_root(&conn, &s).expect("walks S again");
         scan::scan_root(&conn, &r).expect("walks R again");
         pause(&conn, &r);
+        // Measured, R's held copy is picked over as any copy is: of unknown
+        // height, paused, it would keep the set, and S's new bytes would wait.
+        crate::copies::put_height(&conn, old.as_deref().expect("hashed"), Some(1600))
+            .expect("measures R's copy");
         assert_eq!(
             (
                 held_of(&conn, s.id, FOO),
@@ -11595,7 +12858,16 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     let a2 = digest_at(&conn, r.id, C002);
     write_archive(&tree.path().join(C002), 4);
     conn.execute_batch(&format!(
-        "ALTER TABLE member ADD COLUMN format TEXT;
+        "ALTER TABLE edition DROP COLUMN automatic;
+         ALTER TABLE edition DROP COLUMN copy_of;
+         DROP TABLE derive_owed;
+         DROP TABLE spare;
+         DROP TABLE copy_pick;
+         DROP TABLE page_height;
+         ALTER TABLE edition DROP COLUMN shown_by;
+         ALTER TABLE work DROP COLUMN volume_end;
+         ALTER TABLE library DROP COLUMN each_copy_an_edition;
+         ALTER TABLE member ADD COLUMN format TEXT;
          ALTER TABLE edition DROP COLUMN joined_by;
          DROP TABLE match_lookup;
          DROP TABLE content_match;
@@ -11706,8 +12978,8 @@ fn a_paused_directory_reads_no_held_reading_its_works_no_longer_hold() {
 
 /// O336: bytes a paused directory reads at a member's path pass there alone,
 /// so a file added there and hashed before the cancel, byte for byte that
-/// member, waits for the Scan as every other new file does, and joins then.
-/// Read as it is, it would join the work while the pause stands.
+/// member, waits for the Scan as every other new file does, and is the
+/// member's spare then. Read as it is, it would be filed while paused.
 #[test]
 fn a_copy_added_to_a_paused_directory_and_hashed_before_the_cancel_waits_for_the_scan() {
     let tree = crate::tests::tempdir("frozen-new-copy");
@@ -11730,27 +13002,23 @@ fn a_copy_added_to_a_paused_directory_and_hashed_before_the_cancel_waits_for_the
     pause(&conn, &r);
 
     derive::derive(&conn).expect("derives");
-    let paused = standing(&conn);
+    let paused = (standing(&conn), spare_paths(&conn));
     scan::unpause(&conn, std::slice::from_ref(&r)).expect("Scan is pressed");
     scan::scan_root(&conn, &r).expect("walks R again");
     derive::derive(&conn).expect("derives");
 
+    let at = |rel_path: &str| vec![tree.path().join(rel_path).to_string_lossy().into_owned()];
     assert_eq!(
-        (paused, member_paths(&conn)),
-        (
-            before,
-            [foo, spare]
-                .map(|at| tree.path().join(at).to_string_lossy().into_owned())
-                .to_vec()
-        ),
-        "the copy waits while paused, and joins once Scan is pressed"
+        (paused, member_paths(&conn), spare_paths(&conn)),
+        ((before, vec![]), at(foo), at(spare)),
+        "the copy waits while paused, and is Foo's spare once Scan is pressed"
     );
 }
 
 /// A file changed under a pause keeps each copy of its bytes on its work. The
 /// paused directory reads the changed file by its held reading at its member's
-/// path; a copy under the same directory, at a member's path of its own, by
-/// its digest; and a copy under a second directory, unpaused, as it is.
+/// path; a copy under the same directory, its spare, by its digest at the
+/// spare's path; and a copy under a second directory, unpaused, as it is.
 /// Skipping a held reading whose bytes another row holds as its digest, in the
 /// directory or anywhere, would leave the changed file waiting while paused.
 #[test]
@@ -11773,20 +13041,25 @@ fn a_paused_directory_keeps_each_copy_of_a_file_changed_under_the_pause() {
             scan::scan_root(&conn, &r).expect("walks the copy");
         }
         derive::derive(&conn).expect("derives");
-        let before = standing(&conn);
+        let before = (standing(&conn), spare_paths(&conn));
         let at = |rel_path: &str| first.path().join(rel_path).to_string_lossy().into_owned();
         assert_eq!(
-            (member_paths(&conn), before.member_roots.len()),
             (
-                if apart {
-                    vec![at(foo)]
-                } else {
-                    vec![at(foo), at("Spare/Foo v01.cbz")]
-                },
-                2
+                member_paths(&conn),
+                before.0.member_roots.len(),
+                before.1.clone()
             ),
-            "the fixture: two members under one directory, or the first directory's file the \
-             member and both directories holding it"
+            (
+                vec![at(foo)],
+                if apart { 2 } else { 1 },
+                if apart {
+                    vec![]
+                } else {
+                    vec![at("Spare/Foo v01.cbz")]
+                }
+            ),
+            "the fixture: the first directory's file the member, beside its spare under one \
+             directory or with both directories holding it"
         );
         write_archive(&first.path().join(foo), 4);
         scan::scan_root(&conn, &r).expect("walks the change");
@@ -11794,7 +13067,11 @@ fn a_paused_directory_keeps_each_copy_of_a_file_changed_under_the_pause() {
 
         derive::derive(&conn).expect("derives");
 
-        assert_eq!(standing(&conn), before, "apart: {apart}");
+        assert_eq!(
+            (standing(&conn), spare_paths(&conn)),
+            before,
+            "apart: {apart}"
+        );
     }
 }
 
@@ -12246,4 +13523,3964 @@ fn a_folder_counted_anew_keeps_its_work_and_position_as_a_changed_folder_does() 
         "the fixture: a changed folder"
     );
     assert_eq!(counted, changed, "a folder counted anew goes the same way");
+}
+
+// --- Page heights (copies spec §3) ----------------------------------------------
+
+/// A cbz at `path` of one whole PNG page, 4 wide, per height in `heights`.
+/// `seed` moves the pixels, so two files of one height list are two copies,
+/// not one file's bytes twice.
+pub(super) fn write_heights(path: &std::path::Path, heights: &[u32], seed: u32) {
+    use std::io::Write as _;
+    std::fs::create_dir_all(path.parent().expect("a directory above")).expect("mkdir");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates the cbz"));
+    for (at, &height) in (0u32..).zip(heights) {
+        zip.start_file(
+            format!("{at:03}.png"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .expect("starts a page");
+        zip.write_all(&taiyaku_read::test_support::print_page(
+            4,
+            height,
+            [0; 4],
+            seed + at,
+        ))
+        .expect("writes a page");
+    }
+    zip.finish().expect("finishes the cbz");
+}
+
+/// Each `page_height` row as the `rel_path` of the file it measured and its
+/// height, by path. Every row names a walked file.
+fn heights(conn: &Connection) -> Vec<(String, Option<u32>)> {
+    let rows: Vec<(String, Option<u32>)> = conn
+        .prepare(
+            "SELECT e.rel_path, h.height FROM page_height h
+               JOIN scan_entry e ON e.sha256 = h.sha256
+              ORDER BY e.rel_path",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads the heights");
+    assert_eq!(
+        usize::try_from(scalar(conn, "SELECT count(*) FROM page_height")),
+        Ok(rows.len()),
+        "a row for a file no walk saw: {rows:?}"
+    );
+    rows
+}
+
+/// `(rel_path, height)`, as [`heights`] lists a row.
+fn row(rel_path: &str, height: u32) -> (String, Option<u32>) {
+    (rel_path.to_string(), Some(height))
+}
+
+/// Two copies of v01, their pages 1600, 1600 and 1200 high and 1200 and
+/// 1200, are measured by their medians. Their files then change behind the
+/// store, with no walk to see it: a second derive opens neither, so the
+/// heights stand and it writes nothing.
+#[test]
+fn a_copy_is_measured_once() {
+    let dir = crate::tests::tempdir("heights-once");
+    let foo = dir.path().join("Foo");
+    write_heights(&foo.join("Foo v01.cbz"), &[1600, 1600, 1200], 0);
+    write_heights(&foo.join("Foo v01b.cbz"), &[1200, 1200], 10);
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+    let measured = [row("Foo/Foo v01.cbz", 1600), row("Foo/Foo v01b.cbz", 1200)];
+
+    derive::derive(&conn).expect("measures");
+    assert_eq!(heights(&conn), measured);
+
+    write_heights(&foo.join("Foo v01.cbz"), &[900, 900, 900], 0);
+    write_heights(&foo.join("Foo v01b.cbz"), &[900, 900], 10);
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("derives again");
+
+    assert_eq!(heights(&conn), measured, "neither file measured again");
+    assert_eq!(
+        (commits, conn.total_changes()),
+        (0, changes),
+        "commits, rows changed"
+    );
+}
+
+/// v01 is alone under its key, so no height can decide anything for it: no
+/// row. v02's two copies beside it are measured, so the derive measured.
+#[test]
+fn a_lone_volume_is_not_measured() {
+    let dir = crate::tests::tempdir("heights-lone");
+    let foo = dir.path().join("Foo");
+    write_heights(&foo.join("Foo v01.cbz"), &[1600], 0);
+    write_heights(&foo.join("Foo v02.cbz"), &[1600], 10);
+    write_heights(&foo.join("Foo v02b.cbz"), &[1200], 20);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        heights(&conn),
+        [row("Foo/Foo v02.cbz", 1600), row("Foo/Foo v02b.cbz", 1200)]
+    );
+}
+
+/// A's v01 is paused when B brings v01b: B's copy is measured and A's file
+/// is not opened (O320). Unpaused, A's copy is measured.
+#[test]
+fn a_frozen_directorys_copy_is_not_measured() {
+    let a = crate::tests::tempdir("heights-frozen-a");
+    let b = crate::tests::tempdir("heights-frozen-b");
+    write_heights(&a.path().join("Foo").join("Foo v01.cbz"), &[1600], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root_a = scanned_root(&conn, a.path(), None);
+    derive::derive(&conn).expect("hashes A's v01");
+    scan::pause(&conn, std::slice::from_ref(&root_a)).expect("pauses A");
+    write_heights(&b.path().join("Foo").join("Foo v01b.cbz"), &[1200], 10);
+    scanned_root(&conn, b.path(), None);
+
+    derive::derive(&conn).expect("derives with A paused");
+    assert_eq!(heights(&conn), [row("Foo/Foo v01b.cbz", 1200)]);
+
+    scan::unpause(&conn, std::slice::from_ref(&root_a)).expect("unpauses A");
+    derive::derive(&conn).expect("derives with A unpaused");
+    assert_eq!(
+        heights(&conn),
+        [row("Foo/Foo v01.cbz", 1600), row("Foo/Foo v01b.cbz", 1200)],
+        "unpaused, A's copy is measured"
+    );
+}
+
+/// Matching by content off in the only library, the copies are measured all
+/// the same: the pick never reads a pair.
+#[test]
+fn measuring_runs_with_matching_off() {
+    let dir = crate::tests::tempdir("heights-matching-off");
+    let foo = dir.path().join("Foo");
+    write_heights(&foo.join("Foo v01.cbz"), &[1600], 0);
+    write_heights(&foo.join("Foo v01b.cbz"), &[1200], 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    for &id in &root.libraries {
+        crate::libraries::set_match_by_content(&conn, id, false).expect("turns matching off");
+    }
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM library WHERE match_by_content"),
+        0,
+        "the fixture: no library matches by content"
+    );
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        heights(&conn),
+        [row("Foo/Foo v01.cbz", 1600), row("Foo/Foo v01b.cbz", 1200)]
+    );
+}
+
+/// v01 is the member when v01b arrives, taller and of fewer pages. The
+/// preview measures both, so it shows v01b and v01 leaves the members, where
+/// by pages v01 would stay; it rolls the heights back with the rest. The
+/// derive it previews then does the same.
+#[test]
+fn a_preview_measures_and_keeps_nothing() {
+    let dir = crate::tests::tempdir("heights-preview");
+    let foo = dir.path().join("Foo");
+    write_heights(&foo.join("Foo v01.cbz"), &[1200, 1200, 1200], 0);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 alone");
+    write_heights(&foo.join("Foo v01b.cbz"), &[1600, 1600], 10);
+    scan::scan_root(&conn, &root).expect("walks v01b");
+    let members = |conn: &Connection| -> Vec<String> {
+        conn.prepare("SELECT path FROM member ORDER BY path")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .expect("reads the members")
+    };
+    let v01 = foo.join("Foo v01.cbz").to_string_lossy().into_owned();
+    let v01b = foo.join("Foo v01b.cbz").to_string_lossy().into_owned();
+    let rules = crate::rules::read(&conn).expect("the rules").0;
+
+    let impact = crate::preview::preview(&conn, &rules).expect("previews");
+
+    assert_eq!(impact.works_orphaned, 1, "v01 leaves the members");
+    assert_eq!(heights(&conn), [], "no height kept");
+    assert_eq!(members(&conn), [v01], "no member moved");
+    derive::derive(&conn).expect("derives");
+    assert_eq!(members(&conn), [v01b], "the derive previewed");
+    assert_eq!(
+        heights(&conn),
+        [row("Foo/Foo v01.cbz", 1200), row("Foo/Foo v01b.cbz", 1600)]
+    );
+}
+
+/// Foo's v01 is deleted and Bar's overwritten with bytes no zip reader opens,
+/// both after the walk that saw their copies arrive, so the store still holds
+/// them as hashed. Neither gets a row; the report names Foo's as gone and
+/// Bar's as unmeasured; and the derive measures the copies beside them.
+#[test]
+fn a_copy_gone_or_unreadable_when_measured_is_left_unmeasured() {
+    let dir = crate::tests::tempdir("heights-gone");
+    let (foo, bar) = (dir.path().join("Foo"), dir.path().join("Bar"));
+    write_heights(&foo.join("Foo v01.cbz"), &[1600], 0);
+    write_heights(&bar.join("Bar v01.cbz"), &[1600], 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("hashes both v01s, each alone");
+    write_heights(&foo.join("Foo v01b.cbz"), &[1200], 20);
+    write_heights(&bar.join("Bar v01b.cbz"), &[1200], 30);
+    scan::scan_root(&conn, &root).expect("walks both v01bs");
+    std::fs::remove_file(foo.join("Foo v01.cbz")).expect("removes Foo v01");
+    std::fs::write(bar.join("Bar v01.cbz"), b"no longer a zip").expect("overwrites Bar v01");
+
+    let report = derive::derive(&conn).expect("a file gone or unreadable stops nothing");
+
+    assert_eq!(
+        heights(&conn),
+        [row("Bar/Bar v01b.cbz", 1200), row("Foo/Foo v01b.cbz", 1200)]
+    );
+    let named = |path: std::path::PathBuf| vec![path.to_string_lossy().into_owned()];
+    assert_eq!(
+        (report.unreadable.vanished, report.unreadable.unmeasured),
+        (
+            named(foo.join("Foo v01.cbz")),
+            named(bar.join("Bar v01.cbz"))
+        ),
+        "vanished, unmeasured"
+    );
+}
+
+/// A folder copy whose pages do not open when the derive measures it, each a
+/// link to nothing after the walk that hashed it, stays unmeasured: no
+/// `page_height` row, named as unmeasured, and a derive again while it stays
+/// so writes nothing. Once its pages open again the next derive measures it,
+/// 1600 by its median, and shows it by height over v01b (5 pages, 1200 high),
+/// which its 3 pages would lose to. Stored as measured with no height it would
+/// never be measured again, and v01b would show by its pages.
+#[cfg(unix)]
+#[test]
+fn a_copy_whose_pages_do_not_open_is_measured_once_they_do() {
+    let dir = crate::tests::tempdir("heights-unopened");
+    let aside = crate::tests::tempdir("heights-unopened-aside");
+    let foo = dir.path().join("Foo");
+    let folder = foo.join("Foo v01");
+    std::fs::create_dir_all(&folder).expect("mkdir the folder");
+    let pages = [("1.png", 1600u32), ("2.png", 1700), ("3.png", 1500)];
+    for (seed, (name, height)) in (0u32..).zip(pages) {
+        std::fs::write(
+            folder.join(name),
+            taiyaku_read::test_support::print_page(4, height, [0; 4], seed),
+        )
+        .expect("writes a page");
+    }
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("hashes the folder alone");
+    write_heights(&foo.join("Foo v01b.cbz"), &[1200; 5], 10);
+    scan::scan_root(&conn, &root).expect("walks v01b");
+    let (hidden, back) = (aside.path().join("hidden"), aside.path().join("pages"));
+    std::fs::create_dir(&hidden).expect("mkdir hidden");
+    for (name, _) in pages {
+        std::fs::rename(folder.join(name), hidden.join(name)).expect("moves a page aside");
+        std::os::unix::fs::symlink(back.join(name), folder.join(name))
+            .expect("links the page to nothing");
+    }
+    let is_folder = |path: &String| path.ends_with("Foo/Foo v01");
+    let shown = |conn: &Connection| -> Vec<(bool, Option<String>)> {
+        conn.prepare(
+            "SELECT m.path, e.shown_by FROM member m JOIN edition e ON e.id = m.edition_id
+              ORDER BY m.path",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((is_folder(&r.get(0)?), r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads the members")
+    };
+
+    let report = derive::derive(&conn).expect("a page that does not open stops nothing");
+
+    assert_eq!(
+        (
+            heights(&conn),
+            report
+                .unreadable
+                .unmeasured
+                .iter()
+                .map(is_folder)
+                .collect::<Vec<_>>(),
+        ),
+        (vec![row("Foo/Foo v01b.cbz", 1200)], vec![true]),
+        "(the heights, the files left unmeasured)"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    again.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes()),
+        (0, changes),
+        "a derive again while its pages stay shut writes nothing"
+    );
+
+    std::fs::rename(&hidden, &back).expect("the pages open again");
+    derive::derive(&conn).expect("measures the folder");
+
+    assert_eq!(
+        heights(&conn),
+        [row("Foo/Foo v01", 1600), row("Foo/Foo v01b.cbz", 1200)],
+        "the folder measured by its median"
+    );
+    assert_eq!(
+        shown(&conn),
+        [(true, Some("height".to_owned()))],
+        "the folder shown by its height"
+    );
+}
+
+/// A cbz at `path` of the one page `page`.
+fn write_page(path: &std::path::Path, page: &[u8]) {
+    use std::io::Write as _;
+    std::fs::create_dir_all(path.parent().expect("a directory above")).expect("mkdir");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates the cbz"));
+    zip.start_file("000.jpg", zip::write::SimpleFileOptions::default())
+        .expect("starts a page");
+    zip.write_all(page).expect("writes a page");
+    zip.finish().expect("finishes the cbz");
+}
+
+/// O679: a copy is measured by the height its pages are drawn at. v01's page
+/// is stored 160 wide and 120 high, and EXIF 6 turns it a quarter, so it is
+/// drawn 160 high; v01b's is upright and 150 high, more than 3% under it. So
+/// v01 is shown, by its height, where measured as stored, 120 high, it would
+/// lose to v01b.
+#[test]
+fn a_copy_turned_by_its_exif_is_measured_and_shown_by_its_drawn_height() {
+    use taiyaku_read::test_support::{jpeg_page, with_exif_orientation};
+    let dir = crate::tests::tempdir("heights-turned");
+    let foo = dir.path().join("Foo");
+    write_page(
+        &foo.join("Foo v01.cbz"),
+        &with_exif_orientation(&jpeg_page(160, 120), 6),
+    );
+    write_page(&foo.join("Foo v01b.cbz"), &jpeg_page(110, 150));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+
+    derive::derive(&conn).expect("derives");
+
+    let shown: Vec<(String, Option<String>)> = conn
+        .prepare(
+            "SELECT m.path, e.shown_by FROM member m JOIN edition e ON e.id = m.edition_id
+              ORDER BY m.path",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                let path: String = r.get(0)?;
+                Ok((path.rsplit('/').next().unwrap_or("").to_owned(), r.get(1)?))
+            })?
+            .collect()
+        })
+        .expect("reads the members");
+    assert_eq!(
+        (heights(&conn), shown),
+        (
+            vec![row("Foo/Foo v01.cbz", 160), row("Foo/Foo v01b.cbz", 150)],
+            vec![("Foo v01.cbz".to_owned(), Some("height".to_owned()))],
+        ),
+        "(the heights, the member shown and why)"
+    );
+}
+
+/// The chapters' copy is measured by c10, whose height is the one the pick
+/// reads for it: of most pages with c11, and first of the two, where c09 is
+/// first and c11 last. Neither c09 nor c11 is measured.
+#[test]
+fn a_copy_of_several_files_is_measured_by_its_largest() {
+    let dir = crate::tests::tempdir("heights-largest");
+    let foo = dir.path().join("Foo");
+    write_heights(&foo.join("Foo v03.cbz"), &[1600, 1600], 0);
+    write_heights(&foo.join("Foo v03 c09.cbz"), &[1200], 10);
+    write_heights(&foo.join("Foo v03 c10.cbz"), &[1400, 1400], 20);
+    write_heights(&foo.join("Foo v03 c11.cbz"), &[1300, 1300], 30);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        heights(&conn),
+        [
+            row("Foo/Foo v03 c10.cbz", 1400),
+            row("Foo/Foo v03.cbz", 1600)
+        ]
+    );
+}
+
+/// A cancel read once both copies are hashed stops the derive in hashing,
+/// before either is measured; the next derive measures them.
+#[test]
+fn a_derive_cancelled_before_measuring_measures_nothing() {
+    let dir = crate::tests::tempdir("heights-cancel");
+    let foo = dir.path().join("Foo");
+    write_heights(&foo.join("Foo v01.cbz"), &[1600], 0);
+    write_heights(&foo.join("Foo v01b.cbz"), &[1200], 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+    let watch = Recording::cancelling(|(step, done, of)| step == Step::Hashing && of == Some(done));
+
+    let outcome =
+        derive::derive_watched(&conn, derive::Documents::Reconcile, &[], &watch).expect("derives");
+
+    assert!(
+        matches!(outcome, Outcome::Cancelled(Step::Hashing)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT count(*) FROM scan_entry WHERE sha256 IS NOT NULL"
+        ),
+        2,
+        "the fixture: both copies hashed before the cancel"
+    );
+    assert_eq!(heights(&conn), [], "neither measured");
+    derive::derive(&conn).expect("derives");
+    assert_eq!(
+        heights(&conn),
+        [row("Foo/Foo v01.cbz", 1600), row("Foo/Foo v01b.cbz", 1200)]
+    );
+}
+
+// --- Spares in the store (copies spec §1, §6) ---------------------------------
+
+/// One `spare` row: its edition's key, ordinal, path, digest, directory,
+/// pages, how it was found and the pair that found it.
+type SpareRow = (
+    String,
+    i64,
+    String,
+    String,
+    Option<i64>,
+    i64,
+    String,
+    Option<i64>,
+);
+
+/// Every `spare` row of work `work_id`, by edition key, ordinal and path.
+fn spare_rows_of(conn: &Connection, work_id: i64) -> Vec<SpareRow> {
+    conn.prepare(
+        "SELECT e.key, s.ordinal, s.path, s.sha256, s.root_id, s.pages, s.how, s.pair_id
+           FROM spare s JOIN edition e ON e.id = s.edition_id
+          WHERE e.work_id = ?1
+          ORDER BY e.key, s.ordinal, s.path",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([work_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?
+        .collect()
+    })
+    .expect("reads the spares")
+}
+
+/// Each edition of work `work_id` with why it shows the copy it does, by key.
+fn shown_by_of(conn: &Connection, work_id: i64) -> Vec<(String, Option<String>)> {
+    conn.prepare("SELECT key, shown_by FROM edition WHERE work_id = ?1 ORDER BY key")
+        .and_then(|mut stmt| {
+            stmt.query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads the editions")
+}
+
+/// Every work's id, slug and hub, by id.
+fn work_ids(conn: &Connection) -> Vec<(i64, String, String)> {
+    conn.prepare("SELECT id, slug, hub FROM work ORDER BY id")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .expect("reads the works")
+}
+
+/// The one work in the store.
+fn the_work(conn: &Connection) -> i64 {
+    let works = work_ids(conn);
+    assert_eq!(works.len(), 1, "one work: {works:?}");
+    works[0].0
+}
+
+/// The digest the derive wrote onto `root_id`'s row at `rel_path`.
+fn hashed(conn: &Connection, root_id: i64, rel_path: &str) -> String {
+    digest_at(conn, root_id, rel_path).unwrap_or_else(|| panic!("{rel_path} is hashed"))
+}
+
+/// A spare row of edition `raw` at `rel_path` under `root`, found by name.
+fn named_spare(
+    conn: &Connection,
+    root: &scan::Root,
+    rel_path: &str,
+    ordinal: i64,
+    pages: i64,
+) -> SpareRow {
+    (
+        "raw".to_owned(),
+        ordinal,
+        root.path.join(rel_path).to_string_lossy().into_owned(),
+        hashed(conn, root.id, rel_path),
+        Some(root.id),
+        pages,
+        "name".to_owned(),
+        None,
+    )
+}
+
+/// Three copies of v01 under one key in A, of 3, 4 and 5 pages, and v01b's
+/// bytes under B too: the pages order them, and B's file is a copy of A's
+/// v01b, so one spare is held at two paths.
+fn three_copies() -> (crate::tests::TempDir, crate::tests::TempDir) {
+    let a = crate::tests::tempdir("spares-three-a");
+    let b = crate::tests::tempdir("spares-three-b");
+    let foo = a.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 3);
+    write_archive(&foo.join("Foo v01b.cbz"), 4);
+    write_archive(&foo.join("Foo v01c.cbz"), 5);
+    std::fs::create_dir_all(b.path().join("Foo")).expect("makes B's Foo");
+    std::fs::copy(
+        foo.join("Foo v01b.cbz"),
+        b.path().join("Foo").join("Foo v01b.cbz"),
+    )
+    .expect("copies v01b under B");
+    (a, b)
+}
+
+/// [`three_copies`], both directories in one library, walked: a library
+/// reaching B and not A would keep v01b apart (copies spec §5).
+fn three_copies_scanned(
+    conn: &Connection,
+    a: &std::path::Path,
+    b: &std::path::Path,
+) -> (scan::Root, scan::Root) {
+    (scanned_in_copies(conn, a), scanned_in_copies(conn, b))
+}
+
+/// `dir` added to the library Copies and walked.
+fn scanned_in_copies(conn: &Connection, dir: &std::path::Path) -> scan::Root {
+    let root =
+        scan::add_root_in(conn, dir, scan::InLibrary::Named("Copies")).expect("adds the directory");
+    scan::scan_root(conn, &root).expect("walks it");
+    root
+}
+
+/// v01c shows; v01b, then v01, are its spares: v01b once under each
+/// directory holding its bytes, both rows at its one place in the order.
+#[test]
+fn spares_are_written_per_path_with_their_order() {
+    let (a, b) = three_copies();
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (root_a, root_b) = three_copies_scanned(&conn, a.path(), b.path());
+
+    let report = derive::derive(&conn).expect("derives");
+
+    let work = the_work(&conn);
+    assert_eq!(
+        member_paths(&conn),
+        [a.path()
+            .join("Foo")
+            .join("Foo v01c.cbz")
+            .to_string_lossy()
+            .into_owned()],
+        "the copy of most pages shows"
+    );
+    let mut expected = vec![
+        named_spare(&conn, &root_a, "Foo/Foo v01b.cbz", 0, 4),
+        named_spare(&conn, &root_b, "Foo/Foo v01b.cbz", 0, 4),
+        named_spare(&conn, &root_a, "Foo/Foo v01.cbz", 1, 3),
+    ];
+    expected.sort();
+    assert_eq!(
+        hashed(&conn, root_a.id, "Foo/Foo v01b.cbz"),
+        hashed(&conn, root_b.id, "Foo/Foo v01b.cbz"),
+        "the fixture: B holds A's v01b"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        expected,
+        "a row per path, in pick order"
+    );
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), Some("pages".to_owned()))],
+        "shown for its pages"
+    );
+    assert_eq!(report.spares, 2, "two spare files: {report:?}");
+}
+
+/// A derive over the fixture above, once a spare row and then the reason
+/// are taken behind its back, writes each back; a third derive, with nothing
+/// changed, commits nothing and counts as a pass that writes.
+#[test]
+fn a_second_derive_writes_nothing() {
+    let (a, b) = three_copies();
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    three_copies_scanned(&conn, a.path(), b.path());
+    derive::derive(&conn).expect("first derive");
+    let work = the_work(&conn);
+    let derived = (spare_rows_of(&conn, work), shown_by_of(&conn, work));
+    assert_eq!(derived.0.len(), 3, "the fixture: three spare rows");
+
+    conn.execute("DELETE FROM spare WHERE ordinal = 1", [])
+        .expect("a spare the next derive writes back");
+    derive::derive(&conn).expect("a derive that writes the spare back");
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        derived.0,
+        "the spare is written back"
+    );
+    conn.execute("UPDATE edition SET shown_by = NULL", [])
+        .expect("a reason the next derive writes back");
+    let writing = derive::derive(&conn).expect("a derive that writes the reason back");
+    assert_eq!(
+        shown_by_of(&conn, work),
+        derived.1,
+        "the reason is written back"
+    );
+
+    let changes = conn.total_changes();
+    let counter = crate::structure::version(&conn).expect("reads");
+    let (commits, quiet) = commits_during(&mut conn, derive::derive);
+    let quiet = quiet.expect("a derive over nothing changed");
+
+    assert_eq!(quiet, writing, "counted as a pass that writes");
+    assert_eq!(commits, 0, "no write transaction committed");
+    assert_eq!(conn.total_changes(), changes, "no row changed");
+    assert_eq!(
+        crate::structure::version(&conn).expect("reads"),
+        counter,
+        "the structure counter stays"
+    );
+}
+
+/// v01 alone, then v01b of more pages beside it: the work keeps its id, slug
+/// and hub, shows v01b, and holds v01 as its spare.
+#[test]
+fn a_new_better_copy_changes_the_shown_copy_and_keeps_the_work() {
+    let dir = crate::tests::tempdir("spares-better-copy");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 alone");
+    let was = work_ids(&conn);
+    assert_eq!(
+        (was.len(), shown_by_of(&conn, was[0].0)),
+        (1, vec![("raw".to_owned(), None)]),
+        "the fixture: one work showing its one copy for no reason"
+    );
+    write_archive(&foo.join("Foo v01b.cbz"), 5);
+    scan::scan_root(&conn, &root).expect("walks v01b");
+
+    derive::derive(&conn).expect("derives v01b");
+
+    assert_eq!(work_ids(&conn), was, "one work, its id, slug and hub kept");
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01b.cbz").to_string_lossy().into_owned()],
+        "v01b shows"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, was[0].0),
+        [named_spare(&conn, &root, "Foo/Foo v01.cbz", 0, 3)],
+        "v01 is its spare"
+    );
+    assert_eq!(
+        shown_by_of(&conn, was[0].0),
+        [("raw".to_owned(), Some("pages".to_owned()))]
+    );
+}
+
+/// A book no volume numbers, titled by a rule, then a copy of more pages
+/// under the same title: no address finds a volume-less work, so only the
+/// path of the copy it showed, now a spare, finds it again (spec §6).
+#[test]
+fn a_volume_less_work_whose_shown_copy_changes_keeps_its_id() {
+    let dir = crate::tests::tempdir("spares-volume-less");
+    let book = dir.path().join("Homer").join("The Odyssey (Fagles)");
+    write_archive(&book.join("The Odyssey (Fagles).cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on)
+         VALUES (99, 'regex', '^Homer/(?<title>The Odyssey)\\b', 'path')",
+        [],
+    )
+    .expect("a rule titling every Odyssey alike");
+    derive::derive(&conn).expect("derives the book");
+    let was = work_ids(&conn);
+    assert_eq!(was.len(), 1, "the fixture: one work: {was:?}");
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM work WHERE volume IS NULL"),
+        1,
+        "the fixture: a work of no volume"
+    );
+    let named = || -> (String, String) {
+        conn.query_row("SELECT title, slug FROM work", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("the work's title and slug")
+    };
+    let was_named = named();
+    write_archive(&book.join("The Odyssey (Fagles) HQ.cbz"), 5);
+    scan::scan_root(&conn, &root).expect("walks the second copy");
+
+    derive::derive(&conn).expect("derives the second copy");
+
+    assert_eq!(work_ids(&conn), was, "one work, its id kept");
+    assert_eq!(
+        member_paths(&conn),
+        [book
+            .join("The Odyssey (Fagles) HQ.cbz")
+            .to_string_lossy()
+            .into_owned()],
+        "the copy of more pages shows"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, was[0].0),
+        [named_spare(
+            &conn,
+            &root,
+            "Homer/The Odyssey (Fagles)/The Odyssey (Fagles).cbz",
+            0,
+            3
+        )],
+        "the copy it showed is its spare"
+    );
+    assert_eq!(named(), was_named, "its title and slug kept");
+}
+
+/// O320: a walk saw the spare's bytes change, and its directory is paused
+/// before any derive reads them. The paused derive reads the spare by the
+/// reading its work holds, so the members and spares stay as they were.
+#[test]
+fn a_paused_directorys_spare_stays_a_spare() {
+    let dir = crate::tests::tempdir("spares-paused");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 3);
+    write_archive(&foo.join("Foo v01b.cbz"), 5);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    let before = (
+        members_by_ordinal(&conn, work),
+        spare_rows_of(&conn, work),
+        shown_by_of(&conn, work),
+    );
+    assert_eq!(
+        before.1,
+        [named_spare(&conn, &root, "Foo/Foo v01.cbz", 0, 3)],
+        "the fixture: v01 is v01b's spare"
+    );
+    write_archive(&foo.join("Foo v01.cbz"), 4);
+    scan::scan_root(&conn, &root).expect("walks the changed spare");
+    pause(&conn, &root);
+    assert_eq!(
+        held_of(&conn, root.id, "Foo/Foo v01.cbz"),
+        Some(before.1[0].3.clone()),
+        "the fixture: the walk holds the spare's old digest"
+    );
+
+    derive::derive(&conn).expect("derives with the directory paused");
+
+    assert_eq!(
+        (
+            members_by_ordinal(&conn, work),
+            spare_rows_of(&conn, work),
+            shown_by_of(&conn, work)
+        ),
+        before,
+        "the members, spares and reason as they were"
+    );
+}
+
+/// A byte copy beside its member is the member's spare, and a paused derive
+/// reads it at its own path: set aside as a second reading of the member's
+/// bytes, it would leave its edition until the Scan.
+#[test]
+fn a_paused_directorys_byte_spare_stays_a_spare() {
+    let dir = crate::tests::tempdir("spares-paused-bytes");
+    let (foo, spare) = ("Foo/Foo v01.cbz", "Spare/Foo v01.cbz");
+    write_archive(&dir.path().join(foo), 3);
+    std::fs::create_dir_all(dir.path().join("Spare")).expect("mkdir");
+    std::fs::copy(dir.path().join(foo), dir.path().join(spare)).expect("copies Foo");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    let before = (
+        members_by_ordinal(&conn, work),
+        spare_rows_of(&conn, work),
+        shown_by_of(&conn, work),
+    );
+    assert_eq!(
+        before
+            .1
+            .iter()
+            .map(|row| (row.2.as_str(), row.6.as_str()))
+            .collect::<Vec<_>>(),
+        [(dir.path().join(spare).to_string_lossy().as_ref(), "bytes")],
+        "the fixture: the copy is Foo v01's spare by its bytes"
+    );
+    pause(&conn, &root);
+
+    derive::derive(&conn).expect("derives with the directory paused");
+
+    assert_eq!(
+        (
+            members_by_ordinal(&conn, work),
+            spare_rows_of(&conn, work),
+            shown_by_of(&conn, work)
+        ),
+        before,
+        "the members, spares and reason as they were"
+    );
+}
+
+/// A spare is no member, and its directory, where no member is, holds no
+/// `member_root` row: nothing that reads members reaches it.
+#[test]
+fn a_spare_has_no_member_row_and_no_member_root() {
+    let (a, b) = three_copies();
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (root_a, root_b) = three_copies_scanned(&conn, a.path(), b.path());
+
+    derive::derive(&conn).expect("derives");
+
+    let work = the_work(&conn);
+    let spare_digests: BTreeSet<String> = spare_rows_of(&conn, work)
+        .into_iter()
+        .map(|row| row.3)
+        .collect();
+    assert_eq!(spare_digests.len(), 2, "the fixture: two spare files");
+    for digest in &spare_digests {
+        assert_eq!(
+            scalar(
+                &conn,
+                &format!("SELECT count(*) FROM member WHERE sha256 = '{digest}'")
+            ),
+            0,
+            "{digest} is no member"
+        );
+    }
+    let shown = hashed(&conn, root_a.id, "Foo/Foo v01c.cbz");
+    let roots: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT m.sha256, mr.root_id FROM member_root mr JOIN member m ON m.id = mr.member_id
+              ORDER BY mr.root_id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads the member roots");
+    assert_eq!(
+        roots,
+        [(shown, root_a.id)],
+        "only the shown copy's directory"
+    );
+    assert!(
+        roots.iter().all(|(_, root)| *root != root_b.id),
+        "B, holding only a spare, has no row"
+    );
+}
+
+/// A preview of the rules as they stand, once a copy of more pages arrives,
+/// shows v01 leaving the members and keeps no spare and no reason; the
+/// derive it previewed writes both.
+#[test]
+fn a_preview_shows_spares_and_keeps_none() {
+    let dir = crate::tests::tempdir("spares-preview");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 alone");
+    let work = the_work(&conn);
+    write_archive(&foo.join("Foo v01b.cbz"), 5);
+    scan::scan_root(&conn, &root).expect("walks v01b");
+    let rules = crate::rules::read(&conn).expect("the rules").0;
+
+    let impact = crate::preview::preview(&conn, &rules).expect("previews");
+
+    assert_eq!(
+        impact.works_orphaned, 1,
+        "v01 leaves the members: {impact:?}"
+    );
+    assert_eq!(
+        (spare_rows_of(&conn, work), shown_by_of(&conn, work)),
+        (vec![], vec![("raw".to_owned(), None)]),
+        "no spare and no reason kept"
+    );
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01.cbz").to_string_lossy().into_owned()],
+        "no member moved"
+    );
+    derive::derive(&conn).expect("derives");
+    assert_eq!(
+        (spare_rows_of(&conn, work), shown_by_of(&conn, work)),
+        (
+            vec![named_spare(&conn, &root, "Foo/Foo v01.cbz", 0, 3)],
+            vec![("raw".to_owned(), Some("pages".to_owned()))]
+        ),
+        "the derive previewed"
+    );
+}
+
+/// A held at v01 alone was paused, so its edition stores no reason; B then
+/// brings v01b of more pages. The set keeps A's copy shown, for the reason
+/// the edition stores, which is none: the paused derive writes NULL rather
+/// than the step that would have decided.
+#[test]
+fn a_kept_shown_copy_with_no_stored_reason_keeps_none() {
+    let a = crate::tests::tempdir("spares-kept-reason-a");
+    let b = crate::tests::tempdir("spares-kept-reason-b");
+    write_archive(&a.path().join("Foo").join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root_a = scanned_in_copies(&conn, a.path());
+    derive::derive(&conn).expect("derives A's v01");
+    let work = the_work(&conn);
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), None)],
+        "the fixture: one copy, shown for no reason"
+    );
+    pause(&conn, &root_a);
+    write_archive(&b.path().join("Foo").join("Foo v01b.cbz"), 5);
+    let root_b = scanned_in_copies(&conn, b.path());
+
+    derive::derive(&conn).expect("derives with A paused");
+
+    assert_eq!(
+        member_paths(&conn),
+        [a.path()
+            .join("Foo")
+            .join("Foo v01.cbz")
+            .to_string_lossy()
+            .into_owned()],
+        "A's copy still shows"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root_b, "Foo/Foo v01b.cbz", 0, 5)],
+        "B's copy is its spare"
+    );
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), None)],
+        "and the reason stays none"
+    );
+}
+
+/// A pressed Scan writes a spare from its current reading, so it drops the
+/// reading that one replaces, as it drops a member's: a later freeze would
+/// otherwise read the spare by bytes its work no longer holds.
+#[test]
+fn a_pressed_scan_drops_a_spares_held_reading() {
+    let dir = crate::tests::tempdir("spares-pressed-drops");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 3);
+    write_archive(&foo.join("Foo v01b.cbz"), 5);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    let old = hashed(&conn, root.id, "Foo/Foo v01.cbz");
+    write_archive(&foo.join("Foo v01.cbz"), 4);
+    scan::scan_root(&conn, &root).expect("walks the changed spare");
+    pause(&conn, &root);
+    assert_eq!(
+        held_of(&conn, root.id, "Foo/Foo v01.cbz"),
+        Some(old.clone()),
+        "the fixture: the walk holds the spare's old digest"
+    );
+
+    derive::derive_watched(
+        &conn,
+        derive::Documents::Reconcile,
+        &[root.id],
+        &Recording::default(),
+    )
+    .expect("derives");
+
+    let now = hashed(&conn, root.id, "Foo/Foo v01.cbz");
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root, "Foo/Foo v01.cbz", 0, 4)],
+        "the spare is written from its new bytes"
+    );
+    assert_ne!(now, old, "the fixture: new bytes");
+    assert_eq!(
+        scan::tests::held_reading(&conn, root.id, "Foo/Foo v01.cbz"),
+        (None, None, None, None),
+        "its held reading is dropped"
+    );
+}
+
+// --- Retiring editions whose files became spares (copies spec §1, §6) --------
+
+/// Each page flag on work `work_id`, as its edition's key, its kind and its
+/// page.
+fn page_flags_of(conn: &Connection, work_id: i64) -> Vec<(String, String, i64)> {
+    conn.prepare(
+        "SELECT e.key, f.kind, f.page FROM page_flag f JOIN edition e ON e.id = f.edition_id
+          WHERE e.work_id = ?1
+          ORDER BY e.key, f.kind, f.page",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    })
+    .expect("reads the page flags")
+}
+
+/// How many rows of `table` work `work_id` holds under edition key `key`.
+fn rows_under(conn: &Connection, table: &str, work_id: i64, key: &str) -> i64 {
+    conn.query_row(
+        &format!("SELECT count(*) FROM {table} WHERE work_id = ?1 AND edition = ?2"),
+        rusqlite::params![work_id, key],
+        |r| r.get(0),
+    )
+    .expect(table)
+}
+
+/// `Foo v01` (5 pages) and `Foo v01b` (3), v01b keyed `raw-2` by a rule and
+/// derived, so the work holds `raw` and `raw-2`, one copy each.
+fn keyed_apart(label: &str) -> (crate::tests::TempDir, Library, scan::Root) {
+    let dir = crate::tests::tempdir(label);
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let root = {
+        let conn = library.conn();
+        let root = scanned_root(&conn, dir.path(), None);
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+             VALUES (99, 'regex', 'v01b', 'path', 'raw-2')",
+            [],
+        )
+        .expect("a rule keying v01b apart");
+        derive::derive(&conn).expect("derives raw and raw-2");
+        root
+    };
+    (dir, library, root)
+}
+
+/// Review Focus 1: with the rule gone, v01b is v01's copy under `raw`, of
+/// fewer pages, so its spare, and `raw-2`, holding nothing else, would serve
+/// it. It is retired: no edition holds the spare, no spare row is left on
+/// `raw-2` (one an earlier derive wrote is planted there), and its reader's
+/// position and note, and the alignment naming it, wait on the work under its
+/// key. A retired edition no longer stands, so it is not one kept. What a
+/// person set on it goes with it, counted: a spread flag, a credit flag, a
+/// person's credit and a hand-set label, four rows.
+#[test]
+fn an_edition_left_standing_on_a_spare_is_retired() {
+    let (_dir, library, root) = keyed_apart("retire-spare");
+    let conn = library.conn();
+    let work = the_work(&conn);
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), None), ("raw-2".to_owned(), None)],
+        "the fixture: raw and raw-2, one copy each"
+    );
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw-2', 2, '2026-11-22 00:00:00')",
+        [work],
+    )
+    .expect("a position on raw-2");
+    conn.execute(
+        "INSERT INTO note (user_id, id, work_id, edition, slot, body, created, updated)
+         VALUES (1, 'n', ?1, 'raw-2', 1, 'kept', 'now', 'now')",
+        [work],
+    )
+    .expect("a note on raw-2");
+    conn.execute(
+        "INSERT INTO alignment (work_id, from_key, to_key, by) VALUES (?1, 'raw', 'raw-2', 'solver')",
+        [work],
+    )
+    .expect("an alignment naming raw-2");
+    conn.execute(
+        "INSERT INTO spare (edition_id, sha256, root_id, path, pages, how, ordinal)
+         SELECT id, 'feed', NULL, '/elsewhere/Foo v01c.cbz', 2, 'name', 0
+           FROM edition WHERE key = 'raw-2'",
+        [],
+    )
+    .expect("a spare row an earlier derive wrote on raw-2");
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', 0 FROM edition WHERE key = 'raw-2';
+         INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'credit', 1 FROM edition WHERE key = 'raw-2';
+         INSERT INTO person (id, name) VALUES (1, 'a scanlator');
+         INSERT INTO credit (person_id, role, edition_id)
+         SELECT 1, 'group', id FROM edition WHERE key = 'raw-2';
+         UPDATE edition SET label = 'Second scan', label_hand = 'Second scan'
+          WHERE key = 'raw-2';",
+    )
+    .expect("what a person set on raw-2");
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("the rule goes");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), Some("pages".to_owned()))],
+        "raw-2 is gone"
+    );
+    assert_eq!(report.discarded_rows, 4, "counted as it goes: {report:?}");
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root, "Foo/Foo v01b.cbz", 0, 3)],
+        "v01b is raw's spare, and no spare row is left on raw-2"
+    );
+    assert_eq!(
+        member_paths(&conn),
+        [root
+            .path
+            .join("Foo")
+            .join("Foo v01.cbz")
+            .to_string_lossy()
+            .into_owned()],
+        "no edition holds the spare"
+    );
+    assert_eq!(
+        (
+            rows_under(&conn, "progress", work, "raw-2"),
+            rows_under(&conn, "note", work, "raw-2")
+        ),
+        (1, 1),
+        "the position and the note wait under raw-2"
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            &format!("SELECT count(*) FROM alignment WHERE work_id = {work} AND to_key = 'raw-2'")
+        ),
+        1,
+        "the alignment naming raw-2 is kept"
+    );
+    assert_eq!(
+        (report.retired_editions, report.kept_editions),
+        (1, 0),
+        "{report:?}"
+    );
+}
+
+/// `raw-2` holds v01's two chapter files, keyed apart by a rule. With the rule
+/// gone and c002's bytes now no archive, c001 is a spare of `raw`, which shows
+/// v01 for its pages, and c002 is a file the scan holds and this derive places
+/// nowhere, one it cannot account for: the edition stands, counted kept and as
+/// one left standing on a spare, on this derive and the next alike.
+#[test]
+fn an_edition_holding_any_file_that_is_no_spare_stands() {
+    let dir = crate::tests::tempdir("retire-not-every-file");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 6);
+    write_archive(&foo.join("Foo v01 c001.cbz"), 2);
+    write_archive(&foo.join("Foo v01 c002.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'regex', ' c00', 'path', 'raw-2')",
+        [],
+    )
+    .expect("a rule keying the chapters apart");
+    derive::derive(&conn).expect("derives raw and raw-2");
+    let work = the_work(&conn);
+    assert_eq!(
+        members_by_ordinal(&conn, work).len(),
+        3,
+        "the fixture: v01 under raw, both chapters under raw-2"
+    );
+    std::fs::write(foo.join("Foo v01 c002.cbz"), b"no archive at all")
+        .expect("c002's bytes are no archive now");
+    scan::scan_root(&conn, &root).expect("walks the changed c002");
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("the rule goes");
+
+    let first = derive::derive(&conn).expect("derives");
+    let again = derive::derive(&conn).expect("derives again");
+
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root, "Foo/Foo v01 c001.cbz", 0, 2)],
+        "the fixture: c001 is raw's spare"
+    );
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [
+            ("raw".to_owned(), Some("pages".to_owned())),
+            ("raw-2".to_owned(), None)
+        ],
+        "raw-2 stands"
+    );
+    for derived in [&first, &again] {
+        assert_eq!(
+            (
+                derived.retired_editions,
+                derived.unretired_editions,
+                derived.kept_editions
+            ),
+            (0, 1, 1),
+            "{derived:?}"
+        );
+    }
+}
+
+/// Ruling (a): `raw-2` holds v01's two chapter files, keyed apart by a rule;
+/// with the rule gone and c002 gone from the directory, c001 is a spare of
+/// `raw` and c002 is gone, so nothing but a spare's pages is left to serve.
+#[test]
+fn an_edition_holding_a_spare_and_a_file_gone_is_retired() {
+    let dir = crate::tests::tempdir("retire-spare-and-gone");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 6);
+    write_archive(&foo.join("Foo v01 c001.cbz"), 2);
+    write_archive(&foo.join("Foo v01 c002.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'regex', ' c00', 'path', 'raw-2')",
+        [],
+    )
+    .expect("a rule keying the chapters apart");
+    derive::derive(&conn).expect("derives raw and raw-2");
+    let work = the_work(&conn);
+    std::fs::remove_file(foo.join("Foo v01 c002.cbz")).expect("c002 goes");
+    scan::scan_root(&conn, &root).expect("walks without c002");
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("the rule goes");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root, "Foo/Foo v01 c001.cbz", 0, 2)],
+        "the fixture: c001 is raw's spare"
+    );
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), Some("pages".to_owned()))],
+        "raw-2 is gone"
+    );
+    assert_eq!(
+        (
+            report.retired_editions,
+            report.unretired_editions,
+            report.kept_editions
+        ),
+        (1, 0, 0),
+        "{report:?}"
+    );
+}
+
+/// Ruling (a): a leftover `raw-2`, set by SQL to hold v01b and then v01 as a
+/// renumbered key can leave it. With the rule gone, v01 is `raw`'s member and
+/// v01b its spare, so `raw-2` would serve v01b's pages and is retired.
+#[test]
+fn a_leftover_holding_a_member_and_a_spare_is_retired() {
+    let (_dir, library, root) = keyed_apart("retire-member-and-spare");
+    let conn = library.conn();
+    let work = the_work(&conn);
+    conn.execute(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT (SELECT id FROM edition WHERE key = 'raw-2'), 1, path, sha256, pages, root_id
+           FROM member WHERE edition_id = (SELECT id FROM edition WHERE key = 'raw')",
+        [],
+    )
+    .expect("v01 as raw-2's second member");
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("the rule goes");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root, "Foo/Foo v01b.cbz", 0, 3)],
+        "the fixture: v01b is raw's spare"
+    );
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), Some("pages".to_owned()))],
+        "raw-2 is gone"
+    );
+    assert_eq!(
+        (report.retired_editions, report.unretired_editions),
+        (1, 0),
+        "{report:?}"
+    );
+}
+
+/// Review Focus 5: a rule files Bar's v01 into Foo, which holds v01 under the
+/// same key and more pages, so Bar's file is Foo's spare, found by name. That
+/// is fold evidence, so Bar's work folds into Foo's: the reader's position
+/// moves onto Foo's `raw`, which keeps why it shows its copy, and no edition
+/// holds the spare.
+#[test]
+fn a_rule_that_files_a_volume_onto_its_copy_folds_the_old_work() {
+    let dir = crate::tests::tempdir("retire-filed-onto-copy");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 5);
+    write_archive(&dir.path().join("Bar").join("Bar v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives two works");
+    let work_of = |title: &str| -> i64 {
+        conn.query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path LIKE ?1",
+            [format!("%/{title} v01.cbz")],
+            |r| r.get(0),
+        )
+        .expect(title)
+    };
+    let (foo, bar) = (work_of("Foo"), work_of("Bar"));
+    assert_ne!(foo, bar, "the fixture: two works");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw', 1, '2026-11-22 00:00:00')",
+        [bar],
+    )
+    .expect("a position on Bar");
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (99, 'prefix', 'Bar/', 'path', 'Foo')",
+        [],
+    )
+    .expect("a rule filing Bar's volume into Foo");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        work_ids(&conn).into_iter().map(|w| w.0).collect::<Vec<_>>(),
+        [foo],
+        "Bar's work folded away: {report:?}"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, foo),
+        [named_spare(&conn, &root, "Bar/Bar v01.cbz", 0, 3)],
+        "the fixture: Bar's file is Foo's spare, by name"
+    );
+    assert_eq!(
+        shown_by_of(&conn, foo),
+        [("raw".to_owned(), Some("pages".to_owned()))],
+        "Foo's raw keeps why it shows its copy"
+    );
+    assert_eq!(
+        member_paths(&conn),
+        [root
+            .path
+            .join("Foo")
+            .join("Foo v01.cbz")
+            .to_string_lossy()
+            .into_owned()],
+        "no edition holds the spare"
+    );
+    assert_eq!(
+        rows_under(&conn, "progress", foo, "raw"),
+        1,
+        "the position is on Foo's raw"
+    );
+    assert_eq!(
+        (report.emptied_works, report.retired_editions),
+        (1, 0),
+        "{report:?}"
+    );
+}
+
+/// An edition the scan stopped naming keeps nothing an earlier derive filed
+/// as its spares: `en`, holding Foo's v01 with Bar's v01 its spare, stands
+/// once its rules go, and when a rule files Bar's v01 onto Foo again, Bar's
+/// work folds onto `raw`, the edition this derive filed the spare in, not
+/// onto `en`, whose key sorts first and whose old row would cover it.
+#[test]
+fn a_fold_follows_the_spares_this_derive_wrote_not_a_kept_editions() {
+    let dir = crate::tests::tempdir("spares-kept-edition-fold");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 5);
+    write_archive(&dir.path().join("Bar").join("Bar v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    let bar_into_foo = || {
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+             VALUES (98, 'prefix', 'Bar/', 'path', 'Foo')",
+            [],
+        )
+        .expect("a rule filing Bar's volume into Foo");
+    };
+    bar_into_foo();
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'prefix', '', 'path', 'en')",
+        [],
+    )
+    .expect("a rule keying every file en");
+    derive::derive(&conn).expect("derives en with Bar's v01 its spare");
+    let foo = the_work(&conn);
+    assert_eq!(
+        spare_rows_of(&conn, foo)
+            .into_iter()
+            .map(|row| (row.0, row.2))
+            .collect::<Vec<_>>(),
+        [(
+            "en".to_owned(),
+            root.path
+                .join("Bar/Bar v01.cbz")
+                .to_string_lossy()
+                .into_owned()
+        )],
+        "the fixture: en holds Bar's v01 as a spare"
+    );
+    conn.execute("DELETE FROM rule WHERE ordinal IN (98, 99)", [])
+        .expect("drops both rules");
+    derive::derive(&conn).expect("derives raw beside en, and Bar's own work");
+    assert_eq!(
+        shown_by_of(&conn, foo)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
+        ["en", "raw"],
+        "the fixture: en stands beside raw"
+    );
+    assert_eq!(spare_rows_of(&conn, foo), [], "en keeps no spare");
+    assert_eq!(
+        shown_by_of(&conn, foo),
+        [("en".to_owned(), None), ("raw".to_owned(), None)],
+        "nor why it showed its copy over them"
+    );
+    let bar: i64 = conn
+        .query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path LIKE '%/Bar v01.cbz'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("Bar's work");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw', 1, '2026-11-23 00:00:00')",
+        [bar],
+    )
+    .expect("a position on Bar");
+    bar_into_foo();
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        work_ids(&conn).into_iter().map(|w| w.0).collect::<Vec<_>>(),
+        [foo],
+        "Bar's work folded away: {report:?}"
+    );
+    assert_eq!(
+        (
+            rows_under(&conn, "progress", foo, "raw"),
+            rows_under(&conn, "progress", foo, "en"),
+        ),
+        (1, 0),
+        "the position is on raw"
+    );
+}
+
+/// The key-shape ruling: a rule keys Foo's v01 `raw-2`; once the rule goes,
+/// v01 shows under `raw` on the same work, and `raw-2`, holding it too, is
+/// retired and counted, though a rule made it.
+#[test]
+fn a_rule_made_key_n_whose_file_shows_under_its_key_again_is_retired() {
+    let dir = crate::tests::tempdir("retire-rule-made-key-n");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'regex', 'v01', 'path', 'raw-2')",
+        [],
+    )
+    .expect("a rule keying v01 raw-2");
+    derive::derive(&conn).expect("derives raw-2");
+    let work = the_work(&conn);
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw-2".to_owned(), None)],
+        "the fixture: v01 under raw-2"
+    );
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("drops the rule");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (the_work(&conn), shown_by_of(&conn, work)),
+        (work, vec![("raw".to_owned(), None)]),
+        "raw-2 is gone: {report:?}"
+    );
+    assert_eq!(report.retired_editions, 1, "{report:?}");
+}
+
+/// Each edition of work `work_id` by key, with its members' file names in
+/// member order.
+fn files_by_key(conn: &Connection, work_id: i64) -> Vec<(String, String)> {
+    conn.prepare(
+        "SELECT e.key, m.path FROM edition e JOIN member m ON m.edition_id = e.id
+          WHERE e.work_id = ?1 ORDER BY e.key, m.ordinal",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([work_id], |r| {
+            let path: String = r.get(1)?;
+            Ok((r.get(0)?, path.rsplit('/').next().unwrap_or("").to_owned()))
+        })?
+        .collect()
+    })
+    .expect("reads the editions")
+}
+
+/// Foo's v01 under `raw-2`, by rule 99, which the test then changes.
+fn keyed_by_a_rule(label: &str) -> (crate::tests::TempDir, Library, scan::Root, i64) {
+    let dir = crate::tests::tempdir(label);
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let (root, work) = {
+        let conn = library.conn();
+        let root = scanned_root(&conn, dir.path(), None);
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+             VALUES (99, 'regex', 'v01', 'path', 'raw-2')",
+            [],
+        )
+        .expect("a rule keying v01 raw-2");
+        derive::derive(&conn).expect("derives raw-2");
+        let work = the_work(&conn);
+        assert_eq!(
+            files_by_key(&conn, work),
+            [("raw-2".to_owned(), "Foo v01.cbz".to_owned())],
+            "the fixture: v01 under raw-2"
+        );
+        (root, work)
+    };
+    (dir, library, root, work)
+}
+
+/// A rule-made `raw-2` whose file the rule now keys `raw-3` on the same
+/// work is a renumbered key of `raw`'s set: it is retired, so the file
+/// shows once.
+#[test]
+fn a_rule_made_key_n_whose_file_shows_under_another_key_of_its_set_is_retired() {
+    let (_dir, library, _root, work) = keyed_by_a_rule("retire-rule-made-key-m");
+    let conn = library.conn();
+    conn.execute(
+        "UPDATE rule SET set_edition_key = 'raw-3' WHERE ordinal = 99",
+        [],
+    )
+    .expect("keys v01 raw-3");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (the_work(&conn), files_by_key(&conn, work)),
+        (work, vec![("raw-3".to_owned(), "Foo v01.cbz".to_owned())]),
+        "raw-2 is gone: {report:?}"
+    );
+    assert_eq!(report.retired_editions, 1, "{report:?}");
+}
+
+/// A rule-made `raw-2` whose file the rule now keys `en` stands, kept as an
+/// edition no derive names is: `en` is no key of `raw`'s set, so the file
+/// was not renumbered within it.
+#[test]
+fn a_rule_made_key_n_whose_file_shows_under_a_key_of_no_set_stands() {
+    let (_dir, library, _root, work) = keyed_by_a_rule("retire-rule-made-key-en");
+    let conn = library.conn();
+    conn.execute(
+        "UPDATE rule SET set_edition_key = 'en' WHERE ordinal = 99",
+        [],
+    )
+    .expect("keys v01 en");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (the_work(&conn), files_by_key(&conn, work)),
+        (
+            work,
+            vec![
+                ("en".to_owned(), "Foo v01.cbz".to_owned()),
+                ("raw-2".to_owned(), "Foo v01.cbz".to_owned()),
+            ]
+        ),
+        "raw-2 stands beside en: {report:?}"
+    );
+    assert_eq!(
+        (report.retired_editions, report.kept_editions),
+        (0, 1),
+        "{report:?}"
+    );
+}
+
+/// A rule-made `raw-2` whose file shows under `raw` again with new bytes is
+/// retired: its path, written as a member, accounts for it, though the digest
+/// it stored is written nowhere.
+#[test]
+fn a_rule_made_key_n_whose_file_shows_changed_under_its_key_again_is_retired() {
+    let (dir, library, root, work) = keyed_by_a_rule("retire-rule-made-key-changed");
+    let conn = library.conn();
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 4);
+    scan::scan_root(&conn, &root).expect("rescans v01's new bytes");
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("drops the rule");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (the_work(&conn), files_by_key(&conn, work)),
+        (work, vec![("raw".to_owned(), "Foo v01.cbz".to_owned())]),
+        "raw-2 is gone: {report:?}"
+    );
+    assert_eq!(
+        (report.retired_editions, report.unretired_editions),
+        (1, 0),
+        "{report:?}"
+    );
+}
+
+/// A library holding no copies, its one work written, gives retire nothing to
+/// look for, so it reads no member row; a stored key shaped as a copy's own, a
+/// spare this derive filed, a file a content move brought, or a work no group
+/// wrote holding an edition, sends it looking.
+#[test]
+fn retire_looks_only_where_a_copy_can_be() {
+    let dir = crate::tests::tempdir("retire-looks");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let written: BTreeMap<i64, String> = [(the_work(&conn), "raw".to_owned())].into();
+    let asks = |wrote: &super::Wrote, hubs: &BTreeMap<i64, String>| {
+        super::may_retire(&conn, wrote, hubs).expect("asks")
+    };
+
+    let none = asks(&super::Wrote::default(), &written);
+    let mut spared = super::Wrote::default();
+    spared.spare_paths.insert("/a/spare".to_owned(), 1);
+    let with_a_spare = asks(&spared, &written);
+    let mut moved = super::Wrote::default();
+    moved.moved.insert("/a/moved".to_owned(), "raw".to_owned());
+    let with_a_move = asks(&moved, &written);
+    let with_a_work_unwritten = asks(&super::Wrote::default(), &BTreeMap::new());
+    conn.execute("UPDATE edition SET key = 'raw-2'", [])
+        .expect("keys the edition as a copy's own");
+    let with_a_copy_key = asks(&super::Wrote::default(), &written);
+
+    assert_eq!(
+        (
+            none,
+            with_a_spare,
+            with_a_move,
+            with_a_work_unwritten,
+            with_a_copy_key
+        ),
+        (false, true, true, true, true),
+        "no copy, a spare written, a content move, a work no group wrote, a copy's key stored"
+    );
+}
+
+/// Each key [`super::copy_set_of`] reads as a copy's own is one
+/// `may_retire` looks for, so retire is never skipped where it would act: a
+/// copy's key is `<key>-N` with N in ASCII digits from 2.
+#[test]
+fn a_key_is_a_copys_own_only_where_may_retire_looks() {
+    let dir = crate::tests::tempdir("retire-copy-keys");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let written: BTreeMap<i64, String> = [(the_work(&conn), "raw".to_owned())].into();
+
+    let read: Vec<(&str, Option<&str>, bool)> =
+        ["raw-2", "raw-02", "en-raw-3", "raw-1", "raw-+2", "raw-2b"]
+            .into_iter()
+            .map(|key| {
+                conn.execute("UPDATE edition SET key = ?1", [key])
+                    .expect("keys the edition");
+                let looks =
+                    super::may_retire(&conn, &super::Wrote::default(), &written).expect("asks");
+                (key, super::copy_set_of(key), looks)
+            })
+            .collect();
+
+    assert_eq!(
+        read,
+        [
+            ("raw-2", Some("raw"), true),
+            ("raw-02", Some("raw"), true),
+            ("en-raw-3", Some("en-raw"), true),
+            ("raw-1", None, true),
+            ("raw-+2", None, false),
+            ("raw-2b", None, true),
+        ],
+        "each key: the set it is a copy of, and whether retire looks"
+    );
+}
+
+/// A work this derive did not write, its files all gone and marked missing,
+/// keeps no spare row: its spare's file is gone from the scan. A fold that
+/// takes such a work in this derive reads its spares first (copies spec §6).
+#[test]
+fn a_work_this_derive_did_not_write_keeps_no_spare_whose_file_is_gone() {
+    let dir = crate::tests::tempdir("spares-unwritten-work");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 with v01b its spare");
+    let work = the_work(&conn);
+    let spares = spare_rows_of(&conn, work);
+    assert_eq!(spares.len(), 1, "the fixture: v01b is v01's spare");
+    for file in ["Foo v01.cbz", "Foo v01b.cbz"] {
+        std::fs::remove_file(foo.join(file)).expect("deletes a copy");
+    }
+    scan::scan_root(&conn, &root).expect("walks again");
+
+    let report = derive::derive(&conn).expect("derives with Foo gone");
+
+    assert_eq!(report.marked_missing, 1, "the fixture: {report:?}");
+    assert_eq!(spare_rows_of(&conn, work), [], "no spare row stands");
+}
+
+/// A fold reads the spares of the work it takes before the derive clears
+/// them: Bar's `raw` shows v01 (8 pages) with v01b (6) its spare, and a place
+/// there is anchored on v01b's page 5 and stored at slot 2, which names v01's
+/// page 1. A rule files Bar into Foo, whose `raw` shows Foo's v01 (10) with
+/// both of Bar's copies its spares, so Bar's work folds onto it. The carried
+/// place is stored at page 5's slot, 5; planned without Bar's spares, from
+/// its stored slot, it would keep the 2 its page disagrees with.
+#[test]
+fn a_fold_places_a_place_on_a_spare_it_clears_by_the_page_it_opens() {
+    let dir = crate::tests::tempdir("spares-cleared-after-the-folds");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 10);
+    write_archive(&dir.path().join("Bar").join("Bar v01.cbz"), 8);
+    write_archive(&dir.path().join("Bar").join("Bar v01b.cbz"), 6);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives Foo's work and Bar's");
+    let work_of = |title: &str| -> i64 {
+        conn.query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path LIKE ?1",
+            [format!("%/{title} v01.cbz")],
+            |r| r.get(0),
+        )
+        .expect(title)
+    };
+    let (foo, bar) = (work_of("Foo"), work_of("Bar"));
+    let v01b = hashed(&conn, root.id, "Bar/Bar v01b.cbz");
+    assert_eq!(
+        spare_rows_of(&conn, bar),
+        [named_spare(&conn, &root, "Bar/Bar v01b.cbz", 0, 6)],
+        "the fixture: v01b is Bar's spare"
+    );
+    crate::state::put_progress(
+        &conn,
+        bar,
+        1,
+        &crate::Progress {
+            edition: "raw".into(),
+            slot: 5,
+        },
+    )
+    .expect("a place at v01's page 5");
+    conn.execute(
+        "UPDATE progress SET at_sha256 = ?1, slot = 2 WHERE work_id = ?2",
+        rusqlite::params![v01b, bar],
+    )
+    .expect("anchors the place on v01b's page 5 at slot 2");
+    let on_v01b_page_5 = (Some(v01b.clone()), Some(0), Some(5), None);
+    let answered = |work: i64| -> Vec<(String, u32)> {
+        crate::state::progress(&conn, work, 1)
+            .expect("reads the place")
+            .into_iter()
+            .map(|position| (position.edition, position.slot))
+            .collect()
+    };
+    assert_eq!(
+        (anchor_columns(&conn, "progress", bar), answered(bar)),
+        (on_v01b_page_5.clone(), vec![("raw".to_owned(), 5)]),
+        "the fixture: the place stands on v01b's page 5 and answers its slot, 5"
+    );
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (99, 'prefix', 'Bar/', 'path', 'Foo')",
+        [],
+    )
+    .expect("a rule filing Bar's volume into Foo");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        work_ids(&conn).into_iter().map(|w| w.0).collect::<Vec<_>>(),
+        [foo],
+        "Bar's work folded away: {report:?}"
+    );
+    assert_eq!(
+        (
+            member_paths(&conn),
+            spare_rows_of(&conn, foo)
+                .into_iter()
+                .map(|row| row.3)
+                .collect::<Vec<_>>()
+        ),
+        (
+            vec![
+                root.path
+                    .join("Foo/Foo v01.cbz")
+                    .to_string_lossy()
+                    .into_owned()
+            ],
+            vec![hashed(&conn, root.id, "Bar/Bar v01.cbz"), v01b.clone()]
+        ),
+        "the fixture: Foo's raw shows its v01 with both of Bar's copies its spares"
+    );
+    let stored: i64 = conn
+        .query_row(
+            "SELECT slot FROM progress WHERE user_id = 1 AND work_id = ?1 AND edition = 'raw'",
+            [foo],
+            |r| r.get(0),
+        )
+        .expect("the carried place");
+    let (edition, reading) = crate::project::layout(&conn, foo, "raw")
+        .expect("reads raw")
+        .expect("raw stands");
+    assert_eq!(
+        (stored, edition.member_page(5, reading)),
+        (
+            5,
+            Some(taiyaku_core::MemberPage {
+                sha256: hashed(&conn, root.id, "Foo/Foo v01.cbz"),
+                nth: 0,
+                page: 5,
+                half: None,
+            })
+        ),
+        "the carried place is stored at slot 5, page 5's"
+    );
+    assert_eq!(
+        (anchor_columns(&conn, "progress", foo), answered(foo)),
+        (on_v01b_page_5, vec![("raw".to_owned(), 5)]),
+        "its anchor still names v01b's page 5, and it answers slot 5"
+    );
+}
+
+/// A paused directory's edition the scan no longer names keeps the spare rows
+/// its last derive wrote, as the derive reads none of its files (O320).
+#[test]
+fn a_paused_kept_edition_keeps_its_spares() {
+    let dir = crate::tests::tempdir("spares-paused-kept");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'prefix', '', 'path', 'en')",
+        [],
+    )
+    .expect("a rule keying every file en");
+    derive::derive(&conn).expect("derives en with v01b its spare");
+    let work = the_work(&conn);
+    let spares = spare_rows_of(&conn, work);
+    assert_eq!(spares.len(), 1, "the fixture: en holds v01b as a spare");
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("drops the rule");
+    pause(&conn, &root);
+
+    let report = derive::derive(&conn).expect("derives with the directory paused");
+
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [
+            ("en".to_owned(), Some("pages".to_owned())),
+            ("raw".to_owned(), Some("pages".to_owned()))
+        ],
+        "the fixture: en stands beside raw: {report:?}"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, work)
+            .into_iter()
+            .filter(|row| row.0 == "en")
+            .collect::<Vec<_>>(),
+        spares,
+        "en keeps its spare"
+    );
+}
+
+/// The upgrade's shape, set by SQL: v01 and v01b stitched into one `raw`, no
+/// spare rows. The derive rewrites `raw` with v01b its spare, and retires
+/// nothing: the one edition is one this derive wrote.
+#[test]
+fn the_upgrade_shape_is_not_retired() {
+    let dir = crate::tests::tempdir("retire-upgrade-shape");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, 1, path, sha256, pages, root_id FROM spare;
+         DELETE FROM spare;
+         UPDATE edition SET shown_by = NULL;",
+    )
+    .expect("stitches v01b back into raw");
+    assert_eq!(
+        members_by_ordinal(&conn, work).len(),
+        2,
+        "the fixture: two members, stitched"
+    );
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(work_ids(&conn).len(), 1, "one work");
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01.cbz").to_string_lossy().into_owned()],
+        "raw shows v01"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root, "Foo/Foo v01b.cbz", 0, 3)],
+        "v01b is its spare"
+    );
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("raw".to_owned(), Some("pages".to_owned()))],
+        "raw stands, rewritten"
+    );
+    assert_eq!(report.retired_editions, 0, "{report:?}");
+}
+
+/// The upgrade's shape of a byte copy, set by SQL: v01 and its bytes again
+/// stitched into one `raw`, no spare rows. The derive rewrites `raw` with
+/// the copy its spare by bytes, though the work held it as a member: it is the
+/// work this group writes, whose member no fold is asked about, and nothing is
+/// retired.
+#[test]
+fn the_upgrade_shape_of_a_byte_copy_files_it_a_spare_of_its_own_work() {
+    let dir = crate::tests::tempdir("retire-upgrade-bytes");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 3);
+    std::fs::copy(foo.join("Foo v01.cbz"), foo.join("Foo v01 again.cbz")).expect("copies");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, 1, path, sha256, pages, root_id FROM spare;
+         DELETE FROM spare;",
+    )
+    .expect("stitches the copy back into raw");
+    assert_eq!(
+        members_by_ordinal(&conn, work).len(),
+        2,
+        "the fixture: two members, stitched"
+    );
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (
+            work_ids(&conn).len(),
+            member_paths(&conn),
+            spare_rows_of(&conn, work),
+            report.retired_editions,
+            report.spares,
+        ),
+        (
+            1,
+            vec![foo.join("Foo v01 again.cbz").to_string_lossy().into_owned()],
+            vec![(
+                "raw".to_owned(),
+                0,
+                foo.join("Foo v01.cbz").to_string_lossy().into_owned(),
+                hashed(&conn, root.id, "Foo/Foo v01.cbz"),
+                Some(root.id),
+                3,
+                "bytes".to_owned(),
+                None,
+            )],
+            0,
+            1,
+        ),
+        "one work, raw showing the file first in walk order with the other its spare, nothing \
+         retired: {report:?}"
+    );
+}
+
+/// A spread flag on page 1 and a credit flag on page 2 of v01, alone; then
+/// v01b of more pages arrives and shows. Each flag measured a page of v01,
+/// now a spare, so both are dropped and counted, and none is on v01b's
+/// pages. A person's credit names no page, so it stays.
+#[test]
+fn a_better_copy_drops_the_old_copys_page_flags() {
+    let dir = crate::tests::tempdir("flags-better-copy");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 alone");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', 1 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'credit', 2 FROM edition;
+         INSERT INTO person (id, name) VALUES (1, 'a scanlator');
+         INSERT INTO credit (person_id, role, edition_id)
+         SELECT 1, 'group', id FROM edition;",
+    )
+    .expect("flags and a credit on v01's edition");
+    write_archive(&foo.join("Foo v01b.cbz"), 5);
+    scan::scan_root(&conn, &root).expect("walks v01b");
+
+    let report = derive::derive(&conn).expect("derives v01b");
+
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01b.cbz").to_string_lossy().into_owned()],
+        "the fixture: v01b shows"
+    );
+    assert_eq!(page_flags_of(&conn, work), [], "no flag on raw");
+    assert_eq!(report.dropped_page_flags, 2, "{report:?}");
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT count(*) FROM credit WHERE edition_id IS NOT NULL"
+        ),
+        1,
+        "the person's credit stays"
+    );
+}
+
+/// v01 shows and holds two flags. v01b of fewer pages arrives and is its
+/// spare, then v01 is repacked: neither changes the copy `raw` shows, so each
+/// flag stays on its page and none is counted.
+#[test]
+fn a_derive_that_keeps_the_shown_copy_keeps_its_page_flags() {
+    let dir = crate::tests::tempdir("flags-kept");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 alone");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', 1 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'credit', 4 FROM edition;",
+    )
+    .expect("flags on v01's edition");
+    let flags = vec![
+        ("raw".to_owned(), "credit".to_owned(), 4),
+        ("raw".to_owned(), "spread".to_owned(), 1),
+    ];
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    scan::scan_root(&conn, &root).expect("walks v01b");
+
+    let spared = derive::derive(&conn).expect("derives v01b");
+
+    assert_eq!(
+        spare_rows_of(&conn, work),
+        [named_spare(&conn, &root, "Foo/Foo v01b.cbz", 0, 3)],
+        "the fixture: v01b is v01's spare"
+    );
+    assert_eq!(page_flags_of(&conn, work), flags, "kept with a spare added");
+    assert_eq!(spared.dropped_page_flags, 0, "{spared:?}");
+
+    write_archive_labelled(&foo.join("Foo v01.cbz"), 5, "jpg", "repacked");
+    scan::scan_root(&conn, &root).expect("walks the repacked v01");
+    let repacked = derive::derive(&conn).expect("derives the repacked v01");
+
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01.cbz").to_string_lossy().into_owned()],
+        "the fixture: v01 still shows"
+    );
+    assert_eq!(page_flags_of(&conn, work), flags, "kept over a repack");
+    assert_eq!(repacked.dropped_page_flags, 0, "{repacked:?}");
+}
+
+/// `Foo v01` (5 pages) shows by its pages and `Foo v01b` (3) is its spare;
+/// `raw` holds a spread flag on page 1 and a credit flag on page 4, each a
+/// page of v01. Answers the directory, the store, the work and each copy's
+/// digest.
+fn flagged_with_a_spare(label: &str) -> (crate::tests::TempDir, Library, i64, String, String) {
+    let dir = crate::tests::tempdir(label);
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let (work, v01, v01b) = {
+        let conn = library.conn();
+        let root = scanned_root(&conn, dir.path(), None);
+        derive::derive(&conn).expect("derives v01 and its spare");
+        conn.execute_batch(
+            "INSERT INTO page_flag (edition_id, kind, page)
+             SELECT id, 'spread', 1 FROM edition;
+             INSERT INTO page_flag (edition_id, kind, page)
+             SELECT id, 'credit', 4 FROM edition;",
+        )
+        .expect("flags on v01's pages");
+        let digest = |rel_path: &str| {
+            digest_at(&conn, root.id, rel_path).unwrap_or_else(|| panic!("{rel_path} is hashed"))
+        };
+        (
+            the_work(&conn),
+            digest("Foo/Foo v01.cbz"),
+            digest("Foo/Foo v01b.cbz"),
+        )
+    };
+    (dir, library, work, v01, v01b)
+}
+
+/// Ruling F2 for a pick: picking v01b shows it, so the flags on v01's pages
+/// go and are counted; a flag then set on v01b's page 1 goes the same way
+/// when the pick is undone and v01 shows again. None is moved onto the other
+/// copy's pages.
+#[test]
+fn pick_drops_the_old_copys_page_flags() {
+    let (dir, library, work, _, v01b) = flagged_with_a_spare("flags-pick");
+    let conn = library.conn();
+    let foo = dir.path().join("Foo");
+
+    crate::copies::put_pick(&conn, &v01b, Some(1), &[]).expect("picks v01b");
+    let picked = derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01b.cbz").to_string_lossy().into_owned()],
+        "the fixture: v01b shows"
+    );
+    assert_eq!(page_flags_of(&conn, work), [], "no flag on raw");
+    assert_eq!(picked.dropped_page_flags, 2, "{picked:?}");
+
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 1 FROM edition",
+        [],
+    )
+    .expect("a flag on v01b's page 1");
+    assert_eq!(
+        crate::copies::drop_pick(&conn, &v01b),
+        Ok(true),
+        "undoes the pick"
+    );
+    let unpicked = derive::derive(&conn).expect("derives the automatic pick");
+
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01.cbz").to_string_lossy().into_owned()],
+        "the fixture: v01 shows again"
+    );
+    assert_eq!(page_flags_of(&conn, work), [], "no flag on raw");
+    assert_eq!(unpicked.dropped_page_flags, 1, "{unpicked:?}");
+}
+
+/// A pick of the copy already shown changes why it shows and nothing it
+/// shows, so every flag stays on its page and none is counted.
+#[test]
+fn a_pick_of_the_shown_copy_keeps_its_page_flags() {
+    let (dir, library, work, v01, _) = flagged_with_a_spare("flags-pick-shown");
+    let conn = library.conn();
+
+    crate::copies::put_pick(&conn, &v01, Some(1), &[]).expect("picks v01");
+    let report = derive::derive(&conn).expect("derives the pick");
+
+    assert_eq!(
+        (member_paths(&conn), shown_by_of(&conn, work)),
+        (
+            vec![
+                dir.path()
+                    .join("Foo")
+                    .join("Foo v01.cbz")
+                    .to_string_lossy()
+                    .into_owned()
+            ],
+            vec![("raw".to_owned(), Some("pick".to_owned()))]
+        ),
+        "the fixture: v01 shows, now by the pick"
+    );
+    assert_eq!(
+        page_flags_of(&conn, work),
+        [
+            ("raw".to_owned(), "credit".to_owned(), 4),
+            ("raw".to_owned(), "spread".to_owned(), 1),
+        ],
+        "both flags stay"
+    );
+    assert_eq!(report.dropped_page_flags, 0, "{report:?}");
+}
+
+/// A derive after a pick has been derived, with nothing changed, commits
+/// nothing, counted as `a_derive_over_unchanged_files_writes_nothing` counts:
+/// the edition stores `pick`, its spare and its member as the pick put them,
+/// so a pass that read any of them as changed would rewrite the work. On disk,
+/// so another connection can see a commit.
+#[test]
+fn a_derive_after_a_derived_pick_writes_nothing() {
+    let dir = crate::tests::tempdir("pick-quiet");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let store = crate::tests::tempdir("pick-quiet-store");
+    let db = store.path().join("library.db");
+    let library = Library::open(&db).expect("open");
+    let mut conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 and its spare");
+    let v01b = digest_at(&conn, root.id, "Foo/Foo v01b.cbz").expect("v01b is hashed");
+    crate::copies::put_pick(&conn, &v01b, Some(1), &[]).expect("picks v01b");
+    derive::derive(&conn).expect("derives the pick");
+    let work = the_work(&conn);
+    assert_eq!(
+        (member_paths(&conn), shown_by_of(&conn, work)),
+        (
+            vec![foo.join("Foo v01b.cbz").to_string_lossy().into_owned()],
+            vec![("raw".to_owned(), Some("pick".to_owned()))]
+        ),
+        "the fixture: the pick shows v01b"
+    );
+
+    let watcher = Connection::open(&db).expect("a second connection");
+    let data_version = |c: &Connection| -> i64 {
+        c.query_row("PRAGMA data_version", [], |r| r.get(0))
+            .expect("data_version")
+    };
+    let seen = data_version(&watcher);
+    let changes = conn.total_changes();
+    let counter = crate::structure::version(&conn).expect("reads");
+
+    let (commits, quiet) = commits_during(&mut conn, derive::derive);
+    quiet.expect("a derive over nothing changed");
+
+    assert_eq!(commits, 0, "no write transaction committed");
+    assert_eq!(conn.total_changes(), changes, "no row changed");
+    assert_eq!(
+        crate::structure::version(&conn).expect("reads"),
+        counter,
+        "the structure counter stays"
+    );
+    assert_eq!(
+        data_version(&watcher),
+        seen,
+        "another connection sees no commit"
+    );
+}
+
+/// `raw-2`, v01b's edition, is the work's hub: the work was first derived
+/// with v01b alone under the rule. Retired, it leaves the work the hub this
+/// derive hashed its key over, not a key no edition holds.
+#[test]
+fn a_retired_hub_gives_its_work_the_hub_this_derive_hashed() {
+    let dir = crate::tests::tempdir("retire-hub");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'regex', 'v01b', 'path', 'raw-2')",
+        [],
+    )
+    .expect("a rule keying v01b apart");
+    derive::derive(&conn).expect("derives raw-2 alone");
+    let work = the_work(&conn);
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    scan::scan_root(&conn, &root).expect("walks v01");
+    derive::derive(&conn).expect("derives raw beside it");
+    assert_eq!(
+        (
+            work_ids(&conn)[0].2.as_str(),
+            shown_by_of(&conn, work).len()
+        ),
+        ("raw-2", 2),
+        "the fixture: one work holding raw and raw-2, its hub raw-2"
+    );
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("the rule goes");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(report.retired_editions, 1, "the fixture: {report:?}");
+    assert_eq!(
+        work_ids(&conn)[0].2,
+        "raw",
+        "the work's hub is an edition it holds"
+    );
+}
+
+/// Ruling (b): Bar's v01 and v01b stitched into one `raw` (set by SQL, its
+/// key as such a store hashed it), then a rule files Bar into Foo, which holds
+/// v01. Bar's v01 has the most pages, so Foo's `raw` shows it, with Foo's v01
+/// and Bar's v01b its spares: Bar's edition is held by Foo's as a member and a
+/// spare, and folds there with its reader's position.
+#[test]
+fn a_rule_that_files_a_stitched_volume_onto_its_copy_folds_the_old_work() {
+    let dir = crate::tests::tempdir("retire-stitched-onto-copy");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 4);
+    write_archive(&dir.path().join("Bar").join("Bar v01.cbz"), 5);
+    write_archive(&dir.path().join("Bar").join("Bar v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives two works");
+    let work_of = |title: &str| -> i64 {
+        conn.query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path LIKE ?1",
+            [format!("%/{title} v01.cbz")],
+            |r| r.get(0),
+        )
+        .expect(title)
+    };
+    let (foo, bar) = (work_of("Foo"), work_of("Bar"));
+    conn.execute_batch(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, 1, path, sha256, pages, root_id FROM spare;
+         DELETE FROM spare;
+         UPDATE edition SET shown_by = NULL;",
+    )
+    .expect("stitches Bar's v01b into its raw");
+    conn.execute(
+        "UPDATE work SET content_key = 'stitched' WHERE id = ?1",
+        [bar],
+    )
+    .expect("the key a stitched store hashed");
+    assert_eq!(
+        members_by_ordinal(&conn, bar).len(),
+        2,
+        "the fixture: Bar's raw holds both"
+    );
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw', 1, '2026-11-22 00:00:00')",
+        [bar],
+    )
+    .expect("a position on Bar");
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (99, 'prefix', 'Bar/', 'path', 'Foo')",
+        [],
+    )
+    .expect("a rule filing Bar's volume into Foo");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        member_paths(&conn),
+        [root
+            .path
+            .join("Bar")
+            .join("Bar v01.cbz")
+            .to_string_lossy()
+            .into_owned()],
+        "the fixture: Foo's raw shows Bar's v01"
+    );
+    assert_eq!(
+        work_ids(&conn).into_iter().map(|w| w.0).collect::<Vec<_>>(),
+        [foo],
+        "Bar's work folded away: {report:?}"
+    );
+    assert_eq!(
+        rows_under(&conn, "progress", foo, "raw"),
+        1,
+        "the position is on Foo's raw"
+    );
+    assert_eq!(
+        (report.emptied_works, report.unfolded_works),
+        (1, 0),
+        "{report:?}"
+    );
+}
+
+/// A rule files Bar's v01 into Foo, where it is a spare, but each work holds a
+/// different hand-set title, so the fold is refused; Bar's `raw` then holds
+/// only a spare and is retired. The refusal says so rather than that nothing
+/// was deleted, and Bar's work stands with its reader's position.
+#[test]
+fn a_refused_fold_whose_edition_is_retired_says_so() {
+    let dir = crate::tests::tempdir("retire-after-refusal");
+    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 5);
+    write_archive(&dir.path().join("Bar").join("Bar v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives two works");
+    let work_of = |title: &str| -> i64 {
+        conn.query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path LIKE ?1",
+            [format!("%/{title} v01.cbz")],
+            |r| r.get(0),
+        )
+        .expect(title)
+    };
+    let (foo, bar) = (work_of("Foo"), work_of("Bar"));
+    for (work, title) in [(foo, "Foo by hand"), (bar, "Bar by hand")] {
+        conn.execute(
+            "UPDATE work SET title_hand = ?2 WHERE id = ?1",
+            rusqlite::params![work, title],
+        )
+        .expect("a hand-set title");
+    }
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw', 1, '2026-11-22 00:00:00')",
+        [bar],
+    )
+    .expect("a position on Bar");
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (99, 'prefix', 'Bar/', 'path', 'Foo')",
+        [],
+    )
+    .expect("a rule filing Bar's volume into Foo");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (report.unfolded_works, report.retired_editions),
+        (1, 1),
+        "the fixture: refused, then retired: {report:?}"
+    );
+    assert_eq!(
+        (
+            shown_by_of(&conn, bar),
+            rows_under(&conn, "progress", bar, "raw")
+        ),
+        (vec![], 1),
+        "Bar stands with no edition and its position"
+    );
+    let [why] = report.unfoldable.as_slice() else {
+        panic!("one refusal: {report:?}");
+    };
+    assert!(
+        !why.contains("nothing was deleted") && why.contains("`raw` were then retired"),
+        "{why}"
+    );
+}
+
+/// A volume and its bytes again under one directory are a member and a spare;
+/// a rule then keys the volume `en`, and `raw` stands as a key a rule renamed
+/// leaves it. Its file is `en`'s member, not a spare, though its digest is the
+/// spare's, so it stands and is kept, as it would with no copy beside it.
+#[test]
+fn an_old_edition_holding_a_file_shown_beside_its_copy_stands() {
+    let dir = crate::tests::tempdir("retire-file-shown-beside-copy");
+    let archive = dir.path().join("Foo").join("Foo v01.cbz");
+    write_archive(&archive, 3);
+    std::fs::copy(&archive, dir.path().join("Foo").join("Foo v01 again.cbz")).expect("copies");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    let first = derive::derive(&conn).expect("derives");
+    assert_eq!(
+        (first.members, first.spares),
+        (1, 1),
+        "the fixture: a member and a spare"
+    );
+    let work = the_work(&conn);
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
+         VALUES (99, 'prefix', '', 'path', 'en')",
+        [],
+    )
+    .expect("a rule keying every file en");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        shown_by_of(&conn, work),
+        [("en".to_owned(), None), ("raw".to_owned(), None)],
+        "raw stands beside en"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, work)
+            .into_iter()
+            .filter(|row| row.0 == "en")
+            .map(|row| row.2)
+            .collect::<Vec<_>>(),
+        [root
+            .path
+            .join("Foo")
+            .join("Foo v01.cbz")
+            .to_string_lossy()
+            .into_owned()],
+        "the fixture: the copy is en's spare"
+    );
+    assert_eq!(
+        (report.retired_editions, report.kept_editions),
+        (0, 1),
+        "{report:?}"
+    );
+}
+
+/// v01 shows with v01b, of fewer pages, its spare, and v01 holds a spread
+/// flag and a credit flag; then v01 is deleted. v01b shows now, which was a
+/// spare, so the shown copy changed: both flags measured v01's pages and are
+/// dropped, not restored onto v01b's.
+#[test]
+fn a_shown_copy_deleted_drops_its_page_flags_off_the_spare_that_shows() {
+    let dir = crate::tests::tempdir("flags-shown-deleted");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    write_archive(&foo.join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', 1 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'credit', 2 FROM edition;",
+    )
+    .expect("flags on v01's pages");
+    std::fs::remove_file(foo.join("Foo v01.cbz")).expect("v01 goes");
+    scan::scan_root(&conn, &root).expect("walks without v01");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01b.cbz").to_string_lossy().into_owned()],
+        "the fixture: v01b shows"
+    );
+    assert_eq!(page_flags_of(&conn, work), [], "no flag on v01b's pages");
+    assert_eq!(report.dropped_page_flags, 2, "{report:?}");
+}
+
+/// v01 shows alone and holds two flags; then it is re-encoded at its path
+/// with fewer pages, and v01c arrives with more, so v01c shows and v01's path
+/// holds a spare: the shown copy changed, and the flags are dropped.
+#[test]
+fn a_shown_copy_re_encoded_and_beaten_drops_its_page_flags() {
+    let dir = crate::tests::tempdir("flags-shown-re-encoded");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 5);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives v01 alone");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'spread', 1 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page)
+         SELECT id, 'credit', 2 FROM edition;",
+    )
+    .expect("flags on v01's pages");
+    write_archive_labelled(&foo.join("Foo v01.cbz"), 3, "jpg", "re-encoded");
+    write_archive(&foo.join("Foo v01c.cbz"), 4);
+    scan::scan_root(&conn, &root).expect("walks the re-encoded v01 and v01c");
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        member_paths(&conn),
+        [foo.join("Foo v01c.cbz").to_string_lossy().into_owned()],
+        "the fixture: v01c shows"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, work)
+            .into_iter()
+            .map(|row| row.2)
+            .collect::<Vec<_>>(),
+        [foo.join("Foo v01.cbz").to_string_lossy().into_owned()],
+        "the fixture: v01's path holds a spare"
+    );
+    assert_eq!(page_flags_of(&conn, work), [], "no flag on v01c's pages");
+    assert_eq!(report.dropped_page_flags, 2, "{report:?}");
+}
+
+// --- The upgrade from a store of stitched copies (copies spec §6) ----------------
+
+/// The four anchor columns of reader 1's row in `table` on work `work_id`.
+fn anchor_columns(
+    conn: &Connection,
+    table: &str,
+    work_id: i64,
+) -> (Option<String>, Option<i64>, Option<i64>, Option<String>) {
+    conn.query_row(
+        &format!(
+            "SELECT at_sha256, at_nth, at_page, at_half FROM {table}
+              WHERE user_id = 1 AND work_id = ?1"
+        ),
+        [work_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .expect(table)
+}
+
+/// Copies spec Checks 3, Review Focus 5: v01 (222 pages) and v01b (10) set by
+/// SQL into one `raw` as members 0 and 1, no spare rows, keyed as that store
+/// hashed them; spreads on edition pages 3 (v01's) and 230 (v01b's page 8); a
+/// place and a note on v01b's page 5, slot 228. The derive shows v01, the first
+/// copy. The work keeps its id; the place opens v01's page 5, slot 6, not the
+/// last page 228 clamps to; the note stays stale at 228. Page 3's flag stands;
+/// page 230's is deleted and counted, and not put on page 8.
+#[test]
+fn a_stitched_store_upgrades_onto_its_works() {
+    let dir = crate::tests::tempdir("upgrade-stitched");
+    let foo = dir.path().join("Foo");
+    write_archive(&foo.join("Foo v01.cbz"), 222);
+    write_archive(&foo.join("Foo v01b.cbz"), 10);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, dir.path(), None);
+    derive::derive(&conn).expect("derives");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, 1, path, sha256, pages, root_id FROM spare;
+         DELETE FROM spare;
+         UPDATE edition SET shown_by = NULL;
+         INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 3 FROM edition;
+         INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 230 FROM edition;",
+    )
+    .expect("stitches v01b into raw and flags pages 3 and 230");
+    let stitched = crate::project::sidecar(&conn, work).expect("projects the stitched work");
+    conn.execute(
+        "UPDATE work SET content_key = ?1 WHERE id = ?2",
+        rusqlite::params![
+            crate::identity::content_key(&stitched).expect("hashes it"),
+            work
+        ],
+    )
+    .expect("the key a stitched store hashed");
+    let digests: Vec<String> = stitched.editions["raw"]
+        .members
+        .iter()
+        .map(|member| member.sha256.clone())
+        .collect();
+    let [v01, v01b] = digests.as_slice() else {
+        panic!("the fixture: raw holds two members, stitched: {digests:?}");
+    };
+    crate::state::put_progress(
+        &conn,
+        work,
+        1,
+        &crate::Progress {
+            edition: "raw".into(),
+            slot: 228,
+        },
+    )
+    .expect("a place at slot 228");
+    crate::state::put_notes(
+        &conn,
+        work,
+        1,
+        &crate::Notes {
+            taiyaku_notes: crate::NOTES_VERSION,
+            work: "foo".into(),
+            notes: vec![crate::Note {
+                text: None,
+                id: "on-v01b".into(),
+                edition: "raw".into(),
+                slot: 228,
+                region: None,
+                color: None,
+                body: "a note on v01b's page 5".into(),
+                created: "2026-11-22T00:00:00Z".into(),
+                updated: "2026-11-22T00:00:00Z".into(),
+                stale: false,
+                at: None,
+            }],
+        },
+    )
+    .expect("a note at slot 228");
+    let on_v01b_page_5 = (Some(v01b.clone()), Some(0), Some(5), None);
+    assert_eq!(
+        (
+            anchor_columns(&conn, "progress", work),
+            anchor_columns(&conn, "note", work),
+        ),
+        (on_v01b_page_5.clone(), on_v01b_page_5.clone()),
+        "the fixture: the place and the note stand on v01b's page 5"
+    );
+
+    let report = derive::derive(&conn).expect("derives the upgrade");
+
+    assert_eq!(
+        work_ids(&conn).into_iter().map(|w| w.0).collect::<Vec<_>>(),
+        [work],
+        "the work keeps its id"
+    );
+    assert_eq!(
+        members_by_ordinal(&conn, work),
+        [(
+            foo.join("Foo v01.cbz").to_string_lossy().into_owned(),
+            v01.clone()
+        )],
+        "the fixture: raw shows v01, the copy that was first"
+    );
+    assert_eq!(
+        spare_rows_of(&conn, work)
+            .into_iter()
+            .map(|row| row.3)
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(v01b),
+        "the fixture: v01b is its spare"
+    );
+    let flags = page_flags_of(&conn, work);
+    let on_page = |page: i64| -> Vec<&(String, String, i64)> {
+        flags.iter().filter(|flag| flag.2 == page).collect()
+    };
+    assert_eq!(
+        on_page(3),
+        [&("raw".to_string(), "spread".to_string(), 3)],
+        "the flag on v01's own page 3 stands"
+    );
+    assert!(
+        on_page(230).is_empty(),
+        "the flag on v01b's page 8 is deleted: {flags:?}"
+    );
+    assert!(
+        on_page(8).is_empty(),
+        "and not put on v01's page 8: {flags:?}"
+    );
+    assert_eq!(flags.len(), 1, "no flag on any other page: {flags:?}");
+    assert_eq!(report.dropped_page_flags, 1, "{report:?}");
+    let place: Vec<(String, u32)> = crate::state::progress(&conn, work, 1)
+        .expect("reads the place")
+        .into_iter()
+        .map(|position| (position.edition, position.slot))
+        .collect();
+    let (edition, reading) = crate::project::layout(&conn, work, "raw")
+        .expect("reads raw")
+        .expect("raw stands");
+    assert_eq!(
+        (place, edition.member_page(6, reading)),
+        (
+            vec![("raw".to_string(), 6)],
+            Some(taiyaku_core::MemberPage {
+                sha256: v01.clone(),
+                nth: 0,
+                page: 5,
+                half: None,
+            })
+        ),
+        "the place opens slot 6, v01's page 5"
+    );
+    assert_eq!(
+        anchor_columns(&conn, "progress", work),
+        on_v01b_page_5,
+        "the place's anchor is not rewritten"
+    );
+    let notes: Vec<(String, u32, bool)> = crate::state::notes(&conn, work, 1)
+        .expect("reads the note")
+        .notes
+        .into_iter()
+        .map(|note| (note.id, note.slot, note.stale))
+        .collect();
+    assert_eq!(
+        notes,
+        [("on-v01b".to_string(), 228, true)],
+        "the note stays at its slot, stale"
+    );
+}
+
+/// A place and a note by the schema's own user on work `work` (slug `slug`),
+/// on its `raw`: the place at `place`, the note at `note`.
+fn save_a_place_and_a_note(conn: &Connection, work: i64, slug: &str, place: u32, note: u32) {
+    crate::state::put_progress(
+        conn,
+        work,
+        1,
+        &crate::Progress {
+            edition: "raw".into(),
+            slot: place,
+        },
+    )
+    .expect("saves a place");
+    crate::state::put_notes(
+        conn,
+        work,
+        1,
+        &crate::Notes {
+            taiyaku_notes: crate::NOTES_VERSION,
+            work: slug.into(),
+            notes: vec![crate::Note {
+                text: None,
+                id: "a-note".into(),
+                edition: "raw".into(),
+                slot: note,
+                region: None,
+                color: None,
+                body: "a note".into(),
+                created: "2026-11-22T00:00:00Z".into(),
+                updated: "2026-11-22T00:00:00Z".into(),
+                stale: false,
+                at: None,
+            }],
+        },
+    )
+    .expect("saves a note");
+}
+
+/// A saved row as stored: its table, edition, slot, and its anchor's digest
+/// and page.
+type ReadersRow = (String, String, i64, Option<String>, Option<i64>);
+
+/// Every place and note on work `id`, places first, as stored.
+fn readers_rows(conn: &Connection, id: i64) -> Vec<ReadersRow> {
+    let mut rows = Vec::new();
+    for table in ["progress", "note"] {
+        let read: Vec<ReadersRow> = conn
+            .prepare(&format!(
+                "SELECT '{table}', edition, slot, at_sha256, at_page FROM {table}
+                  WHERE work_id = ?1 ORDER BY edition, slot"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_map([id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect()
+            })
+            .expect("reads the saved rows");
+        rows.extend(read);
+    }
+    rows
+}
+
+/// The two ranges of [`two_ranges_stitched_before_ranges_leave_no_file_on_two_works`].
+const TWO_RANGES: [&str; 2] = [
+    "Oshinoko/Oshinoko v01-03.cbz",
+    "Oshinoko/Oshinoko v01-05.cbz",
+];
+
+/// Two ranges a store before ranges read as one volume and stitched into one
+/// edition, as main held Kaguya `v11-15` and `v11-23b`, with a place on the
+/// second's second page and a note on the first's third. Each range takes a
+/// book of its own, as from scratch, and no group writes the stitched work,
+/// which `superseded` cannot fold into one: its edition is retired, so no file
+/// is a member of two works, and it stands with no edition, not missing, its
+/// readers' rows as saved. A second derive writes nothing.
+#[test]
+fn two_ranges_stitched_before_ranges_leave_no_file_on_two_works() {
+    let (_tree, library, _root) = ranged_library("derive-two-ranges-stitched", &TWO_RANGES);
+    let mut conn = library.conn();
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    let stitched = the_work(&conn);
+    stitch_as_before_copies(&conn, stitched);
+    assert_eq!(
+        book(&conn, stitched).1,
+        ["Oshinoko v01-03.cbz", "Oshinoko v01-05.cbz"],
+        "the fixture: both ranges stitched into one edition"
+    );
+    save_a_place_and_a_note(&conn, stitched, "oshinoko-v01", 4, 2);
+    let saved = readers_rows(&conn, stitched);
+    let digests: Vec<String> = members_by_ordinal(&conn, stitched)
+        .into_iter()
+        .map(|(_, sha256)| sha256)
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            (
+                "progress".to_string(),
+                "raw".to_string(),
+                4,
+                Some(digests[1].clone()),
+                Some(1)
+            ),
+            (
+                "note".to_string(),
+                "raw".to_string(),
+                2,
+                Some(digests[0].clone()),
+                Some(2)
+            ),
+        ],
+        "the fixture: the place on the second range's second page, the note on the first's third"
+    );
+    read_ranges_again(&conn);
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    assert_eq!(
+        TWO_RANGES.map(|file| {
+            let name = file.rsplit('/').next().unwrap_or_default();
+            holders_of(&conn, name).len()
+        }),
+        [1, 1],
+        "each range's file is a member of one work: {report:?}"
+    );
+    let (first, second) = (
+        holder(&conn, "Oshinoko v01-03.cbz"),
+        holder(&conn, "Oshinoko v01-05.cbz"),
+    );
+    assert_eq!(
+        work_ids(&conn),
+        [
+            (stitched, "oshinoko-v01".to_string(), "raw".to_string()),
+            (first, "oshinoko-v01-03".to_string(), "raw".to_string()),
+            (second, "oshinoko-v01-05".to_string(), "raw".to_string()),
+        ],
+        "the stitched work stands beside a work for each range"
+    );
+    assert_eq!(
+        [
+            book(&conn, stitched),
+            book(&conn, first),
+            book(&conn, second)
+        ],
+        [
+            book_row(1.0, None, "oshinoko-v01", "Oshinoko v01-03", &[]),
+            book_row(
+                1.0,
+                Some(3.0),
+                "oshinoko-v01-03",
+                "Volumes 1–3",
+                &["Oshinoko v01-03.cbz"]
+            ),
+            book_row(
+                1.0,
+                Some(5.0),
+                "oshinoko-v01-05",
+                "Volumes 1–5",
+                &["Oshinoko v01-05.cbz"]
+            ),
+        ],
+        "the stitched work holds no file; each range its own"
+    );
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).expect("counts") };
+    assert_eq!(
+        (
+            count(&format!(
+                "SELECT count(*) FROM edition WHERE work_id = {stitched}"
+            )),
+            count(&format!(
+                "SELECT count(*) FROM work WHERE id = {stitched} AND missing_since IS NOT NULL"
+            )),
+            count("SELECT count(*) FROM spare"),
+            count("SELECT count(*) FROM edition"),
+            count("SELECT count(*) FROM member"),
+        ),
+        (0, 0, 0, 2, 2),
+        "no edition on the stitched work, not marked missing; no spare; two editions and two \
+         members stored, as reported"
+    );
+    assert_eq!(
+        (
+            readers_rows(&conn, stitched),
+            readers_rows(&conn, first),
+            readers_rows(&conn, second)
+        ),
+        (saved, vec![], vec![]),
+        "the place and the note wait on the stitched work as saved"
+    );
+    assert_eq!(
+        (
+            (report.editions, report.members, report.ranged),
+            (report.retired_editions, report.unretired_editions),
+            (report.emptied_works, report.unfolded_works),
+            report.unfoldable.clone(),
+        ),
+        ((2, 2, 2), (1, 0), (0, 0), Vec::<String>::new()),
+        "two works written; the stitched edition retired and counted: {report:?}"
+    );
+    let (_fresh_tree, fresh, _fresh_root) = ranged_library("derive-two-ranges-fresh", &TWO_RANGES);
+    let fresh = fresh.conn();
+    derive::derive(&fresh).expect("derives the same files from scratch");
+    assert_eq!(
+        [
+            book(&fresh, holder(&fresh, "Oshinoko v01-03.cbz")),
+            book(&fresh, holder(&fresh, "Oshinoko v01-05.cbz")),
+        ],
+        [book(&conn, first), book(&conn, second)],
+        "each range's book as a derive from scratch writes it"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    let again = again.expect("derives again");
+    assert_eq!(
+        (
+            commits,
+            conn.total_changes() - changes,
+            again.retired_editions
+        ),
+        (0, 0, 0),
+        "a second derive commits, changes and retires nothing"
+    );
+}
+
+/// Work `id`'s hand title and derived title.
+fn titles(conn: &Connection, id: i64) -> (Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT title_hand, title_derived FROM work WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap_or_else(|e| panic!("work {id}: {e}"))
+}
+
+/// [`a_range_written_before_ranges_gains_its_end`]'s store with a title a
+/// person set on the range's work: the work gains its end and keeps the hand
+/// title, while the derived title it falls back to is the range's. A second
+/// derive writes nothing.
+#[test]
+fn a_hand_title_on_a_range_written_before_ranges_stands_as_it_gains_its_end() {
+    let (_tree, library, _root) = ranged_library(
+        "derive-range-hand-titled",
+        &["Oshinoko/Oshinoko v01-03.cbz"],
+    );
+    let mut conn = library.conn();
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    let range = holder(&conn, "Oshinoko v01-03.cbz");
+    conn.execute(
+        "UPDATE work SET title_hand = 'Oshi no Ko 1-3', title = 'Oshi no Ko 1-3' WHERE id = ?1",
+        [range],
+    )
+    .expect("a person titles the range's work");
+    read_ranges_again(&conn);
+
+    derive::derive(&conn).expect("derives with ranges");
+
+    assert_eq!(
+        (book(&conn, range), titles(&conn, range)),
+        (
+            book_row(
+                1.0,
+                Some(3.0),
+                "oshinoko-v01",
+                "Oshi no Ko 1-3",
+                &["Oshinoko v01-03.cbz"]
+            ),
+            (
+                Some("Oshi no Ko 1-3".to_string()),
+                Some("Volumes 1–3".to_string())
+            )
+        ),
+        "its end written, the hand title shown, the derived title the range's"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// [`a_range_written_before_ranges_gains_its_end`]'s store with the volume a
+/// person set on the range's work: a hand volume numbers the book whole, so it
+/// gains no end and is no range, and keeps the title it had. Its edition's
+/// language is changed behind its back, so the derive writes the work.
+#[test]
+fn a_range_written_before_ranges_numbered_by_hand_keeps_its_title() {
+    let (_tree, library, _root) = ranged_library(
+        "derive-range-hand-numbered",
+        &["Oshinoko/Oshinoko v01-03.cbz"],
+    );
+    let mut conn = library.conn();
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    let range = holder(&conn, "Oshinoko v01-03.cbz");
+    conn.execute("UPDATE work SET volume_hand = 1 WHERE id = ?1", [range])
+        .expect("a person numbers the range's work");
+    conn.execute("UPDATE edition SET language = 'xx'", [])
+        .expect("changes the edition's language");
+    read_ranges_again(&conn);
+
+    derive::derive(&conn).expect("derives with ranges");
+
+    assert_eq!(
+        (book(&conn, range), titles(&conn, range)),
+        (
+            book_row(
+                1.0,
+                None,
+                "oshinoko-v01",
+                "Oshinoko v01-03",
+                &["Oshinoko v01-03.cbz"]
+            ),
+            (None, Some("Oshinoko v01-03".to_string()))
+        ),
+        "volume 1 by hand, no end, titled by its file as before"
+    );
+    let language: Option<String> = conn
+        .query_row("SELECT language FROM edition", [], |r| r.get(0))
+        .expect("the edition's language");
+    assert_ne!(
+        language.as_deref(),
+        Some("xx"),
+        "the fixture: the derive wrote the work"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// A range and its copy a store before ranges stitched into one edition, as
+/// main held `Oshinoko v06-07` and `v06-07s fix`, a place and a note on the
+/// copy's second page, slot 4. No address finds the work, nor the shown
+/// copy's key; the key that store hashed does, so the work keeps its id and
+/// slug (copies spec Checks 3) and is written as from scratch, the second
+/// copy a spare. The place opens the shown copy's second page, slot 1, its
+/// anchor as saved; the note stays at slot 4, stale (§6). A second derive
+/// writes nothing.
+#[test]
+fn a_range_stitched_with_its_copy_before_ranges_keeps_its_work() {
+    let files = [
+        "Oshinoko/Oshinoko v01-03.cbz",
+        "Oshinoko/Oshinoko v01-03b.cbz",
+    ];
+    let (_tree, library, _root) = ranged_library("derive-range-copy-stitched", &files);
+    let mut conn = library.conn();
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    let work = the_work(&conn);
+    stitch_as_before_copies(&conn, work);
+    let digests: Vec<String> = members_by_ordinal(&conn, work)
+        .into_iter()
+        .map(|(_, sha256)| sha256)
+        .collect();
+    let [first, copy] = digests.as_slice() else {
+        panic!("the fixture: the range and its copy stitched into one edition: {digests:?}");
+    };
+    save_a_place_and_a_note(&conn, work, "oshinoko-v01", 4, 4);
+    let on_the_copys_second_page = (Some(copy.clone()), Some(0), Some(1), None);
+    assert_eq!(
+        (
+            book(&conn, work),
+            anchor_columns(&conn, "progress", work),
+            anchor_columns(&conn, "note", work),
+        ),
+        (
+            book_row(
+                1.0,
+                None,
+                "oshinoko-v01",
+                "Oshinoko v01-03",
+                &["Oshinoko v01-03.cbz", "Oshinoko v01-03b.cbz"]
+            ),
+            on_the_copys_second_page.clone(),
+            on_the_copys_second_page.clone(),
+        ),
+        "the fixture: both copies stitched into `raw`, the place and the note on the copy's \
+         second page"
+    );
+    read_ranges_again(&conn);
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    assert_eq!(
+        work_ids(&conn),
+        [(work, "oshinoko-v01".to_string(), "raw".to_string())],
+        "the work keeps its id and slug: {report:?}"
+    );
+    assert_eq!(
+        (
+            book(&conn, work),
+            members_by_ordinal(&conn, work)
+                .into_iter()
+                .map(|(_, sha256)| sha256)
+                .collect::<Vec<_>>(),
+            spare_rows_of(&conn, work)
+                .into_iter()
+                .map(|row| (row.0, row.1, row.3, row.5, row.6))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            book_row(
+                1.0,
+                Some(3.0),
+                "oshinoko-v01",
+                "Volumes 1–3",
+                &["Oshinoko v01-03.cbz"]
+            ),
+            vec![first.clone()],
+            vec![("raw".to_string(), 0, copy.clone(), 3, "name".to_string())],
+        ),
+        "the range's book: its first copy shown, the second its spare by name"
+    );
+    let place: Vec<(String, u32)> = crate::state::progress(&conn, work, 1)
+        .expect("reads the place")
+        .into_iter()
+        .map(|position| (position.edition, position.slot))
+        .collect();
+    let notes: Vec<(String, u32, bool)> = crate::state::notes(&conn, work, 1)
+        .expect("reads the note")
+        .notes
+        .into_iter()
+        .map(|note| (note.id, note.slot, note.stale))
+        .collect();
+    assert_eq!(
+        (
+            place,
+            anchor_columns(&conn, "progress", work),
+            notes,
+            anchor_columns(&conn, "note", work),
+        ),
+        (
+            vec![("raw".to_string(), 1)],
+            on_the_copys_second_page.clone(),
+            vec![("a-note".to_string(), 4, true)],
+            on_the_copys_second_page,
+        ),
+        "the place opens the shown copy's second page, the note stays at slot 4, stale; \
+         neither anchor rewritten"
+    );
+    assert_eq!(
+        (
+            (report.rekeyed, report.ranged, report.spares),
+            (report.emptied_works, report.unfolded_works),
+            (report.retired_editions, report.unretired_editions),
+            report.unfoldable.clone(),
+        ),
+        ((1, 1, 1), (0, 0), (0, 0), Vec::<String>::new()),
+        "the work rekeyed onto its shown copy, nothing folded or retired: {report:?}"
+    );
+    let (_fresh_tree, fresh, _fresh_root) = ranged_library("derive-range-copy-fresh", &files);
+    let fresh = fresh.conn();
+    derive::derive(&fresh).expect("derives the same files from scratch");
+    let fresh_work = the_work(&fresh);
+    let without_slug = |((volume, end, _, title), files): BookRow| ((volume, end, title), files);
+    let spares = |conn: &Connection, id: i64| -> Vec<(String, i64, String, i64, String)> {
+        spare_rows_of(conn, id)
+            .into_iter()
+            .map(|row| {
+                let name = row.2.rsplit('/').next().unwrap_or_default().to_string();
+                (row.0, row.1, name, row.5, row.6)
+            })
+            .collect()
+    };
+    assert_eq!(
+        (
+            without_slug(book(&fresh, fresh_work)),
+            spares(&fresh, fresh_work)
+        ),
+        (without_slug(book(&conn, work)), spares(&conn, work)),
+        "the book and its spare as a derive from scratch writes them"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    let again = again.expect("derives again");
+    assert_eq!(
+        (commits, conn.total_changes() - changes, again.rekeyed),
+        (0, 0, 0),
+        "a second derive commits, changes and rekeys nothing"
+    );
+}
+
+/// [`a_range_stitched_with_its_copy_before_ranges_keeps_its_work`] with the
+/// shown copy sorting after its spare: `v01-03b` has more pages and shows,
+/// and the store before copies stitched `v01-03` first, in name order, as it
+/// merged an edition. The key that store hashed is over the files in that
+/// order, so the work keeps its id. A second derive writes nothing.
+#[test]
+fn a_range_stitched_after_the_copy_it_shows_now_keeps_its_work() {
+    let (tree, library, root) = ranged_library(
+        "derive-range-copy-stitched-after",
+        &[
+            "Oshinoko/Oshinoko v01-03.cbz",
+            "Oshinoko/Oshinoko v01-03b.cbz",
+        ],
+    );
+    write_archive(&tree.path().join("Oshinoko/Oshinoko v01-03b.cbz"), 5);
+    let mut conn = library.conn();
+    scan::scan_root(&conn, &root).expect("rescans the longer copy");
+    read_ranges_as_their_first_volume(&conn);
+    derive::derive(&conn).expect("derives as before ranges");
+    let work = the_work(&conn);
+    conn.execute_batch(
+        "UPDATE member SET ordinal = ordinal + 100;
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, ordinal, path, sha256, pages, root_id FROM spare;
+         UPDATE member SET ordinal = ordinal - 99 WHERE ordinal >= 100;
+         DELETE FROM spare;
+         UPDATE edition SET shown_by = NULL;",
+    )
+    .expect("stitches the spare in before the copy shown");
+    let stitched = crate::project::sidecar(&conn, work).expect("projects the stitched work");
+    conn.execute(
+        "UPDATE work SET content_key = ?1 WHERE id = ?2",
+        rusqlite::params![
+            crate::identity::content_key(&stitched).expect("hashes it"),
+            work
+        ],
+    )
+    .expect("the key a stitched store hashed");
+    let digests: Vec<String> = members_by_ordinal(&conn, work)
+        .into_iter()
+        .map(|(_, sha256)| sha256)
+        .collect();
+    assert_eq!(
+        book(&conn, work).1,
+        ["Oshinoko v01-03.cbz", "Oshinoko v01-03b.cbz"],
+        "the fixture: stitched in name order"
+    );
+    read_ranges_again(&conn);
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    assert_eq!(
+        work_ids(&conn),
+        [(work, "oshinoko-v01".to_string(), "raw".to_string())],
+        "the work keeps its id and slug: {report:?}"
+    );
+    assert_eq!(
+        (
+            book(&conn, work).1,
+            members_by_ordinal(&conn, work)
+                .into_iter()
+                .map(|(_, sha256)| sha256)
+                .collect::<Vec<_>>(),
+            spare_rows_of(&conn, work)
+                .into_iter()
+                .map(|row| row.3)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            vec!["Oshinoko v01-03b.cbz".to_string()],
+            vec![digests[1].clone()],
+            vec![digests[0].clone()],
+        ),
+        "`v01-03b` shown and `v01-03` its spare"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// One file named as the range `from`, derived, then renamed on disk to
+/// `to` with its bytes as they were and rescanned: the next derive finds the
+/// work by its bytes under a range its row does not hold. `before` is the
+/// fixture, the book the first derive wrote. Answers the work.
+fn a_range_renamed(
+    label: &str,
+    (from, to): (&str, &str),
+    before: &BookRow,
+) -> (crate::tests::TempDir, Library, i64) {
+    let (tree, library, root) = ranged_library(label, &[&format!("Oshinoko/{from}")]);
+    let work = {
+        let conn = library.conn();
+        derive::derive(&conn).expect("derives the file as first named");
+        let work = the_work(&conn);
+        assert_eq!(&book(&conn, work), before, "the fixture: as first named");
+        let at = |name: &str| tree.path().join("Oshinoko").join(name);
+        std::fs::rename(at(from), at(to)).expect("renames it");
+        scan::scan_root(&conn, &root).expect("rescans");
+        work
+    };
+    (tree, library, work)
+}
+
+/// The derive after [`a_range_renamed`]: the one work stands, its book
+/// `after` and its hand and derived titles `titled`, `ranged` ranges
+/// counted, and a second derive writes nothing.
+fn assert_renamed(
+    library: &Library,
+    work: i64,
+    after: &BookRow,
+    titled: (Option<&str>, &str),
+    ranged: usize,
+) {
+    let mut conn = library.conn();
+    let report = derive::derive(&conn).expect("derives the renamed file");
+    assert_eq!(
+        the_work(&conn),
+        work,
+        "the work its bytes find, and no other"
+    );
+    assert_eq!(&book(&conn, work), after, "its book");
+    assert_eq!(
+        titles(&conn, work),
+        (titled.0.map(str::to_string), Some(titled.1.to_string())),
+        "its hand title and its derived title"
+    );
+    assert_eq!(
+        (report.works, report.editions, report.members, report.ranged),
+        (1, 1, 1, ranged),
+        "one work of one file counted, a range or not: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, _) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (commits, conn.total_changes() - changes),
+        (0, 0),
+        "a second derive commits and changes nothing"
+    );
+}
+
+/// A range renamed to a later end, `v01-03` to `v01-04`: its first volume is
+/// the same, so only the end says its range changed, and the work is titled
+/// by the range it holds now (copies spec §2), its slug as it was.
+#[test]
+fn a_range_renamed_to_another_end_is_titled_by_its_range() {
+    let (_tree, library, work) = a_range_renamed(
+        "derive-range-end-renamed",
+        ("Oshinoko v01-03.cbz", "Oshinoko v01-04.cbz"),
+        &book_row(
+            1.0,
+            Some(3.0),
+            "oshinoko-v01-03",
+            "Volumes 1–3",
+            &["Oshinoko v01-03.cbz"],
+        ),
+    );
+    assert_renamed(
+        &library,
+        work,
+        &book_row(
+            1.0,
+            Some(4.0),
+            "oshinoko-v01-03",
+            "Volumes 1–4",
+            &["Oshinoko v01-04.cbz"],
+        ),
+        (None, "Volumes 1–4"),
+        1,
+    );
+}
+
+/// A range renamed to a later first volume, `v01-03` to `v02-03`: its end
+/// is the same, so only the first volume says its range changed.
+#[test]
+fn a_range_renamed_to_another_first_volume_is_titled_by_its_range() {
+    let (_tree, library, work) = a_range_renamed(
+        "derive-range-first-renamed",
+        ("Oshinoko v01-03.cbz", "Oshinoko v02-03.cbz"),
+        &book_row(
+            1.0,
+            Some(3.0),
+            "oshinoko-v01-03",
+            "Volumes 1–3",
+            &["Oshinoko v01-03.cbz"],
+        ),
+    );
+    assert_renamed(
+        &library,
+        work,
+        &book_row(
+            2.0,
+            Some(3.0),
+            "oshinoko-v01-03",
+            "Volumes 2–3",
+            &["Oshinoko v02-03.cbz"],
+        ),
+        (None, "Volumes 2–3"),
+        1,
+    );
+}
+
+/// A range renamed to one volume, `v02-04` to `v02`: its end goes, so it is
+/// a single volume again and titled by its file as one scanned new is, no
+/// range counted.
+#[test]
+fn a_range_renamed_to_one_volume_is_titled_by_its_file() {
+    let (_tree, library, work) = a_range_renamed(
+        "derive-range-end-gone",
+        ("Oshinoko v02-04.cbz", "Oshinoko v02.cbz"),
+        &book_row(
+            2.0,
+            Some(4.0),
+            "oshinoko-v02-04",
+            "Volumes 2–4",
+            &["Oshinoko v02-04.cbz"],
+        ),
+    );
+    assert_renamed(
+        &library,
+        work,
+        &book_row(
+            2.0,
+            None,
+            "oshinoko-v02-04",
+            "Oshinoko v02",
+            &["Oshinoko v02.cbz"],
+        ),
+        (None, "Oshinoko v02"),
+        0,
+    );
+}
+
+/// A range a person titled, renamed to a later end: the hand title stands,
+/// and the derived title it falls back to when cleared is the new range's.
+#[test]
+fn a_hand_title_on_a_renamed_range_stands_over_its_new_range() {
+    let (_tree, library, work) = a_range_renamed(
+        "derive-range-renamed-hand-titled",
+        ("Oshinoko v01-03.cbz", "Oshinoko v01-04.cbz"),
+        &book_row(
+            1.0,
+            Some(3.0),
+            "oshinoko-v01-03",
+            "Volumes 1–3",
+            &["Oshinoko v01-03.cbz"],
+        ),
+    );
+    library
+        .conn()
+        .execute(
+            "UPDATE work SET title_hand = 'Oshi no Ko 1-4', title = 'Oshi no Ko 1-4' WHERE id = ?1",
+            [work],
+        )
+        .expect("a person titles the range");
+    assert_renamed(
+        &library,
+        work,
+        &book_row(
+            1.0,
+            Some(4.0),
+            "oshinoko-v01-03",
+            "Oshi no Ko 1-4",
+            &["Oshinoko v01-04.cbz"],
+        ),
+        (Some("Oshi no Ko 1-4"), "Volumes 1–4"),
+        1,
+    );
+}
+
+/// Each edition of work `id` and its members' file names, by key.
+fn files_by_edition(conn: &Connection, id: i64) -> Vec<(String, Vec<String>)> {
+    let mut editions: Vec<(String, Vec<String>)> = Vec::new();
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT e.key, m.path FROM edition e JOIN member m ON m.edition_id = e.id
+              WHERE e.work_id = ?1 ORDER BY e.key, m.ordinal",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads the work's editions");
+    for (key, path) in rows {
+        let name = path.rsplit('/').next().unwrap_or_default().to_string();
+        match editions.last_mut() {
+            Some((last, files)) if *last == key => files.push(name),
+            _ => editions.push((key, vec![name])),
+        }
+    }
+    editions
+}
+
+/// The three ranges of [`two_editions_stitched_before_ranges`]: two under
+/// the raws' directory and one under the scans'.
+const THREE_RANGES: [&str; 3] = [
+    "Raw/Oshinoko/Oshinoko v01-03.cbz",
+    "Raw/Oshinoko/Oshinoko v01-05.cbz",
+    "Scans/Oshinoko/Oshinoko v01-07.cbz",
+];
+
+/// One work of two editions as a store before ranges held three ranges it
+/// read as one volume: `raw`, its hub, the raws' two stitched, and `scan`
+/// the scans' one. With ranges read each file is a book of its own and no
+/// group writes this work: `raw`'s files sit on two works, `scan`'s on one.
+/// Answers the scans' directory and the work.
+fn two_editions_stitched_before_ranges(
+    label: &str,
+) -> (crate::tests::TempDir, Library, scan::Root, i64) {
+    let tree = archives(label, &THREE_RANGES);
+    let library = Library::open_in_memory().expect("open");
+    let (scans, work) = {
+        let conn = library.conn();
+        let raw = scan::add_root(&conn, &tree.path().join("Raw")).expect("adds the raws");
+        let scans = scan::add_root(&conn, &tree.path().join("Scans")).expect("adds the scans");
+        conn.execute(
+            "UPDATE root SET edition_key = 'scan' WHERE id = ?1",
+            [scans.id],
+        )
+        .expect("keys the scans");
+        for root in [&raw, &scans] {
+            scan::scan_root(&conn, root).expect("scans");
+        }
+        read_ranges_as_their_first_volume(&conn);
+        derive::derive(&conn).expect("derives as before ranges");
+        let work = the_work(&conn);
+        stitch_as_before_copies(&conn, work);
+        assert_eq!(
+            (work_ids(&conn), files_by_edition(&conn, work)),
+            (
+                vec![(work, "oshinoko-v01".to_string(), "raw".to_string())],
+                vec![
+                    (
+                        "raw".to_string(),
+                        vec![
+                            "Oshinoko v01-03.cbz".to_string(),
+                            "Oshinoko v01-05.cbz".to_string()
+                        ]
+                    ),
+                    ("scan".to_string(), vec!["Oshinoko v01-07.cbz".to_string()]),
+                ]
+            ),
+            "the fixture: one work, its hub `raw` two ranges stitched, `scan` the third"
+        );
+        read_ranges_again(&conn);
+        (scans, work)
+    };
+    (tree, library, scans, work)
+}
+
+/// [`two_editions_stitched_before_ranges`], every file on disk: `scan`'s one
+/// file sits on one other work, which alone would retire nothing, but the
+/// work's files are on three works between them, so both editions go. Taken
+/// an edition at a time, `raw` would go and its work stand with a hub it does
+/// not hold beside `scan`, whose file would be a member of two works. A
+/// second derive writes nothing.
+#[test]
+fn a_work_no_group_writes_loses_every_edition_once_other_works_hold_its_files() {
+    let (_tree, library, _scans, stitched) =
+        two_editions_stitched_before_ranges("derive-two-editions-scattered");
+    let mut conn = library.conn();
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    let names = THREE_RANGES.map(|file| file.rsplit('/').next().unwrap_or_default());
+    assert_eq!(
+        names.map(|name| holders_of(&conn, name).len()),
+        [1, 1, 1],
+        "each file is a member of one work: {report:?}"
+    );
+    let [first, second, third] = names.map(|name| holder(&conn, name));
+    assert_eq!(
+        (
+            files_by_edition(&conn, stitched),
+            [first, second, third].map(|id| (book(&conn, id).0.2, files_by_edition(&conn, id))),
+        ),
+        (
+            vec![],
+            [
+                ("oshinoko-v01-03", "raw", names[0]),
+                ("oshinoko-v01-05", "raw", names[1]),
+                ("oshinoko-v01-07", "scan", names[2]),
+            ]
+            .map(|(slug, key, name)| (
+                slug.to_string(),
+                vec![(key.to_string(), vec![name.to_string()])]
+            )),
+        ),
+        "the stitched work holds no edition; each range a book of its own under its key"
+    );
+    assert_eq!(
+        (
+            book(&conn, stitched).0,
+            (report.editions, report.members, report.ranged),
+            (report.retired_editions, report.unretired_editions),
+            (report.emptied_works, report.unfolded_works),
+        ),
+        (
+            (
+                Some(1.0),
+                None,
+                "oshinoko-v01".to_string(),
+                "Oshinoko v01-03".to_string()
+            ),
+            (3, 3, 3),
+            (2, 0),
+            (0, 0)
+        ),
+        "the stitched work stands as it was numbered and titled; both its editions retired \
+         and counted: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (
+            commits,
+            conn.total_changes() - changes,
+            again.expect("derives again").retired_editions
+        ),
+        (0, 0, 0),
+        "a second derive commits, changes and retires nothing"
+    );
+}
+
+/// [`two_editions_stitched_before_ranges`] with the scans' file gone from the
+/// scan and a place and a note on the stitched work. A file gone is
+/// accounted, as the retirement counts it, and the raws' files sit on two
+/// works, so both editions go, `scan`'s gone file with its edition: each file
+/// still scanned is a member of one work, and the stitched work stands with no
+/// edition, not missing, its readers' rows as saved. A second derive writes
+/// nothing.
+#[test]
+fn a_work_no_group_writes_loses_every_edition_though_one_of_its_files_is_gone() {
+    let (tree, library, scans, stitched) =
+        two_editions_stitched_before_ranges("derive-two-editions-one-gone");
+    let mut conn = library.conn();
+    save_a_place_and_a_note(&conn, stitched, "oshinoko-v01", 4, 2);
+    let saved = readers_rows(&conn, stitched);
+    assert_eq!(saved.len(), 2, "the fixture: a place and a note");
+    std::fs::remove_file(tree.path().join(THREE_RANGES[2])).expect("deletes the scans' range");
+    scan::scan_root(&conn, &scans).expect("rescans the scans");
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    let names = THREE_RANGES.map(|file| file.rsplit('/').next().unwrap_or_default());
+    assert_eq!(
+        names.map(|name| holders_of(&conn, name).len()),
+        [1, 1, 0],
+        "each raw range a member of one work, the gone file of none: {report:?}"
+    );
+    let (first, second) = (holder(&conn, names[0]), holder(&conn, names[1]));
+    assert_eq!(
+        work_ids(&conn),
+        [
+            (stitched, "oshinoko-v01".to_string(), "raw".to_string()),
+            (first, "oshinoko-v01-03".to_string(), "raw".to_string()),
+            (second, "oshinoko-v01-05".to_string(), "raw".to_string()),
+        ],
+        "the stitched work stands beside a work for each raw range"
+    );
+    assert_eq!(
+        [
+            book(&conn, stitched),
+            book(&conn, first),
+            book(&conn, second)
+        ],
+        [
+            book_row(1.0, None, "oshinoko-v01", "Oshinoko v01-03", &[]),
+            book_row(
+                1.0,
+                Some(3.0),
+                "oshinoko-v01-03",
+                "Volumes 1–3",
+                &["Oshinoko v01-03.cbz"]
+            ),
+            book_row(
+                1.0,
+                Some(5.0),
+                "oshinoko-v01-05",
+                "Volumes 1–5",
+                &["Oshinoko v01-05.cbz"]
+            ),
+        ],
+        "the stitched work holds no file; each raw range its own"
+    );
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).expect("counts") };
+    assert_eq!(
+        (
+            count(&format!(
+                "SELECT count(*) FROM edition WHERE work_id = {stitched}"
+            )),
+            count(&format!(
+                "SELECT count(*) FROM work WHERE id = {stitched} AND missing_since IS NOT NULL"
+            )),
+            count("SELECT count(*) FROM spare"),
+            count("SELECT count(*) FROM edition"),
+            count("SELECT count(*) FROM member"),
+        ),
+        (0, 0, 0, 2, 2),
+        "no edition on the stitched work, not marked missing; no spare; two editions and two \
+         members stored, as reported"
+    );
+    assert_eq!(
+        (
+            readers_rows(&conn, stitched),
+            readers_rows(&conn, first),
+            readers_rows(&conn, second)
+        ),
+        (saved, vec![], vec![]),
+        "the place and the note wait on the stitched work as saved"
+    );
+    assert_eq!(
+        (
+            (report.editions, report.members, report.ranged),
+            (report.retired_editions, report.unretired_editions),
+            (report.emptied_works, report.unfolded_works),
+        ),
+        ((2, 2, 2), (2, 0), (0, 0)),
+        "two books written; both editions retired and counted: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (
+            commits,
+            conn.total_changes() - changes,
+            again.expect("derives again").retired_editions
+        ),
+        (0, 0, 0),
+        "a second derive commits, changes and retires nothing"
+    );
+}
+
+/// [`two_editions_stitched_before_ranges`] with the scans' directory paused
+/// and a place and a note on the stitched work. The scans' entry holds no
+/// digest and no held reading, so a frozen derive cannot read it and it
+/// waits, still scanned: the work keeps every edition, all or none, and its
+/// readers' rows, the raws' files standing on it beside their own books while
+/// the pause holds it, and no other file on two works. A second derive writes
+/// nothing.
+#[test]
+fn a_work_no_group_writes_keeps_every_edition_while_a_paused_directory_holds_one_of_its_files() {
+    let (_tree, library, scans, stitched) =
+        two_editions_stitched_before_ranges("derive-two-editions-one-paused");
+    let mut conn = library.conn();
+    save_a_place_and_a_note(&conn, stitched, "oshinoko-v01", 4, 2);
+    let saved = readers_rows(&conn, stitched);
+    assert_eq!(saved.len(), 2, "the fixture: a place and a note");
+    // As a walk before held readings left a changed file (`027_held_reading.sql`).
+    conn.execute(
+        "UPDATE scan_entry SET sha256 = NULL WHERE root_id = ?1 AND held_sha256 IS NULL",
+        [scans.id],
+    )
+    .expect("clears the scans' digest");
+    scan::pause(&conn, std::slice::from_ref(&scans)).expect("pauses the scans");
+
+    let report = derive::derive(&conn).expect("derives with ranges");
+
+    assert_eq!(
+        files_by_edition(&conn, stitched),
+        [
+            (
+                "raw".to_string(),
+                vec![
+                    "Oshinoko v01-03.cbz".to_string(),
+                    "Oshinoko v01-05.cbz".to_string()
+                ]
+            ),
+            ("scan".to_string(), vec!["Oshinoko v01-07.cbz".to_string()]),
+        ],
+        "both editions stand on the stitched work: {report:?}"
+    );
+    let names = THREE_RANGES.map(|file| file.rsplit('/').next().unwrap_or_default());
+    let holders = names.map(|name| holders_of(&conn, name));
+    assert_eq!(
+        holders.clone().map(|on| on.len()),
+        [2, 2, 1],
+        "each raw range on its own book and the stitched work; the paused file on one work: \
+         {report:?}"
+    );
+    assert_eq!(
+        (
+            holders[0].contains(&stitched),
+            holders[1].contains(&stitched),
+            holders[2].clone()
+        ),
+        (true, true, vec![stitched]),
+        "the stitched work holds each raw range and the paused file"
+    );
+    assert_eq!(
+        readers_rows(&conn, stitched),
+        saved,
+        "the place and the note stand as saved"
+    );
+    assert_eq!(
+        (
+            (report.editions, report.members, report.ranged),
+            (report.retired_editions, report.unretired_editions),
+            (report.emptied_works, report.unfolded_works),
+        ),
+        ((2, 2, 2), (0, 0), (0, 0)),
+        "two books written, nothing retired or folded: {report:?}"
+    );
+    let changes = conn.total_changes();
+    let (commits, again) = commits_during(&mut conn, derive::derive);
+    assert_eq!(
+        (
+            commits,
+            conn.total_changes() - changes,
+            again.expect("derives again").retired_editions
+        ),
+        (0, 0, 0),
+        "a second derive commits, changes and retires nothing"
+    );
+}
+
+/// The file, and the page of it, that each page of an edition shows: `b`'s
+/// pages count from its own first, past `a`'s three, and none is past both.
+#[test]
+fn page_of_reads_each_page_from_its_files_first() {
+    let files = [("a", 3), ("b", 2)];
+
+    let read: Vec<Option<(&str, i64)>> = (0..6).map(|page| super::page_of(&files, page)).collect();
+
+    assert_eq!(
+        read,
+        [
+            Some(("a", 0)),
+            Some(("a", 1)),
+            Some(("a", 2)),
+            Some(("b", 0)),
+            Some(("b", 1)),
+            None
+        ]
+    );
 }

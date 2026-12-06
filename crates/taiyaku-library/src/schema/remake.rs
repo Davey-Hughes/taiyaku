@@ -1,6 +1,6 @@
 //! Migration 23 (O282, O284): every book's slug re-made from its series and
-//! volume by [`mint_slug`], and every derived title without its archive
-//! extension. A Rust pass because the slug rule is Rust.
+//! volume by [`mint_slug_before_ranges`], and every derived title without its
+//! archive extension. A Rust pass because the slug rule is Rust.
 //!
 //! **A `bridge:` row is left whole.** `taiyaku-serve`'s
 //! `works::row_id_for_document` finds one by its slug on every write, so a
@@ -23,7 +23,7 @@
 
 use rusqlite::Connection;
 
-use crate::import::{archive_stem, mint_slug};
+use crate::import::{archive_stem, mint_slug_before_ranges};
 
 /// The titles first, so a book with no series or volume is minted from the
 /// title it will show, as a new one is; then the park; then the mint.
@@ -43,7 +43,7 @@ pub(super) fn slugs_and_titles(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("parking the slugs to re-make: {e}"))?;
     for id in remade {
-        mint_slug(conn, id)?;
+        mint_slug_before_ranges(conn, id)?;
     }
     Ok(())
 }

@@ -15,7 +15,7 @@ export const READ_HELP = {
     'Set these before the directory’s first scan. To do that, add it with Don’t scan yet ticked, set them here, then press Scan directory.',
   /** Under Edition key. */
   editionKey:
-    'The name of the edition this directory’s volumes become, unless a rule says otherwise. Left empty, the key is raw. Two directories that hold the same volumes need different keys, such as en and ja: under one key, their copies of a volume become one long edition.',
+    'The name of the edition this directory’s volumes become, unless a rule says otherwise. Left empty, the key is raw. Two directories that hold the same volumes need different keys, such as en and ja: under one key, their copies of a volume become one edition that shows one of them.',
   /** Under Default kind. */
   defaultKind:
     'What this directory’s editions are, unless a rule says otherwise: raw, official or fan. It labels them; only the key decides which files make one edition.',

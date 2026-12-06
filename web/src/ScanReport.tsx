@@ -30,6 +30,7 @@
  * a test that enumerates the fields it expects has the same hole it is
  * checking for.
  */
+import { type RefObject, useLayoutEffect, useRef } from 'react'
 import type {
   Declined,
   Derived,
@@ -41,19 +42,21 @@ import type {
 import { scanCancelled, scanFailed } from './config'
 import { stepWord } from './scanFeed'
 
-/** One count, with the key the test counts on. */
+/** One count, with the key the test counts on; `cause` for one of Unreadable's. */
 function Count({
   field,
   label,
   n,
+  cause = false,
 }: {
   field: string
   label: string
   n: number
+  cause?: boolean
 }) {
   return (
     <div
-      className="count"
+      className={cause ? 'count cause' : 'count'}
       data-field={field}
       data-zero={n === 0 ? '' : undefined}
     >
@@ -64,7 +67,9 @@ function Count({
 }
 
 /**
- * One list of paths, drawn as its length and then its members.
+ * One list of paths, drawn as its length and then its members, the length
+ * in the row's number and the members in a value of their own after it, so
+ * the number keeps the numbers' column and the list goes under the label.
  *
  * The length is drawn even when it is zero, which is the whole point: an
  * empty list is a fact this report is making, not a section to skip.
@@ -73,21 +78,23 @@ function Paths({
   field,
   label,
   paths,
+  cause = false,
 }: {
   field: string
   label: string
   paths: string[]
+  cause?: boolean
 }) {
   return (
     <div
-      className="paths"
+      className={cause ? 'paths cause' : 'paths'}
       data-field={field}
       data-zero={paths.length === 0 ? '' : undefined}
     >
       <dt>{label}</dt>
-      <dd>
-        {paths.length}
-        {paths.length > 0 && (
+      <dd>{paths.length}</dd>
+      {paths.length > 0 && (
+        <dd>
           <ul>
             {paths.map((path, index) => (
               // `index` alongside `path`: `Excluder::build` can emit two
@@ -101,8 +108,8 @@ function Paths({
               </li>
             ))}
           </ul>
-        )}
-      </dd>
+        </dd>
+      )}
     </div>
   )
 }
@@ -116,9 +123,9 @@ function Orphans({ orphans }: { orphans: Orphan[] }) {
       data-zero={orphans.length === 0 ? '' : undefined}
     >
       <dt>Orphaned documents</dt>
-      <dd>
-        {orphans.length}
-        {orphans.length > 0 && (
+      <dd>{orphans.length}</dd>
+      {orphans.length > 0 && (
+        <dd>
           <ul>
             {orphans.map((orphan) => (
               <li key={orphan.path}>
@@ -130,8 +137,8 @@ function Orphans({ orphans }: { orphans: Orphan[] }) {
               </li>
             ))}
           </ul>
-        )}
-      </dd>
+        </dd>
+      )}
     </div>
   )
 }
@@ -145,9 +152,9 @@ function Declines({ declined }: { declined: Declined[] }) {
       data-zero={declined.length === 0 ? '' : undefined}
     >
       <dt>Documents this directory no longer keeps</dt>
-      <dd>
-        {declined.length}
-        {declined.length > 0 && (
+      <dd>{declined.length}</dd>
+      {declined.length > 0 && (
+        <dd>
           <ul>
             {declined.map((one) => (
               <li key={one.path}>
@@ -156,16 +163,16 @@ function Declines({ declined }: { declined: Declined[] }) {
               </li>
             ))}
           </ul>
-        )}
-      </dd>
+        </dd>
+      )}
     </div>
   )
 }
 
 /**
- * Why derivation made nothing of an entry: the total, then each cause — O90.
+ * Why derivation made nothing of an entry, or of a copy's height — O90.
  *
- * **One number cannot stand for four causes**, and a bare total cannot tell
+ * **One number cannot stand for five causes**, and a bare total cannot tell
  * RAR archives from an archive of HEIC pages. Each cause is its own row
  * with its own `data-field`, drawn at zero too, for this file's rule that an
  * empty row is a fact rather than a row to skip.
@@ -177,53 +184,62 @@ function Declines({ declined }: { declined: Declined[] }) {
  */
 function UnreadableCauses({ unreadable }: { unreadable: Unreadable }) {
   const formats = Object.entries(unreadable.by_format)
+  // Unreadable's row, then each cause as a row of the same list a step in
+  // under it, so each cause's number is in the column every number is in.
   return (
-    <div
-      className="unreadable-causes"
-      data-field="unreadable"
-      data-zero={unreadable.total === 0 ? '' : undefined}
-    >
-      <dt>Unreadable</dt>
-      <dd>
-        {unreadable.total}
-        <dl>
-          <div
-            className="paths"
-            data-field="unreadable.by_format"
-            data-zero={unreadable.refused_format === 0 ? '' : undefined}
-          >
-            <dt>In a format taiyaku does not read</dt>
-            <dd>
-              {unreadable.refused_format}
-              {formats.length > 0 && (
-                <ul>
-                  {formats.map(([format, n]) => (
-                    <li key={format}>
-                      <code>{format}</code> {n}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </dd>
-          </div>
-          <Paths
-            field="unreadable.uncounted"
-            label="Pages could not be counted"
-            paths={unreadable.uncounted}
-          />
-          <Paths
-            field="unreadable.vanished"
-            label="Gone before they could be hashed"
-            paths={unreadable.vanished}
-          />
-          <Count
-            field="unreadable.no_pages"
-            label="Holding no page images"
-            n={unreadable.no_pages}
-          />
-        </dl>
-      </dd>
-    </div>
+    <>
+      <div
+        className="count unreadable"
+        data-field="unreadable"
+        data-zero={unreadable.total === 0 ? '' : undefined}
+      >
+        <dt>Unreadable</dt>
+        <dd>{unreadable.total}</dd>
+      </div>
+      <div
+        className="paths cause"
+        data-field="unreadable.by_format"
+        data-zero={unreadable.refused_format === 0 ? '' : undefined}
+      >
+        <dt>In a format taiyaku does not read</dt>
+        <dd>{unreadable.refused_format}</dd>
+        {formats.length > 0 && (
+          <dd>
+            <ul>
+              {formats.map(([format, n]) => (
+                <li key={format}>
+                  <code>{format}</code> {n}
+                </li>
+              ))}
+            </ul>
+          </dd>
+        )}
+      </div>
+      <Paths
+        field="unreadable.uncounted"
+        label="Pages could not be counted"
+        paths={unreadable.uncounted}
+        cause
+      />
+      <Paths
+        field="unreadable.vanished"
+        label="Gone before they could be hashed or measured"
+        paths={unreadable.vanished}
+        cause
+      />
+      <Paths
+        field="unreadable.unmeasured"
+        label="Page height could not be measured"
+        paths={unreadable.unmeasured}
+        cause
+      />
+      <Count
+        field="unreadable.no_pages"
+        label="Holding no page images"
+        n={unreadable.no_pages}
+        cause
+      />
+    </>
   )
 }
 
@@ -309,6 +325,56 @@ function WalkSection({ walk, level }: { walk: Walk; level: ReportLevel }) {
 }
 
 /**
+ * Sets the columns of the scan report holding `section`, as
+ * `--report-column` on its `.scan-report`: as wide as its widest row with
+ * its label on one line beside its number (`admin.css`). Each section's
+ * list is copied out of the flow and laid out as one column at its
+ * max-content width, without the rows and lists of paths, which break
+ * anywhere and would ask for the whole page. Again once the faces have
+ * loaded, as a fallback face is wider. A `DeriveSection` in no scan report
+ * sets nothing.
+ */
+function useReportColumn(
+  section: RefObject<HTMLElement | null>,
+  drawn: Derived,
+) {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `drawn` is the trigger: new figures are new widths.
+  useLayoutEffect(() => {
+    const report = section.current?.closest<HTMLElement>('.scan-report')
+    if (report == null) return
+    let live = true
+    const measure = () => {
+      if (!live) return
+      let widest = 0
+      for (const one of report.querySelectorAll<HTMLElement>(
+        ':scope > section',
+      )) {
+        const copy = one.cloneNode(true) as HTMLElement
+        copy.dataset.measure = ''
+        copy.setAttribute('aria-hidden', 'true')
+        for (const away of copy.querySelectorAll(
+          '.report-heading, [role="alert"], [data-field="root"], [data-field] > dd + dd',
+        )) {
+          away.remove()
+        }
+        report.append(copy)
+        const list = copy.querySelector(':scope > dl')
+        widest = Math.max(widest, list?.getBoundingClientRect().width ?? 0)
+        copy.remove()
+      }
+      if (widest > 0) {
+        report.style.setProperty('--report-column', `${Math.ceil(widest)}px`)
+      }
+    }
+    measure()
+    void document.fonts?.ready.then(measure)
+    return () => {
+      live = false
+    }
+  }, [section, drawn])
+}
+
+/**
  * What derivation made of a pass, on its own.
  *
  * **Exported, because a root removal re-derives too.** `RemovalAnswer` carries
@@ -324,8 +390,10 @@ export function DeriveSection({
   derive: Derived
   level?: ReportLevel
 }) {
+  const own = useRef<HTMLElement>(null)
+  useReportColumn(own, derive)
   return (
-    <section className="derived">
+    <section className="derived" ref={own}>
       <ReportHeading level={level}>
         What derivation made of every library
       </ReportHeading>
@@ -388,6 +456,21 @@ export function DeriveSection({
           label="Editions whose move was refused"
           n={derive.unmoved_editions}
         />
+        <Count
+          field="unretired_editions"
+          label="Editions left standing though they hold a spare"
+          n={derive.unretired_editions}
+        />
+        <Count
+          field="dropped_page_flags"
+          label="Page flags dropped with the copy they marked"
+          n={derive.dropped_page_flags}
+        />
+        <Count
+          field="dropped_alignments"
+          label="Alignments dropped where no pair matches the copies shown"
+          n={derive.dropped_alignments}
+        />
         <Paths
           field="unfoldable"
           label="Could not fold"
@@ -417,6 +500,22 @@ export function DeriveSection({
         <Count field="editions" label="Editions" n={derive.editions} />
         <Count field="members" label="Members" n={derive.members} />
         <Count field="merged" label="Merged" n={derive.merged} />
+        <Count field="spares" label="Spare copies" n={derive.spares} />
+        <Count
+          field="copy_editions"
+          label="Copies shown as editions of their own"
+          n={derive.copy_editions}
+        />
+        <Count
+          field="ranged"
+          label="Books named by a range of volumes"
+          n={derive.ranged}
+        />
+        <Count
+          field="retired_editions"
+          label="Editions retired, each file a spare, shown elsewhere or gone"
+          n={derive.retired_editions}
+        />
         <Count
           field="joined"
           label="Volumes joined by content"

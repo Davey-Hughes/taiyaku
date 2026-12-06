@@ -52,10 +52,12 @@
  * it names none; a hold a scan explains is read again as the feed marks the
  * status stale at the scan's end. It is read once, too, at a refusal of the
  * removal for a hold, which the page may not be drawing. A scan holds none
- * of Rename…, Add directory… and Match editions by page content; the
- * removal holds all three, and the Directories table draws its paths without
- * links while it is open: a directory's page offers Scan directory, Move…
- * and Remove… on a directory the removal is taking.
+ * of Rename…, Add directory… and the two switches under Matching, Match
+ * editions by page content and Show each copy as an edition of its own,
+ * though the server refuses the second's change while a scan runs, since it
+ * derives; the removal holds all four, and the Directories table draws its
+ * paths without links while it is open: a directory's page offers Scan
+ * directory, Move… and Remove… on a directory the removal is taking.
  *
  * **The passes are drawn apart from the scans**, the fingerprint pass's and
  * the match pass's, each a line and a Cancel of its own after theirs while
@@ -103,13 +105,14 @@ import {
   removalHold,
   renameLibrary,
   SCAN_OFF_WORDS,
+  setEachCopyAnEdition,
   setMatchByContent,
   startLibraryScan,
 } from './libraries'
 import { linkedPlace } from './linkedPlace'
 import { messageOf, sentenceOf } from './message'
 import { NameClash } from './NameClash'
-import { libraryScan, ROOTS } from './pageReads'
+import { invalidateLibraryViews, libraryScan, ROOTS } from './pageReads'
 import { PassLine } from './PassLine'
 import { PathWithBreaks } from './PathWithBreaks'
 import { Refusal } from './Refusal'
@@ -418,8 +421,69 @@ const heldWhileScanning = (dir: LibraryDir): string[] => [
 /** Save's words while a rename is out, and the width Save keeps for them. */
 const SAVING = 'Saving…'
 
-/** The switch's label, which names it too in a refusal said once its page has gone. */
+/** The switches' labels, which name them too in a refusal said once their page has gone. */
 const MATCH_WORDS = 'Match editions by page content'
+const COPIES_WORDS = 'Show each copy as an edition of its own'
+
+/**
+ * One of a library's switches, drawn from the server's answer, never the
+ * press, so a refused switch leaves its box as it was. `listed` is what the
+ * list says. Held while its send is out, by a ref as well, as `writing` is:
+ * two presses before a render both read false. The value an answer set is
+ * drawn until the list read after it says so, as `renamed` is.
+ */
+function useLibrarySwitch(
+  listed: boolean,
+  drawn: { readonly current: boolean },
+  onLateRefusal: ((sentence: string) => void) | undefined,
+) {
+  const [held, setHeld] = useState(false)
+  const holding = useRef(false)
+  /** Why the last send was refused. Drawn under its row. */
+  const [failure, setFailure] = useState<string | undefined>()
+  /** The value an answer set; `from` is what the list said as it was sent. */
+  const [answered, setAnswered] = useState<{ from: boolean; to: boolean }>()
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `listed` is the trigger: the list has been read again, and its value is the one to draw.
+  useEffect(() => {
+    setAnswered(undefined)
+  }, [listed])
+  /**
+   * Sends `press`, which answers the value the server holds, then runs
+   * `after`. A refusal is drawn under the row, or said as `unsaved` and its
+   * sentence once the page has gone.
+   */
+  const send = (
+    press: () => Promise<boolean>,
+    unsaved: string,
+    after: () => void,
+  ) => {
+    if (holding.current) return
+    holding.current = true
+    setHeld(true)
+    setFailure(undefined)
+    const from = listed
+    press()
+      .then((to) => {
+        holding.current = false
+        setHeld(false)
+        setAnswered({ from, to })
+        after()
+      })
+      .catch((err: unknown) => {
+        holding.current = false
+        setHeld(false)
+        const sentence = sentenceOf(err)
+        if (drawn.current) setFailure(sentence)
+        else onLateRefusal?.(`${unsaved} (${sentence}).`)
+      })
+  }
+  return {
+    held,
+    failure,
+    on: answered?.from === listed ? answered.to : listed,
+    send,
+  }
+}
 
 export function LibraryPage({
   library,
@@ -476,23 +540,16 @@ export function LibraryPage({
   useEffect(() => {
     setRenamed(undefined)
   }, [library?.name])
-  /**
-   * The switch's send is out. A ref as well, as `writing` is: two presses
-   * before a render both read false.
-   */
-  const [switching, setSwitching] = useState(false)
-  const switchingRef = useRef(false)
-  /** Why the last switch was refused. Drawn under its box. */
-  const [switchFailure, setSwitchFailure] = useState<string | undefined>()
-  /**
-   * The switch an answer set, drawn until the list read after it says so, as
-   * `renamed` is: `from` is what the list said as it was sent.
-   */
-  const [switched, setSwitched] = useState<{ from: boolean; to: boolean }>()
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `library.match_by_content` is the trigger: the list has been read again, and its switch is the one to draw.
-  useEffect(() => {
-    setSwitched(undefined)
-  }, [library?.match_by_content])
+  const matchSwitch = useLibrarySwitch(
+    library?.match_by_content === true,
+    drawn,
+    onLateRefusal,
+  )
+  const copiesSwitch = useLibrarySwitch(
+    library?.each_copy_an_edition === true,
+    drawn,
+    onLateRefusal,
+  )
   const [adding, setAdding] = useState(false)
   /**
    * Don’t scan yet (schedule Off), unticked as the picker opens so that no
@@ -891,10 +948,6 @@ export function LibraryPage({
   }
 
   const title = renamed?.from === library.name ? renamed.to : library.name
-  const matchesByContent =
-    switched?.from === library.match_by_content
-      ? switched.to
-      : library.match_by_content
   const pass = fingerprintJob(feed, library.id)
   const matching = matchJob(feed, library.id)
   /**
@@ -1057,28 +1110,33 @@ export function LibraryPage({
    * answers, so a refusal has nothing to put back.
    */
   const switchMatching = (on: boolean) => {
-    if (switchingRef.current) return
-    switchingRef.current = true
-    setSwitching(true)
-    setSwitchFailure(undefined)
-    const from = library.match_by_content
-    setMatchByContent(library.id, on)
-      .then((answer) => {
-        switchingRef.current = false
-        setSwitching(false)
-        setSwitched({ from, to: answer.match_by_content })
+    matchSwitch.send(
+      () =>
+        setMatchByContent(library.id, on).then(
+          (answer) => answer.match_by_content,
+        ),
+      `${MATCH_WORDS} for ${library.name} was not saved`,
+      onChanged,
+    )
+  }
+
+  /**
+   * As `switchMatching`. A change derives before the server answers, moving
+   * copies between spares and editions, so every Library view is read again
+   * as well as the list.
+   */
+  const switchCopies = (on: boolean) => {
+    copiesSwitch.send(
+      () =>
+        setEachCopyAnEdition(library.id, on).then(
+          (answer) => answer.each_copy_an_edition === true,
+        ),
+      `${COPIES_WORDS} for ${library.name} was not saved`,
+      () => {
+        void invalidateLibraryViews()
         onChanged()
-      })
-      .catch((err: unknown) => {
-        switchingRef.current = false
-        setSwitching(false)
-        const sentence = sentenceOf(err)
-        if (drawn.current) setSwitchFailure(sentence)
-        else
-          onLateRefusal?.(
-            `${MATCH_WORDS} for ${library.name} was not saved (${sentence}).`,
-          )
-      })
+      },
+    )
   }
 
   /** Rejects on a refusal, which is what keeps the picker's typed path. */
@@ -1497,14 +1555,38 @@ export function LibraryPage({
               id={ids.control}
               name="match-by-content"
               aria-describedby={ids.help}
-              aria-disabled={switching}
+              aria-disabled={matchSwitch.held}
               disabled={removing}
-              checked={matchesByContent}
+              checked={matchSwitch.on}
               onChange={(e) => switchMatching(e.target.checked)}
             />
           )}
         </Row>
-        {switchFailure !== undefined && <Refusal>{switchFailure}</Refusal>}
+        {matchSwitch.failure !== undefined && (
+          <Refusal>{matchSwitch.failure}</Refusal>
+        )}
+        <Row
+          check
+          label={COPIES_WORDS}
+          help="Where a volume is found more than once, shows every copy as an edition of its own (raw-2, raw-3, …) rather than its best copy with the rest kept as spares. Changing it rebuilds the editions at once."
+        >
+          {(ids) => (
+            // Held as the box above is, and for the same reasons.
+            <input
+              type="checkbox"
+              id={ids.control}
+              name="each-copy-an-edition"
+              aria-describedby={ids.help}
+              aria-disabled={copiesSwitch.held}
+              disabled={removing}
+              checked={copiesSwitch.on}
+              onChange={(e) => switchCopies(e.target.checked)}
+            />
+          )}
+        </Row>
+        {copiesSwitch.failure !== undefined && (
+          <Refusal>{copiesSwitch.failure}</Refusal>
+        )}
       </Section>
 
       <RemovalSection title="Removal">

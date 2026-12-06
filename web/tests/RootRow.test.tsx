@@ -822,6 +822,7 @@ describe('RootRow', () => {
             by_format: {},
             uncounted: [],
             vanished: [],
+            unmeasured: [],
             no_pages: 0,
           },
           suppressed: 0,
@@ -856,6 +857,13 @@ describe('RootRow', () => {
           unwritten_alignments: 0,
           moved_editions: 0,
           unmoved_editions: 0,
+          spares: 0,
+          copy_editions: 0,
+          ranged: 0,
+          retired_editions: 0,
+          unretired_editions: 0,
+          dropped_page_flags: 0,
+          dropped_alignments: 0,
         },
       },
       last_scan_at: '2026-09-04 12:00:00',
@@ -1248,7 +1256,7 @@ describe('RootRow', () => {
       'Set these before the directory’s first scan. To do that, add it with Don’t scan yet ticked, set them here, then press Scan directory.',
     )
     expect(help('Edition key')).toBe(
-      'The name of the edition this directory’s volumes become, unless a rule says otherwise. Left empty, the key is raw. Two directories that hold the same volumes need different keys, such as en and ja: under one key, their copies of a volume become one long edition.',
+      'The name of the edition this directory’s volumes become, unless a rule says otherwise. Left empty, the key is raw. Two directories that hold the same volumes need different keys, such as en and ja: under one key, their copies of a volume become one edition that shows one of them.',
     )
     expect(help('Default kind')).toBe(
       'What this directory’s editions are, unless a rule says otherwise: raw, official or fan. It labels them; only the key decides which files make one edition.',

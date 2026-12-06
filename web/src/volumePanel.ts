@@ -16,10 +16,12 @@ import {
   useState,
 } from 'react'
 import type { BrowsePrefs } from './browseModule'
+import { pickCopy, unpickCopy } from './copies'
 import { useOnReveal } from './pageSlot'
 import { landFocus } from './landFocus'
 import {
   type AlignmentCard,
+  type CopySet,
   type EditionCard,
   type KeptApart,
   work as fetchWork,
@@ -27,7 +29,7 @@ import {
   type WorkDetail,
 } from './library'
 import type { TitleFlush } from './MetadataEditor'
-import { messageOf } from './message'
+import { messageOf, sentenceOf } from './message'
 import { invalidateLibraryViews } from './pageReads'
 
 /**
@@ -55,14 +57,78 @@ function detailOf(w: WorkDetail): Detail {
   }
 }
 
+/** The value of a group's Automatic choice, which no digest can be. */
+export const AUTOMATIC = 'automatic'
+
+/** A group of copies a volume's panel offers a choice of shown copy in. */
+export interface CopyGroup {
+  /** Each copy offered, by its digest, and the edition its pick names. */
+  offered: { sha256: string; key: string }[]
+  /** The stored choice: the digest a pick names, else `AUTOMATIC`. */
+  stored: string
+}
+
+/**
+ * Group `group` of `editions`: `copies:<key>`, edition `key`'s copies, each
+ * set of bytes once as a pick names bytes; or `set:<key>`, the editions of
+ * the set keeping key `key`, each its own copy. None where none is drawn.
+ */
+export function copyGroupOf(
+  editions: EditionCard[],
+  group: string,
+): CopyGroup | undefined {
+  const at = group.indexOf(':')
+  const key = group.slice(at + 1)
+  if (group.slice(0, at) === 'copies') {
+    const copies = editions.find((e) => e.key === key)?.copies ?? []
+    if (copies.length === 0) return undefined
+    const digests = [...new Set(copies.map((c) => c.sha256))]
+    return {
+      offered: digests.map((sha256) => ({ sha256, key })),
+      stored: copies.find((c) => c.picked)?.sha256 ?? AUTOMATIC,
+    }
+  }
+  const sets = editions.flatMap((e) =>
+    e.set?.key === key ? [{ key: e.key, set: e.set as CopySet }] : [],
+  )
+  if (sets.length < 2) return undefined
+  return {
+    offered: sets.map(({ key: own, set }) => ({
+      sha256: set.sha256,
+      key: own,
+    })),
+    stored: sets.find(({ set }) => set.picked)?.set.sha256 ?? AUTOMATIC,
+  }
+}
+
+/**
+ * What press `what` on volume `title`'s marks, refused with `why` once its
+ * panel had closed, says at the head of the page.
+ */
+function lateSentence(what: string, title: string, why: string): string {
+  const at = what.indexOf(':')
+  const kind = what.slice(0, at)
+  if (kind === 'split') {
+    return `${what.slice(at + 1)} was not split off ${title} (${why}).`
+  }
+  if (kind === 'undo') return `The Split on ${title} was not undone (${why}).`
+  return `The copy shown for ${title} was not changed (${why}).`
+}
+
+/** `record` without `key`. */
+function without<T>(record: Record<string, T>, key: string): Record<string, T> {
+  const { [key]: _gone, ...rest } = record
+  return rest
+}
+
 /**
  * Where focus goes once a press's answer has been read again: the button
- * named `name` of the first of `pairs` drawn, else the panel.
+ * named `name` of the first of `pairs` drawn, or the copies' radio whose
+ * `data-choice` is `choice`, else the panel.
  */
-export interface Landing {
-  name: 'split' | 'undo-split'
-  pairs: number[]
-}
+export type Landing =
+  | { name: 'split' | 'undo-split'; pairs: number[] }
+  | { choice: string }
 
 /**
  * Whether a press at `event`'s point lands on `scroller`'s scrollbar: past the
@@ -111,11 +177,37 @@ export interface PanelScreen {
   /** A value whose change lays the panel again (Series: `layout`). */
   laidFor?: unknown
   /**
+   * The series or library the address names. A move to another reuses the
+   * screen and is leaving the page all the same, so the open panel, its
+   * refusals and the notices go with it.
+   */
+  page: unknown
+  /**
    * The element of `tile` a close by Escape gives focus back to. Called as
    * passed by the render that opened the panel or changed the mode, so what
    * it closes over is that render's.
    */
   backTo: (tile: HTMLElement) => HTMLElement | null
+  /**
+   * Which list of tiles the panel is drawn in, where the page draws its
+   * tiles anew while it stays (Library's grid and its search hits): a change
+   * closes the open panel and drops its refusals, as a list drawn anew opens
+   * none, and keeps every press out, choice held and notice.
+   */
+  drawn?: unknown
+  /**
+   * Says a refusal that lands while its panel is not drawn, in place of this
+   * hook's own `late`: another hook's `sayLate`, where the page draws one
+   * list of notices for the panels of two screens (Library's Continue row
+   * and its grid), so they are said in the order they landed.
+   */
+  onLateRefusal?: (sentence: string) => void
+  /**
+   * Hears that a press on `slug`'s marks has answered, its derive run:
+   * another hook's `forget`, where two screens on one page each read a
+   * work's detail of their own (Library's Continue row and its grid).
+   */
+  onDerived?: (slug: string) => void
 }
 
 /** What `useVolumePanel(screen)` answers. */
@@ -149,10 +241,46 @@ export interface PanelState {
    * focused with `options`.
    */
   refocus: (target: HTMLElement | null, options?: FocusOptions) => () => void
-  /** For `VolumePanel`'s marks: the reads after a Split or an Undo answered in `slug`'s panel. */
+  /** For `VolumePanel`'s marks: the reads after a Split, an Undo or a pick answered in `slug`'s panel. */
   rereadAfterMatch: (slug: string, to: Landing) => Promise<void>
   /** For `VolumePanel`'s marks: focus onto the open panel itself. */
   focusPanel: () => void
+  /** Each volume's press out on its marks, by slug, as `press` named it. */
+  out: Readonly<Record<string, string>>
+  /**
+   * Why each volume's last press on its marks was refused, by slug, until
+   * its panel closes.
+   */
+  refused: Readonly<Record<string, string>>
+  /**
+   * The refusals that landed while their panel was not drawn, oldest first,
+   * each said once at the head of the page until the page is left, or is
+   * shown again from under a reader opened after it was said.
+   */
+  late: readonly { n: number; sentence: string }[]
+  /** Adds `sentence` to `late`: another screen's `onLateRefusal`. */
+  sayLate: (sentence: string) => void
+  /** Drops `slug`'s refusal, as a new question is asked. */
+  forgetRefusal: (slug: string) => void
+  /**
+   * Drops `slug`'s detail, read before a derive another screen's press ran:
+   * its panel open now reads it again, and one opened later reads it anew.
+   */
+  forget: (slug: string) => void
+  /**
+   * Sends `run` as volume `slug`'s one press out on its marks, unless one
+   * is, then reads again; whether it went. `answered` runs as it answers.
+   */
+  press: (
+    slug: string,
+    what: string,
+    run: () => Promise<Landing>,
+    answered?: () => void,
+  ) => boolean
+  /** The latest choice of shown copy not yet stored, by slug and group. */
+  choices: Readonly<Record<string, Readonly<Record<string, string>>>>
+  /** Holds `choice` for `slug`'s group `group`, sent once no press is out. */
+  chooseCopy: (slug: string, group: string, choice: string) => void
 }
 
 /**
@@ -166,6 +294,10 @@ export function useVolumePanel({
   follow,
   laidFor,
   backTo,
+  page,
+  drawn,
+  onLateRefusal,
+  onDerived,
 }: PanelScreen): PanelState {
   const [open, setOpen] = useState<string | undefined>()
   // Keyed by slug and kept for the life of the page. **The cache is what makes
@@ -178,20 +310,73 @@ export function useVolumePanel({
   // it is drawn, so a cached detail stays valid, and a leftover `open` that
   // no tile drawn now carries draws no panel.
   const [detail, setDetail] = useState<Record<string, Detail>>({})
+  /** `detail` as last set, for a press sent from outside a render. */
+  const detailNow = useRef<Record<string, Detail>>({})
+  const putDetail = (
+    next: (prev: Record<string, Detail>) => Record<string, Detail>,
+  ) => {
+    detailNow.current = next(detailNow.current)
+    setDetail(detailNow.current)
+  }
+  // A volume's press on its marks, and a choice of copy held behind it, live
+  // here rather than in its panel, which a close unmounts: the latest choice
+  // must still go, and a panel opened again must not send a second press
+  // while one is out. `outNow` and `choicesNow` are read synchronously.
+  const [out, setOut] = useState<Record<string, string>>({})
+  const outNow = useRef<Set<string>>(new Set())
+  const [refused, setRefused] = useState<Record<string, string>>({})
+  const [late, setLate] = useState<{ n: number; sentence: string }[]>([])
+  /** Tells two late refusals in the same words apart. */
+  const lateCount = useRef(0)
+  /** `lateCount` as the page was last hidden under a reader. */
+  const saidBeforeHide = useRef(0)
+  // The Activity that hides the page under a reader runs this cleanup, as it
+  // runs the scroll keeper's: a notice said by then is the one the reveal
+  // takes away, and one said while hidden is first seen once it is shown.
+  useLayoutEffect(
+    () => () => {
+      saidBeforeHide.current = lateCount.current
+    },
+    [],
+  )
+  const sayLate = (sentence: string) => {
+    const n = ++lateCount.current
+    setLate((prev) => [...prev, { n, sentence }])
+  }
+  const [choices, setChoices] = useState<
+    Record<string, Record<string, string>>
+  >({})
+  const choicesNow = useRef<Record<string, Record<string, string>>>({})
+  /** The choice whose request is out, by slug. */
+  const choiceOut = useRef<Record<string, { group: string; choice: string }>>(
+    {},
+  )
   // `detail[slug] !== undefined` only tells us a request has *settled* — a
   // second `reveal()` for the same slug while the first is still in flight
   // would sail past it and fire again. That is not hypothetical: in
   // `on-select` mode a tile carries both `onMouseEnter` and
   // `onFocusCapture`, and a real click moves focus to the link before the
   // click fires, so hovering a tile and then clicking it routes through
-  // both handlers before the first request can have returned. A `Set` of
-  // slugs currently in flight, marked *before* the fetch is issued, closes
-  // that gap; a `ref` rather than `useState` so marking it is synchronous
+  // both handlers before the first request can have returned. An entry for
+  // each slug in flight, made *before* the fetch is issued, closes that gap;
+  // a `ref` rather than `useState` so marking it is synchronous
   // and never itself schedules a render. It must not double as a loading
   // sentinel in `detail` — the "Reading…" state is `detail[slug] ===
   // undefined`, and seeding that with a placeholder would change what the
   // panel shows while the real request is still outstanding.
-  const pending = useRef<Set<string>>(new Set())
+  const pending = useRef<Map<string, () => boolean>>(new Map())
+  /**
+   * The number of the newest detail read sent for each volume, by slug. A
+   * read is drawn only while it is its volume's newest: an older one landing
+   * after a newer one would draw over it what the newer read replaced.
+   */
+  const newestRead = useRef<Record<string, number>>({})
+  /** Numbers a read of `slug` sent now; whether it is still the newest. */
+  const sendRead = (slug: string) => {
+    const mine = (newestRead.current[slug] ?? 0) + 1
+    newestRead.current[slug] = mine
+    return () => newestRead.current[slug] === mine
+  }
   /**
    * The open volume's panel: its editor, its alignment detail and, in
    * `button` mode, ↓ Download.
@@ -215,15 +400,45 @@ export function useVolumePanel({
   const refocusing = useRef(false)
   /** The `choosePanel` call `leave` made. */
   const leaving = useRef<symbol>(undefined)
-  // A page shown again from under a reader arrives with no panel open, as
-  // any arrival does, and a change waiting on the editor's save is dropped
-  // with it: the panel left open would be drawn over the page come back to.
-  useOnReveal(() => {
+  // A page shown again from under a reader, or rendered for another series or
+  // library, arrives with no panel open and no refusal drawn, and a change
+  // waiting on the editor's save is dropped with it: a panel left open would
+  // be drawn again, with its refusals, over the page come back to.
+  const [arrivals, setArrivals] = useState(0)
+  const arrive = () => {
     setOpen(undefined)
+    setRefused({})
+    setArrivals((n) => n + 1)
+  }
+  // The refs go as the arrival commits, not in its render: a render dropped
+  // before it commits leaves the page drawn with its panel, which a refusal
+  // is then drawn in and a change waiting on the editor's save still follows.
+  // `leaving` is left: `held` counts it only while it is `choosing`, cleared
+  // here, and every later call is a new symbol.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `arrivals` is the trigger; the body writes only refs.
+  useLayoutEffect(() => {
     opened.current = undefined
     choosing.current = undefined
-    leaving.current = undefined
+  }, [arrivals])
+  useOnReveal(() => {
+    arrive()
+    const hidden = saidBeforeHide.current
+    setLate((prev) => prev.filter((one) => one.n > hidden))
   })
+  // A move drops every notice too, in the render that draws the page moved to.
+  const [arrivedAt, setArrivedAt] = useState(page)
+  if (arrivedAt !== page) {
+    setArrivedAt(page)
+    arrive()
+    setLate([])
+  }
+  // A list of tiles drawn anew, or drawn away, arrives with no panel open
+  // and no refusal drawn, as a page does, and keeps the page's notices.
+  const [drawnAt, setDrawnAt] = useState(drawn)
+  if (drawnAt !== drawn) {
+    setDrawnAt(drawn)
+    arrive()
+  }
 
   // The screen lays the open panel as it opens and while it stays open, and
   // again when `laidFor` changes.
@@ -254,6 +469,12 @@ export function useVolumePanel({
       const answer =
         next === opened.current ? null : (editor.current?.flush() ?? null)
       if (answer === null) {
+        // A refusal answers a press made in its panel and goes as that panel
+        // closes, so a panel opened again shows none from before.
+        const was = opened.current
+        if (was !== undefined && was !== next) {
+          setRefused((prev) => without(prev, was))
+        }
         opened.current = next
         setOpen(next)
         after?.()
@@ -349,45 +570,226 @@ export function useVolumePanel({
     }
   }, [open, mode])
 
-  const reveal = (slug: string) => {
-    choosePanel(slug)
-    if (detail[slug] !== undefined || pending.current.has(slug)) return
-    pending.current.add(slug)
+  /**
+   * Sends a read of `slug`'s detail, drawn as it lands while it is the newest
+   * sent; then hands `sendChoice` a choice held for `slug`, which may wait on
+   * this read.
+   */
+  const readDetail = (slug: string) => {
+    const newest = sendRead(slug)
+    pending.current.set(slug, newest)
+    /** Clears the entry when it is still this read's; whether to draw it. */
+    const landed = () => {
+      if (pending.current.get(slug) === newest) pending.current.delete(slug)
+      return newest()
+    }
     fetchWork(slug)
       .then((w) => {
-        pending.current.delete(slug)
-        setDetail((prev) => ({ ...prev, [slug]: detailOf(w) }))
+        if (landed()) putDetail((prev) => ({ ...prev, [slug]: detailOf(w) }))
       })
       .catch((err: unknown) => {
-        pending.current.delete(slug)
-        setDetail((prev) => ({
+        if (!landed()) return
+        putDetail((prev) => ({
           ...prev,
           [slug]: { error: messageOf(err) },
         }))
       })
+      .then(() => {
+        sendChoice(slug)
+      })
+  }
+
+  const reveal = (slug: string) => {
+    choosePanel(slug)
+    // An entry is the check of its read: once a newer read has overtaken it,
+    // that read draws nothing, so it holds back no read sent now.
+    if (detail[slug] !== undefined || pending.current.get(slug)?.() === true) {
+      return
+    }
+    readDetail(slug)
   }
 
   /**
-   * After a Split or an Undo of volume `slug`'s panel has answered: the views
-   * drawn are read again, and the volume's detail with it, since the derive the
-   * press ran moves editions between works. Every other volume's detail is
-   * dropped, to be read again as its panel opens, since the derive can have
-   * moved its marks too. Resolves once the volume's read has landed, so the
-   * panel's press is held until it draws the new state.
+   * After a Split, an Undo or a pick of volume `slug`'s panel has answered:
+   * the views drawn are read again, and the volume's detail with it, since the
+   * derive the press ran moves editions between works and copies between
+   * editions. Every other volume's detail but the open panel's is dropped,
+   * since the derive can have moved its marks too, to be read again as its
+   * panel opens. Resolves once the volume's read has landed, so the panel's
+   * press is held until it draws the new state.
    */
   const rereadAfterMatch = (slug: string, to: Landing): Promise<void> => {
+    onDerived?.(slug)
     if (works !== undefined) pressedOn.current = { slug, from: works }
     void invalidateLibraryViews()
-    setDetail((prev) => {
-      const kept = prev[slug]
-      return kept === undefined ? {} : { [slug]: kept }
-    })
-    return fetchWork(slug)
-      .then(detailOf, (err: unknown): Detail => ({ error: messageOf(err) }))
-      .then((next) => {
-        landing.current = { ...to, slug }
-        setDetail((prev) => ({ ...prev, [slug]: next }))
+    const shown = opened.current
+    // A read still out for a volume whose detail goes was sent before the
+    // derive: a number taken for it now keeps it from being drawn, and its
+    // panel, opened again, reads anew.
+    for (const [one, last] of Object.entries(newestRead.current)) {
+      if (one !== slug && one !== shown) newestRead.current[one] = last + 1
+    }
+    putDetail((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).filter(([one]) => one === slug || one === shown),
+      ),
+    )
+    /** `one`'s detail read again, or `undefined` once a newer read is sent. */
+    const readAgain = (one: string): Promise<Detail | undefined> => {
+      const newest = sendRead(one)
+      return fetchWork(one)
+        .then(detailOf, (err: unknown): Detail => ({ error: messageOf(err) }))
+        .then((next) => (newest() ? next : undefined))
+    }
+    // The panel open now, when another volume's, keeps its detail drawn and
+    // is read again at once: nothing else reads it while it stays open.
+    if (shown !== undefined && shown !== slug) {
+      void readAgain(shown).then((next) => {
+        if (next === undefined) return
+        putDetail((prev) => ({ ...prev, [shown]: next }))
       })
+    }
+    return readAgain(slug).then((next) => {
+      if (next === undefined) return
+      landing.current = { ...to, slug }
+      putDetail((prev) => ({ ...prev, [slug]: next }))
+    })
+  }
+
+  const forget = (slug: string) => {
+    if (opened.current === slug) {
+      readDetail(slug)
+      return
+    }
+    // A read still out was sent before that derive.
+    newestRead.current[slug] = (newestRead.current[slug] ?? 0) + 1
+    putDetail((prev) => without(prev, slug))
+  }
+
+  /** Sets, or with none drops, the choice held for `slug`'s `group`. */
+  const putChoice = (slug: string, group: string, choice?: string) => {
+    const kept = without(choicesNow.current[slug] ?? {}, group)
+    const next = choice === undefined ? kept : { ...kept, [group]: choice }
+    choicesNow.current = { ...choicesNow.current, [slug]: next }
+    setChoices(choicesNow.current)
+  }
+
+  const press = (
+    slug: string,
+    what: string,
+    run: () => Promise<Landing>,
+    answered?: () => void,
+  ): boolean => {
+    if (outNow.current.has(slug)) return false
+    outNow.current.add(slug)
+    setOut((prev) => ({ ...prev, [slug]: what }))
+    setRefused((prev) => without(prev, slug))
+    run()
+      .then(
+        (to) => {
+          answered?.()
+          return rereadAfterMatch(slug, to)
+        },
+        (err: unknown) => {
+          const sent = choiceOut.current[slug]
+          // A refused choice gives way to the stored state.
+          if (sent !== undefined) putChoice(slug, sent.group)
+          // Said into its panel while that panel is drawn, as `box` is
+          // attached only then: not once it has closed, where the page draws
+          // no tile for it, or while the page is hidden under a reader. A
+          // panel not drawn opens again on the stored state, so the refusal
+          // is said on the page instead, as the Configuration screens say one
+          // whose form has gone; it names the volume, so it reads true on any
+          // page.
+          if (opened.current === slug && openPanel.current !== null) {
+            setRefused((prev) => ({ ...prev, [slug]: sentenceOf(err) }))
+          } else {
+            const title = works?.find((w) => w.slug === slug)?.title ?? slug
+            const sentence = lateSentence(what, title, sentenceOf(err))
+            ;(onLateRefusal ?? sayLate)(sentence)
+          }
+        },
+      )
+      .finally(() => {
+        outNow.current.delete(slug)
+        setOut((prev) => without(prev, slug))
+        const sent = choiceOut.current[slug]
+        if (sent !== undefined) {
+          choiceOut.current = without(choiceOut.current, slug)
+          if (choicesNow.current[slug]?.[sent.group] === sent.choice) {
+            putChoice(slug, sent.group)
+          }
+        }
+        sendChoice(slug)
+      })
+    return true
+  }
+
+  /**
+   * Where focus goes once a choice's answer is drawn: the radio of `group`
+   * focus is on now, which a redraw that moves its row can take focus from,
+   * else the one for `choice`.
+   */
+  const choiceLanding = (group: string, choice: string): Landing => {
+    const on = document.activeElement
+    const now =
+      on instanceof HTMLInputElement &&
+      on.dataset.choice?.startsWith(`${group}:`) === true
+        ? on.dataset.choice
+        : undefined
+    return { choice: now ?? `${group}:${choice}` }
+  }
+
+  /**
+   * With no press out on `slug`'s marks, sends the first choice held for it
+   * that still differs from the stored state as the volume was last read. A
+   * choice whose copy that read no longer offers, or that is stored, or whose
+   * read failed, is dropped: a choice is kept only while a press or a read
+   * holds it back.
+   */
+  const sendChoice = (slug: string) => {
+    if (outNow.current.has(slug)) return
+    const known = detailNow.current[slug]
+    const chosen = Object.entries(choicesNow.current[slug] ?? {})
+    if (known === undefined) {
+      // A derive answered in another volume drops this one's detail, and
+      // with it the state the choice must be sent against: a read sent now
+      // is made after that derive, and sends the choice as it lands. One
+      // already out and still the newest does the same.
+      if (chosen.length > 0 && pending.current.get(slug)?.() !== true) {
+        readDetail(slug)
+      }
+      return
+    }
+    for (const [group, choice] of chosen) {
+      const copies =
+        'error' in known ? undefined : copyGroupOf(known.editions, group)
+      const row = copies?.offered.find((one) => one.sha256 === choice)
+      if (
+        copies === undefined ||
+        choice === copies.stored ||
+        (choice !== AUTOMATIC && row === undefined)
+      ) {
+        putChoice(slug, group)
+        continue
+      }
+      choiceOut.current = { ...choiceOut.current, [slug]: { group, choice } }
+      press(
+        slug,
+        choice === AUTOMATIC ? `unpick:${copies.stored}` : `pick:${choice}`,
+        () =>
+          (choice === AUTOMATIC || row === undefined
+            ? unpickCopy(copies.stored)
+            : pickCopy(choice, slug, row.key)
+          ).then(() => choiceLanding(group, choice)),
+      )
+      return
+    }
+  }
+
+  const chooseCopy = (slug: string, group: string, choice: string) => {
+    putChoice(slug, group, choice)
+    sendChoice(slug)
   }
 
   /**
@@ -428,16 +830,28 @@ export function useVolumePanel({
     landing.current = undefined
     const box = openPanel.current
     if (box === null || opened.current !== to.slug) return
-    // Focus the person has put elsewhere meanwhile stays where they put it.
+    // Focus the person has put elsewhere meanwhile stays where they put it;
+    // after a choice of copy, anywhere at all, as the radio keeps its own.
     const now = document.activeElement
     if (now !== null && now !== document.body && !box.contains(now)) return
-    const target = to.pairs
-      .map((pair) =>
-        box.querySelector<HTMLElement>(
-          `button[name="${to.name}"][data-pair="${pair}"]`,
-        ),
-      )
-      .find((button): button is HTMLElement => button !== null)
+    if ('choice' in to && now !== null && now !== document.body) return
+    // A choice's radio is found by its `data-choice` compared, not put in a
+    // selector: an edition key is free text, and a `"` or `\` in one would
+    // make the selector throw or match nothing.
+    const target =
+      'pairs' in to
+        ? to.pairs
+            .map((pair) =>
+              box.querySelector<HTMLElement>(
+                `button[name="${to.name}"][data-pair="${pair}"]`,
+              ),
+            )
+            .find((button): button is HTMLElement => button !== null)
+        : [
+            ...box.querySelectorAll<HTMLInputElement>(
+              'input[type="radio"][data-choice]',
+            ),
+          ].find((radio) => radio.dataset.choice === to.choice)
     if (target === undefined) focusPanel()
     else target.focus({ preventScroll: true })
   }, [detail])
@@ -503,5 +917,16 @@ export function useVolumePanel({
     refocus,
     rereadAfterMatch,
     focusPanel,
+    out,
+    refused,
+    late,
+    sayLate,
+    forgetRefusal: (slug) => {
+      setRefused((prev) => without(prev, slug))
+    },
+    forget,
+    press,
+    choices,
+    chooseCopy,
   }
 }

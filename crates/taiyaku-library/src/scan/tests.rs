@@ -4270,6 +4270,412 @@ fn a_removal_counts_the_pages_it_takes_from_two_works_with_one_edition_key() {
     );
 }
 
+/// Copies spec §6 with O244: a position anchored on a spare is read on the
+/// shown copy's page, and a removal counts it as that read does. Foo v01b (3
+/// pages, page 0 a spread) stands alone in directory b, and a reader's place on
+/// its page 2 is stored at slot 3. Foo v01 (5 pages) then arrives in a and
+/// shows, v01b its spare, and the place is read on v01's page 2, slot 2.
+/// Removing b takes the spare, so the place falls back to its stored slot,
+/// page 3, and is counted. Judged without the spare it would resolve neither
+/// before nor after, and go uncounted.
+#[test]
+fn a_removal_counts_a_position_on_a_spare_as_its_read_does() {
+    let dir = crate::tests::tempdir("removal-position-on-a-spare");
+    let (a_dir, b_dir) = (dir.path().join("a"), dir.path().join("b"));
+    write_archive(&b_dir.join("Foo").join("Foo v01b.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let manga = InLibrary::Named("Manga");
+    let b = add_root_in(&conn, &b_dir, manga).expect("adds b");
+    scan_root(&conn, &b).expect("scans b");
+    crate::derive::derive(&conn).expect("derives v01b alone");
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |r| r.get(0))
+        .expect("one work");
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 0 FROM edition",
+        [],
+    )
+    .expect("makes v01b's page 0 a spread");
+    crate::state::put_progress(
+        &conn,
+        work,
+        1,
+        &crate::Progress {
+            edition: "raw".into(),
+            slot: 3,
+        },
+    )
+    .expect("a place on v01b's page 2");
+    write_archive(&a_dir.join("Foo").join("Foo v01.cbz"), 5);
+    let a = add_root_in(&conn, &a_dir, manga).expect("adds a");
+    scan_root(&conn, &a).expect("scans a");
+    crate::derive::derive(&conn).expect("derives v01 beside v01b");
+    let read = |conn: &Connection| -> Vec<(i64, u32)> {
+        let works: Vec<i64> = conn
+            .prepare("SELECT id FROM work ORDER BY id")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .expect("reads the works");
+        works
+            .into_iter()
+            .flat_map(|id| {
+                crate::state::progress(conn, id, 1)
+                    .expect("reads the place")
+                    .into_iter()
+                    .map(move |position| (id, position.slot))
+            })
+            .collect()
+    };
+    let shape: (Vec<String>, Vec<String>, i64) = (
+        conn.prepare("SELECT path FROM member")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .expect("reads the members"),
+        conn.prepare("SELECT path FROM spare")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .expect("reads the spares"),
+        conn.query_row("SELECT count(*) FROM page_flag", [], |r| r.get(0))
+            .expect("counts the flags"),
+    );
+    assert_eq!(
+        (shape, read(&conn)),
+        (
+            (
+                vec![
+                    a_dir
+                        .join("Foo")
+                        .join("Foo v01.cbz")
+                        .to_string_lossy()
+                        .into_owned()
+                ],
+                vec![
+                    b_dir
+                        .join("Foo")
+                        .join("Foo v01b.cbz")
+                        .to_string_lossy()
+                        .into_owned()
+                ],
+                0,
+            ),
+            vec![(work, 2)],
+        ),
+        "the fixture: v01 shows with v01b its spare, v01b's flag dropped, \
+         and the place is read on v01's page 2"
+    );
+
+    let (cost_b, _) = removal_cost(&conn, b.id).expect("costs b");
+    assert_eq!(
+        (cost_b.works, cost_b.positions_page_gone),
+        (0, 1),
+        "b takes the spare the place is read through"
+    );
+    let (removed, _) = remove_root(&conn, b.id).expect("removes b");
+    assert_eq!(
+        removed, cost_b,
+        "the removal answers what its rehearsal said"
+    );
+    assert_eq!(
+        read(&conn),
+        vec![(work, 3)],
+        "the place falls back to slot 3"
+    );
+}
+
+// --- A removal and a work a spare still holds (copies spec §6) ---------------
+
+/// One volume read on its shown copy, its two copies laid out as [`read_copies`]
+/// was told.
+struct ReadCopies {
+    library: Library,
+    /// Each directory, by the name it was written under.
+    roots: HashMap<String, Root>,
+    work: i64,
+    /// Where each copy was written, by file name.
+    paths: HashMap<&'static str, String>,
+    _dir: crate::tests::TempDir,
+}
+
+/// `Foo v01.cbz` (5 pages) and `Foo v01b.cbz` (3) written under the
+/// directories `layout` names, each directory added to its libraries in the
+/// order given, scanned and derived: one work whose `raw` shows v01 by its
+/// pages, with v01b its spare. A reader's place is on v01's page 2 and a note
+/// on its page 4.
+fn read_copies(label: &str, layout: &[(&str, &[&str], &[&'static str])]) -> ReadCopies {
+    let dir = crate::tests::tempdir(label);
+    let library = Library::open_in_memory().expect("open");
+    let mut roots = HashMap::new();
+    let mut paths = HashMap::new();
+    let work = {
+        let conn = library.conn();
+        for (name, libraries, files) in layout {
+            for file in *files {
+                let path = dir.path().join(name).join("Foo").join(file);
+                write_archive(&path, if *file == "Foo v01.cbz" { 5 } else { 3 });
+                paths.insert(*file, path.to_string_lossy().into_owned());
+            }
+            for library_name in *libraries {
+                let root = add_root_checked_in(
+                    &conn,
+                    &dir.path().join(name),
+                    InLibrary::Named(library_name),
+                )
+                .unwrap_or_else(|e| panic!("adds {name} to {library_name}: {e}"))
+                .root;
+                roots.insert((*name).to_string(), root);
+            }
+        }
+        for root in roots.values() {
+            scan_root(&conn, root).expect("scans");
+        }
+        crate::derive::derive(&conn).expect("derives");
+        let paths_in = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+                .expect(sql)
+        };
+        assert_eq!(
+            (
+                paths_in("SELECT path FROM member"),
+                paths_in("SELECT DISTINCT path FROM spare"),
+            ),
+            (
+                vec![paths["Foo v01.cbz"].clone()],
+                vec![paths["Foo v01b.cbz"].clone()],
+            ),
+            "the fixture: raw shows v01, with v01b its spare"
+        );
+        let work: i64 = conn
+            .query_row("SELECT id FROM work", [], |r| r.get(0))
+            .expect("one work");
+        crate::state::put_progress(
+            &conn,
+            work,
+            1,
+            &crate::Progress {
+                edition: "raw".into(),
+                slot: 2,
+            },
+        )
+        .expect("a place on v01's page 2");
+        hold(&conn, work, vec![a_raw_note("n", 4)]);
+        work
+    };
+    ReadCopies {
+        library,
+        roots,
+        work,
+        paths,
+        _dir: dir,
+    }
+}
+
+/// The work ids, and of the one kept: its members' and spares' paths, the
+/// reader's place and each note's id, slot and `stale`, as `state::` reads them.
+type Standing = (
+    Vec<i64>,
+    Vec<String>,
+    Vec<String>,
+    Vec<(String, u32)>,
+    Vec<(String, u32, bool)>,
+);
+
+fn standing(conn: &Connection, work: i64) -> Standing {
+    let column = |sql: &str| -> Vec<String> {
+        conn.prepare(sql)
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+            .expect(sql)
+    };
+    let works: Vec<i64> = conn
+        .prepare("SELECT id FROM work ORDER BY id")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the works");
+    if !works.contains(&work) {
+        return (
+            works,
+            column("SELECT path FROM member"),
+            column("SELECT path FROM spare"),
+            vec![],
+            vec![],
+        );
+    }
+    let places = crate::state::progress(conn, work, 1)
+        .expect("reads the place")
+        .into_iter()
+        .map(|position| (position.edition, position.slot))
+        .collect();
+    let notes = crate::state::notes(conn, work, 1)
+        .expect("reads the notes")
+        .notes
+        .into_iter()
+        .map(|note| (note.id, note.slot, note.stale))
+        .collect();
+    (
+        works,
+        column("SELECT path FROM member"),
+        column("SELECT path FROM spare"),
+        places,
+        notes,
+    )
+}
+
+/// Copies spec §6: a removal that takes a work's shown copy keeps the work
+/// while a spare outside it holds the volume. Directories a (v01) and b
+/// (v01b) of one library; removing a leaves v01b, which the derive shows on
+/// the same work, under the reader's place and note. Their page was v01's, so
+/// each is counted as a page taken, and nothing as removed.
+#[test]
+fn removing_the_shown_copys_directory_keeps_the_work_a_spare_holds() {
+    let read = read_copies(
+        "removal-keeps-a-spares-work",
+        &[
+            ("a", &["Manga"], &["Foo v01.cbz"]),
+            ("b", &["Manga"], &["Foo v01b.cbz"]),
+        ],
+    );
+    let conn = read.library.conn();
+    let a = read.roots["a"].id;
+
+    let (cost, _) = removal_cost(&conn, a).expect("costs a");
+    let (removed, _) = remove_root(&conn, a).expect("removes a");
+
+    assert_eq!(
+        (
+            removed.works,
+            removed.positions,
+            removed.notes,
+            removed.positions_page_gone,
+            removed.notes_page_gone,
+        ),
+        (0, 0, 0, 1, 1),
+        "nothing removed; the place's and the note's page taken"
+    );
+    assert_eq!(removed, cost, "the removal answers what its rehearsal said");
+    assert_eq!(
+        standing(&conn, read.work),
+        (
+            vec![read.work],
+            vec![read.paths["Foo v01b.cbz"].clone()],
+            vec![],
+            vec![("raw".to_string(), 2)],
+            vec![("n".to_string(), 4, true)],
+        ),
+        "the work stands, showing v01b, with the place and the note"
+    );
+}
+
+/// As [`removing_the_shown_copys_directory_keeps_the_work_a_spare_holds`],
+/// with the shown copy's directory the last of library Manga and also Kids',
+/// and the spare's directory Kids' alone, so the spare is one (spec §5): the
+/// removal takes Manga with directory a, and the work stands in Kids.
+#[test]
+fn removing_the_shown_copys_root_keeps_the_work_a_spare_under_another_root_holds() {
+    let read = read_copies(
+        "removal-keeps-a-spares-work-across-libraries",
+        &[
+            ("a", &["Manga", "Kids"], &["Foo v01.cbz"]),
+            ("b", &["Kids"], &["Foo v01b.cbz"]),
+        ],
+    );
+    let conn = read.library.conn();
+    let a = read.roots["a"].id;
+
+    let (cost, _) = removal_cost(&conn, a).expect("costs a");
+    let (removed, _) = remove_root(&conn, a).expect("removes a");
+
+    assert_eq!(
+        (
+            removed.libraries_removed.clone(),
+            removed.works,
+            removed.positions,
+            removed.notes,
+            removed.positions_page_gone,
+            removed.notes_page_gone,
+        ),
+        (vec!["Manga".to_string()], 0, 0, 0, 1, 1),
+        "Manga goes with a; nothing removed; the place's and the note's page taken"
+    );
+    assert_eq!(removed, cost, "the removal answers what its rehearsal said");
+    assert_eq!(
+        standing(&conn, read.work),
+        (
+            vec![read.work],
+            vec![read.paths["Foo v01b.cbz"].clone()],
+            vec![],
+            vec![("raw".to_string(), 2)],
+            vec![("n".to_string(), 4, true)],
+        ),
+        "the work stands, showing v01b, with the place and the note"
+    );
+}
+
+/// A spare inside what a removal takes keeps no work: v01 and v01b under one
+/// directory, removed; and under two directories of one library, removed with
+/// the library, the second after the first. Each takes the work, its place and
+/// its note, as before copies.
+#[test]
+fn a_work_with_no_spare_left_outside_the_removal_is_doomed_as_before() {
+    let one = read_copies(
+        "removal-dooms-a-spare-inside",
+        &[("a", &["Manga"], &["Foo v01.cbz", "Foo v01b.cbz"])],
+    );
+    let conn = one.library.conn();
+    let (removed, _) = remove_root(&conn, one.roots["a"].id).expect("removes a");
+    assert_eq!(
+        (
+            (removed.works, removed.positions, removed.notes),
+            standing(&conn, one.work).0,
+        ),
+        ((1, 1, 1), vec![]),
+        "one directory: the work, its place and its note go"
+    );
+    drop(conn);
+
+    let two = read_copies(
+        "removal-dooms-spares-of-one-library",
+        &[
+            ("a", &["Manga"], &["Foo v01.cbz"]),
+            ("b", &["Manga"], &["Foo v01b.cbz"]),
+        ],
+    );
+    let conn = two.library.conn();
+    let manga = library_called(&conn, "Manga");
+    let (cost, _) = library_removal_cost(&conn, manga).expect("costs Manga");
+    let (removed, _) = remove_library(&conn, manga).expect("removes Manga");
+    assert_eq!(
+        (
+            (removed.works, removed.positions, removed.notes),
+            standing(&conn, two.work).0,
+        ),
+        ((1, 1, 1), vec![]),
+        "the library: the work, its place and its note go"
+    );
+    assert_eq!(removed, cost, "the removal answers what its rehearsal said");
+}
+
+/// A spare by name whose directory went before, its `root_id` NULL as the
+/// directory's deletion leaves it, keeps no work: removing the shown copy's
+/// directory costs the work, its place and its note.
+#[test]
+fn a_spare_whose_directory_went_keeps_no_work() {
+    let read = read_copies(
+        "removal-a-spare-whose-directory-went",
+        &[
+            ("a", &["Manga"], &["Foo v01.cbz"]),
+            ("b", &["Manga"], &["Foo v01b.cbz"]),
+        ],
+    );
+    let conn = read.library.conn();
+    conn.execute("UPDATE spare SET root_id = NULL", [])
+        .expect("v01b's directory went");
+
+    let (cost, _) = removal_cost(&conn, read.roots["a"].id).expect("costs a");
+
+    assert_eq!(
+        (cost.works, cost.positions, cost.notes),
+        (1, 1, 1),
+        "the work, its place and its note"
+    );
+}
+
 /// A bare DELETE would leave the works standing with `member.root_id` NULL —
 /// which O54 records as the value that excludes a member from *every* root
 /// grant. Removal is delete-plus-derive, in one transaction.
@@ -5286,7 +5692,7 @@ fn removing_a_library_sums_works_positions_and_notes_across_its_dirs() {
 /// A library `Manga` of two directories, `hub` and `other`, made in `order` so
 /// that the one with the lower directory id differs between the two orders.
 ///
-/// Each holds `Series` volume 1, which is one work across the two directories.
+/// Each holds a chapter of `Series` volume 1: one work across the two directories.
 /// With `an_edition_per_dir` the first directory made is given the edition
 /// key `en`, and the work has two editions, one under each directory; without,
 /// it has one edition holding a member under each directory. `hub` also holds
@@ -5300,8 +5706,14 @@ fn a_library_removed_across_two_dirs(order: [usize; 2], an_edition_per_dir: bool
     let parent = crate::tests::tempdir("remove-library-spanning");
     let dirs = [parent.path().join("hub"), parent.path().join("other")];
     let pages = if an_edition_per_dir { [2, 3] } else { [2, 2] };
-    for (dir, pages) in dirs.iter().zip(pages) {
-        write_archive(&dir.join("Series").join("Series - v01.cbz"), pages);
+    for (at, (dir, pages)) in dirs.iter().zip(pages).enumerate() {
+        // c001 in the directory made first, which the walk reaches first.
+        let chapter = 1 + order.iter().position(|&i| i == at).expect("in `order`");
+        write_archive(
+            &dir.join("Series")
+                .join(format!("Series - v01 - c{chapter:03}.cbz")),
+            pages,
+        );
     }
     write_archive(&dirs[0].join("Extra").join("Extra - v01.cbz"), 2);
     let library = Library::open_in_memory().expect("open");
@@ -5476,6 +5888,30 @@ fn a_library_removal_that_fails_part_way_removes_nothing() {
     let removed = remove_library(&conn, shelf).expect_err("the second directory fails");
     assert!(removed.contains("planted"), "{removed}");
     assert_eq!(stands(&conn), before, "after the removal");
+}
+
+/// A library removal that takes a directory derives inside its transaction,
+/// so a derive refused there takes nothing. Kids alone holds `b`, with the
+/// best copy of Foo v01, so Manga's copy in `a` is `raw-2`: Kids' removal
+/// takes `b`, and the derive that then writes Foo with a's copy under `raw`
+/// is refused.
+#[test]
+fn a_library_removal_whose_derive_fails_in_its_transaction_takes_nothing() {
+    let parent = crate::tests::tempdir("remove-library-derive-refused");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let kids = foo_v01_in_manga_and_kids(&conn, parent.path(), [3, 5], false);
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER planted BEFORE UPDATE ON main.work
+           BEGIN SELECT RAISE(ABORT, 'planted'); END",
+    )
+    .expect("plants the fault");
+    let before = what_a_removal_touches(&conn);
+
+    let removed = remove_library(&conn, kids).expect_err("the derive is refused");
+
+    assert!(removed.contains("planted"), "{removed}");
+    assert_eq!(what_a_removal_touches(&conn), before, "Kids and b stand");
 }
 
 #[test]
@@ -13108,8 +13544,10 @@ fn every_row_but_the_libraries(conn: &Connection) -> Vec<(String, Vec<String>)> 
 
 /// A library all of whose directories another library holds is only unlinked:
 /// nothing is counted, `m` is left to Manga, and Kids goes with its last link.
-/// Nothing is derived, for the rehearsal or the removal, and a derive run
-/// afterwards changes no row, so none was owed.
+/// The removal derives after its commit, as links decide which copies are
+/// spares, and writes no row, as no copy is held: a derive run afterwards
+/// answers the same and changes no row. The rehearsal derives the unlinks and
+/// answers what that derive finds.
 #[test]
 fn removing_a_library_whose_every_dir_is_shared_removes_only_the_library() {
     let parent = crate::tests::tempdir("scan-library-removal-all-shared");
@@ -13132,12 +13570,16 @@ fn removing_a_library_whose_every_dir_is_shared_removes_only_the_library() {
     };
 
     let cost = library_removal_cost(&conn, kids).expect("costs");
-    assert_eq!(cost, (said.clone(), crate::derive::DeriveReport::default()));
-    let removal = remove_library(&conn, kids).expect("removes Kids");
+    let (removal, derived) = remove_library(&conn, kids).expect("removes Kids");
 
-    assert_eq!(removal, (said, crate::derive::DeriveReport::default()));
+    assert_eq!(cost, (said.clone(), derived.clone()), "the rehearsal");
+    assert_eq!(removal, said);
     assert_eq!(every_row_but_the_libraries(&conn), derived_before);
-    crate::derive::derive(&conn).expect("derives");
+    assert_eq!(
+        crate::derive::derive(&conn).expect("derives"),
+        derived,
+        "the removal's derive is the derive of the store it left"
+    );
     assert_eq!(
         every_row_but_the_libraries(&conn),
         derived_before,
@@ -13147,6 +13589,64 @@ fn removing_a_library_whose_every_dir_is_shared_removes_only_the_library() {
     let mut wanted = before;
     wanted.retain(|row| !row.starts_with(&format!("library {kids} ")));
     assert_eq!(all_but_the_links(&conn), wanted, "only Kids' row went");
+}
+
+/// Copies spec §5: Manga holds `a` and Kids holds `b`, each with a copy of
+/// Foo v01 of `pages`, and `b` is linked into Manga too where `linked`. A
+/// library reaching one copy and not the best shows it as `raw-2`, an edition
+/// of its own. Answers Kids.
+fn foo_v01_in_manga_and_kids(
+    conn: &Connection,
+    parent: &Path,
+    pages: [usize; 2],
+    linked: bool,
+) -> i64 {
+    write_archive(&parent.join("a").join("Foo").join("Foo v01.cbz"), pages[0]);
+    write_archive(&parent.join("b").join("Foo").join("Foo v01b.cbz"), pages[1]);
+    let a = add_root_in(conn, &parent.join("a"), InLibrary::Named("Manga")).expect("adds a");
+    let b = add_root_in(conn, &parent.join("b"), InLibrary::Named("Kids")).expect("adds b");
+    if linked {
+        add_root_checked_in(conn, &b.path, InLibrary::Named("Manga")).expect("links b into Manga");
+    }
+    for root in [&a, &b] {
+        scan_root(conn, root).expect("walks");
+    }
+    crate::derive::derive(conn).expect("derives");
+    let keys: Vec<String> = conn
+        .prepare("SELECT key FROM edition ORDER BY key")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the editions");
+    assert_eq!(
+        keys,
+        ["raw", "raw-2"],
+        "the fixture: a copy is an edition of its own"
+    );
+    library_called(conn, "Kids")
+}
+
+/// A removal that only unlinks derives after its commit, and answers that
+/// derive's report as its dry run answers its own. Manga holds the best copy
+/// in `a` and `b` too, and Kids holds `b` alone of the two, so b's copy is
+/// `raw-2`: unlinking `b` from Kids leaves Manga alone reaching both, so
+/// b's copy is a's spare and the derive retires `raw-2`.
+#[test]
+fn a_library_removal_that_only_unlinks_reports_the_edition_its_derive_retires() {
+    let parent = crate::tests::tempdir("remove-library-unlink-retires");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let kids = foo_v01_in_manga_and_kids(&conn, parent.path(), [5, 3], true);
+
+    let (_, rehearsed) = library_removal_cost(&conn, kids).expect("costs");
+    let (_, derived) = remove_library(&conn, kids).expect("removes Kids");
+
+    assert_eq!(
+        [
+            (rehearsed.retired_editions, rehearsed.spares),
+            (derived.retired_editions, derived.spares),
+        ],
+        [(1, 1), (1, 1)],
+        "(retired, spares) of the dry run, then of the removal"
+    );
 }
 
 /// One subdirectory and three archives: `a.cbz` at the top, `b.cbz` and

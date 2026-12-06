@@ -39,6 +39,13 @@ vi.mock('../src/stamp', async (importOriginal) => ({
   stampPlan: vi.fn(),
   performStamp: vi.fn(),
 }))
+// A copy's first page from no server: the dev server's proxy has nowhere
+// to send the thumb route, so each row draws a blank page instead.
+vi.mock('../src/copies', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/copies')>()),
+  copyThumb: () =>
+    'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="3" height="4"/%3E',
+}))
 vi.mock('../src/libraries', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/libraries')>()),
   deriveStatus: vi.fn(),
@@ -1653,6 +1660,398 @@ describe('a volume’s content matches, pressed with a real mouse', () => {
       expect(panel.hasAttribute('tabindex')).toBe(false)
     })
   })
+})
+
+describe('a volume’s copies, chosen with real keys and a real mouse', () => {
+  const RAW_SHOWN = 'a1'.repeat(32)
+  const RAW_SPARE = 'b2'.repeat(32)
+  const RAW_THIRD = 'c3'.repeat(32)
+  /** Long enough to take its row's lines past the height of its first page. */
+  const SPARE_PATH =
+    '/m/Kagami no Kuni no Harisugawa/Kagami no Kuni no Harisugawa v01b (Digital).cbz'
+  const base = (key: string): library.EditionCard => ({
+    key,
+    label: key,
+    members: 1,
+    pages: 180,
+    missing: 0,
+    cover: null,
+    matched: null,
+  })
+  const copy = (
+    sha256: string,
+    path: string,
+    shown = false,
+  ): library.CopyCard => ({
+    sha256,
+    path,
+    pages: 180,
+    height: 1600,
+    shown,
+    ...(shown ? { shown_by: 'name' as const } : {}),
+    how: 'name',
+    pair: null,
+    picked: false,
+  })
+  const setOf = (sha256: string, path: string): library.CopySet => ({
+    key: 'raw',
+    sha256,
+    picked: false,
+    path,
+    height: 1600,
+    how: 'name',
+    pair: null,
+  })
+  /** Volume 1's editions: raw's three copies as spares, or each an edition. */
+  const editionsOf = (apart: boolean): library.EditionCard[] =>
+    apart
+      ? [
+          { ...base('raw'), set: setOf(RAW_SHOWN, '/m/Kagami v01.cbz') },
+          { ...base('raw-2'), set: setOf(RAW_SPARE, SPARE_PATH) },
+          { ...base('raw-3'), set: setOf(RAW_THIRD, '/m/Kagami v01c.cbz') },
+        ]
+      : [
+          {
+            ...base('raw'),
+            copies: [
+              copy(RAW_SHOWN, '/m/Kagami v01.cbz', true),
+              copy(RAW_SPARE, SPARE_PATH),
+              copy(RAW_THIRD, '/m/Kagami v01c.cbz'),
+            ],
+          },
+        ]
+
+  /**
+   * Volume 1 drawn with raw's copies, its panel open with a real mouse. Each
+   * request to the pick route is kept and held until `release` answers the
+   * oldest out with an empty derive, and the work's read then draws the pick
+   * it stored, or none once a drop is answered.
+   */
+  async function copiesOpen(apart: boolean) {
+    const works = volumes({ 0: { editions: editionsOf(apart) } })
+    serve(works)
+    let stored: string | undefined
+    const read = library.work
+    vi.mocked(read).mockImplementation(async (slug) => {
+      const card = works.find((w) => w.slug === slug) as library.WorkCard
+      const editions =
+        slug !== 'kagami-v01'
+          ? card.editions
+          : card.editions.map((e) => ({
+              ...e,
+              ...(e.set === undefined
+                ? {}
+                : { set: { ...e.set, picked: e.set.sha256 === stored } }),
+              ...(e.copies === undefined
+                ? {}
+                : {
+                    copies: e.copies.map((c) => ({
+                      ...c,
+                      picked: c.sha256 === stored,
+                    })),
+                  }),
+            }))
+      return { ...card, editions, alignments: [], series: null }
+    })
+    const sent: { method?: string; url: string; body?: unknown }[] = []
+    const held: (() => void)[] = []
+    const before = globalThis.fetch
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const pick = /^\/api\/library\/copies\/([0-9a-f]+)\/pick$/.exec(url)
+        if (pick === null) return before(input, init)
+        sent.push({
+          method: init?.method,
+          url,
+          ...(init?.body === undefined
+            ? {}
+            : { body: JSON.parse(String(init.body)) as unknown }),
+        })
+        return new Promise<Response>((resolve) => {
+          held.push(() => {
+            stored = init?.method === 'DELETE' ? undefined : pick[1]
+            resolve(
+              new Response(JSON.stringify({ derive: emptyDerive }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              }),
+            )
+          })
+        })
+      }),
+    )
+    const { tiles } = await drawn({ width: 1280 })
+    const panel = await open(tiles[0])
+    await settleUntil(
+      'the copies',
+      () => panel.querySelector('fieldset.copies') !== null,
+      1000,
+    )
+    /** Answers the oldest request out, and lets its read land. */
+    const release = async () => {
+      const next = held.shift()
+      if (next === undefined) throw new Error('no request out')
+      await real(async () => {
+        next()
+      })
+      await land()
+    }
+    return { panel, tiles, sent, release, outstanding: () => held.length }
+  }
+  const radios = (panel: Element) => [
+    ...panel.querySelectorAll<HTMLInputElement>(
+      'fieldset.copies input[type="radio"]',
+    ),
+  ]
+  const checked = (panel: Element) =>
+    radios(panel).findIndex((radio) => radio.checked)
+
+  it.each([
+    ['spares', false],
+    ['each an edition', true],
+  ] as const)(
+    'centres each copy’s radio on its first page, whether the row’s lines are taller or shorter than the page, the lines keeping the row’s top (%s)',
+    async (_, apart) => {
+      const { panel } = await copiesOpen(apart)
+      panel.scrollIntoView()
+      const rows = [
+        ...panel.querySelectorAll<HTMLElement>('fieldset.copies li.copy'),
+      ]
+      const thumbOf = (row: Element) =>
+        row.querySelector('img.copy-thumb') as HTMLImageElement
+      await settleUntil(
+        'the first pages',
+        () =>
+          rows.every((row) => {
+            const img = thumbOf(row)
+            return img.complete && img.naturalWidth > 0
+          }),
+        2000,
+      )
+      const box = (el: Element) => el.getBoundingClientRect()
+      const middle = (el: Element) => box(el).top + box(el).height / 2
+      // What makes this about anything: a row whose lines are taller than
+      // its first page, so a page at the row's top misses its radio.
+      const tall = rows.filter(
+        (row) =>
+          box(row.querySelector('.copy-text') as Element).height >
+          box(thumbOf(row)).height + 8,
+      )
+      expect(tall.length).toBeGreaterThan(0)
+      expect(
+        rows.map((row) =>
+          Math.abs(
+            middle(row.querySelector('input[type="radio"]') as Element) -
+              middle(thumbOf(row)),
+          ),
+        ),
+      ).toSatisfy((gaps: number[]) => gaps.every((gap) => gap <= 1))
+
+      // A page takes a cover's shape, about as tall as three lines of these:
+      // with the lines a third the size, every page is taller than its lines,
+      // which keep the row's top where the page and the radio take its middle.
+      const group = panel.querySelector('fieldset.copies') as HTMLElement
+      group.style.fontSize = '33%'
+      onTestFinished(() => {
+        group.style.fontSize = ''
+      })
+      const text = (row: Element) => row.querySelector('.copy-text') as Element
+      expect(
+        rows.map((row) => box(thumbOf(row)).height - box(text(row)).height),
+      ).toSatisfy((spare: number[]) => spare.every((one) => one > 8))
+      expect(
+        rows.map((row) => Math.abs(box(text(row)).top - box(row).top)),
+      ).toSatisfy((gaps: number[]) => gaps.every((gap) => gap <= 0.5))
+      expect(
+        rows.map((row) =>
+          Math.abs(
+            middle(row.querySelector('input[type="radio"]') as Element) -
+              middle(thumbOf(row)),
+          ),
+        ),
+      ).toSatisfy((gaps: number[]) => gaps.every((gap) => gap <= 1))
+    },
+  )
+
+  it.each([
+    ['spares', false, 'raw'],
+    ['each an edition', true, 'raw-3'],
+  ] as const)(
+    'applies each choice at once, one request out at a time, then the latest, focus kept on the radio (%s)',
+    async (_, apart, latest) => {
+      const { panel, sent, release, outstanding } = await copiesOpen(apart)
+      const [automatic, shown, , third] = radios(panel)
+      expect(radios(panel)).toHaveLength(4)
+      expect(checked(panel)).toBe(0)
+      expect(panel.querySelector('fieldset.copies button')).toBeNull()
+      // A real press on the checked Automatic gives the group focus and
+      // sends nothing, as nothing changed.
+      await real(() => userEvent.click(automatic))
+      expect(document.activeElement).toBe(automatic)
+      await land()
+      expect(sent).toEqual([])
+
+      // An arrow key's choice is sent at once.
+      await real(() => userEvent.keyboard('{ArrowDown}'))
+      await settleUntil('the first pick', () => sent.length === 1, 1000)
+      expect(sent).toEqual([
+        {
+          method: 'POST',
+          url: `/api/library/copies/${RAW_SHOWN}/pick`,
+          body: { work: 'kagami-v01', edition: 'raw' },
+        },
+      ])
+      expect(document.activeElement).toBe(shown)
+
+      // Two more while it is out: drawn, and held back.
+      await real(() => userEvent.keyboard('{ArrowDown}'))
+      await real(() => userEvent.keyboard('{ArrowDown}'))
+      expect(checked(panel)).toBe(3)
+      await land()
+      expect(sent).toHaveLength(1)
+      expect(outstanding()).toBe(1)
+
+      // The first answers: the latest choice alone goes, one out again.
+      await release()
+      await settleUntil('the latest pick', () => sent.length === 2, 1000)
+      expect(sent[1]).toEqual({
+        method: 'POST',
+        url: `/api/library/copies/${RAW_THIRD}/pick`,
+        body: { work: 'kagami-v01', edition: latest },
+      })
+      expect(outstanding()).toBe(1)
+      expect(document.activeElement).toBe(third)
+      await release()
+      expect(sent).toHaveLength(2)
+      expect(checked(panel)).toBe(3)
+      expect(document.activeElement).toBe(radios(panel)[3])
+
+      // Automatic, by a real press, drops the stored pick at once.
+      await real(() => userEvent.click(radios(panel)[0]))
+      await settleUntil('the drop', () => sent.length === 3, 1000)
+      expect(sent[2]).toEqual({
+        method: 'DELETE',
+        url: `/api/library/copies/${RAW_THIRD}/pick`,
+      })
+      await release()
+      expect(checked(panel)).toBe(0)
+      expect(document.activeElement).toBe(radios(panel)[0])
+      expect(panel.querySelector('fieldset.copies button')).toBeNull()
+    },
+  )
+
+  it.each([
+    ['spares', false, 'raw'],
+    ['each an edition', true, 'raw-3'],
+  ] as const)(
+    'sends one pick for two real presses on two copies inside one act, then the later choice alone once it answers (%s)',
+    async (_, apart, latest) => {
+      const { panel, sent, release, outstanding } = await copiesOpen(apart)
+      const [, shown, , third] = radios(panel)
+      // No radio is held while a pick is out, so the panel state's ref, read
+      // as each choice is made, is all that keeps the second from going too.
+      await real(async () => {
+        await userEvent.click(shown)
+        await userEvent.click(third)
+      })
+      await land()
+      expect(sent).toEqual([
+        {
+          method: 'POST',
+          url: `/api/library/copies/${RAW_SHOWN}/pick`,
+          body: { work: 'kagami-v01', edition: 'raw' },
+        },
+      ])
+      expect(outstanding()).toBe(1)
+      expect(checked(panel)).toBe(3)
+
+      await release()
+      await settleUntil('the later pick', () => sent.length === 2, 1000)
+      expect(sent[1]).toEqual({
+        method: 'POST',
+        url: `/api/library/copies/${RAW_THIRD}/pick`,
+        body: { work: 'kagami-v01', edition: latest },
+      })
+      expect(outstanding()).toBe(1)
+      await release()
+      await land()
+      expect(sent).toHaveLength(2)
+      expect(checked(panel)).toBe(3)
+    },
+  )
+
+  /** Whether `tile`'s panel, and its copies with it, has closed. */
+  const closed = (tile: HTMLElement) =>
+    tile.querySelector('.tile-panel fieldset.copies') === null
+
+  it.each([
+    ['spares', false],
+    ['each an edition', true],
+  ] as const)(
+    'sends the latest choice once the press out answers, though Escape closed the panel, one out at a time (%s)',
+    async (_, apart) => {
+      const { panel, tiles, sent, release, outstanding } =
+        await copiesOpen(apart)
+      await real(() => userEvent.click(radios(panel)[0]))
+      await real(() => userEvent.keyboard('{ArrowDown}'))
+      await settleUntil('the first pick', () => sent.length === 1, 1000)
+      await real(() => userEvent.keyboard('{ArrowDown}'))
+      await real(() => userEvent.keyboard('{Escape}'))
+      await settleUntil('the panel closed', () => closed(tiles[0]), 1000)
+      expect(outstanding()).toBe(1)
+
+      await release()
+      await settleUntil('the latest pick', () => sent.length === 2, 1000)
+      expect(sent[1].url).toBe(`/api/library/copies/${RAW_SPARE}/pick`)
+      expect(outstanding()).toBe(1)
+      await release()
+      await land()
+      expect(sent).toHaveLength(2)
+    },
+  )
+
+  it.each([
+    ['spares', false],
+    ['each an edition', true],
+  ] as const)(
+    'opened again while a press is out, holds a new choice until it answers, then sends it, the latest stored (%s)',
+    async (_, apart) => {
+      const { panel, tiles, sent, release, outstanding } =
+        await copiesOpen(apart)
+      await real(() => userEvent.click(radios(panel)[0]))
+      await real(() => userEvent.keyboard('{ArrowDown}'))
+      await settleUntil('the first pick', () => sent.length === 1, 1000)
+      await real(() => userEvent.keyboard('{Escape}'))
+      await settleUntil('the panel closed', () => closed(tiles[0]), 1000)
+
+      const again = await open(tiles[0])
+      await settleUntil(
+        'the copies',
+        () => again.querySelector('fieldset.copies') !== null,
+        1000,
+      )
+      await real(() => userEvent.click(radios(again)[3]))
+      await land()
+      expect(sent).toHaveLength(1)
+      expect(outstanding()).toBe(1)
+      expect(
+        again.querySelector('fieldset.copies')?.getAttribute('aria-busy'),
+      ).toBe('true')
+
+      await release()
+      await settleUntil('the latest pick', () => sent.length === 2, 1000)
+      expect(sent[1].url).toBe(`/api/library/copies/${RAW_THIRD}/pick`)
+      expect(outstanding()).toBe(1)
+      await release()
+      expect(sent).toHaveLength(2)
+      expect(checked(again)).toBe(3)
+    },
+  )
 })
 
 /**

@@ -74,6 +74,7 @@ import {
 import { SeriesGrid } from './SeriesGrid'
 import { PageLoading } from './settingsLayout'
 import { useLibraryStatus, useStatusFailed } from './shell'
+import { volumeWords } from './readerTitle'
 import { useDocumentTitle } from './title'
 import { messageOf } from './message'
 import { ViewMenu } from './ViewMenu'
@@ -83,6 +84,7 @@ import { boxStateOf, SEARCH_BOX_ID, useSearchHits } from './searchHits'
 import { inRowView, layUnderRow } from './tilePanel'
 import { usePage } from './usePage'
 import { useVolumePanel } from './volumePanel'
+import { useGridPanel } from './volumeTile'
 import { VolumePanel } from './VolumePanel'
 
 /** What this page's View panel offers: the preferences that act here. */
@@ -117,7 +119,9 @@ function ContinueCard({ w, eager }: { w: WorkCard; eager: boolean }) {
         eager={eager}
       />
       <span className="title">{w.title}</span>
-      {w.volume !== null && <span className="meta">Vol. {w.volume}</span>}
+      {w.volume !== null && (
+        <span className="meta">{volumeWords(w.volume, w.volume_end)}</span>
+      )}
     </>
   )
 }
@@ -548,6 +552,13 @@ export function Library() {
     // layout effect (its hook is called first) has laid the row.
     laidFor: continuing,
     backTo,
+    page: library,
+    // A book drawn in the row and in the grid has a detail read by each
+    // panel's hook: a press in one has the other's read anew, as its derive
+    // can have moved the book's copies and marks.
+    onDerived: (slug) => {
+      gridPanel.forget(slug)
+    },
   })
   // The card whose panel is drawn: drawn itself, and readable, since an
   // unreadable card has no panel in any mode (O417).
@@ -665,6 +676,28 @@ export function Library() {
     () => (hits === undefined ? [] : sortedTiles(tilesOf(hits), 'title')),
     [hits],
   )
+  // Which grid is drawn, the hits or the library's, if either.
+  const hitsDrawn =
+    hits !== undefined && (hits.series.length > 0 || hits.unfiled.length > 0)
+  const gridEmpty =
+    gridData !== undefined && status !== undefined && visible.length === 0
+  const gridDrawn = searching
+    ? hitsDrawn
+      ? 'hits'
+      : undefined
+    : library !== 'invalid' && ready && !gridEmpty
+      ? 'grid'
+      : undefined
+  // The books' panels are the page's, as the Continue row's is, not the
+  // grid's: the grid is drawn anew at a search and a load, and a press out,
+  // the choice held behind it and its refusal stay with the page.
+  const gridPanel = useGridPanel({
+    tiles: searching ? hitTiles : visible,
+    library: narrowed,
+    drawn: gridDrawn,
+    onLateRefusal: rowPanel.sayLate,
+    onDerived: rowPanel.forget,
+  })
 
   return (
     <>
@@ -682,12 +715,17 @@ export function Library() {
         <ViewMenu keys={LIBRARY_VIEW} />
       </div>
       {failure !== undefined && <p role="alert">{failure}</p>}
+      {rowPanel.late.map((one) => (
+        <p key={one.n} role="alert">
+          {one.sentence}
+        </p>
+      ))}
       {searching ? (
         <div className="search-hits">
           {searchFailure !== undefined && <p role="alert">{searchFailure}</p>}
           {hits === undefined ? (
             <PageLoading drawn={searchLoadingDrawn} />
-          ) : hits.series.length === 0 && hits.unfiled.length === 0 ? (
+          ) : !hitsDrawn ? (
             <EmptyView
               status={status}
               library={narrowed}
@@ -697,7 +735,11 @@ export function Library() {
           ) : (
             <>
               <ScanLine status={status} library={narrowed} />
-              <SeriesGrid tiles={hitTiles} library={narrowed} />
+              <SeriesGrid
+                tiles={hitTiles}
+                library={narrowed}
+                state={gridPanel}
+              />
             </>
           )}
         </div>
@@ -833,7 +875,7 @@ export function Library() {
             <EmptyState kind="no-library" />
           ) : !ready ? (
             <PageLoading drawn={loadingDrawn} />
-          ) : gridData && status && visible.length === 0 ? (
+          ) : gridEmpty ? (
             <EmptyView
               status={status}
               library={library}
@@ -842,7 +884,11 @@ export function Library() {
           ) : (
             <>
               <ScanLine status={status} library={library} />
-              <SeriesGrid tiles={visible} library={narrowed} />
+              <SeriesGrid
+                tiles={visible}
+                library={narrowed}
+                state={gridPanel}
+              />
             </>
           )}
         </>

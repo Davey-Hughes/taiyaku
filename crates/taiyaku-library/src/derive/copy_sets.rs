@@ -1,0 +1,1126 @@
+//! Copies of one volume under one key, and which one its edition shows:
+//! `docs/superpowers/specs/2026-11-22-content-matching-copies-design.md` §1
+//! and §3. The copies an edition does not show are [`Spare`]s of the shown
+//! copy's first file, so a join, a follow or a Split carries them with it;
+//! a copy some library would lose as a spare is an edition of its own (§5).
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rusqlite::Connection;
+
+use super::{Candidate, DeriveReport, Group, GroupKey, Mode, joins, page_order};
+use crate::copies::{How, ShownBy};
+use crate::matches::{BAR, State};
+use crate::progress::Watch;
+
+/// How far below the tallest copy's page height, as a fraction of it, a copy
+/// still ties on height: two scans of one source differ by a few pixels, and
+/// that must not outrank a copy holding more of the pages.
+pub(super) const HEIGHT_MARGIN: f64 = 0.03;
+
+/// A file whose pages its edition shows through another file.
+pub(super) struct Spare {
+    pub candidate: Candidate,
+    pub how: How,
+    /// The stored pair and its score, where `how` is [`How::Content`].
+    pub pair: Option<(i64, f64)>,
+    /// How a host's copy was found, where only the shown copy's pair made it
+    /// a spare by content: it is one only where the set leaves the work
+    /// holding it, which [`super::settle_brought`] reads once that work is
+    /// known.
+    pub unless_home: Option<How>,
+    /// The pages of its copy before its own first, counted from the first
+    /// page of the file holding it: a chapter after the first of a copy of
+    /// several files opens its page in the whole copy (§6), where its own page
+    /// number would open a page of an earlier chapter. [`super::spare_rows`]
+    /// adds the pages before the holding file.
+    pub pages_before: u32,
+}
+
+/// A copy a stored pair moved from its own spelling's group into its host's
+/// set (§4): where it comes from, as [`joins::origin`] gives it, and the
+/// series it left and joined, which the tally of "Directories follow" counts
+/// as it counts a file a join moved, so the spelling's other volumes follow.
+pub(super) struct Moved {
+    pub origin: (i64, String, String),
+    pub from_series: String,
+    pub to_series: String,
+    /// The key of the edition it left, and every path of every file that
+    /// edition brought, which [`super::retire`] reads the edition left on the
+    /// mover's work against.
+    pub key: String,
+    pub paths: Vec<String>,
+}
+
+/// The copies among one edition's candidates, each as indices into them in
+/// page order. A candidate marking neither a chapter nor a part is a copy of
+/// its own; the rest are pieces of one volume and together one copy, since a
+/// wrong merge shows a long volume where a wrong copy hides pages (§1).
+pub(super) fn copies_of(candidates: &[Candidate]) -> Vec<Vec<usize>> {
+    let (mut pieces, whole): (Vec<usize>, Vec<usize>) = (0..candidates.len())
+        .partition(|&at| candidates[at].chapter.is_some() || candidates[at].part.is_some());
+    let mut copies: Vec<Vec<usize>> = whole.into_iter().map(|at| vec![at]).collect();
+    if !pieces.is_empty() {
+        pieces.sort_by(|&a, &b| page_order(&candidates[a], &candidates[b]));
+        copies.push(pieces);
+    }
+    copies
+}
+
+/// The file of `copy` whose page height stands for it: the most pages, the
+/// first in page order among equals. [`super::measure_heights`] measures this
+/// file and no other, so the height the pick reads is one that was measured.
+pub(super) fn measured_file<'c>(
+    candidates: &'c [Candidate],
+    copy: &[usize],
+) -> Option<&'c Candidate> {
+    copy.iter()
+        .map(|&at| &candidates[at])
+        .reduce(|a, b| if b.pages > a.pages { b } else { a })
+}
+
+/// Show one copy in each edition of two or more and file the rest, in order,
+/// as spares of its first file (§3), or, where [`Reach::spare`] says no, as
+/// editions of their own keyed `<key>-N`, each keeping a key its stored edition gives it and
+/// the rest taking the lowest free N from 2 in pick order (§5), counting the spares, the
+/// merges and those editions. First the copies stored pairs find under other spellings join
+/// their hosts' sets ([`by_content`]), each answered as [`Moved`]. The admin's picks are
+/// read and never written: a pick no copy holds waits for its bytes to come
+/// back (§7). In [`Mode::Early`] it measures nothing.
+///
+/// # Errors
+///
+/// If the store refuses a read or a write.
+pub(super) fn pick(
+    conn: &Connection,
+    mut groups: BTreeMap<GroupKey, Group>,
+    frozen: &HashSet<i64>,
+    watch: &dyn Watch,
+    mode: Mode,
+    report: &mut DeriveReport,
+) -> Result<Picked, String> {
+    let mut known = Known {
+        heights: crate::copies::heights(conn)?,
+        picks: crate::copies::picks(conn)?,
+    };
+    let reach = Reach::read(conn)?;
+    let linked = by_content(conn, &mut groups)?;
+    if mode == Mode::Full && !linked.grown.is_empty() {
+        // A set a pair grew held one copy, or fewer, when grouping measured,
+        // so its copies may have no height yet; measured now, as any set's,
+        // so §3's height step reads every copy it can.
+        let grown = linked
+            .grown
+            .iter()
+            .filter_map(|(group, key)| groups.get(group)?.editions.get(key));
+        super::measure_heights(conn, grown, frozen, watch, report)?;
+        known.heights = crate::copies::heights(conn)?;
+    }
+    let mut unmeasured: HashSet<String> = HashSet::new();
+    for group in groups.values_mut() {
+        let mut taken: BTreeSet<String> = group.editions.keys().cloned().collect();
+        let mut apart: Vec<(String, Vec<Candidate>)> = Vec::new();
+        for (key, candidates) in &mut group.editions {
+            let copies = copies_of(candidates);
+            if copies.len() < 2 {
+                continue;
+            }
+            if waits_on_height(candidates, &copies, &known, frozen) {
+                unmeasured.extend(candidates.iter().map(|candidate| candidate.path.clone()));
+            }
+            let stays =
+                |shown: usize, copy: usize| reach.spare(candidates, &copies[shown], &copies[copy]);
+            let Ordered {
+                order,
+                by,
+                automatic,
+            } = order_of(conn, key, candidates, &copies, &known, frozen, &stays)?;
+            // Named before `show` files the copies away from `candidates`.
+            if let Some(&first) = automatic.and_then(|copy| copies[copy].first()) {
+                group
+                    .automatic
+                    .insert(key.clone(), candidates[first].sha256.clone());
+            }
+            let apart_here: HashSet<usize> = match order.split_first() {
+                Some((&shown, rest)) => rest
+                    .iter()
+                    .copied()
+                    .filter(|&copy| !stays(shown, copy))
+                    .collect(),
+                None => HashSet::new(),
+            };
+            let editions = show(candidates, &copies, &order, &linked, |copy| {
+                apart_here.contains(&copy)
+            });
+            let stored = if editions.is_empty() {
+                Vec::new()
+            } else {
+                let (held, stored) = stored_keys(conn, key, candidates, &editions)?;
+                taken.extend(held);
+                stored
+            };
+            // Each copy keeps the key it was shown under while it stays apart,
+            // so one gone or picked moves no other copy's readers; claimed
+            // first, so the copies new to a key of their own skip them.
+            let mut kept: Vec<Option<String>> = Vec::with_capacity(editions.len());
+            for own in stored {
+                kept.push(own.filter(|own| !taken.contains(own)));
+                if let Some(Some(own)) = kept.last() {
+                    taken.insert(own.clone());
+                }
+            }
+            for (edition, own) in editions.into_iter().zip(kept) {
+                let own = own.unwrap_or_else(|| {
+                    let own = next_key(key, &taken);
+                    taken.insert(own.clone());
+                    own
+                });
+                group.copy_of.insert(own.clone(), key.clone());
+                apart.push((own, edition));
+            }
+            if let Some(by) = by {
+                group.shown_by.insert(key.clone(), by);
+            }
+        }
+        for (own, edition) in apart {
+            report.copy_editions += 1;
+            group.editions.insert(own, edition);
+        }
+        for candidates in group.editions.values() {
+            report.merged += candidates.len().saturating_sub(1);
+            report.spares += candidates.iter().map(|c| c.spares.len()).sum::<usize>();
+        }
+    }
+    Ok(Picked {
+        groups,
+        moved: linked.moved,
+        unmeasured,
+    })
+}
+
+/// What [`pick`] answers.
+pub(super) struct Picked {
+    pub groups: BTreeMap<GroupKey, Group>,
+    pub moved: Vec<Moved>,
+    /// The path of every file in a set whose order waits on a page height the
+    /// store lacks ([`waits_on_height`]), which an early pass leaves
+    /// ([`super::fill::early_writes`]).
+    pub unmeasured: HashSet<String>,
+}
+
+/// Whether the order of `copies` waits on a page height the store lacks: the
+/// height step orders two or more of them, every copy or all but the one an
+/// applying pick shows, and a copy's [`measured_file`] is one
+/// [`super::measure_heights`] would measure now, held nowhere frozen and with
+/// no `page_height` row. Its file, once measured, could show another copy.
+fn waits_on_height(
+    candidates: &[Candidate],
+    copies: &[Vec<usize>],
+    known: &Known,
+    frozen: &HashSet<i64>,
+) -> bool {
+    let picked = copies.iter().any(|copy| {
+        copy.iter()
+            .any(|&at| known.picks.contains_key(&candidates[at].sha256))
+    });
+    copies.len().saturating_sub(usize::from(picked)) >= 2
+        && copies.iter().any(|copy| {
+            measured_file(candidates, copy).is_some_and(|file| {
+                !frozen.contains(&file.root_id) && !known.heights.contains_key(&file.sha256)
+            })
+        })
+}
+
+/// What [`by_content`] did: each joining pair's score, by its id; each
+/// host's set it grew, as group and key; and each copy it moved.
+#[derive(Default)]
+struct Linked {
+    scores: HashMap<i64, f64>,
+    grown: Vec<(GroupKey, String)>,
+    moved: Vec<Moved>,
+}
+
+/// A set the pairs link so far: its editions, as group and key, its host
+/// first, and the edges that linked it, as indices into the sorted edges.
+#[derive(Default)]
+struct Linking {
+    sides: Vec<(GroupKey, String)>,
+    applied: Vec<usize>,
+}
+
+/// A copy a stored pair may link: a copy of one file, in a group with a
+/// volume, read whole, and the libraries with matching on that reach its
+/// directory or a copy's.
+struct Seat {
+    group: GroupKey,
+    key: String,
+    libraries: BTreeSet<i64>,
+}
+
+/// A series name with case, spaces and punctuation folded away, so
+/// `Kaguya-sama Zunousen` and `Kaguya-sama_Zunousen` agree (§4).
+fn folded(series: &str) -> String {
+    series
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Join into one set two copies a stored pair finds to be one volume under
+/// two spellings (§4): each a copy of one file, whichever its set shows, as
+/// a link belongs to the set; in groups of one volume, under one key, apart,
+/// their series folding equal, reached by one library with matching on, the
+/// pair at the bar and not split. The host is the joins' host order's; a held
+/// group never moves, though it may host; no set holds both files of a split
+/// pair. Pairs go best first, then by their files, so the order they were
+/// stored in decides nothing; each mover's edition joins its host's set.
+fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Result<Linked, String> {
+    let failed = |e: rusqlite::Error| format!("reading which copies pairs find: {e}");
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    // Each file of a split pair, with the files it is split from: a Split
+    // keeps two files apart, and a third copy paired with both would
+    // otherwise put them in one set again.
+    let mut apart: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut pairs: Vec<crate::matches::Pair> = Vec::new();
+    for pair in crate::matches::pairs(conn)? {
+        if pair.state == State::Split {
+            let (a, b) = (pair.new.sha_a, pair.new.sha_b);
+            apart.entry(a.clone()).or_default().insert(b.clone());
+            apart.entry(b).or_default().insert(a);
+        } else if pair.new.v >= BAR {
+            pairs.push(pair);
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(Linked::default());
+    }
+    let named: HashSet<&str> = pairs
+        .iter()
+        .flat_map(|pair| [pair.new.sha_a.as_str(), pair.new.sha_b.as_str()])
+        .collect();
+    let whole: HashSet<String> = conn
+        .prepare("SELECT sha256 FROM fingerprint WHERE outcome = 'whole'")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .map_err(failed)?;
+    let reach = crate::matches::reach(conn)?;
+    // Bytes held in two places take no part: a pair names a file by its
+    // digest, so it cannot say which of the two would move.
+    let mut held_at: HashMap<String, usize> = HashMap::new();
+    for candidate in groups
+        .values()
+        .flat_map(|group| group.editions.values().flatten())
+    {
+        *held_at.entry(candidate.sha256.clone()).or_default() += 1;
+    }
+    let mut seats: HashMap<String, Seat> = HashMap::new();
+    for (group_key, group) in groups.iter() {
+        if group.volume.is_none() {
+            continue;
+        }
+        for (key, candidates) in &group.editions {
+            if !candidates.iter().any(|c| named.contains(c.sha256.as_str())) {
+                continue;
+            }
+            for copy in copies_of(candidates) {
+                let [only] = copy[..] else {
+                    continue;
+                };
+                let file = &candidates[only];
+                if held_at.get(&file.sha256) != Some(&1) || !whole.contains(&file.sha256) {
+                    continue;
+                }
+                let libraries = std::iter::once(file.root_id)
+                    .chain(file.copies.iter().map(|copy| copy.root_id))
+                    .filter_map(|root| reach.get(&root))
+                    .flatten()
+                    .copied()
+                    .collect();
+                seats.insert(
+                    file.sha256.clone(),
+                    Seat {
+                        group: group_key.clone(),
+                        key: key.clone(),
+                        libraries,
+                    },
+                );
+            }
+        }
+    }
+    let mut edges: Vec<(joins::Edge, [String; 2])> = Vec::new();
+    for pair in pairs {
+        let (Some(a), Some(b)) = (seats.get(&pair.new.sha_a), seats.get(&pair.new.sha_b)) else {
+            continue;
+        };
+        // One volume and range end, as a pair across volumes is a file whose
+        // number is wrong or a match by chance, and neither may hide a volume.
+        if a.key != b.key
+            || a.group == b.group
+            || (a.group.1, a.group.2) != (b.group.1, b.group.2)
+            || folded(&a.group.0) != folded(&b.group.0)
+            || a.libraries.is_disjoint(&b.libraries)
+        {
+            continue;
+        }
+        let edge = joins::Edge {
+            pair: pair.id,
+            v: pair.new.v,
+            at: [
+                (a.group.clone(), a.key.clone()),
+                (b.group.clone(), b.key.clone()),
+            ],
+        };
+        edges.push((edge, [pair.new.sha_a, pair.new.sha_b]));
+    }
+    if edges.is_empty() {
+        return Ok(Linked::default());
+    }
+    edges.sort_by(|(one, a), (two, b)| two.v.total_cmp(&one.v).then_with(|| a.cmp(b)));
+    let (held, _) = joins::held(conn, groups)?;
+    let plain: Vec<joins::Edge> = edges.iter().map(|(edge, _)| edge.clone()).collect();
+    let ages = joins::ages(conn, groups, plain.iter())?;
+    let standing = joins::standings(conn, groups, &plain, &ages)?;
+    let rank = |(group, key): &(GroupKey, String)| -> joins::Rank {
+        let kind = groups[group]
+            .editions
+            .get(key)
+            .and_then(|candidates| {
+                candidates.iter().find(|c| {
+                    seats
+                        .get(&c.sha256)
+                        .is_some_and(|seat| seat.group == *group)
+                })
+            })
+            .and_then(|file| super::resolved_metadata(std::slice::from_ref(file)).kind);
+        let (age, work) = standing[group].clone();
+        (joins::kind_rank(kind.as_deref()), age, work, group.clone())
+    };
+    let files = |(group, key): &(GroupKey, String)| -> Vec<&str> {
+        groups
+            .get(group)
+            .and_then(|group| group.editions.get(key))
+            .into_iter()
+            .flatten()
+            .map(|candidate| candidate.sha256.as_str())
+            .collect()
+    };
+    let parted = |one: &[(GroupKey, String)], two: &[(GroupKey, String)]| -> bool {
+        one.iter()
+            .flat_map(files)
+            .filter_map(|file| apart.get(file))
+            .any(|from| two.iter().flat_map(files).any(|file| from.contains(file)))
+    };
+
+    let mut sets: Vec<Linking> = Vec::new();
+    let mut of: BTreeMap<(GroupKey, String), usize> = BTreeMap::new();
+    for (at, (edge, _)) in edges.iter().enumerate() {
+        let [one, two] = edge.at.each_ref().map(|side| {
+            *of.entry(side.clone()).or_insert_with(|| {
+                sets.push(Linking {
+                    sides: vec![side.clone()],
+                    applied: Vec::new(),
+                });
+                sets.len() - 1
+            })
+        });
+        if one == two {
+            continue;
+        }
+        let (win, lose) = if rank(&sets[one].sides[0]) <= rank(&sets[two].sides[0]) {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        if sets[lose]
+            .sides
+            .iter()
+            .any(|(group, _)| held.contains(group))
+            || parted(&sets[one].sides, &sets[two].sides)
+        {
+            continue;
+        }
+        let lost = std::mem::take(&mut sets[lose]);
+        for side in &lost.sides {
+            of.insert(side.clone(), win);
+        }
+        sets[win].sides.extend(lost.sides);
+        sets[win].applied.extend(lost.applied);
+        sets[win].applied.push(at);
+    }
+
+    let mut linked = Linked::default();
+    for Linking { sides, mut applied } in sets {
+        let Some((host, movers)) = sides.split_first() else {
+            continue;
+        };
+        if movers.is_empty() {
+            continue;
+        }
+        applied.sort_unstable();
+        for mover in movers {
+            let Some((edge, files)) = applied
+                .iter()
+                .map(|&at| &edges[at])
+                .find(|(edge, _)| edge.at.contains(mover))
+            else {
+                continue;
+            };
+            let hosting = groups
+                .get(&host.0)
+                .is_some_and(|group| group.editions.contains_key(&host.1));
+            let Some(mut moving) = groups
+                .get_mut(&mover.0)
+                .filter(|_| hosting)
+                .and_then(|group| group.editions.remove(&mover.1))
+            else {
+                continue;
+            };
+            // Every file the edition brings came by the pair, so none is a
+            // spare by name or bytes, which would keep the host's work from
+            // a removal its derive sends them back from.
+            let paths: Vec<String> = moving
+                .iter()
+                .flat_map(|file| {
+                    file.paths()
+                        .chain(file.spares.iter().flat_map(|spare| spare.candidate.paths()))
+                })
+                .cloned()
+                .collect();
+            // Each file by the pair between this set and its mover that names
+            // it, best first, so a copy shown keeps its own pair as its mark;
+            // else by the pair that linked the mover.
+            let between: Vec<&(joins::Edge, [String; 2])> = edges
+                .iter()
+                .filter(|(one, _)| {
+                    one.at.contains(mover) && one.at.iter().all(|end| sides.contains(end))
+                })
+                .collect();
+            for file in &mut moving {
+                let own = between
+                    .iter()
+                    .find(|(_, named)| named.contains(&file.sha256))
+                    .map(|(one, _)| one);
+                if let Some(own) = own {
+                    linked.scores.insert(own.pair, own.v);
+                }
+                file.joined_by = Some(own.map_or(edge.pair, |own| own.pair));
+                if files.contains(&file.sha256) {
+                    let (root, at, own) = joins::origin(file, &mover.0.0);
+                    linked.moved.push(Moved {
+                        origin: (root, at.to_owned(), own.to_owned()),
+                        from_series: mover.0.0.clone(),
+                        to_series: host.0.0.clone(),
+                        key: mover.1.clone(),
+                        paths: paths.clone(),
+                    });
+                }
+            }
+            linked.scores.insert(edge.pair, edge.v);
+            if let Some(into) = groups
+                .get_mut(&host.0)
+                .and_then(|group| group.editions.get_mut(&host.1))
+            {
+                into.extend(moving);
+            }
+        }
+        linked.grown.push(host.clone());
+    }
+    groups.retain(|_, group| !group.editions.is_empty());
+    Ok(linked)
+}
+
+/// Which libraries reach each directory, and which of them show each copy as
+/// an edition of its own, read once per derive (§5).
+struct Reach {
+    /// Each directory's libraries ([`crate::reach::of_libraries`]), by id.
+    by_root: HashMap<i64, BTreeSet<i64>>,
+    /// The libraries with `each_copy_an_edition` on.
+    apart: HashSet<i64>,
+}
+
+impl Reach {
+    fn read(conn: &Connection) -> Result<Self, String> {
+        let switches: Vec<(i64, bool)> = conn
+            .prepare("SELECT id, each_copy_an_edition FROM library")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(|e| format!("reading which libraries show each copy apart: {e}"))?;
+        let roots = crate::scan::roots(conn)?;
+        let mut reach = Self {
+            by_root: HashMap::new(),
+            apart: HashSet::new(),
+        };
+        for (library, on) in switches {
+            for root in crate::reach::of_libraries(&roots, &[library]) {
+                reach.by_root.entry(root).or_default().insert(library);
+            }
+            if on {
+                reach.apart.insert(library);
+            }
+        }
+        Ok(reach)
+    }
+
+    /// The libraries reaching `file`, through its directory or a copy's.
+    fn of_file(&self, file: &Candidate) -> BTreeSet<i64> {
+        std::iter::once(file.root_id)
+            .chain(file.copies.iter().map(|copy| copy.root_id))
+            .filter_map(|root| self.by_root.get(&root))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Whether `copy` of `candidates` is a spare beside `shown`: every
+    /// library reaching one of its files reaches every file of `shown` and
+    /// has the switch off. Otherwise an account of some library would lose a
+    /// volume, or pages of one, its library holds, or a library that asked to
+    /// see each copy would not.
+    fn spare(&self, candidates: &[Candidate], shown: &[usize], copy: &[usize]) -> bool {
+        let whole = shown
+            .iter()
+            .map(|&at| self.of_file(&candidates[at]))
+            .reduce(|a, b| a.intersection(&b).copied().collect())
+            .unwrap_or_default();
+        copy.iter()
+            .flat_map(|&at| self.of_file(&candidates[at]))
+            .all(|library| whole.contains(&library) && !self.apart.contains(&library))
+    }
+}
+
+/// `<key>-N` for the least N from 2 that `taken` does not hold.
+fn next_key(key: &str, taken: &BTreeSet<String>) -> String {
+    let mut n = 2;
+    loop {
+        let own = format!("{key}-{n}");
+        if !taken.contains(&own) {
+            return own;
+        }
+        n += 1;
+    }
+}
+
+/// What the works holding one of a set's files store under it (`kept` the
+/// shown copy's, `apart` the copies leaving as editions): the keys of the
+/// editions holding none of the set's files, which no copy takes, as the
+/// import would write the copy over an edition this set does not account
+/// for, as one a rule or a hand document made, or one whose copy is gone and
+/// whose readers' rows wait on its key; and, for each of `apart`, the
+/// `<key>-N` of least N an edition holding one of its files stores, if any.
+fn stored_keys(
+    conn: &Connection,
+    key: &str,
+    kept: &[Candidate],
+    apart: &[Vec<Candidate>],
+) -> Result<(BTreeSet<String>, Vec<Option<String>>), String> {
+    let failed = |e: rusqlite::Error| format!("reading the keys beside edition `{key}`: {e}");
+    let held_by = |files: &[&Candidate]| -> (HashSet<String>, HashSet<String>) {
+        let digests = files
+            .iter()
+            .flat_map(|file| {
+                std::iter::once(file.sha256.clone()).chain(
+                    file.spares
+                        .iter()
+                        .map(|spare| spare.candidate.sha256.clone()),
+                )
+            })
+            .collect();
+        let paths = files
+            .iter()
+            .flat_map(|file| {
+                file.paths()
+                    .chain(file.spares.iter().flat_map(|spare| spare.candidate.paths()))
+                    .cloned()
+            })
+            .collect();
+        (digests, paths)
+    };
+    let files: Vec<&Candidate> = kept.iter().chain(apart.iter().flatten()).collect();
+    let (digests, paths) = held_by(&files);
+    let mut works = conn
+        .prepare_cached(
+            "SELECT DISTINCT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.sha256 = ?1 OR m.path = ?2",
+        )
+        .map_err(failed)?;
+    let mut holding = BTreeSet::new();
+    for file in &files {
+        let found: Vec<i64> = works
+            .query_map(rusqlite::params![file.sha256, file.path], |r| r.get(0))
+            .and_then(Iterator::collect)
+            .map_err(failed)?;
+        holding.extend(found);
+    }
+    let mut editions = conn
+        .prepare_cached(
+            "SELECT e.key, m.sha256, m.path FROM edition e
+               LEFT JOIN member m ON m.edition_id = e.id
+              WHERE e.work_id = ?1",
+        )
+        .map_err(failed)?;
+    let mut stored: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for work in holding {
+        let rows: Vec<(String, Option<String>, Option<String>)> = editions
+            .query_map([work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .and_then(Iterator::collect)
+            .map_err(failed)?;
+        for (edition, digest, path) in rows {
+            let members = stored.entry(edition).or_default();
+            if let (Some(digest), Some(path)) = (digest, path) {
+                members.push((digest, path));
+            }
+        }
+    }
+    let holds = |members: &[(String, String)],
+                 (digests, paths): &(HashSet<String>, HashSet<String>)| {
+        members
+            .iter()
+            .any(|(digest, path)| digests.contains(digest) || paths.contains(path))
+    };
+    let set = (digests, paths);
+    let held = stored
+        .iter()
+        .filter(|(_, members)| !holds(members, &set))
+        .map(|(edition, _)| edition.clone())
+        .collect();
+    let own = apart
+        .iter()
+        .map(|copy| {
+            let files: Vec<&Candidate> = copy.iter().collect();
+            let theirs = held_by(&files);
+            stored
+                .iter()
+                .filter(|(edition, members)| {
+                    super::copy_set_of(edition) == Some(key) && holds(members, &theirs)
+                })
+                .min_by_key(|(edition, _)| {
+                    edition
+                        .rsplit_once('-')
+                        .and_then(|(_, n)| n.parse::<u32>().ok())
+                })
+                .map(|(edition, _)| edition.clone())
+        })
+        .collect();
+    Ok((held, own))
+}
+
+/// What the store says of every copy, read once per derive: each measured
+/// digest's page height, and each picked digest's pick id.
+struct Known {
+    heights: HashMap<String, Option<u32>>,
+    picks: BTreeMap<String, i64>,
+}
+
+/// What §3 orders one copy by.
+struct Facts<'c> {
+    /// The id of the newest pick naming one of its files' digests.
+    pick: Option<i64>,
+    /// Its largest file's page height: `None` unmeasured, or measured with
+    /// no page header read.
+    height: Option<u32>,
+    /// Whether its largest file's height was measured at all.
+    measured: bool,
+    pages: u64,
+    /// Its first file's `rel_path`, which the name step reads.
+    first: &'c str,
+    /// Its digests in page order: they break a tie of names, as two
+    /// directories can hold one `rel_path` and walk order must not decide.
+    digests: Vec<&'c str>,
+    frozen: bool,
+}
+
+fn facts_of<'c>(
+    candidates: &'c [Candidate],
+    copy: &[usize],
+    known: &Known,
+    frozen: &HashSet<i64>,
+) -> Facts<'c> {
+    let files: Vec<&Candidate> = copy.iter().map(|&at| &candidates[at]).collect();
+    let reading = measured_file(candidates, copy).and_then(|file| known.heights.get(&file.sha256));
+    Facts {
+        pick: files
+            .iter()
+            .filter_map(|file| known.picks.get(&file.sha256).copied())
+            .max(),
+        height: reading.copied().flatten(),
+        measured: reading.is_some(),
+        pages: files.iter().map(|file| u64::from(file.pages)).sum(),
+        first: files.first().map_or("", |file| file.rel_path.as_str()),
+        digests: files.iter().map(|file| file.sha256.as_str()).collect(),
+        frozen: files.iter().any(|file| frozen.contains(&file.root_id)),
+    }
+}
+
+/// What [`order_of`] answers for one edition's copies.
+struct Ordered {
+    /// The copies in pick order, as indices into `copies`.
+    order: Vec<usize>,
+    /// The step that put the first ahead of the next that stays beside it as
+    /// a spare; none where no copy stays, as an edition of one copy shows it
+    /// for no reason.
+    by: Option<ShownBy>,
+    /// Where a pick orders them, the copy Automatic would show,
+    /// which the admin's panel names beside the pick (copies spec §7).
+    automatic: Option<usize>,
+}
+
+/// The copies in pick order, the step that put the first ahead of the next
+/// that `stays` beside it as a spare, given the shown copy and another, and
+/// the copy Automatic would show where a pick applies.
+fn order_of(
+    conn: &Connection,
+    key: &str,
+    candidates: &[Candidate],
+    copies: &[Vec<usize>],
+    known: &Known,
+    frozen: &HashSet<i64>,
+    stays: &dyn Fn(usize, usize) -> bool,
+) -> Result<Ordered, String> {
+    let facts: Vec<Facts<'_>> = copies
+        .iter()
+        .map(|copy| facts_of(candidates, copy, known, frozen))
+        .collect();
+    let by_height = facts.iter().all(|copy| copy.height.is_some());
+    // Step 1: of two picks in one set, the later, whose id is the higher.
+    let picked = (0..facts.len())
+        .filter_map(|copy| facts[copy].pick.map(|id| (id, copy)))
+        .max()
+        .map(|(_, copy)| copy);
+    let spared = |order: &[usize]| match order.split_first() {
+        Some((&first, rest)) => rest.iter().copied().find(|&copy| stays(first, copy)),
+        None => None,
+    };
+    let Some(picked) = picked else {
+        let (order, by) = unpicked_order(conn, key, &facts, by_height, &spared)?;
+        return Ok(Ordered {
+            order,
+            by,
+            automatic: None,
+        });
+    };
+    let mut left: Vec<usize> = (0..facts.len()).filter(|&copy| copy != picked).collect();
+    let mut order = vec![picked];
+    while let Some(next) = best(&facts, &left, by_height) {
+        order.push(next);
+        left.retain(|&copy| copy != next);
+    }
+    // A pick reads no height, so a paused copy measured later cannot move it:
+    // the hold in [`unpicked_order`] is for an order that would change once
+    // it is measured.
+    let by = spared(&order).map(|_| ShownBy::Pick);
+    // Automatic would order the copies by the steps, unless a
+    // paused copy waits on its height: then the hold keeps the copy the work
+    // shows, which once this derive is written is the picked one. Taken from
+    // no stored row, so a second derive keeps what the first wrote.
+    let automatic = if waits_on_a_pause(&facts) {
+        picked
+    } else {
+        by_steps(&facts, by_height)
+            .first()
+            .copied()
+            .unwrap_or(picked)
+    };
+    Ok(Ordered {
+        order,
+        by,
+        automatic: Some(automatic),
+    })
+}
+
+/// The copies of `facts` in the order of §3's steps after the pick, each
+/// ordering only what the steps before it left tied.
+fn by_steps(facts: &[Facts<'_>], by_height: bool) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..facts.len()).collect();
+    let mut order = Vec::new();
+    while let Some(next) = best(facts, &left, by_height) {
+        order.push(next);
+        left.retain(|&copy| copy != next);
+    }
+    order
+}
+
+/// Whether a copy of `facts` is paused before it was measured, so its height
+/// is not known and cannot be until its directory resumes (O320).
+fn waits_on_a_pause(facts: &[Facts<'_>]) -> bool {
+    facts.iter().any(|copy| copy.frozen && !copy.measured)
+}
+
+/// The copies of `facts` in §3's order with no pick, and the step that put
+/// the first ahead of the next `spared` finds beside it as a spare.
+fn unpicked_order(
+    conn: &Connection,
+    key: &str,
+    facts: &[Facts<'_>],
+    by_height: bool,
+    spared: &dyn Fn(&[usize]) -> Option<usize>,
+) -> Result<(Vec<usize>, Option<ShownBy>), String> {
+    let mut order = by_steps(facts, by_height);
+    let mut by = match (order.first(), spared(&order)) {
+        (Some(&first), Some(next)) => Some(separated_by(facts, first, next, by_height)),
+        _ => None,
+    };
+    // A paused directory's copy cannot be measured, so the pick would be made
+    // without it and made again once it is: until then the set keeps the copy
+    // its work shows, and why (O320). No pick applies here, so a stored `pick`
+    // is a pick gone, and the steps below it wait on the paused copy: no step
+    // is named, or the edition would offer an undo no pick answers.
+    if waits_on_a_pause(facts)
+        && let Some((held, held_by)) = shown_now(conn, key, facts)?
+    {
+        order.retain(|&copy| copy != held);
+        order.insert(0, held);
+        by = held_by.filter(|by| *by != ShownBy::Pick && spared(&order).is_some());
+    }
+    Ok((order, by))
+}
+
+/// The first of `among` by §3's order, each step ordering only what the
+/// steps before it left tied: height, where `by_height`; pages, most first;
+/// then the name, in natural order.
+fn best(facts: &[Facts<'_>], among: &[usize], by_height: bool) -> Option<usize> {
+    let tallest = among.iter().filter_map(|&copy| facts[copy].height).max();
+    let tall = |copy: &usize| !by_height || tall_enough(facts[*copy].height, tallest);
+    let most = among
+        .iter()
+        .filter(|copy| tall(copy))
+        .map(|&copy| facts[copy].pages)
+        .max();
+    among
+        .iter()
+        .copied()
+        .filter(|copy| tall(copy) && Some(facts[*copy].pages) == most)
+        .min_by(|&a, &b| by_name(&facts[a], &facts[b]))
+}
+
+fn tall_enough(height: Option<u32>, tallest: Option<u32>) -> bool {
+    match (height, tallest) {
+        (Some(height), Some(tallest)) => {
+            f64::from(tallest.saturating_sub(height)) <= f64::from(tallest) * HEIGHT_MARGIN
+        }
+        _ => true,
+    }
+}
+
+fn by_name(a: &Facts<'_>, b: &Facts<'_>) -> Ordering {
+    taiyaku_read::natural_cmp(a.first, b.first).then_with(|| a.digests.cmp(&b.digests))
+}
+
+/// The step that put `first` ahead of `second`, by the order of [`best`].
+fn separated_by(facts: &[Facts<'_>], first: usize, second: usize, by_height: bool) -> ShownBy {
+    let tallest = facts.iter().filter_map(|copy| copy.height).max();
+    if by_height && !tall_enough(facts[second].height, tallest) {
+        ShownBy::Height
+    } else if facts[first].pages != facts[second].pages {
+        ShownBy::Pages
+    } else {
+        ShownBy::Name
+    }
+}
+
+/// The copy whose digests are exactly a stored edition of `key`'s members,
+/// with the reason that edition gives for showing it. Of several such
+/// editions, the one holding most of the set, its spares counted, is the
+/// set's: a work no derive writes, where a fold or a move was refused, can
+/// hold one copy's bytes too, and the copy it shows is not the one the set's
+/// work shows. Of two holding as much, the lower edition id, so the hold
+/// names one copy on every derive while the pause stands.
+fn shown_now(
+    conn: &Connection,
+    key: &str,
+    facts: &[Facts<'_>],
+) -> Result<Option<(usize, Option<ShownBy>)>, String> {
+    let failed = |e: rusqlite::Error| format!("reading which copy edition `{key}` shows: {e}");
+    let mut editions = conn
+        .prepare_cached(
+            "SELECT DISTINCT e.id, e.shown_by FROM edition e
+               JOIN member m ON m.edition_id = e.id
+              WHERE e.key = ?1 AND m.sha256 = ?2",
+        )
+        .map_err(failed)?;
+    let mut members = conn
+        .prepare_cached("SELECT sha256 FROM member WHERE edition_id = ?1")
+        .map_err(failed)?;
+    let mut spares = conn
+        .prepare_cached("SELECT DISTINCT sha256 FROM spare WHERE edition_id = ?1")
+        .map_err(failed)?;
+    let set: HashSet<&str> = facts
+        .iter()
+        .flat_map(|copy| copy.digests.iter().copied())
+        .collect();
+    // How much of the set the best edition so far holds, and its id, the
+    // lower ranking higher; then the copy it shows, and why.
+    let mut rank: Option<(usize, Reverse<i64>)> = None;
+    let mut shown = None;
+    for (at, copy) in facts.iter().enumerate() {
+        let Some(first) = copy.digests.first() else {
+            continue;
+        };
+        let mut digests = copy.digests.clone();
+        digests.sort_unstable();
+        let found: Vec<(i64, Option<String>)> = editions
+            .query_map(rusqlite::params![key, first], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(failed)?;
+        for (edition, by) in found {
+            let mut held: Vec<String> = members
+                .query_map([edition], |r| r.get(0))
+                .and_then(Iterator::collect)
+                .map_err(failed)?;
+            held.sort_unstable();
+            if !held.iter().map(String::as_str).eq(digests.iter().copied()) {
+                continue;
+            }
+            let spared: Vec<String> = spares
+                .query_map([edition], |r| r.get(0))
+                .and_then(Iterator::collect)
+                .map_err(failed)?;
+            let holds = held.len()
+                + spared
+                    .iter()
+                    .filter(|digest| set.contains(digest.as_str()))
+                    .count();
+            if rank.is_none_or(|rank| (holds, Reverse(edition)) > rank) {
+                rank = Some((holds, Reverse(edition)));
+                shown = Some((at, by.as_deref().and_then(ShownBy::parse)));
+            }
+        }
+    }
+    Ok(shown)
+}
+
+/// Whether edition `key` of `group` no longer shows the copy it showed when
+/// last written, `held` its members and `spared` its spares, each a digest
+/// and a path: a file it showed is now a spare or shown under another key, or
+/// one it shows now was its spare. Any change of shown copy answers yes, so
+/// [`super::drop_flags_off_old_copies`] carries no flag of the old copy onto
+/// the new one's pages (copies spec §6); new bytes at the path it shows from,
+/// or a file this edition did not hold taking its place, are no change of copy.
+pub(super) fn shown_copy_changed(
+    group: &Group,
+    key: &str,
+    held: &[(&str, &str)],
+    spared: &[(&str, &str)],
+) -> bool {
+    let (mut shown, mut shown_at) = (HashSet::new(), HashSet::new());
+    let (mut elsewhere, mut elsewhere_at) = (HashSet::new(), HashSet::new());
+    for (other, candidates) in &group.editions {
+        for candidate in candidates {
+            if other == key {
+                shown.insert(candidate.sha256.as_str());
+                shown_at.extend(candidate.paths().map(String::as_str));
+            } else {
+                elsewhere.insert(candidate.sha256.as_str());
+                elsewhere_at.extend(candidate.paths().map(String::as_str));
+            }
+            for spare in &candidate.spares {
+                elsewhere.insert(spare.candidate.sha256.as_str());
+                elsewhere_at.extend(spare.candidate.paths().map(String::as_str));
+            }
+        }
+    }
+    let is_shown =
+        |(digest, path): &(&str, &str)| shown.contains(digest) || shown_at.contains(path);
+    let moved = held.iter().any(|file| {
+        !is_shown(file) && (elsewhere.contains(file.0) || elsewhere_at.contains(file.1))
+    });
+    // A spare holding a member's own bytes shows the same pages.
+    let held_bytes: HashSet<&str> = held.iter().map(|(digest, _)| *digest).collect();
+    let promoted = spared
+        .iter()
+        .any(|file| is_shown(file) && !held_bytes.contains(file.0));
+    moved || promoted
+}
+
+/// Keep the first copy of `order` as the edition's candidates and file each
+/// other copy's files after it as spares of its first file, each followed by
+/// the spares it held; answer each copy `apart` names, in order, as the
+/// files of an edition of its own, each keeping its spares.
+fn show(
+    candidates: &mut Vec<Candidate>,
+    copies: &[Vec<usize>],
+    order: &[usize],
+    linked: &Linked,
+    apart: impl Fn(usize) -> bool,
+) -> Vec<Vec<Candidate>> {
+    let Some((&shown, rest)) = order.split_first() else {
+        return Vec::new();
+    };
+    // A shown copy a pair brought, whichever copy of the mover's set it is,
+    // may be the one its own work showed, so the set may take that work by
+    // its content and the host's work wait: the host's copies are then spares
+    // by content, as one by name would fold the host's work and its rows onto
+    // the set's, where a Split leaves them with the moved copy. Where the set
+    // lands on the host's work after all, [`super::settle_brought`] files
+    // them as they were found.
+    let brought = copies[shown].iter().find_map(|&at| {
+        candidates[at]
+            .joined_by
+            .filter(|pair| linked.scores.contains_key(pair))
+    });
+    let mut slots: Vec<Option<Candidate>> =
+        std::mem::take(candidates).into_iter().map(Some).collect();
+    let mut take = |copy: usize| -> Vec<Candidate> {
+        copies[copy]
+            .iter()
+            .filter_map(|&at| slots[at].take())
+            .collect()
+    };
+    let mut kept = take(shown);
+    let mut spares = Vec::new();
+    let mut editions = Vec::new();
+    for &copy in rest {
+        if apart(copy) {
+            editions.push(take(copy));
+            continue;
+        }
+        let mut before = 0_u32;
+        for mut candidate in take(copy) {
+            let held = std::mem::take(&mut candidate.spares);
+            let pages = candidate.pages;
+            // A copy a pair brought into the set is a spare by content, with
+            // that pair, and so are its bytes again; it marks an edition only
+            // where it is shown.
+            let own = candidate.joined_by.take();
+            let pair = own
+                .or(brought)
+                .and_then(|pair| linked.scores.get(&pair).map(|&v| (pair, v)));
+            let hosts = own.is_none() && pair.is_some();
+            spares.push(Spare {
+                candidate,
+                how: if pair.is_some() {
+                    How::Content
+                } else {
+                    How::Name
+                },
+                pair,
+                unless_home: hosts.then_some(How::Name),
+                pages_before: before,
+            });
+            spares.extend(held.into_iter().map(|mut spare| {
+                spare.pages_before = spare.pages_before.saturating_add(before);
+                if pair.is_some() {
+                    if hosts {
+                        spare.unless_home = Some(spare.how);
+                    }
+                    spare.how = How::Content;
+                    spare.pair = pair;
+                }
+                spare
+            }));
+            before = before.saturating_add(pages);
+        }
+    }
+    if let Some(first) = kept.first_mut() {
+        first.spares.extend(spares);
+    }
+    *candidates = kept;
+    editions
+}
+
+#[cfg(test)]
+pub(in crate::derive) mod tests;
