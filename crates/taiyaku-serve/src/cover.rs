@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 
 use taiyaku_read::{MAX_DECODE_ALLOC, exif_orientation};
 
+use crate::limit::{Priority, PriorityPermit, PrioritySemaphore};
+
 /// The long edge of a generated cover, in pixels.
 ///
 /// Large enough for a grid on a tablet, small enough that generating one is
@@ -131,8 +133,24 @@ fn thumb_keyed_path(
     format_version: u32,
 ) -> PathBuf {
     dir.join(format!(
-        "{sha256}-p{offset}-{long_edge}v{format_version}.jpg"
+        "{}.jpg",
+        tile_key_at(sha256, offset, long_edge, format_version)
     ))
+}
+
+/// The name of one filmstrip tile: the member, the page's offset within it,
+/// the long edge and `FORMAT_VERSION`. Both the tile's cache file name and,
+/// quoted, its `ETag` (`routes::get_thumb`), for `page_key`'s reason (O106):
+/// a parameter added here reaches both, so a bump that regenerates every tile
+/// also changes every tag a client holds.
+pub(crate) fn tile_key(sha256: &str, offset: u32, long_edge: u32) -> String {
+    tile_key_at(sha256, offset, long_edge, FORMAT_VERSION)
+}
+
+/// `tile_key`, with the format version as an argument, for `keyed_path`'s
+/// reason.
+fn tile_key_at(sha256: &str, offset: u32, long_edge: u32, format_version: u32) -> String {
+    format!("{sha256}-p{offset}-{long_edge}v{format_version}")
 }
 
 /// `cache_path`'s logic, taking the generation parameters as arguments rather
@@ -188,6 +206,42 @@ pub(crate) fn cover_version(sha256: &str, offset: u32) -> String {
     cover_version_at(sha256, offset, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION)
 }
 
+/// What follows `{sha256}-{offset}-` in `cover_version`: the part of a
+/// page's or a cover's version that is this server's rather than the page's.
+///
+/// `GET /api/me` sends it, so the reader can build a page's `?v=` from the
+/// member's `sha256` and the page's offset, which the sidecar already holds,
+/// without the sidecar carrying a version per page. Made by the same
+/// `version_suffix_at` as `cover_version`, so the two cannot spell it
+/// differently and leave every page the reader asks for a `v` the server
+/// does not recognise.
+pub(crate) fn page_version_suffix() -> String {
+    version_suffix_at(PAGE_FORMAT_VERSION, JXL_JPEG_VERSION)
+}
+
+/// [`page_version_suffix`] for a filmstrip tile: what follows
+/// `{sha256}-{offset}-` in [`tile_version`].
+pub(crate) fn tile_version_suffix() -> String {
+    version_suffix_at(FORMAT_VERSION, JXL_JPEG_VERSION)
+}
+
+/// [`cover_version`] for a filmstrip tile: it holds every part of a tile's
+/// `ETag` ([`tile_key`]) but the long edge, so it changes whenever the tag of
+/// any size would. `FORMAT_VERSION` rather than `PAGE_FORMAT_VERSION`,
+/// because a tile is made by `thumbnail_at`, not as a reading-sized page is.
+pub(crate) fn tile_version(sha256: &str, offset: u32) -> String {
+    cover_version_at(sha256, offset, FORMAT_VERSION, JXL_JPEG_VERSION)
+}
+
+/// The `?v=` of every image of a book edition whose one member has
+/// `sha256`: one per edition rather than per image, because the index is
+/// already in the address. The images go out as the book holds them, so the
+/// `sha256` names an image's bytes only while the numbering and the sending
+/// stay as they are, which `crate::book::BOOK_CACHE_VERSION` names.
+pub(crate) fn book_image_version(sha256: &str) -> String {
+    format!("{sha256}-b{}", crate::book::BOOK_CACHE_VERSION)
+}
+
 /// `cover_version`, with the versions as arguments, for `page_key_at`'s
 /// reason.
 fn cover_version_at(
@@ -196,10 +250,16 @@ fn cover_version_at(
     format_version: u32,
     jxl_jpeg_version: u32,
 ) -> String {
-    jxl_variant_at(
-        &format!("{sha256}-{offset}-{format_version}"),
-        jxl_jpeg_version,
+    format!(
+        "{sha256}-{offset}-{}",
+        version_suffix_at(format_version, jxl_jpeg_version)
     )
+}
+
+/// The one spelling of a version's server-side half, shared by
+/// `cover_version_at` and the suffixes `GET /api/me` sends.
+fn version_suffix_at(format_version: u32, jxl_jpeg_version: u32) -> String {
+    jxl_variant_at(&format_version.to_string(), jxl_jpeg_version)
 }
 
 /// `key` as the name of its JPEG variant, the rendering a client that does not
@@ -253,39 +313,39 @@ pub const MAX_FIT_LONG_EDGE: u32 = 4096;
 /// account may not stream.
 pub const COVER_LONG_EDGES: [u32; 3] = [256, 512, 768];
 
-/// Whether a page already fits inside `long_edge`, from its header alone.
+/// A page's width and height, from its header alone.
 ///
-/// **`true` means "serve the original bytes", and it is the answer that makes
-/// resizing safe to apply to every edition.** A page whose long edge is already
-/// within the request is returned untouched rather than re-encoded: re-encoding
-/// it would cost quality for no pixels gained, and on this corpus `raw-mono`
-/// and `en-fan` are frequently already smaller than what a reader's viewport
-/// asks for.
-///
-/// The check reads the image header only — `into_dimensions` parses the SOF
-/// marker and stops, where `decode` would rasterise the whole frame — so
-/// deciding costs a small fraction of a full decode. That is what lets the
-/// decision be made per request without a cache entry to remember it in.
-///
-/// **Apart from [`resize_to_long_edge`], and O111 is why.** The permit is taken
-/// between them: after this check, and only for a page that needs the decode.
-fn fits_within(page: &[u8], long_edge: u32) -> Result<bool, String> {
-    // Two readers, and the second is not waste. `into_dimensions` consumes the
-    // one it is called on, and it is what makes the cheap path cheap: it stops
-    // at the frame header, so a page that already fits costs no decode at all.
-    // Only a page that genuinely needs resizing pays for a second header
-    // parse, in `resize_to_long_edge`, which is nothing beside the decode that
-    // follows it.
+/// `into_dimensions` parses the SOF marker and stops, where `decode` would
+/// rasterise the whole frame, so this costs a small fraction of a full decode.
+fn image_dimensions(page: &[u8]) -> Result<(u32, u32), String> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     let mut reader = image::ImageReader::new(std::io::Cursor::new(page))
         .with_guessed_format()
         .map_err(|e| format!("fit: undecodable page: {e}"))?;
     reader.limits(limits);
-    let (width, height) = reader
+    reader
         .into_dimensions()
-        .map_err(|e| format!("fit: unreadable dimensions: {e}"))?;
-    Ok(within_long_edge(width, height, long_edge))
+        .map_err(|e| format!("fit: unreadable dimensions: {e}"))
+}
+
+/// Whether a page already fits inside `long_edge`, from its header alone, its
+/// size remembered so [`cached_fits_within`] can answer without the header.
+///
+/// **`true` means "serve the original bytes"**: re-encoding a page already
+/// within the request costs quality for no pixels gained.
+///
+/// **No permit, and O111 is why**: a page that fits decodes nothing, so only
+/// [`resize_to_long_edge`] takes one.
+pub(crate) fn fits_within(
+    sha256: &str,
+    offset: u32,
+    page: &[u8],
+    long_edge: u32,
+) -> Result<bool, String> {
+    let dims = image_dimensions(page)?;
+    remember_dimensions(sha256, offset, dims);
+    Ok(within_long_edge(dims.0, dims.1, long_edge))
 }
 
 /// Whether an image `width` by `height` lies within `long_edge`: the one rule
@@ -294,7 +354,7 @@ fn fits_within(page: &[u8], long_edge: u32) -> Result<bool, String> {
 /// **[`fits_within`] and [`thumbnail_at`] both ask it**, so the reading page
 /// and a tile or cover cannot disagree about a page exactly at the edge, one
 /// handing it back and the other enlarging or re-encoding it (O147).
-fn within_long_edge(width: u32, height: u32, long_edge: u32) -> bool {
+pub(crate) fn within_long_edge(width: u32, height: u32, long_edge: u32) -> bool {
     width.max(height) <= long_edge
 }
 
@@ -344,81 +404,162 @@ pub enum Fitted<P> {
     Original(P),
 }
 
-/// Read a cached reading-sized page, or make one and cache it.
+/// What a generation run off the runtime came to: its own answer, or the
+/// panic that ended it. Kept apart because the routes answer them apart: a
+/// page that cannot be read is the client's 404, a panic is this server's 500.
+pub(crate) type Offloaded<T> = Result<Result<T, String>, tokio::task::JoinError>;
+
+/// Read a cached reading-sized page, or make one and cache it. A page that
+/// already fits is `Fitted::Original`, read once and never cached: no cache
+/// holds the member's own bytes more cheaply than the archive.
 ///
-/// A page that `fits_within` says already fits comes back as `Fitted::Original`
-/// and **nothing is cached**: the correct output for that request is the
-/// member's own bytes, which no cache could hold more cheaply than the archive
-/// does. `page` runs at most once, so a page that fits is read once.
-///
-/// **The permit is taken for the resize alone, and O111 is why.** A cache hit,
-/// the fetch, and the header parse that decides whether the page fits all run
-/// without it. Were they in it, a request for a page that fits, which decodes
-/// nothing, would queue behind a cold filmstrip (`docs/notes.md`, under O107
-/// and O111). The permit bounds decode memory, and only the resize decodes.
-///
-/// **The cost is a fetched page held while it queues.** A page that needs a
-/// resize is fetched before it waits for the permit, so its bytes are in memory
-/// for the wait. A full-size request already holds a fetched page with no
-/// permit at all, so this is not a new shape here. `at_path` still fetches
-/// inside the permit. An OPDS cover or a filmstrip tile always decodes, so
-/// fetching first would not spare it the wait, and would hold its page in
-/// memory through it. **A library cover comes here (O133)**, sized by the
-/// tile route's `?w=` (`routes.rs::cover_edge`), so a cold grid holds a
-/// fetched page per queued cover while the permits resize; that cost was
-/// accepted for the page route's output — the filter chosen for line art, and
-/// one cache file shared with the page route at the same size.
-///
-/// Shares `GENERATION_LIMIT` with covers and tiles rather than taking a bound
-/// of its own. All three do the same expensive thing — decode a page at up to
-/// `MAX_DECODE_ALLOC` — so one budget over all of them is what actually bounds
-/// peak memory; separate budgets would each be safe alone and add up to
-/// something that is not.
-pub fn cached_or_generated_page<P: AsRef<[u8]>>(
+/// **A reading page takes the permit for the resize alone (O111)**: a page that
+/// fits decodes nothing, so it must not queue behind a cold filmstrip. It holds
+/// its fetched bytes while it queues, so the member is read once. **A
+/// `Background` page, a library cover (O133), takes it before it fetches**,
+/// as `at_path` does, so a cold grid holds no page per queued cover.
+pub(crate) async fn cached_or_generated_page<P>(
     dir: &Path,
     sha256: &str,
     offset: u32,
     long_edge: u32,
-    page: impl FnOnce() -> Result<P, String>,
-) -> Result<Fitted<P>, String> {
-    page_resized_by(dir, sha256, offset, long_edge, page, resize_to_long_edge)
+    priority: Priority,
+    page: impl FnOnce() -> Result<P, String> + Send + 'static,
+) -> Offloaded<Fitted<P>>
+where
+    P: AsRef<[u8]> + Send + 'static,
+{
+    page_resized_by(
+        dir,
+        sha256,
+        offset,
+        long_edge,
+        priority,
+        page,
+        resize_to_long_edge,
+    )
+    .await
 }
 
 /// `cached_or_generated_page`, with the resize as an argument.
 ///
-/// **A seam for one test, and O129 is why.** A permit guard bound to `_` drops
-/// as soon as it is taken, so the resize would run holding none, and a test
-/// sees that only by holding the resize part-way through and asking for the
-/// permit it should still hold. `resize_to_long_edge` takes no closure to hold,
-/// so the resize is passed in here; `at_path` already takes its generation the
-/// same way.
-fn page_resized_by<P: AsRef<[u8]>>(
+/// **A seam for one test, and O129 is why.** A permit given back before the
+/// resize lets it run holding none, and a test sees that only by holding the
+/// resize part-way through and asking for the permit it should still hold.
+/// `resize_to_long_edge` takes no closure to hold, so the resize is passed in
+/// here; `at_path` already takes its generation the same way.
+async fn page_resized_by<P>(
     dir: &Path,
     sha256: &str,
     offset: u32,
     long_edge: u32,
-    page: impl FnOnce() -> Result<P, String>,
-    resize: impl FnOnce(&[u8], u32) -> Result<Vec<u8>, String>,
-) -> Result<Fitted<P>, String> {
+    priority: Priority,
+    page: impl FnOnce() -> Result<P, String> + Send + 'static,
+    resize: impl FnOnce(&[u8], u32) -> Result<Vec<u8>, String> + Send + 'static,
+) -> Offloaded<Fitted<P>>
+where
+    P: AsRef<[u8]> + Send + 'static,
+{
     let path = page_cache_path(dir, sha256, offset, long_edge);
-    if let Some(found) = cached(&path) {
-        return Ok(Fitted::Resized(found));
+    let dir = dir.to_path_buf();
+    let sha256 = sha256.to_string();
+    if priority == Priority::Background {
+        let probe = path.clone();
+        if let Some(found) = tokio::task::spawn_blocking(move || cached(&probe)).await? {
+            return Ok(Ok(Fitted::Resized(found)));
+        }
+        let permit = GENERATION_LIMIT.acquire(priority).await;
+        return tokio::task::spawn_blocking(move || {
+            match probed(&path, &sha256, offset, long_edge, page)? {
+                Probed::Made(found) => Ok(Fitted::Resized(found)),
+                Probed::Fits(fetched) => Ok(Fitted::Original(fetched)),
+                Probed::Needs(fetched) => {
+                    resized(permit, &path, &dir, fetched.as_ref(), long_edge, resize)
+                        .map(Fitted::Resized)
+                }
+            }
+        })
+        .await;
+    }
+    let probe = path.clone();
+    let fetched =
+        match tokio::task::spawn_blocking(move || probed(&probe, &sha256, offset, long_edge, page))
+            .await?
+        {
+            Ok(Probed::Made(found)) => return Ok(Ok(Fitted::Resized(found))),
+            Ok(Probed::Fits(fetched)) => return Ok(Ok(Fitted::Original(fetched))),
+            Ok(Probed::Needs(fetched)) => fetched,
+            Err(why) => return Ok(Err(why)),
+        };
+    let permit = GENERATION_LIMIT.acquire(priority).await;
+    tokio::task::spawn_blocking(move || {
+        // A request for the same page that queued ahead of this one has made
+        // it by now, and a file read is cheaper than a second decode.
+        if let Some(found) = cached(&path) {
+            return Ok(Fitted::Resized(found));
+        }
+        resized(permit, &path, &dir, fetched.as_ref(), long_edge, resize).map(Fitted::Resized)
+    })
+    .await
+}
+
+/// What a reading page's probe found: the resized page already cached, or the
+/// fetched page and whether it fits.
+enum Probed<P> {
+    Made(Vec<u8>),
+    Fits(P),
+    Needs(P),
+}
+
+/// The cache, then the fetch and the header: everything a reading page learns
+/// before it knows whether it needs a permit.
+fn probed<P: AsRef<[u8]>>(
+    path: &Path,
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    page: impl FnOnce() -> Result<P, String>,
+) -> Result<Probed<P>, String> {
+    if let Some(found) = cached(path) {
+        return Ok(Probed::Made(found));
     }
     let fetched = page()?;
-    if fits_within(fetched.as_ref(), long_edge)? {
-        return Ok(Fitted::Original(fetched));
+    if fits_within(sha256, offset, fetched.as_ref(), long_edge)? {
+        Ok(Probed::Fits(fetched))
+    } else {
+        Ok(Probed::Needs(fetched))
     }
-    let bytes = {
-        let _permit = GENERATION_LIMIT.acquire();
-        resize(fetched.as_ref(), long_edge)?
-    };
+}
+
+/// `page` resized under `permit` and cached at `path`.
+///
+/// **The permit is held through the resize and given back before the write.**
+/// It bounds decode memory, which the resize is; a cache disk that is slow to
+/// write should not hold the next decode back.
+fn resized(
+    permit: PriorityPermit<'_>,
+    path: &Path,
+    dir: &Path,
+    page: &[u8],
+    long_edge: u32,
+    resize: impl FnOnce(&[u8], u32) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let bytes = resize(page, long_edge)?;
+    drop(permit);
+    publish(path, dir, &bytes);
+    Ok(bytes)
+}
+
+/// Writes a generation to its cache file, and discards a failure: the image
+/// was made and the client gets it, so a cache that cannot be written is slow
+/// rather than broken. `taiyaku_read::atomic::write` is unique per attempt, so
+/// two concurrent misses for one file — exactly what a cold OPDS grid produces —
+/// each get their own file to write and rename, rather than racing on one
+/// shared name, and it cleans up its own temp file on a failed rename.
+fn publish(path: &Path, dir: &Path, bytes: &[u8]) {
     if std::fs::create_dir_all(dir).is_ok() {
-        // Discarded for `at_path`'s reason: the page was generated and the
-        // reader gets it, so a cache that cannot be written is slow rather
-        // than broken.
-        let _ = taiyaku_read::atomic::write(&path, &bytes, "jpg");
+        let _ = taiyaku_read::atomic::write(path, bytes, "jpg");
     }
-    Ok(Fitted::Resized(bytes))
 }
 
 /// The cached file at `path`, if there is one and it is a whole JPEG.
@@ -466,7 +607,7 @@ const USE_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(24
 
 /// Sets `path`'s mtime to now when it is more than [`USE_REFRESH_AFTER`] old.
 /// An mtime ahead of now, as a clock set back leaves, is young.
-fn record_use(path: &Path) -> std::io::Result<()> {
+pub(crate) fn record_use(path: &Path) -> std::io::Result<()> {
     let now = std::time::SystemTime::now();
     let modified = std::fs::metadata(path)?.modified()?;
     if now
@@ -498,17 +639,53 @@ fn record_use(path: &Path) -> std::io::Result<()> {
 /// a single decode's ceiling rather than however many requests a client
 /// happens to fire together, while still letting one generation proceed
 /// while another finishes.
-const MAX_CONCURRENT_GENERATIONS: usize = 2;
+pub(crate) const MAX_CONCURRENT_GENERATIONS: usize = 2;
 
-/// The permits [`MAX_CONCURRENT_GENERATIONS`] describes.
+/// The permits [`MAX_CONCURRENT_GENERATIONS`] describes, handed out by
+/// [`Priority`], one budget over covers, tiles, resized pages and the JPEGs of
+/// JPEG XL pages: separate budgets would each be safe and add up to one that
+/// is not.
 ///
-/// Guards only the *generation* step — fetching and decoding a cover or tile, or
-/// making the JPEG of a JPEG XL page, in `at_path`, resizing a reading page in
-/// `cached_or_generated_page` — never the cache-hit read, which has to stay
-/// fully parallel or a warm OPDS grid would queue behind a decode limit it does
-/// not need.
-static GENERATION_LIMIT: crate::limit::Semaphore =
-    crate::limit::Semaphore::new(MAX_CONCURRENT_GENERATIONS);
+/// Never taken for a cache hit, or a warm grid would queue behind a limit it
+/// does not need. Every wait is an `await`, so a request its client drops
+/// leaves the queue at once.
+pub(crate) static GENERATION_LIMIT: PrioritySemaphore =
+    PrioritySemaphore::new(MAX_CONCURRENT_GENERATIONS);
+
+/// How many pages' sizes [`remember_dimensions`] keeps: a few volumes' worth,
+/// a few hundred kilobytes at most.
+const DIMENSIONS_CACHE_CAP: usize = 4096;
+
+type DimensionsCache = crate::lru::LruCache<(String, u32), (u32, u32)>;
+
+/// Each page's width and height, by its member's `sha256` and its offset
+/// within it. Keyed by content, as the image caches are, so an entry never
+/// goes stale: a replaced member has another `sha256`.
+static DIMENSIONS_CACHE: std::sync::LazyLock<std::sync::Mutex<DimensionsCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(DimensionsCache::new(DIMENSIONS_CACHE_CAP)));
+
+/// The size [`fits_within`] last read for this page, if it is still held.
+pub(crate) fn cached_dimensions(sha256: &str, offset: u32) -> Option<(u32, u32)> {
+    let mut cache = DIMENSIONS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.get(&(sha256.to_string(), offset)).copied()
+}
+
+/// Records a page's size, read from its header by [`fits_within`].
+pub(crate) fn remember_dimensions(sha256: &str, offset: u32, dims: (u32, u32)) {
+    let mut cache = DIMENSIONS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert((sha256.to_string(), offset), dims);
+}
+
+/// Whether a page is already known to fit `long_edge`, by the rule
+/// [`fits_within`] applies. `false` when its size is not held, which sends the
+/// page through [`cached_or_generated_page`] to find out.
+pub(crate) fn cached_fits_within(sha256: &str, offset: u32, long_edge: u32) -> bool {
+    cached_dimensions(sha256, offset).is_some_and(|(w, h)| within_long_edge(w, h, long_edge))
+}
 
 /// Decode a page with this crate's allocation ceiling in force.
 ///
@@ -618,25 +795,28 @@ fn drawn_as_stored(page: &[u8], orientation: Option<image::metadata::Orientation
 }
 
 /// The JPEG of a JPEG XL page, for a client that does not take JPEG XL: from
-/// the cache, or made once and cached.
+/// the cache, or made once at the request's `priority`, so a reader's page
+/// goes ahead of tiles and a cover does not.
 ///
-/// Made under `GENERATION_LIMIT` as every decode is. Where the page carries
-/// the data to rebuild the JPEG it was made from, it is that JPEG's own bytes,
-/// with no second generation of loss. Otherwise the page is decoded, its
-/// transparent ground laid on white and encoded at `JXL_JPEG_QUALITY`. A page
-/// that cannot be read makes nothing and leaves no file.
-pub fn cached_or_generated_jxl_jpeg(
+/// A page carrying the data to rebuild the JPEG it was made from is that JPEG's
+/// own bytes, with no second generation of loss; any other is decoded, laid on
+/// white and encoded at `JXL_JPEG_QUALITY`. A page that cannot be read makes
+/// nothing and leaves no file.
+pub(crate) async fn cached_or_generated_jxl_jpeg(
     dir: &Path,
     sha256: &str,
     offset: u32,
-    page: &[u8],
-) -> Result<Vec<u8>, String> {
+    priority: Priority,
+    page: Vec<u8>,
+) -> Offloaded<Vec<u8>> {
     at_path(
-        &jxl_jpeg_cache_path(dir, sha256, offset),
-        dir,
-        || Ok(page),
-        jpeg_of_jxl,
+        jxl_jpeg_cache_path(dir, sha256, offset),
+        dir.to_path_buf(),
+        priority,
+        move || Ok(page),
+        |page| jpeg_of_jxl(&page),
     )
+    .await
 }
 
 /// `cached_or_generated_jxl_jpeg`'s generation. A rebuild is taken only when it
@@ -689,20 +869,20 @@ fn onto_white(image: image::DynamicImage) -> image::RgbImage {
 /// A cache that cannot be written is not an error — the cover was generated
 /// and the client should get it. Failing here would make a read-only cache
 /// directory break the feed rather than merely slow it.
-///
-/// Important 6: generation — fetching the page and decoding it — runs behind
-/// `GENERATION_LIMIT`, bounding how many decodes at up to `MAX_DECODE_ALLOC`
-/// each can run at once. The cache-hit read in `at_path` is deliberately
-/// outside the permit, so a warm grid stays fully parallel; only a cold one,
-/// which is what actually decodes anything, is bounded.
-pub fn cached_or_generated(
+pub(crate) async fn cached_or_generated(
     dir: &Path,
     sha256: &str,
-    page: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
-    at_path(&cache_path(dir, sha256), dir, page, |bytes| {
-        thumbnail(&bytes)
-    })
+    priority: Priority,
+    page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) -> Offloaded<Vec<u8>> {
+    at_path(
+        cache_path(dir, sha256),
+        dir.to_path_buf(),
+        priority,
+        page,
+        |bytes| thumbnail(&bytes),
+    )
+    .await
 }
 
 /// Read a cached filmstrip tile at `long_edge`, or make one and cache it.
@@ -711,59 +891,55 @@ pub fn cached_or_generated(
 /// a single argument: a file named for one size holding the pixels of another
 /// is a cache poisoning no later request can detect, since the bytes decode
 /// perfectly at the wrong size.
-pub fn cached_or_generated_thumb(
+pub(crate) async fn cached_or_generated_thumb(
     dir: &Path,
     sha256: &str,
     offset: u32,
     long_edge: u32,
-    page: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
+    priority: Priority,
+    page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) -> Offloaded<Vec<u8>> {
     at_path(
-        &thumb_cache_path(dir, sha256, offset, long_edge),
-        dir,
+        thumb_cache_path(dir, sha256, offset, long_edge),
+        dir.to_path_buf(),
+        priority,
         page,
-        |bytes| thumbnail_at(&bytes, long_edge),
+        move |bytes| thumbnail_at(&bytes, long_edge),
     )
+    .await
 }
 
-/// The shared body: cache hit outside the permit, generation inside it,
-/// atomic publish via a per-attempt temp name.
+/// The shared body: the cache probe without the permit, the fetch and the
+/// generation inside it, then `publish`.
 ///
-/// Takes the decode-and-resize step as a closure — `thumbnail` for a cover,
-/// `thumbnail_at(_, long_edge)` for a tile, `jpeg_of_jxl` for a JPEG XL page's
-/// JPEG — rather than a bare `long_edge`, so each caller keeps calling the entry
-/// point its doc names instead of `at_path` re-deriving it from a number. `P`
-/// is the page as its caller holds it, lent where it is already in hand.
-///
-/// Every caller gets the same concurrency bound, which matters more for tiles
-/// than for covers: a cold filmstrip asks for every page of a volume, and
-/// unbounded decodes at `MAX_DECODE_ALLOC` each is what
-/// `MAX_CONCURRENT_GENERATIONS` exists to prevent.
-fn at_path<P>(
-    path: &Path,
-    dir: &Path,
-    page: impl FnOnce() -> Result<P, String>,
-    generate: impl FnOnce(P) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
-    if let Some(found) = cached(path) {
-        return Ok(found);
+/// The generation is a closure so each caller keeps calling the entry point its
+/// doc names instead of `at_path` re-deriving it from a number. **The fetch is
+/// inside the permit**: a cover or a tile always decodes, so fetching first
+/// would only hold its page through the wait. The cache is probed again under
+/// the permit, for a request that queued behind its duplicate.
+async fn at_path<P: Send + 'static>(
+    path: PathBuf,
+    dir: PathBuf,
+    priority: Priority,
+    page: impl FnOnce() -> Result<P, String> + Send + 'static,
+    generate: impl FnOnce(P) -> Result<Vec<u8>, String> + Send + 'static,
+) -> Offloaded<Vec<u8>> {
+    let probe = path.clone();
+    if let Some(found) = tokio::task::spawn_blocking(move || cached(&probe)).await? {
+        return Ok(Ok(found));
     }
-    let generated = {
-        let _permit = GENERATION_LIMIT.acquire();
-        generate(page()?)?
-    };
-    if std::fs::create_dir_all(dir).is_ok() {
-        // A cache that cannot be written is not an error — the cover was
-        // already generated and the client gets it regardless — so the
-        // result of the write-and-rename is discarded rather than
-        // propagated. `taiyaku_read::atomic::write` is unique per attempt, so
-        // two concurrent misses for the same edition — exactly what a cold
-        // OPDS grid produces — each get their own file to write and rename,
-        // rather than racing on one shared name, and it cleans up its own
-        // temp file on a failed rename.
-        let _ = taiyaku_read::atomic::write(path, &generated, "jpg");
-    }
-    Ok(generated)
+    let permit = GENERATION_LIMIT.acquire(priority).await;
+    tokio::task::spawn_blocking(move || {
+        if let Some(found) = cached(&path) {
+            return Ok(found);
+        }
+        let generated = generate(page()?)?;
+        // Given back before the write, for `resized`'s reason.
+        drop(permit);
+        publish(&path, &dir, &generated);
+        Ok(generated)
+    })
+    .await
 }
 
 #[cfg(test)]

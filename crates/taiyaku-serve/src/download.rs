@@ -363,9 +363,9 @@ const IDLE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 /// one page fully in memory while it streams — may run at once.
 ///
 /// **`cover.rs`'s `GENERATION_LIMIT` is the precedent, not the mechanism.**
-/// That one is a hand-rolled `Mutex`+`Condvar` semaphore because its callers
-/// run inside `spawn_blocking`, with no runtime to `.await` on. `edition`
-/// and `member` below are already `async fn`s, so [`DOWNLOAD_LIMIT`] is a
+/// That one is a `limit::PrioritySemaphore`, a queue of three lanes, because
+/// a page a reader waits on must go before the tiles and covers queued ahead
+/// of it. Downloads have no such order among them, so [`DOWNLOAD_LIMIT`] is a
 /// `tokio::sync::Semaphore` instead — already a dependency (`sync` feature),
 /// no `Cargo.lock` change — awaited right where the permit is needed:
 /// before the producer thread is even spawned, rather than inside it. That

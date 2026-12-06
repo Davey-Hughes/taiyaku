@@ -11,6 +11,7 @@
 pub mod atomic;
 mod book;
 mod format;
+mod index_cache;
 mod naming;
 mod orientation;
 mod page_height;

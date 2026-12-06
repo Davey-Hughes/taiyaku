@@ -2225,3 +2225,105 @@ fn a_notes_document_declaring_a_version_past_u32_is_refused_as_newer() {
         )
     );
 }
+
+/// A file-backed library, and how many libraries its store holds now.
+fn a_store_in_a_file(label: &str) -> (TempDir, std::sync::Arc<Library>) {
+    let dir = tempdir(label);
+    let library = Library::open(&dir.path().join("library.db")).expect("opens a store in a file");
+    (dir, std::sync::Arc::new(library))
+}
+
+fn libraries_in(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM library", [], |row| row.get(0))
+        .expect("counts the libraries")
+}
+
+fn one_more_library(library: &Library, name: &str) {
+    library
+        .conn()
+        .execute("INSERT INTO library (name) VALUES (?1)", [name])
+        .expect("adds a library");
+}
+
+/// O42: a read is answered while another thread holds the shared connection.
+#[test]
+fn a_read_does_not_wait_for_the_shared_connection() {
+    let (_dir, library) = a_store_in_a_file("read-beside-the-writer");
+    let held = library.conn();
+    let (answered, answer) = std::sync::mpsc::channel();
+    let reader = std::sync::Arc::clone(&library);
+    let thread = std::thread::spawn(move || {
+        let users: i64 = reader
+            .read()
+            .query_row("SELECT COUNT(*) FROM user", [], |row| row.get(0))
+            .expect("counts the accounts");
+        let _ = answered.send(users);
+    });
+    let users = answer.recv_timeout(Duration::from_secs(5));
+    drop(held);
+    thread.join().expect("the reader does not panic");
+    assert_eq!(users, Ok(1), "the read waited for the shared connection");
+}
+
+/// No more than `MAX_READERS` read connections open at once: a read past the
+/// cap waits for one to come back rather than opening another.
+#[test]
+fn a_read_past_the_cap_waits_for_a_returned_connection() {
+    let (_dir, library) = a_store_in_a_file("read-cap");
+    let held: Vec<_> = (0..MAX_READERS).map(|_| library.read()).collect();
+    assert_eq!(library.readers_open(), MAX_READERS);
+
+    let (answered, answer) = std::sync::mpsc::channel();
+    let reader = std::sync::Arc::clone(&library);
+    let thread = std::thread::spawn(move || {
+        let _ = answered.send(libraries_in(&reader.read()));
+    });
+    assert_eq!(
+        answer.recv_timeout(Duration::from_millis(200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "a read past the cap was answered while every connection was out"
+    );
+    assert_eq!(
+        library.readers_open(),
+        MAX_READERS,
+        "a read past the cap opened one"
+    );
+
+    drop(held);
+    assert!(
+        answer.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "a returned connection went to no waiter"
+    );
+    thread.join().expect("the reader does not panic");
+    assert_eq!(library.readers_open(), MAX_READERS);
+}
+
+/// A pooled connection reads what was committed after it last read, on the
+/// same connection: a session closed since must not read as live.
+#[test]
+fn a_pooled_read_sees_a_write_committed_since_its_last_read() {
+    let (_dir, library) = a_store_in_a_file("read-fresh");
+    let before = libraries_in(&library.read());
+    one_more_library(&library, "Manga");
+    assert_eq!(libraries_in(&library.read()), before + 1);
+    assert_eq!(
+        library.readers_open(),
+        1,
+        "the second read was not on the pooled connection"
+    );
+}
+
+/// One handed back inside a transaction is closed, not pooled, since the next
+/// read on it would answer from that transaction's snapshot.
+#[test]
+fn a_read_connection_handed_back_inside_a_transaction_is_closed() {
+    let (_dir, library) = a_store_in_a_file("read-in-a-transaction");
+    let before = {
+        let reader = library.read();
+        reader.execute_batch("BEGIN").expect("begins");
+        libraries_in(&reader)
+    };
+    assert_eq!(library.readers_open(), 0, "it was pooled");
+    one_more_library(&library, "Manga");
+    assert_eq!(libraries_in(&library.read()), before + 1);
+}

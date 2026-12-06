@@ -17,10 +17,12 @@
 //! # Every handler reads the library on the blocking pool
 //!
 //! Every browse request reads `state.library`, whatever the grant, because
-//! `browse` applies a grant in SQL; and the library's reads share one
-//! connection behind a mutex (O42). Each handler asks through `on_the_library`,
-//! so its wait on that mutex and its queries run on the blocking pool rather
-//! than on a tokio worker thread, where they would stall the whole worker.
+//! `browse` applies a grant in SQL. Each handler asks through `on_the_library`,
+//! which reads on a connection from [`taiyaku_library::Library::read`]. Taking
+//! one can wait, for another read to hand one back once the pool is at its
+//! cap, or on the shared connection's mutex where there is no pool, and a
+//! query blocks; so both run on the blocking pool rather than on a tokio
+//! worker thread, where they would stall the whole worker.
 
 use crate::{ServeState, auth::Principal};
 use axum::{
@@ -46,11 +48,12 @@ pub(crate) fn failed(what: &str, why: &str) -> Response {
     )
 }
 
-/// `read`, answered on the blocking pool over the library's connection — O116.
+/// `read`, answered on the blocking pool over one of the library's read
+/// connections ([`taiyaku_library::Library::read`]) — O116.
 ///
 /// **One trip per request.** `series` and `one_series` each ask two questions,
-/// and ask both here on one connection, so the mutex is waited on once and
-/// nothing after the trip takes the library again. The response is built
+/// and ask both here on one connection, so a connection is waited for once
+/// and nothing after the trip takes the library again. The response is built
 /// inside it too.
 ///
 /// A panic in `read` is a 500 naming `what`, its message in the log alone.
@@ -59,7 +62,7 @@ pub(crate) async fn on_the_library(
     what: &'static str,
     read: impl FnOnce(&rusqlite::Connection) -> Response + Send + 'static,
 ) -> Response {
-    tokio::task::spawn_blocking(move || read(&state.library.conn()))
+    tokio::task::spawn_blocking(move || read(&state.library.read()))
         .await
         .unwrap_or_else(|why| crate::routes::panicked(&format!("reading {what}"), &why))
 }

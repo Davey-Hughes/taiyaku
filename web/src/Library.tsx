@@ -61,6 +61,7 @@ import {
 import { useDrawnWait } from './hooks'
 import { gridRead, homeRead, LIBRARY_STATUS } from './pageReads'
 import { invalidate } from './reads'
+import { preloadReaderForPath } from './routeChunks'
 import {
   askScanFeed,
   jobsHolding,
@@ -791,7 +792,13 @@ export function Library() {
                           </span>
                         </span>
                       ) : (
-                        <Link to={readerPath(w)}>
+                        <Link
+                          to={readerPath(w)}
+                          onPointerEnter={() =>
+                            preloadReaderForPath(readerPath(w))
+                          }
+                          onFocus={() => preloadReaderForPath(readerPath(w))}
+                        >
                           <ContinueCard w={w} eager={i < firstRow} />
                         </Link>
                       )}

@@ -38,6 +38,7 @@ import {
 import { messageOf } from './message'
 import { seriesPageRead } from './pageReads'
 import { useReseat } from './reseat'
+import { preloadReaderForPath } from './routeChunks'
 import { useKeptScroll } from './scrollKeeper'
 import { PageLoading } from './settingsLayout'
 import { useDocumentTitle } from './title'
@@ -171,7 +172,13 @@ function Table({
                     </span>
                   </>
                 ) : (
-                  <Link to={readerPath(w)}>{w.title}</Link>
+                  <Link
+                    to={readerPath(w)}
+                    onPointerEnter={() => preloadReaderForPath(readerPath(w))}
+                    onFocus={() => preloadReaderForPath(readerPath(w))}
+                  >
+                    {w.title}
+                  </Link>
                 )}
                 {w.aligned && (
                   <span className="aligned" title="has an aligned edition">

@@ -3416,6 +3416,103 @@ async fn get_sidecar_names_only_visible_editions() {
     );
 }
 
+/// **`/book`'s shared cache never answers a restricted account with a wider
+/// view's document or tag** (`book::response_cache`, keyed by the tag alone).
+///
+/// An account that sees both editions asks first, in the same process, so the
+/// cache holds the whole book's document before the restricted account asks.
+/// That account is then sent its own document under its own tag, and the
+/// wider view's tag is no `304` for it. Keyed by the work rather than by the
+/// tag, the cache would hand it the first document.
+#[tokio::test]
+async fn the_book_cache_sends_a_restricted_account_its_own_document_after_a_wider_one() {
+    let tmp = crate::test_support::Fixture::new("book-cache-across-accounts");
+    let (router, state) = one_book_two_editions_split_across_roots(&tmp);
+    let slug = state.works.snapshot()[0].id.clone();
+    let wide_key = credential::mint_api_key();
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "INSERT INTO user (name, password_hash, role) VALUES ('wide', 'x', 'admin')",
+            [],
+        )
+        .expect("adds an account no grant restricts");
+        conn.execute(
+            "INSERT INTO api_key (user_id, name, secret_sha256) \
+             VALUES (last_insert_rowid(), 'wide', ?1)",
+            [credential::token_sha256(&wide_key)],
+        )
+        .expect("gives it a key");
+    }
+    let wide = basic("wide", &wide_key);
+    let narrow = crate::test_support::fixture_authorization();
+    let ask = |authorization: &str, if_none_match: Option<&str>| {
+        let mut request =
+            Request::get(format!("/api/works/{slug}/book")).header("authorization", authorization);
+        if let Some(tag) = if_none_match {
+            request = request.header(header::IF_NONE_MATCH, tag);
+        }
+        let router = router.clone();
+        let request = request.body(Body::empty()).unwrap();
+        async move {
+            let response = router.oneshot(request).await.expect("router answers");
+            let status = response.status();
+            let tag = response
+                .headers()
+                .get(header::ETAG)
+                .map(|tag| tag.to_str().expect("an ASCII tag").to_string());
+            let body = crate::test_support::body_string(response).await;
+            (status, tag, body)
+        }
+    };
+    let editions = |body: &str| -> Vec<String> {
+        let json: serde_json::Value = serde_json::from_str(body).expect("valid JSON");
+        let mut keys: Vec<String> = json["editions"]
+            .as_object()
+            .expect("an editions object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    let (status, wide_tag, body) = ask(&wide, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(editions(&body), ["en", "raw"], "the wider view: {body}");
+    assert!(body.contains("Withheld text"), "{body}");
+    let wide_tag = wide_tag.expect("the wider document is tagged");
+
+    let (status, narrow_tag, body) = ask(&narrow, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(editions(&body), ["en"], "{body}");
+    assert!(
+        !body.contains("Withheld text"),
+        "the restricted account was sent the wider view's document: {body}"
+    );
+    let narrow_tag = narrow_tag.expect("the restricted document is tagged");
+    assert_ne!(
+        narrow_tag, wide_tag,
+        "the restricted account was sent the wider tag"
+    );
+
+    let (status, _, body) = ask(&narrow, Some(&wide_tag)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the wider view's tag was answered 304 for the restricted account: {body}"
+    );
+    assert_eq!(editions(&body), ["en"], "{body}");
+    assert!(!body.contains("Withheld text"), "{body}");
+
+    let (status, _, _) = ask(&narrow, Some(&narrow_tag)).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_MODIFIED,
+        "the fixture: the restricted account's own tag is answered 304"
+    );
+}
+
 /// **The list route names only the granted edition, and builds no cover URL
 /// from the withheld one.**
 #[tokio::test]
@@ -3538,7 +3635,7 @@ fn a_principal_holds_every_dir_of_a_granted_library() {
         libraries: vec![70],
     };
 
-    let super::Resolved::Yes(by_key, super::By::Key) = super::from_basic(
+    let super::Resolved::Yes(by_key, super::By::Key, _) = super::from_basic(
         &state,
         &crate::test_support::fixture_authorization(),
         client,
@@ -3551,7 +3648,7 @@ fn a_principal_holds_every_dir_of_a_granted_library() {
         crate::test_support::FIXTURE_NAME,
         crate::test_support::FIXTURE_PASSWORD,
     );
-    let super::Resolved::Yes(by_password, super::By::Password) =
+    let super::Resolved::Yes(by_password, super::By::Password, _) =
         super::from_basic_verified(&state, &password, client)
     else {
         panic!("the fixture's password resolves to its account");
@@ -3564,8 +3661,10 @@ fn a_principal_holds_every_dir_of_a_granted_library() {
         .expect("a `name=token` cookie")
         .1
         .to_string();
-    let crate::session::FromCookie::Resolved(by_cookie) =
-        crate::session::from_cookie(&state, &token, &axum::http::Method::GET, None, None)
+    let crate::session::FromCookie::Resolved {
+        principal: by_cookie,
+        ..
+    } = crate::session::from_cookie(&state, &token, &axum::http::Method::GET, None, None)
     else {
         panic!("the fixture's session resolves to its account");
     };
@@ -4138,4 +4237,98 @@ async fn no_route_names_or_sends_a_spare() {
          naming the spare instead would be seen: the work document's members, the anchors of \
          a position and a note, and the cover addresses, which carry page 0's digest"
     );
+}
+
+#[tokio::test]
+async fn cookie_auth_skips_set_cookie_within_slide_window_and_emits_when_due() {
+    let fixture = crate::test_support::Fixture::new("cookie-slide-throttle");
+    let state = crate::test_support::state(&fixture);
+    let token = taiyaku_library::credential::mint_token();
+    {
+        let conn = state.library.conn();
+        taiyaku_library::account::open_session(&conn, 1, &token, None, None)
+            .expect("opens session");
+    }
+    let state = Arc::new(state);
+    let app = crate::routes::build_router(Arc::clone(&state));
+
+    // Fresh session within 15m -> 200, NO Set-Cookie header.
+    let first = app
+        .clone()
+        .oneshot(
+            Request::get("/api/me")
+                .header("cookie", format!("{}={token}", crate::session::COOKIE_NAME))
+                .header("host", "test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert!(
+        first.headers().get(header::SET_COOKIE).is_none(),
+        "fresh session within throttle window must not emit Set-Cookie"
+    );
+
+    // Past the window, and a day from expiry, so a slide shows in both columns.
+    let hashed = taiyaku_library::credential::token_sha256(&token);
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes'),
+                                expires = datetime('now', '+1 day')
+              WHERE token_sha256 = ?1",
+            rusqlite::params![hashed],
+        )
+        .expect("backdates session");
+    let second = app
+        .clone()
+        .oneshot(
+            Request::get("/api/me")
+                .header("cookie", format!("{}={token}", crate::session::COOKIE_NAME))
+                .header("host", "test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    assert!(
+        second.headers().get(header::SET_COOKIE).is_some(),
+        "session past throttle window must emit refreshed Set-Cookie"
+    );
+    let stored: (bool, bool) = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT last_seen > datetime('now', '-1 minute'),
+                    expires > datetime('now', '+29 days')
+               FROM session WHERE token_sha256 = ?1",
+            rusqlite::params![hashed],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("reads the session back");
+    assert_eq!(
+        stored,
+        (true, true),
+        "(last_seen moved to now, expires moved thirty days on): the row did not slide"
+    );
+
+    // Logout -> next request is 401 immediately.
+    {
+        let conn = state.library.conn();
+        taiyaku_library::account::close_session(&conn, &token).expect("closes session");
+    }
+    let third = app
+        .oneshot(
+            Request::get("/api/me")
+                .header("cookie", format!("{}={token}", crate::session::COOKIE_NAME))
+                .header("host", "test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.status(), StatusCode::UNAUTHORIZED);
 }

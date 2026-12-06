@@ -7112,6 +7112,186 @@ const backButton = (host: HTMLElement) =>
     (b) => b.textContent === 'Back',
   )
 
+/** An image set in the paragraph before its first word. */
+const pictured = { kind: 'image', start: 0, end: 0, image: 4, alt: 'a map' }
+
+/** `sent`, each edition named in `versions` with the image version the server sends beside it. */
+function versioned<T extends { editions: Record<string, object> }>(
+  sent: T,
+  versions: Record<string, string>,
+): T {
+  return {
+    ...sent,
+    editions: Object.fromEntries(
+      Object.entries(sent.editions).map(([key, edition]) => [
+        key,
+        key in versions
+          ? { ...edition, image_version: versions[key] }
+          : edition,
+      ]),
+    ),
+  }
+}
+
+// Kept for good by the browser only at the address the server names the
+// bytes by, so each image goes out at its own edition's version, whichever
+// edition's text it is drawn beside; scrolled, no sooner than the reader
+// nears it.
+describe('a book’s images, at their edition’s version', () => {
+  it('draws the figures and a block’s own image of the edition read at its version, lazily', async () => {
+    const sent = versioned(
+      {
+        ...figured,
+        editions: {
+          ...figured.editions,
+          en: {
+            ...figured.editions.en,
+            blocks: figured.editions.en.blocks.map((block, i) =>
+              i === 2 ? { ...block, marks: [pictured] } : block,
+            ),
+          },
+        },
+      },
+      { en: 'en-b1', ko: 'ko-b1' },
+    )
+    // A browser that anchors its scroll, which jsdom, having no
+    // `CSS.supports`, does not say.
+    vi.stubGlobal('CSS', { supports: () => true })
+    const { host } = await opened(undefined, sent)
+    const text = host.querySelector('.book-text') as HTMLElement
+    expect(sources(text)).toEqual([
+      '/api/works/w/en/book/images/7?v=en-b1',
+      '/api/works/w/en/book/images/4?v=en-b1',
+      '/api/works/w/en/book/images/8?v=en-b1',
+    ])
+    for (const image of text.querySelectorAll('img')) {
+      expect(image.getAttribute('loading')).toBe('lazy')
+      expect(image.getAttribute('decoding')).toBe('async')
+    }
+  })
+
+  // Without scroll anchoring, each figure loading above the line read would
+  // move the text, so a scrolled book asks for every image as it opens.
+  it('asks for a scrolled book’s figures as it opens where the browser does not anchor its scroll', async () => {
+    const asked: string[][] = []
+    vi.stubGlobal('CSS', {
+      supports: (property: string, value: string) => {
+        asked.push([property, value])
+        return property !== 'overflow-anchor'
+      },
+    })
+    const { host } = await opened(
+      undefined,
+      versioned(figured, { en: 'en-b1' }),
+    )
+    const images = [
+      ...(host.querySelector('.book-text')?.querySelectorAll('img') ?? []),
+    ]
+    expect([
+      images.length > 0,
+      images.map((image) => image.getAttribute('loading')),
+      asked.some(([property]) => property === 'overflow-anchor'),
+    ]).toEqual([true, images.map(() => 'eager'), true])
+  })
+
+  // Paged, the pages are counted from the images' sizes, so every image is
+  // asked for as the book opens (`bookFigureLoading.browser.test.tsx`).
+  it('asks for a paged book’s figures and its blocks’ images as it opens', async () => {
+    paged()
+    Element.prototype.scrollTo = vi.fn()
+    const { host } = await opened(
+      undefined,
+      versioned(
+        {
+          ...figured,
+          editions: {
+            ...figured.editions,
+            en: {
+              ...figured.editions.en,
+              blocks: figured.editions.en.blocks.map((block, i) =>
+                i === 2 ? { ...block, marks: [pictured] } : block,
+              ),
+            },
+          },
+        },
+        { en: 'en-b1' },
+      ),
+    )
+    const images = [
+      ...(host.querySelector('.book-text')?.querySelectorAll('img') ?? []),
+    ]
+    expect(images).toHaveLength(3)
+    for (const image of images) {
+      expect(image.getAttribute('loading')).toBe('eager')
+    }
+  })
+
+  it('draws each compared column’s figures at that column’s version', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    const { host } = await opened(
+      undefined,
+      versioned(figured, { en: 'en-b1', ko: 'ko-b1' }),
+    )
+    const column = (key: string) =>
+      [...host.querySelectorAll(`[data-column="${key}"]`)].flatMap(sources)
+    expect(column('en')).toEqual([
+      '/api/works/w/en/book/images/7?v=en-b1',
+      '/api/works/w/en/book/images/8?v=en-b1',
+    ])
+    expect(column('ko')).toEqual(['/api/works/w/ko/book/images/2?v=ko-b1'])
+  })
+
+  it('draws the next edition’s image in the interlinear line at that edition’s version', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-layout',
+      JSON.stringify({ mode: 'interlinear' }),
+    )
+    const { host } = await opened(
+      undefined,
+      versioned(twoEditions([pictured]), { en: 'en-b1', ja: 'ja-b1' }),
+    )
+    const line = host.querySelector('.book-interlinear') as HTMLElement
+    expect(sources(line)).toEqual(['/api/works/w/ja/book/images/4?v=ja-b1'])
+  })
+
+  it('draws the next edition’s image in a peek at that edition’s version', async () => {
+    const { host } = await opened(
+      undefined,
+      versioned(twoEditions([pictured]), { en: 'en-b1', ja: 'ja-b1' }),
+    )
+    scrolledPast(0)
+    press('p')
+    const peek = host.querySelector('.book-peek') as HTMLElement
+    expect(sources(peek)).toEqual(['/api/works/w/ja/book/images/4?v=ja-b1'])
+  })
+
+  it('draws a footnote’s image at its edition’s version', async () => {
+    const sent = versioned(
+      {
+        ...linked,
+        editions: {
+          ...linked.editions,
+          en: {
+            ...linked.editions.en,
+            blocks: linked.editions.en.blocks.map((block, i) =>
+              i === 5 ? { ...block, marks: [pictured] } : block,
+            ),
+          },
+        },
+      },
+      { en: 'en-b1', ko: 'ko-b1' },
+    )
+    const { host } = await opened(undefined, sent)
+    touch(host, { on: linkIn(host, 1) })
+    expect(sources(footnote(host) as HTMLElement)).toEqual([
+      '/api/works/w/en/book/images/4?v=en-b1',
+    ])
+  })
+})
+
 describe('a book’s links', () => {
   it('opens a footnote reference’s note in a popup on a tap, its marks drawn, the bars left as they were', async () => {
     const { host } = await opened(undefined, linked)

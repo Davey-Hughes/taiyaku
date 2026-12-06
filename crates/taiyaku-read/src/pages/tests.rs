@@ -1534,3 +1534,160 @@ fn the_reader_signature_names_libarchives_build_time_version_for_rar() {
 fn a_build_without_a_rar_backend_has_no_rar_signature() {
     assert_eq!(reader_signature("rar"), None);
 }
+
+/// Writes a zip of `entries`, each a name and its bytes, stored in the order
+/// given, at `path`: over whatever is there, in place.
+fn zip_at(path: &Path, entries: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+    for (name, bytes) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+/// Three pages, stored in page order.
+const OLD_ZIP: &[(&str, &[u8])] = &[
+    ("1.jpg", b"old 1"),
+    ("2.jpg", b"old 2"),
+    ("3.jpg", b"old 3"),
+];
+
+/// Two pages under the old names, stored out of page order, so an entry
+/// number taken from the old listing lands on the wrong page here as well as
+/// past the end.
+const NEW_ZIP: &[(&str, &[u8])] = &[("2.jpg", b"new 2"), ("1.jpg", b"new 1")];
+
+/// Reads every page of `OLD_ZIP` at `path` by index and by name, so its
+/// handle, its listing and its index are all cached.
+fn warm(path: &Path) {
+    for (index, (name, bytes)) in (0..).zip(OLD_ZIP) {
+        assert_eq!(member_page(path, index).unwrap().bytes, *bytes);
+        assert_eq!(archive_page(path, name).unwrap().bytes, *bytes);
+    }
+}
+
+/// Every hot read of `path` serves `NEW_ZIP`: its pages by index and by
+/// name, and nothing at the old file's third page.
+fn serves_new_zip(path: &Path) {
+    assert_eq!(member_page(path, 0).unwrap().bytes, b"new 1");
+    assert_eq!(member_page(path, 1).unwrap().bytes, b"new 2");
+    let past = member_page(path, 2).unwrap_err();
+    assert!(past.contains("no page 2"), "{past}");
+    assert_eq!(archive_page(path, "1.jpg").unwrap().bytes, b"new 1");
+    assert_eq!(archive_page(path, "2.jpg").unwrap().bytes, b"new 2");
+    assert!(archive_page(path, "3.jpg").is_err());
+}
+
+/// The handle pool and the index cache answer the hot reads, so a zip
+/// rewritten in place (the same path, the same inode) has to reach both:
+/// none of the old file's handle, listing or page count is served after it.
+#[test]
+fn hot_reads_follow_a_zip_rewritten_in_place() {
+    let dir = TempDir::new("rewritten-in-place");
+    let path = dir.join("vol.cbz");
+    zip_at(&path, OLD_ZIP);
+    warm(&path);
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+
+    zip_at(&path, NEW_ZIP);
+
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap()),
+        inode,
+        "rewritten in place, not replaced"
+    );
+    serves_new_zip(&path);
+}
+
+/// A re-download renames a new file over the old one; a pooled handle still
+/// reads the old file, so it must not be handed out for the new one.
+#[test]
+fn hot_reads_follow_a_zip_renamed_over_the_path() {
+    let dir = TempDir::new("renamed-over");
+    let path = dir.join("vol.cbz");
+    zip_at(&path, OLD_ZIP);
+    warm(&path);
+
+    let download = dir.join("vol.cbz.part");
+    zip_at(&download, NEW_ZIP);
+    std::fs::rename(&download, &path).unwrap();
+
+    serves_new_zip(&path);
+}
+
+/// A read that opened the file just before another was renamed over its path
+/// finishes on the file it opened, and leaves nothing that pairs that file
+/// with the new one: its handle and listing go under the stamp of the handle
+/// it read, not of whatever the path names after the open (O384's race, on a
+/// zip).
+#[test]
+fn a_zip_renamed_over_the_path_during_a_read_is_read_afresh_after_it() {
+    let dir = TempDir::new("renamed-mid-read");
+    let path = dir.join("vol.cbz");
+    zip_at(&path, OLD_ZIP);
+    let opened = File::open(&path).unwrap();
+    let download = dir.join("vol.cbz.part");
+    zip_at(&download, NEW_ZIP);
+    std::fs::rename(&download, &path).unwrap();
+
+    // The rest of `member_page`'s miss, on the handle opened before the rename.
+    let (zip, stamp) = match archive_of(opened, &path).unwrap() {
+        (Archive::Zip(zip), stamp) => (zip, stamp),
+        #[cfg(rar)]
+        (Archive::Rar, _) => panic!("a zip opens as a zip"),
+    };
+    let held = HeldZip {
+        stamp,
+        zip,
+        entries: None,
+    };
+    assert_eq!(
+        zip_member_page(&path, held, 2).unwrap().bytes,
+        b"old 3",
+        "the read in flight finishes on the file it opened"
+    );
+
+    serves_new_zip(&path);
+}
+
+/// A directory work is listed once and served from that listing while every
+/// directory the walk read is unchanged, so an edit one level down, which
+/// leaves the work's own directory as it was, has to reach the next read: no
+/// page that went, and no page past the new end.
+#[test]
+fn hot_reads_follow_an_edit_inside_a_nested_directory() {
+    let dir = TempDir::new("nested-edit");
+    let work = dir.join("work");
+    let chapter = work.join("ch1");
+    std::fs::create_dir_all(&chapter).unwrap();
+    std::fs::write(chapter.join("01.jpg"), b"old 1").unwrap();
+    std::fs::write(chapter.join("02.jpg"), b"old 2").unwrap();
+    // Dated back, so the edit below moves the chapter's mtime even where the
+    // filesystem's clock is coarser than this test is quick.
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for directory in [&work, &chapter] {
+        File::open(directory).unwrap().set_modified(then).unwrap();
+    }
+    assert_eq!(member_page(&work, 0).unwrap().bytes, b"old 1");
+    assert_eq!(member_page(&work, 1).unwrap().bytes, b"old 2");
+
+    std::fs::remove_file(chapter.join("01.jpg")).unwrap();
+    std::fs::remove_file(chapter.join("02.jpg")).unwrap();
+    std::fs::write(chapter.join("00.jpg"), b"new 0").unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&work).unwrap().modified().unwrap(),
+        then,
+        "the edit leaves the work's own directory as it was"
+    );
+    let first = member_page(&work, 0).unwrap();
+    assert_eq!(first.name, "ch1/00.jpg");
+    assert_eq!(first.bytes, b"new 0");
+    let past = member_page(&work, 1).unwrap_err();
+    assert!(past.contains("no page 1"), "{past}");
+}

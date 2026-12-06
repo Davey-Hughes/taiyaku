@@ -22,6 +22,7 @@ import {
   type DerivedBreaksCache,
 } from './alignedPairs'
 import { PageAnnotations } from './Annotations'
+import { assetVersion } from './assetVersion'
 import { type Destination, destination } from './back'
 import { pageBoxLongEdge, requestedLongEdge } from './pageSize'
 import { Borrowed } from './Borrowed'
@@ -198,6 +199,8 @@ import { ReaderFailed, type LoadFailure } from './ReaderFailed'
 import { ReaderHeading } from './ReaderHeading'
 import { ringStep } from './ring'
 import { Settings } from './Settings'
+import { lastCall, remember } from './lastCall'
+import { writesOut } from './writesOut'
 import { allSlots, openWork, type Session, type StartupPorts } from './startup'
 import {
   carrySwap,
@@ -214,7 +217,12 @@ import {
 // would pass locally (after that script has run) and break CI or a fresh
 // clone (where it hasn't) — see docs/ci.md's `web` job notes and the global
 // no-resolver-in-tests constraint.
-import { wasmResolver } from './resolver'
+import {
+  ensureWasmInit,
+  wasmResolver,
+  type Position,
+  type Resolver,
+} from './resolver'
 import {
   applyIntent,
   takeOffered,
@@ -267,6 +275,9 @@ const READING_TICK_MS = 30_000
  */
 const NOTES_PORTS: NotesPorts = { put: putNotes, get: getNotes }
 
+/** This reader's notes writes still out, by work, for `STARTUP_PORTS.notes`. */
+const NOTES_WRITES = writesOut()
+
 const CORRECTION_PORTS: CorrectionPorts = {
   patch: patchAlignment,
   sidecar: getSidecarWithEtag,
@@ -274,14 +285,16 @@ const CORRECTION_PORTS: CorrectionPorts = {
 }
 
 /**
- * The four reads a load makes, bound once at module level — the same reasoning
- * `NOTES_PORTS` above carries, applied to a function called exactly once.
- * `resolve` is `wasmResolver`, which `startup.ts` takes as a port rather than
- * importing so that its own tests can run at all (Rule 1: nothing but this
- * file value-imports `resolver.ts`).
+ * The four reads a load makes and the wasm warm-up beside them, bound once at
+ * module level — the same reasoning `NOTES_PORTS` above carries, applied to a
+ * function called exactly once. `warmWasm` and `resolve` are
+ * `ensureWasmInit` and `wasmResolver`, which `startup.ts` takes as ports
+ * rather than importing so that its own tests can run at all (Rule 1: nothing
+ * but this file value-imports `resolver.ts`).
  */
 const STARTUP_PORTS: StartupPorts = {
   sidecar: getSidecarWithEtag,
+  warmWasm: ensureWasmInit,
   resolve: wasmResolver,
   // After every progress save still out, for as long as `OPENING_SAVE_WAIT_MS`
   // allows: a reader left and reopened at once (its series page, then Back)
@@ -291,7 +304,45 @@ const STARTUP_PORTS: StartupPorts = {
     await progressSavedWithin(OPENING_SAVE_WAIT_MS)
     return getProgress(slug)
   },
-  notes: getNotes,
+  // After this reader's notes writes for the work still out, for the same
+  // bound and the same reason: a reader closed with a note in its debounce
+  // sent it as it left, and a read that overtook that write would answer the
+  // document from before it, over which the next edit would merge a deleted
+  // note back (O657's case). The page does not wait for this read.
+  notes: async (slug) => {
+    await NOTES_WRITES.settledWithin(slug, OPENING_SAVE_WAIT_MS)
+    return getNotes(slug)
+  },
+}
+
+/** `Resolver.credits` as a function of the resolver, for `remember`. */
+const creditsOf = (resolver: Resolver, edition: string) =>
+  resolver.credits(edition)
+
+/**
+ * The slots set aside as credit pages, apart from the one a reader is standing
+ * on. A function of its own so `remember` can hand back the same `Set` from
+ * render to render, which is what lets the grouping built over it be
+ * remembered too.
+ */
+function skippedFrom(
+  slots: Position[],
+  creditPages: number[],
+  standing: number | undefined,
+): Set<number> {
+  return skippedApartFrom(creditSlotsIn(slots, creditPages), slots, standing)
+}
+
+/** `groups`, over a reader's own breaks and the derived ones as one list. */
+function groupedBy(
+  slots: Position[],
+  as: Mode,
+  reading: Direction,
+  own: number[],
+  derived: number[],
+  skipped: Set<number>,
+): Group[] {
+  return groups(slots, as, reading, pairingBreaks(own, derived), skipped)
 }
 
 /**
@@ -460,9 +511,9 @@ function App({
   // inside it: the two are set together on every read and every write, but
   // neither is derived from the other.
   //
-  // `undefined` only before the load effect has answered. A work nobody has
-  // annotated still comes back as a document (`api.ts`'s `getNotes`), so there
-  // is no empty-versus-absent case to carry through the reader.
+  // `undefined` until the notes read answers (`startup.ts`'s `notesReady`),
+  // which the page does not wait for. It answers a document even for a work
+  // nobody has annotated, and an empty one when it fails: never "absent".
   const [notesDoc, setNotesDoc] = useState<NotesDoc>()
   const [notesEtag, setNotesEtag] = useState<string>()
   // Whether a note write is on the wire — `submitting`'s role, for the same
@@ -510,6 +561,9 @@ function App({
   // same staleness `sessionRef` and `pendingRef` exist to route around.
   const panelModeRef = useLatest(panelMode)
   const notesBusyRef = useLatest(notesBusy)
+  // Whether the notes read has answered, for `keyplan.ts`'s `notesRead`,
+  // which holds `n` back until it has.
+  const notesReadRef = useLatest(notesDoc !== undefined)
 
   // Every registered module's own preference slice, in one map keyed by
   // `ReaderModule.id` rather than one hand-declared `useState` per module.
@@ -690,6 +744,15 @@ function App({
   // because the walk is a wasm call per hub slot — see `alignedBreaksCached`,
   // where the caching rule lives so it can be tested.
   const alignedBreaksRef = useRef<DerivedBreaksCache>(emptyBreaksCache())
+  // The memos behind `slots`, `creditPages`, `skippedSlots` and `grouped`
+  // below, refs for `alignedBreaksRef`'s reason. All four are read on every
+  // render — a pointer move, a bar shown, the reading clock's tick — and the
+  // first two cross the wasm boundary, once per slot for `slots`, though
+  // nothing they are built from moves on such a render.
+  const slotsMemo = useRef(lastCall<Position[]>())
+  const creditsMemo = useRef(lastCall<number[]>())
+  const skippedMemo = useRef(lastCall<Set<number>>())
+  const groupedMemo = useRef(lastCall<Group[]>())
 
   // The credits preferences, for the keydown handler — which subscribes once
   // at load and so cannot see `prefsMap`. Assigned during render like
@@ -875,25 +938,33 @@ function App({
   const mayCorrect = gate?.who.admin === true
   const mayCorrectRef = useRef(mayCorrect)
   mayCorrectRef.current = mayCorrect
+  // The server's half of every page's and tile's `?v=` (`assetVersion.ts`).
+  const pageSuffix = gate?.who.asset_versions?.page
+  const tileSuffix = gate?.who.asset_versions?.tile
 
-  // The four reads and the order they happen in are `startup.ts`'s
-  // `openWork`, which is where the throw, the notes read's own `catch` and
-  // the empty-document fallback all live and can be tested. What is left
-  // here is the effect, the `cancelled` flag, five setters for a load that
-  // answered and one for a load that did not.
+  // The four reads, what waits on which, and the notes read's own fallback
+  // are `startup.ts`'s `openWork`, where they can be tested. What is left
+  // here is the effect, the `cancelled` flag, two setters for a load that
+  // answered, three for its notes once they have, and one for a load that
+  // did not.
   useEffect(() => {
     let cancelled = false
     openWork(STARTUP_PORTS, work)
       .then((opened) => {
-        // Logged whether or not this load was superseded: a notes read that
-        // failed did so, and a teardown racing it does not make that untrue.
-        if (opened.notesError !== undefined) console.error(opened.notesError)
+        // The page is drawn without waiting for this; `n` does wait for it
+        // (`notesReadRef`).
+        void opened.notesReady.then((read) => {
+          // Logged whether or not this load was superseded: a notes read that
+          // failed did so, and a teardown racing it does not make that untrue.
+          if (read.notesError !== undefined) console.error(read.notesError)
+          if (cancelled) return
+          setNotesDoc(read.notes)
+          setNotesEtag(read.notesEtag)
+          setNotesHistory(emptyHistory(read.notes.notes))
+        })
         if (cancelled) return
         setSession(opened.session)
         setEtag(opened.etag)
-        setNotesDoc(opened.notes)
-        setNotesEtag(opened.notesEtag)
-        setNotesHistory(emptyHistory(opened.notes.notes))
       })
       .catch((err: unknown) => {
         if (cancelled) return
@@ -958,6 +1029,7 @@ function App({
           correcting: pendingRef.current !== undefined,
           submitting: submittingRef.current,
           notesBusy: notesBusyRef.current,
+          notesRead: notesReadRef.current,
           control: controlKind(event.target),
           accountOpen: accountOpenRef.current,
           keyboardHoldsBars: keyboardBars.held(),
@@ -1482,19 +1554,33 @@ function App({
       return superseded(queuedFor, now && display(now.state, now.resolver))
     }
     for (const target of targets) {
+      // Built as `pageAt` builds the drawn cell's, version and all: the
+      // browser keeps a decoded image by its address (O110).
       const url = pageUrl(
         current.work,
         queuedFor.edition,
         target.page,
         pageLongEdge,
+        assetVersion(
+          current.resolver,
+          queuedFor.edition,
+          target.slot,
+          pageSuffix,
+        ),
       )
-      void prefetchQueue.run(() =>
-        stale() ? Promise.resolve() : decodeTo(new Image(), url),
-      )
+      void prefetchQueue.run(() => {
+        if (stale()) return Promise.resolve()
+        // Behind the page on screen and whatever a turn decodes, which
+        // `PageView` asks for `high`, on the same connections.
+        const image = new Image()
+        image.fetchPriority = 'low'
+        return decodeTo(image, url)
+      })
     }
   }, [
     mode,
     pageLongEdge,
+    pageSuffix,
     session?.state.authority,
     session?.state.slot,
     session?.state.viewing,
@@ -1872,12 +1958,9 @@ function App({
     if (gate.kind !== 'write') return
     setNotesBusy(true)
     try {
-      const outcome = await saveNotesDoc(
+      const outcome = await NOTES_WRITES.track(
         work,
-        gate.etag,
-        gate.doc,
-        notes,
-        NOTES_PORTS,
+        saveNotesDoc(work, gate.etag, gate.doc, notes, NOTES_PORTS),
       )
       if (outcome.kind === 'refused') {
         // A failed re-read is logged rather than shown: the reader is told
@@ -1990,7 +2073,9 @@ function App({
   // fixed value is one more place for them to disagree.
   const hub = editions[0]
 
-  const slots = allSlots(resolver, shown.edition)
+  // Remembered (`slotsMemo`): otherwise every render crosses the wasm
+  // boundary once per slot of the edition.
+  const slots = remember(slotsMemo.current, allSlots, resolver, shown.edition)
   // `shown.edition` — not `state.viewing` directly, though they're always
   // equal (see `reading.ts`'s `Display`) — because this is the edition the
   // page area is about to draw, which is what an override keyed by edition
@@ -2011,20 +2096,26 @@ function App({
   // about to pair.
   const creditsPrefs = sliceFor(prefsMap, creditsModule)
   const helpPrefs = sliceFor(prefsMap, helpModule)
-  // Read once per render and shared by the skip filter below and the panel at
-  // the foot of this component. `Resolver.credits` crosses the wasm boundary
-  // and copies (`Array.from(sc.credits(edition))`), so calling it in both
-  // places would allocate a second array every render for an answer already in
-  // hand — the same redundant-crossing argument `NearestOffer` carries.
-  const creditPages = resolver.credits(shown.edition)
-  // Those page indices, converted to this edition's slots exactly once per
-  // render. Empty — and so free — whenever `skip` is off or the sidecar names
-  // no credit pages. `at?.slot` is the exemption: a reader who took a credit
-  // page from the panel is standing on it deliberately, so that one page is
-  // drawn while the rest stay set aside. See `skippedApartFrom` for what went
-  // wrong without it.
+  // Read once per resolver and edition, and shared by the skip filter below
+  // and the panel at the foot of this component. `Resolver.credits` crosses
+  // the wasm boundary and copies (`Array.from(sc.credits(edition))`), so
+  // asking it per render, or per use, would allocate an array for an answer
+  // already in hand — the same redundant-crossing argument `NearestOffer`
+  // carries.
+  const creditPages = remember(
+    creditsMemo.current,
+    creditsOf,
+    resolver,
+    shown.edition,
+  )
+  // Those page indices, converted to this edition's slots once per change to
+  // what they are built from. Empty — and so free — whenever `skip` is off or
+  // the sidecar names no credit pages. `at?.slot` is the exemption: a reader
+  // who took a credit page from the panel is standing on it deliberately, so
+  // that one page is drawn while the rest stay set aside. See
+  // `skippedApartFrom` for what went wrong without it.
   const skippedSlots = creditsPrefs.skip
-    ? skippedApartFrom(creditSlotsIn(slots, creditPages), slots, at?.slot)
+    ? remember(skippedMemo.current, skippedFrom, slots, creditPages, at?.slot)
     : EMPTY_SLOTS
   // Where this edition has to restart its pairing so the pairs it draws are the
   // hub's, mapped across — see `alignedPairs.ts` for the solo groups it costs,
@@ -2048,15 +2139,20 @@ function App({
   // result is what makes "out of the reading flow" mean all three *and* work
   // in `two` mode — see `groups`' own doc for the measurement that settled
   // that.
+  // Remembered over everything it is built from, which is why `skippedSlots`
+  // is remembered above: a fresh `Set` per render would regroup every time.
   const groupedAs = (as: Mode, own: number[]) =>
-    groups(
-      slots,
-      as,
-      effectiveReading,
-      pairingBreaks(own, derivedBreaks),
-      skippedSlots,
-    )
-  const grouped = groupedAs(mode, breaksFor(regroupPrefs, work, shown.edition))
+    groupedBy(slots, as, effectiveReading, own, derivedBreaks, skippedSlots)
+  const grouped = remember(
+    groupedMemo.current,
+    groupedBy,
+    slots,
+    mode,
+    effectiveReading,
+    breaksFor(regroupPrefs, work, shown.edition),
+    derivedBreaks,
+    skippedSlots,
+  )
   // Assigned during render rather than in an effect: the keydown handler must
   // never step against a grouping older than what is on screen, and an effect
   // would leave exactly one frame where it could. Writing a ref during render
@@ -2105,6 +2201,8 @@ function App({
   // on a tile that names a different slot than the banner warns about is the
   // failure one call makes impossible.
   const correcting = pending && correctionView(pending, resolver)
+  // The edition the strip's tiles show, whose versions they carry too.
+  const stripEdition = pending ? pending.to : shown.edition
 
   // The four readout lines, computed here from `modules/readouts.ts`'s pure
   // functions and handed to `Chrome` as plain strings — see that module for
@@ -2224,7 +2322,13 @@ function App({
   // first joined spread onward, so every slot is converted through the
   // `Resolver`-derived `slots` array before it reaches a URL.
   const pageAt = (slot: number) =>
-    pageUrl(work, shown.edition, slots[slot].page, pageLongEdge)
+    pageUrl(
+      work,
+      shown.edition,
+      slots[slot].page,
+      pageLongEdge,
+      assetVersion(resolver, shown.edition, slot, pageSuffix),
+    )
   // 1-based — `alt` text is read by a person (directly, or by a screen
   // reader), the same category `Gap`'s page numbers below fall into, so it
   // gets the same conversion at the same kind of boundary: the internal,
@@ -2793,12 +2897,18 @@ function App({
   // it would find it, and a gap is said.
   const companionPage = (edition: string) => {
     const there = display(swap(state, edition), resolver)
-    const at =
-      there.kind === 'at' ? resolver.slotAt(edition, there.slot) : undefined
+    const slot = there.kind === 'at' ? there.slot : undefined
+    const at = slot === undefined ? undefined : resolver.slotAt(edition, slot)
     const label = labelOf(detail, edition)
-    return at ? (
+    return slot !== undefined && at ? (
       <PageView
-        src={pageUrl(work, edition, at.page, pageLongEdge)}
+        src={pageUrl(
+          work,
+          edition,
+          at.page,
+          pageLongEdge,
+          assetVersion(resolver, edition, slot, pageSuffix),
+        )}
         alt={`${label}, page ${at.page + 1}`}
         hug={hugForCell(readCell === 'first' ? 'second' : 'first')}
         buffered={buffered}
@@ -2856,7 +2966,13 @@ function App({
         // state pays it then.
         key={`${state.authority}:${state.slot}:${edition}`}
         lender={{ edition: lender.edition, page: page + 1, half }}
-        src={pageUrl(work, lender.edition, page, borrowedLongEdge)}
+        src={pageUrl(
+          work,
+          lender.edition,
+          page,
+          borrowedLongEdge,
+          assetVersion(resolver, lender.edition, lender.slot, pageSuffix),
+        )}
         fit={fitPrefs}
         offers={gapView(edition, from)}
         viewing={edition}
@@ -3159,8 +3275,11 @@ function App({
         }
         helpOpen={helpVisible}
         work={work}
-        edition={pending ? pending.to : shown.edition}
+        edition={stripEdition}
         slots={correcting ? correcting.slots : slots}
+        tileVersion={(slot) =>
+          assetVersion(resolver, stripEdition, slot, tileSuffix)
+        }
         groups={correcting ? correcting.tiles : grouped}
         // No group of `pending.to`'s own is "current" while correcting — the
         // reader is still looking at `pending.from`, not `to` — so nothing

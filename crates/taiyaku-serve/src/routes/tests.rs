@@ -552,6 +552,55 @@ fn as_the_fixture_account() -> axum::http::Extensions {
     extensions
 }
 
+/// O122: a view of a work, and the OPDS works feed, read each work's document
+/// off the async worker, since a correction holds its lock across a file write.
+#[tokio::test(flavor = "current_thread")]
+async fn no_view_of_a_work_waits_on_its_document_on_the_async_worker() {
+    use crate::test_support::the_runtime_stalls_on_the_work;
+
+    let (state, _fixture) = crate::test_support::state_whose_pages_wait_on_the_library();
+    let work = Arc::clone(&state.works.snapshot()[0]);
+    assert_eq!(work.id, "w", "the fixture's work");
+
+    let (stalled, built) = the_runtime_stalls_on_the_work(&work, {
+        let state = Arc::clone(&state);
+        async move {
+            crate::view::of_edition(&state, &as_the_fixture_account(), "w", "raw")
+                .await
+                .is_ok()
+        }
+    })
+    .await;
+    assert!(
+        !stalled,
+        "view::of_edition read the document on the async worker"
+    );
+    assert!(built, "view::of_edition built no view");
+
+    let (stalled, built) = the_runtime_stalls_on_the_work(&work, {
+        let state = Arc::clone(&state);
+        async move {
+            crate::view::of_work(&state, &as_the_fixture_account(), "w")
+                .await
+                .is_ok()
+        }
+    })
+    .await;
+    assert!(
+        !stalled,
+        "view::of_work read the document on the async worker"
+    );
+    assert!(built, "view::of_work built no view");
+
+    let (stalled, response) = the_runtime_stalls_on_the_work(
+        &work,
+        crate::opds::works(State(Arc::clone(&state)), as_the_fixture_account()),
+    )
+    .await;
+    assert!(!stalled, "opds::works read a document on the async worker");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 /// **No `/api/works` route does its blocking work on the async worker** — O12's
 /// property, held for all ten handlers that have a closure to hold it in.
 ///
@@ -736,7 +785,7 @@ async fn no_works_route_stalls_the_runtime() {
         get_page(
             State(Arc::clone(&state)),
             page(),
-            Query(PageQuery { w: None }),
+            Query(PageQuery { w: None, v: None }),
             HeaderMap::new(),
             as_the_fixture_account(),
         ),
@@ -903,7 +952,7 @@ async fn no_grant_check_stalls_the_runtime() {
         get_page(
             State(Arc::clone(&state)),
             page(),
-            Query(PageQuery { w: None }),
+            Query(PageQuery { w: None, v: None }),
             HeaderMap::new(),
             granted(),
         ),
@@ -1118,7 +1167,7 @@ async fn no_grant_check_stalls_the_runtime() {
             Box::pin(get_page(
                 State(Arc::clone(&state)),
                 page(),
-                Query(PageQuery { w: None }),
+                Query(PageQuery { w: None, v: None }),
                 HeaderMap::new(),
                 nothing(),
             )),
@@ -1355,7 +1404,7 @@ async fn a_hidden_work_is_refused_before_its_validator_is_answered() {
         let response = get_page(
             State(Arc::clone(&state)),
             page(),
-            Query(PageQuery { w: None }),
+            Query(PageQuery { w: None, v: None }),
             if_none_match(&page_tag),
             as_a_reader_granted(vec![root]),
         )
@@ -5913,8 +5962,8 @@ async fn the_tile_route_sizes_page_zero_to_a_cover_size_and_refuses_the_rest_a_s
 /// the size and the content type cannot tell the two branches apart**: the
 /// fixture is one flat colour, where the tile's fast filter and `serve_page`'s
 /// quality filter encode byte-identically at the same target. The `ETag` is
-/// what separates them — `serve_page` always sends one and a tile never does
-/// (`get_thumb`'s own doc says why) — so that assertion is the one carrying
+/// what separates them — a tile's is `cover::tile_key`, a cover's
+/// `serve_page`'s `page_etag` — so that assertion is the one carrying
 /// page 0's half of this test, and the other two are its symmetry with page 1.
 #[tokio::test]
 async fn the_tile_route_sizes_any_page_to_a_tile_rung() {
@@ -5944,9 +5993,9 @@ async fn the_tile_route_sizes_any_page_to_a_tile_rung() {
     // page 0 wrongly routed through `cover_edge` comes back at the same long
     // edge and the same `image/jpeg` content type as the tile does — both
     // resize a same-color page to the same box and encode it the same way,
-    // so those two checks alone pass whichever branch served it. `get_thumb`'s
-    // doc says the tile sends no `ETag`; `serve_page`, which is what
-    // `cover_edge` reaches, always sends one. That header is what actually
+    // so those two checks alone pass whichever branch served it. A tile's
+    // `ETag` is its `cover::tile_key`; `serve_page`, which is what
+    // `cover_edge` reaches, sends `page_etag`'s. That header is what actually
     // tells the two branches apart here.
     for edge in crate::cover::TILE_LONG_EDGES {
         let uri = format!("/api/works/w/a/pages/0/thumb?w={edge}");
@@ -5958,9 +6007,10 @@ async fn the_tile_route_sizes_any_page_to_a_tile_rung() {
             "image/jpeg",
             "{uri}: a tile is always JPEG, page 0 included"
         );
-        assert!(
-            headers.get(header::ETAG).is_none(),
-            "{uri}: a tile carries no ETag; an ETag here means page 0 was served as a cover"
+        assert_eq!(
+            headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(format!("\"{}\"", crate::cover::tile_key("tall", 0, edge)).as_str()),
+            "{uri}: a tile's tag; `page_etag`'s here means page 0 was served as a cover"
         );
     }
 }
@@ -6222,19 +6272,22 @@ async fn a_cover_without_a_version_is_revalidated_on_the_200_and_the_304() {
     }
 }
 
-/// `v` is a cover's alone: page 0 at one of `cover::COVER_LONG_EDGES` on the
-/// tile route. Anywhere else it is ignored, and the answer is the one the same
-/// address gives without it, headers and bytes alike.
+/// A `v` is honoured only where it names the bytes sent: `cover_version` on a
+/// cover or a page, `tile_version` on a tile whose `w` is the rung sent.
+/// Anywhere else it is ignored, and the answer is the one the same address
+/// gives without it, headers and bytes alike.
 ///
-/// Each `v` here is the one that address's own page would have, so a route
-/// that honoured a matching `v` anywhere but a cover would be caught, not only
-/// one that honoured any `v`.
+/// Each `v` here is a real version of that address's own page, so a route
+/// that honoured a version of the wrong kind would be caught, not only one
+/// that honoured any `v`.
 #[tokio::test]
-async fn a_version_anywhere_but_a_cover_is_ignored() {
+async fn a_version_that_names_other_bytes_is_ignored() {
     let (state, _fixture) = crate::test_support::state_with_tall_pages();
     let app = build_router(state);
     let v0 = crate::cover::cover_version("tall", 0);
     let v1 = crate::cover::cover_version("tall", 1);
+    let t0 = crate::cover::tile_version("tall", 0);
+    let t1 = crate::cover::tile_version("tall", 1);
 
     for (plain, with_v) in [
         (
@@ -6254,12 +6307,16 @@ async fn a_version_anywhere_but_a_cover_is_ignored() {
             format!("/api/works/w/a/pages/1/thumb?v={v1}&w=256"),
         ),
         (
+            "/api/works/w/a/pages/1/thumb?w=256",
+            format!("/api/works/w/a/pages/1/thumb?v={t1}&w=256"),
+        ),
+        (
             "/api/works/w/a/pages/0?w=256",
-            format!("/api/works/w/a/pages/0?v={v0}&w=256"),
+            format!("/api/works/w/a/pages/0?v={t0}&w=256"),
         ),
         (
             "/api/works/w/a/pages/0",
-            format!("/api/works/w/a/pages/0?v={v0}"),
+            format!("/api/works/w/a/pages/0?v={t0}"),
         ),
     ] {
         let (plain_status, plain_headers, plain_body) = fetch(&app, plain, None).await;
@@ -9149,9 +9206,12 @@ mod narrowing {
             Arc::clone(&merged.state),
             raw_view,
             2,
-            None,
-            None,
-            PageVariant::JxlAsJpeg,
+            PageRequest {
+                long_edge: None,
+                version: None,
+                variant: PageVariant::JxlAsJpeg,
+                priority: crate::limit::Priority::Active,
+            },
             &axum::http::HeaderMap::new(),
         )
         .await;
@@ -13433,7 +13493,7 @@ mod an_admin_store_fault_sends_no_statement {
         holds_no_statement(&uri, &body);
     }
 
-    /// `get_copy_thumb`'s `NoTile::Store`, as plain text.
+    /// `get_copy_thumb`'s `NoCopy::Store`, as plain text.
     #[tokio::test]
     async fn a_copys_thumb() {
         let spared = test_support::router_over_an_edition_with_a_spare();
@@ -14215,4 +14275,501 @@ mod spares {
             "{again}"
         );
     }
+}
+
+/// A priority hint changes when a page is made, never which page is sent, so
+/// no cache may key on it: a page asked for with the app's hint, or with a
+/// browser's own `Priority` header, varies by `Accept` alone. Cold and at a
+/// `w` that resizes, so the request goes through the decode queue.
+#[tokio::test]
+async fn priority_header_does_not_add_vary_header() {
+    let (state, _fixture) = crate::test_support::state_with_tall_pages();
+    let app = build_router(state);
+
+    for (name, value, uri) in [
+        ("x-taiyaku-priority", "low", "/api/works/w/a/pages/0?w=300"),
+        ("priority", "u=6, i", "/api/works/w/a/pages/0?w=301"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header(name, value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let vary: Vec<String> = response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_ascii_lowercase())
+            .collect();
+        assert!(
+            vary.iter().any(|value| value == "accept"),
+            "{name}: a page varies by Accept: {vary:?}"
+        );
+        assert!(
+            !vary.iter().any(|value| value.contains("priority")),
+            "{name}: and never by its priority: {vary:?}"
+        );
+    }
+}
+
+/// Waits until `ready`, failing with `what` after five seconds.
+async fn until(ready: impl Fn() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// How many requests are queued for a generation permit.
+fn queued_for_a_permit() -> usize {
+    crate::cover::GENERATION_LIMIT.waiting()
+}
+
+/// Sends `queued` while every generation permit is held, then `ahead`; once
+/// both wait, lets one permit go and asserts `ahead` is answered.
+///
+/// `queued`'s read is held at `gate`, so a permit given to it stays there and
+/// `ahead` goes unanswered: `ahead` is answered only if it waits in a lane
+/// above `queued`'s, which arrived first. The gate opens and the permits go
+/// before anything is asserted, so a failure ends rather than hangs.
+async fn answered_ahead_of(
+    app: &axum::Router,
+    gate: &crate::test_support::Gate,
+    queued: &str,
+    ahead: &str,
+) {
+    let held = crate::test_support::HeldPermits::every();
+    let before = queued_for_a_permit();
+    let send = |uri: &str| {
+        tokio::spawn(
+            app.clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap()),
+        )
+    };
+    let first = send(queued);
+    until(
+        || queued_for_a_permit() > before,
+        &format!("{queued} never queued for a permit"),
+    )
+    .await;
+    let second = send(ahead);
+    until(
+        || queued_for_a_permit() > before + 1,
+        &format!("{ahead} never queued for a permit"),
+    )
+    .await;
+
+    held.let_one_go();
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(5), second).await;
+    gate.open();
+    drop(held);
+    let first = first.await.expect("joins").expect("answers");
+
+    let second = answered
+        .unwrap_or_else(|_| {
+            panic!("{ahead} was not answered while {queued}, queued before it, waited")
+        })
+        .expect("joins")
+        .expect("answers");
+    assert_eq!(second.status(), StatusCode::OK, "{ahead}");
+    assert_eq!(first.status(), StatusCode::OK, "{queued}");
+}
+
+/// A reading page that needs a resize takes the next generation permit ahead
+/// of a tile, a library cover and an OPDS cover that queued before it: they
+/// wait at `Background`, it at `Active`.
+#[tokio::test]
+async fn a_reading_page_is_resized_ahead_of_a_tile_or_cover_queued_before_it() {
+    for queued in [
+        "/api/works/w/a/pages/0/thumb",
+        "/api/works/w/a/pages/0/thumb?w=256",
+        "/opds/v1.2/works/w/a/cover",
+    ] {
+        let (state, _fixture, gate) =
+            crate::test_support::state_with_tall_pages_gated_at_page_0("tall");
+        let app = build_router(state);
+        answered_ahead_of(&app, &gate, queued, "/api/works/w/a/pages/1?w=300").await;
+    }
+}
+
+/// The JPEG made for a JPEG XL page, for a client that does not take JPEG XL,
+/// waits at the page's own priority on both page routes: `Active`, ahead of a
+/// tile that queued before it.
+#[tokio::test]
+async fn a_jpeg_xl_page_is_made_into_a_jpeg_ahead_of_a_tile_queued_before_it() {
+    for ahead in ["/api/works/j/x/pages/1", "/opds/v1.2/works/j/x/pages/1"] {
+        let (state, _fixture, gate) =
+            crate::test_support::state_with_jpeg_xl_pages_gated_at_page_0();
+        let app = build_router(state);
+        answered_ahead_of(&app, &gate, "/api/works/j/x/pages/0/thumb", ahead).await;
+    }
+}
+
+/// A request whose client goes away while it waits for a generation permit
+/// leaves the queue at once, so the permit is never handed to work nobody
+/// will read: a resize, and the JPEG of a JPEG XL page.
+#[tokio::test]
+async fn a_request_dropped_while_it_waits_for_a_permit_leaves_the_queue() {
+    let (resizing, _resizing_fixture) = crate::test_support::state_with_tall_pages();
+    let (jpeg_xl, _jpeg_xl_fixture, _gate) =
+        crate::test_support::state_with_jpeg_xl_pages_gated_at_page_0();
+    for (state, uri) in [
+        (resizing, "/api/works/w/a/pages/1?w=300"),
+        (jpeg_xl, "/api/works/j/x/pages/1"),
+    ] {
+        let app = build_router(state);
+        let held = crate::test_support::HeldPermits::every();
+        let before = queued_for_a_permit();
+        let request = tokio::spawn(
+            app.clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap()),
+        );
+        until(
+            || queued_for_a_permit() > before,
+            &format!("{uri} never queued for a permit"),
+        )
+        .await;
+
+        request.abort();
+
+        until(
+            || queued_for_a_permit() == before,
+            &format!("{uri}: dropped, it still waits for a permit"),
+        )
+        .await;
+        drop(held);
+    }
+}
+
+/// A page whose remembered size fits the width is sent as stored, its header
+/// not read again and no permit asked for, so it is answered while every
+/// permit is held.
+///
+/// The size is planted smaller than the page's own 600x900, so the answer
+/// shows which of the two decided: the header would have it resized to 300.
+#[tokio::test]
+async fn a_page_whose_remembered_size_fits_is_sent_as_stored_without_a_permit() {
+    let (state, _fixture) = crate::test_support::state_with_tall_pages_hashed("remembered-to-fit");
+    crate::cover::remember_dimensions("remembered-to-fit", 1, (200, 300));
+    let app = build_router(state);
+
+    let held = crate::test_support::HeldPermits::every();
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fetch(&app, "/api/works/w/a/pages/1?w=300", None),
+    )
+    .await;
+    drop(held);
+
+    let (status, headers, body) = answered.expect("a page remembered to fit waits for no permit");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png", "sent as stored");
+    assert_eq!(
+        long_edge_of(&body),
+        900,
+        "the page itself, its header unread"
+    );
+}
+
+/// `uri` asked with `Accept-Encoding: gzip`, as every browser asks.
+async fn fetch_accepting_gzip(
+    router: &axum::Router,
+    uri: &str,
+) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 24)
+        .await
+        .unwrap();
+    (status, headers, body)
+}
+
+/// The sidecar is the largest JSON a reader waits on, and a browser that names
+/// gzip gets it gzipped: the very document, under the very tag
+/// `PATCH /alignments` checks, so compression changes no client's `If-Match`.
+/// A page is already compressed, and is sent as it is.
+#[tokio::test]
+async fn json_responses_compress_with_gzip_and_images_do_not() {
+    let tmp = crate::test_support::Fixture::new("gzip-json");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    let stored = state.works.get("t").unwrap().sidecar();
+    let app = build_router(state);
+
+    let (status, headers, body) = fetch_accepting_gzip(&app, "/api/works/t").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_ENCODING).map(|v| v.as_bytes()),
+        Some(&b"gzip"[..]),
+        "a sidecar asked with gzip is sent gzipped"
+    );
+    let mut json = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&body[..]), &mut json)
+        .expect("a gzip body");
+    assert_eq!(json, stored.to_json(), "the document, verbatim");
+    assert!(taiyaku_core::Sidecar::from_json(&json).is_ok());
+    assert_eq!(
+        headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+        Some(sidecar_etag(&stored).as_str()),
+        "the tag `PATCH /alignments` compares `If-Match` against"
+    );
+
+    let (state, _fixture) = crate::test_support::state_with_tall_pages();
+    let app = build_router(state);
+    let (status, headers, body) = fetch_accepting_gzip(&app, "/api/works/w/a/pages/0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
+    assert!(
+        body.len() > 32,
+        "large enough that size alone would not skip it"
+    );
+    assert!(
+        headers.get(header::CONTENT_ENCODING).is_none(),
+        "a page is sent as it is"
+    );
+}
+
+/// A download is sent as it is, with the length and ranges its progress and
+/// resume need: compressing drops both. Its type is not `application/zip`,
+/// so a list of types to skip that named only that would have let it through.
+#[tokio::test]
+async fn a_download_is_sent_uncompressed_with_its_length() {
+    let tmp = crate::test_support::Fixture::new("gzip-download");
+    let app = build_router(Arc::new(crate::test_support::state(&tmp)));
+
+    let (status, headers, body) = fetch_accepting_gzip(&app, "/api/works/t/raw/download").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        crate::download::CBZ_TYPE
+    );
+    assert!(headers.get(header::CONTENT_ENCODING).is_none());
+    let length: usize = headers
+        .get(header::CONTENT_LENGTH)
+        .expect("an exact length before the first byte")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(length, body.len(), "the length is the bytes sent");
+    assert_eq!(headers.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+}
+
+/// The types sent compressed and the types sent as they are, one by one.
+#[test]
+fn compressible_names_text_and_nothing_already_compressed() {
+    let answers = |content_type: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+        compressible(
+            StatusCode::OK,
+            axum::http::Version::HTTP_11,
+            &headers,
+            &axum::http::Extensions::new(),
+        )
+    };
+    for text in [
+        "application/json",
+        "text/html; charset=utf-8",
+        "text/css",
+        "text/javascript",
+        "application/javascript",
+        "application/atom+xml;profile=opds-catalog",
+        "image/svg+xml",
+        "application/wasm",
+    ] {
+        assert!(answers(text), "{text} is compressed");
+    }
+    for binary in [
+        "image/jpeg",
+        "image/png",
+        "image/jxl",
+        "font/woff2",
+        crate::download::CBZ_TYPE,
+        "application/vnd.comicbook-rar",
+        "application/pdf",
+        "application/epub+zip",
+        "application/octet-stream",
+        "application/vnd.sqlite3",
+    ] {
+        assert!(!answers(binary), "{binary} is sent as it is");
+    }
+    assert!(
+        !compressible(
+            StatusCode::OK,
+            axum::http::Version::HTTP_11,
+            &HeaderMap::new(),
+            &axum::http::Extensions::new(),
+        ),
+        "an answer that names no type is sent as it is"
+    );
+}
+
+/// The sidecar is stored by the client and asked about on every use: a `304`
+/// over the very tag, and never a lifetime, so a correction made through
+/// `PATCH /alignments` is seen on the next read. Without its own
+/// `Cache-Control`, `per_reader_by_default` would make it `no-store` and the
+/// tag would never be sent back.
+#[tokio::test]
+async fn sidecar_uses_private_no_cache_and_revalidates_with_304() {
+    let tmp = crate::test_support::Fixture::new("sidecar-no-cache");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    let stored = state.works.get("t").unwrap().sidecar();
+    let app = build_router(state);
+
+    let (status, headers, body) = fetch(&app, "/api/works/t", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), "private, no-cache");
+    assert_eq!(
+        &body[..],
+        stored.to_json().as_bytes(),
+        "the document, verbatim"
+    );
+    let tag = headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("the sidecar's tag")
+        .to_string();
+    assert_eq!(tag, sidecar_etag(&stored));
+
+    let (status, headers, body) = fetch(&app, "/api/works/t", Some(&tag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(cache_control(&headers), "private, no-cache");
+    assert!(body.is_empty());
+}
+
+/// A page's `?v=` is `cover::cover_version`, as a cover's is, and a tile's is
+/// `cover::tile_version`: an address whose `v` names the bytes sent is kept
+/// for good, `200` and `304` alike, and any other is revalidated. A `v` from
+/// a tab older than the server is answered with the new bytes and never
+/// `immutable`.
+#[tokio::test]
+async fn page_and_tile_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
+    let (state, _fixture) = crate::test_support::state_with_tall_pages();
+    let app = build_router(state);
+    let page_v = crate::cover::cover_version("tall", 1);
+    let tile_v = crate::cover::tile_version("tall", 1);
+    let page = |query: &str| format!("/api/works/w/a/pages/1{query}");
+    let tile = |query: &str| format!("/api/works/w/a/pages/1/thumb{query}");
+
+    let (status, headers, _) = fetch(&app, &page(&format!("?v={page_v}")), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL);
+    let page_tag = headers
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (status, headers, _) = fetch(&app, &page(&format!("?v={page_v}")), Some(&page_tag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL);
+
+    for query in [
+        "?v=stale".to_string(),
+        String::new(),
+        format!("?v={tile_v}"),
+    ] {
+        let (status, headers, _) = fetch(&app, &page(&query), None).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL, "{query}");
+    }
+
+    // At the ceiling the address names the size sent; past it, it does not.
+    let max = crate::cover::MAX_FIT_LONG_EDGE;
+    let (_, headers, _) = fetch(&app, &page(&format!("?w={max}&v={page_v}")), None).await;
+    assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL);
+    let past = max + 1;
+    let (status, headers, _) = fetch(&app, &page(&format!("?w={past}&v={page_v}")), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL);
+
+    let (status, headers, _) = fetch(&app, &tile("?w=160"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL);
+    let tile_tag = headers
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        tile_tag,
+        format!("\"{}\"", crate::cover::tile_key("tall", 1, 160)),
+        "the tile's tag is its cache file's name"
+    );
+
+    let (status, headers, _) = fetch(&app, &tile(&format!("?w=160&v={tile_v}")), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL);
+    assert_eq!(headers.get(header::ETAG).unwrap(), tile_tag.as_str());
+
+    let (status, headers, body) =
+        fetch(&app, &tile(&format!("?w=160&v={tile_v}")), Some(&tile_tag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL);
+    assert!(body.is_empty());
+
+    for query in [
+        "?w=160&v=stale".to_string(),
+        format!("?w=160&v={page_v}"),
+        format!("?v={tile_v}"),
+    ] {
+        let (status, headers, _) = fetch(&app, &tile(&query), None).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL, "{query}");
+    }
+
+    let (_, headers, _) = fetch(&app, &tile("?w=320"), None).await;
+    assert_ne!(
+        headers.get(header::ETAG).unwrap(),
+        tile_tag.as_str(),
+        "a tile's tag names its size, or a 304 would keep the 160 px tile at 320"
+    );
+}
+
+/// An account that may not stream is sent the 160 px tile whatever rung it
+/// asks: at the rung's address that tile is not the bytes the address names,
+/// so it is revalidated, and only its own size's address is kept for good.
+#[tokio::test]
+async fn a_tile_sent_smaller_than_its_rung_is_not_kept_for_good() {
+    let (state, _fixture) = crate::test_support::state_with_tall_pages();
+    without_can_stream(&state);
+    let app = build_router(state);
+    let tile_v = crate::cover::tile_version("tall", 1);
+
+    let (status, headers, body) = fetch(
+        &app,
+        &format!("/api/works/w/a/pages/1/thumb?w=320&v={tile_v}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(long_edge_of(&body), 160);
+    assert_eq!(cache_control(&headers), PAGE_CACHE_CONTROL);
+
+    let (status, headers, _) = fetch(
+        &app,
+        &format!("/api/works/w/a/pages/1/thumb?w=160&v={tile_v}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL);
 }

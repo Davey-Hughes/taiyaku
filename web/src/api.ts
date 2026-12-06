@@ -152,6 +152,23 @@ export interface Me {
    * administrator as holding it would offer a control the server answers 403.
    */
   can_stamp: boolean
+  /**
+   * The server's half of a page's and a tile's `?v=` (`assetVersion.ts`).
+   * Absent, the reader builds no `v`, and every page and tile is
+   * revalidated as an address without one is.
+   */
+  asset_versions?: AssetVersions
+}
+
+/**
+ * What follows `{sha256}-{offset}-` in a page's (`page`) and a tile's
+ * (`tile`) version, as the server spells it, and the version of the JPEG it
+ * makes for a JPEG XL page (`jxl`).
+ */
+export interface AssetVersions {
+  page: string
+  tile: string
+  jxl: string
 }
 
 export async function me(): Promise<Me> {
@@ -307,10 +324,9 @@ export const pageUrl = (
   edition: string,
   index: number,
   longEdge?: number,
-) => {
-  const path = `/api/works/${seg(work)}/${seg(edition)}/pages/${index}`
-  return longEdge === undefined ? path : `${path}?w=${longEdge}`
-}
+  version?: string,
+) =>
+  `/api/works/${seg(work)}/${seg(edition)}/pages/${index}${query(longEdge, version)}`
 
 /**
  * A filmstrip tile for one page, at `longEdge` if one is given — O134.
@@ -337,9 +353,21 @@ export const thumbUrl = (
   edition: string,
   index: number,
   longEdge?: number,
-) => {
-  const path = `${pageUrl(work, edition, index)}/thumb`
-  return longEdge === undefined ? path : `${path}?w=${longEdge}`
+  version?: string,
+) => `${pageUrl(work, edition, index)}/thumb${query(longEdge, version)}`
+
+/**
+ * `?w=` then `v=`, each where given; `v` is an `assetVersion`, which makes
+ * the address one the browser keeps for good. One spelling for every caller:
+ * the browser keys its caches on the whole address, so a prefetch and the
+ * cell it warms must put the same two in the same order (O110).
+ */
+function query(longEdge?: number, version?: string): string {
+  const params = [
+    ...(longEdge === undefined ? [] : [`w=${longEdge}`]),
+    ...(version === undefined ? [] : [`v=${encodeURIComponent(version)}`]),
+  ]
+  return params.length === 0 ? '' : `?${params.join('&')}`
 }
 
 /**

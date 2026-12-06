@@ -490,8 +490,8 @@ pub(crate) async fn guard(
         other => other,
     };
 
-    let (principal, by) = match resolved {
-        Ok(Resolved::Yes(principal, by)) => (principal, by),
+    let (principal, by, slid_cookie) = match resolved {
+        Ok(Resolved::Yes(principal, by, slid_cookie)) => (principal, by, slid_cookie),
         Ok(Resolved::TooMany) => return too_many(),
         Ok(Resolved::CrossSite) => return cross_site(),
         // A `JoinError` lands in `_`, which is a panic in resolution: refusing
@@ -503,17 +503,12 @@ pub(crate) async fn guard(
     request.extensions_mut().insert(by);
     let mut response = next.run(request).await;
 
-    // **The row's expiry slid forward inside `session_owner`; the cookie's has
-    // to slide here or the two disagree.** `Max-Age` is absolute from the moment
-    // the browser receives it, so a cookie written once at login is discarded
-    // thirty days later however often it was used — while the row stays valid,
-    // leaving the reader bounced to a login screen and a dead browser listed
-    // as signed in.
-    //
-    // Only for the cookie path: an OPDS client presenting an API key has no
-    // session to extend, and a `Set-Cookie` on every page of a volume would be
-    // noise it never asked for.
+    // **The cookie slides where the row slid, in `from_cookie`**: `Max-Age`
+    // counts from when the browser receives it, so a cookie set once at login
+    // is dropped thirty days later however often it was used, while the row
+    // says signed in. Only for a cookie: a key has no session to extend.
     if by == By::Cookie
+        && slid_cookie
         && let Some(token) = cookie
         && let Ok(value) =
             axum::http::HeaderValue::from_str(&crate::session::set_cookie(&token, secure_cookies))
@@ -532,7 +527,7 @@ pub(crate) async fn guard(
 enum Resolved {
     /// Authenticated, and by which credential — because a cookie's own lifetime
     /// has to be extended in the response and a header's must not be.
-    Yes(Principal, By),
+    Yes(Principal, By, bool),
     No,
     TooMany,
     /// A cookie that resolves to a real session, on a state-changing request
@@ -676,8 +671,8 @@ fn resolve(state: &ServeState, offered: &Offered) -> Resolved {
             offered.origin.as_deref(),
             offered.host.as_deref(),
         ) {
-            crate::session::FromCookie::Resolved(principal) => {
-                return Resolved::Yes(principal, By::Cookie);
+            crate::session::FromCookie::Resolved { principal, slid } => {
+                return Resolved::Yes(principal, By::Cookie, slid);
             }
             // A real session refused for its origin is not a signed-out reader,
             // and must not be answered as one — but a header credential beside
@@ -701,10 +696,10 @@ fn resolve(state: &ServeState, offered: &Offered) -> Resolved {
 /// table. Every page request from an OPDS client carries this credential, so a
 /// verify on it would be paid again on every page of a volume.
 ///
-/// **And the password path does not hold the library's mutex across argon2.**
-/// `Library::conn()` hands out a `MutexGuard` over the shared connection
-/// (O42, O52), so verifying inside its scope would serialise every
-/// other request in the server behind every login's hashing. [`verify_basic`]
+/// **And the password path does not hold the shared connection across
+/// argon2.** `Library::conn()` hands out a `MutexGuard` over it (O52), so
+/// verifying inside its scope would hold every write, Basic check and session
+/// slide behind each login's hashing (reads have a pool, O42). [`verify_basic`]
 /// reads the hash, drops the guard, verifies, and takes the connection again
 /// afterwards — short holds rather than one long one.
 ///
@@ -727,13 +722,16 @@ fn from_basic(state: &ServeState, header: &str, client: std::net::IpAddr) -> Res
         // client presents this on every page of a volume and any limit worth
         // the name would lock a reader out of their own library.
         let conn = state.library.conn();
+        // The shared connection, not the read pool: `by_api_key` also writes
+        // the key's `last_used` on every hit, which a pooled read-only
+        // connection refuses.
         let Ok(Some(found)) = account::by_api_key(&conn, &secret) else {
             return Resolved::No;
         };
         let Ok(access) = account::access_for(&conn, found.id) else {
             return Resolved::No;
         };
-        return Resolved::Yes(Principal::from_account(&found, access), By::Key);
+        return Resolved::Yes(Principal::from_account(&found, access), By::Key, false);
     }
 
     // **§7 applies here and not only to the login route**, which is what the
@@ -848,7 +846,7 @@ fn verify_basic(
     let Ok(access) = account::access_for(&conn, found.id) else {
         return Resolved::No;
     };
-    Resolved::Yes(Principal::from_account(&found, access), By::Password)
+    Resolved::Yes(Principal::from_account(&found, access), By::Password, false)
 }
 
 /// [`from_basic`] and then [`verify_basic`] under a permit, as the guard runs

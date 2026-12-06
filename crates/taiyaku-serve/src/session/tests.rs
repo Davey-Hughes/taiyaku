@@ -342,6 +342,12 @@ async fn a_cookie_alone_cannot_change_state_cross_site() {
     {
         let conn = state.library.conn();
         account::open_session(&conn, 1, &token, None, None).expect("opens");
+        let hashed = credential::token_sha256(&token);
+        conn.execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
+            rusqlite::params![hashed],
+        )
+        .expect("backdates last_seen past throttle window");
     }
     let state = Arc::new(state);
     let cookie = format!("{COOKIE_NAME}={token}");
@@ -1631,6 +1637,12 @@ async fn using_a_session_re_issues_the_cookie_that_carries_it() {
     {
         let conn = state.library.conn();
         account::open_session(&conn, 1, &token, None, None).expect("opens");
+        let hashed = credential::token_sha256(&token);
+        conn.execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
+            rusqlite::params![hashed],
+        )
+        .expect("backdates last_seen past throttle window");
     }
     let state = Arc::new(state);
 
@@ -1952,6 +1964,12 @@ async fn a_valid_session_is_not_signed_out_by_an_origin_mismatch() {
     {
         let conn = state.library.conn();
         account::open_session(&conn, 1, &token, None, None).expect("opens");
+        let hashed = credential::token_sha256(&token);
+        conn.execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
+            rusqlite::params![hashed],
+        )
+        .expect("backdates last_seen past throttle window");
     }
     let state = Arc::new(state);
     let cookie = format!("{COOKIE_NAME}={token}");
@@ -2016,6 +2034,12 @@ async fn guessing_the_current_password_is_rate_limited() {
     {
         let conn = state.library.conn();
         account::open_session(&conn, 1, &token, None, None).expect("opens");
+        let hashed = credential::token_sha256(&token);
+        conn.execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
+            rusqlite::params![hashed],
+        )
+        .expect("backdates last_seen past throttle window");
     }
     let state = Arc::new(state);
     let cookie = format!("{COOKIE_NAME}={token}");
@@ -3093,10 +3117,10 @@ async fn a_basic_request_with_a_wrong_password_records_its_failure_holding_its_p
 
 /// The same on the password change, which records one failure.
 ///
-/// A request by cookie makes a commit of its own before the handler takes a
-/// permit, when the guard looks the session up: `session_owner` slides it,
-/// which is a write. The permit is free at that, since the request has none
-/// yet. The failure's record is the last commit it makes.
+/// A request by cookie can make a commit of its own before the handler takes
+/// a permit, when the guard slides a session that is due, which is a write.
+/// The permit is free at that, since the request has none yet. The failure's
+/// record is the last commit it makes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_password_change_records_its_failure_holding_its_permit() {
     let tmp = crate::test_support::Fixture::new("verify-record-change");
@@ -3670,18 +3694,117 @@ fn failures_of(state: &crate::ServeState, key: &str) -> i64 {
         .expect("counts the failures")
 }
 
-/// O272: a cookie request with a live session is answered without waiting for
-/// the store's write lock to slide the session.
+/// O272: a cookie request with a live session due a slide is answered without
+/// waiting for the store's write lock to slide it, and a slide the lock refused
+/// re-issues no cookie, since the row did not move.
 #[tokio::test]
 async fn a_cookie_request_does_not_wait_for_the_write_lock_to_slide_its_session() {
     let (router, state, _fixture) = crate::test_support::state_with_two_scanned_roots_on_disk();
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes')",
+            [],
+        )
+        .expect("puts the fixture's session past the slide window");
     let holder = holding_the_write_lock(&state);
 
-    let (status, took) = timed(router, works_request(None)).await;
+    let started = std::time::Instant::now();
+    let response = router.oneshot(works_request(None)).await.expect("answers");
+    let took = started.elapsed();
     holder.execute_batch("ROLLBACK").expect("releases the lock");
 
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
     assert!(took < NO_WAIT, "the request took {took:?}");
+    assert!(
+        response.headers().get(header::SET_COOKIE).is_none(),
+        "the cookie was re-issued for a slide the lock refused"
+    );
+}
+
+/// `GET /api/me` with `token`'s cookie.
+fn me_with(token: &str) -> Request<Body> {
+    Request::get("/api/me")
+        .header("cookie", format!("{COOKIE_NAME}={token}"))
+        .body(Body::empty())
+        .expect("builds the request")
+}
+
+/// `method uri` with `token`'s cookie, from this server's own origin.
+fn state_change_with(method: Method, uri: &str, token: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("cookie", format!("{COOKIE_NAME}={token}"))
+        .header("host", "test")
+        .header("origin", "http://test")
+        .body(Body::empty())
+        .expect("builds the request")
+}
+
+/// O42: a session logged out, or revoked from another, is refused on its very
+/// next request, though that request reads it on the pooled connection that
+/// read it live on the one before.
+#[tokio::test]
+async fn an_ended_session_is_refused_on_its_next_request_through_the_read_pool() {
+    let (router, state, _fixture) = crate::test_support::router_over_a_file_backed_library();
+    assert!(
+        state.library.path().is_some(),
+        "a store in a file, so reads are pooled"
+    );
+    let [leaving, revoked, revoking] = [(); 3].map(|()| credential::mint_token());
+    for token in [&leaving, &revoked, &revoking] {
+        account::open_session(&state.library.conn(), 1, token, None, None).expect("opens");
+    }
+    let status = |request: Request<Body>| {
+        let router = router.clone();
+        async move { router.oneshot(request).await.expect("answers").status() }
+    };
+    for token in [&leaving, &revoked] {
+        assert_eq!(status(me_with(token)).await, StatusCode::OK);
+    }
+
+    let logout = state_change_with(Method::DELETE, "/api/session", &leaving);
+    assert_eq!(status(logout).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        status(me_with(&leaving)).await,
+        StatusCode::UNAUTHORIZED,
+        "logged out"
+    );
+
+    let uri = format!("/api/sessions/{}", credential::token_sha256(&revoked));
+    let revoke = state_change_with(Method::DELETE, &uri, &revoking);
+    assert_eq!(status(revoke).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        status(me_with(&revoked)).await,
+        StatusCode::UNAUTHORIZED,
+        "revoked"
+    );
+}
+
+/// O42: a grant revoked narrows the reader's very next request, though the
+/// pooled connection that reads it read the grant on the request before.
+#[tokio::test]
+async fn a_revoked_grant_narrows_the_next_request_through_the_read_pool() {
+    use crate::test_support::Reader;
+    let merged = crate::test_support::router_over_an_edition_merged_from_two_libraries_in_a_file();
+    let works = || async {
+        let response = merged.get(Reader::MangaOnly, "/api/works", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<Vec<serde_json::Value>>(response.body())
+            .expect("a list")
+            .len()
+    };
+    assert_eq!(works().await, 1, "the Manga reader sees the work");
+
+    taiyaku_library::account::revoke_library(
+        &merged.state.library.conn(),
+        merged.user_id(Reader::MangaOnly),
+        70,
+    )
+    .expect("revokes the grant");
+    assert_eq!(works().await, 0, "the revoked grant still answered");
 }
 
 /// O272: a cookie naming no live session is refused without waiting for the
@@ -4127,5 +4250,40 @@ fn the_alarm_line_names_the_account() {
     assert!(
         forged.contains(r#""sam\" (id 1) in 15 minutes.\nWARNING: x""#),
         "{forged:?} does not hold the name escaped"
+    );
+}
+
+/// `/api/me` carries the server's half of a page's and a tile's `?v=`, which
+/// the reader completes from the sidecar; `cover`'s own test holds that the
+/// halves complete to the versions the routes check.
+#[tokio::test]
+async fn whoami_includes_asset_versions() {
+    let fixture = crate::test_support::Fixture::new("whoami-versions");
+    let state = Arc::new(crate::test_support::state(&fixture));
+
+    let response = build_router(state)
+        .oneshot(
+            Request::get("/api/me")
+                .header(
+                    "authorization",
+                    crate::test_support::fixture_authorization(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        json["asset_versions"],
+        serde_json::json!({
+            "page": crate::cover::page_version_suffix(),
+            "tile": crate::cover::tile_version_suffix(),
+            "jxl": crate::cover::JXL_JPEG_VERSION.to_string(),
+        })
     );
 }

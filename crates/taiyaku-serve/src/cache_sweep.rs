@@ -70,9 +70,13 @@ pub(crate) fn every(
     })
 }
 
-/// [`sweep_with`] over `state`'s cover and page caches and its library.
+/// [`sweep_with`] over `state`'s cover, page and book caches and its library.
 pub(crate) fn sweep(state: &ServeState, cap: u64, started: SystemTime) -> Result<Swept, String> {
-    let dirs = [state.cache_dir.clone(), state.thumb_cache_dir()];
+    let dirs = [
+        state.cache_dir.clone(),
+        state.thumb_cache_dir(),
+        state.book_cache_dir(),
+    ];
     sweep_with(&dirs, &state.library, cap, started, || {})
 }
 
@@ -135,18 +139,16 @@ pub(crate) fn parse(name: &str) -> Option<Parsed<'_>> {
 
 /// The digest of a cover `{digest}-{edge}v{n}.jpg`, a tile
 /// `{digest}-p{offset}-{edge}v{n}.jpg`, a reading page
-/// `{digest}-p{offset}-r{edge}v{n}.jpg` or the JPEG of a JPEG XL page
-/// `{digest}-p{offset}-j{n}.jpg`. Any edge, offset and version, so a file of
-/// an old version or rung is still a key.
+/// `{digest}-p{offset}-r{edge}v{n}.jpg`, the JPEG of a JPEG XL page
+/// `{digest}-p{offset}-j{n}.jpg` or a book cache file ([`book_key`]). Any
+/// edge, offset and version, so a file of an old version or rung is still a
+/// key.
 fn key(name: &str) -> Option<&str> {
-    let stem = name.strip_suffix(".jpg")?;
-    let (digest, rest) = stem.split_at_checked(64)?;
-    if !digest
-        .bytes()
-        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
+    if let Some(stem) = name.strip_suffix(".zst") {
+        return book_key(stem);
     }
+    let stem = name.strip_suffix(".jpg")?;
+    let (digest, rest) = split_digest(stem)?;
     let rest = rest.strip_prefix('-')?;
     let sized = match rest.strip_prefix('p') {
         Some(paged) => {
@@ -163,6 +165,32 @@ fn key(name: &str) -> Option<&str> {
     };
     let (edge, version) = sized.split_once('v')?;
     (digits(edge) && digits(version)).then_some(digest)
+}
+
+/// The first digest of a book cache file's stem: a parsed book
+/// `{digest}-read-v{n}`, or an alignment of two books
+/// `{digest}-{digest_b}-{pins}-align-v{n}`, `pins` the digest of its pinned
+/// anchors. An alignment goes with its first book.
+fn book_key(stem: &str) -> Option<&str> {
+    let (digest, rest) = split_digest(stem)?;
+    let rest = rest.strip_prefix('-')?;
+    if let Some(version) = rest.strip_prefix("read-v") {
+        return digits(version).then_some(digest);
+    }
+    let (_, rest) = split_digest(rest)?;
+    let (_, rest) = split_digest(rest.strip_prefix('-')?)?;
+    let version = rest.strip_prefix("-align-v")?;
+    digits(version).then_some(digest)
+}
+
+/// `text`'s first 64 characters, when they are a lowercase hex digest, and
+/// the rest.
+fn split_digest(text: &str) -> Option<(&str, &str)> {
+    let (digest, rest) = text.split_at_checked(64)?;
+    digest
+        .bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        .then_some((digest, rest))
 }
 
 fn digits(text: &str) -> bool {

@@ -574,6 +574,7 @@ async fn a_hidden_edition_of_a_visible_work_is_404() {
     let seen = crate::book::get_book(
         State(Arc::clone(&state)),
         AxPath("t".to_owned()),
+        axum::http::HeaderMap::new(),
         extensions,
     )
     .await;

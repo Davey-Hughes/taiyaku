@@ -1,6 +1,6 @@
 /**
- * Opening a work: the four reads, in the order they have to happen, and the
- * one of them that is allowed to fail.
+ * Opening a work: the four reads, what the first page waits for, and the one
+ * of them that is allowed to fail.
  *
  * Kept out of `App.tsx` (see that file's own note on `resolver.ts`). What is
  * left there is the `useEffect`, its `cancelled` flag and the setters; every
@@ -55,24 +55,30 @@ export interface Session {
 }
 
 /**
- * The four reads a load makes, injected.
+ * The four reads a load makes, injected, and the resolver built from one.
  *
- * `api.ts`'s three functions and `resolver.ts`'s `wasmResolver`. Ports rather
- * than imports for two different reasons: `resolve` because of Rule 1 above,
- * and the other three because the order they are called in is the thing this
- * module is for and a test that cannot see the order cannot assert on it.
+ * `api.ts`'s three functions and `resolver.ts`'s `ensureWasmInit` and
+ * `wasmResolver`. Ports rather than imports for two different reasons:
+ * `warmWasm` and `resolve` because of Rule 1 above, and the other three
+ * because when they are sent and what waits on them is the thing this module
+ * is for, and a test that cannot see the calls cannot assert on it.
  */
 export interface StartupPorts {
   sidecar(work: string): Promise<FetchedSidecar>
+  /**
+   * `ensureWasmInit`, injected for `resolve`'s reason: fetches and compiles
+   * the wasm module while the sidecar is on the wire. Optional, because a
+   * resolver that is not the wasm one has nothing to warm.
+   */
+  warmWasm?(): Promise<unknown>
   /** `wasmResolver`, injected — see this file's own doc. Never imported here. */
   resolve(json: string): Promise<Resolver>
   progress(work: string): Promise<StoredProgress | undefined>
   notes(work: string): Promise<FetchedNotes>
 }
 
-export interface Opened {
-  session: Session
-  etag: string | undefined
+/** What the notes read answered, once it has. */
+export interface NotesRead {
   /**
    * An empty document where the notes read failed, never `undefined`. A work
    * nobody has annotated still answers a document (`api.ts`'s `getNotes`), so
@@ -90,6 +96,18 @@ export interface Opened {
   notesError?: unknown
 }
 
+export interface Opened {
+  session: Session
+  etag: string | undefined
+  /**
+   * The notes read, which the open does not wait for. Never rejects: a failed
+   * read answers an empty document and its error. Until it answers, a note
+   * made would be lost — `writeGate` waits for a document, and nothing sends
+   * the note again — so the caller holds note-making back until then.
+   */
+  notesReady: Promise<NotesRead>
+}
+
 /**
  * Open one work by slug.
  *
@@ -98,30 +116,38 @@ export interface Opened {
  * which is what a slug that is not in the library looks like. The notes read is
  * still the one failure that does not stop the reader.
  *
- * **The order of the four reads is load-bearing** and is not an accident of how
- * this was written. The resolver is built before progress is read, so a
- * failure parsing the sidecar surfaces before a second request is made — and
- * because `restore` needs the resolver itself, to check that a stored slot
- * still exists rather than trusting stale JSON outright. Notes are read after
- * progress because neither depends on the other and the one that can fail
- * should not be in front of the one that cannot.
+ * **All four reads are sent at once**: none needs another's answer to be sent.
+ * The stored position is applied only once the resolver is built, because
+ * `restore` needs it to check that a stored slot still exists rather than
+ * trusting stale JSON. The notes are not waited for at all (`notesReady`).
  */
 export async function openWork(
   ports: StartupPorts,
   slug: string,
 ): Promise<Opened> {
-  const fetched = await ports.sidecar(slug)
-  const sidecar: SidecarShape = JSON.parse(fetched.json)
-  const editions = orderedEditions(sidecar.hub, Object.keys(sidecar.editions))
-  const [hub] = editions
-  if (!hub) throw new Error(`${slug} defines no editions`)
-  const resolver = await ports.resolve(fetched.json)
-  const progress = await ports.progress(slug)
-  let notesError: unknown
-  const notes = await ports.notes(slug).catch((err: unknown) => {
-    notesError = err
-    return undefined
-  })
+  const sidecarRead = ports.sidecar(slug)
+  const warm = ports.warmWasm?.()
+  const progressRead = ports.progress(slug)
+  const notesReady = ports.notes(slug).then(
+    (read): NotesRead => ({ notes: read.doc, notesEtag: read.etag }),
+    (notesError: unknown): NotesRead => ({
+      notes: { work: slug, notes: [] },
+      notesEtag: undefined,
+      notesError,
+    }),
+  )
+  // Handled now and awaited only after the sidecar and the resolver, whose
+  // failure is the one the open reports: `App.tsx` tells a work not in the
+  // library by the sidecar read's error, and the progress read of such a work
+  // fails too, often sooner, with an error that says nothing of the kind.
+  progressRead.catch(() => undefined)
+  const { fetched, sidecar, editions, hub, resolver } = await built(
+    ports,
+    slug,
+    sidecarRead,
+    warm,
+  )
+  const progress = await progressRead
   const state = restore(progress, hub, resolver)
   return {
     session: {
@@ -138,10 +164,28 @@ export async function openWork(
       previous: initialPrevious(editions, state.authority),
     },
     etag: fetched.etag,
-    notes: notes?.doc ?? { work: slug, notes: [] },
-    notesEtag: notes?.etag,
-    notesError,
+    notesReady,
   }
+}
+
+/**
+ * The sidecar, read and parsed, and the resolver built from it once the wasm
+ * module is in. `Promise.all` over both reads, rather than two `await`s, so a
+ * warm-up that fails while the sidecar is still out is handled here.
+ */
+async function built(
+  ports: StartupPorts,
+  slug: string,
+  sidecarRead: Promise<FetchedSidecar>,
+  warm: Promise<unknown> | undefined,
+) {
+  const [fetched] = await Promise.all([sidecarRead, warm])
+  const sidecar: SidecarShape = JSON.parse(fetched.json)
+  const editions = orderedEditions(sidecar.hub, Object.keys(sidecar.editions))
+  const [hub] = editions
+  if (!hub) throw new Error(`${slug} defines no editions`)
+  const resolver = await ports.resolve(fetched.json)
+  return { fetched, sidecar, editions, hub, resolver }
 }
 
 /** Every slot of one edition, in order. `Resolver` has no bulk accessor. */

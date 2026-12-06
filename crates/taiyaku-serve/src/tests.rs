@@ -1373,3 +1373,20 @@ async fn serve_sweeps_a_live_library_s_cache_once_it_is_listening() {
     assert!(!leftover.exists(), "{} was never swept", leftover.display());
     assert!(young.exists(), "{} was swept", young.display());
 }
+
+/// Every connection [`serve`]'s listener accepts has `TCP_NODELAY` set.
+#[tokio::test]
+async fn every_connection_the_listener_accepts_is_sent_without_delay() {
+    use axum::serve::Listener;
+    let mut listener = super::listen("127.0.0.1:0").await.expect("a loopback port");
+    let addr = listener.local_addr().unwrap();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let (accepted, _) = listener.accept().await;
+        assert!(
+            accepted.nodelay().unwrap(),
+            "an accepted connection has TCP_NODELAY set"
+        );
+    }
+}

@@ -361,12 +361,22 @@ impl EditionView {
     /// `work`'s `edition` as an account sees it, `flags` as for
     /// [`View::build`]; `None` when it is hidden. For `Access::Every` it is
     /// the edition whole, present or not, which locating a page reports.
+    #[cfg(test)]
     pub(crate) fn build(
         work: Arc<Work>,
         edition: &str,
         flags: Option<&HashMap<String, Vec<SeenMember>>>,
     ) -> Option<EditionView> {
         let sidecar = work.sidecar();
+        Self::build_with_sidecar(work, sidecar, edition, flags)
+    }
+
+    pub(crate) fn build_with_sidecar(
+        work: Arc<Work>,
+        sidecar: Arc<Sidecar>,
+        edition: &str,
+        flags: Option<&HashMap<String, Vec<SeenMember>>>,
+    ) -> Option<EditionView> {
         let narrowed = match flags {
             None => None,
             Some(flags) => match Seen::of(sidecar.editions.get(edition)?, flags.get(edition)?)? {
@@ -518,7 +528,8 @@ pub(crate) async fn of_edition(
     let found = work(state, slug)
         .await
         .map_err(IntoResponse::into_response)?;
-    EditionView::build(found, edition, flags.as_ref())
+    let sidecar = found.sidecar_async().await;
+    EditionView::build_with_sidecar(found, sidecar, edition, flags.as_ref())
         .ok_or_else(|| not_found(format!("no work `{slug}`")))
 }
 
@@ -534,5 +545,6 @@ async fn built(
     let found = work(state, slug)
         .await
         .map_err(IntoResponse::into_response)?;
-    View::build(found.sidecar(), flags).ok_or_else(|| not_found(format!("no work `{slug}`")))
+    let sidecar = found.sidecar_async().await;
+    View::build(sidecar, flags).ok_or_else(|| not_found(format!("no work `{slug}`")))
 }

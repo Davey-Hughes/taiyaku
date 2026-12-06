@@ -1,13 +1,16 @@
 /**
  * `openWork`, and the two things about a load that only a port seam can see:
- * the *order* the four reads happen in, and which of them is allowed to fail.
+ * when each of the four reads is sent and what the open waits for, and which
+ * of them is allowed to fail.
  *
  * Both are pinned here rather than through `App.tsx`, which a test can mount
  * only with `resolver.ts` mocked. The resolver arrives here as `ports.resolve`,
  * which is what lets `fakeResolver` stand in for the wasm one.
  */
 import { describe, expect, it, vi } from 'vitest'
+import { deferred } from './support/async'
 import { bSlots, fakeResolver, whole } from './support/fixtures'
+import type { FetchedNotes, FetchedSidecar } from '../src/api'
 import type { Resolver } from '../src/resolver'
 import { allSlots, openWork, type StartupPorts } from '../src/startup'
 
@@ -22,13 +25,16 @@ const sidecar = (over: object = {}) =>
     ...over,
   })
 
-/** Every read recorded in the order it was made, so ordering is assertable. */
+/** Every read recorded as it is made, so what was sent when is assertable. */
 function scripted(over: Partial<StartupPorts> = {}) {
   const calls: string[] = []
   const ports: StartupPorts = {
     sidecar: async () => {
       calls.push('sidecar')
       return { json: sidecar(), etag: '"v1"' }
+    },
+    warmWasm: async () => {
+      calls.push('warmWasm')
     },
     resolve: async () => {
       calls.push('resolve')
@@ -95,10 +101,10 @@ describe('openWork', () => {
   })
 
   /**
-   * The reason the resolver is built before progress is read, stated as a
-   * test rather than only as a comment: `restore` checks a stored slot
-   * against the edition it names, so a slot that no longer exists is dropped
-   * rather than trusted.
+   * Why the stored position is applied only once the resolver is built,
+   * though the two are read at once: `restore` checks a stored slot against
+   * the edition it names, so a slot that no longer exists is dropped rather
+   * than trusted.
    */
   it('drops a stored slot the edition no longer has', async () => {
     const { ports } = scripted({
@@ -116,28 +122,132 @@ describe('openWork', () => {
     expect(session.previous).not.toBe(session.state.authority)
   })
 
-  it('orders the four reads: sidecar, then resolve, then progress, then notes', async () => {
-    const { calls, ports } = scripted()
-    await openWork(ports, 'gotoubun')
-    expect(calls).toEqual(['sidecar', 'resolve', 'progress', 'notes'])
+  /**
+   * None of the four reads needs another's answer to be sent, so a load
+   * costs the slowest of them rather than their sum. The sidecar is held
+   * open, so every read recorded before it answers was sent alongside it.
+   */
+  it('sends the sidecar, wasm, progress and notes reads at once, before the sidecar answers', async () => {
+    const held = deferred<FetchedSidecar>()
+    const { calls, ports } = scripted({
+      sidecar: () => {
+        calls.push('sidecar')
+        return held.promise
+      },
+    })
+    const opening = openWork(ports, 'gotoubun')
+    expect([...calls].sort()).toEqual([
+      'notes',
+      'progress',
+      'sidecar',
+      'warmWasm',
+    ])
+    held.resolve({ json: sidecar(), etag: '"v1"' })
+    await opening
+    expect(calls.at(-1)).toBe('resolve')
   })
 
   /**
-   * The point of that order: a sidecar this build cannot parse costs one
-   * request, not three. Asserted on what was *not* called, which is the only
-   * way to state it.
+   * The first page waits on the sidecar, the wasm module and the stored
+   * position, and on nothing else: a notes read the network holds open costs
+   * the reader their notes for as long as it is out, never their pages.
    */
-  it('makes no further request once the resolver refuses the document', async () => {
-    const { calls, ports } = scripted({
-      resolve: async () => {
-        calls.push('resolve')
-        throw new Error('bad sidecar')
+  it('opens before the notes read answers, and hands the notes over when it does', async () => {
+    const held = deferred<FetchedNotes>()
+    const { ports } = scripted({ notes: () => held.promise })
+    const opened = await openWork(ports, 'gotoubun')
+    expect(opened.session.work).toBe('gotoubun')
+    expect(opened.etag).toBe('"v1"')
+
+    let answered = false
+    const ready = opened.notesReady.then((read) => {
+      answered = true
+      return read
+    })
+    await Promise.resolve()
+    expect(answered).toBe(false)
+
+    held.resolve({ doc: { work: 'gotoubun', notes: [] }, etag: '"n3"' })
+    expect(await ready).toEqual({
+      notes: { work: 'gotoubun', notes: [] },
+      notesEtag: '"n3"',
+    })
+  })
+
+  /**
+   * `resolver.ts`'s `wasmResolver` waits on the same warm-up, so this is
+   * the open's own failure either way; awaited here as well, so that a
+   * warm-up that fails while the sidecar is still out is the open's
+   * rejection rather than an unhandled one.
+   */
+  it('rejects when the wasm module cannot load', async () => {
+    const { ports } = scripted({
+      warmWasm: async () => {
+        throw new Error('wasm did not compile')
       },
     })
-    await expect(openWork(ports, 'gotoubun')).rejects.toThrow('bad sidecar')
-    expect(calls).not.toContain('progress')
-    expect(calls).not.toContain('notes')
+    await expect(openWork(ports, 'gotoubun')).rejects.toThrow(
+      'wasm did not compile',
+    )
   })
+
+  /**
+   * The reads are all out before any of them can fail, so a failure of the
+   * open meets the others still in flight. The open reports the sidecar's
+   * or the resolver's failure even where another read failed first: the
+   * reader tells a work not in the library by the sidecar read's error, and
+   * that work's progress read fails as well. Each of the others has to end
+   * handled: an unhandled rejection is reported on the page as an error of
+   * its own, beside the one the reader is shown.
+   */
+  it.each<[string, Partial<StartupPorts>, string]>([
+    [
+      'the sidecar read fails',
+      {
+        sidecar: async () => {
+          throw new Error('sidecar is down')
+        },
+        warmWasm: async () => {
+          throw new Error('wasm did not compile')
+        },
+      },
+      'sidecar is down',
+    ],
+    [
+      'the resolver refuses the document',
+      {
+        resolve: async () => {
+          throw new Error('bad sidecar')
+        },
+      },
+      'bad sidecar',
+    ],
+  ])(
+    'fails with its own error, leaving no read unhandled, when %s',
+    async (_, over, message) => {
+      const unhandled: unknown[] = []
+      const record = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      process.on('unhandledRejection', record)
+      try {
+        const { ports } = scripted({
+          ...over,
+          progress: async () => {
+            throw new Error('progress is down')
+          },
+          notes: async () => {
+            throw new Error('notes are down')
+          },
+        })
+        await expect(openWork(ports, 'gotoubun')).rejects.toThrow(message)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      } finally {
+        process.off('unhandledRejection', record)
+      }
+      expect(unhandled).toEqual([])
+    },
+  )
 
   it('rejects when the sidecar read fails, rather than opening something else', async () => {
     const { ports } = scripted({
@@ -198,18 +308,20 @@ describe('openWork', () => {
       }),
     })
     const opened = await openWork(ports, 'gotoubun')
-    expect(opened.notes.notes).toEqual([note])
-    expect(opened.notesEtag).toBe('"n7"')
-    expect(opened.notesError).toBeUndefined()
+    const read = await opened.notesReady
+    expect(read.notes.notes).toEqual([note])
+    expect(read.notesEtag).toBe('"n7"')
+    expect(read.notesError).toBeUndefined()
   })
 
   /**
    * The one read that is allowed to fail. A reader who cannot see their notes
-   * should still get their pages — so the session arrives, the document is
-   * empty rather than absent, and the validator is missing, which is what
-   * makes a later write refuse rather than write unconditionally.
+   * should still get their pages — so the session arrives, and `notesReady`
+   * answers rather than rejects: the document is empty rather than absent,
+   * and the validator is missing, which is what makes a later write refuse
+   * rather than write unconditionally.
    */
-  it('still opens the work when the notes read fails', async () => {
+  it('still opens the work when the notes read fails, and hands over its error', async () => {
     const boom = new Error('notes are down')
     const { ports } = scripted({
       notes: async () => {
@@ -218,9 +330,11 @@ describe('openWork', () => {
     })
     const opened = await openWork(ports, 'gotoubun')
     expect(opened.session.work).toBe('gotoubun')
-    expect(opened.notes).toEqual({ work: 'gotoubun', notes: [] })
-    expect(opened.notesEtag).toBeUndefined()
-    expect(opened.notesError).toBe(boom)
+    expect(await opened.notesReady).toEqual({
+      notes: { work: 'gotoubun', notes: [] },
+      notesEtag: undefined,
+      notesError: boom,
+    })
   })
 
   /** Every other read is not: a work whose sidecar cannot be fetched has no reader to show. */

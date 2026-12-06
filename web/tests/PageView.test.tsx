@@ -1,5 +1,5 @@
 import { act } from 'react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { noCohort } from '../src/cohort'
 import {
   type Decodable,
@@ -95,6 +95,40 @@ describe('PageView', () => {
 
     const unbuffered = mount(<PageView src="a.png" alt="p" buffered={false} />)
     expect(imgOf(unbuffered).getAttribute('loading')).toBe('lazy')
+  })
+
+  // The page on screen goes ahead of the prefetch window's `low` images; in
+  // scroll mode every page is mounted at once, so none is put first.
+  it('asks for the page on screen at high priority while buffered, and leaves scroll mode’s to the browser', () => {
+    const buffered = mount(<PageView src="a.png" alt="p" buffered />)
+    expect(imgOf(buffered).getAttribute('fetchpriority')).toBe('high')
+
+    const unbuffered = mount(<PageView src="a.png" alt="p" buffered={false} />)
+    expect(imgOf(unbuffered).getAttribute('fetchpriority')).toBeNull()
+  })
+
+  it('decodes a turn’s page off screen at high priority by default', async () => {
+    const made: { src: string; fetchPriority?: string }[] = []
+    class RecordingImage {
+      src = ''
+      fetchPriority?: string
+      constructor() {
+        made.push(this)
+      }
+      decode() {
+        return Promise.resolve()
+      }
+    }
+    vi.stubGlobal('Image', RecordingImage)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    mount(<PageView src="a.png" alt="p" buffered />)
+    rerender(<PageView src="b.png" alt="p" buffered />)
+    await flush()
+    expect(made.map(({ src, fetchPriority }) => [src, fetchPriority])).toEqual([
+      ['b.png', 'high'],
+    ])
   })
 
   it('unbuffered: swaps the shown src immediately, with no decode gate', () => {

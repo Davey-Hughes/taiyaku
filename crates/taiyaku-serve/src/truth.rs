@@ -58,7 +58,7 @@ pub fn to_json(doc: &TruthDoc) -> String {
 /// is not a value this build ever writes — see
 /// `taiyaku_library::state::truth`'s own `# Errors`.
 pub fn load(library: &Library, work: &Work) -> Result<Option<TruthDoc>, String> {
-    let conn = library.conn();
+    let conn = library.read();
     let Some(work_id) = works::find_row(&conn, work)? else {
         return Ok(None);
     };

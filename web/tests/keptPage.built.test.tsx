@@ -24,6 +24,12 @@ import { ABOUT as ABOUT_ANSWER } from './support/about'
 import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
+import { landRouteChunks } from './support/routeChunks'
+
+// Every route's chunk landed first, so a route draws its screen in the
+// render that reaches it, which is the render the tests below read. What a
+// route draws while its chunk loads is `Routes.lazy.test.tsx`'s.
+await landRouteChunks()
 
 /**
  * A series page the tab never drew, built hidden under a reader once the

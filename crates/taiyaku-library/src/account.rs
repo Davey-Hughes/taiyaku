@@ -426,6 +426,17 @@ pub fn is_claimed(conn: &Connection) -> Result<bool, String> {
 /// having.
 pub const SESSION_DAYS: i64 = 30;
 
+/// Minimum age of `session.last_seen` before sliding `last_seen` / `expires`
+/// forward on a cookie request (15 minutes vs. the 30-day session lifetime).
+pub const SESSION_SLIDE_AFTER_SECS: i64 = 15 * 60;
+
+/// Outcome of a read-only session lookup via [`session_owner_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCheck {
+    pub account: Account,
+    pub needs_slide: bool,
+}
+
 /// Record a new session.
 ///
 /// **Takes the raw token and is the only thing that writes the column**, so no
@@ -458,56 +469,99 @@ pub fn open_session(
     .map_err(|e| format!("opening a session: {e}"))
 }
 
-/// Who this session belongs to, sliding its expiry forward — or `None` for a
-/// token that is unknown or expired, **deleting the expired row on the way**.
+/// Who this session belongs to, and whether it is due a slide
+/// ([`SESSION_SLIDE_AFTER_SECS`]), or `None` for a token that is unknown or
+/// expired. Writes nothing, so it can run on a read connection on every
+/// request; [`slide_session`] and [`sweep_expired_session`] are its writes.
 ///
-/// Lazily, per §4, with [`sweep_expired_sessions`] as the other half. Neither is
-/// enough alone: a server that runs for a month never sweeps at startup, and a
-/// row nobody presents is never looked up. **Only the read can fail it**
-/// (O266): it refuses an expired row itself.
+/// **Only this read can fail a request** (O266): it refuses an expired row
+/// itself. The window is a literal, not a parameter, so it binds the token
+/// alone: `routes::tests::a_store_fault_sends_no_statement` in taiyaku-serve
+/// lowers the parameter ceiling to one to fault a handler, not its session.
 ///
 /// # Errors
 ///
 /// Returns an error if the query fails.
-pub fn session_owner(conn: &Connection, token: &str) -> Result<Option<Account>, String> {
+pub fn session_owner_checked(
+    conn: &Connection,
+    token: &str,
+) -> Result<Option<SessionCheck>, String> {
     let hashed = credential::token_sha256(token);
-    let found = conn
-        .query_row(
-            "SELECT u.id, u.name, u.role, u.can_download, u.can_stream, u.can_stamp
+    conn.query_row(
+        &format!(
+            "SELECT u.id, u.name, u.role, u.can_download, u.can_stream, u.can_stamp,
+                    (s.last_seen < datetime('now', '-{SESSION_SLIDE_AFTER_SECS} seconds'))
+                      AS needs_slide
                FROM session s
                JOIN user u ON u.id = s.user_id
-              WHERE s.token_sha256 = ?1 AND s.expires > datetime('now')",
-            params![hashed],
-            account_from_row,
-        )
-        .optional()
-        .map_err(|e| format!("resolving a session: {e}"))?;
+              WHERE s.token_sha256 = ?1 AND s.expires > datetime('now')"
+        ),
+        params![hashed],
+        |row| {
+            let account = account_from_row(row)?;
+            let needs_slide: bool = row.get(6)?;
+            Ok(SessionCheck {
+                account,
+                needs_slide,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("resolving a session: {e}"))
+}
 
-    // Both writes are best effort, and neither waits for the store's write
-    // lock (O272): a failed one would sign the reader out (O266), and a
-    // waiting one would hold the server's one connection while a derive
-    // writes.
-    if found.is_some() {
-        let _ = crate::without_waiting(conn, |conn| {
-            conn.execute(
-                "UPDATE session
-                    SET last_seen = datetime('now'),
-                        expires   = datetime('now', ?2)
-                  WHERE token_sha256 = ?1",
-                params![hashed, format!("+{SESSION_DAYS} days")],
-            )
-        });
+/// Slide a live session's `last_seen` and `expires` forward, answering
+/// whether the row moved.
+///
+/// Tried once without waiting for the write lock (O272), and a refusal is
+/// `false`, never an error: a failed slide must not sign the reader out
+/// (O266), and the next request past the window tries again.
+pub fn slide_session(conn: &Connection, token: &str) -> bool {
+    let hashed = credential::token_sha256(token);
+    crate::without_waiting(conn, |conn| {
+        conn.execute(
+            "UPDATE session
+                SET last_seen = datetime('now'),
+                    expires   = datetime('now', ?2)
+              WHERE token_sha256 = ?1",
+            params![hashed, format!("+{SESSION_DAYS} days")],
+        )
+    })
+    .is_some_and(|slid| slid.is_ok_and(|rows| rows > 0))
+}
+
+/// Delete `token`'s session if it has expired: the lazy half of §4's sweep,
+/// with [`sweep_expired_sessions`] the other, since a server that runs for a
+/// month never sweeps at startup. Best effort and without waiting (O272).
+pub fn sweep_expired_session(conn: &Connection, token: &str) {
+    let hashed = credential::token_sha256(token);
+    let _ = crate::without_waiting(conn, |conn| {
+        conn.execute(
+            "DELETE FROM session WHERE token_sha256 = ?1 AND expires <= datetime('now')",
+            params![hashed],
+        )
+    });
+}
+
+/// [`session_owner_checked`], then its write on the same connection: the
+/// slide for a live session, whether due or not, else the sweep.
+///
+/// **Tests only**: it writes the session row on every call, so a request
+/// path that used it would make every request a write. The guard reads with
+/// [`session_owner_checked`] and slides only once a slide is due.
+///
+/// # Errors
+///
+/// Returns an error if the read fails.
+#[cfg(any(test, feature = "test-support"))]
+pub fn session_owner(conn: &Connection, token: &str) -> Result<Option<Account>, String> {
+    if let Some(check) = session_owner_checked(conn, token)? {
+        slide_session(conn, token);
+        Ok(Some(check.account))
     } else {
-        // Only where nothing was found, as a row the read found is not
-        // expired: a live session then tries one write, not two.
-        let _ = crate::without_waiting(conn, |conn| {
-            conn.execute(
-                "DELETE FROM session WHERE token_sha256 = ?1 AND expires <= datetime('now')",
-                params![hashed],
-            )
-        });
+        sweep_expired_session(conn, token);
+        Ok(None)
     }
-    Ok(found)
 }
 
 /// End one session. Logout.

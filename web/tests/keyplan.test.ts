@@ -34,6 +34,7 @@ const CALM: Guards = {
   correcting: false,
   submitting: false,
   notesBusy: false,
+  notesRead: true,
   control: 'none',
   accountOpen: false,
   keyboardHoldsBars: false,
@@ -497,6 +498,22 @@ describe('keyPlan, module keys', () => {
     expect(act('a', mod(REVIEW_INTENT))).toEqual({
       kind: 'module',
       intent: REVIEW_INTENT,
+    })
+  })
+
+  /**
+   * The page is drawn before the notes read answers, and a note made in that
+   * window would be lost: `writeGate` waits for a document, and nothing sends
+   * the note again once one arrives. A read that failed has answered too —
+   * its empty document is what makes a write refuse with a reason.
+   */
+  it('makes n inert until the notes read has answered', () => {
+    expect(act('n', mod(NEW_INTENT), { notesRead: false })).toEqual({
+      kind: 'inert',
+    })
+    expect(act('n', mod(NEW_INTENT))).toEqual({
+      kind: 'module',
+      intent: NEW_INTENT,
     })
   })
 

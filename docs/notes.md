@@ -6497,7 +6497,9 @@ from two ends rather than measured — long enough that a work reopened next
 morning costs no round trip, short enough that a replacement corrects itself
 with nobody clearing anything. Any value from an hour to a week satisfies
 both; this is the round number in the middle, and it is a choice, not a
-measurement.
+measurement. *Since 2026-10-29 a cover, and since 2026-12-05 a page, a tile
+and a book image, whose `?v=` names their bytes are kept `immutable`: that
+address moves when the bytes do ("The reader hot path: O42, O122, O298 and O332 (2026-12-05)").*
 
 ### Measured from the server's side, which is what every earlier attempt lacked
 
@@ -19534,7 +19536,9 @@ async worker, which is what the changes applied by hand above are for.
   would pass. None of the seven does: each returns what its trip built.
 - No test reaches `on_the_library`'s panic arm.
 - O42's one connection behind one mutex is unchanged. A browse request still
-  waits for it, on a blocking thread rather than on the async worker.
+  waits for it, on a blocking thread rather than on the async worker. *Changed
+  on 2026-12-05, when O42 closed: browse reads take a pooled read connection
+  ("The reader hot path: O42, O122, O298 and O332 (2026-12-05)").*
 - `opds::work_feed`'s `download::advertised_type` asks the filesystem on the
   async worker ("O119", "What remains"). It is not the library's mutex, and it
   is not changed here.
@@ -21778,7 +21782,9 @@ revalidates would keep the old bytes ("`immutable` is not shipped either",
 above). A versioned cover address names the bytes: a replaced member or a
 new `PAGE_FORMAT_VERSION` gives the cover a new address, the next list read
 carries it, and the old one is not asked for again. Pages, tiles and an
-unversioned cover keep `private, no-cache`.
+unversioned cover keep `private, no-cache`. *Changed on 2026-12-05: a page,
+a tile and a book image whose `?v=` names their bytes are kept the same way
+now, and a tile with a `v` is read for it ("The reader hot path: O42, O122, O298 and O332 (2026-12-05)").*
 
 **O224's evidence, on the user's iPhone** over the tailnet, 2026-10-29
 00:18:46–00:20:04, against a release build of the branch over a scratch
@@ -24568,7 +24574,9 @@ container write neither `.taiyaku/` nor the watch probe's file at the root.
   the loading work's second PR a cover whose `?v=` names its bytes sends
   `private, max-age=31536000, immutable`: `COVER_CACHE_CONTROL`). Content-hashed
   `/assets/*` are cached at the edge, which is fine because they are
-  immutable.
+  immutable. *Since 2026-12-05 a versioned page, tile and book image send
+  `COVER_CACHE_CONTROL` too, and the sidecar and the book document
+  `private, no-cache` ("The reader hot path: O42, O122, O298 and O332 (2026-12-05)").*
 - The NAS trial happens after merge, on the image CI builds and pushes. No
   image is loaded onto the NAS by hand.
 - Hand-written metadata documents may move into appdata (`/config`) instead of
@@ -31982,7 +31990,8 @@ What a solid RAR5 costs taiyaku to read, which "What describing a solid RAR
 costs" above read from the code, measured. Nothing was built. The owner ruled
 on 2026-11-20 that O380 stays open on the trigger it has, a solid RAR in a
 library, that unpacking one once is not built now, and that the figures are
-recorded.
+recorded. *On 2026-12-05 a branch built unpack-once and the owner ruled the
+same day to drop it again, so this ruling stands ("The reader hot path: O42, O122, O298 and O332 (2026-12-05)").*
 
 Two zips of the test library, a 207-page manga volume (Dandadan v01) and a
 27-page comic issue (Invincible 001), were each repacked with `rar` three
@@ -36400,3 +36409,88 @@ run 5's 11 are run 4's. Run 5 ran at the head fix rounds 14 to 16 left.
   bytes that do not decode (a corrupt zstd or LZMA entry, a RAR page off its
   checksum or refused by its decoder), is skipped, and a copy with no page
   that gives one is stored as measured with none.
+
+## The reader hot path: O42, O122, O298 and O332 (2026-12-05)
+
+Track #1 of the reader speed work
+(`docs/superpowers/specs/2026-12-04-reader-hot-path-design.md`, built from
+`docs/superpowers/plans/2026-12-05-reader-hot-path.md`) makes a comic's and a
+book's first open cheaper, on the server and in the browser. It closes O42 and
+O122, narrows O298 and O332, and opens O781; `status.md` has each row. This
+section holds what the rows do not: the owner's rulings, where the build left
+the plan, and the few figures taken.
+
+### The owner's rulings
+
+- **O380: unpack-once is dropped again.** Task 2 built it: a solid RAR5's
+  pages unpacked into `<cache_root>/rar/` on its first read, one unpack at a
+  time per archive. The plan had it close O380 and cited no reversal of the
+  ruling of 2026-11-20 that unpacking once is not built now ("O380: what a
+  solid RAR5 costs to read (2026-11-20)"), which the review of Tasks 1 and 2
+  found. Asked on 2026-12-05, the owner ruled to drop it. The revert took out
+  the cache, the solid check in front of every page and the `rar/` sweep, and
+  kept the `books/` sweep the book cache needs. O380 stays open on the trigger
+  it has, a solid RAR in a library.
+- **Versioned pages, tiles and book images are kept for good.** A page, a
+  tile and a book image whose `?v=` names the bytes sent are now sent
+  `private, max-age=31536000, immutable`, as a library cover has been since
+  O224 ("The cover version: covers the browser keeps (2026-10-29)"). So what a
+  reader has viewed stays in that browser's cache after they sign out or their
+  session or grant is revoked, and on a browser profile two accounts share, as
+  covers already did. The owner accepted that on 2026-12-05. An address is
+  kept so only where it names the bytes sent: a tile asked for at a size the
+  account is not sent (an account that cannot stream gets the 160 px tile at
+  any `w`), and a page whose `w` is clamped, are answered `private,
+  no-cache`.
+
+### Where the build left the plan
+
+- **An Active page that already fits takes no permit before its fetch.** The
+  plan had every `?w=` request take a `GENERATION_LIMIT` permit before it
+  fetched the page. Closed O111 is the ruling that a page which already fits
+  does not wait behind a cold filmstrip, so the build fetches an Active or
+  Prefetch page and reads its header with no permit, and waits for one, at
+  the request's priority, only when the page needs a resize. A library
+  cover, at Background, still takes its permit before it fetches.
+  `routes::tests::a_page_whose_remembered_size_fits_is_sent_as_stored_without_a_permit`
+  holds the fast path with every permit held.
+- **The paged book loads its images as it opens.** The plan made every book
+  image lazy (O332). With them lazy in Chromium, a book opened at block 30
+  and paged back to its start placed the reader again for each figure
+  behind it that loaded, 18 `scrollTo` calls for 15 presses where a turn makes
+  one; read scrolled, the browser's scroll anchoring held the line read. So
+  the paged book asks for every image as it opens, as before, and the scrolled
+  layouts ask lazily. `web/tests/bookFigureLoading.browser.test.tsx` is the
+  witness, and with the paged book made lazy its page-back case fails on
+  those same 18 calls for 15 presses (the Task 9 fix round). Keeping a paged
+  place with lazy images would need a box reserved for each, and so each
+  image's dimensions in `/book`, which carries none.
+- **O298 is narrowed, not closed.** Books and alignments survive a restart
+  under `<cache_root>/books/`, but a pin still moves the book's tag, so the
+  reader is sent the whole book again.
+- **A screen for a chunk that did not load, `ChunkFailed.tsx`**, which the
+  plan did not have. With the readers and the screens under Configuration in
+  chunks of their own, a tab left open across a deploy asks for chunk names
+  the new build lacks, and the server answers 404. The screen says the reader
+  or page "was not loaded; reload the page to try again" in place of the app
+  unmounting. Those words are new and the owner has not seen them.
+
+### Figures
+
+- The read pool's cap, `MAX_READERS`, 6, is the design brief's figure. Nothing
+  measured it, or what the pool saves.
+- The bundle, Vite's own figures from `pnpm build` before and after Task 10
+  (`.superpowers/sdd/2026-12-05-reader-hot-path/task-10-report.md`, from
+  `t10-build-before.log` and `t10-build-after.log`, not committed): the
+  JavaScript a library tab loads, the entry and the modules
+  `dist/index.html` preloads, went from 699.91 kB (gzip 220.82) to 376.79 kB
+  (gzip 124.18). Opening a comic first fetches 109.2 kB more, a book
+  120.8 kB.
+- First opens were timed on a copy of the library on this machine, main
+  against the branch as Task 11 left it, each figure the median of seven
+  interleaved runs
+  (`.superpowers/sdd/2026-12-05-reader-hot-path/task-11-report.md`, Part 3,
+  not committed): a comic opened cold at its address drew its first page in
+  92.0 ms against main's 122.3, and a book drew its text in 993.9 ms against
+  1050.1 cold and in 1022.9 ms against 1045.2 warm. None was timed on the
+  NAS, and the spec's "Measurement & Decision Gate" has not run in full.
