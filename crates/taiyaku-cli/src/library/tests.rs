@@ -3370,6 +3370,10 @@ fn proposals_min_score_refuses_a_value_that_will_not_parse() {
     ])
     .unwrap_err();
     assert!(err.contains("not-a-number"), "{err}");
+    assert!(
+        !db.exists(),
+        "the refusal must come before a database is ever opened"
+    );
 }
 
 #[test]
