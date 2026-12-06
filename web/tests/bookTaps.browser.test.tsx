@@ -3005,6 +3005,19 @@ describe('the book’s readout row at a phone’s width, with Back drawn (O425)'
     })
   }
 
+  /** The row clips anything drawn outside it, so a ring drawn there would be cut. */
+  it('rings a button reached by a real Tab inside its own box, at 390×844', async () => {
+    const row = await rowWithBack(390, 844)
+    const [contents, search] = buttonsOf(row)
+    act(() => contents.focus())
+    await userEvent.keyboard('{Tab}')
+    expect([
+      document.activeElement === search,
+      search.matches(':focus-visible'),
+      getComputedStyle(search).outlineOffset,
+    ]).toEqual([true, true, '-2px'])
+  })
+
   /**
    * Where the row fits, from the first button's start to the readout's end,
    * centred between the row's start and Help, less the row's 4 px gap, or

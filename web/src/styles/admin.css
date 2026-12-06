@@ -1560,8 +1560,11 @@
 }
 
 /* A slow read: what is still drawn is the listing being left, muted so that
-   it is not taken for the listing asked for. */
-.dir-browser:has(> .reading) > :not(.reading) {
+   it is not taken for the listing asked for. `DirPicker.tsx` marks the read
+   slow (`data-slow`) as it draws the line saying so, as a `:has()` of that
+   line would make Chromium restyle the whole document on every insertion
+   (`docs/notes.md`, "Reader streaming, part 1"). */
+.dir-browser[data-slow] > :not(.reading) {
   color: var(--muted);
 }
 

@@ -447,13 +447,16 @@
    marks that focus is drawn on the callout, which is what is seen there
    (`data-over-focus`, set by `Callout.tsx`, and by `LibraryPage.tsx` on a
    link's line); the control's own, outside its edge, would show as a sliver
-   beside the callout. Inside the callout's edge, so that it stays inside the
-   box as the callout does. */
+   beside the callout. The subject lists every kind of control drawn, as a
+   `:has()` before a subject naming nothing makes Chromium restyle the whole
+   document on every insertion (`docs/notes.md`, "Reader streaming, part 1"). */
 section:has(.callout[data-over-focus], .linked[data-over-focus])
-:focus-visible {
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: none;
 }
 
+/* Inside the callout's edge, so that it stays inside the box as the callout
+   does. */
 .callout[data-over-focus] > :not(:empty),
 .add-root > .linked[data-over-focus] {
   outline: 2px solid var(--accent);

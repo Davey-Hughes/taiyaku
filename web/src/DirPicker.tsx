@@ -305,6 +305,11 @@ export function DirPicker({
       role="group"
       aria-label="Browse for a directory"
       aria-busy={reading}
+      // `styles/admin.css` mutes the listing being left by this mark, as a
+      // `:has()` of its reading line would restyle the whole document on every
+      // insertion (`docs/notes.md`, "Reader streaming, part 1"). `slow`, not
+      // `reading`: the listing is muted only once that line says why.
+      data-slow={slow ? '' : undefined}
     >
       {browseFailure !== undefined && <p role="alert">{browseFailure}</p>}
       {listing === undefined ? null : (

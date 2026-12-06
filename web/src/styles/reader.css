@@ -467,7 +467,11 @@
     display: inline-grid;
   }
 
-  .reader-readout:has(> .reader-help) > :first-child {
+  /* The row says it holds Help (`data-help`, set where it draws one) rather
+   * than this rule asking with `:has()`: a `:has()` before a subject that
+   * names nothing makes Chromium restyle the whole document on every
+   * insertion (`docs/notes.md`, "Reader streaming, part 1"). */
+  .reader-readout[data-help] > :first-child {
     margin-inline-start: auto;
   }
 }
@@ -864,36 +868,36 @@ button.reader-secret:hover {
  * where `justify-content: center` would put that out of reach to the left.
  * No scrollbar, as the strip has none (O138): one would take the height the
  * buttons need. Focus is ringed inside each button, as the row clips
- * anything drawn outside it. */
-.reader-readout:has(> .reader-button) {
+ * anything drawn outside it. The book's row carries `data-buttons` for these
+ * rules to read, for the reason `data-help` is carried (above). */
+.reader-readout[data-buttons] {
   justify-content: flex-start;
   overflow-x: auto;
   scrollbar-width: none;
 }
 
-.reader-readout:has(> .reader-button) > :first-child {
+.reader-readout[data-buttons] > :first-child {
   margin-inline-start: auto;
 }
 
 /* The last item but Help closes the centring, unless Help is drawn after
  * it, whose own margin then puts it at the row's end. */
-.reader-readout:has(> .reader-button)
-> :nth-last-child(1 of :not(.reader-help)) {
+.reader-readout[data-buttons] > :nth-last-child(1 of :not(.reader-help)) {
   margin-inline-end: auto;
 }
 
 @media (any-pointer: fine) {
-  .reader-readout:has(> .reader-button)
+  .reader-readout[data-buttons]
     > :nth-last-child(1 of :not(.reader-help)):has(+ .reader-help) {
     margin-inline-end: 0;
   }
 }
 
-.reader-readout:has(> .reader-button)::-webkit-scrollbar {
+.reader-readout[data-buttons]::-webkit-scrollbar {
   display: none;
 }
 
-.reader-readout:has(> .reader-button) :focus-visible {
+.reader-readout[data-buttons] :focus-visible {
   outline-offset: -2px;
 }
 

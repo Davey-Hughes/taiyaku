@@ -280,6 +280,32 @@ describe('Chrome', () => {
       rerender(<Chrome {...baseProps} onHelp={onHelp} helpOpen={true} />)
       expect(helpIn(host)[0].getAttribute('aria-expanded')).toBe('true')
     })
+
+    /**
+     * `styles/reader.css` lays the row out by these marks rather than by
+     * what the row holds: `data-help` exactly where Help is drawn, and
+     * `data-buttons` on the book's row alone, never on this one.
+     */
+    const marks = (host: HTMLElement) => {
+      const row = host.querySelector('.reader-readout') as HTMLElement
+      return [
+        row.getAttribute('data-help'),
+        row.querySelector('.reader-help') !== null,
+        row.getAttribute('data-buttons'),
+      ]
+    }
+
+    it('marks the row as holding Help where onHelp draws it, and not as holding buttons', () => {
+      const host = mount(
+        <Chrome {...baseProps} onHelp={vi.fn()} helpOpen={false} />,
+      )
+      expect(marks(host)).toEqual(['', true, null])
+    })
+
+    it('marks the row as holding neither Help nor buttons without onHelp', () => {
+      const host = mount(<Chrome {...baseProps} />)
+      expect(marks(host)).toEqual([null, false, null])
+    })
   })
 
   it('shows no hover preview before any tile is focused, even while correcting', () => {

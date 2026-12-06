@@ -57,6 +57,7 @@ import {
   undo,
   type History,
 } from './history'
+import { whenViewSettled } from './firstView'
 import { Gap } from './Gap'
 import { gestureOfPress, type Press } from './gestures'
 import { GroupView } from './GroupView'
@@ -1499,6 +1500,11 @@ function App({
     1 / view.w,
   )
 
+  // Whether the view the reader opened on has drawn, set once per mount by
+  // the effect beside `toldDrawn`'s. Declared here rather than beside it
+  // because the prefetch effect below lists it in its dependencies.
+  const [viewSettled, setViewSettled] = useState(false)
+
   // Warms the browser's own cache for the slots `modules/prefetch.ts`'s
   // `window` names either side of wherever the reader is looking, so an
   // arrow key that lands there finds `PageView`'s own decode (`decodeTo`,
@@ -1526,7 +1532,11 @@ function App({
   // biome-ignore lint/correctness/useExhaustiveDependencies: the three `session?.state.*` deps are triggers, not closure reads — this effect reads `sessionRef.current` and exists to re-run the prefetch window when the position moves. Removing them, which is what this rule suggests, would prefetch once and never again.
   useEffect(() => {
     const current = sessionRef.current
-    if (!current) return
+    // Nothing is warmed until the view the reader opened on has drawn
+    // (`viewSettled`), so that view's pages go out alone rather than sharing
+    // the link with the window's: they are what the reader is waiting for, and
+    // the window is only a guess at what comes next.
+    if (!current || !viewSettled) return
     const shownNow = display(current.state, current.resolver)
     // Which pages are worth warming — groups rather than slots, and empty in
     // scroll mode, while disabled and in a gap — is `prefetchTargets`. What is
@@ -1588,6 +1598,7 @@ function App({
     prefetchPrefs.ahead,
     prefetchPrefs.behind,
     prefetchQueue,
+    viewSettled,
   ])
 
   // Whether the page area is on screen to subscribe to — see the wheel
@@ -1762,6 +1773,22 @@ function App({
     area.addEventListener('load', tell, true)
     return () => area.removeEventListener('load', tell, true)
   }, [hasSession, onDrawn])
+
+  // Lets fetch-ahead go (the prefetch effect above) once the view the reader
+  // opened on has drawn: every image in the page area loaded or failed, so a
+  // facing page is waited for too, and a broken page does not hold it back
+  // for good. Scroll mode lets it go at once: it warms nothing there
+  // (`prefetchTargets`), and its lazy pages may never all load. Once per
+  // mount, as `toldDrawn` is.
+  useEffect(() => {
+    const area = pageAreaRef.current
+    if (!hasSession || area === null || viewSettled) return
+    if (mode === 'scroll') {
+      setViewSettled(true)
+      return
+    }
+    return whenViewSettled(area, () => setViewSettled(true))
+  }, [hasSession, mode, viewSettled])
 
   // O176: the load failed, so there is no reader to draw — `ReaderFailed`
   // says so and offers the way out. Here and not higher, for the reason every
