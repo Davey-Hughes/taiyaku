@@ -10,6 +10,7 @@
 
 pub mod atomic;
 mod book;
+mod chapter_name;
 mod format;
 mod index_cache;
 mod naming;
@@ -22,6 +23,7 @@ mod rar;
 pub use book::{
     Block, BlockId, BlockKind, Book, Figure, ImageLink, LinkTarget, Mark, MarkKind, read_book,
 };
+pub use chapter_name::{ChapterName, read_chapter_name, same_chapter_number};
 pub use format::{Format, sniff};
 pub use naming::{
     chapter_number, natural_cmp, part_number, volume_number, volume_number_marked,

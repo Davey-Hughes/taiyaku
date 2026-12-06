@@ -589,7 +589,7 @@ pub(super) fn preflight(
 
 /// A split's `scores.tsv` and `lookup.tsv`, with the scores' stamp and
 /// text. A row of the other split is refused, as each split is judged alone.
-fn tables(
+pub(super) fn tables(
     ev: &Path,
     split: Split,
 ) -> Result<(String, String, Vec<PairRow>, Vec<LookupLine>), String> {

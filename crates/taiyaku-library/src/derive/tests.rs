@@ -3730,6 +3730,48 @@ fn only_a_directory_resolving_a_chapter_and_no_volume_is_asked_about() {
 }
 
 #[test]
+fn loose_chapters_are_the_chapter_only_entries_no_claim_holds() {
+    // O77's five directories, and a chapter directory inside a volume
+    // directory: `c001` resolves a chapter and no volume, and `S - v01` claims
+    // it. The answer is the two chapter-only entries no claim holds, each with
+    // its series and no digest, since no derive hashes a chapter.
+    let tree = crate::tests::tempdir("derive-loose-chapters");
+    write_pages(
+        &tree.path().join("Kaguya-sama").join("Kaguya-sama - c001"),
+        1,
+    );
+    write_pages(&tree.path().join("Dandadan").join("Dandadan - c012"), 2);
+    write_pages(
+        &tree.path().join("Chaptered").join("Chaptered - v03 - c9"),
+        3,
+    );
+    write_pages(&tree.path().join("Series").join("Series - v01"), 4);
+    write_pages(&tree.path().join("ONE PIECE").join("001"), 5);
+    write_pages(&tree.path().join("S").join("S - v01").join("c001"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, tree.path()).expect("add");
+    scan::scan_root(&conn, &root).expect("scan");
+    derive::derive(&conn).expect("derive");
+
+    let loose = derive::loose_chapters(&conn).expect("lists the loose chapters");
+
+    let chapter = |rel_path: &str, series: &str| derive::Loose {
+        root_id: root.id,
+        rel_path: rel_path.to_string(),
+        series: series.to_string(),
+        sha256: None,
+    };
+    assert_eq!(
+        loose,
+        [
+            chapter("Dandadan/Dandadan - c012", "Dandadan"),
+            chapter("Kaguya-sama/Kaguya-sama - c001", "Kaguya-sama"),
+        ],
+    );
+}
+
+#[test]
 fn a_chapter_two_levels_below_a_volume_is_still_inside_it() {
     // Every ancestor is tested, not just the immediate parent. A volume whose
     // chapters sit in a `Chapters/` subdirectory puts one directory the rules
@@ -12858,7 +12900,9 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     let a2 = digest_at(&conn, r.id, C002);
     write_archive(&tree.path().join(C002), 4);
     conn.execute_batch(&format!(
-        "ALTER TABLE edition DROP COLUMN automatic;
+        "DROP TABLE chapter_lookup;
+         DROP TABLE chapter_match;
+         ALTER TABLE edition DROP COLUMN automatic;
          ALTER TABLE edition DROP COLUMN copy_of;
          DROP TABLE derive_owed;
          DROP TABLE spare;

@@ -184,6 +184,8 @@ it mutates only changed code and takes minutes.
 | 2026-11-27 | the RAR integrity PR (O383, O351), `--since origin/main` on the branch rebased onto #309, started 15:54 UTC (65 mutants, 48 s), with `RUST_TEST_THREADS=8` | **55 caught, 8 unviable, 2 missed, 0 timeouts; the unmutated baseline passed, and no survivor outside the baseline: exit 0.** The two missed are the equivalents below, `headers.rs:518:30` and `:571:62`. The eight unviable replace a whole body with a `Default` that does not compile there, in `list`, `iterate`, `decoder`, `Walk::listed`, `rar5_file`, `rar4_block`, `rar4_fields` and `rar4_file`. Each but `iterate` and `decoder` has other mutants caught, and those two were put wrong by hand: `iterate` through `from_read`, libarchive's own decoder, fails `a_rar4_name_in_a_legacy_code_page_reads_under_its_cp437_name` and `a_rar4_name_whose_backslash_may_be_half_a_character_refuses_the_archive`, and `decoder` giving a RAR5's names to `names::rar4` fails `a_walk_of_a_rar4_alone_decodes_names_as_code_page_437` |
 | 2026-12-02 | content copies (PR 4a), `--since main` over the whole branch before its survivors were triaged, started 18:09 UTC and ended 2026-12-03 08:24 UTC (978 mutants, 14 h 16 m) | **837 caught, 92 unviable, 39 missed, 10 timeouts; the unmutated baseline passed.** The 39 missed were triaged by hand in four batches: 36 are killed by tests the branch added and 3 are equivalent, accepted below: `write_work`'s guard, `shown_now`'s `>` and `marked_at`'s `<`. The first workspace-wide sweep's two UNTRIAGED `marked_number` entries, `naming.rs:230:40` and `:230:56`, are dropped: the branch moved that code into `number_at`, where this run caught the first at `233:36` and `a_number_ends_before_a_point_no_digit_follows` kills the second at `233:52`. Fourteen of the 36 were already killed by `taiyaku-serve`'s tests (O87); the new tests hold them in `taiyaku-library`. The 10 timeouts each stop a loop's index advancing, nine in `naming.rs`'s scans and one in `next_key`. Of the 92 unviable, 65 replace a body with a `Default` the type does not derive; 8 are `guarded_routes`' `MethodRouter`, a name `routes.rs` does not import (O88's first cause; the function keeps one viable mutant, caught); 4 make a let chain's `&&` a `||`, which Rust refuses; and the other 15 are replacements the types refuse: 6 a constructor `Outcome` lacks, 5 a value that is no iterator, 2 a `String` where `Copy` is needed, and 2 a deleted match arm, `retire`'s leaving a type unsized (E0277) and `write_alignments`' leaving one unknown (E0282). Fourteen functions had no viable mutant, so the sweep proved nothing about them: `Placed::of`, `page_order`, `move_edition`, `Resolved::empty`, `Engine::resolve`, `Reach::read`, `facts_of`, `by_name`, `curation::deriving`, `Listing::under`, and the `busy` and `failed` refusals of `NoAnswer` and of `AdminAnswer`. Put wrong by hand on 2026-12-04, eight of them fail tests: `Placed::of` reading no range, `page_order` and `by_name` reversed, `Resolved::empty` starting with a title, `Reach::read` inverting the switch, `Listing::under` naming no copies, and each `busy` answering `Failed`. The two `failed` refusals, each answering busy instead, failed no test; `a_pick_whose_derive_fails_is_a_500_and_picks_nothing` and `switching_copies_whose_derive_fails_is_a_500_and_writes_nothing` now kill them. Put wrong by hand the same day, `move_edition` refusing every move between two works, `facts_of` counting every copy measured and `deriving` answering a held job lock as a store fault fail tests; `Engine::resolve` setting a range where `set_number` refused the volume failed none, and `a_later_refused_volume_leaves_the_earlier_range` kills it. |
 | 2026-12-03 | content copies' final fix waves, `--since` the commit the row above swept, started 08:26 UTC (43 mutants, 41 m) | **28 caught, 13 unviable, 2 missed, 0 timeouts; the unmutated baseline passed.** The 2 missed are `apply_library_removal`'s `!` (`scan.rs:2262:38`), under which a removal that takes a directory derives only after its commit and one that only unlinks derives inside it, and its `derives_here` guard made `true` (`:2285:25`), the second half of that. `a_library_removal_that_only_unlinks_reports_the_edition_its_derive_retires` kills both and `a_library_removal_whose_derive_fails_in_its_transaction_takes_nothing` the first; `taiyaku-serve`'s `a_removal_that_only_unlinks_answers_what_its_dry_run_said` already killed both (O87). Of the 13 unviable, 8 replace a body with a `Default` the type does not derive, 3 guess a constructor `Outcome` lacks, and 2 make a let chain's `&&` a `||`. Six functions had no viable mutant: `derive_in`, `curation::deriving` and `deriving_holding`, `relocate::MoveError`'s `busy` and `failed` refusals, and `unlink_refused`. Put wrong by hand on 2026-12-04, the last three fail tests: the move tests hold both refusals and the unlink refusal tests hold `unlink_refused`. Put wrong by hand the same day, `derive_in` dropping the editions whose shown copy changed, `deriving` answering a held job lock as a store fault and `deriving_holding` kicking no fingerprint pass fail tests. |
+| 2026-12-05 | content matching PR 5b, chapters in the match pass, `--since` the branch's base, started 15:36 UTC (266 mutants) and stopped by a 2 h tool limit after 222; the other 44 by `--file crates/taiyaku-serve/src/match_pass/chapters.rs` (38 mutants, 49 m) and the 6 of `volume_match.rs` put wrong by hand | **Over the 266: 212 caught, 30 unviable, 24 missed, 0 timeouts; both runs' unmutated baselines passed.** The `--since` run tested 222 (171 caught, 28 unviable, 23 missed), the file sweep 38 (35 caught, 2 unviable, 1 missed), and the 6 by hand (`leaders`' `!` deleted, `votes` as five constant maps) each fail 7 to 22 `taiyaku-serve` tests. 29 of the unviable replace a body with a `Default` the type does not derive and one puts `\|\|` in a let chain (`chapter_name.rs:184:9`); `NewChapterPair::turned`, the one function with no viable mutant, was put wrong by hand five ways, and each fails `a_same_number_pair_is_kept_smaller_digest_first`. Of the 24 missed, 21 are in `taiyaku-read`'s `chapter_name.rs`, and cargo-mutants runs only the mutated package's tests (O87); seven `taiyaku-read` tests kill them now, and `--file crates/taiyaku-read/src/chapter_name.rs` then found 98 caught, 5 unviable and no survivor outside the baseline. `match_pass/chapters.rs:40:34`, `read`'s `&&` as `\|\|`, was a real gap: with it a volume pair under `IN_VOLUME_BAR` anchored its chapter, so a volume arriving would not look the chapter up again; `a_chapter_paired_with_its_volume_under_the_bar_is_re_checked_by_a_new_volume` kills it. The other two are equivalent and accepted below: `chapter_matches.rs:273:69` and `match_pass.rs:947:10`. |
+| 2026-12-05 | content matching PR 5b, chapters in the match pass, the whole sweep again: `--since` the branch's base, run before its restack onto main (266 mutants, 2 h) | **235 caught, 29 unviable, 2 missed; the unmutated baseline passed, and no survivor outside the baseline.** The 2 missed are the equivalents accepted below, `chapter_matches.rs:273:69` and `match_pass.rs:947:10`. |
 
 <!-- entries -->
 
@@ -683,6 +685,14 @@ it mutates only changed code and takes minutes.
   where no bit is on both sides, so `^` gives 0x8001 as `|` does. It stops
   being equivalent only if a flag sharing a bit with the other joins them.
 
+### `crates/taiyaku-library/src/chapter_matches.rs`
+
+- `crates/taiyaku-library/src/chapter_matches.rs:273:69: replace > with >= in store`
+  Equivalent. It differs only for a same-number pair whose two digests are
+  equal, which the table's `chapter < other` check refuses turned or not; and
+  the pass never scores one, `Chapters::of_its_number` leaving a chapter out
+  of its own candidates.
+
 ### `crates/taiyaku-library/src/credential.rs`
 
 - `crates/taiyaku-library/src/credential.rs:102:5: replace hasher -> argon2::Argon2<'static> with Default::default()`
@@ -810,7 +820,7 @@ it mutates only changed code and takes minutes.
 
 ### `crates/taiyaku-library/src/lib.rs`
 
-- `crates/taiyaku-library/src/lib.rs:219:5: replace is_busy -> bool with true`
+- `crates/taiyaku-library/src/lib.rs:332:5: replace is_busy -> bool with true`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 
@@ -819,7 +829,7 @@ it mutates only changed code and takes minutes.
   and prints the total on every run for exactly that reason. Triaging one means
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-library/src/lib.rs:255:56: replace < with <= in set_wal_within`
+- `crates/taiyaku-library/src/lib.rs:405:56: replace < with <= in set_wal_within`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 
@@ -852,7 +862,7 @@ it mutates only changed code and takes minutes.
 
 ### `crates/taiyaku-library/src/matches.rs`
 
-- `crates/taiyaku-library/src/matches.rs:267:34: replace > with >= in store`
+- `crates/taiyaku-library/src/matches.rs:366:34: replace > with >= in store_marking`
   Equivalent. It differs only for a pair whose two digests are equal, which is
   never scored: the lookup leaves the query out of its own candidates, and
   copies of a file share one digest and one unit.
@@ -1109,7 +1119,7 @@ it mutates only changed code and takes minutes.
 
 ### `crates/taiyaku-library/src/schema.rs`
 
-- `crates/taiyaku-library/src/schema.rs:251:20: replace > with < in apply_pending`
+- `crates/taiyaku-library/src/schema.rs:290:20: replace > with < in apply_pending`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 
@@ -1374,7 +1384,7 @@ it mutates only changed code and takes minutes.
 
 ### `crates/taiyaku-serve/src/lib.rs`
 
-- `crates/taiyaku-serve/src/lib.rs:545:8: delete ! in serve`
+- `crates/taiyaku-serve/src/lib.rs:664:8: delete ! in serve`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 
@@ -1383,7 +1393,7 @@ it mutates only changed code and takes minutes.
   and prints the total on every run for exactly that reason. Triaging one means
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-serve/src/lib.rs:546:88: delete ! in serve`
+- `crates/taiyaku-serve/src/lib.rs:665:88: delete ! in serve`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 
@@ -1392,7 +1402,7 @@ it mutates only changed code and takes minutes.
   and prints the total on every run for exactly that reason. Triaging one means
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-serve/src/lib.rs:546:9: replace && with || in serve`
+- `crates/taiyaku-serve/src/lib.rs:665:9: replace && with || in serve`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 
@@ -1401,7 +1411,7 @@ it mutates only changed code and takes minutes.
   and prints the total on every run for exactly that reason. Triaging one means
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-serve/src/lib.rs:562:13: delete match arm Ok(true) in serve`
+- `crates/taiyaku-serve/src/lib.rs:681:13: delete match arm Ok(true) in serve`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 
@@ -1413,13 +1423,12 @@ it mutates only changed code and takes minutes.
 
 ### `crates/taiyaku-serve/src/match_pass.rs`
 
-- `crates/taiyaku-serve/src/match_pass.rs:504:30: replace < with <= in Looking<'_>::pair`
-  Equivalent. It differs only where the query and its leader share a digest,
-  and a leader is never the query: `volume_match::leaders` votes among the
-  other files, and the listing holds each digest once.
-- `crates/taiyaku-serve/src/match_pass.rs:751:5: replace say with ()`
+- `crates/taiyaku-serve/src/match_pass.rs:1159:5: replace say with ()`
   A line on stderr. `say` writes the pass's diagnostics there, and no test
   reads stderr in-process.
+- `crates/taiyaku-serve/src/match_pass.rs:947:10: replace < with <= in named`
+  Equivalent. It differs only where `x` and `y` are equal, and either order
+  of two equal digests is the same pair.
 
 ### `crates/taiyaku-serve/src/registry.rs`
 
@@ -1494,7 +1503,7 @@ it mutates only changed code and takes minutes.
 
 ### `crates/taiyaku-serve/src/volume_match.rs`
 
-- `crates/taiyaku-serve/src/volume_match.rs:97:43: replace < with <= in score`
+- `crates/taiyaku-serve/src/volume_match.rs:105:43: replace < with <= in score`
   Equivalent. It differs only for two sides of equal length and equal key, one
   file scored against itself, which the server never asks: a leader is never
   its query, and a key is a digest, so equal keys hold equal slots.

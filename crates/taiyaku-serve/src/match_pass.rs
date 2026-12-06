@@ -16,6 +16,9 @@
 //! The fingerprint pass starts it as it goes idle uncancelled. Where a listing
 //! stored a pair at the bar, the pass derives once its lookups end, as a scan
 //! derives: a pair joins only at a derive (spec §2, "After").
+//!
+//! Loose chapters are listed beside the volumes and looked up after them
+//! ([`chapters`]); their pairs are stored apart, and no derive reads them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
@@ -25,9 +28,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use taiyaku_core::Slot;
-use taiyaku_library::matches::{self, BAR, FLOOR, NewPair, Participant, Under};
+use taiyaku_library::matches::{self, BAR, FLOOR, NewPair, Under};
 use taiyaku_library::progress::Step;
-use taiyaku_library::{derive, fingerprints, lease};
+use taiyaku_library::{chapter_matches, derive, fingerprints, lease};
 
 use crate::ServeState;
 use crate::fingerprint::{self, PagePrint};
@@ -338,9 +341,10 @@ pub(crate) fn after_a_route_derive(state: &Arc<ServeState>) {
     }
 }
 
-/// The coordinator: list what is due, look it up, derive where a pair reached
-/// the bar, list again at a kick or after its own derive, and end the job once
-/// a listing that neither has outdated is done.
+/// The coordinator: list what is due, look the volumes up, derive where a
+/// pair reached the bar, look the chapters up, list again at a kick or after
+/// its own derive, and end the job once a listing that neither has outdated
+/// is done.
 fn coordinate(state: &Arc<ServeState>) {
     let pass = &state.matches;
     let mut ending = Ending {
@@ -368,16 +372,23 @@ fn coordinate(state: &Arc<ServeState>) {
                     listing: &listing,
                     counts: &counts,
                     next: AtomicUsize::new(0),
+                    next_chapter: AtomicUsize::new(0),
                     at_bar: AtomicUsize::new(0),
                     kept: Mutex::default(),
                     unmarked: Mutex::default(),
                 };
                 looking.all();
                 looking.close();
+                // Before the chapters, which no derive reads, so a volume
+                // pair at the bar joins without waiting on every chapter's
+                // lookup. A change the derive makes to a chapter's volume
+                // files reaches the next listing's due rule, as a volume
+                // arriving does.
                 let at_bar = looking.at_bar.load(Ordering::SeqCst);
                 if at_bar > 0 {
                     derived = derive_aside(state, &job, at_bar);
                 }
+                looking.chapters();
             }
         }
         match ending.what_next(derived) {
@@ -410,16 +421,22 @@ struct Listing {
     /// Each pair stored, the smaller digest first, and each this pass has
     /// scored since, so that no pair is scored twice.
     scored: Mutex<HashSet<(String, String)>>,
+    /// The loose chapters taking part, looked up once the entries due are.
+    chapters: chapters::Chapters,
 }
 
-/// Every file taking part, where any is due a lookup; `None` where none is,
-/// the store awaits its first derive since the upgrade to copies
-/// ([`matches::awaiting_a_derive`]), the store refuses a read, or the marks
-/// of the files taking no part could not be forgotten ([`forgotten`]). Each
-/// file's prints are read into slots and let go, so a pass holds slots, not
-/// blobs.
+/// Every file taking part, volume or loose chapter, where any is due a lookup;
+/// `None` where none is, the store awaits its first derive since the upgrade
+/// to copies ([`matches::awaiting_a_derive`]), the store refuses a read of
+/// the volumes, or the marks of the files taking no part could not be
+/// forgotten ([`forgotten`]). Each file's prints are read into slots and let
+/// go, so a pass holds slots, not blobs.
 fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listing> {
     let read = state.library.working().and_then(|conn| {
+        // One snapshot, so a chapter's volumes seen are of the volumes listed
+        // beside it, and no digest is listed as both.
+        let _snapshot = taiyaku_library::one_snapshot(&conn)
+            .map_err(|e| format!("listing the files matched by content: {e}"))?;
         let owed = matches::awaiting_a_derive(&conn)?;
         locked(&state.matches.state).owed = owed;
         if owed {
@@ -429,9 +446,17 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
             matches::participants(&conn, fingerprint::VERSION)?,
             matches::looked_up(&conn)?,
             matches::scored(&conn)?,
+            // No volume's lookup reads a chapter, so a chapter read the store
+            // refuses is said and lists no chapter, and the volumes are still
+            // looked up. Nor is any chapter's mark forgotten.
+            chapters::read(&conn).unwrap_or_else(|why| {
+                say(&why);
+                chapters::Read::default()
+            }),
         )))
     });
-    let (taking_part, mut looked_up, scored) = read.map_err(|why| say(&why)).ok().flatten()?;
+    let (taking_part, mut looked_up, scored, chapters) =
+        read.map_err(|why| say(&why)).ok().flatten()?;
     let mut listing = Listing {
         entries: Vec::with_capacity(taking_part.len()),
         tables: Vec::with_capacity(taking_part.len()),
@@ -440,10 +465,11 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
         partners: Vec::new(),
         due: Vec::new(),
         scored: Mutex::new(scored),
+        chapters: chapters::Chapters::default(),
     };
     let mut sets = Vec::with_capacity(taking_part.len());
     for participant in taking_part {
-        let Some(prints) = prints_of(&participant) else {
+        let Some(prints) = prints_of(&participant.sha256, &participant.prints) else {
             continue;
         };
         let Slots { hashes, table } = volume_match::slots(&prints, participant.reading);
@@ -461,6 +487,7 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
             volume_end: participant.volume_end,
         });
     }
+    listing.chapters = chapters::listed(chapters, &listing.entries);
     listing.copies = copies_of(&sets);
     listing.partners = partners_of(&listing.entries, &locked(&listing.scored));
     for at in 0..listing.entries.len() {
@@ -473,10 +500,13 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
         }
     }
     let absent: Vec<String> = looked_up.into_keys().collect();
-    if !absent.is_empty() && !forgotten(state, poll, job, &absent) {
+    let chapters_absent = std::mem::take(&mut listing.chapters.absent);
+    if !(absent.is_empty() && chapters_absent.is_empty())
+        && !forgotten(state, poll, job, &absent, &chapters_absent)
+    {
         return None;
     }
-    (!listing.due.is_empty()).then_some(listing)
+    (!listing.due.is_empty() || !listing.chapters.due.is_empty()).then_some(listing)
 }
 
 impl Listing {
@@ -528,30 +558,45 @@ fn partners_of(entries: &[Entry], stored: &HashSet<(String, String)>) -> Vec<Vec
     partners
 }
 
-/// Whether the marks of `absent`, the files looked up that the listing
-/// lacks, are forgotten. This listing's lookups offer none of them to any
-/// file, so one that kept its mark would come back never due and never
-/// offered to the files looked up meanwhile: the listing is not looked up
-/// unless they are forgotten first. The write waits for the job lock as a
-/// lookup's does; `false` where `job` is cancelled while it waits, or the
-/// store refuses, said.
-fn forgotten(state: &ServeState, poll: Duration, job: Option<&Job>, absent: &[String]) -> bool {
+/// Whether the marks of `absent` and `chapters`, the volume files and the
+/// loose chapters looked up that the listing lacks, are forgotten. This
+/// listing's lookups offer none of them to any file, so one that kept its
+/// mark would come back never due and never offered to the files looked up
+/// meanwhile: the listing is not looked up unless they are forgotten first.
+/// The write waits for the job lock as a lookup's does; `false` where `job`
+/// is cancelled while it waits, or the store refuses, said.
+fn forgotten(
+    state: &ServeState,
+    poll: Duration,
+    job: Option<&Job>,
+    absent: &[String],
+    chapters: &[String],
+) -> bool {
     while state.library_job.is_held() {
         if job.is_some_and(Job::cancelling) {
             return false;
         }
         std::thread::sleep(poll);
     }
-    let forgot = (state.library.working()).and_then(|conn| matches::forget(&conn, absent));
+    let forgot = (state.library.working()).and_then(|conn| {
+        if !absent.is_empty() {
+            matches::forget(&conn, absent)?;
+        }
+        if chapters.is_empty() {
+            Ok(())
+        } else {
+            chapter_matches::forget(&conn, chapters)
+        }
+    });
     forgot.map_err(|why| say(&why)).is_ok()
 }
 
-/// `participant`'s pages, or `None`, said, where its blob does not decode
-/// or holds a page with no print: a whole read hashes every page, so either
-/// is a store this build cannot read, and the file takes no part.
-fn prints_of(participant: &Participant) -> Option<Vec<PagePrint>> {
-    let digest = &participant.sha256;
-    let pages = fingerprint::decode(&participant.prints)
+/// The pages of `digest`, whose blob is `prints`, or `None`, said, where the
+/// blob does not decode or holds a page with no print: a whole read hashes
+/// every page, so either is a store this build cannot read, and the file takes
+/// no part.
+fn prints_of(digest: &str, prints: &[u8]) -> Option<Vec<PagePrint>> {
+    let pages = fingerprint::decode(prints)
         .map_err(|why| {
             say(&format!(
                 "{digest}'s prints do not decode, so it takes no part: {why}"
@@ -600,6 +645,8 @@ struct Looking<'a> {
     counts: &'a Mutex<Counts>,
     /// The next of `listing.due` a worker takes.
     next: AtomicUsize,
+    /// The next of the listing's chapters due a worker takes.
+    next_chapter: AtomicUsize,
     /// The pairs from [`BAR`] up that this listing's lookups and its closing
     /// stored.
     at_bar: AtomicUsize,
@@ -611,20 +658,36 @@ struct Looking<'a> {
 }
 
 impl Looking<'_> {
-    /// Look up every file due on the settings' workers, in order; return once
-    /// every worker has stopped.
+    /// Look up every volume file due on the settings' workers, in order;
+    /// return once every worker has stopped. The job's count takes in the
+    /// chapters due too, which [`Self::chapters`] looks up after.
     fn all(&self) {
         {
             let mut counts = locked(self.counts);
-            counts.of += self.listing.due.len() as u64;
+            counts.of += (self.listing.due.len() + self.listing.chapters.due.len()) as u64;
             self.job.set_count(Step::Matching, counts.done, counts.of);
         }
-        let workers = self.settings.workers.max(1).min(self.listing.due.len());
+        self.on_workers("match", &self.listing.due, &self.next, |query| {
+            self.one(query);
+        });
+    }
+
+    /// Hand each of `due` to `one` on the settings' workers, threads named
+    /// from `name`, in order, `next` naming the next a worker takes; return
+    /// once every worker has stopped.
+    fn on_workers(
+        &self,
+        name: &str,
+        due: &[usize],
+        next: &AtomicUsize,
+        one: impl Fn(usize) + Sync,
+    ) {
+        let workers = self.settings.workers.max(1).min(due.len());
         std::thread::scope(|scope| {
             for n in 0..workers {
                 let spawned = std::thread::Builder::new()
-                    .name(format!("match-{n}"))
-                    .spawn_scoped(scope, || self.work());
+                    .name(format!("{name}-{n}"))
+                    .spawn_scoped(scope, || self.work(due, next, &one));
                 if let Err(e) = spawned {
                     say(&format!("could not start a worker: {e}"));
                     break;
@@ -633,9 +696,9 @@ impl Looking<'_> {
         });
     }
 
-    /// One worker: take the next file due until none is left or the job
+    /// One worker: take the next of `due` until none is left or the job
     /// cancels.
-    fn work(&self) {
+    fn work(&self, due: &[usize], next: &AtomicUsize, one: &impl Fn(usize)) {
         // Its own, as each thread's priority is: inherited from the
         // coordinator here, but not from whatever thread spawns it next.
         let _ = priority::lower();
@@ -644,11 +707,11 @@ impl Looking<'_> {
             if self.job.cancelling() {
                 return;
             }
-            let at = self.next.fetch_add(1, Ordering::SeqCst);
-            let Some(&query) = self.listing.due.get(at) else {
+            let at = next.fetch_add(1, Ordering::SeqCst);
+            let Some(&file) = due.get(at) else {
                 return;
             };
-            self.one(query);
+            one(file);
             // Counted under the lock, so no count lands after a later one.
             let mut counts = locked(self.counts);
             counts.done += 1;
@@ -810,11 +873,7 @@ impl Looking<'_> {
     fn pair(&self, query: usize, leader: usize) -> Option<NewPair> {
         let listing = self.listing;
         let (q, l) = (&listing.entries[query], &listing.entries[leader]);
-        let named = if q.key < l.key {
-            (q.key.clone(), l.key.clone())
-        } else {
-            (l.key.clone(), q.key.clone())
-        };
+        let named = named(q.key.clone(), l.key.clone());
         if !locked(&listing.scored).insert(named.clone()) {
             return None;
         }
@@ -881,6 +940,11 @@ fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, at_bar: usize) -> bool 
     // thread has said.
     let _ = ended.recv();
     true
+}
+
+/// A pair of `x` and `y` as the pass names it, the smaller digest first.
+fn named(x: String, y: String) -> (String, String) {
+    if x < y { (x, y) } else { (y, x) }
 }
 
 /// How many of `found` reach [`BAR`].
@@ -1099,5 +1163,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+mod chapters;
+
+#[cfg(test)]
+mod chapter_tests;
 #[cfg(test)]
 mod tests;

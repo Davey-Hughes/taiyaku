@@ -1,11 +1,11 @@
 //! O340's volume scorer, as the server runs it: a file's prints become slots,
-//! and a pair of files' slots become V, the runs it was read from and the
-//! solver's floor. The lookup picks which pairs to score, and the runs are cut
-//! to whole pages before they are stored.
+//! and a pair of files' slots become V and C, the runs they were read from and
+//! the solver's floor. The lookup picks which pairs to score, and the runs are
+//! cut to whole pages before they are stored.
 //!
 //! A copy of the CLI's `match_experiment` scorer (`features.rs` and
 //! `main.rs`'s `slot_hashes`), because editing that one would change the code
-//! the bar was frozen with. The bar holds for this copy only while the two
+//! the bars were frozen with. The bars hold for this copy only while the two
 //! agree, which the CLI's `the_server_scorer_agrees_with_the_frozen_one` holds.
 //! The lookup is `lookup.rs`'s `votes`, kept to files sharing a library.
 
@@ -17,8 +17,10 @@ use taiyaku_core::{
 
 use crate::fingerprint::PagePrint;
 
-/// The shortest paired run that counts towards V. Two unrelated files still
-/// pair a few pages by chance, and chance seldom keeps going for four.
+/// The shortest paired run that counts towards V and C. Two unrelated files
+/// still pair a few pages by chance, and chance seldom keeps going for four.
+/// Both lookups score with it, so a change to it must raise both
+/// [`SCORER_VERSION`] and `chapter_match::CHAPTER_SCORER_VERSION`.
 pub const LONG_RUN: u32 = 4;
 
 /// Recorded with each file looked up, so a scorer that no longer gives the
@@ -81,9 +83,13 @@ pub fn slots(prints: &[PagePrint], direction: Direction) -> Slots {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scored {
     pub v: f64,
+    pub c: f64,
     pub long_paired: u32,
     pub a_slots: u32,
     pub b_slots: u32,
+    /// The stretch of B the long runs cover, from the first one's start to the
+    /// last one's end inclusive; 0 with no long run.
+    pub span_b: u32,
     pub runs: Vec<Run>,
     /// The floor the solver paired at, where it accepted the pair at all.
     pub floor: Option<f32>,
@@ -92,7 +98,9 @@ pub struct Scored {
 }
 
 /// Score a pair, the shorter side first so a pair scores the same whichever
-/// file names it first; equal lengths put the smaller key first.
+/// file names it first; equal lengths put the smaller key first. Both lookups
+/// score with this, so a change to what it gives must raise both
+/// [`SCORER_VERSION`] and `chapter_match::CHAPTER_SCORER_VERSION`.
 pub fn score(x: (&str, &Slots), y: (&str, &Slots)) -> Scored {
     let swapped = (y.1.hashes.len(), y.0) < (x.1.hashes.len(), x.0);
     let (a, b) = if swapped {
@@ -106,16 +114,23 @@ pub fn score(x: (&str, &Slots), y: (&str, &Slots)) -> Scored {
         .map(|cal| cal.floor);
     let a_slots = u32::try_from(a.len()).expect("a file's slot count fits u32");
     let b_slots = u32::try_from(b.len()).expect("a file's slot count fits u32");
-    let long_paired = (runs.iter())
+    let long: Vec<PageRange> = (runs.iter())
         .filter(|run| run.a.len() >= LONG_RUN)
         .filter_map(|run| run.b)
-        .map(|b| b.len())
-        .sum();
+        .collect();
+    let long_paired = long.iter().map(PageRange::len).sum();
+    // `solve`'s runs are monotone, so the first and last bound all of them.
+    let span_b = match (long.first(), long.last()) {
+        (Some(first), Some(last)) => last.end - first.start + 1,
+        _ => 0,
+    };
     Scored {
         v: volume_score(long_paired, a_slots, b_slots),
+        c: containment_score(long_paired, a_slots, span_b),
         long_paired,
         a_slots,
         b_slots,
+        span_b,
         runs,
         floor,
         swapped,
@@ -128,6 +143,16 @@ fn volume_score(long_paired: u32, a: u32, b: u32) -> f64 {
         0 => 0.0,
         longer => f64::from(long_paired) / f64::from(longer),
     }
+}
+
+/// C: how much of A long runs cover, times how tightly they sit in B. A
+/// chapter scattered across a whole volume covers itself but not tightly.
+fn containment_score(long_paired: u32, a: u32, span_b: u32) -> f64 {
+    if a == 0 || span_b == 0 {
+        return 0.0;
+    }
+    let lp = f64::from(long_paired);
+    (lp / f64::from(a)) * (lp / f64::from(span_b))
 }
 
 /// How many of a file's leaders are scored as candidate pairs.
@@ -161,17 +186,36 @@ pub struct Entry {
 /// never change a count.
 pub fn leaders(entries: &[Entry], query: usize) -> Vec<usize> {
     let q = &entries[query];
-    let asking: Vec<PageHash> = (q.slots.iter().copied())
+    let others = (entries.iter().enumerate())
+        .filter(|&(owner, e)| owner != query && !e.libraries.is_disjoint(&q.libraries))
+        .filter(|&(_, e)| same_shape(e, q));
+    let mut ranked: Vec<(usize, u32)> = votes(&q.slots, others).into_iter().collect();
+    ranked.sort_by(|&(x, x_votes), &(y, y_votes)| {
+        let (x, y) = (&entries[x], &entries[y]);
+        (y_votes.cmp(&x_votes))
+            .then_with(|| same(y.series, q.series).cmp(&same(x.series, q.series)))
+            .then_with(|| same(y.volume, q.volume).cmp(&same(x.volume, q.volume)))
+            .then_with(|| x.key.cmp(&y.key))
+    });
+    ranked.into_iter().take(LEADERS).map(|(e, _)| e).collect()
+}
+
+/// Each informative slot of `slots` votes for the candidate holding its
+/// nearest informative slot; the votes by candidate index. Both lookups count
+/// with this, so a change to it must raise both [`SCORER_VERSION`] and
+/// [`CHAPTER_SCORER_VERSION`](crate::chapter_match::CHAPTER_SCORER_VERSION).
+pub(crate) fn votes<'a>(
+    slots: &[PageHash],
+    candidates: impl Iterator<Item = (usize, &'a Entry)>,
+) -> BTreeMap<usize, u32> {
+    let asking: Vec<PageHash> = (slots.iter().copied())
         .filter(|&slot| informative(slot))
         .collect();
     // Each asking slot's nearest so far, and its file. Stored slots are walked
     // in index order and only a nearer one replaces, so a tie keeps the
     // earlier; walking them once per query holds no copy of the index.
     let mut nearest: Vec<Option<(u32, usize)>> = vec![None; asking.len()];
-    let others = (entries.iter().enumerate())
-        .filter(|&(owner, e)| owner != query && !e.libraries.is_disjoint(&q.libraries))
-        .filter(|&(_, e)| same_shape(e, q));
-    for (owner, e) in others {
+    for (owner, e) in candidates {
         for &stored in e.slots.iter().filter(|&&slot| informative(slot)) {
             for (&slot, best) in asking.iter().zip(&mut nearest) {
                 let distance = hamming(slot, stored);
@@ -185,16 +229,7 @@ pub fn leaders(entries: &[Entry], query: usize) -> Vec<usize> {
     for (_, owner) in nearest.into_iter().flatten() {
         *tally.entry(owner).or_default() += 1;
     }
-
-    let mut ranked: Vec<(usize, u32)> = tally.into_iter().collect();
-    ranked.sort_by(|&(x, x_votes), &(y, y_votes)| {
-        let (x, y) = (&entries[x], &entries[y]);
-        (y_votes.cmp(&x_votes))
-            .then_with(|| same(y.series, q.series).cmp(&same(x.series, q.series)))
-            .then_with(|| same(y.volume, q.volume).cmp(&same(x.volume, q.volume)))
-            .then_with(|| x.key.cmp(&y.key))
-    });
-    ranked.into_iter().take(LEADERS).map(|(e, _)| e).collect()
+    tally
 }
 
 /// Whether `candidate` is of the query's shape: both single volumes, or both
@@ -209,7 +244,7 @@ pub fn same_shape(candidate: &Entry, query: &Entry) -> bool {
 
 /// Whether a candidate shares the query's series or volume. A query without
 /// one shares it with no file, though the file lacks it too.
-fn same<T: PartialEq>(candidate: Option<T>, query: Option<T>) -> bool {
+pub(crate) fn same<T: PartialEq>(candidate: Option<T>, query: Option<T>) -> bool {
     query.is_some() && candidate == query
 }
 

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use super::manifest::{Kind, Transcription};
 use super::volume_test::pr1_evidence;
-use super::{Log, git, material, sheet, stamp};
+use super::{Log, git, material, refuse_unusable, sheet, stamp};
 
 mod bars;
 mod control;
@@ -25,6 +25,7 @@ mod place;
 mod run;
 mod tests;
 mod truth;
+mod volume_only;
 
 fn source(file: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -391,4 +392,42 @@ fn rejudge_chapter_held_out() {
     )
     .unwrap_or_else(|why| panic!("{why}"));
     print_verdicts(&report);
+}
+
+/// Line 5 with each chapter's votes counted for volume files only
+/// ([`volume_only::run`]), from 5a's tables under
+/// `TAIYAKU_MATCH_5A_EVIDENCE` and a copy of its fingerprint cache in
+/// `$TAIYAKU_MATCH_EVIDENCE/fp-cache`. 5a's evidence is only read, so the
+/// run's own directory must lie outside it.
+#[test]
+fn chapter_lookup_volume_only() {
+    let Some(material) = material() else {
+        eprintln!("TAIYAKU_MATCH_LIBRARY unset; skipping");
+        return;
+    };
+    let Ok(five_a) = std::env::var("TAIYAKU_MATCH_5A_EVIDENCE") else {
+        panic!("TAIYAKU_MATCH_LIBRARY is set but TAIYAKU_MATCH_5A_EVIDENCE is not");
+    };
+    refuse_unusable("TAIYAKU_MATCH_5A_EVIDENCE", &five_a);
+    let real =
+        |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let five_a = real(Path::new(&five_a));
+    assert!(
+        !real(&material.evidence).starts_with(&five_a),
+        "TAIYAKU_MATCH_EVIDENCE lies inside 5a's evidence, which this run never writes"
+    );
+    let held = bars_text().expect("the bars are frozen");
+    let frozen = bars::read_frozen(&held).unwrap_or_else(|why| panic!("{why}"));
+    let verdicts = run::read_verdicts(VERDICTS).unwrap_or_else(|why| panic!("{why}"));
+    let report = volume_only::run(
+        &material.library,
+        &material.evidence,
+        &five_a,
+        &members::manifest(),
+        &frozen,
+        &verdicts,
+        &stamp("chapter_lookup_volume_only"),
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
+    print!("{report}");
 }

@@ -65,7 +65,7 @@ pub(super) struct VolumeLine {
 }
 
 /// The owner's verdicts, by the row each rules on.
-type Ruled<'v> = BTreeMap<usize, &'v Adjudication>;
+pub(super) type Ruled<'v> = BTreeMap<usize, &'v Adjudication>;
 
 /// Each chapter's top C over the dev rows, by manifest position. The
 /// held-out run scores a dev chapter against held-out volumes too, so its
@@ -90,7 +90,7 @@ fn member(at: &HashMap<&str, usize>, path: &str) -> Result<usize, String> {
 }
 
 /// One split's rows, each with its two members, `a`'s first.
-struct Scene<'a> {
+pub(super) struct Scene<'a> {
     m: &'a Manifest,
     rows: &'a [PairRow],
     at: HashMap<&'a str, usize>,
@@ -101,7 +101,7 @@ struct Scene<'a> {
 impl<'a> Scene<'a> {
     /// Refuses rows of two splits, which would be judged under the first
     /// row's split: held out admits only the verdicts it put to the owner.
-    fn new(m: &'a Manifest, rows: &'a [PairRow]) -> Result<Self, String> {
+    pub(super) fn new(m: &'a Manifest, rows: &'a [PairRow]) -> Result<Self, String> {
         if let Some(row) =
             (rows.iter()).find(|row| rows.first().is_some_and(|f| f.split != row.split))
         {
@@ -130,7 +130,7 @@ impl<'a> Scene<'a> {
         })
     }
 
-    fn row(&self, i: usize, j: usize) -> Option<usize> {
+    pub(super) fn row(&self, i: usize, j: usize) -> Option<usize> {
         self.row_of.get(&(i, j)).copied()
     }
 
@@ -165,7 +165,7 @@ impl<'a> Scene<'a> {
 
     /// Lines 1 and 2's class of row `k` by the names and the first
     /// measurement's verdicts, then under `verdict`.
-    fn in_volume(
+    pub(super) fn in_volume(
         &self,
         k: usize,
         verdict: Option<&Adjudication>,
@@ -639,7 +639,7 @@ fn line_six(s: &Scene, folders: &[Folder], ruled: &Ruled) -> LineSix {
 /// Each verdict on one of the rows, by row. A verdict on a pair of the other
 /// split is that split's to judge; one naming no member, or a pair of this
 /// split never scored, is refused, as is a second verdict on one pair.
-fn ruled<'v>(s: &Scene, verdicts: &'v [Adjudication]) -> Result<Ruled<'v>, String> {
+pub(super) fn ruled<'v>(s: &Scene, verdicts: &'v [Adjudication]) -> Result<Ruled<'v>, String> {
     let split = s.rows.first().map(|row| row.split);
     let mut out = Ruled::new();
     for verdict in verdicts {
@@ -821,8 +821,8 @@ pub(super) fn to_judge(
 const DISCLOSED: [&str; 4] = ["chainsaw-man", "dandadan", "tongari", "ruridragon"];
 
 /// The report's label column and its dev column, in characters.
-const LABEL_WIDTH: usize = 56;
-const DEV_WIDTH: usize = 24;
+pub(super) const LABEL_WIDTH: usize = 56;
+pub(super) const DEV_WIDTH: usize = 24;
 
 const SPLITS: [&str; 2] = ["dev", "held out"];
 

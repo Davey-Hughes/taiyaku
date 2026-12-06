@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use taiyaku_core::PageHash;
 use taiyaku_read::test_support::{TempDir, cbz_pages};
+use taiyaku_read::{read_chapter_name, same_chapter_number};
 
 use super::super::Log;
 use super::super::features::{containment_score, volume_score};
@@ -27,7 +29,7 @@ use super::members::{
     HELD_OUT, ROWS, committed, in_no_held_volume, manifest, name_truth, with_truth,
 };
 use super::name::{Reading, chapter_text, names_tsv, read_name, same_number};
-use super::pairs::{CopyClass, Family, copy_class, pairs};
+use super::pairs::{CopyClass, Family, copy_class, pairs, volume_kind};
 use super::place::{Chapter, Placed, anchor, place};
 use super::run::{
     BARS_FILE, Checkout, LookupLine, PairRow, VERDICTS_PATH, cached_held_out, checkout_facts,
@@ -35,6 +37,7 @@ use super::run::{
     read_scores, rejudge, score, scores_text,
 };
 use super::truth::{Ruling, SHEET_VOLUMES, Wins, extract_missing};
+use super::volume_only::{Asked, MOST_LEADERS, five_a_p2, kept_index, settled, volume_leaders};
 
 type Case = (
     &'static str,
@@ -231,6 +234,142 @@ fn committed_chapters_are_what_the_code_reads() {
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The names `taiyaku_read`'s own chapter name tests read, each where a right
+/// and a wrong reading differ.
+const PRODUCT_NAMES: [&str; 12] = [
+    "C4 Scans_Ch. 12.cbz",
+    "S - c182-228.cbz",
+    "S - c182.cbz",
+    "c065_extra",
+    "c065",
+    "Chapter 65",
+    "Chapter 65 extra",
+    "c100.5",
+    "Chapter 8 - Volume 2",
+    "Vol.18 Ch.170.5",
+    "S (2020).cbz",
+    "S - c098 (v2).cbz",
+];
+
+/// The last part of each path line 7 lists.
+fn listed_names() -> Vec<&'static str> {
+    let mut lines = unstamped(include_str!("names.tsv")).lines();
+    assert_eq!(
+        lines.next().and_then(|h| h.split('\t').next()),
+        Some("path")
+    );
+    let names: Vec<&str> = lines
+        .map(|line| {
+            let path = line.split('\t').next().unwrap_or(line);
+            path.rsplit('/').next().unwrap_or(path)
+        })
+        .collect();
+    assert!(!names.is_empty(), "names.tsv lists no name");
+    names
+}
+
+/// The server reads chapter pairs at the bars this test froze:
+/// `chapter_matches` and `bars.json` state each figure, so neither moves alone.
+#[test]
+fn the_server_chapter_bars_are_the_frozen_ones() {
+    use taiyaku_library::chapter_matches::{COPY_BAR, IN_VOLUME_BAR, MIN_SLOTS};
+
+    let frozen: Frozen =
+        read_frozen(include_str!("bars.json")).unwrap_or_else(|why| panic!("{why}"));
+    let bits = |bar: Option<f64>| bar.map(f64::to_bits);
+    assert_eq!(
+        bits(frozen.chapter_in_volume),
+        Some(IN_VOLUME_BAR.to_bits())
+    );
+    assert_eq!(bits(frozen.copy), Some(COPY_BAR.to_bits()));
+    assert_eq!(MIN_SLOTS, MIN_CHAPTER_SLOTS);
+}
+
+/// The copy bar was frozen over `read_name`, so it holds for the server's
+/// copy only while the two read every name alike: on each field, a number by
+/// its bits, and on its text.
+#[test]
+fn the_product_reads_every_name_as_the_frozen_reader() {
+    let bits = |n: Option<f64>| n.map(f64::to_bits);
+    let range_bits = |r: Option<(f64, f64)>| r.map(|(a, b)| (a.to_bits(), b.to_bits()));
+    let listed = listed_names();
+    let mut wrong = Vec::new();
+    for name in listed.iter().copied().chain(PRODUCT_NAMES) {
+        let frozen = read_name(name);
+        let product = read_chapter_name(name);
+        let (text, frozen_text) = (product.text(), chapter_text(&frozen));
+        let agree = bits(product.number) == bits(frozen.number)
+            && product.extra == frozen.extra
+            && range_bits(product.range) == range_bits(frozen.range)
+            && product.volume_hint == frozen.volume_hint
+            && text == frozen_text;
+        if !agree {
+            wrong.push(format!(
+                "{name}: {product:?} {text:?}, frozen {frozen:?} {frozen_text:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let read: Vec<Reading> = listed.iter().map(|name| read_name(name)).collect();
+    let ranges = read.iter().filter(|r| r.range.is_some()).count();
+    let extras = read.iter().filter(|r| r.extra).count();
+    let hints = read.iter().filter(|r| r.volume_hint.is_some()).count();
+    assert!(
+        ranges > 0 && extras > 0 && hints > 0,
+        "names.tsv held {ranges} ranges, {extras} extras and {hints} volume hints"
+    );
+}
+
+/// The number check picks which chapters are scored as copies, so the
+/// server's must answer as the frozen one does. Each listed name either reader
+/// numbers meets every name of its whole number, by either reading, so a
+/// fraction meets its whole chapter and an extra its plain one; names of two
+/// whole numbers answer no by both readings and would only grow the count.
+#[test]
+fn the_product_number_check_is_the_frozen_one() {
+    let mut by_whole: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    for name in listed_names() {
+        let mut wholes: Vec<u64> = [read_name(name).number, read_chapter_name(name).number]
+            .into_iter()
+            .flatten()
+            .map(|n| n.floor().to_bits())
+            .collect();
+        wholes.dedup();
+        for whole in wholes {
+            by_whole.entry(whole).or_default().push(name);
+        }
+    }
+    let mut wrong = Vec::new();
+    let mut check = |group: &[&str]| {
+        let mut answers = [0_usize; 2];
+        for &x in group {
+            for &y in group {
+                let want = same_number(&read_name(x), &read_name(y));
+                let got = same_chapter_number(&read_chapter_name(x), &read_chapter_name(y));
+                if got != want {
+                    wrong.push(format!("{x:?} and {y:?}: {got}, not {want}"));
+                }
+                // A name is always of its own number, so only two names
+                // count towards the tally that shows the groups are not of one.
+                if x != y {
+                    answers[usize::from(want)] += 1;
+                }
+            }
+        }
+        answers
+    };
+    let [no, yes] = (by_whole.values()).fold([0, 0], |[no, yes], group| {
+        let [n, y] = check(group);
+        [no + n, yes + y]
+    });
+    check(&PRODUCT_NAMES);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(
+        no > 0 && yes > 0,
+        "names.tsv's pairs of one whole number answered no {no} times and yes {yes}"
+    );
 }
 
 /// The chapter members of the design's held-out series, by series.
@@ -3774,4 +3913,103 @@ fn a_pair_with_the_chapter_as_b_neither_anchors_nor_scores_it() {
         .map(|l| (l.volume, l.between.as_slice()))
         .collect();
     assert_eq!(between, [(1, &[fan(2)][..]), (2, &[][..])]);
+}
+
+/// An informative hash, `seed` choosing its bits.
+fn spread(seed: u64) -> PageHash {
+    PageHash([
+        seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        seed.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+        seed.wrapping_mul(0x94D0_49BB_1331_11EB),
+        seed.wrapping_mul(0xD6E8_FEB8_6659_FD93),
+    ])
+}
+
+#[test]
+fn a_chapter_asks_over_volume_files_alone() {
+    let m = Manifest {
+        members: vec![
+            at_path("s", Kind::Chapter, "s/c001.cbz", Split::Dev),
+            at_path("s", Kind::Chapter, "s/twin/c001.cbz", Split::Dev),
+            at_path("s", Kind::Volume, "s/v01.cbz", Split::Dev),
+        ],
+        adjudications: Vec::new(),
+    };
+    let pages: Vec<PageHash> = (1..=4).map(spread).collect();
+    let near: Vec<PageHash> = (pages.iter())
+        .map(|h| PageHash([h.0[0] ^ 1, h.0[1], h.0[2], h.0[3]]))
+        .collect();
+    let slots = [Some(&pages[..]), Some(&pages[..]), Some(&near[..])];
+    let every = kept_index(&slots, |_| true);
+    let volumes = kept_index(&slots, |k| volume_kind(m.members[k].kind));
+    assert_eq!(
+        volume_leaders(&every, &m, 0, &pages),
+        Vec::<usize>::new(),
+        "over every member the twin takes each vote"
+    );
+    assert_eq!(volume_leaders(&volumes, &m, 0, &pages), [2]);
+}
+
+#[test]
+fn the_settled_count_waits_for_both_splits() {
+    let steady = [1; MOST_LEADERS];
+    assert_eq!(settled(&[steady, steady]), 1);
+    let dev = [2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let held_out = [3, 3, 3, 1, 1, 1, 1, 1, 1, 1];
+    assert_eq!(settled(&[dev, held_out]), 4);
+    assert_eq!(settled(&[held_out, dev]), 4);
+    let late = [5, 4, 3, 3, 3, 3, 3, 3, 3, 2];
+    assert_eq!(settled(&[dev, late]), MOST_LEADERS);
+}
+
+#[test]
+fn a_chapter_is_lost_only_where_a_volume_anchors_it_and_none_leads() {
+    let asked =
+        |anchors: Vec<(usize, Option<usize>)>, hit: Option<usize>, anchor: Option<usize>| Asked {
+            chapter: 0,
+            control_hit: false,
+            first_hit: hit,
+            anchors,
+            first_anchor: anchor,
+        };
+    let unanchored = asked(Vec::new(), None, None);
+    assert!(!unanchored.lost_at(1) && !unanchored.lost_at(MOST_LEADERS));
+    let fourth = asked(vec![(2, Some(4))], Some(4), Some(4));
+    assert!(fourth.lost_at(3) && !fourth.lost_at(4));
+    assert!(!fourth.hit_at(3) && fourth.hit_at(4));
+    let under_the_bar = asked(vec![(7, Some(5))], Some(2), Some(5));
+    assert!(under_the_bar.hit_at(3) && under_the_bar.lost_at(3));
+    assert!(!under_the_bar.lost_at(5));
+    let unled = asked(vec![(2, None)], None, None);
+    assert!(unled.lost_at(MOST_LEADERS) && !unled.hit_at(MOST_LEADERS));
+}
+
+#[test]
+fn line_five_of_a_5a_report_reads_back_as_side_cells_wrote_it() {
+    let mut text = "## line 4\n  x  y\n## line 5: the lookup\n".to_owned();
+    side_cells(
+        &mut text,
+        "",
+        ["dev", "held out"].map(|c| Some(c.to_owned())),
+    );
+    let row = |text: &mut String, label: &str, cells: [Option<&str>; 2]| {
+        side_cells(text, label, cells.map(|c| c.map(str::to_owned)));
+    };
+    row(
+        &mut text,
+        "P2: a holding volume among a chapter's 3 leaders",
+        [Some("838 of 884 (94.8%)"), Some("124 of 347 (35.7%)")],
+    );
+    row(
+        &mut text,
+        "  dandadan (disclosed)",
+        [None, Some("32 of 45 (71.1%)")],
+    );
+    row(&mut text, "  bisque", [Some("109 of 109 (100.0%)"), None]);
+    text.push_str("P2 against its 90%\n  later  5 of 6\n");
+    let read = five_a_p2(&text).expect("line 5 reads");
+    assert_eq!(read.len(), 3, "{read:?}");
+    assert_eq!(read["every series"], [Some((838, 884)), Some((124, 347))]);
+    assert_eq!(read["dandadan"], [None, Some((32, 45))]);
+    assert_eq!(read["bisque"], [Some((109, 109)), None]);
 }

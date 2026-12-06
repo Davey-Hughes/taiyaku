@@ -36410,6 +36410,345 @@ run 5's 11 are run 4's. Run 5 ran at the head fix rounds 14 to 16 left.
   checksum or refused by its decoder), is skipped, and a copy with no page
   that gives one is stored as measured with none.
 
+## Content matching PR 5b: chapters in the match pass (2026-12-05)
+
+The design is §3 of the PR 5 design
+`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
+and the plan is
+`docs/superpowers/plans/2026-12-05-content-matching-chapters-match-pass.md`.
+The evidence is in `.superpowers/sdd/content-chapters-5b-evidence/`, which
+git ignores. 5b looks loose chapters up in the match pass and stores each
+chapter's lookup and its pairs from C 0.3 up. No derive reads a chapter
+pair.
+
+### What takes part, and how a chapter asks
+
+A chapter takes part where derive leaves it loose, it has a digest and a
+whole print of the current `fingerprint::VERSION`, and a library with
+matching on reaches its directory (`chapter_matches::chapters`). It takes
+part once per digest, from the first of its loose paths, by directory id
+and then path, that a library with matching on reaches, with every library
+that reaches any loose path of its digest. Bytes that a member of a work
+with a volume holds take no part as a chapter, since they are that volume.
+A loose chapter has no work to say which way it reads, so it is read right
+to left, the way derive writes every work. But `matches::participants`
+reads each work's `reading`, which a library document can set to left to
+right, so a left-to-right series' volumes read left to right while its
+chapters read right to left: each spread's halves pair the other way
+round, which lowers C on spreads.
+
+The match pass lists the chapters beside the volumes in one snapshot. Once
+the volumes due are looked up, their sets closed and any derive their
+pairs at the bar call for has ended, each chapter due is looked up on the
+same workers, and the job's count covers both. The derive goes first
+because no derive reads a chapter, so a volume's join waits on no
+chapter's lookup. A chapter read the store refuses is said and lists no
+chapter, and the volumes are looked up all the same. A chapter asks over
+volume files only (`chapter_match::leaders`). Each informative
+slot votes for the volume file, among those sharing a library with the
+chapter, that holds its nearest slot, and the 10 files with the most votes
+(`CHAPTER_LEADERS`) are scored. A tie in votes goes to the volume the
+chapter's name hints at, then to the smaller digest. A volume's own lookup
+never sees a chapter. So a copy of a chapter takes no vote from the volume
+that holds both, and the chapter's copies are found by number instead:
+every other chapter sharing a library with it whose name reads its number
+(`taiyaku_read::same_chapter_number`) is scored as well. Both kinds are
+scored by `volume_match::score`, which gives C from the same solve as V.
+The pairs from the floor up are stored with the chapter's mark once the
+job lock is free, and no chapter pair counts towards the pass's derive.
+
+### Task 1: the lookup over volume files
+
+5a's line 5 (P2) ranked a chapter's leaders over an index of every member,
+chapters included, and kept the first 3 volumes among the files its slots
+voted for, so a twin file of the same chapter could take every vote (the
+O767 investigation, below). Task 1 measured the lookup 5b builds, with
+only volume files' slots in the index, at 1 to 10 leaders, on 5a's
+material and a copy of its cached prints
+(`chapter_test::chapter_lookup_volume_only`, which calls
+`volume_only::run`; `line5/report.txt`). Its control ranked as
+5a did and reproduced 5a's 3 leaders for every chapter asked, and 5a's P2
+on each split and every held-out series row.
+
+**Disclosure.** The number of leaders was settled after the held-out
+figures had been read, by a rule the plan fixed before the run: the fewest
+leaders, up to 10, at which each split loses as many anchors as at 10. So
+held out is no held-out test of that number. A chapter of line 5's
+population is anchorable where a volume the truth puts it in reaches C 0.9
+or more against it in 5a's `scores.tsv`, and its anchor is lost where no
+such volume is among its leaders.
+
+By series, as the report names them: 5a's P2 at 3 leaders, the volume-only
+P2 at 3 and at 10 leaders, the anchorable chapters, and the anchors lost
+at 10.
+
+| Split | Series | 5a's P2 | P2 at 3 | P2 at 10 | Anchorable | Lost at 10 |
+| --- | --- | --- | --- | --- | --- | --- |
+| dev | `bisque` | 109 of 109 | 109 of 109 | 109 of 109 | 89 | 0 |
+|  | `bocchi` | 76 of 79 | 76 of 79 | 79 of 79 | 16 | 0 |
+|  | `dungeon-meshi` | 96 of 97 | 95 of 97 | 96 of 97 | 93 | 1 |
+|  | `go-toubun` | 122 of 122 | 122 of 122 | 122 of 122 | 109 | 1 |
+|  | `kaguya` | 281 of 281 | 281 of 281 | 281 of 281 | 164 | 4 |
+|  | `kobayashi` | 141 of 181 | 170 of 181 | 175 of 181 | 131 | 5 |
+|  | `one-punch-man` | 13 of 15 | 12 of 15 | 15 of 15 | 6 | 0 |
+|  | every series | 838 of 884 | 865 of 884 | 877 of 884 | 608 | 11 |
+| held out | `chainsaw-man` | 11 of 11 | 11 of 11 | 11 of 11 | 8 | 0 |
+|  | `dandadan` | 32 of 45 | 32 of 45 | 35 of 45 | 24 | 0 |
+|  | `frieren` | 27 of 157 | 30 of 157 | 30 of 157 | 16 | 5 |
+|  | `maoujou` | 4 of 13 | 4 of 13 | 8 of 13 | 0 | 0 |
+|  | `ruridragon` | 26 of 96 | 85 of 96 | 85 of 96 | 91 | 6 |
+|  | `spy-x-family` | 18 of 19 | 18 of 19 | 18 of 19 | 15 | 0 |
+|  | `tongari` | 6 of 6 | 6 of 6 | 6 of 6 | 6 | 0 |
+|  | every series | 124 of 347 | 186 of 347 | 193 of 347 | 160 | 11 |
+
+The settled number is 10, `CHAPTER_LEADERS`: dev loses 11 anchors from 8
+leaders on, and held out loses 12 from 3 leaders to 9 and 11 only at 10.
+The 22 lost at 10, 11 of 608 on dev and 11 of 160 on held out, wait in the
+chapter entry, the safe side (O766). 17 of them draw no vote for their
+volume, which no number of leaders recovers, and 5 rank it 16th to 18th.
+All 22 are also missing from 5a's 3 leaders, so every anchor 5a's lookup
+found, this one finds. Several of the 22 name their volume, Kaguya-sama's
+`v16 c152` among them, but the hint only breaks a tie among files that
+drew votes. Making the hinted volume a candidate would be a boost by name
+within one series, which the owner's ruling of 2026-11-16 does not allow
+("Names in PR 3 (the owner, 2026-11-16)", above), so it is a later design
+call. The cost: 22 of 768 anchorable chapters wait in the entry, and a
+chapter's lookup scores 10 volume files instead of 3.
+
+The server takes a same-number pair's A side by digest, where 5a took it
+by path. Over 5a's pairs of one number and equal length, that changes C in
+none of dev's 98 and in 2 of held out's 384, and moves one pair across the
+copy bar: Spy × Family c111 against Tachidesk's Mangakakalot copy, under 8
+slots, which the copy rule does not ask about.
+
+### Why the prints miss: the O767 investigation
+
+On 2026-12-05, before 5b's plan, an investigation in a scratch worktree on
+`main` asked why the prints miss the pairs O767 names. It changed no
+product, and its report and evidence are in
+`.superpowers/sdd/2026-12-05-o767-prints/`, which git ignores. What it
+found, from its report:
+
+- **Each of the three failing shapes it examined dies at calibration,
+  before any run of matched pages exists.** The separation falls at 0.090
+  to 0.098, under `MIN_SEPARATION` 0.10, so `solve` refuses and C is 0.
+  (a) The same drawing is framed differently: Frieren's fan c029 against
+  VIZ Media's v04, where the 111 px trimmed off each side of every VIZ
+  page adds to the shift. (b) Tachidesk's Mangakakalot strips: each
+  2228x1500 strip is read as a joined spread and cut in half, so no slot
+  is a page. (c) RuriDragon's MangaPlus chapter 12 against the Official
+  copy: the same art and the same lettering, cropped tighter. In (a) and
+  (c) true page pairs end up 102 to 108 bits apart of 256, against about
+  127 for unrelated pages; (b) dies at what a page is.
+
+- **Line 5, rebuilt chapter by chapter, matched 5a's report exactly.**
+  RuriDragon's 70 held-out misses are not the prints: all 70 have a twin
+  file of the same chapter and 69 have fewer than 3 volume leaders, since
+  the twin takes the votes (all 20 slots of Official c12 vote for VIZ c12,
+  so it has no leader at all). Dev's Kobayashi shows the same in 38 of its
+  40 misses. That is the lookup 5b changed, and RuriDragon's P2 over
+  volume files is 85 of 96 at 3 leaders (the table above). Sousou no
+  Frieren's 130 misses are the prints. Its fan directory misses 110 of
+  137, shape (a), and about 21 of the 128 fan chapters with a VIZ chapter
+  in the library carry enough fan art to cap C under 0.9 on their own (a
+  count of images, not slots). Its Mangakakalot copies miss all 20, 19 of
+  them strip archives. Maoujou's 9 misses and Dandadan's 13 are not
+  settled.
+
+- **Candidate fixes, tried on these pairs only.** A strict strip join
+  before printing, which joins same-width images of equal height only
+  where the run ends in a shorter remnant, takes fan c120 against
+  Mangakakalot's c120 from C 0 to 1.0; a looser rule joined Go-Toubun
+  v04's spreads. A per-page ink box before hashing (rows and columns with
+  at least 1% of pixels below 128) takes c029 against v04 from 0 to 0.944
+  and MangaPlus against Official and VIZ from 0 to 1.0. It changes spread
+  detection (v04 190 to 191 slots, v12 193 to 197) and goes against
+  `common_border`'s own comment, which rejects ink-box crops. An 8x8 hash
+  grid is rejected: a wrong pair reaches C 0.389. With the join and the
+  ink box together, the highest C of the 12 hard negatives is 0.
+
+Either change raises `fingerprint::VERSION`, so every stored print is read
+again, and the join changes what one stored record means. The frozen bars
+were set on today's print, so a rule on a new print needs new material,
+with every shape and hard negatives, and a new measurement first. On
+2026-12-05 the owner chose to build 5b on today's prints and the print fix
+after it, as a lane of its own: O776.
+
+### The store, the bars and the floor
+
+Migration 037 adds two tables, apart from `content_match`, whose pairs
+derive joins by V. `chapter_match` holds one row per chapter pair scored
+at C 0.3 or more: `volume`, a chapter and a volume file, or `same_number`,
+two chapters reading one number, the smaller digest first. Each row holds
+C and its figures, the runs from the chapter's pages, the volume pages its
+long runs span, and the versions it was scored under. `chapter_lookup`
+holds each chapter's mark: the reading its candidates of one number came
+from, a digest of the volume files sharing a library with it
+(`chapter_match::volumes_seen`), and the versions.
+`chapter_matches::store` writes one lookup in one transaction. It refuses
+the whole lookup if any pair is under the floor, deletes the rows naming
+the chapter on either side under other versions, and writes the pairs and
+the mark. A chapter's rows are kept when it leaves, as `content_match`'s
+are, so a file that comes back under the same versions is not scored
+again.
+
+**5e's Split caution.** A chapter's rows of other versions are deleted
+when it is next looked up. 5e, which adds Split to chapter pairs, must
+keep a split row out of that deletion, or a version bump would undo a
+Split, which the PR 5 design's anti-goals rule out ("A Split that a later
+scan reverses").
+
+The bars are 5a's frozen ones, `IN_VOLUME_BAR` 0.9 and `COPY_BAR` 0.5667,
+with `MIN_SLOTS` 8, and `taiyaku-cli`'s
+`the_server_chapter_bars_are_the_frozen_ones` holds them equal.
+`the_server_scorer_agrees_with_the_frozen_one` holds the server's C and
+the span it divides by equal to the CLI's, bit for bit, on every pair it
+scores.
+
+**The floor is C 0.3, for both kinds** (`chapter_matches::FLOOR`), the
+plan's call. Counted again for these notes from 5a's `dev/scores.tsv` and
+`held-out/scores.tsv` (C in column 11, the classes in columns 4 to 6; the
+files' own labels, before the owner's verdicts): of the own-volume pairs,
+those labelled `ChapterIn` number 3,089 at C 0.2 or more and 3,052 at 0.3
+or more on dev, and 305 and 303 on held out. Those not inside,
+`ChapterNotIn` plus `OtherSeries`, fall from 942 to 64 on dev and from 92
+to 10 on held out. Of the pairs of one number, those labelled `Wrong` at C
+0.3 or more are 1 on dev and 2 on held out. So 0.3 keeps nearly every true
+pair the scorer finds at all, as the volume floor of 0.6 does, and sits
+under both bars with room for suggestions.
+
+### What changes a chapter's standing
+
+A chapter is due a lookup (`chapters::listed`) where it has no mark, where
+its mark was made under another `fingerprint::VERSION` or
+`CHAPTER_SCORER_VERSION`, or where its name now reads another number than
+the mark's reading. A chapter no volume anchors is due too where the
+digest of the volume files sharing a library with it differs from its
+mark's, as when a volume arrives or leaves. A volume anchors a chapter of
+`MIN_SLOTS` slots or more where a `volume` row of this build's versions
+names the two at C 0.9 or more, the chapter has no more slots than the
+volume, and the volume is a file this
+listing holds that shares a library with the chapter. A chapter longer
+than its volume holds the volume rather than sitting in it, as a pack of
+chapters does.
+
+| Event | Mark | Pairs |
+| --- | --- | --- |
+| Rescan, nothing changed | kept, not due | kept |
+| Rename or move, same bytes, same number read | kept, not due (but see below) | kept, keyed by digest |
+| Rename to another number (`c012` to `c013`) | due: the reading differs | kept; the chapters of the new number scored |
+| New bytes at a path | a new digest, due | the old digest's rows kept, inert |
+| Leaves every library with matching on, or a rule makes it a member | forgotten | kept |
+| A volume arrives in or leaves a library it shares | due if no volume anchors it | kept; new leaders scored |
+| Print read again under another `fingerprint::VERSION` | due | scored again on its lookup; its rows of other versions deleted in that lookup's transaction |
+| `CHAPTER_SCORER_VERSION` raised | due | as for a print |
+
+A rename or move keeps the mark only where the print pass records the new
+path's digest before the next listing. A listing that runs between the
+rescan and that print pass forgets the mark, and the chapter is looked up
+once more, with none of its stored pairs scored again, as a volume is.
+
+A chapter renamed to another number keeps its old number's `same_number`
+pairs of this build's versions: the store deletes only rows of other
+versions, and a pair stored under the current ones is never scored again.
+5c must read a `same_number` pair only while both sides' current readings
+agree (O779).
+
+A library change that makes two chapters of one number share a library for
+the first time makes neither due: the rule reads only the volume files,
+and a chapter a volume anchors is not due when its libraries change either
+(O778). 5b applies nothing, and the fix is a change to the due rule's
+design, so it waits; O776's version bump makes every chapter due and
+closes the window.
+
+Versions act on chapters only. `match_lookup` records a volume's versions
+and acts on none, so a version bump scores no volume pair again, and the
+print fix's lane must make volumes due again (O776). Both lookups count
+votes with `volume_match::votes` and score with `volume_match::score` and
+its `LONG_RUN`, so a change to any of them must raise both
+`SCORER_VERSION` and `CHAPTER_SCORER_VERSION`. A change to the chapter
+`FLOOR` must raise `CHAPTER_SCORER_VERSION` too, since a pair under it is
+never stored.
+
+### What the pass costs (Task 9)
+
+Measured on 2026-12-05 on the development machine, not the NAS, with the
+base build and 5b's each serving a copy of part of the test library
+(`measure/report.txt`): the 2,449 chapter paths of the chapters test's
+`names.tsv` and 621 of the 622 volume paths of the 21 series they belong
+to, Frieren v13 held back for the re-check. Every directory was added with
+`--library Manga`, since without it each directory is a library of its own
+and no chapter shares one with a volume. The machine was shared with other
+projects, at a 1-minute load average of 15 to 67 during the base's
+fingerprint pass, so the wall times are noisy.
+
+| Pass | Looked up | Wall time | VmHWM at the end | VmRSS 30 s after |
+| --- | --- | --- | --- | --- |
+| the base, its volume pass at startup | 602 volumes | 12.3 s | 140,672 kB | 55,792 kB |
+| 5b, its chapter pass at startup on the base's store | 1,626 chapters | 22.5 s | 180,744 kB | 83,208 kB |
+| 5b, the re-check after Frieren v13 is copied in | 1 volume and 1,151 chapters | 21.1 s | 387,328 kB, the fingerprint pass's (below) | 80,240 kB |
+
+The re-check's VmHWM is the fingerprint pass's residue. The match job
+showed 0.5 s after the fingerprint pass that read v13, with 392,956 kB
+still resident, and clear_refs cannot reset the high-water mark below
+that; the resident set read 117,052 to 135,060 kB through the match pass.
+All 1,626 loose chapters with whole prints were looked up, and stored 934
+`volume` rows and 166 `same_number` rows; 720 of the `volume` rows are at
+C 0.9 or more, over 475 chapters (a count; 5b judges nothing). The
+re-check looked up again the 1,151 chapters no volume anchored, 1,626 less
+475, and stored no new pair: none of the 20 chapters the manifests put in
+v13 pairs with it at any C from 0.3. The same-number search, quadratic per
+listing, came nowhere near the 10 minutes that would have called for a
+profile. That search offers a chapter every chapter of its number in every
+series of a library they share, as the plan chose, and a pair under the
+floor is never remembered, so every re-check that makes a chapter due
+scores such pairs again and the pass's set of pairs scored grows with
+them: no defect at today's NAS scale, where Manga/Chapters stays out until
+5e, but to be measured at NAS scale before 5e, or cut by remembering the
+`same_number` scores under the floor (O780).
+
+### The sweep and the reviews
+
+The mutation sweep `--since` the branch's base found 266 mutants. The tool
+running it stops a command at 2 h, which cut the sweep after 222 of them;
+the other 44, all in `match_pass/chapters.rs` and `volume_match.rs`, were
+covered by a file sweep of `chapters.rs` (38) and the 6 of
+`volume_match.rs` put wrong by hand. Over the 266: 212 caught, 24 missed,
+30 unviable, 0 timeouts. 29 of the unviable replace a body with a
+`Default` the type does not derive and one puts `||` in a let chain;
+`NewChapterPair::turned`, with no viable mutant, was put wrong by hand
+five ways, and each failed a test.
+
+Of the 24 missed, 21 are in `taiyaku-read`'s `chapter_name.rs`, and
+cargo-mutants runs only the mutated package's tests (O87); seven
+`taiyaku-read` tests kill them now, and a sweep of that file again found
+none. One was a real gap: nothing held that a volume pair under
+`IN_VOLUME_BAR` leaves its chapter unanchored. With `chapters::read`'s
+`&&` as `||`, such a pair anchored the chapter, so a volume arriving would
+not have looked it up again;
+`a_chapter_paired_with_its_volume_under_the_bar_is_re_checked_by_a_new_volume`
+kills it. The other two are equivalent and accepted in
+`docs/mutants-baseline.md`.
+
+Each task's review found its own. Two of Task 1's four rule tests had
+never been watched failing, and one fixture could not tell the first
+leader holding a chapter from the first anchoring it; the tests were
+watched failing and the fixture changed. Task 3's found the server's C a
+copy of the CLI's, which stays, since §3 asks for one held equal by a
+test. Task 4 took a chapter's libraries from its first path only, where a
+volume's are those of every directory holding a copy; they are the union
+over its loose paths now. Task 6 had copied the vote loop of
+`volume_match::leaders` line for line; both lookups call
+`volume_match::votes` now. Task 7's review found that at equal lengths the
+chapter's side and the smaller key disagree; a chapter anchors where it
+has no more slots than its volume, and a fixture at equal lengths with the
+chapter's key the larger holds it. Task 8's found that no test reached the
+gate that forgets marks where only chapters stop taking part, which a test
+does now, and found O778 and O779. The whole-branch review found the
+pass's derive waiting on the chapter phase and a chapter read the store
+refused stopping every volume's lookup, both fixed as described above, and
+opened O780.
+
 ## The reader hot path: O42, O122, O298 and O332 (2026-12-05)
 
 Track #1 of the reader speed work
