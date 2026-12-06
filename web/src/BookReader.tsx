@@ -478,8 +478,8 @@ const rootStyle: CSSProperties = {
 
 /**
  * The code the server files its Japanese dictionary under. An edition's own
- * tag may be `jpn` or `und`, or be missing, and the server would look for a
- * dictionary of that name.
+ * tag may be `jpn` or `und`, and the server would look for a dictionary of
+ * that name. With no tag the reader would ask for none at all.
  */
 const JAPANESE_DICTIONARY = 'ja'
 
@@ -2797,7 +2797,7 @@ export function BookReader({
               block: selected.block,
               range: selected.range,
               word,
-              lang: edition.language,
+              lang: japanese ? JAPANESE_DICTIONARY : edition.language,
               offScreen: leftScreen(text.current, selected),
             })
             setLooked({ kind: 'looking' })

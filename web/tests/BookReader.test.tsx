@@ -3742,6 +3742,77 @@ describe('BookReader', () => {
         },
       )
 
+      // `isJapanese` reads an `und` tag's text, as it does a missing tag's.
+      const SELECTED: [string, string | null][] = [
+        ...JAPANESE,
+        ['und, its text with kana', 'und'],
+      ]
+
+      it.each(SELECTED)(
+        'asks the Japanese dictionary for a word looked up from the selection bar, as a tap does: %s',
+        async (_, language) => {
+          const { host, asked } = await reader(japaneseOf(KANA, language), () =>
+            Response.json([who]),
+          )
+          await lookUpFromBar(host, 1, 3, 4)
+          expect(asked).toEqual(['ja:猫'])
+          expect(lookUpTitle()).toBe('猫')
+        },
+      )
+
+      it.each(SELECTED)(
+        'names the Japanese dictionary from the selection bar when the server has none: %s',
+        async (_, language) => {
+          const { host } = await reader(
+            japaneseOf(KANA, language),
+            () => new Response('none', { status: 404 }),
+          )
+          await lookUpFromBar(host, 1, 3, 4)
+          expect(panel()?.querySelector('p')?.textContent).toBe(
+            'This server has no dictionary for ja.',
+          )
+        },
+      )
+
+      it.each<[string, string, number]>([
+        ['jav', KANA, 3],
+        ['zh', HANZI, 4],
+        ['und', HANZI, 4],
+      ])(
+        'looks a word up from the selection bar in its own language: %s',
+        async (language, text, at) => {
+          const { host, asked } = await reader(japaneseOf(text, language), () =>
+            Response.json([who]),
+          )
+          await lookUpFromBar(host, 1, at, at + 1)
+          expect(asked).toEqual([`${language}:猫`])
+          expect(lookUpTitle()).toBe('猫')
+        },
+      )
+
+      it('asks nothing from the selection bar for an untagged edition all in kanji, which names no language', async () => {
+        const { host, asked } = await reader(japaneseOf(HANZI, null))
+        await lookUpFromBar(host, 1, 4, 5)
+        expect(asked).toEqual([])
+        expect(panel()?.querySelector('p')?.textContent).toBe(
+          'This server has no dictionary for a book that names no language.',
+        )
+      })
+
+      it('asks the English dictionary from the selection bar in a Japanese book swapped to its English edition', async () => {
+        const { host, asked } = await reader(bilingual, () =>
+          Response.json([who]),
+        )
+        press(' ')
+        await land()
+        expect(
+          host.querySelector('.book-text [data-block="1"]')?.textContent,
+        ).toBe('I am a cat. No name yet.')
+        await lookUpFromBar(host, 1, 7, 10)
+        expect(asked).toEqual(['en:cat'])
+        expect(lookUpTitle()).toBe('cat')
+      })
+
       it('saves the longest word of an edition tagged jpn on that edition', async () => {
         on()
         const { host, written } = await reader(japaneseOf(KANA, 'jpn'), () =>
