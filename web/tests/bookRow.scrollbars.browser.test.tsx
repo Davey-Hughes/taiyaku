@@ -141,4 +141,22 @@ describe('the book’s readout row beside scrollbars that take room (O425)', () 
       )
     })
   }
+
+  // In a browser that does not read `scrollbar-width`, the row's
+  // `::-webkit-scrollbar` rule alone keeps a scrollbar from taking the height
+  // the buttons need. The row's `scrollbar-width` set back to `auto` stands
+  // for one: Chromium reads `::-webkit-scrollbar` only then.
+  it('takes no height for a scrollbar at 320×568 where scrollbar-width is not read, mouse', async () => {
+    expect(scrollbarRoom()).toBeGreaterThan(0)
+    onTestFinished(pointerRulesAs('mouse'))
+    const row = await rowWithBack()
+    row.style.setProperty('scrollbar-width', 'auto')
+    // THE STATE THIS TEST NAMES: the buttons overflow the row, which is where
+    // a scrollbar would be drawn.
+    expect(row.scrollWidth).toBeGreaterThan(row.clientWidth)
+    const { borderTopWidth, borderBottomWidth } = getComputedStyle(row)
+    const borders =
+      Number.parseFloat(borderTopWidth) + Number.parseFloat(borderBottomWidth)
+    expect(row.offsetHeight - borders - row.clientHeight).toBe(0)
+  })
 })

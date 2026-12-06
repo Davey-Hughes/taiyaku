@@ -4022,9 +4022,24 @@ describe('prefetch', () => {
     return { warmed, drawn }
   }
 
+  /**
+   * Fire `load` on every image in the page area, as the browser does once the
+   * view the reader opened on has drawn, and let what that releases run:
+   * fetch-ahead waits for it.
+   */
+  async function drawFirstView(host: HTMLElement) {
+    act(() => {
+      for (const image of pageArea(host).querySelectorAll('img')) {
+        image.dispatchEvent(new Event('load'))
+      }
+    })
+    await settle()
+  }
+
   it('warms the URL the next page is drawn at', async () => {
     const requested = recordImages()
     const host = await open()
+    await drawFirstView(host)
     const { warmed, drawn } = await turn(host, requested)
     // A rung, not full size: jsdom's 1024×768 window at a `devicePixelRatio`
     // of 1 asks for one. Were it ever to ask for full size, a full-size
@@ -4036,6 +4051,7 @@ describe('prefetch', () => {
   it('warms again when a resize moves the rung', async () => {
     const requested = recordImages()
     const host = await open()
+    await drawFirstView(host)
     const before = pages(host)[0]
     vi.stubGlobal('innerWidth', 2000)
     act(() => {
@@ -4052,6 +4068,7 @@ describe('prefetch', () => {
   it('warms again when a zoom moves the rung', async () => {
     const requested = recordImages()
     const host = await open()
+    await drawFirstView(host)
     const before = pages(host)[0]
     measure(pageArea(host), { w: 800, h: 600 })
     press('=')
@@ -4069,6 +4086,7 @@ describe('prefetch', () => {
   it('warms the URL the next page is drawn at, its version included', async () => {
     const requested = recordImages()
     const host = await openVersioned()
+    await drawFirstView(host)
     const { warmed, drawn } = await turn(host, requested)
     expect(drawn).toMatch(/\/raw\/pages\/3\?w=\d+&v=raw-3-2-j1$/)
     expect(warmed).toContain(drawn)
@@ -4092,6 +4110,7 @@ describe('prefetch', () => {
     }
     vi.stubGlobal('Image', RecordingImage)
     const host = await open()
+    await drawFirstView(host)
     const warmed = [...asked]
     expect(warmed.length).toBeGreaterThan(0)
     expect(new Set(warmed.map(([, priority]) => priority))).toEqual(
@@ -4101,6 +4120,81 @@ describe('prefetch', () => {
     await settle()
     const [drawn] = pages(host)
     expect(asked.slice(warmed.length)).toContainEqual([drawn, 'high'])
+  })
+
+  it('warms nothing until the page opened on has drawn', async () => {
+    const requested = recordImages()
+    const host = await open()
+    const held = [...requested]
+    const [drawn] = pages(host)
+    await drawFirstView(host)
+    expect(drawn).toMatch(/\/raw\/pages\/2\?w=\d+$/)
+    expect(held).toEqual([])
+    expect(requested).toContain(drawn.replace('/pages/2?', '/pages/3?'))
+  })
+
+  it('in two pages, asks for both pages at once and warms nothing until both have drawn', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    // Slot 2 opens the pair at slots 2 and 3.
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
+    const requested = recordImages()
+    const host = await open()
+    // The facing page is asked for with the first, not held behind it.
+    expect(pages(host)).toEqual([
+      expect.stringContaining('/raw/pages/3?'),
+      expect.stringContaining('/raw/pages/2?'),
+    ])
+    const [first, second] = pageArea(host).querySelectorAll('img')
+    act(() => {
+      first.dispatchEvent(new Event('load'))
+    })
+    await settle()
+    const one = [...requested]
+    act(() => {
+      second.dispatchEvent(new Event('load'))
+    })
+    await settle()
+    expect(one).toEqual([])
+    expect(requested).not.toEqual([])
+  })
+
+  it('opened in scroll mode, then two pages, warms around the page', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    const requested = recordImages()
+    const host = await open()
+    press('Tab')
+    click(button(host, 'Two pages'))
+    await settle()
+    // No `load` is fired: scroll mode warms nothing and its lazy pages may
+    // never all load, so opening in it has already let fetch-ahead go.
+    expect(pages(host)).toHaveLength(2)
+    expect(requested).not.toEqual([])
+  })
+
+  it('a turn before the first view draws warms once the view on screen has drawn', async () => {
+    const requested = recordImages()
+    const host = await open()
+    press('ArrowLeft')
+    await settle()
+    const [drawn] = pages(host)
+    // Only the turn's own decode, of the page it lands on.
+    const turned = [...requested]
+    await drawFirstView(host)
+    expect(drawn).toMatch(/\/raw\/pages\/3\?w=\d+$/)
+    expect(turned).toEqual([drawn])
+    // The window around slot 3, where the reader now is.
+    expect(new Set(requested.slice(turned.length))).toEqual(
+      new Set([
+        drawn.replace('/pages/3?', '/pages/4?'),
+        drawn.replace('/pages/3?', '/pages/2?'),
+      ]),
+    )
   })
 })
 

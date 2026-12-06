@@ -3710,7 +3710,7 @@ describe('the Configuration screens at 390px', () => {
     )
   })
 
-  it('holds the directory list still while the next listing is read, slow or not', async () => {
+  it('holds the directory list still while the next listing is read, slow or not, and mutes it once the read is said to be slow', async () => {
     await page.viewport(390, 844)
     vi.mocked(librariesApi.listDirs).mockResolvedValue({
       path: '/srv/manga',
@@ -3733,10 +3733,17 @@ describe('the Configuration screens at 390px', () => {
       (host.querySelector('.dir-list') as HTMLElement).getBoundingClientRect()
         .top
     const before = list()
+    const colour = () =>
+      getComputedStyle(host.querySelector('.dir-list button') as HTMLElement)
+        .color
+    const muted = tokenColour(host, '--muted')
+    const drawn = colour()
+    expect(drawn).not.toBe(muted)
     const held = deferred<librariesApi.DirListing>()
     vi.mocked(librariesApi.listDirs).mockReturnValueOnce(held.promise)
     await press(host.querySelector('.dir-list button') as Element)
     expect(list()).toBe(before)
+    expect(colour()).toBe(drawn)
 
     await act(
       () =>
@@ -3748,6 +3755,7 @@ describe('the Configuration screens at 390px', () => {
       'Reading directories…',
     )
     expect(list()).toBe(before)
+    expect(colour()).toBe(muted)
     await act(async () =>
       held.resolve({
         path: '/srv/manga/extra',
