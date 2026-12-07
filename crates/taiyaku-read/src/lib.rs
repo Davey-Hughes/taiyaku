@@ -29,13 +29,13 @@ pub use naming::{
     chapter_number, natural_cmp, part_number, volume_number, volume_number_marked,
     volume_range_marked,
 };
-pub use orientation::{exif_orientation, header_exif_segments};
+pub use orientation::{exif_orientation, header_exif_segments, unambiguous_exif_orientation};
 pub use page_height::median_page_height;
 pub use pages::{
-    Page, PageEntry, PageGuard, archive_page, for_each_member_page, is_page_name, member_digest,
-    member_digest_guarded, member_entry, member_page, member_page_entries, member_page_names,
-    member_page_sizes, member_pages, member_unread_entries, read_edition, read_members_in_order,
-    reader_signature,
+    Page, PageEntry, PageGuard, archive_page, archive_page_bounded, for_each_member_page,
+    is_page_name, member_digest, member_digest_guarded, member_entry, member_page,
+    member_page_entries, member_page_names, member_page_sizes, member_pages, member_unread_entries,
+    read_edition, read_members_in_order, reader_signature,
 };
 
 /// How much a single image decode may allocate.

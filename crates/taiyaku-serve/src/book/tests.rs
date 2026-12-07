@@ -918,13 +918,17 @@ fn a_sentence_is_counted_in_utf16_units_as_the_browser_counts_it() {
 
 /// A one-pixel PNG of the gray `level`, so two images in one archive differ.
 fn png(level: u8) -> Vec<u8> {
+    sized_png(1, 1, level)
+}
+
+fn sized_png(width: u32, height: u32, level: u8) -> Vec<u8> {
     let mut bytes = Vec::new();
-    image::GrayImage::from_pixel(1, 1, image::Luma([level]))
+    image::GrayImage::from_pixel(width, height, image::Luma([level]))
         .write_to(
             &mut std::io::Cursor::new(&mut bytes),
             image::ImageFormat::Png,
         )
-        .expect("a one-pixel image always encodes");
+        .expect("encode the fixture PNG");
     bytes
 }
 
@@ -1121,7 +1125,7 @@ async fn a_books_marks_and_figures_are_sent_in_utf16() {
     );
     assert_eq!(
         en["figures"],
-        serde_json::json!([{"before": 1, "image": 1, "alt": "Map"}]),
+        serde_json::json!([{"before": 1, "image": 1, "alt": "Map", "width": 1, "height": 1}]),
         "the figure whose file is gone is left out"
     );
 }
@@ -1153,9 +1157,9 @@ async fn an_image_set_in_a_link_is_sent_with_the_link() {
     assert_eq!(
         en["figures"],
         serde_json::json!([
-            {"before": 1, "image": 1, "alt": "Ad",
+            {"before": 1, "image": 1, "alt": "Ad", "width": 1, "height": 1,
              "link": {"url": "https://example.com/", "note": false}},
-            {"before": 1, "image": 0, "alt": "Plain"},
+            {"before": 1, "image": 0, "alt": "Plain", "width": 1, "height": 1},
         ])
     );
 }
@@ -1172,7 +1176,8 @@ async fn a_figure_that_is_its_documents_whole_content_is_sent_as_a_page() {
     let book = json_of(get(&one_book(&tmp, "en.epub"), reader()).await).await;
     assert_eq!(
         book["editions"]["en"]["figures"],
-        serde_json::json!([{"before": 0, "image": 0, "alt": "Cover", "page": true}]),
+        serde_json::json!([{"before": 0, "image": 0, "alt": "Cover", "page": true,
+            "width": 1, "height": 1}]),
         "an image that is its document's whole content is sent with \"page\": true"
     );
 }
@@ -1364,7 +1369,7 @@ async fn an_image_filed_in_a_folder_of_its_own_and_named_with_a_space_is_found_a
     let book = json_of(get(&state, reader()).await).await;
     assert_eq!(
         book["editions"]["en"]["figures"],
-        serde_json::json!([{"before": 1, "image": 1, "alt": "Map"}]),
+        serde_json::json!([{"before": 1, "image": 1, "alt": "Map", "width": 1, "height": 1}]),
         "the src, resolved against its document's folder and decoded, names the entry"
     );
     let response = image(&state, reader(), ("en", "1"), None).await;
@@ -1389,6 +1394,7 @@ async fn served_bytes(state: &Arc<crate::ServeState>, index: &str) -> Vec<u8> {
 #[tokio::test]
 async fn an_image_whose_src_differs_from_its_entry_only_by_case_is_sent_and_served() {
     let tmp = crate::test_support::Fixture::new("book-image-case");
+    let map = sized_png(40, 70, 200);
     illustrated_epub_at(
         &tmp,
         "en.epub",
@@ -1397,10 +1403,11 @@ async fn an_image_whose_src_differs_from_its_entry_only_by_case_is_sent_and_serv
             r#"<p>Before.</p>"#,
             r#"<img src="../images/map.PNG" alt="Map"/>"#,
             r#"<p>A<img src="../IMAGES/A.PNG" alt="*"/>b</p>"#,
+            r#"<img src="../Images/Map.png" alt="Map again"/>"#,
         ),
         &[
             ("OEBPS/Images/a.png", &png(10)),
-            ("OEBPS/Images/Map.png", &png(200)),
+            ("OEBPS/Images/Map.png", &map),
         ],
     );
     let state = one_book(&tmp, "en.epub");
@@ -1413,8 +1420,11 @@ async fn an_image_whose_src_differs_from_its_entry_only_by_case_is_sent_and_serv
     let en = &book["editions"]["en"];
     assert_eq!(
         en["figures"],
-        serde_json::json!([{"before": 1, "image": 1, "alt": "Map"}]),
-        "a figure's src names its entry in another case"
+        serde_json::json!([
+            {"before": 1, "image": 1, "alt": "Map", "width": 40, "height": 70},
+            {"before": 2, "image": 1, "alt": "Map again", "width": 40, "height": 70}
+        ]),
+        "both spellings give the dimensions of the same served image"
     );
     assert_eq!(en["blocks"][1]["text"], "Ab");
     assert_eq!(
@@ -1424,7 +1434,145 @@ async fn an_image_whose_src_differs_from_its_entry_only_by_case_is_sent_and_serv
         ]),
         "an inline image's src names its entry in another case"
     );
-    assert_eq!(served_bytes(&state, "1").await, png(200));
+    assert_eq!(served_bytes(&state, "1").await, map);
+}
+
+#[tokio::test]
+async fn figure_sizes_are_restored_from_disk_with_the_jpeg_orientation_applied() {
+    use crate::test_support::{marked_jpeg, with_exif_orientation};
+
+    let tmp = crate::test_support::Fixture::new("book-figure-size-on-disk");
+    let jpeg = with_exif_orientation(&marked_jpeg(96, 160), 6);
+    let uncertain = with_exif_orientation(&jpeg, 1);
+    let mut conflicting = jpeg.clone();
+    // Extend the same APP1 and IFD0 with a second orientation entry.
+    conflicting[4..6].copy_from_slice(&46u16.to_be_bytes());
+    conflicting[20..22].copy_from_slice(&2u16.to_le_bytes());
+    conflicting.splice(34..34, [0x12, 1, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    let path = illustrated_epub(
+        &tmp,
+        "en.epub",
+        concat!(
+            r#"<p>Before.</p><img src="photo.jpg" alt="Rotated"/>"#,
+            r#"<p>Between.</p><img src="uncertain.jpg" alt="Uncertain"/>"#,
+            r#"<img src="conflicting.jpg" alt="Conflicting"/><p>After.</p>"#,
+        ),
+        &[
+            ("photo.jpg", &jpeg),
+            ("uncertain.jpg", &uncertain),
+            ("conflicting.jpg", &conflicting),
+        ],
+    );
+    let state = one_book(&tmp, "en.epub");
+    let digest = crate::test_support::sha256_of(&path);
+    read_in(&read_cache(), Some(&state.book_cache_dir()), &digest, &path)
+        .expect("prepare the book without warming the route's memory cache");
+    std::fs::write(&path, "no zip: a restore reads nothing of the file").unwrap();
+
+    let book = json_of(get(&state, reader()).await).await;
+    assert_eq!(
+        book["editions"]["en"]["figures"],
+        serde_json::json!([
+            {"before": 1, "image": 1, "alt": "Rotated", "width": 160, "height": 96},
+            {"before": 2, "image": 2, "alt": "Uncertain"},
+            {"before": 2, "image": 0, "alt": "Conflicting"}
+        ])
+    );
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(data.len()).unwrap().to_be_bytes();
+    let mut chunk = [length.as_slice(), kind, data].concat();
+    let crc = crc32fast::hash(&chunk[4..]);
+    chunk.extend_from_slice(&crc.to_be_bytes());
+    chunk
+}
+
+#[test]
+fn png_figure_size_uses_checked_chunks_without_decoding_ancillary_metadata() {
+    let png = sized_png(40, 70, 200);
+    let with_chunk = |kind, data: &[u8]| {
+        let mut bytes = png.clone();
+        bytes.splice(33..33, png_chunk(kind, data));
+        bytes
+    };
+    // A small malformed compressed-text chunk (no compression method). Its
+    // contents are immaterial to the image's layout.
+    let with_text = with_chunk(b"zTXt", b"Comment\0");
+    assert_eq!(figure_size("image/png", &with_text), Some((40, 70)));
+    // Only a real eXIf chunk warrants dropping the hint, not a string in a chunk.
+    let mentions_exif = with_chunk(b"tEXt", b"Comment\0eXIf");
+    assert_eq!(figure_size("image/png", &mentions_exif), Some((40, 70)));
+    let with_exif = with_chunk(b"eXIf", b"II\x2a\0");
+    assert_eq!(figure_size("image/png", &with_exif), None);
+    let mut truncated_chunk = mentions_exif;
+    truncated_chunk[33..37].copy_from_slice(&256u32.to_be_bytes());
+    assert_eq!(figure_size("image/png", &truncated_chunk), None);
+    let mut bad_header = png;
+    bad_header[32] ^= 1;
+    assert_eq!(figure_size("image/png", &bad_header), None);
+
+    let ihdr = png_chunk(b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 1, 3, 0, 0, 0]);
+    let palette = png_chunk(b"PLTE", &[0, 0, 0, 255, 255, 255]);
+    // One unfiltered row, with palette indices 0 and 1.
+    let compressed = b"\x78\x9c\x63\x70\x00\x00\x00\x42\x00\x41";
+    let idat = png_chunk(b"IDAT", compressed);
+    let iend = png_chunk(b"IEND", b"");
+    let indexed =
+        |chunks: &[&[u8]]| [b"\x89PNG\r\n\x1a\n".as_slice(), &ihdr, &chunks.concat()].concat();
+    let bad_crc = |chunk: &[u8]| {
+        let mut corrupt = chunk.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        corrupt
+    };
+    let intact = indexed(&[&palette, &idat, &iend]);
+    assert_eq!(figure_size("image/png", &intact), Some((2, 1)));
+    let first_idat = png_chunk(b"IDAT", &compressed[..5]);
+    let second_idat = png_chunk(b"IDAT", &compressed[5..]);
+    let adjacent = indexed(&[&palette, &first_idat, &second_idat, &iend]);
+    assert_eq!(figure_size("image/png", &adjacent), Some((2, 1)));
+    let bad_palette = indexed(&[&bad_crc(&palette), &idat, &iend]);
+    assert!(crate::cover::image_dimensions(&bad_palette).is_err());
+    let unexpected_hints = [
+        ("bad palette CRC", bad_palette),
+        ("missing palette", indexed(&[&idat, &iend])),
+        ("late palette", indexed(&[&idat, &palette, &iend])),
+        (
+            "duplicate palette",
+            indexed(&[&palette, &palette, &idat, &iend]),
+        ),
+        (
+            "palette too large for bit depth",
+            indexed(&[&png_chunk(b"PLTE", &[0; 9]), &idat, &iend]),
+        ),
+        ("bad IDAT CRC", indexed(&[&palette, &bad_crc(&idat), &iend])),
+        (
+            "empty image data",
+            indexed(&[&palette, &png_chunk(b"IDAT", b""), &iend]),
+        ),
+        (
+            "split IDAT run",
+            indexed(&[
+                &palette,
+                &first_idat,
+                &png_chunk(b"tEXt", b"Comment\0gap"),
+                &second_idat,
+                &iend,
+            ]),
+        ),
+        ("bad IEND CRC", indexed(&[&palette, &idat, &bad_crc(&iend)])),
+        (
+            "unknown critical chunk",
+            indexed(&[&palette, &png_chunk(b"ABCD", b""), &idat, &iend]),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(label, bytes)| figure_size("image/png", &bytes).map(|_| label))
+    .collect::<Vec<_>>();
+    assert!(
+        unexpected_hints.is_empty(),
+        "hints for {unexpected_hints:?}"
+    );
 }
 
 #[tokio::test]
@@ -1563,7 +1711,7 @@ async fn an_image_the_archive_lists_twice_is_one_name_to_a_src_in_another_case()
     let book = json_of(get(&state, reader()).await).await;
     assert_eq!(
         book["editions"]["en"]["figures"],
-        serde_json::json!([{"before": 1, "image": 0, "alt": "E"}]),
+        serde_json::json!([{"before": 1, "image": 0, "alt": "E", "width": 1, "height": 1}]),
         "a name the archive lists twice is one name to fold, not two alike"
     );
     assert_eq!(served_bytes(&state, "0").await, png(200));
@@ -3166,8 +3314,8 @@ async fn a_book_images_tag_carries_its_format_version() {
 /// The digest [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
 /// expects of its fixture under [`BOOK_CACHE_VERSION`].
 const KEPT_OUTPUT: (u32, &str) = (
-    1,
-    "87364c9292a8aeb2f05115548af69587e267e661c5bc9fc3d44b9200765abd10",
+    3,
+    "866dff261c1d84ecbbe4e8f52dbd26212c48dceb3316c81e107e50a59b0e02cf",
 );
 
 /// The aligner-only pair [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]

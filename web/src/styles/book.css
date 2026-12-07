@@ -334,6 +334,24 @@
   max-block-size: var(--page-block, 100cqb);
 }
 
+/* Keep the fitted proportions before the image loads: WebKit can size its
+ * placeholder using a different ratio than the HTML dimensions. The inline
+ * cap uses the block-axis limit, with the physical axes swapped in vertical text. */
+.book-text[data-paged] .book-figure img[width][height] {
+  aspect-ratio: var(--figure-ratio);
+  max-inline-size: min(
+    100%,
+    calc(var(--page-block, 100cqb) * var(--figure-ratio))
+  );
+}
+
+.book-text[data-paged][data-vertical] .book-figure img[width][height] {
+  max-inline-size: min(
+    100%,
+    calc(var(--page-block, 100cqb) / var(--figure-ratio))
+  );
+}
+
 /* A page of the book's own, a cover or a full-page illustration
  * (`data-page-image`): paged, a page high, so nothing shares its page, and
  * that high before its image loads, so loading it moves no text; its image is

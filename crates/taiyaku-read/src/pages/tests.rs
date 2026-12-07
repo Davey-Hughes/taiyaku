@@ -1,6 +1,72 @@
 use super::*;
 use crate::test_support::TempDir;
 
+#[test]
+fn bounded_archive_reads_charge_packed_bytes_and_leave_other_codecs_to_ordinary_reads() {
+    use std::io::Write as _;
+    use zip::CompressionMethod::{Deflated, Stored, Zstd};
+
+    let dir = TempDir::new("bounded-zip-input");
+    let path = dir.join("figures.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    for (name, method) in [
+        ("stored.png", Stored),
+        ("deflated.png", Deflated),
+        ("bad-crc.png", Deflated),
+        ("zstd.png", Zstd),
+    ] {
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        zip.start_file(name, options).unwrap();
+        zip.write_all(b"x").unwrap();
+    }
+    zip.finish().unwrap();
+
+    let (packed, bad_crc_offset) = {
+        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let packed = zip.by_name("deflated.png").unwrap().compressed_size();
+        let bad = zip.by_name("bad-crc.png").unwrap();
+        assert_eq!(bad.compressed_size(), packed);
+        (
+            packed,
+            usize::try_from(bad.central_header_start()).unwrap() + 16,
+        )
+    };
+    assert!(packed > 2, "deflate framing outweighs the one-byte output");
+    let mut archive = std::fs::read(&path).unwrap();
+    archive[bad_crc_offset] ^= 1;
+    std::fs::write(&path, archive).unwrap();
+
+    let mut remaining = packed;
+    let over_member_cap = archive_page_bounded(&path, "deflated.png", packed - 1, &mut remaining);
+    assert!(
+        over_member_cap.is_none(),
+        "packed size exceeds the member cap"
+    );
+    assert_eq!(remaining, packed, "rejected before reading the member");
+
+    let mut remaining = packed - 1;
+    let over_total_cap = archive_page_bounded(&path, "deflated.png", 512, &mut remaining);
+    assert!(
+        over_total_cap.is_none(),
+        "packed size exceeds the remaining budget"
+    );
+    assert_eq!(remaining, packed - 1);
+
+    let mut remaining = packed * 2;
+    assert!(archive_page_bounded(&path, "bad-crc.png", 512, &mut remaining).is_none());
+    assert_eq!(remaining, packed, "CRC failure still costs packed bytes");
+    let page = archive_page_bounded(&path, "deflated.png", 512, &mut remaining).unwrap();
+    assert_eq!(page.bytes, b"x");
+    assert_eq!(remaining, 0, "both reads exhausted the budget");
+
+    let mut remaining = 512;
+    assert!(archive_page_bounded(&path, "zstd.png", 512, &mut remaining).is_none());
+    assert_eq!(remaining, 512, "rejected codec is never opened");
+    assert_eq!(archive_page(&path, "zstd.png").unwrap().bytes, b"x");
+    let page = archive_page_bounded(&path, "stored.png", 512, &mut remaining).unwrap();
+    assert_eq!(page.bytes, b"x");
+}
+
 /// A member that yields no pages is almost always a mistake, and saying
 /// nothing about it is the worst possible response. The error has to name
 /// what it found instead.
