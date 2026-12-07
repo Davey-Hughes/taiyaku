@@ -59,17 +59,26 @@ export function whenSignedOut(handler: () => void): void {
 /**
  * `fetch`, with the one status this module answers structurally.
  *
- * Every call below goes through this rather than calling `fetch` directly,
+ * Foreground calls go through this rather than calling `fetch` directly,
  * except `login` (its doc says why) and `logout`. `pageUrl` and `thumbUrl`
  * do not fetch: they return URLs for an `<img src>`, so the browser fetches
  * them and a 401 there shows as a broken image rather than reaching any code
  * here — which is why `Gate.tsx` asks `me()` on load instead of waiting to be
  * told by a page that failed to draw.
  */
-const request = async (input: string, init?: RequestInit) => {
+const request = async (
+  input: string,
+  init?: RequestInit,
+  isResponseCurrent?: () => boolean,
+) => {
   // Forwarded without an explicit `undefined` when there is no init, so the
   // call `fetch` sees is byte-for-byte a direct `fetch(input)`.
   const res = init === undefined ? await fetch(input) : await fetch(input, init)
+  // An obsolete response must not sign out the current session, even if
+  // a delayed expiry timer hasn't aborted the request yet.
+  init?.signal?.throwIfAborted()
+  if (isResponseCurrent?.() === false)
+    throw new DOMException('The response is no longer current', 'AbortError')
   if (res.status === 401) {
     // Fired before the throw, so a caller that swallows the rejection — a
     // progress write does, deliberately, since a failed position write is not
@@ -82,24 +91,32 @@ const request = async (input: string, init?: RequestInit) => {
 }
 
 /**
- * A guarded `GET` returning JSON.
- *
- * Exported for `library.ts`, which is a second module of calls against the
- * same server and the same session. A second `fetch` wrapper there would be a
- * second place for the 401 rule to be forgotten, which is the exact failure
- * `whenSignedOut` above exists to have fixed once.
- *
  * **A non-2xx throws the body along with the status, the same as `sendJson`
- * below and for the same reason.** The read routes it serves are where leaving
- * the body out would cost the most: `listProposals` and `proposalDetail` both
- * come through here, `Routes.tsx` puts no admin guard on `/proposals`, and so
- * a reader who types that URL would be shown `"/api/library/proposals: 403"`
- * while the server's own sentence — the proposals inbox is an administrator's
- * — would be read off the wire and dropped.
+ * below:** that preserves the server's explanation for readers who reach
+ * `/proposals` without the permissions to see the inbox.
  */
-export async function getJson<T>(path: string): Promise<T> {
-  const res = await request(path)
+async function checkedResponse(path: string, res: Response): Promise<Response> {
   if (!res.ok) throw new Error(`${path}: ${res.status} ${await res.text()}`)
+  return res
+}
+
+/** Ask the server to check access and return the raw validator result. */
+export async function revalidateResponse(
+  path: string,
+  tag: string,
+  signal: AbortSignal,
+  isResponseCurrent: () => boolean,
+): Promise<Response> {
+  const res = await request(
+    path,
+    { headers: { 'If-None-Match': tag }, cache: 'no-store', signal },
+    isResponseCurrent,
+  )
+  return res.status === 304 ? res : checkedResponse(path, res)
+}
+
+export async function getJson<T>(path: string): Promise<T> {
+  const res = await checkedResponse(path, await request(path))
   return (await res.json()) as T
 }
 

@@ -380,9 +380,13 @@ export const search = (q: string, library?: number) =>
 
 export const status = () => getJson<LibraryStatus>('/api/library/status')
 
+export function hasBookEdition(w: WorkCard): boolean {
+  return w.editions.some((e) => e.book)
+}
+
 /** Where a work opens: the book reader for a work with a book edition. */
 export function readerPath(w: WorkCard): string {
-  const reader = w.editions.some((e) => e.book) ? 'book' : 'read'
+  const reader = hasBookEdition(w) ? 'book' : 'read'
   return `/${reader}/${w.slug}`
 }
 

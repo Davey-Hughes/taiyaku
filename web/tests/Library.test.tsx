@@ -19,6 +19,7 @@ import {
   vi,
 } from 'vitest'
 import type { Me } from '../src/api'
+import { clearBookPreload } from '../src/bookPreload'
 import {
   BrowseControlsContext,
   type BrowsePrefs,
@@ -36,6 +37,7 @@ import { invalidateLibraryViews } from '../src/pageReads'
 import { Reveals } from '../src/pageSlot'
 import { PHONE_LAYOUT_PARTS } from '../src/phoneLayout'
 import { NAMESPACE } from '../src/prefs'
+import { preloadReaderForPath } from '../src/routeChunks'
 import { SCAN_POLL_MS } from '../src/config'
 import type { ScanFeed } from '../src/scanFeed'
 import { SEARCH_BOX_ID } from '../src/searchHits'
@@ -2769,6 +2771,127 @@ describe('the library page’s View panel — spec §2', () => {
     expect(viewButton(host)).toBe(button)
     expect(button.getAttribute('aria-expanded')).toBe('false')
     expect(panel.hidden).toBe(true)
+  })
+})
+
+describe('Continue ebook intent', () => {
+  const viewer: Me = {
+    user_id: 1,
+    admin: false,
+    can_download: false,
+    can_stream: true,
+    can_stamp: false,
+  }
+  const comic = work({ slug: 'comic' })
+  const ebook = (slug: string, missing = 0) => ({
+    ...work({ slug }),
+    editions: [
+      { ...comic.editions[0], missing },
+      { ...comic.editions[0], key: 'ebook', book: true },
+    ],
+  })
+
+  async function row(continuing: library.WorkCard[], who = viewer) {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockReturnValue(deferred<Response>().promise)
+    vi.stubGlobal('fetch', fetch)
+    vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
+    vi.mocked(library.home).mockResolvedValue({
+      continuing,
+      added: [],
+      read: [],
+    })
+    const host = await show(who)
+    const link = (path: string) => {
+      const anchor = host.querySelector<HTMLAnchorElement>(
+        `.continue a[href="${path}"]`,
+      )
+      if (!anchor) throw new Error(`No Continue anchor for ${path}`)
+      return anchor
+    }
+    const bookGets = () =>
+      fetch.mock.calls
+        .map(([url]) => url)
+        .filter((url) => String(url).endsWith('/book'))
+    return { host, link, fetch, bookGets }
+  }
+
+  function enter(link: HTMLAnchorElement, pointerType = 'mouse') {
+    link.dispatchEvent(
+      new PointerEvent('pointerover', { bubbles: true, pointerType }),
+    )
+  }
+
+  afterEach(() => {
+    clearBookPreload()
+    vi.mocked(preloadReaderForPath).mockClear()
+    vi.unstubAllGlobals()
+  })
+
+  it('warms only the first readable Continue ebook on mouse enter or keyboard focus', async () => {
+    const { link, fetch, bookGets } = await row([
+      comic,
+      ebook('first'),
+      ebook('second'),
+    ])
+    act(() => {
+      enter(link('/read/comic'))
+      enter(link('/book/second'))
+      enter(link('/book/first'))
+      enter(link('/book/first'))
+    })
+    expect(
+      vi.mocked(preloadReaderForPath).mock.calls.map(([path]) => path),
+    ).toEqual(
+      expect.arrayContaining(['/read/comic', '/book/second', '/book/first']),
+    )
+    expect(bookGets()).toEqual(['/api/works/first/book'])
+
+    clearBookPreload()
+    fetch.mockClear()
+    act(() => {
+      link('/book/second').focus()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }))
+      link('/book/first').focus()
+    })
+    expect(bookGets()).toEqual(['/api/works/first/book'])
+  })
+
+  it('ignores touch and pointer-induced focus', async () => {
+    const { link, bookGets } = await row([ebook('first')])
+    const first = link('/book/first')
+    const pressAndFocus = () => {
+      first.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+      first.focus()
+    }
+    act(() => {
+      enter(first, 'touch')
+      pressAndFocus()
+    })
+    expect(bookGets()).toEqual([])
+    expect(preloadReaderForPath).toHaveBeenCalledWith('/book/first')
+    act(() => {
+      first.blur()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }))
+      first.focus()
+    })
+    expect(bookGets()).toEqual(['/api/works/first/book'])
+  })
+
+  it('skips unavailable works and viewers without streaming', async () => {
+    const missing = ebook('missing', 1)
+    const first = ebook('first')
+    const available = await row([missing, first])
+    expect(available.host.querySelector('a[href="/book/missing"]')).toBeNull()
+    expect(available.host.querySelector('.continue .unreadable')).not.toBeNull()
+    act(() => enter(available.link('/book/first')))
+    expect(available.bookGets()).toEqual(['/api/works/first/book'])
+
+    clearBookPreload()
+    const restricted = await row([first], { ...viewer, can_stream: false })
+    act(() => enter(restricted.link('/book/first')))
+    expect(restricted.bookGets()).toEqual([])
   })
 })
 
