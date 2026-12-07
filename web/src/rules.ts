@@ -21,12 +21,13 @@
 import { getJson, sendJson } from './api'
 import type { Derived, Root } from './config'
 
-/** The four values `rule.kind` holds — `rules.rs`'s own `FromStr`. */
+/** The five values `rule.kind` holds — `rules.rs`'s own `FromStr`. */
 export const RULE_KINDS = [
   'prefix',
   'regex',
   'builtin-volume',
   'builtin-chapter',
+  'builtin-series',
 ] as const
 
 /** Which of a `rel_path`'s three derived strings a rule is tested against. */
@@ -57,6 +58,11 @@ export interface Rule {
   set_kind: string | null
   set_language: string | null
   note: string | null
+  /**
+   * Whether this is seeded rule 1 as the person edited or turned it off, which
+   * the migration to the directory rule kept: true on that rule alone.
+   */
+  kept_seed: boolean
 }
 
 /** What a proposed list would change — the Impact tab. */
@@ -77,7 +83,8 @@ export interface Impact {
 
 /** Where one member sits. */
 export interface Placement {
-  series: string
+  /** `null` for a work in no series. */
+  series: string | null
   work: string
   edition: string
 }
@@ -108,8 +115,8 @@ export interface Row {
  *
  * **An observation, not a complaint — O95.** Calling it a conflict would make
  * the editor offer a reorder as the fix: on the shipped seeded defaults, rule
- * 4 overriding rule 1's series is what folds a colour edition into its main
- * series, and the reorder is the one thing that breaks it.
+ * 4 overriding the directory rule's series is what folds a colour edition
+ * into its main series, and the reorder is the one thing that breaks it.
  *
  * *(Only where the directory does not qualify the filename's series. A
  * qualifying directory such as `Death Note (Colored Council)` is its own
@@ -362,6 +369,7 @@ export function fromDocument(doc: RuleDoc[], roots: Root[]): Rule[] {
       set_kind: entry.set_kind,
       set_language: entry.set_language,
       note: entry.note,
+      kept_seed: false,
     }
   })
 }
@@ -403,6 +411,7 @@ export function blankRule(ordinal: number): Rule {
     set_kind: null,
     set_language: null,
     note: null,
+    kept_seed: false,
   }
 }
 
@@ -414,10 +423,9 @@ function firstNamed(...values: Array<string | null>): string | undefined {
 /**
  * What a rule is called in the list.
  *
- * **`note` leads**, so a `builtin-volume` or `builtin-chapter` rule — empty
- * pattern, setting nothing — is named by its note. Without `note` in the
- * chain, such a rule would read `new rule` permanently while carrying a
- * perfectly good note.
+ * **`note` leads**, so a builtin rule — empty pattern, setting nothing — is
+ * named by its note. Without `note` in the chain, such a rule would read
+ * `new rule` permanently while carrying a perfectly good note.
  *
  * **Empty strings fall through, not just `null`.** A `??` chain cannot see
  * `''`, and a trailing `|| 'new rule'` would catch it for the last item only
@@ -456,16 +464,18 @@ export function ruleMechanism(rule: Rule): string {
       ? ['volume']
       : rule.kind === 'builtin-chapter'
         ? ['chapter']
-        : (
-            [
-              [rule.set_series, 'series'],
-              [rule.set_edition_key, 'edition'],
-              [rule.set_kind, 'kind'],
-              [rule.set_language, 'language'],
-            ] as const
-          )
-            .filter(([value]) => value !== null && value !== '')
-            .map(([, name]) => name)
+        : rule.kind === 'builtin-series'
+          ? ['series']
+          : (
+              [
+                [rule.set_series, 'series'],
+                [rule.set_edition_key, 'edition'],
+                [rule.set_kind, 'kind'],
+                [rule.set_language, 'language'],
+              ] as const
+            )
+              .filter(([value]) => value !== null && value !== '')
+              .map(([, name]) => name)
   return sets.length > 0
     ? `${how} on ${rule.match_on} → ${sets.join(', ')}`
     : `${how} on ${rule.match_on}`

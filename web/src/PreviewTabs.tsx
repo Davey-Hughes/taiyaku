@@ -9,14 +9,14 @@
  * count is on the tab strip itself, visible from wherever you are.
  *
  * **The fourth tab states, and does not correct — O95.** On a library holding
- * nothing but the four rules migration 3 seeds, the one row it draws is rule 4
- * reading a series from the filename over rule 1 reading it from the directory
- * — which is **what folds a colour edition into its main series**, and moving
- * rule 4 above rule 1 is the one thing that breaks it. So the row states what
- * happens, draws the two values it happened between, and offers reorder and
- * edit as *options* rather than as fixes: that reads right for a deliberate
- * layering and for a genuine mistake both, and no detector can tell those
- * apart, because the difference is intent.
+ * nothing but the four seeded rules, the one row it draws is rule 4 reading a
+ * series from the filename over the directory rule reading it from the
+ * directory — **what folds a colour edition into its main series** — and
+ * moving rule 4 above the directory rule is the one thing that breaks it. So
+ * the row states what happens, draws the two values it happened between, and
+ * offers reorder and edit as *options* rather than as fixes: that reads right
+ * for a deliberate layering and for a genuine mistake both, and no detector
+ * can tell those apart, because the difference is intent.
  *
  * *(O89: only where the directory does not qualify the filename's series. A
  * qualifying directory such as `Death Note (Colored Council)` is its own

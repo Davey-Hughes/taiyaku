@@ -37,6 +37,7 @@ const rule: Rule = {
   set_kind: null,
   set_language: null,
   note: null,
+  kept_seed: false,
 }
 
 const roots: Root[] = [

@@ -37135,3 +37135,173 @@ work read 572.4 and 553.9.
   is this desktop's), TLS and HTTP/2 (plain HTTP/1.1 to 127.0.0.1), a real
   radio link (Chromium's throttling over loopback), a long-lived server, and a
   page turn in the moment after a comic opens.
+
+## Books with no series, PR 2: the scan rule (2026-12-06)
+
+A scan files a book under a series only where its directory holds several
+books or numbered ones; every other readable book is a work in no series.
+The second of the three PRs of
+`docs/superpowers/specs/2026-12-02-books-with-no-series-design.md`, which
+the owner approved on 2026-12-02. `docs/status.md` says what is built and,
+as O713, what closed; it opens O709 to O712, O715, O793 to O798 and
+O820 to O822, and adds a line to O246 and to O243. The plan is
+`docs/superpowers/plans/2026-12-02-books-no-series-2-scan-rule.md`; the
+logs of its runs are under `.superpowers/sdd/books-no-series-2-evidence/`,
+which is not committed.
+
+### The choices the design left to the builder
+
+- **The rule is a rule kind, `builtin-series`, in the `rule` table.** So it
+  sits where seeded rule 1 sat, shows in the rule list, and can be turned
+  off or dragged; `Engine::resolve` takes the root's `Shape` as a
+  parameter, so the compiler found every caller.
+- **The shape is read from the root's scan entries, in every caller:** the
+  derive, the rule preview and the proposals' dry run. A paused root's is
+  read from the entries `frozen_entries` passes, since a paused directory's
+  works stay as they were until Scan (O320).
+- **A directory of images is a book** where it has pages and no directory
+  and no readable book file beneath it; a sidecar beside the pages does not
+  make it a container. A directory with no volume that holds another root's
+  directory is no member, since its page count is the walk's from before
+  the nesting; a volume directory holding one stays a member (O246).
+- **A chapter number makes a book numbered,** so every directory of
+  chapters keeps its series: no manga series may come apart.
+- **A root's top directory is never read as a volume of a series above
+  it,** since a root is no series; the plan made no exception at a root's
+  top, and the whole-branch review added this one. One named with its
+  range, as `Berserk v01-03 (Digital)`, is the series directory of the
+  books it holds, and a root holding a directory per volume has a series
+  per directory, as seeded rule 1 gave them. Below the top a volume
+  directory belongs to the directory above it.
+- **The directory rule takes seeded rule 1's place.** Where rule 1 is as
+  seeded the migration gives the directory rule its ordinal, so a rule a
+  person dragged above or below rule 1 stays on that side of it, and where
+  two rules give a book a series the later decides; the plan put the
+  directory rule first in every case, and the whole-branch review changed
+  that. Where rule 1 was kept or is gone, it goes first, below every other
+  rule, so every later rule that gives a series wins over it, but for O89's
+  restored qualifier. Its series counts as read from the directory, for
+  O89's restored qualifier, never as a literal decision.
+- **A rule 1 a person edited or turned off is marked by a new column,
+  `rule.kept_seed`.** Only the migration sets it; an editor save writes a
+  rule back by id and keeps it, and an export does not carry it, since an
+  imported rule is the importer's own. Where O89 restores the directory
+  rule's series over a kept rule 1 edited to capture the series from the
+  name, the later of the two does not decide.
+- **A work in no series is keyed by its path,** or, where a rule captured a
+  title, by that title scoped by the directory above the book's own, so a
+  title rule still groups translations under one author's directory, and
+  two books of one title under different directories above their own stay
+  two works. Its volume stays on its work row and out of its key, so two
+  series-less `1 - …` books never share one. A root's own entry keys by the
+  root directory's name: its path, `""`, names nothing, so every such root
+  would fold into one work.
+- **Finding a row across a series change.** `held_work`'s volume probe is
+  for a group with a series and a volume. Its path probes take a row in the
+  group's series or in none, and, for a group in no series, in any; after a
+  missed volume probe they take only a row in no series. A group joining a
+  series, or in none, takes no row another group's edition hashes to, so a
+  book renamed as a new file takes its old name keeps its row. A group in a
+  series with no volume is left unguarded, since a work placed at a path by
+  hand takes the files that appear there (O793).
+- **A chapter-only directory in no series** is counted as an unattached
+  chapter directory and raises no proposal, whose subject is a series row.
+  Its chapters take part in content matching as any loose chapter does,
+  since the lookup asks by content; where one goes that no volume anchors
+  is content matching PR 5c's decision.
+- **A group in no series takes no part in content joins,** as host, guest
+  or follower: books are not fingerprinted, and a series-less volume had no
+  work before.
+- **The preview counts a book that leaves its series as moved, not lost.**
+  `grouping` left-joins series, and a series is emptied only where none of
+  its members before has a series after and it is gone after, so one that a
+  book leaves as another joins is not.
+- **`taiyaku library derive`** derives and raises with no walk, so a copy
+  of a store whose directories are elsewhere, or must not be walked, can be
+  derived: the check below ran on it.
+
+### The owner's rulings
+
+- **The kept rule's words** (2026-12-05, on the prototype): approved as
+  built, and the owner will refine them later. The scan report says "Rule
+  N, “name”, is your own version of the seeded rule that took the series
+  from the first directory under the root, so it is kept.", adding "It is
+  off." where it is off, and the rule list says the same of the rule. The
+  CLI quotes the name with backticks, as it quotes every name. The words
+  claim no order of the rules, because a drag reorders them.
+- **The real material** (2026-12-05): the Inferno parting, "yes I think so,
+  but it would be good to see in the web ui"; Arden Third Series as a
+  series, The Hobbit as The Lord of the Rings' volume 0, the two Greek
+  Tragedies series, and Violet Evergarden - Extras as its own series with
+  the edition proposal: yes to each.
+- **The Inferno, seen** (2026-12-05): served from a fresh store holding the
+  owner's exported rules and a scan of the ebook check's Books copy by this
+  branch, The Divine Comedy (Anchor, Hollander) holds volumes 1 to 3, the
+  Anchor Inferno its volume 1, and the Bantam Inferno stands alone. The
+  owner: "ok looks good".
+- **Two follow-ups** (2026-12-05), filed as O797 and O798: sort the library
+  by author, and sort a title past a leading article, as "The Odyssey"
+  under O.
+
+### Four real stores, before and after
+
+Copies of four stores were derived by `library derive` with a build of main
+given this branch's `library derive`, and with this branch, against a
+prediction written before the first run: the manga test library's store,
+the ebook check's Light Novels and Books stores, and the NAS's own backup.
+Rule 1 was as seeded in all four, so the directory rule took its place and
+no rule is kept.
+
+- The prediction held for every book it named as standing alone: in the
+  manga test library exactly Look Back; Sayonara, Eri; Uzumaki (Deluxe
+  Edition 3-in-1); and Bisque Doll de Chu ♡ stand alone; in Light Novels
+  and on the NAS exactly Royal Academy Stories, the only change on the NAS;
+  in Books every book in a directory of its own stands alone and the
+  numbered directories are series.
+- No reader row changed its work in any copy, and no work was emptied.
+- In Books, a series directory below the first directory now names its
+  series, as Arden Third Series or The Lord of the Rings, whose `0 - `
+  book, The Hobbit, is its volume 0; three Complete Greek Tragedies
+  directories are one series. A book whose series changed keeps its work,
+  with new edition and member rows; page flags and an edition's own credits
+  move with it.
+- Books' count of unreadable entries falls from 360 to 3: a directory in
+  no series that would not be a member is passed over uncounted.
+- Books raises one proposal, Violet Evergarden - Extras as an edition of
+  Violet Evergarden, which Light Novels' store already had open.
+- Of the translation pairs a title rule groups, only Inferno parts: the
+  Anchor translation is The Divine Comedy's volume 1 and the Bantam one
+  stands alone. The Bantam file's old edition stays on the volume beside
+  its new work, which is O243's shape (c) by another route, the same on
+  main for a rule that titles a grouped translation apart.
+- A prediction was wrong in both builds alike: O89's restored qualifier
+  keeps four manga directory names over seeded rule 4's capture.
+
+### Limits filed rather than fixed
+
+- **O794:** a book that moves between two named series on the derive its
+  bytes change is found by no probe, so it takes a new work and its
+  readers' rows stay on the old one. On the upgrade that needs a book under
+  a series directory below the first directory, re-downloaded since the
+  last scan.
+- **O715:** a work placed by hand in another series is taken back by its
+  own unchanged files where their group is written first, as a book alone
+  in its directory always is; read, not run, before this PR.
+- **O793:** a book with no volume in a series, renamed as a new file takes
+  its old name, leaves its row to the new file; main's probe is the same,
+  read, not run.
+- **O820:** an import mints its rules' ids from 1, so migration 38 reads an
+  imported store's first rule as seeded rule 1.
+- **O821:** the choice between a paused root's frozen shape and every row's
+  is written three times; the proposals' dry run builds the frozen one with
+  the rules as they stand, which agrees while the rule asked about gives no
+  volume or chapter, as a proposal's own rule gives none.
+- **O822:** a hand-made `builtin-volume` rule on the path reads the first
+  directory's leading number.
+
+### For the next PRs
+
+- **PR 3's plan:** `derive::held_work`'s path probes compare
+  `work.volume`, which holds a hand volume, with the group's derived one, so
+  once a person can give a standalone book a volume, neither path probe
+  finds its row and only its unchanged bytes do.

@@ -613,22 +613,22 @@ pub(crate) fn library_with_the_seeded_defaults() -> FixtureLibrary {
 /// do not — `Death Note (Colored Council)/Death Note v01.cbz` and
 /// `Chainsaw Man - Digital Colored Comics/Chainsaw Man v01.cbz`.
 ///
-/// **Nothing is added to the seeded four.** That is the point: migration 3's
-/// rule 1 reads the series from the directory, its rule 4 reads it from the
-/// filename "where it repeats it", and rule 4 wins on ordinal — the fold of a
-/// colour edition into its main series that `docs/status.md`'s O95 defends.
+/// **Nothing is added to the seeded four.** That is the point: the directory
+/// rule reads the series from the directory, seeded rule 4 from the filename
+/// "where it repeats it", and rule 4 wins on ordinal — the fold of a colour
+/// edition into its main series that `docs/status.md`'s O95 defends.
 ///
 /// **This shape is reconciled — `docs/status.md`, O89.** The directory
 /// qualifies the filename's captured series — `Death Note` is a prefix of
 /// `Death Note (Colored Council)`, and `Chainsaw Man` a prefix of
-/// `Chainsaw Man - Digital Colored Comics` — so rule 1's own value stands and
-/// rule 4's capture is not an override, which this fixture's test
+/// `Chainsaw Man - Digital Colored Comics` — so the directory rule's value
+/// stands and rule 4's capture is not an override, which this fixture's test
 /// `a_directory_that_qualifies_the_filenames_series_is_not_an_override` pins.
 ///
-/// **The directory rows themselves contribute nothing**: rule 1's
-/// `^(?<series>[^/]+)/` needs a separator a bare directory `rel_path` does not
-/// have, and rule 4's `^(?<series>.+?)[ _-]+v` needs a `v` after a separator
-/// that neither directory name carries.
+/// **The directory rows themselves contribute nothing**: the root holds them,
+/// and a root is never a series directory, so the directory rule names none,
+/// and rule 4's `^(?<series>.+?)[ _-]+v` needs a `v` after a separator that
+/// neither directory name carries.
 pub(crate) fn library_with_colour_edition_directories() -> FixtureLibrary {
     let dir = tempdir("preview-colour-edition-directories");
     for (directory, file) in [
@@ -646,6 +646,28 @@ pub(crate) fn library_with_colour_edition_directories() -> FixtureLibrary {
         let conn = library.conn();
         let root = crate::scan::add_root(&conn, dir.path()).expect("adding the root");
         crate::scan::scan_root(&conn, &root).expect("scanning the root");
+    }
+    FixtureLibrary { library, dir }
+}
+
+/// `Mises/Ludwig von Mises - Human Action.cbz`, derived, then
+/// `Mises/Socialism.cbz` walked beside it and the directory paused before a
+/// derive reads it. Over every row `Mises` holds two books, so seeded rule 4
+/// reads `Ludwig` from the first one's name; over what a paused derive passes
+/// it holds one, so the book stands alone (O320).
+pub(crate) fn library_with_a_lone_book_paused_beside_one_waiting() -> FixtureLibrary {
+    let dir = tempdir("paused-lone-book");
+    let mises = dir.path().join("Mises");
+    crate::scan::tests::write_archive(&mises.join("Ludwig von Mises - Human Action.cbz"), 3);
+    let library = Library::open_in_memory().expect("an in-memory library opens");
+    {
+        let conn = library.conn();
+        let root = crate::scan::add_root(&conn, dir.path()).expect("adding the root");
+        crate::scan::scan_root(&conn, &root).expect("scanning the root");
+        crate::derive::derive(&conn).expect("deriving the lone book");
+        crate::scan::tests::write_archive(&mises.join("Socialism.cbz"), 4);
+        crate::scan::scan_root(&conn, &root).expect("walking the second book");
+        crate::scan::pause(&conn, std::slice::from_ref(&root)).expect("pausing the directory");
     }
     FixtureLibrary { library, dir }
 }

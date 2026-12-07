@@ -842,8 +842,8 @@ fn at_a_member(conn: &Connection, held: &[Root], dir: &Path) -> Result<Option<St
 /// each copy's own row, so a copy is found at its own path too, and a paused
 /// directory's changed folder by its held digest, the only one it keeps until
 /// Scan (O320). A root inside one leaves the member's page count short of what
-/// the reader serves. A root at one is a nameless top entry no seeded rule
-/// names a series for, which spec §4 has the outer's walk skip: in no library.
+/// the reader serves. A root at one is a nameless top entry in no series,
+/// which spec §4 has the outer's walk skip: the volume would stand alone.
 fn reads_as_one_volume(conn: &Connection, root_id: i64, rel_path: &str) -> Result<bool, String> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM scan_entry e

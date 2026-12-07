@@ -1,5 +1,7 @@
+use crate::derive::tests::a_book;
 use crate::preview::{
-    Decided, FieldValue, Impact, Override, Rows, grouping, overrides, preview, preview_with_rows,
+    Decided, FieldValue, Grouping, Impact, Override, Placement, Rows, grouping, overrides, preview,
+    preview_with_rows,
 };
 
 /// The promise the whole screen rests on: what the preview says will happen
@@ -25,13 +27,33 @@ use crate::preview::{
 ///
 /// `Alpha` (`library_with_two_roots`'s third root) already reads `"Alpha"`
 /// before this test's own widening rule sends everything there, so its
-/// placement does not move — `works_rehomed: 2`, not `3`, is what tells
-/// `after.len()` (3) apart from a filter that counts every member regardless
+/// placement does not move — `works_rehomed: 3`, not `4`, is what tells
+/// `after.len()` (4) apart from a filter that counts every member regardless
 /// of whether its series actually changed.
 #[test]
 fn a_preview_and_a_real_save_produce_the_same_structure() {
     let fixture = crate::tests::library_with_two_roots();
     let conn = fixture.conn();
+    let root_a = crate::scan::roots(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|root| root.path.ends_with("root-a"))
+        .expect("the fixture's first root");
+    // A standalone book: it joins `Alpha` from no series, a rehome that a
+    // grouping dropping a work in no series would not count.
+    a_book(&root_a.path, "Poems/Poems.epub", None);
+    crate::scan::scan_root(&conn, &root_a).expect("scanning the standalone book");
+    crate::derive::derive(&conn).expect("deriving the standalone book");
+    let poems = root_a
+        .path
+        .join("Poems/Poems.epub")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        grouping(&conn).unwrap()[&poems].series,
+        None,
+        "the fixture: the standalone book stands in no series before the save"
+    );
     let mut proposed = crate::rules::read(&conn).unwrap().0;
     proposed.push(crate::tests::a_rule_setting_series("Alpha"));
 
@@ -51,13 +73,13 @@ fn a_preview_and_a_real_save_produce_the_same_structure() {
             series_before: 3,
             series_after: 1,
             series_merged: 2,
-            works_rehomed: 2,
+            works_rehomed: 3,
             works_orphaned: 0,
             proposals_reopened: 0,
             proposals_raised: 0,
         },
-        "the fixture's literal impact — merging Beta, Gamma and Alpha under one series, while \
-         Alpha's own work does not move, must show exactly this"
+        "the fixture's literal impact — merging Beta, Gamma and Alpha under one series and the \
+         standalone book joining it, while Alpha's own work does not move, must show exactly this"
     );
 
     let before_save = grouping(&conn).unwrap();
@@ -328,7 +350,7 @@ fn a_preview_of_removing_a_merging_rule_shows_the_split() {
         grouping(&conn)
             .unwrap()
             .values()
-            .map(|p| p.series.as_str())
+            .map(|p| p.series.as_deref())
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
         1,
@@ -351,6 +373,138 @@ fn a_preview_of_removing_a_merging_rule_shows_the_split() {
         },
         "removing the merging rule must preview the split back into Alpha, Beta and Gamma, with \
          Alpha's own work not counted as rehomed since it never moved"
+    );
+}
+
+/// A prefix rule files a lone book under a series of its own; previewing the
+/// list without it sets the book back in no series. The book is rehomed, not
+/// orphaned, and its series, left holding no book, is emptied rather than
+/// merged.
+#[test]
+fn a_rule_that_makes_a_book_stand_alone_rehomes_it_and_orphans_nothing() {
+    let tree = crate::tests::tempdir("preview-stand-alone");
+    a_book(tree.path(), "Poems/Poems.epub", None);
+    crate::scan::tests::write_archive(&tree.path().join("Saga").join("Saga - v01.cbz"), 2);
+    crate::scan::tests::write_archive(&tree.path().join("Saga").join("Saga - v02.cbz"), 2);
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, tree.path()).expect("add");
+    crate::scan::scan_root(&conn, &root).expect("scan");
+    let base_rules = crate::rules::read(&conn).unwrap().0;
+    let mut filed = base_rules.clone();
+    filed.push(crate::rules::Rule {
+        kind: crate::rules::RuleKind::Prefix,
+        pattern: "Poems/".to_string(),
+        ..crate::tests::a_rule_setting_series("Collected Verse")
+    });
+    crate::rules::replace_all(&conn, &filed).unwrap();
+    crate::derive::derive(&conn).expect("the base derive");
+    let poems = root
+        .path
+        .join("Poems/Poems.epub")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        grouping(&conn).unwrap()[&poems].series.as_deref(),
+        Some("Collected Verse"),
+        "the fixture: the rule files the lone book under a series of its own"
+    );
+
+    let predicted = preview(&conn, &base_rules).unwrap();
+
+    assert_eq!(
+        predicted,
+        Impact {
+            series_before: 2,
+            series_after: 1,
+            series_merged: 0,
+            works_rehomed: 1,
+            works_orphaned: 0,
+            proposals_reopened: 0,
+            proposals_raised: 0,
+        },
+        "the book leaves `Collected Verse` for no series: one work moved, none lost, and its \
+         series emptied, not merged into `Saga`"
+    );
+}
+
+/// A work in no series is in the grouping, its placement naming no series.
+#[test]
+fn the_grouping_holds_a_work_in_no_series() {
+    let tree = crate::tests::tempdir("preview-grouping-alone");
+    a_book(tree.path(), "Poems/Poems.epub", None);
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, tree.path()).expect("add");
+    crate::scan::scan_root(&conn, &root).expect("scan");
+    crate::derive::derive(&conn).expect("derive");
+    let slug: String = conn
+        .query_row("SELECT slug FROM work WHERE series_id IS NULL", [], |r| {
+            r.get(0)
+        })
+        .expect("the fixture: one work in no series");
+
+    assert_eq!(
+        grouping(&conn).unwrap(),
+        Grouping::from([(
+            root.path
+                .join("Poems/Poems.epub")
+                .to_string_lossy()
+                .into_owned(),
+            Placement {
+                series_id: None,
+                series: None,
+                work: slug,
+                edition: "raw".to_string(),
+            },
+        )])
+    );
+}
+
+/// A series one book leaves for no series as another joins it is kept, not
+/// emptied, so a merge elsewhere in the same preview still counts.
+#[test]
+fn a_series_one_book_leaves_as_another_joins_is_not_emptied() {
+    let tree = crate::tests::tempdir("preview-leave-and-join");
+    a_book(tree.path(), "Poems/Poems.epub", None);
+    a_book(tree.path(), "Verse/Verse.epub", None);
+    crate::scan::tests::write_archive(&tree.path().join("Alpha").join("Alpha - v01.cbz"), 2);
+    crate::scan::tests::write_archive(&tree.path().join("Beta").join("Beta - v02.cbz"), 2);
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, tree.path()).expect("add");
+    crate::scan::scan_root(&conn, &root).expect("scan");
+    let filed_under = |prefix: &str, series: &str| crate::rules::Rule {
+        kind: crate::rules::RuleKind::Prefix,
+        pattern: prefix.to_string(),
+        ..crate::tests::a_rule_setting_series(series)
+    };
+    let mut base_rules = crate::rules::read(&conn).unwrap().0;
+    base_rules.push(filed_under("Poems/", "Collected Verse"));
+    crate::rules::replace_all(&conn, &base_rules).unwrap();
+    crate::derive::derive(&conn).expect("the base derive");
+    let mut proposed = crate::rules::read(&conn).unwrap().0;
+    proposed
+        .iter_mut()
+        .find(|rule| rule.pattern == "Poems/")
+        .expect("the base list files Poems")
+        .pattern = "Verse/".to_string();
+    proposed.push(filed_under("Beta/", "Alpha"));
+
+    let predicted = preview(&conn, &proposed).unwrap();
+
+    assert_eq!(
+        predicted,
+        Impact {
+            series_before: 3,
+            series_after: 2,
+            series_merged: 1,
+            works_rehomed: 3,
+            works_orphaned: 0,
+            proposals_reopened: 0,
+            proposals_raised: 0,
+        },
+        "`Collected Verse` trades `Poems` for `Verse` and stays; `Beta` merges into `Alpha`"
     );
 }
 
@@ -1071,7 +1225,8 @@ fn provenance_names_the_root_default_when_the_roots_own_column_decides_a_field()
     let (_impact, rows) = preview_with_rows(&conn, &proposed, Some(0), 200).unwrap();
     assert!(
         !rows.rows.is_empty(),
-        "rule 1 must reach at least one scan_entry in this fixture, or there is no row to check"
+        "the first rule must reach at least one scan_entry in this fixture, or there is no row \
+         to check"
     );
     let decided = &rows.rows[0].decided_by;
 
@@ -1197,11 +1352,9 @@ fn a_limit_equal_to_the_exact_row_count_is_not_truncated() {
 /// HTTP route sends when no rule is open in the editor, and it must not merely
 /// happen to produce an empty table on some fixture — it must never touch
 /// `scan_entry` at all. Reusing `library_with_two_roots` here is deliberate:
-/// every one of its roots is scoped so that `Some(rule_1_id)` would return
-/// several rows (near-misses, at least — see the provenance test above), so a
-/// build that quietly ignored `selected` and built rows anyway has fixture
-/// evidence to be caught by, not a vacuous "there was never anything to find"
-/// pass.
+/// its first rule, `Some(0)`, builds rows over it (the provenance test above
+/// asserts so), so a build that ignored `selected` and built rows anyway is
+/// caught here rather than passing for want of anything to find.
 #[test]
 fn no_rule_selected_builds_no_rows_at_all() {
     let fixture = crate::tests::library_with_two_roots();
@@ -1512,17 +1665,10 @@ fn an_out_of_range_selected_index_is_refused_naming_the_index_and_the_lists_leng
 /// mutation cannot survive.
 ///
 /// **Filtered to `EditionKey` explicitly, not just `rel_path.contains(..)`.**
-/// The seeded default rule 1 captures `series` from a path's *first*
-/// directory level only (`^(?<series>[^/]+)/`) — a real limitation this
-/// fixture's own two-level `Manga (RAW)/<series>/` path incidentally
-/// surfaces: rule 1 reads the file's series as `"Manga (RAW)"`, rule 4
-/// (filename-based) reads it correctly, and the two genuinely disagree,
-/// which `overrides` correctly reports as a *second*, unrelated `Series`
-/// override on the same file. `Series` sorts ahead of `EditionKey` in
+/// A `Series` override on the same file sorts ahead of `EditionKey` in
 /// `crate::rules::Field`'s own declaration order, so an unfiltered
-/// `.find(rel_path.contains(..))` finds that one first. This test is about
-/// C4 §1's `EditionKey` override specifically, not about rule 1's own
-/// separate, orthogonal limitation.
+/// `.find(rel_path.contains(..))` would find that one first. This test is
+/// about C4 §1's `EditionKey` override specifically.
 #[test]
 fn two_rules_setting_edition_on_one_file_are_reported_with_both_ids() {
     let fixture = crate::tests::library_with_the_seeded_defaults();
@@ -1566,7 +1712,7 @@ fn two_rules_setting_edition_on_one_file_are_reported_with_both_ids() {
 /// override.** The reconciliation restores
 /// `Death Note (Colored Council)` and
 /// `Chainsaw Man - Digital Colored Comics` over rule 4's capture, so the
-/// final value is rule 1's and nothing is overridden. The curation inbox's
+/// final value is the directory rule's and nothing is overridden. The curation inbox's
 /// `edition-of` proposal is how a colour edition qualified by a `" - "`
 /// suffix gets folded back in, with an edition key rather than silently
 /// through this layering — `raise_edition_of` matches only that suffix, so
@@ -1584,10 +1730,11 @@ fn a_directory_that_qualifies_the_filenames_series_is_not_an_override() {
     // check where the value actually came from.
     let directory_rule = proposed
         .iter()
-        .find(|rule| rule.note.as_deref() == Some("series from the first directory under the root"))
+        .find(|rule| rule.kind == crate::rules::RuleKind::BuiltinSeries)
         .expect("the seeded rule that reads the directory");
     let engine = crate::rules::Engine::compile(&proposed).0;
     let root = &crate::scan::roots(&conn).unwrap()[0];
+    let shape = crate::rules::shape::Shape::read(&conn, root.id).unwrap();
     for (rel_path, directory) in [
         (
             "Death Note (Colored Council)/Death Note v01.cbz",
@@ -1598,7 +1745,7 @@ fn a_directory_that_qualifies_the_filenames_series_is_not_an_override() {
             "Chainsaw Man - Digital Colored Comics",
         ),
     ] {
-        let resolved = engine.resolve(root, rel_path);
+        let resolved = engine.resolve(root, &shape, rel_path);
         assert_eq!(
             resolved.series.as_deref(),
             Some(directory),
@@ -1624,9 +1771,9 @@ fn a_directory_that_qualifies_the_filenames_series_is_not_an_override() {
 
 /// **O95, executed on a shape O89 leaves overriding.** The shape the real
 /// library actually has: a directory whose filenames abbreviate the same
-/// series rather than qualifying it, so migration 3's rule 1 (series from the
-/// directory) and its rule 4 (series from the filename) produce genuinely
-/// different values and rule 4 wins. A directory that *qualifies* the
+/// series rather than qualifying it, so the directory rule and seeded rule 4
+/// (series from the filename) produce genuinely different values and rule 4
+/// wins. A directory that *qualifies* the
 /// filename's captured series is reconciled under O89 and is not an
 /// override, so the colour-edition shape
 /// (`library_with_colour_edition_directories`) cannot carry this test; see
@@ -1663,7 +1810,9 @@ fn the_seeded_pairing_reports_the_two_values_it_chose_between() {
     assert_eq!(one.field, crate::rules::Field::Series);
     assert_eq!(
         proposed[one.first].note.as_deref(),
-        Some("series from the first directory under the root"),
+        Some(
+            "series from the directory holding the book, where it holds several books or numbered ones"
+        ),
         "`first` must name the rule that read the directory: {found:?}"
     );
     assert_eq!(
@@ -1848,7 +1997,8 @@ fn a_capture_that_is_not_a_number_sets_nothing() {
 
     let engine = crate::rules::Engine::compile(&proposed).0;
     let root = &crate::scan::roots(&conn).unwrap()[0];
-    let resolved = engine.resolve(root, "Nanatsu no Taizai/Nanatsu no Taizai v01.cbz");
+    let shape = crate::rules::shape::Shape::read(&conn, root.id).unwrap();
+    let resolved = engine.resolve(root, &shape, "Nanatsu no Taizai/Nanatsu no Taizai v01.cbz");
     assert_eq!(
         resolved.volume, None,
         "a capture parsing to NaN must leave the field unset, exactly as one that does not \
@@ -1906,7 +2056,7 @@ fn a_rows_values_belong_to_the_entry_it_names() {
     assert_eq!(
         one.first_value,
         FieldValue::Text(Some(directory.to_string())),
-        "`first_value` is what rule 1 read from THIS row's own directory: {found:?}"
+        "`first_value` is what the directory rule read from THIS row's own directory: {found:?}"
     );
     // `wins_value` is derived from the row's own **filename**, not its
     // directory: the GTO capture is not a prefix of its directory.
@@ -1934,8 +2084,8 @@ fn a_rows_values_belong_to_the_entry_it_names() {
 ///
 /// **Not `crate::tests::a_rule_setting_series` and not `Field::Series`.**
 /// `library_with_two_roots` already carries two of its own seeded rules that
-/// set `Field::Series` — migration 3's rule 1, from the parent directory,
-/// and its rule 4, from the filename "where it repeats it" — and every file
+/// set `Field::Series` — the directory rule, from the directory holding the
+/// file, and seeded rule 4, from the filename "where it repeats it" — and every file
 /// this fixture writes is named so the two agree (`Beta/Beta - v01.cbz`
 /// yields `"Beta"` both ways), which is exactly the harmless case
 /// [`Override`]'s own doc comment carves out: two rules setting a field to
@@ -2651,13 +2801,84 @@ fn a_save_regroups_a_paused_directorys_files_by_their_held_readings() {
         [(c001.clone(), a1), (c002.clone(), a2)],
         "each file holds the reading its work was written from"
     );
-    let placed: Vec<(String, String)> = grouping(&conn)
+    let placed: Vec<(String, Option<String>)> = grouping(&conn)
         .unwrap()
         .into_iter()
         .map(|(path, placement)| (path, placement.series))
         .collect();
     assert_eq!(
         placed,
-        [(c001, "Moved".to_string()), (c002, "Moved".to_string())]
+        [
+            (c001, Some("Moved".to_string())),
+            (c002, Some("Moved".to_string()))
+        ]
+    );
+}
+
+/// A paused directory's lone book is previewed as its derive reads it:
+/// standing alone, so seeded rule 4 decides nothing for it and overrides
+/// nothing, though over every row its directory holds two books (O320).
+#[test]
+fn a_paused_lone_book_is_previewed_as_its_derive_reads_it() {
+    let fixture = crate::tests::library_with_a_lone_book_paused_beside_one_waiting();
+    let conn = fixture.conn();
+    let proposed = crate::rules::read(&conn).unwrap().0;
+    let rule_four = proposed
+        .iter()
+        .position(|rule| rule.pattern == "^(?<series>.+?)[ _-]+v")
+        .expect("seeded rule 4");
+
+    let (_impact, rows) = preview_with_rows(&conn, &proposed, Some(rule_four), 200).unwrap();
+    let found = overrides(&conn, &proposed).unwrap();
+
+    assert_eq!(
+        rows.rows
+            .iter()
+            .filter(|row| row.matched)
+            .map(|row| row.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        Vec::<&str>::new(),
+        "rule 4 decides nothing for the lone book"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|found| found.field == crate::rules::Field::Series)
+            .count(),
+        0,
+        "and overrides no series: {found:?}"
+    );
+}
+
+/// A paused directory's series directory is previewed as its derive reads
+/// it: the directory rule names the series of both its books, as over a
+/// directory that is not paused (O320).
+#[test]
+fn a_paused_series_directory_is_previewed_as_its_derive_reads_it() {
+    let tree = crate::tests::tempdir("preview-paused-series");
+    crate::scan::tests::write_archive(&tree.path().join("Series").join("Alpha.cbz"), 2);
+    crate::scan::tests::write_archive(&tree.path().join("Series").join("Beta.cbz"), 3);
+    let library = crate::Library::open_in_memory().expect("an in-memory library opens");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, tree.path()).expect("adds the directory");
+    crate::scan::scan_root(&conn, &root).expect("scans it");
+    crate::derive::derive(&conn).expect("derives it");
+    crate::scan::pause(&conn, std::slice::from_ref(&root)).expect("pauses the directory");
+    let proposed = crate::rules::read(&conn).unwrap().0;
+    let directory_rule = proposed
+        .iter()
+        .position(|rule| rule.kind == crate::rules::RuleKind::BuiltinSeries)
+        .expect("the directory rule");
+
+    let (_impact, rows) = preview_with_rows(&conn, &proposed, Some(directory_rule), 200).unwrap();
+
+    assert_eq!(
+        rows.rows
+            .iter()
+            .filter(|row| row.matched)
+            .map(|row| row.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        ["Series/Alpha.cbz", "Series/Beta.cbz"],
+        "the directory rule names each book's series"
     );
 }

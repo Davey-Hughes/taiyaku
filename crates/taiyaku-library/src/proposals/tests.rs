@@ -120,7 +120,7 @@ fn score_for(series: &[(&str, i64)]) -> f64 {
 
 /// A real tree: the subject's own volume sits under a directory named
 /// nothing like its title, `Publisher/`, resolved to its actual series purely
-/// by seeded rule 4's filename capture (rule 1's path-based guess,
+/// by seeded rule 4's filename capture (the directory rule's guess,
 /// `series = "Publisher"`, is overridden per file) — exactly as it would be
 /// under a real, published layout.
 ///
@@ -898,7 +898,7 @@ fn reopened_counts_only_a_proposal_that_moved_from_accepted_to_open() {
 
 #[test]
 fn accept_derives_the_pattern_from_scan_entry_not_the_subject_title() {
-    // Seeded rule 1 reads a series from the path, but a higher-ordinal rule
+    // The directory rule reads a series from the directory, but a higher-ordinal rule
     // can decide it first. Seeded rule 4 exists precisely because a filename
     // sometimes repeats the series where the directory does not, and the colour
     // volume here sits under `Publisher/` with its series decided by rule 4
@@ -2823,7 +2823,7 @@ fn the_targets_reached_refusal_names_every_target_and_agrees_in_number() {
 fn steal_a_proposal_when_the_rule_lands(conn: &rusqlite::Connection, id: i64) {
     conn.execute_batch(&format!(
         "CREATE TRIGGER a_second_process AFTER INSERT ON rule BEGIN \
-           UPDATE proposal SET state = 'accepted', created_rule_id = 1 WHERE id = {id}; \
+           UPDATE proposal SET state = 'accepted', created_rule_id = 2 WHERE id = {id}; \
          END;"
     ))
     .expect("install the competing write");
@@ -5741,5 +5741,88 @@ fn chapters_are_a_question_about_the_older_of_two_series_of_one_name_in_the_stor
         asked_about(&conn),
         vec![scanned],
         "still one question about the chapters, and about the older series",
+    );
+}
+
+/// A standalone book the candidate files in a series moves, though the live
+/// rules give it no series to lose.
+#[test]
+fn a_dry_run_counts_a_standalone_entry_the_candidate_files_in_a_series_as_moved() {
+    let dir = crate::tests::tempdir("proposals-reach-standalone");
+    // At the top of the root, so no seeded rule gives it a series.
+    write_pages(&dir.path().join("Look Back"), 3);
+    write_pages(&dir.path().join("Vagabond").join("Vagabond - v01"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("add root");
+    scan::scan_root(&conn, &root).expect("scan");
+    derive::derive(&conn).expect("derive");
+    let rule = proposals::ProposedRule {
+        root_id: None,
+        kind: "prefix".to_string(),
+        pattern: "Look Back".to_string(),
+        match_on: "path".to_string(),
+        set_series: Some("Fujimoto Shorts".to_string()),
+        set_edition_key: None,
+        set_kind: None,
+        set_language: None,
+        note: "a candidate filing a standalone book".to_string(),
+    };
+
+    let reach = proposals::series_reached_by(&conn, &rule).expect("the dry run");
+
+    let root_path = &scan::roots(&conn).expect("roots")[0].path;
+    assert_eq!(reach.entries_matched, 1, "the standalone book alone");
+    assert_eq!(
+        reach.moved_members,
+        std::collections::BTreeSet::from([root_path
+            .join("Look Back")
+            .to_string_lossy()
+            .into_owned()]),
+        "from no series into one is a move",
+    );
+    assert!(reach.series.is_empty(), "and it takes no series' material");
+}
+
+/// A paused directory's lone book is dry-run in the series its derive gives
+/// it, none, so a candidate filing the directory's books moves both: read
+/// with the book waiting for Scan, the directory would be a series already,
+/// and the lone book in rule 4's `Ludwig` (O320).
+#[test]
+fn a_dry_run_reads_a_paused_lone_book_as_its_derive_does() {
+    let fixture = crate::tests::library_with_a_lone_book_paused_beside_one_waiting();
+    let conn = fixture.conn();
+    let mises = |file: &str| {
+        fixture
+            .root_path()
+            .join("Mises")
+            .join(file)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let rule = proposals::ProposedRule {
+        root_id: None,
+        kind: "prefix".to_string(),
+        pattern: "Mises/".to_string(),
+        match_on: "path".to_string(),
+        set_series: Some("Mises".to_string()),
+        set_edition_key: None,
+        set_kind: None,
+        set_language: None,
+        note: "the directory's name for its books".to_string(),
+    };
+
+    let reach = proposals::series_reached_by(&conn, &rule).expect("the dry run");
+
+    assert_eq!(
+        (reach.entries_matched, reach.moved_members),
+        (
+            2,
+            std::collections::BTreeSet::from([
+                mises("Ludwig von Mises - Human Action.cbz"),
+                mises("Socialism.cbz"),
+            ])
+        ),
+        "both books are reached, and each moves from standing alone into Mises"
     );
 }

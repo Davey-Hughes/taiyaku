@@ -228,6 +228,7 @@ const rule: Rule = {
   set_kind: null,
   set_language: null,
   note: null,
+  kept_seed: false,
 }
 
 /** One end of a proposal, with no volume scanned so the panel asks for no page. */

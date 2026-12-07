@@ -5064,7 +5064,9 @@ fn removing_a_root_also_derives_material_the_surviving_root_had_not_yet_had_deri
     crate::scan::scan_root(&conn, &root_a).expect("scanning root a's new material");
     let before = crate::preview::grouping(&conn).unwrap();
     assert!(
-        !before.values().any(|p| p.series == "Gamma"),
+        !before
+            .values()
+            .any(|p| p.series.as_deref() == Some("Gamma")),
         "not derived yet — the point of this test"
     );
 
@@ -5072,7 +5074,7 @@ fn removing_a_root_also_derives_material_the_surviving_root_had_not_yet_had_deri
 
     let after = crate::preview::grouping(&conn).unwrap();
     assert!(
-        after.values().any(|p| p.series == "Gamma"),
+        after.values().any(|p| p.series.as_deref() == Some("Gamma")),
         "remove_root must derive the whole library, not skip straight to the delete"
     );
 }
@@ -8036,6 +8038,17 @@ fn removing_a_directory_keeps_a_work_that_also_holds_an_imported_member() {
 
 // --- spec §4: each file is scanned once, under the deepest directory --------
 
+/// A rule of `inner`'s own reading a bare-numbered `S NN.cbz` as a chapter
+/// with no volume, so `inner`'s derive makes no member of it.
+pub(crate) fn read_bare_numbers_as_chapters(conn: &Connection, inner: &Root) {
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on)
+         VALUES (50, ?1, 'regex', '^S (?<chapter>[0-9]+)\\.cbz$', 'name')",
+        [inner.id],
+    )
+    .expect("Inner reads a bare number as a chapter");
+}
+
 /// Bleach's two volumes under `m/kids`, and Naruto beside them under `m`.
 pub(crate) const NEST_FILES: &[(&str, usize)] = &[
     ("kids/Bleach/v01.cbz", 3),
@@ -8753,14 +8766,14 @@ fn a_file_the_nested_directory_excludes_keeps_the_outers_entry_and_its_work_pres
     );
 }
 
-/// O91: Inner, a directory at Manga's series folder `S`, reads no series from
-/// `S 01.cbz`, whose name does not repeat it, so its derive makes no member of
-/// the file and never hashes Inner's entry for it. The work Manga's rules made
-/// of it, handed to Inner with its member, still reads present, whichever
-/// directory scans first, with Manga excluding `S/` as the drive had it: the
-/// derive hashes the entry a member names. `S 03.cbz`, which no work holds,
-/// stays unhashed, and `S - v02.cbz`, whose name gives Inner a series, is
-/// unchanged.
+/// O91: Inner, a directory at Manga's series directory `S`, reads `S 01.cbz` as
+/// a chapter with no volume (read in no series, a file is a work of its own),
+/// so its derive makes no member of the file and never hashes Inner's entry
+/// for it. The work Manga's rules made of it, handed to Inner with its member,
+/// still reads present, whichever directory scans first, with Manga excluding
+/// `S/` as the drive had it: the derive hashes the entry a member names.
+/// `S 03.cbz`, which no work holds, stays unhashed, and `S - v02.cbz`, whose
+/// name gives Inner a series, is unchanged.
 #[test]
 fn a_file_the_nested_directorys_rules_make_no_member_of_keeps_its_work_present() {
     let digested = |conn: &Connection, root: i64, rel: &str| -> bool {
@@ -8792,6 +8805,7 @@ fn a_file_the_nested_directorys_rules_make_no_member_of_keeps_its_work_present()
         let inner = add_root_checked_in(&conn, &manga.path.join("S"), InLibrary::Named("Inner"))
             .expect("adds Inner")
             .root;
+        read_bare_numbers_as_chapters(&conn, &inner);
         let order = if inner_first {
             [&inner, &manga]
         } else {
@@ -8817,11 +8831,11 @@ fn a_file_the_nested_directorys_rules_make_no_member_of_keeps_its_work_present()
     );
 }
 
-/// The owner's ruling "Path counts too" (O91): in the layout above, `S 01.cbz`
-/// is replaced in place by five pages of other bytes. Inner's rescans record
-/// and hash them, a digest no member has, and its rules still make no member
-/// of the file, so the member keeps its digest and its three pages. The work
-/// reads present through both rescans, since Inner holds an entry at its path.
+/// In the layout above, `S 01.cbz` is replaced in place by five pages of other
+/// bytes. Inner's rules read the file in no series, and its work, in none
+/// since Inner took the file over, is found at the file's path: the member
+/// takes the new bytes and their five pages, and the work reads present
+/// through both rescans.
 #[test]
 fn a_file_replaced_in_place_under_a_directory_reading_no_series_keeps_its_work_present() {
     let (top, library, manga) = manga_holding("nest-replaced-in-place", &[("S/S 01.cbz", 3)]);
@@ -8865,9 +8879,9 @@ fn a_file_replaced_in_place_under_a_directory_reading_no_series_keeps_its_work_p
 
     assert_eq!(
         (before, after, entry_is_members, pages),
-        (false, vec![false, false], false, 3),
-        "present before and through both rescans, Inner's entry holding other \
-         bytes than the member, which keeps its three pages"
+        (false, vec![false, false], true, 5),
+        "present before and through both rescans, the member holding Inner's \
+         entry's bytes and their five pages"
     );
 }
 
@@ -11437,7 +11451,7 @@ fn read_on_raw_slot_2() -> (String, i64, String, i64, Option<String>) {
 /// nothing removed; the works, the reader's position and note and the
 /// hand-set title are kept; each file's row is Manga's again, at `kids/…`, and
 /// is copied with the digest and title Kids held; its members are Manga's; and the series
-/// is Manga's `kids` again. Removing Kids' whole library does the same. Each row
+/// is the one Manga names it, `Bleach`, after the directory holding it. Removing Kids' whole library does the same. Each row
 /// keeps the reader it was counted by, so Manga's next scan counts neither again.
 #[test]
 fn removing_a_nested_directory_hands_its_files_to_the_directory_around_it() {
@@ -11537,7 +11551,10 @@ fn removing_a_nested_directory_hands_its_files_to_the_directory_around_it() {
             "the works are kept"
         );
         assert_eq!(the_reader(&conn, h.v01), read_on_raw_slot_2());
-        assert!(h.series_before.contains(&"kids".to_string()), "the fixture");
+        assert!(
+            h.series_before.contains(&"Bleach".to_string()),
+            "the fixture"
+        );
         assert_eq!(series_names(&conn), h.series_before);
         assert_eq!(
             scanned_reading(&conn, &h.manga).1,

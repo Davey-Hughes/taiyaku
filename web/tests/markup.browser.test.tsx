@@ -322,6 +322,7 @@ describe('the selected rule — §4.1', () => {
       set_kind: null,
       set_language: null,
       note: null,
+      kept_seed: false,
       ...over,
     })
     const host = mount(

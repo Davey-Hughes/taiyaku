@@ -278,7 +278,8 @@ fn marked_at(chars: &[char], markers: &[Marker], from: usize) -> Option<(f64, us
     None
 }
 
-/// The volume number in a name, **only where a marker says so**.
+/// The volume number in a name, **only where a marker says so**, or an
+/// EPUB's `leading_number` where no marker does.
 ///
 /// [`volume_number`] falls back to the first bare digit run when no marker
 /// appears, which is right for `inventory` — it is handed a directory that is a
@@ -287,18 +288,37 @@ fn marked_at(chars: &[char], markers: &[Marker], from: usize) -> Option<(f64, us
 /// `Kaguya-sama - c001.cbz` comes back as volume 1, and every chapter file in
 /// the corpus acquires a volume number it does not have.
 ///
-/// So this is the same question `chapter_number` answers for chapters, and
-/// the same answer. The two functions are one scan over two marker sets; see
+/// The marker scan is `chapter_number`'s over another marker set; see
 /// [`marked_number`].
 ///
-/// A layout whose volumes carry no marker at all is served by a `regex` rule,
-/// which is what the rule layer's escape hatch is for — not by loosening this.
+/// Any other layout whose volumes carry no marker is served by a `regex`
+/// rule, which is what the rule layer's escape hatch is for.
 pub fn volume_number_marked(name: &str) -> Option<f64> {
-    marked_number(name, &VOLUME_MARKERS)
+    marked_number(name, &VOLUME_MARKERS).or_else(|| leading_number(name))
+}
+
+/// An EPUB's leading number, `1 - Dungeon Crawler Carl.epub`: one to three
+/// ASCII digits at the very start of a name ending `.epub` in any case, then
+/// exactly ` - `. It makes a directory of numbered novels a series. EPUBs
+/// only, because a comic's `01 - Chapter.cbz` numbers a chapter; three digits
+/// at most, because `2001 - A Space Odyssey.epub` opens on a year. A marker
+/// wins over it, since it names the volume outright where this may only order
+/// a set.
+fn leading_number(name: &str) -> Option<f64> {
+    let (_, extension) = name.rsplit_once('.')?;
+    if !extension.eq_ignore_ascii_case("epub") {
+        return None;
+    }
+    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=3).contains(&digits) || !name[digits..].starts_with(" - ") {
+        return None;
+    }
+    name[..digits].parse().ok()
 }
 
 /// A range of volumes in a name, `v01-03`, as its first and last volume,
-/// **only where a marker says so**; the first is [`volume_number_marked`]'s.
+/// **only where a marker says so**; the first is [`volume_number_marked`]'s,
+/// since a marker wins there. An EPUB's leading number reads no range.
 ///
 /// The `-` touches both numbers and the last is larger, so names that look
 /// like a range keep their volume alone: `Series - v01 - 003` (a chapter),

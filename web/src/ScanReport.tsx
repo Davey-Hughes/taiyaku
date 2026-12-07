@@ -34,6 +34,7 @@ import { type RefObject, useLayoutEffect, useRef } from 'react'
 import type {
   Declined,
   Derived,
+  KeptSeedRule,
   Orphan,
   ScanOutcome,
   Unreadable,
@@ -244,6 +245,25 @@ function UnreadableCauses({ unreadable }: { unreadable: Unreadable }) {
 }
 
 /**
+ * The rule 1 the migration to the directory rule kept, as a sentence over the
+ * derive's counts: a standing fact about the rules rather than a count of this
+ * pass, drawn on every derive because the report is where a person looks for
+ * why a book did not stand alone. It says nothing of which of it and the
+ * directory rule decides where both give a book a series: the later of the
+ * two does, and a drag can change which that is. A book only one of them
+ * gives a series to keeps that series in either order, and the directory rule
+ * gives none to a book alone in its own directory.
+ */
+function KeptSeedLine({ kept }: { kept: KeptSeedRule }) {
+  const off = kept.enabled ? '' : ' It is off.'
+  return (
+    <p className="kept-seed">
+      {`Rule ${kept.position}, “${kept.name}”, is your own version of the seeded rule that took the series from the first directory under the root, so it is kept.${off}`}
+    </p>
+  )
+}
+
+/**
  * The heading level of a report's two section headings. A report is drawn
  * beneath whatever heading holds it, and its caller says which level that
  * leaves.
@@ -397,6 +417,9 @@ export function DeriveSection({
       <ReportHeading level={level}>
         What derivation made of every library
       </ReportHeading>
+      {derive.kept_seed_rule !== null && (
+        <KeptSeedLine kept={derive.kept_seed_rule} />
+      )}
       <dl>
         {/* What it did not do, first. */}
         <UnreadableCauses unreadable={derive.unreadable} />

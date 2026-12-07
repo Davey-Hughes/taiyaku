@@ -996,7 +996,7 @@ pub fn accept_with(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Of
     // `entries_matched` and then drops it from `reach.series` when the live
     // rules give it no series at all — a container directory, or the root's
     // own entry — so a rule reaching only those matches something and reaches
-    // nobody's material.
+    // no series' material.
     //
     // **What this does not ask is whether anything changes.** `subject_reached`
     // is `reach.series` containing the subject's id, which is "an entry this
@@ -1488,11 +1488,11 @@ pub fn evaluable(rule: &ProposedRule) -> Result<(), String> {
 /// the engine's own record of who decided what rather than a second reading
 /// of the pattern. The live engine says which series each of those entries
 /// belongs to *today*, which is the series a person would see move: the
-/// oldest of that name in the store. An entry
-/// no rule gives a series to, or a series name no `series` row carries — a
-/// container directory resolving to its publisher's name, say — is reached
-/// but has nothing to lose, so it counts towards `entries_matched` and
-/// towards no series. That gap is why [`Resolution::subject_reached`] exists:
+/// oldest of that name in the store. An entry no rule gives a series to, or
+/// a series name no `series` row carries — a container directory resolving
+/// to its publisher's name, say — counts towards `entries_matched` and towards
+/// no series, and is a moved member only where the candidate files it in one.
+/// That gap is why [`Resolution::subject_reached`] exists:
 /// a rule reaching *only* such entries matches something and decides nothing,
 /// and `entries_matched` alone cannot tell [`accept_with`] so.
 ///
@@ -1544,17 +1544,32 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
     // statements differs.
     let roots = crate::scan::roots(conn)?;
     let mut stmt = conn
-        .prepare("SELECT rel_path FROM scan_entry WHERE root_id = ?1 ORDER BY rel_path")
+        .prepare(
+            "SELECT rel_path, format, pages FROM scan_entry WHERE root_id = ?1 ORDER BY rel_path",
+        )
         .map_err(|e| format!("reading scan entries for the dry run: {e}"))?;
     let mut series_ids: BTreeMap<String, Option<i64>> = BTreeMap::new();
+    let paused = crate::scan::paused(conn)?;
 
     for root in &roots {
-        let rows = stmt
-            .query_map([root.id], |r| r.get::<_, String>(0))
+        let rows: Vec<(String, Option<String>, Option<u32>)> = stmt
+            .query_map([root.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .and_then(Iterator::collect)
             .map_err(|e| format!("reading scan entries for the dry run: {e}"))?;
-        for row in rows {
-            let rel_path = row.map_err(|e| format!("reading a scan entry: {e}"))?;
-            let resolved = widened.resolve(root, &rel_path);
+        // Every row, as `derive` reads a live root's; a paused root's as its
+        // derive reads it, so a book waiting for Scan moves no lone book.
+        let shape = if paused.contains(&root.id) {
+            crate::derive::frozen_shape(conn, &live, &roots, root)?
+        } else {
+            crate::rules::shape::Shape::of(
+                rows.iter().map(|(rel_path, format, pages)| {
+                    (rel_path.as_str(), format.as_deref(), *pages)
+                }),
+                &crate::rules::shape::roots_within(&roots, root),
+            )
+        };
+        for (rel_path, ..) in rows {
+            let resolved = widened.resolve(root, &shape, &rel_path);
             if !resolved
                 .provenance
                 .values()
@@ -1563,17 +1578,19 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
                 continue;
             }
             reach.entries_matched += 1;
-            let Some(current) = live.resolve(root, &rel_path).series else {
-                continue;
-            };
+            let current = live.resolve(root, &shape, &rel_path).series;
             // Recorded before the series row is looked up, because "would
             // this entry's material change series" is a question about the
-            // two resolutions and nothing else.
-            if resolved.series.as_deref() != Some(current.as_str()) {
+            // two resolutions and nothing else: a standalone book the
+            // candidate files in a series moves as surely as a volume does.
+            if resolved.series != current {
                 reach
                     .moved_members
                     .insert(root.path.join(&rel_path).to_string_lossy().into_owned());
             }
+            let Some(current) = current else {
+                continue;
+            };
             let looked_up = match series_ids.get(&current) {
                 Some(hit) => *hit,
                 None => {
@@ -2783,8 +2800,12 @@ fn raise_same_series(conn: &Connection, series: &[SeriesRow]) -> Result<usize, S
 /// directory, and the name is looked up by [`series_id_by_sort_title`].
 fn raise_attach_chapters(conn: &Connection) -> Result<usize, String> {
     let mut per_series: BTreeMap<String, usize> = BTreeMap::new();
+    // A directory of chapters in no series has no series row to name, so it
+    // is counted by the derive and asked about here by nothing.
     for (_directory, series_name) in crate::derive::unattached_chapter_dirs(conn)? {
-        *per_series.entry(series_name).or_insert(0) += 1;
+        if let Some(series_name) = series_name {
+            *per_series.entry(series_name).or_insert(0) += 1;
+        }
     }
 
     let mut newly_open = 0;

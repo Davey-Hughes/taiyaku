@@ -1508,7 +1508,7 @@ fn deleting_a_work_takes_its_editions_and_members_with_it() {
 #[test]
 fn migration_three_creates_the_scanner_tables_and_seeds_the_default_rules() {
     let conn = Connection::open_in_memory().expect("in-memory connection");
-    migrate(&conn).expect("migration");
+    migrate_with(&conn, &MIGRATIONS[..3]).expect("migrates to 3");
 
     let names = table_names(&conn);
     for expected in ["dir_state", "proposal", "rule", "scan_entry"] {
@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_thirty_seven() {
-    assert_eq!(SCHEMA_VERSION, 37);
+fn the_schema_version_is_thirty_eight() {
+    assert_eq!(SCHEMA_VERSION, 38);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4363,6 +4363,242 @@ fn migration_37_adds_the_chapter_store() {
     );
     let wrote = conn.execute(mark, rusqlite::params![Option::<&str>::None, "12"]);
     assert!(wrote.is_err(), "a mark naming no digest: {wrote:?}");
+}
+
+/// The rules as migration 38 leaves them, in `(ordinal, id)` order, over a
+/// schema-37 store whose seeded rules `edit` changed first.
+fn rules_after_38(edit: &str) -> Vec<Vec<String>> {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..37]).expect("migrates to 37");
+    conn.execute_batch(edit).expect("edits the seeded rules");
+    migrate_with(&conn, &MIGRATIONS[..38]).expect("migrates to 38");
+    assert_eq!(version(&conn).expect("reads the version"), 38);
+    rows_of(
+        &conn,
+        "SELECT id, ordinal, enabled, root_id, kind, pattern, match_on, set_edition_key,
+                set_kind, set_language, set_series, note, kept_seed
+           FROM rule ORDER BY ordinal, id",
+    )
+}
+
+/// A rule row as [`rules_after_38`] reads it: `(id, ordinal, enabled,
+/// root_id, kind, pattern, match_on)`, every `set_*` NULL, then its note and
+/// mark.
+fn rule_row(
+    (id, ordinal, enabled, root_id, kind, pattern, match_on): (
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        &str,
+        &str,
+        &str,
+    ),
+    note: &str,
+    kept_seed: i64,
+) -> Vec<String> {
+    let integer = |n: i64| format!("Integer({n})");
+    let text = |s: &str| format!("Text({s:?})");
+    vec![
+        integer(id),
+        integer(ordinal),
+        integer(enabled),
+        root_id.map_or_else(|| "Null".to_owned(), integer),
+        text(kind),
+        text(pattern),
+        text(match_on),
+        "Null".to_owned(),
+        "Null".to_owned(),
+        "Null".to_owned(),
+        "Null".to_owned(),
+        text(note),
+        integer(kept_seed),
+    ]
+}
+
+/// The directory rule as migration 38 inserts it, at `ordinal` under `id`.
+fn directory_rule(id: i64, ordinal: i64) -> Vec<String> {
+    rule_row(
+        (id, ordinal, 1, None, "builtin-series", "", "parent"),
+        "series from the directory holding the book, where it holds several books or numbered ones",
+        0,
+    )
+}
+
+/// Seeded rules 2, 3 and 4, as migration 3 wrote them.
+fn seeded_two_to_four() -> [Vec<String>; 3] {
+    [
+        rule_row(
+            (2, 2, 1, None, "builtin-volume", "", "name"),
+            "volume from the name, via taiyaku_read::volume_number",
+            0,
+        ),
+        rule_row(
+            (3, 3, 1, None, "builtin-chapter", "", "name"),
+            "chapter from the name, via taiyaku_read::chapter_number",
+            0,
+        ),
+        rule_row(
+            (4, 4, 1, None, "regex", "^(?<series>.+?)[ _-]+v", "name"),
+            "series from the filename where it repeats it",
+            0,
+        ),
+    ]
+}
+
+/// Seeded rule 1's pattern, as migration 3 wrote it.
+const RULE_ONE_PATTERN: &str = "^(?<series>[^/]+)/";
+
+/// Seeded rule 1's note, as migration 3 wrote it.
+const RULE_ONE_NOTE: &str = "series from the first directory under the root";
+
+/// **Migration 38 swaps seeded rule 1 for the directory rule**, in its
+/// place, and leaves every other seeded rule as it was.
+#[test]
+fn migration_38_replaces_rule_1_where_it_is_as_seeded() {
+    let mut expected = vec![directory_rule(5, 1)];
+    expected.extend(seeded_two_to_four());
+    assert_eq!(rules_after_38(""), expected);
+}
+
+/// A rule 1 renamed or moved still does what the seed does, so it goes too,
+/// and the directory rule takes its place in the order: below rule 4 where
+/// a person dragged rule 1 there.
+#[test]
+fn migration_38_replaces_rule_1_whose_note_and_ordinal_alone_changed() {
+    let mut expected = seeded_two_to_four().to_vec();
+    expected.push(directory_rule(5, 9));
+    assert_eq!(
+        rules_after_38("UPDATE rule SET note = 'mine', ordinal = 9 WHERE id = 1;"),
+        expected
+    );
+}
+
+/// A rule 1 with any column changed that changes what it decides is the
+/// user's: it stays, marked, with the directory rule below it so it wins.
+#[test]
+fn migration_38_keeps_an_edited_rule_1_after_the_directory_rule() {
+    let root = "INSERT INTO root (id, path) VALUES (7, '/srv/manga');";
+    let edited = |(id, ordinal, enabled, root_id, kind, pattern, match_on)| {
+        rule_row(
+            (id, ordinal, enabled, root_id, kind, pattern, match_on),
+            RULE_ONE_NOTE,
+            1,
+        )
+    };
+    let seed = (1, 1, 1, None, "regex", RULE_ONE_PATTERN, "path");
+    let mut cases = vec![
+        (
+            "its pattern",
+            "UPDATE rule SET pattern = '^(?<series>[^/]+)/(?:x)?' WHERE id = 1;".to_owned(),
+            edited((1, 1, 1, None, "regex", "^(?<series>[^/]+)/(?:x)?", "path")),
+        ),
+        (
+            "its kind",
+            "UPDATE rule SET kind = 'prefix' WHERE id = 1;".to_owned(),
+            edited((1, 1, 1, None, "prefix", RULE_ONE_PATTERN, "path")),
+        ),
+        (
+            "its match_on",
+            "UPDATE rule SET match_on = 'parent' WHERE id = 1;".to_owned(),
+            edited((1, 1, 1, None, "regex", RULE_ONE_PATTERN, "parent")),
+        ),
+        (
+            "its root",
+            format!("{root} UPDATE rule SET root_id = 7 WHERE id = 1;"),
+            edited((1, 1, 1, Some(7), "regex", RULE_ONE_PATTERN, "path")),
+        ),
+    ];
+    for column in ["set_edition_key", "set_kind", "set_language", "set_series"] {
+        let mut row = edited(seed);
+        let at = 7 + ["set_edition_key", "set_kind", "set_language", "set_series"]
+            .iter()
+            .position(|c| *c == column)
+            .expect("a set column");
+        row[at] = "Text(\"x\")".to_owned();
+        cases.push((
+            column,
+            format!("UPDATE rule SET {column} = 'x' WHERE id = 1;"),
+            row,
+        ));
+    }
+    for (case, edit, kept) in cases {
+        let mut expected = vec![directory_rule(5, 0), kept];
+        expected.extend(seeded_two_to_four());
+        assert_eq!(rules_after_38(&edit), expected, "{case}");
+    }
+}
+
+/// A rule 1 turned off is the user's choice too: it stays off, marked.
+#[test]
+fn migration_38_keeps_a_disabled_rule_1() {
+    let mut expected = vec![
+        directory_rule(5, 0),
+        rule_row(
+            (1, 1, 0, None, "regex", RULE_ONE_PATTERN, "path"),
+            RULE_ONE_NOTE,
+            1,
+        ),
+    ];
+    expected.extend(seeded_two_to_four());
+    assert_eq!(
+        rules_after_38("UPDATE rule SET enabled = 0 WHERE id = 1;"),
+        expected
+    );
+}
+
+/// Where the user deleted rule 1, the directory rule still comes first, and
+/// nothing is marked; where every rule is gone, it is the only one.
+#[test]
+fn migration_38_adds_the_directory_rule_where_rule_1_is_gone() {
+    let mut expected = vec![directory_rule(5, 1)];
+    expected.extend(seeded_two_to_four());
+    assert_eq!(rules_after_38("DELETE FROM rule WHERE id = 1;"), expected);
+    assert_eq!(
+        rules_after_38("DELETE FROM rule;"),
+        [directory_rule(1, 1)],
+        "no rule left"
+    );
+}
+
+/// An editor save writes every rule back by id, so the kept rule's text
+/// changing leaves it marked.
+#[test]
+fn an_editor_save_keeps_the_mark() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..37]).expect("migrates to 37");
+    conn.execute(
+        "UPDATE rule SET pattern = '^(?<series>[^/]+)/(?:x)?' WHERE id = 1",
+        [],
+    )
+    .expect("edits rule 1");
+    migrate(&conn).expect("migrates");
+    let mut rules = crate::rules::read(&conn).expect("reads the rules").0;
+    let kept = rules
+        .iter_mut()
+        .find(|rule| rule.id == 1)
+        .expect("the kept rule");
+    kept.note = Some("my first directory".to_owned());
+    kept.pattern = "^(?<series>[^/]+)/(?:y)?".to_owned();
+
+    crate::rules::replace_all(&conn, &rules).expect("saves the list");
+
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT id, pattern, note FROM rule WHERE kept_seed = 1"
+        ),
+        [[
+            "Integer(1)",
+            "Text(\"^(?<series>[^/]+)/(?:y)?\")",
+            "Text(\"my first directory\")"
+        ]],
+        "the save took, and the kept rule, alone, is still marked"
+    );
 }
 
 /// **Migration 34 forgets every lookup and keeps every pair.** From this

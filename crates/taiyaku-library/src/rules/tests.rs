@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use super::shape::Shape;
 use super::*;
 use crate::Library;
 use crate::scan::Root;
@@ -62,7 +63,8 @@ fn root() -> Root {
     }
 }
 
-/// §4's four seeded defaults, as the engine sees them after `load`.
+/// Migration 3's four seeded defaults, rule 1 as a store holds it before
+/// migration 38 puts the directory rule in its place.
 fn defaults() -> Vec<Rule> {
     vec![
         rule(1, "regex", "^(?<series>[^/]+)/", "path"),
@@ -85,11 +87,11 @@ fn a_later_rule_overrides_only_the_fields_it_sets() {
         rule(2, "prefix", "Full Color", "parent").sets_edition_key("colour"),
     ]);
 
-    let plain = engine.resolve(&root(), "Series/Series - v01.cbz");
+    let plain = engine.resolve(&root(), &Shape::default(), "Series/Series - v01.cbz");
     assert_eq!(plain.edition_key.as_deref(), Some("raw"));
     assert_eq!(plain.language.as_deref(), Some("ja"));
 
-    let colour = engine.resolve(&root(), "Full Color/Series - v01.cbz");
+    let colour = engine.resolve(&root(), &Shape::default(), "Full Color/Series - v01.cbz");
     assert_eq!(colour.edition_key.as_deref(), Some("colour"));
     assert_eq!(
         colour.language.as_deref(),
@@ -105,6 +107,7 @@ fn the_four_defaults_read_a_real_library_path() {
     let engine = engine_of(&defaults());
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 (2019).cbz",
     );
 
@@ -123,6 +126,7 @@ fn a_chapter_file_gets_a_chapter_and_no_volume() {
     let engine = engine_of(&defaults());
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "Kaguya-sama - Fan Translated/Kaguya-sama - c001.cbz",
     );
     assert_eq!(resolved.chapter, Some(1.0));
@@ -136,7 +140,7 @@ fn a_chapter_file_gets_a_chapter_and_no_volume() {
 #[test]
 fn a_japanese_volume_gets_a_volume_and_not_also_a_chapter() {
     let engine = engine_of(&defaults());
-    let resolved = engine.resolve(&root(), "ワンピース/第69巻.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "ワンピース/第69巻.cbz");
     assert_eq!(resolved.volume, Some(69.0));
     assert_eq!(resolved.chapter, None, "巻 counts volumes, not chapters");
 }
@@ -151,7 +155,7 @@ fn a_pattern_that_will_not_compile_is_reported_and_disables_only_itself() {
     ]);
     assert_eq!(complaints.len(), 1);
     assert!(complaints[0].contains("rule 2"), "{}", complaints[0]);
-    let resolved = engine.resolve(&root(), "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Series/Series - v01.cbz");
     assert_eq!(resolved.series.as_deref(), Some("Series"));
 }
 
@@ -168,7 +172,7 @@ fn a_bad_pattern_does_not_disable_the_rules_that_come_after_it() {
         rule(3, "builtin-volume", "", "name"),
     ]);
     assert_eq!(complaints.len(), 1, "{complaints:?}");
-    let resolved = engine.resolve(&root(), "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Series/Series - v01.cbz");
     assert_eq!(resolved.series.as_deref(), Some("Series"));
     assert_eq!(resolved.volume, Some(1.0));
 }
@@ -178,15 +182,14 @@ fn a_bad_pattern_does_not_disable_the_rules_that_come_after_it() {
 // `FromStr` refusals among them. ---
 
 /// `load`'s own SQL — the query, the column order, `ORDER BY ordinal, id` —
-/// over the real rows migration 3 seeds, rather than the hand-built
-/// `Vec<Rule>` every test above uses. Also pins that `defaults()` (this
-/// file's own fixture) is not quietly out of step with what the migration
-/// actually inserts: the `provenance[&Field::Series]` assertion below only
-/// holds if rule 4 loaded too, and resolving a chapter path only comes back
-/// `Some` if rule 3 did — a version of this test that stopped at
-/// `series`/`volume` would still pass with only rules 1 and 2 seeded, since
-/// `chapter` being `None` there proves nothing: it is `None` whether or not
-/// rule 3 exists at all.
+/// over the real rows a fresh store holds (migration 3's seeds, migration 38's
+/// directory rule in rule 1's place), rather than the hand-built `Vec<Rule>`
+/// every test above uses. The `provenance[&Field::Series]` assertions below
+/// only hold if the directory rule and rule 4 loaded, and resolving a chapter
+/// path only comes back `Some` if rule 3 did — a version of this test that
+/// stopped at `series`/`volume` would still pass with only the first two
+/// seeded, since `chapter` being `None` there proves nothing: it is `None`
+/// whether or not rule 3 exists at all.
 #[test]
 fn load_reads_the_seeded_defaults_from_a_real_migration() {
     let library = Library::open_in_memory().expect("open");
@@ -195,22 +198,32 @@ fn load_reads_the_seeded_defaults_from_a_real_migration() {
     assert!(complaints.is_empty(), "{complaints:?}");
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 (2019).cbz",
     );
     assert_eq!(resolved.series.as_deref(), Some("Go-Toubun no Hanayome"));
     assert_eq!(
         resolved.provenance[&Field::Series],
         4,
-        "rule 4's filename capture, not just rule 1's directory"
+        "rule 4's filename capture"
     );
     assert_eq!(resolved.volume, Some(1.0));
 
-    let chapter_resolved = engine.resolve(
-        &root(),
+    let chapters = [
         "Kaguya-sama - Fan Translated/Kaguya-sama - c001.cbz",
-    );
+        "Kaguya-sama - Fan Translated/Kaguya-sama - c002.cbz",
+    ];
+    let chapter_resolved = engine.resolve(&root(), &shape_of(&chapters), chapters[0]);
     assert_eq!(chapter_resolved.chapter, Some(1.0));
     assert_eq!(chapter_resolved.provenance[&Field::Chapter], 3);
+    assert_eq!(
+        (
+            chapter_resolved.series.as_deref(),
+            chapter_resolved.provenance[&Field::Series]
+        ),
+        (Some("Kaguya-sama - Fan Translated"), 5),
+        "the directory rule, which migration 38 adds as rule 5"
+    );
 }
 
 /// The three ways one row can fail to become a [`Rule`] at all — a pattern
@@ -250,7 +263,7 @@ fn load_reports_a_bad_pattern_and_an_unrecognised_kind_or_match_on_and_skips_onl
         "{complaints:?}"
     );
 
-    let resolved = engine.resolve(&root(), "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Series/Series - v01.cbz");
     assert_eq!(resolved.series.as_deref(), Some("Series"));
 }
 
@@ -268,13 +281,15 @@ fn a_rule_scoped_to_one_root_does_not_apply_to_another() {
 
     assert_eq!(
         engine
-            .resolve(&root_one, "Series/Series - v01.cbz")
+            .resolve(&root_one, &Shape::default(), "Series/Series - v01.cbz")
             .series
             .as_deref(),
         Some("Scoped")
     );
     assert_eq!(
-        engine.resolve(&root_two, "Series/Series - v01.cbz").series,
+        engine
+            .resolve(&root_two, &Shape::default(), "Series/Series - v01.cbz")
+            .series,
         None,
         "the rule is scoped to root 1 and this is root 2"
     );
@@ -291,7 +306,7 @@ fn a_root_level_file_matches_on_an_empty_parent_name() {
     only_inside_a_directory.set_series = Some("Nested".to_string());
     let engine = engine_of(&[catches_everything, only_inside_a_directory]);
 
-    let resolved = engine.resolve(&root(), "notes.pdf");
+    let resolved = engine.resolve(&root(), &Shape::default(), "notes.pdf");
     assert_eq!(
         resolved.series.as_deref(),
         Some("Everything"),
@@ -326,7 +341,11 @@ fn a_parent_rule_matches_the_parents_own_name_and_not_the_whole_path() {
 
     assert_eq!(
         engine
-            .resolve(&root(), "Series/Full Color/Series - v01.cbz")
+            .resolve(
+                &root(),
+                &Shape::default(),
+                "Series/Full Color/Series - v01.cbz"
+            )
             .series
             .as_deref(),
         Some("Colour"),
@@ -334,7 +353,11 @@ fn a_parent_rule_matches_the_parents_own_name_and_not_the_whole_path() {
     );
     assert_eq!(
         engine
-            .resolve(&root(), "Full Color/Chapters/Series - v01.cbz")
+            .resolve(
+                &root(),
+                &Shape::default(),
+                "Full Color/Chapters/Series - v01.cbz"
+            )
             .series,
         None,
         "the parent here is `Chapters`; a `parent` rule must not reach a whole subtree"
@@ -360,14 +383,14 @@ fn a_prefix_rule_matches_a_prefix_and_not_a_substring() {
 
     assert_eq!(
         engine
-            .resolve(&root(), "Full Color/Series - v01.cbz")
+            .resolve(&root(), &Shape::default(), "Full Color/Series - v01.cbz")
             .series,
         None,
         "`Color` appears mid-path; a prefix rule must not match there"
     );
     assert_eq!(
         engine
-            .resolve(&root(), "Color Edition/Series - v01.cbz")
+            .resolve(&root(), &Shape::default(), "Color Edition/Series - v01.cbz")
             .series
             .as_deref(),
         Some("Should never appear"),
@@ -394,7 +417,7 @@ fn compile_sorts_by_ordinal_regardless_of_the_order_it_is_handed() {
     // Handed in reverse ordinal order, which is what `compile` being `pub`
     // makes possible and what its doc says it copes with.
     let engine = engine_of(&[second, first]);
-    let resolved = engine.resolve(&root(), "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Series/Series - v01.cbz");
     assert_eq!(
         resolved.series.as_deref(),
         Some("Second"),
@@ -418,7 +441,7 @@ fn two_rules_sharing_an_ordinal_break_the_tie_on_id() {
     lower_id.set_series = Some("Lower id".to_string());
 
     let engine = engine_of(&[higher_id, lower_id]);
-    let resolved = engine.resolve(&root(), "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Series/Series - v01.cbz");
     assert_eq!(
         resolved.series.as_deref(),
         Some("Higher id"),
@@ -467,7 +490,9 @@ fn a_disabled_rule_never_matches_but_a_bad_pattern_in_it_is_still_reported() {
     off.set_series = Some("Should never appear".to_string());
     let engine = engine_of(&[off]);
     assert_eq!(
-        engine.resolve(&root(), "Series/Series - v01.cbz").series,
+        engine
+            .resolve(&root(), &Shape::default(), "Series/Series - v01.cbz")
+            .series,
         None
     );
 
@@ -489,7 +514,7 @@ fn fields_no_rule_decides_fall_back_to_the_roots_own_defaults() {
     generous_root.default_language = Some("ja".to_string());
 
     let engine = engine_of(&[]);
-    let resolved = engine.resolve(&generous_root, "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&generous_root, &Shape::default(), "Series/Series - v01.cbz");
 
     assert_eq!(resolved.edition_key.as_deref(), Some("official"));
     assert_eq!(resolved.kind.as_deref(), Some("manga"));
@@ -526,7 +551,7 @@ fn a_roots_default_does_not_overwrite_a_field_a_rule_decided() {
     decides_everything.set_language = Some("en".to_string());
 
     let engine = engine_of(&[decides_everything]);
-    let resolved = engine.resolve(&generous_root, "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&generous_root, &Shape::default(), "Series/Series - v01.cbz");
 
     assert_eq!(resolved.edition_key.as_deref(), Some("colour"));
     assert_eq!(resolved.kind.as_deref(), Some("artbook"));
@@ -588,7 +613,7 @@ fn a_regex_rule_sets_edition_and_title_captures_and_ignores_a_capture_that_will_
         r"^(?<edition>[a-z]+)-(?<title>[^-]+)-(?<volume>[a-z]+)\.cbz$",
         "path",
     )]);
-    let resolved = engine.resolve(&root(), "raw-My Great Title-abc.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "raw-My Great Title-abc.cbz");
     assert_eq!(resolved.edition_key.as_deref(), Some("raw"));
     assert_eq!(resolved.title.as_deref(), Some("My Great Title"));
     assert_eq!(resolved.provenance[&Field::EditionKey], 1);
@@ -651,7 +676,7 @@ fn an_empty_string_capture_does_not_overwrite_an_earlier_rules_value() {
     let matches_but_captures_nothing = rule(2, "regex", r"^(?<series>x*)Series", "name");
 
     let engine = engine_of(&[names_the_series, matches_but_captures_nothing]);
-    let resolved = engine.resolve(&root(), "Series/Series - v01.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Series/Series - v01.cbz");
     assert_eq!(resolved.series.as_deref(), Some("Real Series"));
     assert_eq!(
         resolved.provenance[&Field::Series],
@@ -680,19 +705,19 @@ fn rules_export_and_import_round_trip() {
     assert_eq!(export_json(&second.conn()).expect("export"), json);
 }
 
-/// A fresh library's export is exactly the four seeded defaults from
-/// `schema/003_scanner.sql` — pinned so the round trip above is proven
-/// against real content and not against two empty tables agreeing with
-/// nothing.
+/// A fresh library's export is exactly the four seeded defaults, the
+/// directory rule in seeded rule 1's place — pinned so the round trip above is
+/// proven against real content and not against two empty tables agreeing
+/// with nothing.
 #[test]
 fn a_fresh_librarys_export_names_the_four_seeded_defaults() {
     let library = Library::open_in_memory().expect("open");
     let json = export_json(&library.conn()).expect("export");
     for pattern in [
-        r#""kind": "regex""#,
+        r#""kind": "builtin-series""#,
         r#""kind": "builtin-volume""#,
         r#""kind": "builtin-chapter""#,
-        r#""pattern": "^(?<series>[^/]+)/""#,
+        r#""pattern": "^(?<series>.+?)[ _-]+v""#,
     ] {
         assert!(json.contains(pattern), "{pattern} missing from {json}");
     }
@@ -822,7 +847,7 @@ fn an_imported_rule_set_is_what_engine_load_builds_from() {
 
     let (engine, complaints) = Engine::load(&conn).expect("load");
     assert!(complaints.is_empty(), "{complaints:?}");
-    let resolved = engine.resolve(&root(), "Anything/At/All.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Anything/At/All.cbz");
     assert_eq!(
         resolved.series.as_deref(),
         Some("Everything Is One Series"),
@@ -1018,7 +1043,7 @@ fn replace_all_leaves_the_rule_set_untouched_when_an_insert_mid_list_is_refused_
 /// **A kept row's own `UPDATE` actually has to run.** Every other test
 /// that checks a kept rule's columns after a replace proposes that rule back
 /// *unchanged* — `replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest`
-/// included, just below — so `kept[&1] == &rule_1` there is satisfied whether
+/// included, just below — so `kept[&5] == &first` there is satisfied whether
 /// or not the `UPDATE … WHERE id = ?12` loop runs at all: the row already
 /// held those values before this call, and a no-op `UPDATE` on a row already
 /// holding the proposed values is indistinguishable from a skipped one. This
@@ -1053,7 +1078,7 @@ fn replace_all_writes_a_kept_rules_changed_field_not_only_its_unchanged_id() {
 /// present before, absent from `rules` — loses its row entirely.
 ///
 /// **Also the exact interleaving [`replace_all`]'s own doc comment argues
-/// about**: two kept rules (`1` and `4`, the seeded first and last) sit either
+/// about**: two kept rules (the seeded first and last) sit either
 /// side of a brand new one in the proposed list, so a version of this function
 /// that minted ids by list position rather than by `id == 0` would still pass a
 /// version of this test that put every new rule at the end. Seeded rule `2` is
@@ -1065,40 +1090,40 @@ fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
     let seeded = read(&conn).expect("reading the seeded rules").0;
     assert_eq!(
         seeded.iter().map(|r| r.id).collect::<Vec<_>>(),
-        vec![1, 2, 3, 4],
+        vec![5, 2, 3, 4],
         "the four seeded defaults, by id — the fixture this test's own reasoning depends on"
     );
 
-    let rule_1 = seeded[0].clone();
+    let first = seeded[0].clone();
     let rule_4 = seeded[3].clone();
     let new_rule = Rule {
         id: 0,
         ..rule(50, "prefix", "brand-new", "path")
     };
-    let proposed = vec![rule_1.clone(), new_rule, rule_4.clone()];
+    let proposed = vec![first.clone(), new_rule, rule_4.clone()];
 
     replace_all(&conn, &proposed).expect("replace_all over a valid list");
 
     let after = read(&conn).expect("reading after the replace").0;
     assert_eq!(
         after.iter().map(|r| r.id).collect::<Vec<_>>(),
-        vec![1, 4, 5],
-        "rule 1 and rule 4 must keep exactly the ids they came in with, the new rule must be \
+        vec![5, 4, 6],
+        "rule 5 and rule 4 must keep exactly the ids they came in with, the new rule must be \
          minted the next id after the highest one this call was told to keep, and rule 2, \
          dropped from the list entirely, must be gone rather than merely unmatched"
     );
 
     let kept: std::collections::BTreeMap<i64, &Rule> = after.iter().map(|r| (r.id, r)).collect();
     assert_eq!(
-        kept[&1], &rule_1,
-        "rule 1's own columns must be exactly what was proposed for it, not merely its id"
+        kept[&5], &first,
+        "rule 5's own columns must be exactly what was proposed for it, not merely its id"
     );
     assert_eq!(
         kept[&4], &rule_4,
         "rule 4's own columns must be exactly what was proposed for it, not merely its id"
     );
     assert_eq!(
-        kept[&5].pattern, "brand-new",
+        kept[&6].pattern, "brand-new",
         "the minted rule must hold the new rule's own content"
     );
 }
@@ -1288,26 +1313,26 @@ fn replace_all_refuses_two_rules_sharing_one_nonzero_id() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let original = read(&conn).expect("reading the seeded rules").0;
-    let rule_1 = original[0].clone();
+    let first = original[0].clone();
     assert_eq!(
-        rule_1.id, 1,
+        first.id, 5,
         "the fixture this test's own reasoning depends on"
     );
 
     let mut proposed = original.clone();
     proposed.push(Rule {
         pattern: "second-copy".to_string(),
-        ..rule_1.clone()
+        ..first.clone()
     });
 
-    let err = replace_all(&conn, &proposed).expect_err("rule 1 is named twice");
-    assert!(err.contains('1'), "{err}");
+    let err = replace_all(&conn, &proposed).expect_err("rule 5 is named twice");
+    assert!(err.contains('5'), "{err}");
     assert!(err.contains("named more than once"), "{err}");
 
     assert_eq!(
         read(&conn).expect("reading after the refusal").0,
         original,
-        "a refused replace must leave `rule` exactly as it found it — rule 1's pattern must not \
+        "a refused replace must leave `rule` exactly as it found it — rule 5's pattern must not \
          have become \"second-copy\", the silent last-write-wins this guard exists to prevent"
     );
 }
@@ -1948,16 +1973,22 @@ fn a_directory_that_qualifies_the_captured_series_keeps_its_qualifier() {
 
     let fan = engine.resolve(
         &root(),
+        &Shape::default(),
         "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(fan.series.as_deref(), Some("[Oshi no Ko] - Fan Translated"));
     assert_eq!(fan.volume, Some(1.0), "the volume still comes from rule 2");
 
-    let official = engine.resolve(&root(), "[Oshi no Ko]/[Oshi no Ko] - v01.cbz");
+    let official = engine.resolve(
+        &root(),
+        &Shape::default(),
+        "[Oshi no Ko]/[Oshi no Ko] - v01.cbz",
+    );
     assert_eq!(official.series.as_deref(), Some("[Oshi no Ko]"));
 
     let parenthesised = engine.resolve(
         &root(),
+        &Shape::default(),
         "Death Note (Colored Council)/Death Note - v01 (Colored Council).cbz",
     );
     assert_eq!(
@@ -1973,7 +2004,7 @@ fn a_directory_that_qualifies_the_captured_series_keeps_its_qualifier() {
 fn a_directory_that_is_not_the_series_still_loses_to_the_filename() {
     let engine = engine_of(&defaults());
 
-    let resolved = engine.resolve(&root(), "Downloads/One Piece - v01.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Downloads/One Piece - v01.cbz");
     assert_eq!(resolved.series.as_deref(), Some("One Piece"));
     assert_eq!(
         resolved.provenance[&Field::Series],
@@ -1989,6 +2020,7 @@ fn a_trailing_space_on_a_directory_does_not_become_part_of_the_series() {
 
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "Hunter × Hunter (Official Colored) /Hunter × Hunter (Official Colored) - v01.cbz",
     );
     assert_eq!(
@@ -2008,6 +2040,7 @@ fn a_restored_series_is_credited_to_the_rule_that_read_the_directory() {
 
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
@@ -2026,6 +2059,7 @@ fn a_literal_series_on_a_name_rule_is_never_reconciled() {
 
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
@@ -2046,6 +2080,7 @@ fn a_captured_series_on_a_users_name_rule_is_reconciled_like_rule_four() {
 
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
@@ -2061,7 +2096,7 @@ fn a_captured_series_on_a_users_name_rule_is_reconciled_like_rule_four() {
 fn an_unqualified_directory_leaves_rule_four_credited() {
     let engine = engine_of(&defaults());
 
-    let resolved = engine.resolve(&root(), "Vagabond/Vagabond - v03.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Vagabond/Vagabond - v03.cbz");
     assert_eq!(resolved.series.as_deref(), Some("Vagabond"));
     assert_eq!(resolved.provenance[&Field::Series], 4);
 }
@@ -2079,6 +2114,7 @@ fn a_series_read_by_a_parent_rule_is_restored_too() {
 
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "Manga/[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
@@ -2099,6 +2135,7 @@ fn a_literal_series_beside_a_capture_of_another_field_is_never_reconciled() {
 
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(
@@ -2122,6 +2159,7 @@ fn the_last_directory_reading_rule_is_the_one_restored() {
 
     let resolved = engine.resolve(
         &root(),
+        &Shape::default(),
         "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
     );
     assert_eq!(resolved.series.as_deref(), Some("[Oshi no Ko] - Fan TL"));
@@ -2134,7 +2172,7 @@ fn the_last_directory_reading_rule_is_the_one_restored() {
 #[test]
 fn the_builtin_volume_rule_reads_a_range() {
     let engine = engine_of(&defaults());
-    let resolved = engine.resolve(&root(), "Oshinoko/Oshinoko v01-03.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Oshinoko/Oshinoko v01-03.cbz");
     assert_eq!(resolved.volume, Some(1.0));
     assert_eq!(resolved.through(), Some(3.0));
     assert_eq!(resolved.provenance[&Field::Volume], 2);
@@ -2148,7 +2186,7 @@ fn a_later_rule_setting_the_volume_clears_the_range() {
         rule(1, "builtin-volume", "", "name"),
         rule(2, "regex", r"-(?<volume>\d+)", "name"),
     ]);
-    let resolved = engine.resolve(&root(), "Oshinoko/Oshinoko v01-03.cbz");
+    let resolved = engine.resolve(&root(), &Shape::default(), "Oshinoko/Oshinoko v01-03.cbz");
     assert_eq!(resolved.volume, Some(3.0));
     assert_eq!(resolved.provenance[&Field::Volume], 2);
     assert_eq!(resolved.through(), None);
@@ -2164,7 +2202,11 @@ fn a_later_refused_volume_leaves_the_earlier_range() {
         rule(2, "builtin-volume", "", "name"),
     ]);
     let endless = "9".repeat(400);
-    let resolved = engine.resolve(&root(), &format!("Oshinoko v01-03/Oshinoko v{endless}.cbz"));
+    let resolved = engine.resolve(
+        &root(),
+        &Shape::default(),
+        &format!("Oshinoko v01-03/Oshinoko v{endless}.cbz"),
+    );
     assert_eq!(
         (
             resolved.volume,
@@ -2173,4 +2215,284 @@ fn a_later_refused_volume_leaves_the_earlier_range() {
         ),
         (Some(1.0), Some(3.0), Some(&1))
     );
+}
+
+/// The directory rule in seeded rule 1's place, then seeded rules 2, 3 and 4.
+fn the_directory_rule_then_defaults(match_on: &str) -> Vec<Rule> {
+    let mut rules = defaults();
+    rules[0] = rule(1, "builtin-series", "", match_on);
+    rules
+}
+
+/// One root's shape, each path a book the scan sniffed: an EPUB by its
+/// extension, else a CBZ.
+fn shape_of(paths: &[&'static str]) -> Shape {
+    Shape::of(
+        paths.iter().map(|rel_path| {
+            let format = if rel_path.ends_with(".epub") {
+                "epub-reflow"
+            } else {
+                "zip"
+            };
+            (*rel_path, Some(format), None)
+        }),
+        &[],
+    )
+}
+
+/// A lone book whose name seeded rule 4's pattern reads `Ludwig` out of.
+const LUDWIG: &str = "Ludwig von Mises/Human Action/Ludwig von Mises - Human Action.epub";
+
+#[test]
+fn the_directory_rule_names_a_series_directory_and_nothing_for_a_lone_book() {
+    let engine = engine_of(&[rule(1, "builtin-series", "", "parent")]);
+    let shape = shape_of(&[
+        "Vagabond/Vagabond 01.cbz",
+        "Vagabond/Vagabond 02.cbz",
+        "Brandon Sanderson/Mistborn/Mistborn 1.epub",
+        "Brandon Sanderson/Mistborn/Mistborn 2.epub",
+        "Look Back/Look Back.cbz",
+        "Top.cbz",
+    ]);
+    for (rel_path, series) in [
+        ("Vagabond/Vagabond 01.cbz", Some("Vagabond")),
+        ("Vagabond/Vagabond 02.cbz", Some("Vagabond")),
+        // The directory holding the book, not the first under the root.
+        (
+            "Brandon Sanderson/Mistborn/Mistborn 1.epub",
+            Some("Mistborn"),
+        ),
+        (
+            "Brandon Sanderson/Mistborn/Mistborn 2.epub",
+            Some("Mistborn"),
+        ),
+        ("Look Back/Look Back.cbz", None),
+        ("Top.cbz", None),
+    ] {
+        let resolved = engine.resolve(&root(), &shape, rel_path);
+        assert_eq!(resolved.series.as_deref(), series, "{rel_path}");
+        assert_eq!(
+            resolved.provenance.get(&Field::Series),
+            series.map(|_| &1),
+            "{rel_path}"
+        );
+    }
+}
+
+#[test]
+fn a_later_rule_that_gives_a_series_wins_over_the_directory_rule() {
+    let engine = engine_of(&[
+        rule(1, "builtin-series", "", "parent"),
+        rule(2, "prefix", "Vagabond/", "path").sets_series("Vagabond (VIZBIG)"),
+        rule(3, "prefix", "Look Back/", "path").sets_series("Fujimoto Shorts"),
+    ]);
+    let shape = shape_of(&[
+        "Vagabond/Vagabond - v01.cbz",
+        "Vagabond/Vagabond - v02.cbz",
+        "Look Back/Look Back.cbz",
+    ]);
+    for (rel_path, series, decided_by) in [
+        ("Vagabond/Vagabond - v01.cbz", "Vagabond (VIZBIG)", 2),
+        ("Look Back/Look Back.cbz", "Fujimoto Shorts", 3),
+    ] {
+        let resolved = engine.resolve(&root(), &shape, rel_path);
+        assert_eq!(resolved.series.as_deref(), Some(series), "{rel_path}");
+        assert_eq!(
+            resolved.provenance[&Field::Series],
+            decided_by,
+            "{rel_path}"
+        );
+        assert!(!resolved.series_was_captured, "{rel_path}: a literal");
+    }
+}
+
+/// O89 over the directory rule: seeded rule 4 captures `[Oshi no Ko]`, and the
+/// directory's qualifier survives it, whatever string the rule is tested
+/// against, since it reads the directory either way.
+#[test]
+fn a_qualifying_directory_keeps_its_qualifier_under_the_directory_rule() {
+    let shape = shape_of(&[
+        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v02.cbz",
+        "Downloads/One Piece - v01.cbz",
+        "Downloads/Naruto - v01.cbz",
+    ]);
+    for match_on in ["parent", "path", "name"] {
+        let engine = engine_of(&the_directory_rule_then_defaults(match_on));
+        for (rel_path, series, decided_by) in [
+            (
+                "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+                "[Oshi no Ko] - Fan Translated",
+                1,
+            ),
+            (
+                "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v02.cbz",
+                "[Oshi no Ko] - Fan Translated",
+                1,
+            ),
+            ("Downloads/One Piece - v01.cbz", "One Piece", 4),
+            ("Downloads/Naruto - v01.cbz", "Naruto", 4),
+        ] {
+            let resolved = engine.resolve(&root(), &shape, rel_path);
+            assert_eq!(
+                resolved.series.as_deref(),
+                Some(series),
+                "{match_on}: {rel_path}"
+            );
+            assert_eq!(
+                resolved.provenance[&Field::Series],
+                decided_by,
+                "{match_on}: {rel_path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_directory_rules_series_counts_as_captured() {
+    let shape = shape_of(&[
+        "Vagabond/Vagabond 01.cbz",
+        "Vagabond/Vagabond 02.cbz",
+        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v02.cbz",
+    ]);
+    let alone = engine_of(&[rule(1, "builtin-series", "", "parent")]);
+    let decided = alone.resolve(&root(), &shape, "Vagabond/Vagabond 01.cbz");
+    assert_eq!(decided.provenance[&Field::Series], 1);
+    assert!(decided.series_was_captured, "the directory rule decided it");
+
+    // Restored by O89 over rule 4's capture, it is still the directory rule's.
+    let layered = engine_of(&the_directory_rule_then_defaults("parent"));
+    let restored = layered.resolve(
+        &root(),
+        &shape,
+        "[Oshi no Ko] - Fan Translated/[Oshi no Ko] - v01.cbz",
+    );
+    assert_eq!(restored.provenance[&Field::Series], 1);
+    assert!(
+        restored.series_was_captured,
+        "restored to the directory rule"
+    );
+}
+
+#[test]
+fn seeded_rule_four_gives_a_lone_book_a_series_only_with_a_volume() {
+    let shape = shape_of(&[LUDWIG, "Alone - v01.cbz"]);
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+
+    let ludwig = engine.resolve(&root(), &shape, LUDWIG);
+    assert_eq!(
+        ludwig.series, None,
+        "`Ludwig` read from `Ludwig von` is no series"
+    );
+    assert_eq!(ludwig.provenance.get(&Field::Series), None);
+
+    let alone = engine.resolve(&root(), &shape, "Alone - v01.cbz");
+    assert_eq!(alone.series.as_deref(), Some("Alone"));
+    assert_eq!(alone.volume, Some(1.0));
+    assert_eq!(alone.provenance[&Field::Series], 4);
+
+    // A user's rule before rule 4 that names the lone book's series keeps it.
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.push(Rule {
+        ordinal: 1,
+        ..rule(5, "prefix", "Ludwig von Mises/", "path").sets_series("Ludwig von Mises")
+    });
+    let named = engine_of(&rules).resolve(&root(), &shape, LUDWIG);
+    assert_eq!(named.series.as_deref(), Some("Ludwig von Mises"));
+    assert_eq!(named.provenance[&Field::Series], 5);
+}
+
+#[test]
+fn an_edited_rule_four_gives_a_lone_book_its_series() {
+    let shape = shape_of(&[LUDWIG]);
+    let mut rules = the_directory_rule_then_defaults("parent");
+    // One character of the seeded pattern changed: the rule is the user's now.
+    rules[3].pattern = "^(?<series>.+?)[ _.]+v".to_string();
+    let resolved = engine_of(&rules).resolve(&root(), &shape, LUDWIG);
+    assert_eq!(resolved.series.as_deref(), Some("Ludwig"));
+    assert_eq!(resolved.provenance[&Field::Series], 4);
+}
+
+/// One change to a rule, named.
+type Edit = (&'static str, fn(&mut Rule));
+
+/// Each column of seeded rule 4 that changes what it decides, changed alone:
+/// the rule is the user's, so it gives a lone book the series it reads.
+#[test]
+fn rule_four_with_any_deciding_column_edited_gives_a_lone_book_its_series() {
+    let shape = shape_of(&[LUDWIG]);
+    let edits: [Edit; 6] = [
+        ("its root", |four| four.root_id = Some(root().id)),
+        ("its match_on", |four| four.match_on = MatchOn::Path),
+        ("its set_edition_key", |four| {
+            four.set_edition_key = Some("en".to_owned());
+        }),
+        ("its set_kind", |four| {
+            four.set_kind = Some("official".to_owned())
+        }),
+        ("its set_language", |four| {
+            four.set_language = Some("en".to_owned());
+        }),
+        ("its set_series", |four| {
+            four.set_series = Some("Mises".to_owned());
+        }),
+    ];
+    for (case, edit) in edits {
+        let mut rules = the_directory_rule_then_defaults("parent");
+        edit(&mut rules[3]);
+        let resolved = engine_of(&rules).resolve(&root(), &shape, LUDWIG);
+        assert_eq!(resolved.series.as_deref(), Some("Ludwig"), "{case}");
+        assert_eq!(resolved.provenance[&Field::Series], 4, "{case}");
+    }
+}
+
+/// A fresh store holds the directory rule in seeded rule 1's place, so no rule
+/// is kept.
+#[test]
+fn kept_seed_rule_is_none_on_a_fresh_store() {
+    let library = Library::open_in_memory().expect("open");
+    assert_eq!(kept_seed_rule(&library.conn()), Ok(None));
+}
+
+/// The kept rule by its id, its place in the list, its note (else its
+/// pattern) and whether it is on.
+#[test]
+fn kept_seed_rule_names_the_kept_rule() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    // Ordinal 3 ties with seeded rule 3, and the lower id comes first.
+    conn.execute(
+        "INSERT INTO rule (id, ordinal, enabled, kind, pattern, match_on, note, kept_seed)
+         VALUES (1, 3, 0, 'regex', '^(?<series>[^/]+)/(?:x)?', 'path', 'my directories', 1)",
+        [],
+    )
+    .expect("a kept rule 1");
+    assert_eq!(
+        kept_seed_rule(&conn),
+        Ok(Some(KeptSeedRule {
+            id: 1,
+            position: 3,
+            name: "my directories".to_owned(),
+            enabled: false,
+        }))
+    );
+
+    for note in ["NULL", "''"] {
+        conn.execute(
+            &format!("UPDATE rule SET note = {note}, enabled = 1 WHERE id = 1"),
+            [],
+        )
+        .expect("the note gone");
+        assert_eq!(
+            kept_seed_rule(&conn),
+            Ok(Some(KeptSeedRule {
+                id: 1,
+                position: 3,
+                name: "^(?<series>[^/]+)/(?:x)?".to_owned(),
+                enabled: true,
+            })),
+            "note {note}: named by its pattern"
+        );
+    }
 }
