@@ -7,6 +7,7 @@
  * reader's does.
  */
 import { getJson, sendJson } from './api'
+import { bookUrl, clearBookPreload, takeBookPreload } from './bookPreload'
 import { type ReaderBinding, wayBackLabel } from './keys'
 
 /** Where a link goes: a block of the edition it is drawn from, or a web page. */
@@ -136,7 +137,36 @@ export interface Book {
 }
 
 export function getBook(work: string): Promise<Book> {
-  return getJson<Book>(`/api/works/${encodeURIComponent(work)}/book`)
+  return getJson<Book>(bookUrl(work))
+}
+
+export async function openBook(
+  work: string,
+  isLive: () => boolean,
+): Promise<Book> {
+  const claimed = takeBookPreload(work, isLive)
+  if (claimed) {
+    // A refused foreground request is terminal. Only absent or unusable
+    // speculative bytes warrant a fresh read.
+    const body = await claimed
+    if (body !== undefined && isLive()) {
+      if (body instanceof Response) {
+        const book = (await body.json()) as Book
+        if (isLive()) return book
+      } else {
+        try {
+          // Like Response.json(), decode as UTF-8 before parsing.
+          const text = await body.text()
+          if (isLive()) return JSON.parse(text) as Book
+        } catch {
+          // The bytes were unusable. Check liveness again before a fresh read.
+        }
+      }
+    }
+  }
+  if (!isLive())
+    throw new DOMException('The book opening was abandoned', 'AbortError')
+  return getBook(work)
 }
 
 /**
@@ -664,12 +694,14 @@ export interface PinRequest {
   block: number | null
 }
 
-export function putPin(work: string, pin: PinRequest): Promise<unknown> {
-  return sendJson(
+export async function putPin(work: string, pin: PinRequest): Promise<unknown> {
+  const result = await sendJson(
     `/api/works/${encodeURIComponent(work)}/book/pins`,
     'PUT',
     pin,
   )
+  clearBookPreload(work)
+  return result
 }
 
 /** `edition`'s pins, `[hubBlock, block]`, none for the hub. */

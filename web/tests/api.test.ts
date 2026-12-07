@@ -810,7 +810,27 @@ describe('the account calls', () => {
 describe('being signed out is routed once, from one place', () => {
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     whenSignedOut(() => undefined)
+  })
+
+  it('does not route a 401 that arrives after its request was aborted', async () => {
+    const response = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => response.promise),
+    )
+    const signedOut = vi.fn()
+    whenSignedOut(signedOut)
+    const controller = new AbortController()
+
+    const reading = getNotes('t', controller.signal)
+    controller.abort()
+    response.resolve(new Response(null, { status: 401 }))
+
+    const failure = await reading.catch((error: unknown) => error)
+    expect(signedOut).not.toHaveBeenCalled()
+    expect(failure).toMatchObject({ name: 'AbortError' })
   })
 
   /**

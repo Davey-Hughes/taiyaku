@@ -103,7 +103,7 @@ vi.mock('../src/api', async (importOriginal) => ({
 }))
 vi.mock('../src/book', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/book')>()),
-  getBook: vi.fn(),
+  openBook: vi.fn(),
 }))
 vi.mock('../src/curation', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/curation')>()),
@@ -188,7 +188,9 @@ beforeEach(() => {
     doc: { work: 'work-1', notes: [] },
     etag: '"n"',
   } as never)
-  vi.mocked(bookApi.getBook).mockRejectedValue(new Error('loading work-1: 503'))
+  vi.mocked(bookApi.openBook).mockRejectedValue(
+    new Error('loading work-1: 503'),
+  )
   vi.mocked(curation.listProposals).mockResolvedValue({
     proposals: [],
     counts: {},
@@ -995,7 +997,7 @@ describe('The book’s link to its series (O427)', () => {
   it('goes to the series page, and Back reopens the book where it was moved to, round after round', async () => {
     backToWhereYouCameFrom()
     vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
-    vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
+    vi.mocked(bookApi.openBook).mockResolvedValue(BOOK)
     const held: Held = { current: { edition: 'en', slot: 12 } }
     progressRoute(held)
     const host = await app(1280, '/book/work-1')
@@ -1065,7 +1067,7 @@ describe('The book’s link to its series (O427)', () => {
   it('reopens where it was moved to when Back comes before the leave’s progress save has settled', async () => {
     backToWhereYouCameFrom()
     vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
-    vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
+    vi.mocked(bookApi.openBook).mockResolvedValue(BOOK)
     const held: Held = { current: { edition: 'en', slot: 12 } }
     const saving = deferred<void>()
     progressRoute(held, () => saving.promise)
@@ -1114,7 +1116,7 @@ describe('The book’s link to its series (O427)', () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     onTestFinished(() => logged.mockRestore())
     vi.mocked(library.work).mockImplementation(answer)
-    vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
+    vi.mocked(bookApi.openBook).mockResolvedValue(BOOK)
     progressRoute({ current: { edition: 'en', slot: 0 } })
     const host = await app(1280, '/book/work-1')
     const drawn = await outsideAct(async () => {
@@ -1171,7 +1173,7 @@ describe.each([1280, 390])('Escape at %i px (O419)', (width) => {
 it('steps back from a book with its bars up from a tap to the series page it was opened from, round after round (O419)', async () => {
   vi.mocked(library.oneSeries).mockResolvedValue(seriesPage(80, true))
   vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
-  vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
+  vi.mocked(bookApi.openBook).mockResolvedValue(BOOK)
   progressRoute({ current: { edition: 'en', slot: 0 } })
   const host = await app(1280, '/series/41')
   const volume = '.volumes a[href="/book/work-1"]'
@@ -2128,7 +2130,7 @@ describe('A progress save that never settles', () => {
 
   it('keeps the book from opening no longer than the wait’s bound', async () => {
     vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
-    vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
+    vi.mocked(bookApi.openBook).mockResolvedValue(BOOK)
     heldOpen({ current: { edition: 'en', slot: 7 } })
     const host = await app(1280, '/book/work-1')
     const drawn = await outsideAct(async () => {
@@ -2428,7 +2430,7 @@ describe('The reader’s way back with no series known, after a reload, from the
       read: [],
     })
     vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
-    vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
+    vi.mocked(bookApi.openBook).mockResolvedValue(BOOK)
     progressRoute({ current: { edition: 'en', slot: 0 } })
     const host = await appAtTheEnd(1280, '/')
     await outsideAct(async () => {
@@ -2808,7 +2810,7 @@ describe('The reader’s way back under “Where you came from”, opened cold, 
       read: [],
     })
     vi.mocked(library.work).mockResolvedValue(filedWork(FILED, true))
-    vi.mocked(bookApi.getBook).mockResolvedValue(BOOK)
+    vi.mocked(bookApi.openBook).mockResolvedValue(BOOK)
     progressRoute({ current: { edition: 'en', slot: 0 } })
     const host = await appAtTheEnd(1280, '/')
     const card = '.continue a[href="/book/work-1"]'

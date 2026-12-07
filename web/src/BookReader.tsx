@@ -68,6 +68,7 @@ import {
   charactersBefore,
   lineAt,
   nextEdition,
+  openBook,
   pinnedBlocks,
   pinRequest,
   putPin,
@@ -1215,7 +1216,28 @@ export function BookReader({
     )
   }, [work])
 
+  const openingBook = useRef<{
+    work: string
+    live: boolean
+    book?: Promise<Book>
+  } | null>(null)
+  useLayoutEffect(() => {
+    // Keep the promise through StrictMode's effect replay. Mark a real
+    // departure at commit, even if the claimed bytes are now being parsed.
+    const opening =
+      openingBook.current?.work === work
+        ? openingBook.current
+        : { work, live: true }
+    openingBook.current = opening
+    opening.live = true
+    return () => {
+      opening.live = false
+    }
+  }, [work])
+
   useEffect(() => {
+    const opening = openingBook.current
+    if (!opening || opening.work !== work) return
     let live = true
     // The place is read after every progress save still out, within the same
     // bound, for the reason `App.tsx`'s `STARTUP_PORTS` gives: a book left
@@ -1223,7 +1245,8 @@ export function BookReader({
     const stored = progressSavedWithin(OPENING_SAVE_WAIT_MS).then(() =>
       getProgress(work),
     )
-    Promise.all([getBook(work), stored.catch(() => undefined)])
+    opening.book ??= openBook(work, () => opening.live)
+    Promise.all([opening.book, stored.catch(() => undefined)])
       .then(([loaded, saved]) => {
         if (!live) return
         const resumed = saved && saved.edition in loaded.editions

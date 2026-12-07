@@ -1,4 +1,5 @@
-import { act } from 'react'
+import { act, StrictMode } from 'react'
+import { Link, MemoryRouter, Route, Routes, useNavigate } from 'react-router'
 import {
   afterEach,
   beforeEach,
@@ -11,6 +12,11 @@ import {
 import { lookUpAt } from '../src/api'
 import { bookImageUrl, CARDS_WAIT_MS, type CharacterCard } from '../src/book'
 import { selectionIn } from '../src/bookNotes'
+import {
+  clearBookPreload,
+  preloadBook,
+  takeBookPreload,
+} from '../src/bookPreload'
 import { BookReader, Sentences } from '../src/BookReader'
 import { GateContext, type Gated } from '../src/gate'
 import { lookupModule } from '../src/modules/lookup'
@@ -586,6 +592,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  clearBookPreload()
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -606,6 +613,122 @@ describe('BookReader', () => {
     const { host } = await opened({ edition: 'ko', slot: 2 })
     expect(edition(host)).toBe('1장')
     expect(scrolledTo()).toEqual(['2'])
+  })
+
+  function withSpeculation(response: Promise<Response>) {
+    const { fetch } = server({ edition: 'ko', slot: 2 })
+    const opened = vi.fn(async (url: string, init?: RequestInit) =>
+      url === '/api/works/w/book' &&
+      new Headers(init?.headers).get('if-none-match') === '"book"'
+        ? new Response(null, { status: 304, headers: { etag: '"book"' } })
+        : fetch(url, init),
+    )
+    opened.mockImplementationOnce(() => response)
+    vi.stubGlobal('fetch', opened)
+    Element.prototype.scrollIntoView = vi.fn()
+    preloadBook('w')
+    return {
+      bookGets: () =>
+        opened.mock.calls
+          .filter(([url]) => url === '/api/works/w/book')
+          .map(([, init]) => init),
+      progressGets: () =>
+        opened.mock.calls.filter(
+          ([url, init]) => url === '/api/works/w/progress' && !init,
+        ),
+    }
+  }
+
+  const conditionalBookGet = {
+    cache: 'no-store',
+    headers: { 'If-None-Match': '"book"' },
+    signal: expect.any(AbortSignal),
+  }
+
+  it('validates once across StrictMode replay and restores fresh progress', async () => {
+    const speculative = deferred<Response>()
+    const { bookGets, progressGets } = withSpeculation(speculative.promise)
+    function Reader() {
+      const navigate = useNavigate()
+      return <BookReader work="w" onLeave={() => navigate(-1)} />
+    }
+    const host = mount(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/', '/book/w']} initialIndex={1}>
+          <Routes>
+            <Route path="/" element={<Link to="/book/w">Reopen</Link>} />
+            <Route path="/book/w" element={<Reader />} />
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>,
+    )
+    await land()
+    expect(bookGets()).toEqual([
+      { priority: 'low', signal: expect.any(AbortSignal) },
+    ])
+    expect(progressGets().length).toBeGreaterThan(0)
+    expect(host.querySelector('.book-text')).toBeNull()
+
+    await flush(() =>
+      speculative.resolve(Response.json(book, { headers: { etag: '"book"' } })),
+    )
+    expect(edition(host)).toBe('1장')
+    expect(scrolledTo()).toEqual(['2'])
+    expect(bookGets()).toEqual([
+      { priority: 'low', signal: expect.any(AbortSignal) },
+      conditionalBookGet,
+    ])
+
+    await flush(() => press('Escape'))
+    const earlierProgressReads = progressGets().length
+    const reopen = host.querySelector<HTMLAnchorElement>('a[href="/book/w"]')
+    expect(reopen).not.toBeNull()
+    await flush(() => reopen?.click())
+    await land()
+    expect(edition(host)).toBe('1장')
+    expect(bookGets()).toEqual([
+      { priority: 'low', signal: expect.any(AbortSignal) },
+      conditionalBookGet,
+      undefined,
+    ])
+    expect(progressGets().length).toBeGreaterThan(earlierProgressReads)
+  })
+
+  it('uses the normal GET if a live consumed body cannot parse', async () => {
+    const speculative = deferred<Response>()
+    const { bookGets } = withSpeculation(speculative.promise)
+    const host = mount(<BookReader work="w" onLeave={vi.fn()} />)
+    await land()
+    expect(bookGets()).toHaveLength(1)
+    await flush(() =>
+      speculative.resolve(new Response('{', { headers: { etag: '"book"' } })),
+    )
+    expect(edition(host)).toBe('1장')
+    expect(bookGets()).toEqual([
+      { priority: 'low', signal: expect.any(AbortSignal) },
+      conditionalBookGet,
+      undefined,
+    ])
+  })
+
+  it('does not fall back if a consumed body cannot parse after departure', async () => {
+    const speculative = new Response('{', { headers: { etag: '"book"' } })
+    const body = await speculative.blob()
+    const decoded = deferred<string>()
+    const text = vi.spyOn(body, 'text').mockReturnValue(decoded.promise)
+    vi.spyOn(speculative, 'blob').mockResolvedValue(body)
+    const { bookGets } = withSpeculation(Promise.resolve(speculative))
+    mount(<BookReader work="w" onLeave={vi.fn()} />)
+    await land()
+    expect(bookGets()).toEqual([
+      { priority: 'low', signal: expect.any(AbortSignal) },
+      conditionalBookGet,
+    ])
+    expect(text).toHaveBeenCalledOnce()
+
+    rerender(null)
+    await flush(() => decoded.resolve('{'))
+    expect(bookGets()).toHaveLength(2)
   })
 
   it('shows the bars on a tap: the title, the edition, and where the reader is', async () => {
@@ -5318,27 +5441,77 @@ describe('BookReader', () => {
     expect(at()).toBe('0')
   })
 
-  it('pins, compared, a paragraph on the left to its match on the right, for an administrator', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
-    const { host, pinned, fetch } = await opened(undefined, book, [], true)
-    press('c')
-    const banner = () => host.querySelector('.book-pinning')?.textContent
-    expect(banner()).toContain('Pick a paragraph on the left')
-    touch(host, { on: host.querySelector('[data-pick="left:1"]') })
-    expect(banner()).toContain('Now pick its match on the right')
-    touch(host, { on: host.querySelector('[data-pick="right:2"]') })
-    await land()
-    expect(pinned).toEqual([
-      { edition: 'ko', hub: 'en', hub_block: 1, block: 2 },
-    ])
-    expect(banner()).toBeUndefined()
-    expect(
-      fetch.mock.calls.filter(([url]) => url === '/api/works/w/book'),
-    ).toHaveLength(2)
-  })
+  it.each([
+    {
+      outcome: 'successful matching pin',
+      work: 'w',
+      status: 204,
+      discarded: true,
+    },
+    {
+      outcome: 'successful unrelated pin',
+      work: 'other',
+      status: 204,
+      discarded: false,
+    },
+    { outcome: 'pin conflict', work: 'w', status: 409, discarded: false },
+  ])(
+    '$outcome preserves the pin refresh and preload rules',
+    async ({ work, status, discarded }) => {
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ mode: 'compare' }),
+      )
+      const { host, pinned, fetch } = await opened(undefined, book, [], true)
+      const response = deferred<Response>()
+      let signal: AbortSignal | null | undefined
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        if (url === `/api/works/${work}/book`) {
+          if (init?.priority === 'low') {
+            signal = init.signal
+            return response.promise
+          }
+          if (new Headers(init?.headers).get('if-none-match') === '"book"')
+            return new Response(null, {
+              status: 304,
+              headers: { etag: '"book"' },
+            })
+        }
+        if (url === '/api/works/w/book/pins' && status === 409) {
+          pinned.push(JSON.parse(String(init?.body)))
+          return new Response('conflict', { status })
+        }
+        return fetch(url, init)
+      })
+      preloadBook(work)
+      press('c')
+      const banner = () => host.querySelector('.book-pinning')?.textContent
+      expect(banner()).toContain('Pick a paragraph on the left')
+      touch(host, { on: host.querySelector('[data-pick="left:1"]') })
+      expect(banner()).toContain('Now pick its match on the right')
+      touch(host, { on: host.querySelector('[data-pick="right:2"]') })
+      await land()
+      expect(pinned).toEqual([
+        { edition: 'ko', hub: 'en', hub_block: 1, block: 2 },
+      ])
+      expect(banner()).toBeUndefined()
+      expect(
+        fetch.mock.calls.filter(
+          ([url, init]) => url === '/api/works/w/book' && !init,
+        ),
+      ).toHaveLength(status === 204 ? 2 : 1)
+      if (status === 409)
+        expect(host.textContent).toContain('The pin was not kept')
+      const abortedBeforeAnswer = signal?.aborted
+      await flush(() =>
+        response.resolve(Response.json(book, { headers: { etag: '"book"' } })),
+      )
+      const retained = takeBookPreload(work, () => true)
+      if (discarded) expect(retained).toBeUndefined()
+      else expect(await retained).toBeInstanceOf(Blob)
+      expect(abortedBeforeAnswer).toBe(discarded)
+    },
+  )
 
   it('leaves the mousedown of a tap that picks a paragraph to the browser', async () => {
     localStorage.setItem(

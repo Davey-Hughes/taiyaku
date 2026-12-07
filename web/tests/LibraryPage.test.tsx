@@ -31,11 +31,20 @@ vi.mock('../src/config', async (importOriginal) => ({
   scanStatus: vi.fn(),
   startScan: vi.fn(),
 }))
-// A copies switch derives, so the page marks every Library view stale.
-vi.mock('../src/pageReads', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/pageReads')>()),
-  invalidateLibraryViews: vi.fn(() => Promise.resolve()),
-}))
+vi.mock('../src/pageReads', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/pageReads')>()
+  return {
+    ...actual,
+    // The copies switch only marks Library views stale; scan-end calls must
+    // reread the status and other affected reads through the real store.
+    invalidateLibraryViews: vi.fn<typeof actual.invalidateLibraryViews>(
+      (...reads) =>
+        reads.length === 0
+          ? Promise.resolve()
+          : actual.invalidateLibraryViews(...reads),
+    ),
+  }
+})
 vi.mock('../src/libraries', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/libraries')>()),
   addDir: vi.fn(),

@@ -19,6 +19,7 @@ import {
   progressSavedWithin,
 } from './api'
 import { listBackups } from './backup'
+import { clearBookPreload } from './bookPreload'
 import { listRoots } from './config'
 import { listProposals } from './curation'
 import { libraryScanStatus, listLibraries } from './libraries'
@@ -144,23 +145,19 @@ export const LIBRARY_VIEWS: readonly string[] = [
 ]
 
 /**
- * Every Library view read kept, and the split editions with them: every write
- * that changes which works a library's views hold changes which editions are
- * split as well. A list, so that a scan's end can send them in one set with
- * the other reads it changes.
+ * Discards the book preload and marks every Library view read and the split
+ * editions stale. A scan's end can include its other affected reads in the
+ * same set so the page moves once where no read overtakes one.
  */
-export function libraryViewReads(): Read<unknown>[] {
-  return [...readsUnder(...LIBRARY_VIEWS), SPLIT_EDITIONS]
-}
-
-/**
- * Marks every Library view read kept stale, and the split editions, and reads
- * now the ones drawn as one set, so a page drawn from a view and the split
- * editions moves once where no read overtakes one. Resolves as `invalidate`
- * does.
- */
-export function invalidateLibraryViews(): Promise<void> {
-  return invalidate(...libraryViewReads())
+export function invalidateLibraryViews(
+  ...otherReads: readonly Read<unknown>[]
+): Promise<void> {
+  clearBookPreload()
+  return invalidate(
+    ...otherReads,
+    ...readsUnder(...LIBRARY_VIEWS),
+    SPLIT_EDITIONS,
+  )
 }
 
 /**

@@ -50,10 +50,9 @@ import {
   invalidateLibraryViews,
   LIBRARIES,
   LIBRARY_STATUS,
-  libraryViewReads,
   ROOTS,
 } from './pageReads'
-import { invalidate, readsUnder } from './reads'
+import { readsUnder } from './reads'
 
 /**
  * The step a job is in: a scan's, in the order a scan passes through them,
@@ -307,9 +306,8 @@ function publishOnceRead(id: number, answer: ScanFeed): void {
  */
 function readScanAgain(): Promise<void> {
   for (const listener of scanEndListeners) listener()
-  return invalidate(
+  return invalidateLibraryViews(
     ...readsUnder(LIBRARY_STATUS.address, LIBRARIES.address, ROOTS.address),
-    ...libraryViewReads(),
   )
 }
 
