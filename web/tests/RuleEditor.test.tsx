@@ -55,6 +55,7 @@ const rule = (over: Partial<Rule> = {}): Rule => ({
   set_kind: null,
   set_language: null,
   note: null,
+  kept_seed: false,
   ...over,
 })
 
@@ -148,6 +149,7 @@ const derived = (over: Partial<config.Derived> = {}): config.Derived => ({
   unretired_editions: 0,
   dropped_page_flags: 0,
   dropped_alignments: 0,
+  kept_seed_rule: null,
   ...over,
 })
 

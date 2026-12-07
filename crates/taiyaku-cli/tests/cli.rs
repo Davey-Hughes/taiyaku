@@ -280,6 +280,12 @@ fn the_usage_lists_library_scan_and_rules() {
             .any(|l| l.contains("taiyaku library libraries")),
         "the usage lists library libraries: {stdout}"
     );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.contains("taiyaku library derive [--db PATH]")),
+        "the usage lists library derive: {stdout}"
+    );
     let scan_line = stdout
         .lines()
         .find(|l| l.contains("taiyaku library scan"))
@@ -432,9 +438,11 @@ fn library_scan_add_with_a_library_says_whether_it_made_the_library() {
     );
 }
 
-/// What `library scan` says on stderr while another derive holds the lease.
+/// What `library scan` and `library derive` say on stderr while another
+/// derive holds the lease.
 const WAITING_FOR_THE_LEASE: &str = "taiyaku: waiting for another derive of this library \
-                                     (the server's scan, or another `library scan`) to finish";
+                                     (the server's scan, or another `library scan` or \
+                                     `library derive`) to finish";
 
 /// `taiyaku <args>` spawned, its stderr read until it says
 /// [`WAITING_FOR_THE_LEASE`] or 10 s pass without a line: the running child
@@ -499,6 +507,66 @@ fn library_scan_waits_for_another_derive_and_says_so() {
         (said_it, still_running, ended.success()),
         (true, true, true),
         "says it waits, still waits 500 ms on, succeeds once the lease is free: {said:?}"
+    );
+}
+
+/// O51: `library derive` takes the lease as `library scan` does, and says
+/// that it waits in the same words.
+#[test]
+fn library_derive_waits_for_another_derive_and_says_so() {
+    let tree = TempDir::new("cli-derive-waits-for-the-lease");
+    let db_dir = TempDir::new("cli-derive-waits-for-the-lease-db");
+    let db = db_path(&db_dir);
+    add_dir(&tree, &db, "Comics", None);
+    let elsewhere =
+        taiyaku_library::Library::open(Path::new(&db)).expect("another process's connection");
+    let held = elsewhere
+        .derive_lease(taiyaku_library::lease::Wait::No)
+        .expect("takes the lease")
+        .expect("the lease is free");
+
+    let (mut derive, said) = spawned_until_waiting(&["library", "derive", "--db", &db]);
+    let said_it = said
+        .last()
+        .is_some_and(|line| line == WAITING_FOR_THE_LEASE);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let still_running = derive.try_wait().expect("asks after the derive").is_none();
+
+    drop(held);
+    let ended = derive.wait().expect("the derive ends");
+    assert_eq!(
+        (said_it, still_running, ended.success()),
+        (true, true, true),
+        "says it waits, still waits 500 ms on, succeeds once the lease is free: {said:?}"
+    );
+}
+
+/// `library derive` prints the line `library scan` prints for its derive,
+/// and nothing else.
+#[test]
+fn library_derive_prints_the_derive_line() {
+    let tree = TempDir::new("cli-derive-prints");
+    let db_dir = TempDir::new("cli-derive-prints-db");
+    let db = db_path(&db_dir);
+    let volume = tree.join("Series").join("Series - v01");
+    std::fs::create_dir_all(&volume).expect("mkdir");
+    std::fs::write(volume.join("000.jpg"), b"page").expect("write");
+    taiyaku_stdout(&[
+        "library",
+        "scan",
+        "--add",
+        tree.to_str().expect("a utf-8 temp path"),
+        "--no-derive",
+        "--db",
+        &db,
+    ]);
+
+    let printed = taiyaku_stdout(&["library", "derive", "--db", &db]);
+
+    assert_eq!(
+        printed.lines().collect::<Vec<_>>(),
+        ["derived 1 series, 1 works, 1 editions, 1 members; 0 proposal(s) raised"],
+        "{printed}"
     );
 }
 

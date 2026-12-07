@@ -1305,14 +1305,14 @@ fn state_with_many_scan_entries(
             .expect("prepares the bulk insert");
         // **Deliberately not `Title - v0000.cbz`.** A filename carrying
         // `" v"` also matches the seeded rule 4 (`series from the filename
-        // where it repeats it`), which runs *after* rule 1 and — capturing
+        // where it repeats it`), which runs *after* the directory rule and — capturing
         // the identical series name — silently becomes the field's sole
         // provenance: `Engine::resolve` keeps only the last writer per
-        // field, so rule 1 would be neither a match nor a near-miss for any
+        // field, so the directory rule would be neither a match nor a near-miss for any
         // of these rows (`preview::rows_for`'s own doc comment on what a
         // near-miss excludes), and this fixture would still prove nothing.
-        // `File0000.cbz` has no `[ _-]+v` for rule 4 to catch, so rule 1's
-        // directory capture is the only rule that ever sets `series` here.
+        // `File0000.cbz` has no `[ _-]+v` for rule 4 to catch, so the
+        // directory rule is the only rule that ever sets `series` here.
         for i in 0..count {
             stmt.execute(rusqlite::params![
                 root.id,
@@ -1343,8 +1343,8 @@ fn state_with_many_scan_entries(
 /// [`preview::Rows::truncated`] must actually track the real row count past
 /// [`crate::config_api::MATCHED_FILES_LIMIT`], not read a constant `false`.
 /// 501 rows under one root, every one of them matched by the seeded
-/// `series`-from-directory rule (rule 1, `^(?<series>[^/]+)/`), is one more
-/// than the cap.
+/// `series`-from-directory rule (the directory rule, since one directory
+/// holds them all), is one more than the cap.
 #[tokio::test]
 async fn the_preview_routes_matched_files_table_reports_its_own_truncation() {
     let (state, _fixture) = state_with_many_scan_entries("preview-truncation", 501);
@@ -1354,7 +1354,7 @@ async fn the_preview_routes_matched_files_table_reports_its_own_truncation() {
     let existing = listed["rules"].as_array().cloned().expect("rules array");
     let selected = existing
         .iter()
-        .position(|r| r["note"] == "series from the first directory under the root")
+        .position(|r| r["kind"] == "builtin-series")
         .expect("the seeded series rule is in the list");
 
     let json = preview_json(
@@ -1381,7 +1381,7 @@ async fn the_preview_routes_matched_files_table_reports_its_own_truncation() {
     reversed.reverse();
     let reversed_selected = reversed
         .iter()
-        .position(|r| r["note"] == "series from the first directory under the root")
+        .position(|r| r["kind"] == "builtin-series")
         .expect("the seeded series rule is still in the reversed list");
     assert_ne!(
         selected, reversed_selected,
@@ -5272,4 +5272,89 @@ fn the_derive_report_renders_retired_editions_and_dropped_page_flags() {
         ),
         "{json}"
     );
+}
+
+/// A kept rule 1 travels with the scan report under its own key, each field
+/// under its own name with a value no other holds, and `null` where none was
+/// kept: the report is where a person reads why a book did not stand alone.
+#[test]
+fn the_scan_report_carries_the_kept_seed_rule() {
+    let report = taiyaku_library::derive::DeriveReport {
+        kept_seed_rule: Some(taiyaku_library::rules::KeptSeedRule {
+            id: 7,
+            position: 2,
+            name: "mine".to_owned(),
+            enabled: false,
+        }),
+        ..Default::default()
+    };
+
+    let json = crate::config_api::derive_report_json(&report);
+    let none =
+        crate::config_api::derive_report_json(&taiyaku_library::derive::DeriveReport::default());
+
+    assert_eq!(
+        json["kept_seed_rule"],
+        serde_json::json!({ "id": 7, "position": 2, "name": "mine", "enabled": false }),
+        "{json}"
+    );
+    assert_eq!(
+        none.get("kept_seed_rule"),
+        Some(&serde_json::Value::Null),
+        "{none}"
+    );
+}
+
+/// Every rule in the list says whether it is the kept rule 1, `true` on that
+/// rule and `false` on each other, and `false` on each where none was
+/// kept; a save answers its list marked the same way.
+#[tokio::test]
+async fn the_rule_list_marks_only_the_kept_seed_rule() {
+    let (router, state, _fixture) = test_support::router_over_a_single_scanned_work();
+    let marks = |listed: &serde_json::Value| -> Vec<(i64, Option<bool>)> {
+        listed["rules"]
+            .as_array()
+            .expect("rules array")
+            .iter()
+            .map(|rule| {
+                (
+                    rule["id"].as_i64().expect("an id"),
+                    rule["kept_seed"].as_bool(),
+                )
+            })
+            .collect()
+    };
+    let unmarked = marks(&get_json(&router, "/api/library/rules").await);
+    assert!(unmarked.len() > 1, "the fixture: seeded rules {unmarked:?}");
+    for (id, kept) in &unmarked {
+        assert_eq!(*kept, Some(false), "rule {id} where none was kept");
+    }
+    state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO rule (id, ordinal, kind, pattern, match_on, note, kept_seed)
+             VALUES (1, 10, 'regex', '^(?<series>[^/]+)/.', 'path', 'mine', 1)",
+            [],
+        )
+        .expect("a kept rule 1");
+
+    let listed = get_json(&router, "/api/library/rules").await;
+    let response = send_json(
+        &router,
+        Method::PUT,
+        "/api/library/rules",
+        &serde_json::json!({ "rules": listed["rules"].clone() }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "the save");
+    let saved: serde_json::Value =
+        serde_json::from_str(&test_support::body_string(response).await).expect("a JSON answer");
+
+    for (route, marks) in [("list", marks(&listed)), ("save", marks(&saved))] {
+        assert_eq!(marks.len(), unmarked.len() + 1, "{route}: {marks:?}");
+        for (id, kept) in marks {
+            assert_eq!(kept, Some(id == 1), "{route}: rule {id}");
+        }
+    }
 }

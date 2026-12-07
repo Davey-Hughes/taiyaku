@@ -8,9 +8,9 @@
 /// What a downloaded file is called.
 ///
 /// `Series - v01 (raw).cbz`. Series, because that is what groups a downloads
-/// folder; the work title when there is no series, which is every
-/// hand-imported work, since `import` never writes `series_id` and cannot —
-/// `taiyaku.json` has no field for it. Both come from hand-edited JSON with no
+/// directory; the work title when there is no series, as for a book standing
+/// alone and every hand-imported work (`import` never writes `series_id`).
+/// Both come from names on disk or from text typed by hand, with no
 /// validation, so either can sanitise to something with no usable character
 /// in it at all — not only `"..."` (empty after `safe`), but `"/"` or
 /// `"---"` too (non-empty after `safe`, but pure punctuation, which reads as

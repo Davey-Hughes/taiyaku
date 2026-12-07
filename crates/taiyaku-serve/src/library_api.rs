@@ -190,8 +190,9 @@ pub(crate) struct GridQuery {
 
 /// `GET /api/library/series` — the grid.
 ///
-/// Returns `{ series, unfiled }`, per spec C1 §5.4: a hand-imported work has
-/// no series, and a grid that only listed series would never show one.
+/// Returns `{ series, unfiled }`, per spec C1 §5.4: a book standing alone, or
+/// a hand-imported work, has no series, and a grid that only listed series
+/// would never show one.
 ///
 /// **`?root=` is refused, 400, naming `library`**, before the library is
 /// read. An address that carries it asks a question this route does not answer.

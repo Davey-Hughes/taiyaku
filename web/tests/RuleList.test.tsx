@@ -20,6 +20,7 @@ const rule = (over: Partial<Rule> = {}): Rule => ({
   set_kind: null,
   set_language: null,
   note: null,
+  kept_seed: false,
   ...over,
 })
 
@@ -592,5 +593,58 @@ describe('RuleList', () => {
     const visible = button?.querySelector('.rule-name')?.textContent ?? ''
     expect(visible).not.toBe('')
     expect(button?.getAttribute('aria-label')).toContain(visible)
+  })
+
+  // The whole line, so a change to any of its words fails.
+  const KEPT_LINE =
+    'Your own version of the seeded rule that took the series from the first directory under the root, so it is kept.'
+  /** The directory rule, the kept rule 1, and a rule of the person's own. */
+  const keptList = () => [
+    rule({
+      id: 5,
+      ordinal: 0,
+      kind: 'builtin-series',
+      pattern: '',
+      match_on: 'parent',
+      set_series: null,
+      note: 'series from the directory holding the book, where it holds several books or numbered ones',
+    }),
+    rule({
+      id: 1,
+      ordinal: 1,
+      pattern: '^(?<series>[^/]+)/.',
+      set_series: null,
+      note: 'series from my first directory',
+      kept_seed: true,
+    }),
+    rule({ id: 2, ordinal: 2, pattern: 'Colour/.*' }),
+  ]
+
+  it('says under the kept rule 1, and under no other rule, that it is the person’s own version, kept', () => {
+    const { host } = render({ rules: keptList() })
+    expect(
+      [...host.querySelectorAll('.rule-row')].map((row) =>
+        [...row.querySelectorAll('.kept-seed')].map((line) => line.textContent),
+      ),
+    ).toEqual([[], [KEPT_LINE], []])
+    // Under the rule's name and mechanism, inside the line a press selects.
+    const line = host.querySelector('.kept-seed')
+    expect(line?.parentElement?.classList.contains('select')).toBe(true)
+    expect(line?.previousElementSibling?.className).toBe('mechanism')
+  })
+
+  it('describes the kept rule 1’s button by its line, and no other button', () => {
+    // The button's `aria-label` is its name, so its text is not read; the
+    // line reaches a screen reader as the button's description.
+    const { host } = render({ rules: keptList() })
+    const byId = new Map(
+      [...host.querySelectorAll('[id]')].map((el) => [el.id, el]),
+    )
+    expect(
+      [...host.querySelectorAll('.rule-row button.select')].map((button) => {
+        const id = button.getAttribute('aria-describedby')
+        return id === null ? null : (byId.get(id)?.textContent ?? 'no such id')
+      }),
+    ).toEqual([null, KEPT_LINE, null])
   })
 })

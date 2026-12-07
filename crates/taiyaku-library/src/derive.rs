@@ -69,6 +69,7 @@ use taiyaku_core::{Direction, Edition, Member, Sidecar, Work};
 use crate::progress::{Outcome, Step, Unwatched, Watch};
 use crate::proposals;
 use crate::rules::Engine;
+use crate::rules::shape::{Shape, holds_a_root, roots_within, standalone_scope};
 use crate::scan::Root;
 
 /// The edition key a work gets when nothing sets one.
@@ -636,6 +637,15 @@ pub struct DeriveReport {
     /// would turn a reader to pages that copy does not hold. Counted for
     /// [`Self::discarded_rows`]' reason.
     pub dropped_alignments: usize,
+    /// Seeded rule 1 as the person edited or turned it off, which the
+    /// migration to the directory rule kept ([`crate::rules::kept_seed_rule`]).
+    /// Named on every derive, for [`Self::kept_editions`]' reason: it is a
+    /// standing fact, and the report is where a person looks for why a book did
+    /// not stand alone. Where it and the directory rule both give a book a
+    /// series, the later decides, and a drag can change which, so nothing
+    /// reading this field may assume one; a book only one gives a series to,
+    /// such as one alone in its own directory, keeps it in either order.
+    pub kept_seed_rule: Option<crate::rules::KeptSeedRule>,
 }
 
 impl DeriveReport {
@@ -855,7 +865,10 @@ fn derive_in(
         frozen,
     } = setup;
 
-    let mut report = DeriveReport::default();
+    let mut report = DeriveReport {
+        kept_seed_rule: crate::rules::kept_seed_rule(conn)?,
+        ..DeriveReport::default()
+    };
     report.unreadable.vanished = vanished;
     let Grouped {
         groups,
@@ -891,7 +904,10 @@ fn derive_in(
         groups.retain(|key, _| writes.contains(key));
         // Only the series of what it writes (design call 12), so no series
         // shows early holding no work.
-        named_series = groups.values().map(|group| group.series.clone()).collect();
+        named_series = groups
+            .values()
+            .filter_map(|group| group.series.clone())
+            .collect();
     }
 
     // Every series that produced *anything* gets a row, including one holding
@@ -941,9 +957,14 @@ fn derive_in(
         if watch.cancelled() {
             return Ok(Outcome::Cancelled(Step::Writing));
         }
-        let series_id = *series_ids
-            .get(&group.series)
-            .ok_or_else(|| format!("no series row was reconciled for `{}`", group.series))?;
+        let series_id = match &group.series {
+            Some(title) => Some(
+                *series_ids
+                    .get(title)
+                    .ok_or_else(|| format!("no series row was reconciled for `{title}`"))?,
+            ),
+            None => None,
+        };
         settle_brought(conn, series_id, &mut group, &placed)?;
         let (work_id, hub, keys) = write_work(
             conn,
@@ -1279,7 +1300,7 @@ fn grouped(
             // The full derive that hashes it counts it, so an early pass,
             // which opens no file, only notes the group it holds back.
             if mode == Mode::Early && hashes(&admitted) {
-                waiting.keys.insert(own_key_of(&admitted));
+                waiting.keys.insert(own_key_of(&admitted, root));
                 waiting.entries.insert((root.id, admitted.entry.rel_path));
                 waiting.frozen.clone_from(frozen);
                 continue;
@@ -1383,14 +1404,18 @@ fn read_input<'r>(
     // any whose ancestor does. See [`nested_in_claim`].
     let mut to_classify = Vec::with_capacity(roots.len());
     for root in roots {
+        let within = roots_within(roots, root);
         let read = if frozen.contains(&root.id) {
-            frozen_entries(conn, engine, root)?
+            frozen_entries(conn, engine, root, &within)?
         } else {
             entries(conn, root.id)?
         };
+        // A paused root's shape is what passes its freeze, so a file waiting
+        // for Scan cannot move a frozen lone book into a series (O320).
+        let shape = shape_of(&read, &within);
         let mut seen = Vec::new();
         for entry in read {
-            let Some(admitted) = admit(engine, root, entry, report) else {
+            let Some(admitted) = admit(engine, root, &shape, &within, entry, report) else {
                 continue;
             };
             seen.push(admitted);
@@ -1398,6 +1423,16 @@ fn read_input<'r>(
         let claims = claims_of(&seen);
         let mut kept = Vec::new();
         for admitted in seen {
+            // A directory in no series that claims nothing is the root or one
+            // above books standing alone, or holds nothing readable: no rule
+            // set hid anything there, so neither `suppressed` nor
+            // `no_pages` counts it. One of chapters claims, and is counted.
+            if admitted.series.is_none()
+                && is_folder(&admitted.entry)
+                && !admitted.claims_subtree(&claims)
+            {
+                continue;
+            }
             // Counted, never merely skipped, and from both directions. See
             // `DeriveReport::suppressed`: a rule set that made a series
             // directory speak for its volumes would swallow every one of
@@ -1504,9 +1539,9 @@ fn measure_heights<'c>(
     Ok(())
 }
 
-/// A group's identity: the series title, the volume number as its bit
-/// pattern, a range's last volume as its bit pattern, and — where there is no
-/// volume — the `rel_path` that keeps the entry to itself.
+/// A group's identity: the series title, the volume and a range's last volume
+/// as their bit patterns, and — where there is no volume or no series — the
+/// [`Alone`] that keeps the entry to itself, and in no series only that ([`own_key`]).
 ///
 /// `f64` is neither `Ord` nor `Hash`, and a volume is one — `work.volume` is
 /// `REAL` because, in that column's own words, "omnibus and half-volumes
@@ -1536,34 +1571,57 @@ fn measure_heights<'c>(
 /// them, so a book is one work with one reading position and an edition per
 /// edition key: directories sharing a key share one edition
 /// ([`DeriveReport::merged`]).
-type GroupKey = (String, Option<u64>, Option<u64>, Option<Alone>);
+type GroupKey = (Option<String>, Option<u64>, Option<u64>, Option<Alone>);
 
-/// What a volume-less entry is grouped by ([`GroupKey`]): the title a rule
-/// captured, a person naming the book as a captured volume does, so two
-/// translations a rule titles alike are one work; else its own path. A
-/// file's declared title groups nothing: no person chose it, and two books of
-/// one name by one author are not one book. Two variants rather than one
-/// string, so a title can never meet a path that spells it.
+/// What a volume-less entry, or one in no series, is grouped by
+/// ([`GroupKey`]): the title a rule captured, so two translations a rule
+/// titles alike are one work; else its own path. A file's declared title
+/// groups nothing: no person chose it, and two books of one name are not
+/// one book. In no series the title is scoped by [`standalone_scope`], so
+/// two authors' books of one title stay apart. Variants rather than one
+/// string, so a title never meets a path that spells it, nor a title in a
+/// series one in none.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Alone {
     Titled(String),
     Path(String),
+    TitledUnder { scope: String, title: String },
 }
 
-/// The [`GroupKey`] an entry files under by itself: its series, its
-/// volume's bits, its range's end's bits, and, only where there is no volume,
-/// the title a rule captured, else its own path. [`place`] keys every member
-/// by it, so a caller asking it agrees with `place` on every entry except a
-/// byte-identical file, a copy under another directory or a spare under one
-/// already holding its bytes, which `place` files under its primary's group,
-/// wherever that is.
+/// The [`GroupKey`] an entry files under by itself: its series, its volume's
+/// bits, its range's end's bits, and, only where there is no volume or no
+/// series, the title a rule captured, else its own path (`path` is its
+/// absolute one). [`place`] keys every member by it, so a caller asking it
+/// agrees with `place` on every entry except a byte-identical file, a copy
+/// under another directory or a spare under one already holding its bytes,
+/// which `place` files under its primary's group, wherever that is.
 fn own_key(
-    series: &str,
+    series: Option<&str>,
     volume: Option<f64>,
     through: Option<f64>,
     titled: Option<&str>,
     rel_path: &str,
+    path: &std::path::Path,
 ) -> GroupKey {
+    // In no series, keyed by itself or its scoped title whatever its volume: a
+    // volume numbers a book within its series, so two `1 - …` books standing
+    // alone are two works. The volume stays on its work row.
+    let Some(series) = series else {
+        let alone = match titled {
+            Some(title) => Alone::TitledUnder {
+                scope: standalone_scope(rel_path).to_string(),
+                title: title.to_string(),
+            },
+            // A root's own entry is `""` in every root, so it keys by the root
+            // directory's own name: two roots of images are two works.
+            None if rel_path.is_empty() => Alone::Path(
+                path.file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+            ),
+            None => Alone::Path(rel_path.to_string()),
+        };
+        return (None, None, None, Some(alone));
+    };
     let alone = volume.is_none().then(|| match titled {
         Some(title) => Alone::Titled(title.to_string()),
         None => Alone::Path(rel_path.to_string()),
@@ -1571,7 +1629,7 @@ fn own_key(
     // The range's end keeps `v01-03` apart from `v01`: one book that
     // collects three, never pages of volume 1, so a group of its own.
     (
-        series.to_string(),
+        Some(series.to_string()),
         volume.map(f64::to_bits),
         through.map(f64::to_bits),
         alone,
@@ -1587,13 +1645,14 @@ fn own_key(
 /// the copy, once hashed, adds the work a `member_root` row and no page. Where
 /// the copy sorts before its primary in walk order, one derive would have made
 /// it the primary, under its own group; design call 14 accepts that difference.
-fn own_key_of(seen: &Seen) -> GroupKey {
+fn own_key_of(seen: &Seen, root: &Root) -> GroupKey {
     own_key(
-        &seen.series,
+        seen.series.as_deref(),
         seen.resolved.volume,
         seen.resolved.through(),
         seen.resolved.title.as_deref(),
         &seen.entry.rel_path,
+        &root.path.join(&seen.entry.rel_path),
     )
 }
 
@@ -1693,11 +1752,13 @@ struct CopyAt {
 }
 
 /// One work, before it is a work: every entry across every root, whichever
-/// library holds it, that resolved to the same `(series, volume)`, split by
+/// library holds it, that resolved to the same [`GroupKey`], split by
 /// edition key. A copy is not one of them: [`place`] files it under its
 /// primary, wherever its own rules would have put it.
 struct Group {
-    series: String,
+    series: Option<String>,
+    /// Written to `work.volume`, in no series too, though there it keys
+    /// nothing ([`GroupKey`]).
     volume: Option<f64>,
     /// A range's last volume, `work.volume_end` ([`crate::rules::Resolved::through`]).
     through: Option<f64>,
@@ -1719,6 +1780,19 @@ struct Group {
 }
 
 impl Group {
+    /// What a message names this group by: its series, else its first file.
+    fn named(&self) -> &str {
+        match &self.series {
+            Some(series) => series,
+            None => self
+                .editions
+                .values()
+                .flatten()
+                .next()
+                .map_or("", |candidate| candidate.rel_path.as_str()),
+        }
+    }
+
     /// Every path this group holds: each candidate's and each of its copies',
     /// since a work may hold a volume under a directory other than the one
     /// walked first, and each spare's the same way, so a work whose shown copy
@@ -1815,6 +1889,58 @@ fn entries(conn: &Connection, root_id: i64) -> Result<Vec<Entry>, String> {
     .map_err(|e| format!("reading the facts for root {root_id}: {e}"))
 }
 
+/// The shape `entries` make, from rows the caller already holds, with
+/// `within` ([`roots_within`]).
+fn shape_of(entries: &[Entry], within: &[String]) -> Shape {
+    Shape::of(
+        entries.iter().map(|entry| {
+            (
+                entry.rel_path.as_str(),
+                entry.format.as_deref(),
+                entry.pages,
+            )
+        }),
+        within,
+    )
+}
+
+/// The shape a derive resolves a paused root's entries over: that of the
+/// entries [`frozen_entries`] passes, so a file waiting for Scan moves no
+/// frozen lone book into a series (O320). The readers of every row ask it for
+/// a paused root, so they read each book's series as the derive does.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(crate) fn frozen_shape(
+    conn: &Connection,
+    engine: &Engine,
+    roots: &[Root],
+    root: &Root,
+) -> Result<Shape, String> {
+    let within = roots_within(roots, root);
+    Ok(shape_of(
+        &frozen_entries(conn, engine, root, &within)?,
+        &within,
+    ))
+}
+
+/// The shape a derive resolves `root`'s entries over, for a reader holding
+/// `all`, its every row: [`frozen_shape`] where `paused` names it.
+fn derived_shape(
+    conn: &Connection,
+    engine: &Engine,
+    roots: &[Root],
+    root: &Root,
+    paused: &HashSet<i64>,
+    all: &[Entry],
+) -> Result<Shape, String> {
+    if paused.contains(&root.id) {
+        return frozen_shape(conn, engine, roots, root);
+    }
+    Ok(shape_of(all, &roots_within(roots, root)))
+}
+
 /// Every `scan_entry` under a paused root, in path order, so a derive hashes
 /// none of it and reads each held file by the reading its works hold (O320).
 /// Held is each digest of a member whose `member_root` names the root, a copy's
@@ -1823,7 +1949,12 @@ fn entries(conn: &Connection, root_id: i64) -> Result<Vec<Entry>, String> {
 /// Bytes that pass at a member's path pass there and at a spare's alone (O336).
 /// Any other entry waits, with the chapter-only entries it claims. Its works
 /// can still change by a short walk, a rules save, or another directory's join.
-fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec<Entry>, String> {
+fn frozen_entries(
+    conn: &Connection,
+    engine: &Engine,
+    root: &Root,
+    within: &[String],
+) -> Result<Vec<Entry>, String> {
     type Row = (
         Entry,
         Option<String>,
@@ -1854,10 +1985,15 @@ fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec
         })
         .map_err(failed)?;
     let saved: Vec<Entry> = rows.iter().map(|row| row.0.clone()).collect();
+    // Resolved under no shape, as what passes is not known until it has
+    // passed: a shape gives only a series, and the rules decide what passes by
+    // volume and chapter alone, so no shape changes it. What passes is resolved
+    // over its own shape by `read_input` and [`frozen_shape`].
+    let unshaped = Shape::default();
     let mut kept = Vec::with_capacity(rows.len());
     let mut chapters = HashSet::new();
     for (mut entry, held_sha256, format, pages, title) in rows {
-        let chapter = chapter_only(&engine.resolve(root, &entry.rel_path));
+        let chapter = chapter_only(&engine.resolve(root, &unshaped, &entry.rel_path));
         if chapter {
             chapters.insert(entry.rel_path.clone());
         } else {
@@ -1934,7 +2070,7 @@ fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec
     let mut thrown_away = DeriveReport::default();
     let admitted: Vec<Seen> = saved
         .into_iter()
-        .filter_map(|entry| admit(engine, root, entry, &mut thrown_away))
+        .filter_map(|entry| admit(engine, root, &unshaped, within, entry, &mut thrown_away))
         .collect();
     let waiting: BTreeSet<String> = claims_of(&admitted)
         .into_iter()
@@ -1947,15 +2083,19 @@ fn frozen_entries(conn: &Connection, engine: &Engine, root: &Root) -> Result<Vec
 }
 
 /// One entry, resolved, if it is something derivation could make structure
-/// out of at all — readable bytes, and a series to belong to.
+/// out of at all: readable bytes, in a series or in none.
 ///
-/// `Resolved::series` is moved out into its own field rather than left as an
-/// `Option`: past this point it is decided, and the rest of the module should
-/// not have to keep asking.
+/// `Resolved::series` is moved out into its own field, so the rest of the
+/// module reads the series from one place. `None` is a book standing alone,
+/// a chapter with no series directory to hold it, or a directory above such
+/// entries, which [`read_input`] passes over.
 struct Seen {
     entry: Entry,
-    series: String,
+    series: Option<String>,
     resolved: crate::rules::Resolved,
+    /// Whether another root's directory is at or beneath this entry
+    /// ([`roots_within`]).
+    holds_a_root: bool,
 }
 
 /// What one admitted entry makes of itself, once what is beneath it is known.
@@ -2014,9 +2154,9 @@ impl Seen {
     ///    `Series - v01/c001` is a piece of `v01`, not a work beside it, and
     ///    the rules said so by resolving a volume.
     ///
-    /// **A series is required too**: an entry with no series has no group to
-    /// join and can never be a member. Unreachable here in any case —
-    /// [`admit`] has already refused one.
+    /// **No series is asked for**: an entry in no series is a member of a work
+    /// of its own ([`GroupKey`]) or an unattached chapter, and a directory in
+    /// no series claiming neither is passed over by [`read_input`] uncounted.
     ///
     /// **What this does not consult is the digest**, which is the one place
     /// it is coarser than "became a member": an entry whose bytes have gone
@@ -2033,7 +2173,14 @@ impl Seen {
         if !self.entry.pages.is_some_and(|pages| pages > 0) {
             return Produces::Nothing;
         }
-        if self.resolved.volume.is_none() && any_beneath(beneath, &self.entry.rel_path) {
+        // A volume-less directory holding another root's directory contains it:
+        // that root scans the files beneath, so a count of their pages here is
+        // a walk's from before it, and as a member this would take its volumes
+        // as copies. A volume directory still speaks for what it holds, a
+        // nested root among its chapters (O246).
+        if self.resolved.volume.is_none()
+            && (self.holds_a_root || any_beneath(beneath, &self.entry.rel_path))
+        {
             return Produces::Deferred;
         }
         Produces::Member
@@ -2092,23 +2239,30 @@ fn claims_of(seen: &[Seen]) -> BTreeSet<String> {
     claims
 }
 
-/// Resolve one entry, or refuse it: unreadable bytes are counted, and an entry
-/// no rule gave a series to is passed over in silence.
-///
-/// The root's own row and every container directory above a member land in
-/// that second case under the seeded rules.
-fn admit(engine: &Engine, root: &Root, entry: Entry, report: &mut DeriveReport) -> Option<Seen> {
+/// Resolve one entry, or refuse it: unreadable bytes are counted and refused.
+/// An entry no rule gave a series to is admitted in no series, so a readable
+/// file always reaches [`classify`], a member or counted.
+fn admit(
+    engine: &Engine,
+    root: &Root,
+    shape: &Shape,
+    within: &[String],
+    entry: Entry,
+    report: &mut DeriveReport,
+) -> Option<Seen> {
     if !is_readable(entry.format.as_deref()) {
         let token = entry.format.unwrap_or_else(|| UNKNOWN_FORMAT.to_string());
         *report.unreadable.by_format.entry(token).or_default() += 1;
         return None;
     }
-    let mut resolved = engine.resolve(root, &entry.rel_path);
-    let series = resolved.series.take()?;
+    let mut resolved = engine.resolve(root, shape, &entry.rel_path);
+    let series = resolved.series.take();
+    let holds_a_root = holds_a_root(within, &entry.rel_path);
     Some(Seen {
         entry,
         series,
         resolved,
+        holds_a_root,
     })
 }
 
@@ -2124,9 +2278,9 @@ fn admit(engine: &Engine, root: &Root, entry: Entry, report: &mut DeriveReport) 
 /// rule layer gives a better one, and it needs nothing but `rel_path` prefixes.
 ///
 /// A series directory holding volume directories claims nothing — the walk
-/// gives it a recursive page total, so it *would* claim, but [`admit`] never
-/// gets that far: seeded rule 1 needs a `/` in the path to name a series, and
-/// a first-level directory has none. A volume directory does claim, so it
+/// gives it a recursive page total, so it *would* claim, but no rule reads a
+/// volume from it and the volumes beneath it claim, so it defers to them
+/// ([`Produces::Deferred`]). A volume directory does claim, so it
 /// suppresses its own chapter subdirectories, whether those resolve a chapter
 /// alone (§7's case, which would otherwise report a perfectly attached volume
 /// as unattached) or a volume *and* a chapter, which is the layout that
@@ -2134,9 +2288,9 @@ fn admit(engine: &Engine, root: &Root, entry: Entry, report: &mut DeriveReport) 
 /// group its parent forms.
 ///
 /// **The root's own entry — `rel_path` `""` — is walked to like any other
-/// ancestor, and is reachable.** [`admit`] refuses an entry with no series,
-/// but any `set_series` rule broad enough to match `""` gives it one: a
-/// `prefix` rule with an empty pattern is what `proposals::accept` writes.
+/// ancestor, and is reachable.** In no series it claims only as a root of
+/// images, its one member. Any `set_series` rule broad enough to match `""`
+/// gives it a series: an empty `prefix` rule is what `proposals::accept` writes.
 /// The root then claims the subtree like any other container, which collapses
 /// that library to one work and says so through `suppressed` — the honest
 /// reading of a rule that says every path is one series.
@@ -2214,6 +2368,7 @@ fn classify(
         entry,
         series,
         resolved,
+        ..
     } = seen;
 
     // §7: which chapter files constitute volume 3 is a question only the
@@ -2222,7 +2377,11 @@ fn classify(
     // volume never reach here — `nested_in_claim` dropped them, because that
     // question has already been answered for them.
     if resolved.volume.is_none() && resolved.chapter.is_some() {
-        into.named_series.insert(series);
+        // Counted in no series too, so no file silently makes nothing; a
+        // chapter in no series names no series row, so nothing asks about it.
+        if let Some(series) = series {
+            into.named_series.insert(series);
+        }
         into.chapter_dirs
             .insert((root.id, parent_of(&entry.rel_path).to_string()));
         return Ok(());
@@ -2291,6 +2450,9 @@ fn classify(
         .next()
         .and_then(taiyaku_read::part_number);
     let through = resolved.through();
+    // A series no capture decided came from a rule's literal `set_series`;
+    // an entry in no series has no series to hold it in.
+    let held_by_rule = series.is_some() && !resolved.series_was_captured;
     into.staged.push(Staged {
         candidate: Candidate {
             path,
@@ -2312,9 +2474,7 @@ fn classify(
             copies: Vec::new(),
             spares: Vec::new(),
             frozen: into.frozen.contains(&root.id),
-            // `admit` passed only an entry a rule gave a series, so a series
-            // no capture decided came from a rule's literal `set_series`.
-            held_by_rule: !resolved.series_was_captured,
+            held_by_rule,
             joined_by: None,
         },
         series,
@@ -2332,7 +2492,7 @@ fn classify(
 /// rules file it. [`place`] decides whether it is a member or a copy.
 struct Staged {
     candidate: Candidate,
-    series: String,
+    series: Option<String>,
     volume: Option<f64>,
     /// A range's last volume, read with `volume`.
     through: Option<f64>,
@@ -2432,17 +2592,17 @@ fn place(
                 });
             }
         }
-        named_series.insert(series.clone());
+        named_series.extend(series.clone());
         // No volume here means no chapter either — `classify` returned for
-        // that case — so this is the entry the rules placed in a series and
-        // nothing more: keyed to the title a rule gave it, or else to itself.
-        // See [`GroupKey`].
+        // that case — so a volume-less entry, or one in no series, is keyed to
+        // the title a rule gave it, or else to itself. See [`GroupKey`].
         let key = own_key(
-            &series,
+            series.as_deref(),
             volume,
             through,
             titled.as_deref(),
             &candidate.rel_path,
+            std::path::Path::new(&candidate.path),
         );
         let group = groups.entry(key).or_insert_with(|| Group {
             series,
@@ -2730,7 +2890,7 @@ struct Unchanged {
 /// ([`crate::import::held_member_meta`]) and then [`write_chapters`] leave.
 fn unchanged(
     conn: &Connection,
-    series_id: i64,
+    series_id: Option<i64>,
     group: &Group,
     placed: &Placed,
 ) -> Result<Option<Unchanged>, String> {
@@ -2738,7 +2898,7 @@ fn unchanged(
     // cannot pair halves of two states. `None` inside a caller's transaction
     // (a rule preview), whose own view is already one state.
     let _snapshot = crate::one_snapshot(conn)
-        .map_err(|e| format!("reading the held work of `{}`: {e}", group.series))?;
+        .map_err(|e| format!("reading the held work of `{}`: {e}", group.named()))?;
     let held = held_work(conn, series_id, group, placed)?;
     let doc = document(group, held.as_ref().map(|(_, hub, _)| hub.as_str()));
     let key = crate::identity::content_key(&doc)?;
@@ -2763,7 +2923,7 @@ fn unchanged(
             })
         })
         .map_err(|e| format!("reading work {work_id}: {e}"))?;
-    if series != Some(series_hand.unwrap_or(series_id))
+    if series != series_hand.or(series_id)
         || volume != volume_hand.or(group.volume)
         || volume_end != end_after(volume_hand, group.through)
     {
@@ -3108,7 +3268,7 @@ type Changed = Vec<(i64, String)>;
 /// each edition whose shown copy changed, for [`joins::write_alignments`].
 fn write_work(
     conn: &Connection,
-    series_id: i64,
+    series_id: Option<i64>,
     group: &Group,
     placed: &Placed,
     documents: Documents,
@@ -3143,7 +3303,7 @@ fn write_work(
     // `SAVEPOINT`. Opened before `held_work` reads, so the address it finds is
     // the one the import writes over.
     let mut tx = crate::Nested::open(conn, "write_work")
-        .map_err(|e| format!("starting to write a work of `{}`: {e}", group.series))?;
+        .map_err(|e| format!("starting to write a work of `{}`: {e}", group.named()))?;
     let held = held_work(conn, series_id, group, placed)?;
     let doc = document(group, held.as_ref().map(|(_, hub, _)| hub.as_str()));
     // **Counted before the import, because afterwards the row already holds
@@ -3407,7 +3567,7 @@ fn write_work(
             doc.work.title
         ],
     )
-    .map_err(|e| format!("attaching work {work_id} to series {series_id}: {e}"))?;
+    .map_err(|e| format!("attaching work {work_id} to `{}`: {e}", group.named()))?;
     // **The slug is minted here, and only for a row the import inserted
     // (O282).** The series and volume are final only after the read-back and
     // the `UPDATE` above. A row the import found keeps its slug whatever its
@@ -4205,7 +4365,7 @@ fn retired_after(why: &str, keys: &[String]) -> String {
 /// let a removal of the shown copy's directory take that work and its rows.
 fn settle_brought(
     conn: &Connection,
-    series_id: i64,
+    series_id: Option<i64>,
     group: &mut Group,
     placed: &Placed,
 ) -> Result<(), String> {
@@ -4275,9 +4435,10 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// circle. What the address *is* differs by group, and that is the whole of
 /// this function:
 ///
-/// **A group with a volume is addressed by `(series_id, volume, volume_end)`**,
-/// so a range and the volume it starts at never take each other's row. `IS`
-/// rather than `=`, since a volume's `volume_end` is NULL.
+/// **A group with a series and a volume is addressed by `(series_id, volume,
+/// volume_end)`**, so a range and the volume it starts at never take each
+/// other's row (`IS`, as a volume's `volume_end` is NULL). Where no row is
+/// there, its files find one in no series: the book joining that series.
 ///
 /// `ORDER BY … id`, first wins, because two rows really can sit at one address, and
 /// reading the hub off whichever one SQLite happened to return would make the
@@ -4294,8 +4455,8 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// `(series_id, volume)`, and the row that used to hold that address keeps
 /// it. Two rows, one address.
 ///
-/// **A group with no volume is addressed by its own files**, and it has to
-/// be. `(series_id, NULL)` is not an address, because those groups are keyed
+/// **A group with no volume, or in no series, is found by its own files**:
+/// `(series_id, NULL)` is not an address, because those groups are keyed
 /// individually: a series holding `001`, `002`, `003` and `004` has four rows
 /// matching `volume IS NULL`, and `ORDER BY id LIMIT 1` would hand every one
 /// of those groups the first of them — so a work whose bytes changed, or a
@@ -4306,15 +4467,14 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// the group, `member.path` is that `rel_path` under a root, and the row
 /// holding one of this group's member paths is the row this group is at. Every
 /// path is tried, in a deterministic order, because a work present in two
-/// roots is written with both and only one of them may have been there
-/// before — that is
-/// `a_volume_less_work_still_matches_itself_on_the_next_derive`'s shape, and
+/// roots is written with both and only one of them may have been there before:
+/// `a_volume_less_work_still_matches_itself_on_the_next_derive`'s shape, where
 /// probing only the first would mint a second work for it.
 ///
 /// A path is probed in the row's hub edition first, then in any edition: the
 /// second identity probe over any member that [`crate::import::scanned`]'s doc
 /// refuses, as it would merge two works sharing a file. Here it is scoped to
-/// one series' volume-less rows, for a row whose files held this derive are
+/// the rows the first probe reads, for a row whose files held this derive are
 /// this group's alone and whose document's key is no other row's.
 ///
 /// # Errors
@@ -4322,13 +4482,16 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// Returns an error if SQLite refuses a statement.
 fn held_work(
     conn: &Connection,
-    series_id: i64,
+    series_id: Option<i64>,
     group: &Group,
     placed: &Placed,
 ) -> Result<Option<(i64, String, String)>, String> {
     // Every statement orders by `HELD_FIRST`, so none can differ on which of
-    // two rows at one address is this group's.
-    if group.volume.is_some() {
+    // two rows at one address is this group's. A volume numbers a book only
+    // within its series, so in none it is no address: two `1 - …` books
+    // standing alone at two roots' tops are two works at volume 1.
+    let mut joining: Option<GroupKey> = None;
+    if let (Some(series_id), Some(volume)) = (series_id, group.volume) {
         // Not a row another group's edition hashes to ([`Placed::claims`]):
         // the import finds it by content for that group, and taking it here
         // would rekey it from under those files, leaving them on two works. A
@@ -4343,14 +4506,13 @@ fn held_work(
             .prepare_cached(&format!(
                 "SELECT id, hub, content_key, series_id_hand IS NULL AND volume_hand IS NULL
                    FROM work
-                  WHERE series_id = ?1 AND volume IS ?2 AND volume_end IS ?3
+                  WHERE series_id IS ?1 AND volume IS ?2 AND volume_end IS ?3
                   ORDER BY {HELD_FIRST}, id"
             ))
             .and_then(|mut stmt| {
-                stmt.query_map(
-                    rusqlite::params![series_id, group.volume, group.through],
-                    |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
-                )?
+                stmt.query_map(rusqlite::params![series_id, volume, group.through], |r| {
+                    Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?))
+                })?
                 .collect()
             })
             .map_err(|e| format!("looking up an existing work at this volume: {e}"))?;
@@ -4372,31 +4534,63 @@ fn held_work(
                 return Ok(Some(row));
             }
         }
-        return stitched_before_copies(conn, group);
+        if let Some(row) = stitched_before_copies(conn, group)? {
+            return Ok(Some(row));
+        }
+        joining = Some(mine);
     }
+    // After a volume's address, a row its series holds was that probe's to
+    // take or pass over: the files find only a row in no series, the book
+    // joining it. `?1` is then NULL, so its arm is the "or none" arm.
+    let (series, any) = match joining {
+        Some(_) => (None, false),
+        None => (series_id, series_id.is_none()),
+    };
+    // Joining a series, or in none, the files take no row another group's
+    // edition hashes to, as the volume probe takes no derived one: the
+    // import finds it by content for that group, so a book renamed as a new
+    // file takes its old name keeps its row. In a series with no volume they
+    // still take one, as a work placed at a path by hand takes the files that
+    // appear there.
+    let guarded = joining.is_some() || series_id.is_none();
+    let foreign = |row: &(i64, String, String)| -> Result<bool, String> {
+        if guarded {
+            claimed_elsewhere(placed, group, &row.2)
+        } else {
+            Ok(false)
+        }
+    };
     // A path in the row's hub edition, whose files its `content_key` hashes:
     // a rule titling part of a work apart splits one group into two that both
     // hold the row's files, and only the part holding the hub's may keep it,
     // or the two write over one row in turn.
     for path in group.paths() {
-        let held: Option<(i64, String, String)> = conn
-            .query_row(
-                &format!(
-                    "SELECT work.id, work.hub, work.content_key FROM work
-                      WHERE work.series_id = ?1 AND work.volume IS NULL
-                        AND EXISTS (SELECT 1 FROM edition
-                                      JOIN member ON member.edition_id = edition.id
-                                     WHERE edition.work_id = work.id AND edition.key = work.hub
-                                       AND member.path = ?2)
-                      ORDER BY {HELD_FIRST}, work.id LIMIT 1"
-                ),
-                rusqlite::params![series_id, path],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
+        // In the group's series or in none, and in any for a group in none, at
+        // its own volume: a book leaving or joining a series on the derive its
+        // bytes change is found by nothing else, as no content key names its
+        // row then.
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare_cached(&format!(
+                "SELECT work.id, work.hub, work.content_key FROM work
+                  WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
+                    AND work.volume IS ?3
+                    AND EXISTS (SELECT 1 FROM edition
+                                  JOIN member ON member.edition_id = edition.id
+                                 WHERE edition.work_id = work.id AND edition.key = work.hub
+                                   AND member.path = ?2)
+                  ORDER BY {HELD_FIRST}, work.id"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params![series, path, group.volume, any], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect()
+            })
             .map_err(|e| format!("looking up an existing work holding `{path}`: {e}"))?;
-        if held.is_some() {
-            return Ok(held);
+        for row in rows {
+            if !foreign(&row)? {
+                return Ok(Some(row));
+            }
         }
     }
 
@@ -4410,7 +4604,8 @@ fn held_work(
     let mut on = conn
         .prepare_cached(&format!(
             "SELECT work.id, work.hub, work.content_key FROM work
-              WHERE work.series_id = ?1 AND work.volume IS NULL
+              WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
+                AND work.volume IS ?3
                 AND EXISTS (SELECT 1 FROM edition
                               JOIN member ON member.edition_id = edition.id
                              WHERE edition.work_id = work.id AND member.path = ?2)
@@ -4427,14 +4622,14 @@ fn held_work(
     let mut asked = HashSet::new();
     for path in group.paths() {
         let rows: Vec<(i64, String, String)> = on
-            .query_map(rusqlite::params![series_id, path], |r| {
+            .query_map(rusqlite::params![series, path, group.volume, any], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .map_err(failed)?
             .collect::<Result<_, _>>()
             .map_err(failed)?;
         for row in rows {
-            if !asked.insert(row.0) {
+            if !asked.insert(row.0) || foreign(&row)? {
                 continue;
             }
             let held: Vec<String> = files
@@ -4502,6 +4697,22 @@ fn stitched_before_copies(
         }
     }
     Ok(None)
+}
+
+/// Whether `key`, a row's `content_key`, is what another group of this
+/// derive hashes an edition to ([`Placed::claims`]), not one of `group`'s.
+fn claimed_elsewhere(placed: &Placed, group: &Group, key: &str) -> Result<bool, String> {
+    if !placed.claims.contains_key(key) {
+        return Ok(false);
+    }
+    for (edition, candidates) in &group.editions {
+        if candidates.iter().all(|c| c.joined_by.is_none())
+            && crate::identity::content_key(&document(group, Some(edition)))? == key
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether work `id` holds a member at one of `group`'s paths.
@@ -4885,7 +5096,7 @@ fn drop_held(conn: &Connection, group: &Group) -> Result<(), String> {
                 SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL
               WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 IS NOT NULL",
         )
-        .map_err(|e| format!("dropping the held readings of `{}`: {e}", group.series))?;
+        .map_err(|e| format!("dropping the held readings of `{}`: {e}", group.named()))?;
     let files = group
         .editions
         .values()
@@ -4922,8 +5133,8 @@ fn is_foreign_key_violation(e: &rusqlite::Error) -> bool {
 /// Hash each entry a member names that [`classify`] left without a digest,
 /// through [`digest`] as `classify` does. A scan writes none (§3), so the
 /// entry of a member these rules make no member of, such as one a directory
-/// nested in the one that derived it took over and reads no series from its
-/// file's name, would keep none for good. The mark holds such a member by its
+/// nested in the one that derived it took over and reads as a chapter with no
+/// volume, would keep none for good. The mark holds such a member by its
 /// path whatever its digest ([`crate::browse::held_by`]), but
 /// `scan::reads_as_one_volume` finds a folder member's entry by its digest
 /// alone, to refuse a directory added inside it (O91).
@@ -5387,7 +5598,8 @@ fn resolved_metadata(candidates: &[Candidate]) -> ResolvedMetadata {
 pub struct Loose {
     pub root_id: i64,
     pub rel_path: String,
-    pub series: String,
+    /// The series it resolved to, `None` in none, which no proposal can name.
+    pub series: Option<String>,
     /// Its `scan_entry.sha256`. No derive hashes a chapter, so only a
     /// fingerprint pass records one.
     pub sha256: Option<String>,
@@ -5420,13 +5632,17 @@ pub struct Loose {
 pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
     let (engine, _complaints) = Engine::load(conn)?;
     let roots = crate::scan::roots(conn)?;
+    let paused = crate::scan::paused(conn)?;
     let mut report = DeriveReport::default();
     let mut loose = Vec::new();
 
     for root in &roots {
+        let read = entries(conn, root.id)?;
+        let shape = derived_shape(conn, &engine, &roots, root, &paused, &read)?;
+        let within = roots_within(&roots, root);
         let mut seen = Vec::new();
-        for entry in entries(conn, root.id)? {
-            let Some(admitted) = admit(&engine, root, entry, &mut report) else {
+        for entry in read {
+            let Some(admitted) = admit(&engine, root, &shape, &within, entry, &mut report) else {
                 continue;
             };
             seen.push(admitted);
@@ -5436,7 +5652,7 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
             if nested_in_claim(&claims, &admitted.entry.rel_path) {
                 continue;
             }
-            if admitted.resolved.volume.is_none() && admitted.resolved.chapter.is_some() {
+            if chapter_only(&admitted.resolved) {
                 loose.push(Loose {
                     root_id: root.id,
                     rel_path: admitted.entry.rel_path,
@@ -5450,8 +5666,8 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
 }
 
 /// Every chapter-organised directory across every root, the directory of a
-/// [`loose_chapters`] entry, paired with the series it resolved to: what
-/// `proposals::raise` asks.
+/// [`loose_chapters`] entry, paired with the series it resolved to, `None` in
+/// none, which no proposal can name: what `proposals::raise` asks.
 ///
 /// The map is keyed by `(root_id, directory rel_path)` — the same identity
 /// [`classify`]'s own `chapter_dirs` set uses — with the series name
@@ -5462,16 +5678,19 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
 /// As [`loose_chapters`].
 pub(crate) fn unattached_chapter_dirs(
     conn: &Connection,
-) -> Result<BTreeMap<(i64, String), String>, String> {
-    Ok(loose_chapters(conn)?
-        .into_iter()
-        .map(|loose| {
-            (
-                (loose.root_id, parent_of(&loose.rel_path).to_string()),
-                loose.series,
-            )
-        })
-        .collect())
+) -> Result<BTreeMap<(i64, String), Option<String>>, String> {
+    let mut dirs = BTreeMap::new();
+    for loose in loose_chapters(conn)? {
+        let dir = (loose.root_id, parent_of(&loose.rel_path).to_string());
+        // A chapter in no series leaves its directory the series another one
+        // there was given, since only a series can be named in a proposal.
+        if loose.series.is_some() {
+            dirs.insert(dir, loose.series);
+        } else {
+            dirs.entry(dir).or_insert(None);
+        }
+    }
+    Ok(dirs)
 }
 
 /// One entry a derive claims: it speaks for everything beneath it, and
@@ -5486,11 +5705,12 @@ pub struct Claimed {
 }
 
 /// Every claimed entry across every root, by root and then path: the files and
-/// folders a fingerprint pass reads.
+/// directories a fingerprint pass reads.
 ///
 /// Asked with the helpers `loose_chapters` shares with [`derive()`],
 /// so a pass reads exactly the entries the derive takes as members or as
-/// unattached chapters, and a rule edit that moves a claim moves what is read.
+/// unattached chapters, in a series or in none, a paused directory's rows read
+/// as they were walked; and a rule edit that moves a claim moves what is read.
 ///
 /// # Errors
 ///
@@ -5499,13 +5719,17 @@ pub struct Claimed {
 pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
     let (engine, _complaints) = Engine::load(conn)?;
     let roots = crate::scan::roots(conn)?;
+    let paused = crate::scan::paused(conn)?;
     let mut report = DeriveReport::default();
     let mut units = Vec::new();
 
     for root in &roots {
+        let read = entries(conn, root.id)?;
+        let shape = derived_shape(conn, &engine, &roots, root, &paused, &read)?;
+        let within = roots_within(&roots, root);
         let mut seen = Vec::new();
-        for entry in entries(conn, root.id)? {
-            if let Some(admitted) = admit(&engine, root, entry, &mut report) {
+        for entry in read {
+            if let Some(admitted) = admit(&engine, root, &shape, &within, entry, &mut report) {
                 seen.push(admitted);
             }
         }
@@ -5537,14 +5761,14 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
 
 /// Every `(root id, rel_path)`, across every root, that the rules currently
 /// resolve to `series` — every `scan_entry` there [`admit`]
-/// would place in this series, with unreadable and series-less entries
-/// already excluded by that function.
+/// would place in this series, with unreadable entries refused by that
+/// function and an entry in no series in no answer.
 ///
 /// **Shared with `proposals::accept` for the same reason
 /// [`unattached_chapter_dirs`] is shared with `proposals::raise`.** Reading
 /// the series' own `sort_title` as the answer to "which paths belong to this
-/// series" rests on reasoning that seeded rule 1 resolves a series from the
-/// first path component, so the title *is* that component. **False whenever
+/// series" rests on reasoning that the directory rule names a series after
+/// the directory holding a book, so the title *is* that name. **False whenever
 /// a higher-ordinal rule decides the series first** — seeded rule 4 exists
 /// precisely because a filename sometimes repeats the series where the
 /// directory does not. Reading `admit`'s own resolution here, rather than
@@ -5635,6 +5859,7 @@ pub(crate) fn rel_paths_by_series(
     REL_PATHS_BY_SERIES_CALLS.with(|c| c.set(c.get() + 1));
     let (engine, _complaints) = Engine::load(conn)?;
     let roots = crate::scan::roots(conn)?;
+    let paused = crate::scan::paused(conn)?;
     let mut report = DeriveReport::default();
     let mut found: RelPathsBySeries = series
         .iter()
@@ -5642,11 +5867,16 @@ pub(crate) fn rel_paths_by_series(
         .collect();
 
     for root in &roots {
-        for entry in entries(conn, root.id)? {
-            let Some(admitted) = admit(&engine, root, entry, &mut report) else {
+        let read = entries(conn, root.id)?;
+        let shape = derived_shape(conn, &engine, &roots, root, &paused, &read)?;
+        let within = roots_within(&roots, root);
+        for entry in read {
+            let Some(admitted) = admit(&engine, root, &shape, &within, entry, &mut report) else {
                 continue;
             };
-            if let Some(paths) = found.get_mut(&admitted.series) {
+            if let Some(series) = &admitted.series
+                && let Some(paths) = found.get_mut(series)
+            {
                 paths.push((root.id, admitted.entry.rel_path));
             }
         }
@@ -5664,4 +5894,4 @@ mod fill;
 mod joins;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

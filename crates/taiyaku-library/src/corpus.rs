@@ -68,17 +68,12 @@ fn every_corpus_sidecar_survives_a_round_trip() {
 /// "settled material used for regression", while `incoming/` is "whatever a
 /// particular investigation needed and has not been tidied". `incoming/`'s many
 /// unrelated investigations — `bocchi`, `chainsawman`, `onepiece`,
-/// `tongari`… — share no rule beyond the four seeded defaults, which resolve
-/// every path under `incoming/` to *one* series (`^(?<series>[^/]+)/` on the
-/// first path component alone) and then, for any two entries that happen to
-/// resolve the same volume number from their own filenames, one *work* —
-/// several genuinely unrelated titles as different editions of "the same"
-/// volume. That is a property of running the bare seeded rules over an
-/// untidied dump, and a standing check must not fail on a fact of the fixture
-/// rather than a regression. Each settled directory becoming its own
-/// `root_id` also makes the third assertion below exact rather than a
-/// path-prefix guess: two works can share a root only if their own material
-/// genuinely does.
+/// `tongari`… — and the loose files beside them share no rule beyond the
+/// seeded defaults, which nobody fitted to that dump: how those rules group
+/// it is a fact of the fixture, not a regression, and a standing check must
+/// not fail on it. Each settled directory becoming its own `root_id` also
+/// makes the third assertion below exact rather than a path-prefix guess: two
+/// works can share a root only if their own material genuinely does.
 ///
 /// **What it asserts.**
 ///

@@ -268,7 +268,7 @@ fn equal_copies_go_by_natural_name_order() {
     let by_series = |series: &str| {
         groups
             .values()
-            .find(|g| g.series == series)
+            .find(|g| g.series.as_deref() == Some(series))
             .unwrap_or_else(|| panic!("a work of {series}"))
     };
     let (foo, bar) = (by_series("Foo"), by_series("Bar"));
@@ -369,8 +369,8 @@ fn an_identical_file_sorting_first_beside_a_member_is_its_spare() {
     let group = only(&groups);
     let raw = &group.editions["raw"];
     assert_eq!(
-        (group.series.as_str(), group.volume, names(raw)),
-        ("Foo", Some(1.0), vec!["Foo/Foo v01.cbz"]),
+        (group.series.as_deref(), group.volume, names(raw)),
+        (Some("Foo"), Some(1.0), vec!["Foo/Foo v01.cbz"]),
         "Foo v01 stays the member, where its name puts it"
     );
     assert_eq!(spares(&raw[0]), [("Bar/Bar v03.cbz", How::Bytes)]);
@@ -1915,7 +1915,7 @@ fn a_file(digest: &str, path: &str) -> Candidate {
 #[test]
 fn a_shown_copy_changes_when_a_member_shows_elsewhere_or_a_spare_shows() {
     let group = |editions: Vec<(&str, Vec<Candidate>)>| Group {
-        series: "Foo".to_owned(),
+        series: Some("Foo".to_owned()),
         volume: Some(1.0),
         through: None,
         editions: editions
@@ -2885,6 +2885,64 @@ fn a_pair_across_volumes_never_links() {
             edition_of("Foo", 1.0, "raw", &[&first], None, &[]),
             edition_of("Foo", 2.0, "raw", &[&second], None, &[]),
         ]
+    );
+}
+
+/// `v01` at the top of two directories, so in no series, one named apart and
+/// paired at 0.97: a book in no series keys by its path and not its volume,
+/// so it has no volume to meet the other's at and takes no part. Each stays
+/// a work of its own, where two spellings of one series' volume would be one.
+#[test]
+fn a_pair_between_books_in_no_series_links_nothing() {
+    let tree = crate::tests::tempdir("content-no-series");
+    let one = "a/v01.cbz";
+    let two = "b/v01 (scan).cbz";
+    write_archive(&tree.path().join(one), 3);
+    write_archive(&tree.path().join(two), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let a = shelved(&conn, tree.path(), "a", &["Manga"], None);
+    let b = shelved(&conn, tree.path(), "b", &["Manga"], None);
+    derive::derive(&conn).expect("hashes both");
+    paired(&conn, &whole(&conn, &a, one), &whole(&conn, &b, two), 0.97);
+
+    derive::derive(&conn).expect("derives");
+
+    let works: Vec<(Option<i64>, f64, String)> = conn
+        .prepare(
+            "SELECT w.series_id, w.volume, m.path FROM work w
+               JOIN edition e ON e.work_id = w.id JOIN member m ON m.edition_id = e.id
+              ORDER BY m.path",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .expect("reads the works");
+    assert_eq!(
+        works,
+        [
+            (
+                None,
+                1.0,
+                tree.path().join(one).to_string_lossy().into_owned()
+            ),
+            (
+                None,
+                1.0,
+                tree.path().join(two).to_string_lossy().into_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        crate::derive::tests::scalar(&conn, "SELECT count(DISTINCT id) FROM work"),
+        2,
+        "a work each"
+    );
+    assert_eq!(
+        crate::derive::tests::scalar(&conn, "SELECT count(*) FROM spare"),
+        0,
+        "neither is the other's spare"
     );
 }
 

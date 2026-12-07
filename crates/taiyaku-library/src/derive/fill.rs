@@ -122,7 +122,7 @@ pub fn derive_filling_at(
             kept.into_iter().filter_map(move |(seen, bytes)| {
                 let bytes = bytes?;
                 Some(Queued {
-                    key: own_key_of(&seen),
+                    key: own_key_of(&seen, root),
                     root,
                     entry: seen.entry,
                     bytes,
@@ -326,17 +326,26 @@ pub(super) fn early_writes(
         {
             continue;
         }
-        let series_id = if let Some(id) = series.get(group.series.as_str()) {
-            *id
-        } else {
-            let id = series_id_of(conn, &group.series)?;
-            series.insert(&group.series, id);
-            id
+        let at_address = match group.series.as_deref() {
+            Some(title) => {
+                let id = if let Some(id) = series.get(title) {
+                    *id
+                } else {
+                    let id = series_id_of(conn, title)?;
+                    series.insert(title, id);
+                    id
+                };
+                // No series row, no work at its address. A row in no series
+                // holding its files, a book joining the series, is the one the
+                // write takes.
+                match id {
+                    Some(id) => address_held(conn, Some(id), group, placed)?,
+                    None => false,
+                }
+            }
+            None => address_held(conn, None, group, placed)?,
         };
-        // No series row, no work in it: only the digests can name a work.
-        if let Some(series_id) = series_id
-            && address_held(conn, series_id, group, placed)?
-        {
+        if at_address {
             continue;
         }
         if bytes_held(conn, group)? {
@@ -347,27 +356,29 @@ pub(super) fn early_writes(
     Ok(writes)
 }
 
-/// Whether a work stands at `group`'s address in series `series_id`. With a
-/// volume, any work at it, which reads the design's "no row at its address"
-/// more strictly than [`held_work`] does: that passes over a row whose
-/// content another group claims, and the full derive moves such a row to that
-/// group, so a group written early beside it would show as a second work at
-/// one address until then. Without a volume, [`held_work`]'s own answer.
+/// Whether a work stands at `group`'s address in series `series_id`, `None`
+/// for a group in no series. With a series and a volume, any work at it: a
+/// row whose content another group claims, which [`held_work`] passes over
+/// and the full derive moves away, would else stand beside the group written
+/// early. A row in no series, which [`held_work`] finds for a book joining
+/// the series, is not read here: a pass writes that book onto it and counts
+/// it. Else [`held_work`]'s own answer: a volume numbers a book only within its
+/// series, so in none it is no address.
 fn address_held(
     conn: &Connection,
-    series_id: i64,
+    series_id: Option<i64>,
     group: &Group,
     placed: &Placed,
 ) -> Result<bool, String> {
-    let Some(volume) = group.volume else {
+    let (Some(series_id), Some(volume)) = (series_id, group.volume) else {
         return Ok(held_work(conn, series_id, group, placed)?.is_some());
     };
-    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM work WHERE series_id = ?1 AND volume IS ?2)")
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM work WHERE series_id IS ?1 AND volume IS ?2)")
         .and_then(|mut stmt| stmt.query_row(rusqlite::params![series_id, volume], |r| r.get(0)))
         .map_err(|e| {
             format!(
                 "looking for a work at volume {volume} of `{}`: {e}",
-                group.series
+                group.named()
             )
         })
 }
@@ -383,7 +394,7 @@ fn bytes_held(conn: &Connection, group: &Group) -> Result<bool, String> {
         .map_err(|e| {
             format!(
                 "looking for a member holding a file of `{}`: {e}",
-                group.series
+                group.named()
             )
         })?;
     for candidate in held_files(group) {

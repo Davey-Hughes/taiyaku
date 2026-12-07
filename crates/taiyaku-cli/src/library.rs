@@ -68,6 +68,7 @@ pub(crate) fn command(args: &[String]) -> Result<(), String> {
         Some("import") => import(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("scan") => scan(&args[1..]),
+        Some("derive") => derive(&args[1..]),
         Some("libraries") => libraries(&args[1..]),
         Some("rules") => rules(&args[1..]),
         Some("proposals") => proposals(&args[1..]),
@@ -76,12 +77,12 @@ pub(crate) fn command(args: &[String]) -> Result<(), String> {
         Some("root") => root_command(&args[1..]),
         Some("backup") => backup(&args[1..]),
         Some(other) => Err(format!(
-            "library has no subcommand `{other}`; it has import, export, scan, libraries, \
-             rules, proposals, user, key, root and backup"
+            "library has no subcommand `{other}`; it has import, export, scan, derive, \
+             libraries, rules, proposals, user, key, root and backup"
         )),
         None => Err(
-            "library needs a subcommand: import, export, scan, libraries, rules, proposals, \
-             user, key, root or backup"
+            "library needs a subcommand: import, export, scan, derive, libraries, rules, \
+             proposals, user, key, root or backup"
                 .to_string(),
         ),
     }
@@ -430,51 +431,100 @@ fn scan(args: &[String]) -> Result<(), String> {
     }
 
     if !no_derive {
-        // Another derive of this store, the server's scan or another `library
-        // scan`, would interleave with this one work by work (O51), so this
-        // waits for it. No timeout: the other derive always ends, and the line
-        // says what is waited for.
-        let mut said = false;
-        let mut waiting = |_: std::time::Duration| {
-            if !said {
-                said = true;
-                eprintln!(
-                    "taiyaku: waiting for another derive of this library (the server's scan, \
-                     or another `library scan`) to finish"
-                );
-            }
-        };
-        let lease = loop {
-            if let Some(lease) = library
-                .derive_lease(taiyaku_library::lease::Wait::Yes(&mut waiting))
-                .map_err(|e| format!("deriving: {e}"))?
-            {
-                break lease;
-            }
-        };
-        let conn = library.conn();
-        // One raiser, like one writer: `derive` already calls
-        // `proposals::raise` once, at the end of its own pass, and returns
-        // the count it opened.
-        //
         // Its own directories read fresh, as a pressed Scan's are, and every
         // other paused one frozen (O320).
         let fresh: Vec<i64> = selected.iter().map(|root| root.id).collect();
-        let derived = lease
-            .holding(|| {
-                taiyaku_library::derive::derive_watched(
-                    &conn,
-                    taiyaku_library::derive::Documents::Reconcile,
-                    &fresh,
-                    &taiyaku_library::progress::Unwatched,
-                )
-                .and_then(taiyaku_library::derive::done)
-            })
-            .map_err(|e| format!("deriving: {e}"))?;
+        let derived = derive_leased(
+            &library,
+            taiyaku_library::derive::Documents::Reconcile,
+            &fresh,
+        )?;
         println!("{}", derive_summary(&derived, derived.raised));
     }
 
     scan_result(&failed, total)
+}
+
+const DERIVE_USAGE: &str = "usage: taiyaku library derive [--db PATH]";
+
+/// `taiyaku library derive [--db PATH]`: derive the whole store from what its
+/// last walks recorded, and raise what it supports, as `scan`'s derive does,
+/// walking no directory and writing nothing under one. It is for a store whose
+/// directories are elsewhere or must stay as they are, such as a copy of a
+/// real one, so it runs under [`taiyaku_library::derive::Documents::Skip`]:
+/// `Reconcile` would write or rename a document under such a directory.
+///
+/// No directory is read fresh, so a paused one stays frozen (O320).
+///
+/// # Errors
+///
+/// Returns an error for an unknown flag or a bare word, if the database cannot
+/// be opened, if the derive lease cannot be taken, or if the derive fails.
+fn derive(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("library derive", args, &["--db"])?;
+    reject_positional_arguments(
+        "library derive",
+        args,
+        &["--db"],
+        &format!("it derives the whole store from its last walks; {DERIVE_USAGE}"),
+    )?;
+    let db = resolve_db_path(option_value(args, "--db", "a path")?)?;
+    let library = Library::open(&db).map_err(|e| format!("opening the library: {e}"))?;
+    let derived = derive_leased(&library, taiyaku_library::derive::Documents::Skip, &[])?;
+    println!("{}", derive_summary(&derived, derived.raised));
+    Ok(())
+}
+
+/// Derive the whole store under `documents` once no other derive holds its
+/// lease, reading the paused directories `fresh` names as their walk saved
+/// them.
+///
+/// Another derive of this store, the server's scan or another `library
+/// scan`, would interleave with this one work by work (O51), so this waits
+/// for it. No timeout: the other derive always ends, and the line says what
+/// is waited for.
+///
+/// # Errors
+///
+/// Returns an error if the lease cannot be taken or the derive fails.
+fn derive_leased(
+    library: &Library,
+    documents: taiyaku_library::derive::Documents,
+    fresh: &[i64],
+) -> Result<taiyaku_library::derive::DeriveReport, String> {
+    let mut said = false;
+    let mut waiting = |_: std::time::Duration| {
+        if !said {
+            said = true;
+            eprintln!(
+                "taiyaku: waiting for another derive of this library (the server's scan, \
+                 or another `library scan` or `library derive`) to finish"
+            );
+        }
+    };
+    let lease = loop {
+        if let Some(lease) = library
+            .derive_lease(taiyaku_library::lease::Wait::Yes(&mut waiting))
+            .map_err(|e| format!("deriving: {e}"))?
+        {
+            break lease;
+        }
+    };
+    let conn = library.conn();
+    // One raiser, like one writer: `derive` already calls
+    // `proposals::raise` once, at the end of its own pass, and returns
+    // the count it opened.
+    lease
+        .holding(|| {
+            taiyaku_library::derive::derive_watched(
+                &conn,
+                documents,
+                fresh,
+                &taiyaku_library::progress::Unwatched,
+            )
+            .and_then(taiyaku_library::derive::done)
+        })
+        .map_err(|e| format!("deriving: {e}"))
 }
 
 /// The exit status half of §8.1's refusal, matching [`export_targets`]'s own
@@ -1156,7 +1206,27 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
         );
     }
     let _ = write!(line, "; {raised} proposal(s) raised");
+    if let Some(kept) = &report.kept_seed_rule {
+        let _ = write!(line, "\n{}", kept_seed_line(kept));
+    }
     line
+}
+
+/// The line [`derive_summary`] adds under its counts for a kept rule 1: a
+/// standing fact about the rules rather than a count of this derive, so a
+/// sentence of its own, naming the rule by its place in the list and its name.
+/// It says nothing of which of it and the directory rule decides where both
+/// give a book a series: the later of the two does, a drag can change which
+/// that is, and the report does not carry the directory rule's place. A book
+/// only one of them gives a series to keeps that series in either order. A
+/// rule that is off decides nothing, so its line says it is off.
+fn kept_seed_line(kept: &taiyaku_library::rules::KeptSeedRule) -> String {
+    let off = if kept.enabled { "" } else { " It is off." };
+    format!(
+        "Rule {}, `{}`, is your own version of the seeded rule that took the series from the \
+         first directory under the root, so it is kept.{off}",
+        kept.position, kept.name
+    )
 }
 
 /// `taiyaku library rules`: print this library's rule set as JSON

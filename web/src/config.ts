@@ -175,6 +175,19 @@ export interface Orphan {
   absorbed_into: { slug: string; title: string } | null
 }
 
+/**
+ * `DeriveReport::kept_seed_rule`: seeded rule 1 as the person edited or turned
+ * it off, which the migration to the directory rule kept.
+ */
+export interface KeptSeedRule {
+  id: number
+  /** 1-based, in the order the rule list shows the rules. */
+  position: number
+  /** Its note, else its pattern. */
+  name: string
+  enabled: boolean
+}
+
 /** One `DeriveReport::declined_documents` entry. */
 export interface Declined {
   path: string
@@ -243,7 +256,7 @@ export interface Unreadable {
 /**
  * `derive::DeriveReport` — what derivation made of the walk.
  *
- * **All thirty-eight fields, because the server sends all thirty-eight.** The
+ * **All forty-six fields, because the server sends all forty-six.** The
  * route destructures both reports with no `..` precisely so a field cannot go
  * missing on the way out; a client type that omitted one would undo that at
  * the last step. C4 §3's discipline is that a scan names what it did not do.
@@ -337,6 +350,16 @@ export interface Derived {
    * editions show now, or names them with other page counts.
    */
   dropped_alignments: number
+  /**
+   * The rule 1 the migration to the directory rule kept, or `null` where it
+   * kept none. Named on every derive, on or off: a standing fact about the
+   * rules. Where both it and the directory rule give a book a series, the
+   * later of the two decides, and a drag can change which that is, so nothing
+   * here says which. A book only one of them gives a series to keeps that
+   * series in either order, and the directory rule gives none to a book alone
+   * in its own directory.
+   */
+  kept_seed_rule: KeptSeedRule | null
 }
 
 /** A scan that ran to the end. */

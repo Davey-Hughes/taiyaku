@@ -283,6 +283,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   unretired_editions: 0,
   dropped_page_flags: 0,
   dropped_alignments: 0,
+  kept_seed_rule: null,
   ...over,
 })
 

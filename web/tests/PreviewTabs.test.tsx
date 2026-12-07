@@ -68,6 +68,7 @@ const rules: Rule[] = [
     set_kind: null,
     set_language: null,
     note: null,
+    kept_seed: false,
   },
   {
     id: 58,
@@ -82,6 +83,7 @@ const rules: Rule[] = [
     set_kind: null,
     set_language: null,
     note: null,
+    kept_seed: false,
   },
 ]
 

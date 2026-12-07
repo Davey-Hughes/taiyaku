@@ -471,6 +471,45 @@ fn a_pass_leaves_a_volume_less_work_whose_file_changed() {
     assert_eq!(rows(&conn), was, "the one-shot's work keeps its old member");
 }
 
+/// Rule 2 for a one-shot standing alone: `held_work` finds its row by its
+/// file in no series, so a pass leaves it to the full derive whose file
+/// changed, and writes no second row for it.
+#[test]
+fn an_early_pass_finds_a_standalone_book_at_its_address() {
+    let tree = crate::tests::tempdir("fill-alone-waits");
+    write_archive(&tree.path().join(ONESHOT), 2);
+    let store = crate::tests::tempdir("fill-alone-waits-store");
+    let library = Library::open(&store.path().join("library.db")).expect("open");
+    let mut conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("first derive");
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM work WHERE series_id IS NULL"),
+        1,
+        "the fixture: the one-shot stands alone"
+    );
+    let old = digest(&conn, &root, ONESHOT);
+    write_archive(&tree.path().join(ONESHOT), 4);
+    scan::scan_root(&conn, &root).expect("rescan");
+    hash_now(&conn, &root, ONESHOT);
+    assert_ne!(
+        digest(&conn, &root, ONESHOT),
+        old,
+        "the fixture: its file changed, and is hashed"
+    );
+    let was = rows(&conn);
+
+    let (commits, outcome) = commits_during(&mut conn, pass);
+
+    assert_eq!(outcome, Outcome::Done(0), "nothing is new, so none counts");
+    assert_eq!(commits, 0, "no write transaction committed");
+    assert_eq!(
+        rows(&conn),
+        was,
+        "the one-shot's work keeps its old member, and no second work stands beside it"
+    );
+}
+
 /// Rule 2 as design §7 words it, no work at a volume's address. Alpha's file
 /// is renamed to volume 2 and a new file takes volume 1, so the group at
 /// volume 2 claims the content of the work still at volume 1, and
@@ -502,11 +541,11 @@ fn a_pass_leaves_a_volume_whose_address_a_work_still_holds_until_it_moves() {
         .values()
         .find(|group| group.volume == Some(1.0))
         .expect("the fixture: a group at volume 1");
-    let alpha = series_id_of(&conn, &at_v1.series)
+    let alpha = series_id_of(&conn, at_v1.series.as_deref().expect("in a series"))
         .expect("reads the series")
         .expect("the fixture: Alpha has a series row");
     assert_eq!(
-        held_work(&conn, alpha, at_v1, &placed).expect("looks for a work"),
+        held_work(&conn, Some(alpha), at_v1, &placed).expect("looks for a work"),
         None,
         "the fixture: held_work passes over the work at volume 1, whose content volume 2 claims"
     );
@@ -1119,12 +1158,13 @@ fn a_pass_leaves_a_volume_beside_a_file_of_a_strays_page_count_the_queue_found_g
 }
 
 /// An entry the pass does not wait on names nothing though the job hashes it.
-/// Inner, at Manga's series folder, reads no series from `S 01.cbz`, whose
-/// digest is a stray once Manga excludes `S/`: the queue passes it over, so
-/// volume 5 beside it is written early, and the full derive's tail, which
-/// hashes an entry a member names by path, gives it the stray digest after
-/// the job's last report. Held, volume 5 would wait for an entry no derive
-/// of the job stages.
+/// Inner, at Manga's series directory, reads `S 01.cbz` as a chapter with no
+/// volume, since a file it read in no series would be a work of its own, so
+/// it makes no member of it; its digest is a stray once Manga excludes `S/`.
+/// The queue passes it over, so volume 5 beside it is written early, and the
+/// full derive's tail, which hashes an entry a member names by path, gives it
+/// the stray digest after the job's last report. Held, volume 5 would wait for
+/// an entry no derive of the job stages.
 #[test]
 fn a_pass_writes_a_volume_beside_a_file_only_the_full_derives_tail_hashes() {
     let (top, library, manga) = crate::scan::tests::manga_holding(
@@ -1150,6 +1190,7 @@ fn a_pass_writes_a_volume_beside_a_file_only_the_full_derives_tail_hashes() {
     )
     .expect("adds Inner")
     .root;
+    crate::scan::tests::read_bare_numbers_as_chapters(&conn, &inner);
     write_archive(&top.path().join("m/S/S - v05.cbz"), 2);
     write_archive(&top.path().join("m/S/S - v06.cbz"), 4);
     scan::scan_root(&conn, &manga).expect("Manga drops S/");
@@ -5959,7 +6000,9 @@ fn the_filling_derive_marks_each_files_directory_and_none_for_a_pass() {
 
 /// O456: the full derive a filling derive ends with marks the directory of a
 /// held member its tail hashes, through the watch that drops its Hashing
-/// reports, and none once the tail has read it.
+/// reports, and none once the tail has read it. Inner reads `S 01.cbz` as a
+/// chapter with no volume, as a file it read in no series would be a work its
+/// own derive hashes, so only the tail reads it.
 #[test]
 fn the_full_derives_tail_marks_the_directory_of_a_member_it_hashes() {
     let (top, library, manga) = crate::scan::tests::manga_holding(
@@ -5983,6 +6026,7 @@ fn the_full_derives_tail_marks_the_directory_of_a_member_it_hashes() {
     )
     .expect("adds Inner")
     .root;
+    crate::scan::tests::read_bare_numbers_as_chapters(&conn, &inner);
     write_archive(&top.path().join("m/S/S - v05.cbz"), 2);
     scan::scan_root(&conn, &manga).expect("Manga drops S/");
     scan::scan_root(&conn, &inner).expect("Inner walks S");

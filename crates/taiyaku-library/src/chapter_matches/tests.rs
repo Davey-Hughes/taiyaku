@@ -752,3 +752,38 @@ fn forgetting_a_chapter_keeps_its_pairs() {
         "only c-a's mark goes"
     );
 }
+
+/// A chapter at a root's top, which no rule gives a series, is loose in no
+/// series and takes part as any loose chapter does: the lookup asks by
+/// content, never by series.
+#[test]
+fn a_chapter_in_no_series_takes_part() {
+    let dir = crate::tests::tempdir("chapters-in-no-series");
+    write_archive(&dir.path().join("Kaguya - c001.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+    derive::derive(&conn).expect("derives");
+    assert_eq!(
+        derive::loose_chapters(&conn).map(|loose| {
+            loose
+                .into_iter()
+                .map(|loose| (loose.rel_path, loose.series))
+                .collect::<Vec<_>>()
+        }),
+        Ok(vec![("Kaguya - c001.cbz".to_owned(), None)]),
+        "the fixture: one loose chapter, in no series"
+    );
+    read_as(&conn, "Kaguya - c001.cbz", "d-alone");
+    plant_prints(&conn, "d-alone", VERSION, Outcome::Whole);
+
+    assert_eq!(
+        found(&conn),
+        [(
+            "d-alone".to_owned(),
+            "Kaguya - c001.cbz".to_owned(),
+            Some(1.0)
+        )],
+        "it takes part, read from its path"
+    );
+}

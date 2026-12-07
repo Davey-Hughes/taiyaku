@@ -14,7 +14,7 @@ use crate::derive::{self, DeriveReport, Group, GroupKey};
 use crate::matches::{self, NewPair, State};
 use crate::progress::{Outcome, Step, Unwatched};
 use crate::rules::Engine;
-use crate::scan::tests::{write_archive, write_archive_labelled};
+use crate::scan::tests::{write_archive, write_archive_labelled, write_pages};
 use crate::scan::{self, InLibrary, Root};
 use crate::test_support::{Recording, library_of_root};
 use crate::{Library, browse, libraries, preview, project, rules, state};
@@ -153,7 +153,7 @@ pub(in crate::derive) fn pair(conn: &Connection, one: &str, two: &str, v: f64) -
 
 /// The group of volume `volume` of `series`.
 fn volume(series: &str, volume: f64) -> GroupKey {
-    (series.to_owned(), Some(volume.to_bits()), None, None)
+    (Some(series.to_owned()), Some(volume.to_bits()), None, None)
 }
 
 /// An edge as [`applicable`] answers one: each side's `(group, key)`, the
@@ -919,6 +919,71 @@ fn a_volume_less_file_takes_no_part_and_bytes_held_twice_take_part_once() {
     assert!(found.together.is_empty(), "nothing is together: {found:?}");
 }
 
+/// `v01` and `v02`, directories of images at the top of a root and so in no
+/// series, beside `S/S - v01.cbz` in another, `v01` paired with it at the bar.
+/// Labelled official, `v01` would host the join; labelled raw, it would join
+/// `S` and lead `v02` into it. Either way each stays where its name put it.
+#[test]
+fn a_series_less_volume_takes_no_part_in_a_join() {
+    for (alone, named) in [(VOLUMES, RAW), (RAW, VOLUMES)] {
+        let shelf = Shelf::new("joins-series-less");
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        for volume in ["v01", "v02"] {
+            write_pages(&shelf.path("Alone", volume), 3);
+        }
+        let lone = shelf.directory(&conn, "Alone", "Manga", alone, &[]);
+        let series = shelf.directory(&conn, "Named", "Manga", named, &["S/S - v01.cbz"]);
+        derive::derive(&conn).expect("derives");
+        let files = [
+            digest(&conn, &lone, "v01"),
+            digest(&conn, &lone, "v02"),
+            digest(&conn, &series, "S/S - v01.cbz"),
+        ];
+        let standing = |conn: &Connection| {
+            files.clone().map(|file| {
+                let id = holder(conn, &file);
+                let at: (Option<String>, Option<f64>) = conn
+                    .query_row(
+                        "SELECT s.sort_title, w.volume FROM work w
+                           LEFT JOIN series s ON s.id = w.series_id WHERE w.id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .expect("where the work stands");
+                (id, at)
+            })
+        };
+        let before = standing(&conn);
+        assert_eq!(
+            before.clone().map(|(_, at)| at),
+            [
+                (None, Some(1.0)),
+                (None, Some(2.0)),
+                (Some("S".to_owned()), Some(1.0))
+            ],
+            "the fixture: v01 and v02 in no series, S's volume 1 in S"
+        );
+        for file in &files {
+            read(&conn, file, "whole");
+        }
+        pair(&conn, &files[0], &files[2], matches::BAR);
+
+        let report = derive::derive(&conn).expect("derives the pair");
+
+        assert_eq!(
+            standing(&conn),
+            before,
+            "{alone:?} beside {named:?}: each file on its own work, where it stood"
+        );
+        assert_eq!(
+            (report.joined, report.followed),
+            (0, 0),
+            "{alone:?} beside {named:?}: {report:?}"
+        );
+    }
+}
+
 /// What [`apply`] makes of this derive's groups and the stored pairs.
 fn joined(conn: &Connection) -> (BTreeMap<GroupKey, Group>, Joins) {
     apply(conn, groups(conn), &[], &mut DeriveReport::default()).expect("applies the pairs")
@@ -1158,7 +1223,12 @@ fn hosting(label: &str, older: &[&str], one: Side<'_>, two: Side<'_>) -> Hosted 
         moved: joins
             .moved
             .iter()
-            .map(|(file, (host, ..))| (series_of(file), host.clone()))
+            .map(|(file, (host, ..))| {
+                (
+                    series_of(file),
+                    host.clone().expect("the host is in a series"),
+                )
+            })
             .collect(),
         series: sides.map(|(_, series, _)| {
             conn.query_row(
@@ -6953,7 +7023,7 @@ fn bytes_two_groups_hold_take_no_part() {
     made.insert(
         volume("Twice", 5.0),
         Group {
-            series: "Twice".to_owned(),
+            series: Some("Twice".to_owned()),
             volume: Some(5.0),
             through: None,
             editions: BTreeMap::from([("ja".to_owned(), vec![twin])]),
@@ -8526,7 +8596,7 @@ fn a_new_host_never_takes_the_work_its_guest_was_stitched_into() {
 /// The group of the range book of `series` from volume `first` to `last`.
 fn range(series: &str, first: f64, last: f64) -> GroupKey {
     (
-        series.to_owned(),
+        Some(series.to_owned()),
         Some(first.to_bits()),
         Some(last.to_bits()),
         None,

@@ -14,14 +14,19 @@
 
 use rusqlite::Connection;
 
-/// Where one member sits: which series, work and edition hold it.
+use crate::rules::shape::Shape;
+
+/// Where one member sits: which series, if any, and which work and edition
+/// hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    /// The series' row. Two libraries can each hold a series of one title,
-    /// so the title alone does not say which series this is.
-    pub series_id: i64,
-    /// The series' primary title, or `series` and its id where it has none.
-    pub series: String,
+    /// The series' row, or `None` for a work in no series. Two libraries can
+    /// each hold a series of one title, so the title alone does not say which
+    /// series this is.
+    pub series_id: Option<i64>,
+    /// The series' primary title, or `series` and its id where it has none;
+    /// `None` for a work in no series.
+    pub series: Option<String>,
     pub work: String,
     pub edition: String,
 }
@@ -41,17 +46,17 @@ pub type Grouping = std::collections::BTreeMap<String, Placement>;
 pub fn grouping(conn: &Connection) -> Result<Grouping, String> {
     let mut stmt = conn
         .prepare(
-            // **`LEFT JOIN`, and the id as the fallback.** `series_title`
-            // holds several names per series and `is_primary` picks the
-            // display one — but nothing guarantees a series has a primary
-            // title, and an inner join would silently drop every series that
-            // does not, making a diff read as an orphaning that never
-            // happened.
+            // **`LEFT JOIN`s, and the id as the fallback.** A work in no
+            // series has no `series` row. `series_title` holds several names
+            // per series and `is_primary` picks the display one — but nothing
+            // guarantees a series has a primary title. An inner join on either
+            // would silently drop the member, making a diff read as an
+            // orphaning that never happened.
             "SELECT m.path, s.id, st.title, w.slug, e.key
                FROM member m
                JOIN edition e ON e.id = m.edition_id
                JOIN work    w ON w.id = e.work_id
-               JOIN series  s ON s.id = w.series_id
+               LEFT JOIN series s ON s.id = w.series_id
                LEFT JOIN series_title st
                       ON st.series_id = s.id AND st.is_primary = 1
               ORDER BY m.path",
@@ -59,14 +64,13 @@ pub fn grouping(conn: &Connection) -> Result<Grouping, String> {
         .map_err(|e| format!("preparing the grouping query: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
-            let series_id: i64 = r.get(1)?;
+            let series_id: Option<i64> = r.get(1)?;
+            let title: Option<String> = r.get(2)?;
             Ok((
                 r.get::<_, String>(0)?,
                 Placement {
                     series_id,
-                    series: r
-                        .get::<_, Option<String>>(2)?
-                        .unwrap_or_else(|| format!("series {series_id}")),
+                    series: series_id.map(|id| title.unwrap_or_else(|| format!("series {id}"))),
                     work: r.get(3)?,
                     edition: r.get(4)?,
                 },
@@ -85,14 +89,19 @@ pub fn grouping(conn: &Connection) -> Result<Grouping, String> {
 /// rules would derive.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Impact {
+    /// Series holding a member, by row. A work in no series counts in none.
     pub series_before: usize,
     pub series_after: usize,
-    /// `series_before - series_after`, floored at zero. Merging is the only
-    /// way rules reduce the count, so the difference names it directly.
+    /// `series_before - series_after`, less every series emptied — gone after,
+    /// with none of its members in a series after — floored at zero. An
+    /// emptied series' books stand alone or are gone, which `works_rehomed`
+    /// and `works_orphaned` count; merging is the only other way rules
+    /// reduce the count, so what is left names it.
     pub series_merged: usize,
-    /// Members whose series changed.
+    /// Members whose series changed, a move into or out of no series included.
     pub works_rehomed: usize,
     /// Members present before and absent after — a rule that swallowed them.
+    /// A member that comes to stand in no series is rehomed, not orphaned.
     pub works_orphaned: usize,
     /// Proposals that were `accepted` before this derivation and are `open`
     /// after it — [`crate::proposals::raise`]'s own reopen step flipping one
@@ -140,14 +149,28 @@ fn diff(
 ) -> Impact {
     // By row, not by title: one title in two libraries is two series.
     let series_before: std::collections::BTreeSet<i64> =
-        before.values().map(|p| p.series_id).collect();
+        before.values().filter_map(|p| p.series_id).collect();
     let series_after: std::collections::BTreeSet<i64> =
-        after.values().map(|p| p.series_id).collect();
+        after.values().filter_map(|p| p.series_id).collect();
+    // Series one of whose members is in a series after: gone, such a series
+    // merged into another rather than emptied.
+    let still_filed: std::collections::BTreeSet<i64> = before
+        .iter()
+        .filter(|(path, _)| after.get(*path).is_some_and(|now| now.series_id.is_some()))
+        .filter_map(|(_, was)| was.series_id)
+        .collect();
+    let emptied = series_before
+        .iter()
+        .filter(|id| !series_after.contains(id) && !still_filed.contains(id))
+        .count();
 
     Impact {
         series_before: series_before.len(),
         series_after: series_after.len(),
-        series_merged: series_before.len().saturating_sub(series_after.len()),
+        series_merged: series_before
+            .len()
+            .saturating_sub(series_after.len())
+            .saturating_sub(emptied),
         works_rehomed: after
             .iter()
             .filter(|(path, now)| {
@@ -255,20 +278,44 @@ fn decided(rule_id: i64, id_to_index: &std::collections::BTreeMap<i64, usize>) -
     }
 }
 
-/// Every `scan_entry.rel_path` under one root, in path order — the one
-/// column [`crate::rules::Engine::resolve`] needs. [`rows_for`] does not care
+/// Every `scan_entry.rel_path` under one root, in path order, with the
+/// root's [`Shape`] read from the same rows, or for a root `paused` names
+/// from what `engine`'s derive passes ([`crate::derive::frozen_shape`]):
+/// what [`crate::rules::Engine::resolve`] needs. [`rows_for`] does not care
 /// about a `scan_entry`'s format or page count the way
 /// [`crate::derive::derive_with`] does — only about what the rules decide for
-/// its path.
-fn rel_paths(conn: &Connection, root_id: i64) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare("SELECT rel_path FROM scan_entry WHERE root_id = ?1 ORDER BY rel_path")
-        .map_err(|e| format!("reading scan entries for root {root_id}: {e}"))?;
-    let rows = stmt
-        .query_map([root_id], |r| r.get::<_, String>(0))
-        .map_err(|e| format!("reading scan entries for root {root_id}: {e}"))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("reading scan entries for root {root_id}: {e}"))
+/// its path, which the shape is part of.
+fn rel_paths(
+    conn: &Connection,
+    engine: &crate::rules::Engine,
+    roots: &[crate::scan::Root],
+    root: &crate::scan::Root,
+    paused: &std::collections::HashSet<i64>,
+) -> Result<(Vec<String>, Shape), String> {
+    let root_id = root.id;
+    let failed = |e: rusqlite::Error| format!("reading scan entries for root {root_id}: {e}");
+    let rows: Vec<(String, Option<String>, Option<u32>)> = conn
+        .prepare(
+            "SELECT rel_path, format, pages FROM scan_entry WHERE root_id = ?1 ORDER BY rel_path",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .map_err(failed)?;
+    let shape = if paused.contains(&root_id) {
+        crate::derive::frozen_shape(conn, engine, roots, root)?
+    } else {
+        Shape::of(
+            rows.iter()
+                .map(|(rel_path, format, pages)| (rel_path.as_str(), format.as_deref(), *pages)),
+            &crate::rules::shape::roots_within(roots, root),
+        )
+    };
+    Ok((
+        rows.into_iter().map(|(rel_path, ..)| rel_path).collect(),
+        shape,
+    ))
 }
 
 /// The matched-files table for `proposed[index]`, walked over every
@@ -343,6 +390,7 @@ fn rows_for(
 
     let (engine, _complaints) = crate::rules::Engine::compile(&with_written_ids);
     let roots = crate::scan::roots(conn)?;
+    let paused = crate::scan::paused(conn)?;
 
     let mut matched = Vec::new();
     let mut near_misses = Vec::new();
@@ -350,8 +398,9 @@ fn rows_for(
         if rule.root_id.is_some_and(|scoped| scoped != root.id) {
             continue;
         }
-        for rel_path in rel_paths(conn, root.id)? {
-            let resolved = engine.resolve(root, &rel_path);
+        let (rel_paths, shape) = rel_paths(conn, &engine, &roots, root, &paused)?;
+        for rel_path in rel_paths {
+            let resolved = engine.resolve(root, &shape, &rel_path);
             let decided_here = resolved.provenance.values().any(|&id| id == rule_id);
             // **A rule that can set nothing near-misses nothing**, and the
             // emptiness has to be tested before the `all`, which is vacuously
@@ -679,13 +728,13 @@ pub fn apply(conn: &Connection, proposed: &[crate::rules::Rule]) -> Result<Appli
 ///
 /// **This is an observation, and the screen that draws it says so — O95.**
 /// "Conflict" would be the wrong word in the one case the shipped defaults
-/// produce on nearly every library: migration 3's rule 1 reads a series from
-/// the directory and its rule 4 reads it from the filename, rule 4 wins, and
-/// **that is what folds a colour edition into its main series** — rule 4's own
-/// seeded note says so. *(Per O89: only where the directory does not qualify
-/// the filename's series. A directory that extends it is reconciled back to
-/// rule 1's value and is not an override. See `docs/status.md`, O89.)* See
-/// `docs/status.md`, O95.
+/// produce on nearly every library: the directory rule reads a series from
+/// the directory holding a book and seeded rule 4 reads it from the filename,
+/// rule 4 wins, and **that is what folds a colour edition into its main
+/// series** — rule 4's own seeded note says so. *(Per O89: only where the
+/// directory does not qualify the filename's series. A directory that extends
+/// it is reconciled back to the directory rule's value and is not an
+/// override. See `docs/status.md`, O89.)* See `docs/status.md`, O95.
 ///
 /// **C4 §1's own worked example, and the reason this exists.** A rule sets
 /// `edition_key = "raw"` for everything under `Manga (RAW)/`; a later rule
@@ -733,11 +782,11 @@ pub fn apply(conn: &Connection, proposed: &[crate::rules::Rule]) -> Result<Appli
 ///
 /// **An override is about the *value*, not merely about who touched the
 /// field.** Two enabled rules setting the same field to the *same* value are
-/// not reported — the seeded defaults do exactly this on purpose: migration
-/// 3's rule 1 captures a series from the parent directory, and its rule 4
-/// captures the same series again from the filename "where it repeats it",
-/// deliberately layering a confirmation over the default rather than
-/// disagreeing with it. A detector that fired on any two rules touching one
+/// not reported — the seeded defaults do exactly this on purpose: the
+/// directory rule names a series after the directory holding a book, and
+/// seeded rule 4 captures the same series again from the filename "where it
+/// repeats it", deliberately layering a confirmation over the default rather
+/// than disagreeing with it. A detector that fired on any two rules touching one
 /// field would flag that pairing on every ordinarily-named file in every
 /// library this crate has a fixture for — noise on the layering model's own
 /// worked example of itself working. `first` names the *most recent* earlier
@@ -981,9 +1030,14 @@ pub fn overrides(
         PartialOverride,
     > = std::collections::BTreeMap::new();
 
+    // Every rule's engine reads one shape, the one the whole proposed set
+    // derives over, so a step changes only what its rule decides.
+    let every_rule = &engines[order.len()];
+    let paused = crate::scan::paused(conn)?;
     for root in &roots {
-        for rel_path in rel_paths(conn, root.id)? {
-            let mut prev = engines[0].resolve(root, &rel_path);
+        let (rel_paths, shape) = rel_paths(conn, every_rule, &roots, root, &paused)?;
+        for rel_path in rel_paths {
+            let mut prev = engines[0].resolve(root, &shape, &rel_path);
             // Per field, every rule that changed it for this entry, in
             // resolution order, each with the value it left behind —
             // [`FieldValue`], not the raw provenance id, since telling a
@@ -994,7 +1048,7 @@ pub fn overrides(
                 Vec<(usize, FieldValue)>,
             > = std::collections::BTreeMap::new();
             for (k, &rule_index) in order.iter().enumerate() {
-                let cur = engines[k + 1].resolve(root, &rel_path);
+                let cur = engines[k + 1].resolve(root, &shape, &rel_path);
                 // Restricted to the fields this one rule could possibly
                 // decide — the hoisted `fields_settable`, never this
                 // function reading `set_edition_key` and the rest itself —
