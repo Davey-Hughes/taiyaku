@@ -1,23 +1,35 @@
 import { act } from 'react'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { page } from 'vitest/browser'
+import { cdp, page, userEvent } from 'vitest/browser'
+import type { Book } from '../src/book'
 import { BookReader } from '../src/BookReader'
 import { type Anchor, shows, topOf } from '../src/bookPages'
 import '../src/index.css'
-import { mount } from './support/mount'
+import { mount, rerender } from './support/mount'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
 
 // Each figure of each test at an address of its own, a picture whose text
 // names both, so none is drawn from the image cache an earlier one filled and
 // a figure not yet asked for is one not yet `complete`.
-const addresses = vi.hoisted(() => ({ run: '' }))
+const addresses = vi.hoisted(() => ({
+  run: '',
+  tall: '',
+  tallImage:
+    '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="1600"><rect width="400" height="1600" fill="#888"/></svg>',
+}))
 vi.mock('../src/book', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/book')>()),
-  bookImageUrl: (_work: string, _edition: string, image: number) =>
-    `data:image/svg+xml,${encodeURIComponent(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><!-- ${addresses.run} ${image} --><rect width="400" height="300" fill="#888"/></svg>`,
-    )}`,
+  bookImageUrl: (_work: string, _edition: string, image: number) => {
+    if (image === 0 && addresses.tall === 'held') {
+      return `/held-book-figure.svg?${addresses.run}`
+    }
+    const svg =
+      image === 0 && addresses.tall === 'settled'
+        ? addresses.tallImage
+        : `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><!-- ${addresses.run} ${image} --><rect width="400" height="300" fill="#888"/></svg>`
+    return `data:image/svg+xml,${encodeURIComponent(svg)}`
+  },
 }))
 
 /**
@@ -50,7 +62,7 @@ const book = {
     },
   },
   alignments: [],
-}
+} satisfies Book
 
 afterAll(() => {
   localStorage.removeItem('taiyaku.prefs.book-layout')
@@ -85,14 +97,20 @@ async function until(check: () => boolean, ms = 3000): Promise<boolean> {
 }
 
 /** The reader, `paged` or scrolled, open on block `slot`, and its text. */
-async function opened(paged: boolean, slot: number): Promise<HTMLElement> {
+async function opened(
+  paged: boolean,
+  slot: number,
+  payload: Book = book,
+  tall = '',
+): Promise<HTMLElement> {
   addresses.run = crypto.randomUUID()
+  addresses.tall = tall
   await page.viewport(1000, 700)
   localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify({ paged }))
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
-      if (url === '/api/works/w/book') return Response.json(book)
+      if (url === '/api/works/w/book') return Response.json(payload)
       if (url === '/api/works/w/notes') {
         return Response.json(
           { work: 'w', notes: [] },
@@ -188,6 +206,100 @@ describe('a paged book’s figures', () => {
     await until(() => figures(text).every((image) => image.complete))
     await settled()
     expect(shows(text, { block: 30, at: 0 })).toBe(true)
+  })
+
+  it('keep the fitted box and saved page while an earlier figure is held', async () => {
+    const saved = { block: 30, at: 0 }
+    const readout = (text: HTMLElement) =>
+      text
+        .closest('.book-reader')
+        ?.querySelector('[aria-valuetext]')
+        ?.getAttribute('aria-valuetext')
+    const box = (text: HTMLElement) => {
+      const { width, height } = figures(text)[0].getBoundingClientRect()
+      return { width, height }
+    }
+    const legacy = await opened(true, saved.block, book, 'settled')
+    expect(
+      await until(() => figures(legacy).every((image) => image.complete)),
+    ).toBe(true)
+    await pressed('Tab')
+    expect(shows(legacy, saved)).toBe(true)
+    const legacyPage = readout(legacy)
+    const count = /^page (\d+) of (\d+)$/.exec(legacyPage ?? '')
+    if (!count) throw new Error(`expected a page count, got ${legacyPage}`)
+    const [, at, of] = count
+    const legacyTop = topOf(legacy)
+    const fitted = box(legacy)
+    expect(fitted.height).toBeGreaterThan(0)
+    expect(fitted.height).toBeLessThan(1600)
+    expect(fitted.width).toBeCloseTo(fitted.height / 4)
+    await act(() => userEvent.keyboard('{PageDown}'))
+    await settled()
+    const nextPage = readout(legacy)
+    expect(nextPage).toBe(`page ${Number(at) + 1} of ${of}`)
+    const nextTop = topOf(legacy)
+    rerender(null)
+
+    const session = cdp()
+    let requestId: string | undefined
+    const paused = (event: { requestId: string }) => {
+      requestId = event.requestId
+    }
+    // Initialize the CDP handler before the fire-and-forget listener RPC.
+    await session.send('Fetch.disable')
+    session.on('Fetch.requestPaused', paused)
+    await session.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*/held-book-figure.svg?*' }],
+    })
+    try {
+      const payload = {
+        ...book,
+        editions: {
+          en: {
+            ...book.editions.en,
+            figures: book.editions.en.figures.map((figure, i) =>
+              i === 0 ? { ...figure, width: 400, height: 1600 } : figure,
+            ),
+          },
+        },
+      }
+      const text = await opened(true, saved.block, payload, 'held')
+      expect(await until(() => requestId !== undefined)).toBe(true)
+      const heldRequest = requestId
+      if (heldRequest === undefined)
+        throw new Error('figure request was not held')
+      expect(figures(text)[0].complete).toBe(false)
+      await pressed('Tab')
+      const expectSavedPage = () => {
+        expect(shows(text, saved)).toBe(true)
+        expect(topOf(text)).toEqual(legacyTop)
+        expect(readout(text)).toBe(legacyPage)
+        expect(box(text)).toEqual(fitted)
+      }
+      expectSavedPage()
+      await act(async () => {
+        await session.send('Fetch.fulfillRequest', {
+          requestId: heldRequest,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'image/svg+xml' }],
+          body: btoa(addresses.tallImage),
+        })
+      })
+      expect(await until(() => figures(text)[0].naturalWidth === 400)).toBe(
+        true,
+      )
+      await settled()
+      expectSavedPage()
+
+      await act(() => userEvent.keyboard('{PageDown}'))
+      await settled()
+      expect(readout(text)).toBe(nextPage)
+      expect(topOf(text)).toEqual(nextTop)
+    } finally {
+      await session.send('Fetch.disable')
+      session.off('Fetch.requestPaused', paused)
+    }
   })
 
   it('place the reader nowhere as they page back from a book opened part way', async () => {

@@ -698,37 +698,106 @@ fn zip_member_page(path: &Path, held: HeldZip, index: usize) -> Result<Page, Str
 /// archive holds no entry of that name, or if its compressed data does not
 /// decode.
 pub fn archive_page(path: &Path, name: &str) -> Result<Page, String> {
+    archive_page_with_budget(path, name, None)
+}
+
+/// Read a stored or deflated ZIP member by the same name as [`archive_page`].
+/// Both byte limits apply to compressed input and uncompressed output.
+/// Charge `remaining` for the larger allowance before opening the member.
+pub fn archive_page_bounded(
+    path: &Path,
+    name: &str,
+    member_limit: u64,
+    remaining: &mut u64,
+) -> Option<Page> {
+    archive_page_with_budget(path, name, Some((member_limit, remaining))).ok()
+}
+
+fn archive_page_with_budget(
+    path: &Path,
+    name: &str,
+    budget: Option<(u64, &mut u64)>,
+) -> Result<Page, String> {
+    let bounded = budget.is_some();
     if let Some(mut held) = crate::index_cache::checkout_zip(path) {
-        let page = entry_page(&mut held.zip, path, name.to_string())?;
-        crate::index_cache::checkin_zip(path.to_path_buf(), held.stamp, held.zip, held.entries);
-        return Ok(page);
+        let page = entry_page(&mut held.zip, path, name, budget);
+        if bounded || page.is_ok() {
+            crate::index_cache::checkin_zip(path.to_path_buf(), held.stamp, held.zip, held.entries);
+        }
+        return page;
     }
     match open_archive_stamped(path)? {
         (Archive::Zip(mut zip), stamp) => {
-            let page = entry_page(&mut zip, path, name.to_string())?;
-            crate::index_cache::checkin_zip(path.to_path_buf(), stamp, zip, None);
-            Ok(page)
+            let page = entry_page(&mut zip, path, name, budget);
+            if bounded || page.is_ok() {
+                crate::index_cache::checkin_zip(path.to_path_buf(), stamp, zip, None);
+            }
+            page
         }
         // Listed first, so it is refused as the listings refuse it: a read by
         // name stops at its entry, before a cut or a refused entry after it.
         #[cfg(rar)]
         (Archive::Rar, _) => {
+            if bounded {
+                return Err(format!("{}: not a ZIP archive", path.display()));
+            }
             rar_entries(path)?;
             rar_page(path, name.to_string())
         }
     }
 }
 
-/// The entry `name` of `zip`, opened from `path`, read whole.
+/// The entry `name` of `zip`, opened from `path`, read whole if within `budget`.
 fn entry_page(
     zip: &mut zip::ZipArchive<BufReader<File>>,
     path: &Path,
-    name: String,
+    name: &str,
+    budget: Option<(u64, &mut u64)>,
 ) -> Result<Page, String> {
-    let entry = zip
-        .by_name(&name)
-        .map_err(|e| format!("{}: {name}: {e}", path.display()))?;
-    read_entry(entry, path, name)
+    let zip_error = |e| format!("{}: {name}: {e}", path.display());
+    let Some((member_limit, remaining)) = budget else {
+        let entry = zip.by_name(name).map_err(zip_error)?;
+        return read_entry(entry, path, name.to_string());
+    };
+    let index = zip
+        .index_for_name(name)
+        .ok_or_else(|| zip_error(zip::result::ZipError::FileNotFound))?;
+    let data = zip.by_index_data(index).map_err(zip_error)?;
+    if !matches!(
+        data.compression(),
+        zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+    ) {
+        return Err(format!(
+            "{}: {name}: compression method unavailable for a bounded read",
+            path.display()
+        ));
+    }
+    let limit = member_limit.min(*remaining);
+    let size = data.size();
+    let compressed = data.compressed_size();
+    if size >= limit || compressed > limit {
+        return Err(format!(
+            "{}: {name}: exceeds the read budget",
+            path.display()
+        ));
+    }
+    // Leave room for the EOF/CRC check within the cap, even if the archive
+    // understates the size. Charge both sides of the read even on failure:
+    // the ZIP reader takes at most the declared compressed size.
+    let allowance = size + 1;
+    *remaining -= allowance.max(compressed);
+    let mut entry = zip.by_index(index).map_err(zip_error)?;
+    let mut bytes = Vec::new();
+    if let Err(why) = entry.by_ref().take(allowance).read_to_end(&mut bytes) {
+        return Err(format!("{}: {name}: {why}", path.display()));
+    }
+    if bytes.len() as u64 != size {
+        return Err(format!("{}: {name}: incorrect member size", path.display()));
+    }
+    Ok(Page {
+        name: name.to_string(),
+        bytes,
+    })
 }
 
 /// `entry`, the page `name` of the archive at `path`, read whole.

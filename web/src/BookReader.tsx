@@ -17,6 +17,7 @@
  * its blocks.
  */
 import {
+  createContext,
   type CSSProperties,
   Fragment,
   memo,
@@ -2671,7 +2672,9 @@ export function BookReader({
           }}
         >
           <BookImageLoading value={bookImageLoading(pagedPref)}>
-            {compared ?? paragraphs}
+            <PagedFigures value={pagedPref}>
+              {compared ?? paragraphs}
+            </PagedFigures>
           </BookImageLoading>
         </div>
       </div>
@@ -3310,6 +3313,8 @@ const BookBlock = memo(function BookBlock({
   )
 })
 
+const PagedFigures = createContext(false)
+
 /**
  * The images a book sets between its blocks, from `edition` of `work`. A
  * figure has no `data-block`, so a peek, a note and the block at the top pass
@@ -3332,11 +3337,30 @@ function Figures({
   imageVersion?: string
 }) {
   const loading = useContext(BookImageLoading)
+  const paged = useContext(PagedFigures)
   return figures?.map((figure, k) => {
+    const page = isPageImage(figure)
+    const { width, height } = figure
+    const sized =
+      paged &&
+      !page &&
+      width !== undefined &&
+      height !== undefined &&
+      Number.isInteger(width) &&
+      Number.isInteger(height) &&
+      width > 0 &&
+      height > 0
     const image = (
       <img
         src={bookImageUrl(work, edition, figure.image, imageVersion)}
         alt={figure.alt}
+        width={sized ? width : undefined}
+        height={sized ? height : undefined}
+        style={
+          sized
+            ? ({ '--figure-ratio': width / height } as CSSProperties)
+            : undefined
+        }
         loading={loading}
         decoding="async"
       />
@@ -3346,7 +3370,7 @@ function Figures({
         key={k}
         className="book-figure"
         data-figure
-        data-page-image={isPageImage(figure) || undefined}
+        data-page-image={page || undefined}
       >
         {figure.link ? (
           <Linked

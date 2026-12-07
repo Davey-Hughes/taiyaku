@@ -2,7 +2,7 @@
 //! rather than as pages.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -433,7 +433,7 @@ fn sent_book(
 /// The version of the document [`get_book`] sends for the same inputs, in
 /// its tag ([`book_tag`]): bumped when [`document`] changes what it sends,
 /// so a client's copy of the old document is not answered `304`.
-const BOOK_RESPONSE_VERSION: u32 = 1;
+const BOOK_RESPONSE_VERSION: u32 = 3;
 
 /// [`get_book`]'s `ETag`: a digest of everything [`document`] is built from,
 /// `editions` its book editions in order with whether each file is known
@@ -850,6 +850,10 @@ fn document<'a>(
                     if f.page {
                         sent["page"] = true.into();
                     }
+                    if let Some(&(width, height)) = read.figure_sizes.get(&image) {
+                        sent["width"] = width.into();
+                        sent["height"] = height.into();
+                    }
                     Some(sent)
                 })
                 .collect();
@@ -988,7 +992,7 @@ const KEPT: usize = 32;
 /// old files to the sweep. A book image's `?v=` and tag carry it, since an
 /// index is a place in `images`: a renumbering gives an image a new address
 /// rather than other bytes at one a browser keeps for good.
-pub(crate) const BOOK_CACHE_VERSION: u32 = 1;
+pub(crate) const BOOK_CACHE_VERSION: u32 = 3;
 
 /// An edition's book as [`taiyaku_read::read_book`] reads it, with each
 /// block's sentences and marks in UTF-16 units ([`utf16_ranges`]), as
@@ -1002,6 +1006,7 @@ struct ReadBook {
     sentences: Vec<Vec<[usize; 2]>>,
     marks: Vec<Vec<[usize; 2]>>,
     images: Vec<String>,
+    figure_sizes: BTreeMap<usize, (u32, u32)>,
     /// Each name in `images` by its place there, the first where an archive
     /// lists a name twice. Made from `images` ([`ReadBook::indexed`]), so
     /// not kept on disk.
@@ -1046,6 +1051,127 @@ impl ReadBook {
             return Some(number);
         }
         *self.folded.get(&src.to_ascii_lowercase())?
+    }
+
+    fn measure_figures(&mut self, path: &std::path::Path) {
+        const MEMBER_LIMIT: u64 = 512 * 1024;
+        let mut remaining = 4 * 1024 * 1024;
+        let mut attempted = HashSet::new();
+        // A full-page figure already has a page reserved in the usual paged
+        // layout; ordinary figures get the budget first.
+        let figures = &self.book.figures;
+        let ordered = figures
+            .iter()
+            .filter(|f| !f.page)
+            .chain(figures.iter().filter(|f| f.page));
+        for figure in ordered {
+            if attempted.len() == 64 || remaining == 0 {
+                break;
+            }
+            let Some(index) = self.image_number(&figure.src) else {
+                continue;
+            };
+            let name = &self.images[index];
+            let mime = crate::source::type_from_extension(name);
+            if !matches!(mime, "image/png" | "image/jpeg") || !attempted.insert(index) {
+                continue;
+            }
+            if let Some(page) =
+                taiyaku_read::archive_page_bounded(path, name, MEMBER_LIMIT, &mut remaining)
+                && let Some(size) = figure_size(mime, &page.bytes)
+            {
+                self.figure_sizes.insert(index, size);
+            }
+        }
+    }
+}
+
+fn figure_size(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::metadata::Orientation;
+
+    match (mime, image::guess_format(bytes).ok()?) {
+        ("image/png", image::ImageFormat::Png) => png_figure_size(bytes),
+        ("image/jpeg", image::ImageFormat::Jpeg) => {
+            let orientation = taiyaku_read::unambiguous_exif_orientation(bytes)?;
+            let (width, height) = crate::cover::image_dimensions(bytes).ok()?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            match orientation {
+                Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH => Some((height, width)),
+                _ => Some((width, height)),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn png_figure_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    // A PNG decoder may inflate ancillary profiles while finding dimensions.
+    // Validate critical chunks without decoding their contents or ancillary data.
+    let bytes = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let (header, mut chunks) = bytes.split_at_checked(25)?;
+    let (ihdr, crc) = header[4..].split_at(17);
+    if &header[..8] != b"\0\0\0\x0dIHDR" || crc32fast::hash(ihdr).to_be_bytes() != crc {
+        return None;
+    }
+    let width = u32::from_be_bytes(ihdr[4..8].try_into().ok()?);
+    let height = u32::from_be_bytes(ihdr[8..12].try_into().ok()?);
+    let valid_depth = matches!(
+        (ihdr[13], ihdr[12]),
+        (0 | 3, 1 | 2 | 4) | (0 | 2 | 3 | 4 | 6, 8) | (0 | 2 | 4 | 6, 16)
+    );
+    if !(1..=0x7fff_ffff).contains(&width)
+        || !(1..=0x7fff_ffff).contains(&height)
+        || !valid_depth
+        || !matches!(ihdr[14..], [0, 0, 0 | 1])
+    {
+        return None;
+    }
+
+    let palette_limit = match ihdr[13] {
+        0 | 4 => 0,
+        3 => 3 * (1 << ihdr[12]),
+        _ => 768,
+    };
+    let mut has_palette = false;
+    let mut image_bytes = None;
+    let mut after_idat = false;
+    loop {
+        let (length, rest) = chunks.split_at_checked(4)?;
+        let length = usize::try_from(u32::from_be_bytes(length.try_into().ok()?)).ok()?;
+        let (chunk, rest) = rest.split_at_checked(length.checked_add(4)?)?;
+        let (crc, rest) = rest.split_at_checked(4)?;
+        let kind = &chunk[..4];
+        let critical = kind[0].is_ascii_uppercase();
+        if !kind.iter().all(u8::is_ascii_alphabetic)
+            || (critical && crc32fast::hash(chunk).to_be_bytes() != crc)
+        {
+            return None;
+        }
+        match kind {
+            b"PLTE"
+                if !has_palette
+                    && image_bytes.is_none()
+                    && (1..=palette_limit).contains(&length)
+                    && length.is_multiple_of(3) =>
+            {
+                has_palette = true;
+            }
+            b"IDAT" if !after_idat && (ihdr[13] != 3 || has_palette) => {
+                *image_bytes.get_or_insert(0) += length;
+            }
+            b"IEND" => {
+                return (length == 0 && image_bytes.unwrap_or(0) > 0).then_some((width, height));
+            }
+            b"eXIf" => return None,
+            _ if critical => return None,
+            _ => after_idat = image_bytes.is_some(),
+        }
+        chunks = rest;
     }
 }
 
@@ -1188,15 +1314,18 @@ fn read_afresh(path: &std::path::Path) -> Result<(Arc<ReadBook>, bool), String> 
     // unread: its text is all it needs to be read.
     let listing = taiyaku_read::member_page_names(path);
     let listed = listing.is_ok();
-    let read = ReadBook {
+    let mut read = ReadBook {
         book,
         sentences,
         marks,
         images: listing.unwrap_or_default(),
+        figure_sizes: BTreeMap::new(),
         numbers: HashMap::new(),
         folded: HashMap::new(),
-    };
-    Ok((Arc::new(read.indexed()), listed))
+    }
+    .indexed();
+    read.measure_figures(path);
+    Ok((Arc::new(read), listed))
 }
 
 /// Where [`read`] keeps the book of digest `sha256` on disk in `books`.
