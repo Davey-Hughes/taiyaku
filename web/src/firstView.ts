@@ -5,7 +5,7 @@
  * it is checked, or once a `load` or `error` has been heard for the `src` it
  * holds now: one heard for a `src` it has since left counts for nothing,
  * because the page it now asks for is still on its way. Listens on the way
- * down, since neither event bubbles. Hands back the unsubscribe.
+ * down (neither event bubbles); may settle before returning the unsubscribe.
  */
 export function whenViewSettled(
   area: HTMLElement,

@@ -19,6 +19,19 @@ fn lru_evicts_least_recently_used_and_updates_on_get() {
 }
 
 #[test]
+fn overwriting_an_entry_makes_it_most_recently_used() {
+    let mut cache = LruCache::new(2);
+    cache.insert("a", 1);
+    cache.insert("b", 2);
+    cache.insert("a", 3);
+    cache.insert("c", 4);
+
+    assert_eq!(cache.get(&"b"), None);
+    assert_eq!(cache.get(&"a"), Some(&3));
+    assert_eq!(cache.len(), 2);
+}
+
+#[test]
 fn a_spared_entry_is_neither_counted_nor_evicted_and_keeps_its_place() {
     let mut cache = LruCache::new(8);
     for (key, value) in [("k1", 10), ("k2", 20), ("k3", 30), ("k4", 40)] {

@@ -3635,11 +3635,16 @@ fn a_principal_holds_every_dir_of_a_granted_library() {
         libraries: vec![70],
     };
 
-    let super::Resolved::Yes(by_key, super::By::Key, _) = super::from_basic(
+    let super::Resolved::Yes {
+        principal: by_key,
+        by: super::By::Key,
+        ..
+    } = super::from_basic(
         &state,
         &crate::test_support::fixture_authorization(),
         client,
-    ) else {
+    )
+    else {
         panic!("the fixture's key resolves to its account");
     };
     assert_eq!(by_key.access, shelf, "by key");
@@ -3648,8 +3653,11 @@ fn a_principal_holds_every_dir_of_a_granted_library() {
         crate::test_support::FIXTURE_NAME,
         crate::test_support::FIXTURE_PASSWORD,
     );
-    let super::Resolved::Yes(by_password, super::By::Password, _) =
-        super::from_basic_verified(&state, &password, client)
+    let super::Resolved::Yes {
+        principal: by_password,
+        by: super::By::Password,
+        ..
+    } = super::from_basic_verified(&state, &password, client)
     else {
         panic!("the fixture's password resolves to its account");
     };

@@ -7325,6 +7325,32 @@ describe('a book’s images, at their edition’s version', () => {
     }
   })
 
+  it('makes pending figures eager when switching from scrolling to page turning', async () => {
+    vi.stubGlobal('CSS', { supports: () => true })
+    paging([0, 0, 1, 1, 2, 2], 0, [0, 2])
+    const { host } = await opened(undefined, figured)
+    const images = () => [
+      ...host.querySelectorAll<HTMLImageElement>('.book-text figure img'),
+    ]
+    const loading = () => images().map((image) => image.getAttribute('loading'))
+    expect(images().map((image) => [image.alt, image.complete])).toEqual([
+      ['a map', false],
+      ['the end', false],
+    ])
+    expect(loading()).toEqual(['lazy', 'lazy'])
+
+    touch(host, { x: 300 })
+    const pageTurning = [
+      ...host.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Layout"] button',
+      ),
+    ].find((button) => button.textContent === 'Page turning')
+    expect(pageTurning?.getAttribute('aria-pressed')).toBe('false')
+    act(() => pageTurning?.click())
+    expect(pageTurning?.getAttribute('aria-pressed')).toBe('true')
+    expect(loading()).toEqual(['eager', 'eager'])
+  })
+
   it('draws each compared column’s figures at that column’s version', async () => {
     localStorage.setItem(
       'taiyaku.prefs.book-layout',

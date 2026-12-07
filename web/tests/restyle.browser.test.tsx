@@ -5,8 +5,8 @@ import '../src/index.css'
 
 /**
  * A rule with a `:has()` before a subject that names nothing makes Chromium
- * restyle the whole document on every insertion or title, and a reader's open
- * draws a book of tens of thousands of elements (`docs/notes.md`, "Reader
+ * restyle the whole document on every insertion or title write, and a reader's
+ * open draws a book of tens of thousands of elements (`docs/notes.md`, "Reader
  * streaming, part 1"). `styles/hasRestyle.css.test.ts` refuses that shape by
  * reading the stylesheets, and is the half CI runs; this asks Chromium itself,
  * so a costly shape that guard does not know is caught too. Only Chromium runs
@@ -61,7 +61,7 @@ async function restyled(change: () => void): Promise<number> {
   return Math.max(...counts)
 }
 
-it('restyles a handful of elements, not the document, when a 60,000-element open takes an insertion or a title', async () => {
+it('restyles a handful of elements, not the document, on an insertion or title write under a 60,000-element reader', async () => {
   // A book's text as the reader draws it: blocks of sentences in
   // `.book-text`, under the route that marks a reader open.
   const route = document.createElement('div')

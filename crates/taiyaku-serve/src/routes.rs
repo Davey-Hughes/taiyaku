@@ -402,6 +402,14 @@ pub(crate) const PAGE_CACHE_CONTROL: &str = "private, no-cache";
 /// account whose grants show it.
 pub(crate) const COVER_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 
+pub(crate) fn image_cache_control(names_bytes: bool) -> &'static str {
+    if names_bytes {
+        COVER_CACHE_CONTROL
+    } else {
+        PAGE_CACHE_CONTROL
+    }
+}
+
 /// A document a write route rewrites, kept by the client and asked about on
 /// every use: the sidecar, which `PATCH /alignments` rewrites.
 ///
@@ -1073,11 +1081,9 @@ async fn serve_page(
     // address is never kept over the new bytes. The `304` carries the same
     // policy as the `200`: RFC 9111 §4.3.4 has the client store a `304`'s
     // headers as its answer's.
-    let freshness = if version.is_some_and(|v| v == crate::cover::cover_version(&sha256, offset)) {
-        COVER_CACHE_CONTROL
-    } else {
-        PAGE_CACHE_CONTROL
-    };
+    let freshness = image_cache_control(
+        version.is_some_and(|v| v == crate::cover::cover_version(&sha256, offset)),
+    );
     if if_none_match_hits(headers, &tag) {
         return not_modified(&tag, Some(freshness));
     }
@@ -1289,11 +1295,7 @@ async fn get_thumb(
     let named = asked == Some(edge)
         && first_query_value(&query, "v")
             .is_some_and(|v| v == crate::cover::tile_version(&sha, offset));
-    let freshness = if named {
-        COVER_CACHE_CONTROL
-    } else {
-        PAGE_CACHE_CONTROL
-    };
+    let freshness = image_cache_control(named);
     if if_none_match_hits(&headers, &tag) {
         return not_modified(&tag, Some(freshness));
     }
@@ -3800,9 +3802,11 @@ fn compressible(
 pub(crate) const COMPRESSION_QUALITY: i32 = 4;
 
 /// The layer that compresses the router's answers, in the coding a request
-/// prefers among brotli and gzip, those [`compressible`] lets through. It
-/// leaves an answer that carries a `Content-Encoding` as it is, so a route
-/// may send one it compressed itself (`book::negotiated`).
+/// prefers among brotli and gzip for answers [`compressible`] lets through.
+/// If identity is refused (`identity;q=0`) and no enabled coding is
+/// acceptable, it sets `406` after the inner route answers, before checking
+/// the predicate or `Content-Encoding`. Otherwise it leaves a pre-encoded
+/// body alone, so a route may send one it compressed itself (`book::negotiated`).
 pub(crate) fn compression()
 -> tower_http::compression::CompressionLayer<impl tower_http::compression::predicate::Predicate> {
     use tower_http::compression::{

@@ -491,7 +491,11 @@ pub(crate) async fn guard(
     };
 
     let (principal, by, slid_cookie) = match resolved {
-        Ok(Resolved::Yes(principal, by, slid_cookie)) => (principal, by, slid_cookie),
+        Ok(Resolved::Yes {
+            principal,
+            by,
+            slid_cookie,
+        }) => (principal, by, slid_cookie),
         Ok(Resolved::TooMany) => return too_many(),
         Ok(Resolved::CrossSite) => return cross_site(),
         // A `JoinError` lands in `_`, which is a panic in resolution: refusing
@@ -527,7 +531,11 @@ pub(crate) async fn guard(
 enum Resolved {
     /// Authenticated, and by which credential — because a cookie's own lifetime
     /// has to be extended in the response and a header's must not be.
-    Yes(Principal, By, bool),
+    Yes {
+        principal: Principal,
+        by: By,
+        slid_cookie: bool,
+    },
     No,
     TooMany,
     /// A cookie that resolves to a real session, on a state-changing request
@@ -672,7 +680,11 @@ fn resolve(state: &ServeState, offered: &Offered) -> Resolved {
             offered.host.as_deref(),
         ) {
             crate::session::FromCookie::Resolved { principal, slid } => {
-                return Resolved::Yes(principal, By::Cookie, slid);
+                return Resolved::Yes {
+                    principal,
+                    by: By::Cookie,
+                    slid_cookie: slid,
+                };
             }
             // A real session refused for its origin is not a signed-out reader,
             // and must not be answered as one — but a header credential beside
@@ -731,7 +743,11 @@ fn from_basic(state: &ServeState, header: &str, client: std::net::IpAddr) -> Res
         let Ok(access) = account::access_for(&conn, found.id) else {
             return Resolved::No;
         };
-        return Resolved::Yes(Principal::from_account(&found, access), By::Key, false);
+        return Resolved::Yes {
+            principal: Principal::from_account(&found, access),
+            by: By::Key,
+            slid_cookie: false,
+        };
     }
 
     // **§7 applies here and not only to the login route**, which is what the
@@ -846,7 +862,11 @@ fn verify_basic(
     let Ok(access) = account::access_for(&conn, found.id) else {
         return Resolved::No;
     };
-    Resolved::Yes(Principal::from_account(&found, access), By::Password, false)
+    Resolved::Yes {
+        principal: Principal::from_account(&found, access),
+        by: By::Password,
+        slid_cookie: false,
+    }
 }
 
 /// [`from_basic`] and then [`verify_basic`] under a permit, as the guard runs

@@ -868,8 +868,8 @@ button.reader-secret:hover {
  * where `justify-content: center` would put that out of reach to the left.
  * No scrollbar, as the strip has none (O138): one would take the height the
  * buttons need. Focus is ringed inside each button, as the row clips
- * anything drawn outside it. The book's row carries `data-buttons` for these
- * rules to read, for the reason `data-help` is carried (above). */
+ * anything drawn outside it. The book's row carries `data-buttons` so these
+ * rules leave readouts without the button row alone. */
 .reader-readout[data-buttons] {
   justify-content: flex-start;
   overflow-x: auto;

@@ -27,7 +27,13 @@ import {
 import { type Destination, useBack, useBackTracker } from './back'
 import { readsSeriesUnder } from './browseModule'
 import { useGate } from './gate'
-import { READER_PATHS, ReaderDrawn, readerAt, useKeptPages } from './keptPage'
+import {
+  BOOK_READER_PATH,
+  COMIC_READER_PATH,
+  ReaderDrawn,
+  readerAt,
+  useKeptPages,
+} from './keptPage'
 import { Library } from './Library'
 import { Reveals } from './pageSlot'
 import type { WorkDetail } from './library'
@@ -254,8 +260,8 @@ const PAGE_ROUTES = (
 /** The readers' routes, drawn beside the page slot rather than in it. */
 const READER_ROUTES = (
   <Routes>
-    <Route path={READER_PATHS[0]} element={<Reader />} />
-    <Route path={READER_PATHS[1]} element={<BookRoute />} />
+    <Route path={COMIC_READER_PATH} element={<Reader />} />
+    <Route path={BOOK_READER_PATH} element={<BookRoute />} />
   </Routes>
 )
 
