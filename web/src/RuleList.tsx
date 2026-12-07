@@ -30,7 +30,7 @@
  * under the request has no correspondence to it at all. `RuleForm` is
  * deliberately **not** frozen; that half is in `RuleEditor.tsx`'s own comment.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import type { Proposal } from './curation'
 import { HeldButton } from './HeldButton'
 import { useDrawnWait } from './hooks'
@@ -83,6 +83,7 @@ export function RuleList({
 }) {
   /** The write, once it has lasted: the buttons' held look. */
   const frozenDrawn = useDrawnWait(frozen)
+  const idBase = useId()
   /** Which index is awaiting a confirmed delete, and the proposal it would reopen. */
   const [confirming, setConfirming] = useState<
     { index: number; proposal: number } | undefined
@@ -201,6 +202,9 @@ export function RuleList({
               // focus, this button, rather than on the `<li>` around it.
               aria-current={selected === index ? 'true' : undefined}
               aria-label={`${ruleName(rule)} — ${ruleMechanism(rule)}`}
+              aria-describedby={
+                rule.kept_seed ? `${idBase}-kept-${index}` : undefined
+              }
               onClick={() => {
                 if (!frozen) onSelect(index)
               }}
@@ -209,6 +213,19 @@ export function RuleList({
                 <NameWithBreaks name={ruleName(rule)} />
               </span>
               <span className="mechanism">{ruleMechanism(rule)}</span>
+              {/* Under the name and inside the button, so it is part of the
+                  line a press selects; the button's `aria-label` replaces its
+                  text as its name, so `aria-describedby` is what reads it. It
+                  says nothing of which of this rule and the directory rule
+                  decides where both give a book a series: the later one does,
+                  and a drag changes which. A book only one of them gives a
+                  series to keeps that series in either order. */}
+              {rule.kept_seed && (
+                <span className="kept-seed" id={`${idBase}-kept-${index}`}>
+                  Your own version of the seeded rule that took the series from
+                  the first directory under the root, so it is kept.
+                </span>
+              )}
             </HeldButton>
             {!rule.enabled && <span className="off">off</span>}
             {rule.id !== 0 && wroteRule.has(rule.id) && (

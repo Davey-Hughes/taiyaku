@@ -4,7 +4,8 @@
 //! §4 of the scanner spec. `scan.rs` writes facts and decides nothing about
 //! them; this module is the layer above it that decides. Nothing here opens a
 //! file — an [`Engine`] is built from rows already read, and [`Engine::resolve`]
-//! takes a [`Root`] and a `rel_path` rather than a path on disk, which is what
+//! takes a [`Root`], its [`Shape`] and a `rel_path` rather than a path on disk,
+//! all read from the store, which is what
 //! makes editing a rule able to re-derive the whole library without touching
 //! the filesystem: the facts `scan.rs` already wrote are all a re-derive ever
 //! needs.
@@ -33,7 +34,16 @@
 //! capture of `Death Note`, say. A literal `set_series` is a decision and is
 //! never reconciled; only a series a capture produced is.
 //!
-//! # Four kinds
+//! **A second exception: seeded rule 4 on a lone book**
+//! (`docs/superpowers/specs/2026-12-02-books-with-no-series-design.md`, "The
+//! rule"). Its pattern reads a series from a name that repeats it before a
+//! volume, and on a book standing alone it would read `Ludwig` out of `Ludwig
+//! von Mises - Human Action.epub`. So where a row as seeded decided the series
+//! of a lone book (one the [`Shape`] puts in no series directory) and no rule
+//! read a volume, the entry resolves again without that row. A rule 4 the user
+//! edited is theirs and always applies.
+//!
+//! # Five kinds
 //!
 //! - [`RuleKind::Prefix`] — the one-click case, "this whole directory is
 //!   raw": `pattern` is tested as a literal prefix of whichever string
@@ -52,6 +62,11 @@
 //!   directory that is a volume by construction and wrong for a rule applied to
 //!   every filename in a library, where a bare `c001` would otherwise read as
 //!   volume 1.
+//! - [`RuleKind::BuiltinSeries`] — the series is the name of the series
+//!   directory holding the entry, which the root's [`Shape`] knows, and nothing
+//!   for a lone book. It reads no `match_on` string; it counts as a capture and
+//!   as a directory-reading rule for O89, so a qualifier its directory carries
+//!   survives a filename capture.
 //!
 //! # A malformed pattern disables its own rule and nothing else
 //!
@@ -89,6 +104,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::scan::Root;
+use shape::Shape;
 
 /// One field an [`Engine`] can decide, and the key [`Resolved::provenance`]
 /// tracks per field.
@@ -129,7 +145,7 @@ pub fn is_root_fallback(id: i64) -> bool {
     id == ROOT_FALLBACK
 }
 
-/// The four shapes a `rule` row's `kind` column takes.
+/// The five shapes a `rule` row's `kind` column takes.
 ///
 /// `Field` is a different enum — this one is the *kind of rule*, not a
 /// property it can set — and the two are kept apart on purpose: a rule whose
@@ -141,6 +157,7 @@ pub enum RuleKind {
     Regex,
     BuiltinVolume,
     BuiltinChapter,
+    BuiltinSeries,
 }
 
 impl FromStr for RuleKind {
@@ -148,7 +165,7 @@ impl FromStr for RuleKind {
 
     /// # Errors
     ///
-    /// Returns an error naming `s` if it is none of the four values the
+    /// Returns an error naming `s` if it is none of the five values the
     /// `rule.kind` column holds.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
@@ -156,6 +173,7 @@ impl FromStr for RuleKind {
             "regex" => Ok(Self::Regex),
             "builtin-volume" => Ok(Self::BuiltinVolume),
             "builtin-chapter" => Ok(Self::BuiltinChapter),
+            "builtin-series" => Ok(Self::BuiltinSeries),
             other => Err(format!("unknown rule kind {other:?}")),
         }
     }
@@ -171,6 +189,7 @@ impl std::fmt::Display for RuleKind {
             Self::Regex => "regex",
             Self::BuiltinVolume => "builtin-volume",
             Self::BuiltinChapter => "builtin-chapter",
+            Self::BuiltinSeries => "builtin-series",
         })
     }
 }
@@ -364,6 +383,9 @@ impl Resolved {
 struct Compiled {
     rule: Rule,
     regex: Option<Regex>,
+    /// Whether the row is seeded rule 4 as seeded, read once here rather
+    /// than per entry.
+    seeded_rule_four: bool,
 }
 
 /// The compiled rule set: every rule handed to [`Engine::compile`], in
@@ -391,7 +413,7 @@ impl Engine {
     ///
     /// **A bad pattern disables its own rule and nothing else.** Only a
     /// [`RuleKind::Regex`] rule can fail here — [`RuleKind::Prefix`] has no
-    /// pattern to compile, and the two builtin kinds ignore `pattern`
+    /// pattern to compile, and the builtin kinds ignore `pattern`
     /// entirely — and a failure removes that one rule from matching while
     /// leaving every other rule, and the order between them, untouched: a
     /// rule that comes after a bad pattern still applies.
@@ -426,6 +448,7 @@ impl Engine {
             compiled.push(Compiled {
                 rule: rule.clone(),
                 regex,
+                seeded_rule_four: is_seeded_rule_four(rule),
             });
         }
         (Self { rules: compiled }, complaints)
@@ -452,18 +475,46 @@ impl Engine {
         Ok((engine, complaints))
     }
 
-    /// Resolve `rel_path`, under `root`, against every rule in this engine —
-    /// each that matches applies, in order, setting only the fields it
-    /// provides — and fall back to `root`'s own defaults for whatever no
-    /// rule decided.
+    /// Resolve `rel_path`, under `root` and its `shape`, against every rule in
+    /// this engine — each that matches applies, in order, setting only the
+    /// fields it provides — and fall back to `root`'s own defaults for
+    /// whatever no rule decided.
     ///
-    /// **One exception, added by O89.** Before falling back to `root`, a
-    /// series a `path`/`parent` rule set is restored over a later rule's
-    /// *capture* that replaced it, if the directory's value [`qualifies`]
-    /// the capture it lost to. A literal `set_series` is never reconciled —
-    /// only a capture is, since that is the shape a fold like O95's is.
+    /// **Two exceptions, both in the module doc:** O89's restored qualifier,
+    /// and seeded rule 4 on a lone book, which needs a volume.
     #[must_use]
-    pub fn resolve(&self, root: &Root, rel_path: &str) -> Resolved {
+    pub fn resolve(&self, root: &Root, shape: &Shape, rel_path: &str) -> Resolved {
+        let mut skipped = Vec::new();
+        loop {
+            let resolved = self.resolve_without(root, shape, rel_path, &skipped);
+            // Against the final volume, so a volume any rule read keeps the
+            // series rule 4 gave: `Alone - v01.cbz` is a one-volume series.
+            let lone_and_unnumbered =
+                resolved.volume.is_none() && shape.series_of(rel_path).is_none();
+            match resolved.provenance.get(&Field::Series) {
+                Some(&decided_by)
+                    if lone_and_unnumbered
+                        && self.rules.iter().any(|compiled| {
+                            compiled.seeded_rule_four && compiled.rule.id == decided_by
+                        }) =>
+                {
+                    // A skipped row never decides again, so this ends.
+                    skipped.push(decided_by);
+                }
+                _ => return resolved,
+            }
+        }
+    }
+
+    /// [`Engine::resolve`]'s one pass, every rule whose id `skipped` holds
+    /// left out.
+    fn resolve_without(
+        &self,
+        root: &Root,
+        shape: &Shape,
+        rel_path: &str,
+        skipped: &[i64],
+    ) -> Resolved {
         let mut resolved = Resolved::empty();
         // O89: the last series a directory-reading rule set, with that rule's
         // id and whether it captured the series, and whether the rule now
@@ -474,7 +525,7 @@ impl Engine {
         let mut series_was_captured = false;
         for compiled in &self.rules {
             let rule = &compiled.rule;
-            if !rule.enabled {
+            if !rule.enabled || skipped.contains(&rule.id) {
                 continue;
             }
             if rule.root_id.is_some_and(|scoped_to| scoped_to != root.id) {
@@ -521,6 +572,13 @@ impl Engine {
                     }
                     None => (false, None),
                 },
+                RuleKind::BuiltinSeries => match shape.series_of(rel_path) {
+                    Some(series) => {
+                        resolved.set(Field::Series, rule.id, series.to_owned());
+                        (true, None)
+                    }
+                    None => (false, None),
+                },
             };
             // The literal `set_*` columns first, so a `Regex` rule's own
             // named capture (applied next) still gets the final word on any
@@ -531,13 +589,16 @@ impl Engine {
             // O89: whether a capture, rather than one of this rule's literal
             // columns, is what decides the series. The capture applies after
             // the literals, so a capture carrying a series has the last word.
-            let series_from_capture = captures.as_ref().and_then(captured_series).is_some();
+            // The directory rule's series is read from the store as a capture
+            // is, never typed in as a decision.
+            let series_from_capture = rule.kind == RuleKind::BuiltinSeries
+                || captures.as_ref().and_then(captured_series).is_some();
             if let Some(caps) = captures {
                 apply_captures(rule, &caps, &mut resolved);
             }
             if resolved.provenance.get(&Field::Series) == Some(&rule.id) {
                 series_was_captured = series_from_capture;
-                if matches!(rule.match_on, MatchOn::Path | MatchOn::Parent) {
+                if reads_the_directory(rule) {
                     from_directory = resolved
                         .series
                         .clone()
@@ -547,9 +608,9 @@ impl Engine {
         }
         // O89: restore a qualifier a capture discarded.
         //
-        // Seeded rule 1 reads `[Oshi no Ko] - Fan Translated` from the
-        // directory; seeded rule 4, the next rule to set a series, captures
-        // `[Oshi no Ko]` from the filename. Only a *captured* series is reconciled — a literal
+        // The directory rule (or seeded rule 1) reads `[Oshi no Ko] - Fan
+        // Translated` from the directory; seeded rule 4, the next rule to set
+        // a series, captures `[Oshi no Ko]` from the filename. Only a *captured* series is reconciled — a literal
         // `set_series` is a decision and keeps its value — and only when the
         // directory's value qualifies it, so `Downloads/One Piece - v01.cbz`,
         // the case rule 4 exists for, is untouched. Provenance names the rule
@@ -570,10 +631,83 @@ impl Engine {
     }
 }
 
+/// Whether `rule` reads its series from the entry's directory, for O89's
+/// reconcile: a `path` or `parent` rule, and the directory rule whatever its
+/// `match_on`, since it takes the series from the [`Shape`] and not from the
+/// string `match_on` names.
+fn reads_the_directory(rule: &Rule) -> bool {
+    rule.kind == RuleKind::BuiltinSeries || matches!(rule.match_on, MatchOn::Path | MatchOn::Parent)
+}
+
+/// Seeded rule 4's pattern, as `schema/003_scanner.sql` writes it.
+const SEEDED_RULE_FOUR_PATTERN: &str = "^(?<series>.+?)[ _-]+v";
+
+/// Whether `rule` does what seeded rule 4 does as seeded: every column that
+/// changes what it decides equals the seed's. Its id, `ordinal` and `note`
+/// change nothing it decides, so a rule 4 moved or renamed is still the seed,
+/// while one with any other column changed is the user's own.
+fn is_seeded_rule_four(rule: &Rule) -> bool {
+    rule.kind == RuleKind::Regex
+        && rule.pattern == SEEDED_RULE_FOUR_PATTERN
+        && rule.match_on == MatchOn::Name
+        && rule.root_id.is_none()
+        && rule.set_edition_key.is_none()
+        && rule.set_kind.is_none()
+        && rule.set_language.is_none()
+        && rule.set_series.is_none()
+}
+
+/// Seeded rule 1 as a person edited or turned it off, which the migration to
+/// the directory rule kept (`rule.kept_seed`): it is the person's own rule, so
+/// the scan report and the rule list name it. Where both it and the directory
+/// rule give a book a series, the later of the two decides, and a drag can
+/// change which that is. A book only one of them gives a series to keeps that
+/// series in either order, and the directory rule gives none to a book alone
+/// in its own directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptSeedRule {
+    pub id: i64,
+    /// 1-based, in the `(ordinal, id)` order [`read`] lists the rules in.
+    pub position: usize,
+    /// Its note, else its pattern.
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// The rule [`KeptSeedRule`] describes, or `None` where the migration found
+/// rule 1 as seeded or gone.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses the query.
+pub fn kept_seed_rule(conn: &Connection) -> Result<Option<KeptSeedRule>, String> {
+    conn.query_row(
+        "SELECT id, position, name, enabled FROM (
+           SELECT id, kept_seed, enabled,
+                  row_number() OVER (ORDER BY ordinal, id) AS position,
+                  coalesce(nullif(note, ''), pattern) AS name
+             FROM rule)
+          WHERE kept_seed = 1",
+        [],
+        |r| {
+            let position: i64 = r.get(1)?;
+            Ok(KeptSeedRule {
+                id: r.get(0)?,
+                // `row_number` counts from 1, so it always fits.
+                position: usize::try_from(position).unwrap_or(usize::MAX),
+                name: r.get(2)?,
+                enabled: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("reading the kept seed rule: {e}"))
+}
+
 /// Whether [`Engine::resolve`] ever applies a rule's four literal `set_*`
 /// columns for a rule of this `kind` — true for [`RuleKind::Prefix`] and
-/// [`RuleKind::Regex`], false for [`RuleKind::BuiltinVolume`] and
-/// [`RuleKind::BuiltinChapter`], which never look at `set_series`,
+/// [`RuleKind::Regex`], false for the builtin kinds, which never look at
+/// `set_series`,
 /// `set_edition_key`, `set_kind` or `set_language` no matter what a row
 /// happens to carry in those columns — the schema has no `CHECK` forbidding
 /// a builtin rule from carrying one, and `import_json` does not reject one
@@ -814,7 +948,7 @@ fn apply_captures(rule: &Rule, caps: &regex::Captures<'_>, resolved: &mut Resolv
 /// **Must report only what `resolve` would actually apply for this rule's
 /// `kind`, or the near-miss check built on it is wrong by construction.**
 /// [`Engine::resolve`] only ever applies a rule's literal `set_*` columns for
-/// [`RuleKind::Prefix`] and [`RuleKind::Regex`] — never for either builtin
+/// [`RuleKind::Prefix`] and [`RuleKind::Regex`] — never for a builtin
 /// kind — so this function gates those four checks on
 /// [`kind_applies_set_columns`], the exact same predicate `resolve` gates its
 /// own [`apply_set_columns`] call on. See that function's doc comment for
@@ -860,6 +994,9 @@ pub(crate) fn fields_settable_by(rule: &Rule) -> std::collections::BTreeSet<Fiel
         }
         RuleKind::BuiltinChapter => {
             fields.insert(Field::Chapter);
+        }
+        RuleKind::BuiltinSeries => {
+            fields.insert(Field::Series);
         }
         RuleKind::Prefix => {}
     }
@@ -1597,6 +1734,8 @@ pub fn import_json(conn: &Connection, json: &str) -> Result<Vec<i64>, String> {
         .map_err(|e| format!("committing the rule import: {e}"))?;
     Ok(reopened)
 }
+
+pub mod shape;
 
 #[cfg(test)]
 mod tests;

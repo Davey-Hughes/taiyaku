@@ -1100,6 +1100,13 @@
   font-size: var(--text-meta);
 }
 
+/* A kept rule 1's line under its name and mechanism (`RuleList`), quiet as
+ * the mechanism is. */
+.rule-row .kept-seed {
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
 .rule-row .off,
 .rule-row .from-proposal {
   align-self: center;
@@ -2178,6 +2185,15 @@
   grid-auto-flow: row dense;
   gap: 0.25rem 2rem;
   margin: 0;
+}
+
+/* A kept rule 1's sentence over the derive's counts (`KeptSeedLine`), quiet
+   as a row's label is. `.derived`, for the reason the `[data-zero]` rule
+   below gives: a removal's report draws it outside any scan report. */
+.derived .kept-seed {
+  max-width: 60ch;
+  margin: 0 0 var(--space-3);
+  color: var(--muted);
 }
 
 /* Each row: its label, then its number at the right of its column in

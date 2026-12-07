@@ -71,6 +71,7 @@ const rule: rulesApi.Rule = {
   set_kind: null,
   set_language: null,
   note: null,
+  kept_seed: false,
 }
 
 const impact: rulesApi.Impact = {

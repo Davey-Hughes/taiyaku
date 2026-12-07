@@ -358,6 +358,7 @@ describe('a control held by aria-disabled', () => {
       set_kind: null,
       set_language: null,
       note: null,
+      kept_seed: false,
     }
     vi.mocked(rulesApi.listRules).mockResolvedValue({
       rules: [rule, { ...rule, id: 2, ordinal: 2, pattern: 'Colour/.*' }],

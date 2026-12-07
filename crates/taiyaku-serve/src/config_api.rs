@@ -207,7 +207,7 @@ fn check_proposed_roots(
 
 /// The one complaint [`rules::Engine::compile`] would raise for a single rule
 /// with this `kind`/`pattern`, or `None` when `kind` never compiles a pattern
-/// at all ([`rules::RuleKind::Prefix`] and the two builtins) or the pattern
+/// at all ([`rules::RuleKind::Prefix`] and the builtins) or the pattern
 /// compiles clean.
 ///
 /// Built over [`rules::Engine::compile`] itself rather than calling
@@ -279,9 +279,11 @@ fn patched_pattern_complaint(
 
 // --- rule <-> JSON -----------------------------------------------------
 
-/// One `rule` row, as [`list_rules`] and [`import_rules`] send it and
-/// [`preview_rules`] reads it back.
-fn rule_json(rule: &rules::Rule) -> serde_json::Value {
+/// One `rule` row, as [`list_rules`], [`save_rules`] and [`import_rules`]
+/// send it and [`preview_rules`] reads it back. `kept` is the id
+/// [`rules::kept_seed_rule`] names: `"kept_seed"` is true on that rule alone,
+/// so the list can say which rule is the person's own version of seeded rule 1.
+fn rule_json(rule: &rules::Rule, kept: Option<i64>) -> serde_json::Value {
     serde_json::json!({
         "id": rule.id,
         "ordinal": rule.ordinal,
@@ -295,7 +297,18 @@ fn rule_json(rule: &rules::Rule) -> serde_json::Value {
         "set_kind": rule.set_kind,
         "set_language": rule.set_language,
         "note": rule.note,
+        "kept_seed": kept == Some(rule.id),
     })
+}
+
+/// Every rule of `rules` by [`rule_json`], the kept rule 1 read from `conn`
+/// once for the whole list.
+fn rules_json(
+    conn: &rusqlite::Connection,
+    rules: &[rules::Rule],
+) -> Result<Vec<serde_json::Value>, String> {
+    let kept = rules::kept_seed_rule(conn)?.map(|kept| kept.id);
+    Ok(rules.iter().map(|rule| rule_json(rule, kept)).collect())
 }
 
 /// A required string field, or the caller's own mistake named against
@@ -711,7 +724,7 @@ pub(crate) async fn list_rules(
         let (_engine, compile_complaints) = rules::Engine::compile(&rules);
         complaints.extend(compile_complaints);
         Ok::<_, NoAnswer>(serde_json::json!({
-            "rules": rules.iter().map(rule_json).collect::<Vec<_>>(),
+            "rules": rules_json(&conn, &rules).map_err(NoAnswer::Failed)?,
             "complaints": complaints,
         }))
     })
@@ -1065,7 +1078,7 @@ pub(crate) async fn save_rules(
             let applied = preview::apply(&working, &proposed).map_err(NoAnswer::Unusable)?;
             Ok::<_, NoAnswer>(serde_json::json!({
                 "impact": impact_json(&applied.impact),
-                "rules": applied.rules.iter().map(rule_json).collect::<Vec<_>>(),
+                "rules": rules_json(&working, &applied.rules).map_err(NoAnswer::Failed)?,
                 "reopened_proposals": applied.reopened_proposals,
                 "complaints": applied.complaints,
                 "derive": derive_report_json(&applied.derive_report),
@@ -1147,7 +1160,7 @@ pub(crate) async fn import_rules(
         let (_engine, compile_complaints) = rules::Engine::compile(&rules);
         complaints.extend(compile_complaints);
         Ok::<_, NoAnswer>(serde_json::json!({
-            "rules": rules.iter().map(rule_json).collect::<Vec<_>>(),
+            "rules": rules_json(&conn, &rules).map_err(NoAnswer::Failed)?,
             "complaints": complaints,
             "reopened_proposals": reopened,
         }))
@@ -1564,6 +1577,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         unretired_editions,
         dropped_page_flags,
         dropped_alignments,
+        kept_seed_rule,
     } = report;
     let mut json = serde_json::json!({
         "series": series,
@@ -1619,7 +1633,27 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
     if let (Some(all), serde_json::Value::Object(more)) = (json.as_object_mut(), copies) {
         all.extend(more);
     }
+    json["kept_seed_rule"] = kept_seed_rule
+        .as_ref()
+        .map_or(serde_json::Value::Null, kept_seed_rule_json);
     json
+}
+
+/// [`rules::KeptSeedRule`], field for field: [`derive_report_json`]'s
+/// `"kept_seed_rule"`, destructured with no `..` for that function's reason.
+fn kept_seed_rule_json(kept: &rules::KeptSeedRule) -> serde_json::Value {
+    let rules::KeptSeedRule {
+        id,
+        position,
+        name,
+        enabled,
+    } = kept;
+    serde_json::json!({
+        "id": id,
+        "position": position,
+        "name": name,
+        "enabled": enabled,
+    })
 }
 
 /// What one root's finished scan produced — [`crate::scan_jobs::run`]'s

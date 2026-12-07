@@ -235,7 +235,7 @@ fn library_refuses_an_unknown_subcommand() {
     assert!(err.contains("frobnicate"), "{err}");
     assert!(err.contains("import"), "{err}");
     assert!(err.contains("export"), "{err}");
-    assert!(err.contains("scan, libraries,"), "{err}");
+    assert!(err.contains("scan, derive, libraries,"), "{err}");
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn library_with_no_subcommand_is_a_refusal_not_a_panic() {
     let err = command(&[]).unwrap_err();
     assert!(err.contains("import"), "{err}");
     assert!(err.contains("export"), "{err}");
-    assert!(err.contains("scan, libraries,"), "{err}");
+    assert!(err.contains("scan, derive, libraries,"), "{err}");
 }
 
 // -- import: argument validation, no filesystem or database touched -------
@@ -2651,6 +2651,250 @@ fn scan_no_derive_stops_before_deriving_anything() {
     );
 }
 
+// -- derive: a store's last walks derived, with no walk -----------------------
+
+/// The tree `derive`'s tests scan: two volumes of one series, and a colour
+/// edition of its first volume in a directory of its own, which raises an
+/// `edition-of` proposal. Each page's bytes are its own path, since a store
+/// derives two identical pages as one work.
+fn derive_tree(tree: &Path) {
+    for rel in [
+        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01/000.jpg",
+        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v02/000.jpg",
+        "Go-Toubun no Hanayome - Full Color Edition/\
+         Go-Toubun no Hanayome - Full Color Edition - v01/000.jpg",
+    ] {
+        let page = tree.join(rel);
+        std::fs::create_dir_all(page.parent().expect("a page has a directory")).expect("mkdir");
+        std::fs::write(&page, rel.as_bytes()).expect("write page");
+    }
+}
+
+/// Each series `db` holds, by sort title, with its works, editions and
+/// members.
+fn counts_per_series(db: &Path) -> Vec<(String, i64, i64, i64)> {
+    let library = Library::open(db).expect("open");
+    let conn = library.conn();
+    conn.prepare(
+        "SELECT s.sort_title, count(DISTINCT w.id), count(DISTINCT e.id), count(DISTINCT m.id)
+           FROM series s
+           JOIN work w ON w.series_id = s.id
+           LEFT JOIN edition e ON e.work_id = w.id
+           LEFT JOIN member m ON m.edition_id = e.id
+          GROUP BY s.id
+          ORDER BY s.sort_title",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
+    })
+    .expect("counts per series")
+}
+
+/// The open proposals `db` holds.
+fn open_proposals(db: &Path) -> i64 {
+    let library = Library::open(db).expect("open");
+    let conn = library.conn();
+    conn.query_row(
+        "SELECT count(*) FROM proposal WHERE state = 'open'",
+        [],
+        |r| r.get(0),
+    )
+    .expect("counts the open proposals")
+}
+
+/// `derive` over a store `scan --no-derive` walked gives each series the
+/// works, editions and members a `scan` of the same tree into a second store
+/// gives it, and raises the proposals that scan raised.
+#[test]
+fn derive_derives_what_a_scan_left_underived() {
+    let dir = scratch("derive-underived");
+    let tree = dir.join("library");
+    derive_tree(&tree);
+    let walked = dir.join("walked.db");
+    let scanned = dir.join("scanned.db");
+    let scan = |db: &Path, derive: bool| {
+        let mut args: Vec<String> = vec!["scan".into(), "--add".into(), tree.display().to_string()];
+        if !derive {
+            args.push("--no-derive".into());
+        }
+        args.extend(["--db".into(), db.display().to_string()]);
+        command(&args)
+    };
+    scan(&walked, false).expect("walks without deriving");
+    scan(&scanned, true).expect("walks and derives");
+    assert_eq!(
+        counts_per_series(&walked),
+        Vec::new(),
+        "the walk alone derives no series"
+    );
+    let expected = counts_per_series(&scanned);
+    assert_eq!(
+        expected.len(),
+        2,
+        "the scan derives both series: {expected:?}"
+    );
+    let raised = open_proposals(&scanned);
+    assert_eq!(raised, 1, "the scan raises the colour edition's proposal");
+
+    command(&["derive".into(), "--db".into(), walked.display().to_string()]).expect("derives");
+
+    let derived = counts_per_series(&walked);
+    let titles = |rows: &[(String, i64, i64, i64)]| -> Vec<String> {
+        rows.iter().map(|row| row.0.clone()).collect()
+    };
+    assert_eq!(titles(&derived), titles(&expected), "the same series");
+    for (derived, scanned) in derived.iter().zip(&expected) {
+        assert_eq!(
+            derived, scanned,
+            "series `{}`: (title, works, editions, members)",
+            scanned.0
+        );
+    }
+    assert_eq!(
+        open_proposals(&walked),
+        raised,
+        "the derive raises the proposals the scan raised"
+    );
+}
+
+/// Every file and directory under `dir`, with its modified time, in path
+/// order.
+fn mtimes(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in std::fs::read_dir(&next).expect("lists a directory") {
+            let path = entry.expect("an entry").path();
+            let meta = std::fs::metadata(&path).expect("stats an entry");
+            if meta.is_dir() {
+                todo.push(path.clone());
+            }
+            found.push((path, meta.modified().expect("a modified time")));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A root that keeps documents, holding a work with a hand title that no
+/// document on disk records yet, is the case a `Documents::Reconcile` derive
+/// writes `<root>/.taiyaku/` for. `derive` writes nothing there and touches
+/// no file under the root, and it walks nothing: a volume added since the
+/// scan stays unrecorded.
+#[test]
+fn derive_reads_no_file_and_writes_none_under_a_root() {
+    let dir = scratch("derive-writes-nothing");
+    let tree = dir.join("library");
+    derive_tree(&tree);
+    let db = dir.join("library.db");
+    command(&[
+        "scan".into(),
+        "--add".into(),
+        tree.display().to_string(),
+        "--db".into(),
+        db.display().to_string(),
+    ])
+    .expect("scans and derives");
+    {
+        let library = Library::open(&db).expect("open");
+        let conn = library.conn();
+        let work: i64 = conn
+            .query_row("SELECT min(id) FROM work", [], |r| r.get(0))
+            .expect("a work");
+        let mut doc = taiyaku_library::librarydoc::of(&conn, work).expect("projects the work");
+        doc.title = Some("A Hand-Set Title".to_string());
+        taiyaku_library::librarydoc::apply(&conn, work, &doc).expect("applies the hand title");
+        taiyaku_library::hand::save(&conn, work).expect("marks the work as owing a document");
+    }
+    command(&[
+        "root".into(),
+        "documents".into(),
+        tree.display().to_string(),
+        "on".into(),
+        "--db".into(),
+        db.display().to_string(),
+    ])
+    .expect("turns documents on");
+    let added = "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v03";
+    std::fs::create_dir_all(tree.join(added)).expect("mkdir");
+    std::fs::write(tree.join(added).join("000.jpg"), added.as_bytes()).expect("write page");
+    let documents = tree.join(".taiyaku");
+    assert!(
+        !documents.exists(),
+        "no document is on disk before the derive"
+    );
+    let before = mtimes(&tree);
+
+    command(&["derive".into(), "--db".into(), db.display().to_string()]).expect("derives");
+
+    assert!(
+        !documents.exists(),
+        "derive writes no document under the root"
+    );
+    assert_eq!(
+        mtimes(&tree),
+        before,
+        "derive touches no file under the root"
+    );
+    let root = tree.canonicalize().expect("canonical");
+    assert!(
+        !recorded(&db, &root, added),
+        "derive walks nothing, so the volume added since the scan is unrecorded"
+    );
+    let library = Library::open(&db).expect("open");
+    let conn = library.conn();
+    let titled: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM work WHERE title = 'A Hand-Set Title'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("counts");
+    assert_eq!(titled, 1, "the derive keeps the hand title");
+}
+
+/// A bare word is refused, as `scan` refuses one, and the refusal gives the
+/// usage.
+#[test]
+fn derive_refuses_a_path_argument() {
+    let dir = scratch("derive-path-argument");
+    let db = dir.join("library.db");
+    let message = command(&[
+        "derive".into(),
+        "/srv/manga".into(),
+        "--db".into(),
+        db.display().to_string(),
+    ])
+    .expect_err("a bare path is a refusal");
+    assert!(
+        message.starts_with("library derive takes no arguments, and `/srv/manga` was given as one"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("usage: taiyaku library derive [--db PATH]"),
+        "{message}"
+    );
+}
+
+#[test]
+fn derive_refuses_an_unknown_flag() {
+    let dir = scratch("derive-bad-flag");
+    let db = dir.join("library.db");
+    let message = command(&[
+        "derive".into(),
+        "--root".into(),
+        "/srv/manga".into(),
+        "--db".into(),
+        db.display().to_string(),
+    ])
+    .expect_err("an unknown flag is a refusal");
+    assert_eq!(
+        message,
+        "library derive has no flag `--root`; its flags are --db"
+    );
+}
+
 /// `--root PATH` scopes a run to one already-known root, leaving every other
 /// root's own facts exactly as they were.
 #[test]
@@ -3785,4 +4029,50 @@ fn backup_refuses_a_keep_that_is_not_a_number() {
     assert!(why.contains("--keep"), "{why}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A kept rule 1 named on a test's report: id and position differ, so a line
+/// that printed the id where the position goes fails.
+fn kept_rule_one(enabled: bool) -> taiyaku_library::rules::KeptSeedRule {
+    taiyaku_library::rules::KeptSeedRule {
+        id: 1,
+        position: 3,
+        name: "series from my first directory".to_owned(),
+        enabled,
+    }
+}
+
+/// A kept rule 1 gets a line of its own under the counts: a standing fact
+/// about the rules, not a count of this derive, named by its position and
+/// name, saying it is kept and, when it is off, that it is off. It says
+/// nothing of where the directory rule sits, which a drag can change.
+#[test]
+fn derive_summary_names_a_kept_rule_1_on_a_line_of_its_own() {
+    let mut report = derive_report();
+    report.kept_seed_rule = Some(kept_rule_one(true));
+    let on = derive_summary(&report, 0);
+    report.kept_seed_rule = Some(kept_rule_one(false));
+    let off = derive_summary(&report, 0);
+
+    assert_eq!(
+        on,
+        "derived 0 series, 0 works, 0 editions, 0 members; 0 proposal(s) raised\n\
+         Rule 3, `series from my first directory`, is your own version of the seeded rule \
+         that took the series from the first directory under the root, so it is kept."
+    );
+    assert_eq!(
+        off,
+        "derived 0 series, 0 works, 0 editions, 0 members; 0 proposal(s) raised\n\
+         Rule 3, `series from my first directory`, is your own version of the seeded rule \
+         that took the series from the first directory under the root, so it is kept. It is \
+         off."
+    );
+}
+
+#[test]
+fn derive_summary_says_nothing_of_a_kept_rule_1_when_none_was_kept() {
+    assert_eq!(
+        derive_summary(&derive_report(), 0),
+        "derived 0 series, 0 works, 0 editions, 0 members; 0 proposal(s) raised"
+    );
 }

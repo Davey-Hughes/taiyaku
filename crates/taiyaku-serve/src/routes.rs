@@ -2692,9 +2692,9 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
     // typed list and is what catches that.
     routes.extend([
         ("/api/library/home", get(crate::library_api::home)),
-        // Returns `{ series, unfiled }` — spec C1 §5.4. A hand-imported work
-        // has no series, and a grid that listed only series would never show
-        // one.
+        // Returns `{ series, unfiled }` — spec C1 §5.4. A book standing alone,
+        // or a hand-imported work, has no series, and a grid that listed only
+        // series would never show one.
         ("/api/library/series", get(crate::library_api::series)),
         (
             "/api/library/series/{id}",

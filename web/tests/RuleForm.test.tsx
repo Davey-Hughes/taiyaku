@@ -19,6 +19,7 @@ const rule = (over: Partial<Rule> = {}): Rule => ({
   set_kind: null,
   set_language: null,
   note: null,
+  kept_seed: false,
   ...over,
 })
 
@@ -149,6 +150,7 @@ describe('RuleForm', () => {
       'regex',
       'builtin-volume',
       'builtin-chapter',
+      'builtin-series',
     ])
     const matches = [
       ...host.querySelectorAll<HTMLOptionElement>(

@@ -43,9 +43,9 @@ pub(super) struct Spare {
 /// series it left and joined, which the tally of "Directories follow" counts
 /// as it counts a file a join moved, so the spelling's other volumes follow.
 pub(super) struct Moved {
-    pub origin: (i64, String, String),
-    pub from_series: String,
-    pub to_series: String,
+    pub origin: (i64, String, Option<String>),
+    pub from_series: Option<String>,
+    pub to_series: Option<String>,
     /// The key of the edition it left, and every path of every file that
     /// edition brought, which [`super::retire`] reads the edition left on the
     /// mover's work against.
@@ -316,7 +316,9 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
     }
     let mut seats: HashMap<String, Seat> = HashMap::new();
     for (group_key, group) in groups.iter() {
-        if group.volume.is_none() {
+        // A group in no series keys by its path and not its volume, so it has
+        // no volume to meet another's at: it takes no part.
+        if group.volume.is_none() || group.series.is_none() {
             continue;
         }
         for (key, candidates) in &group.editions {
@@ -358,7 +360,7 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
         if a.key != b.key
             || a.group == b.group
             || (a.group.1, a.group.2) != (b.group.1, b.group.2)
-            || folded(&a.group.0) != folded(&b.group.0)
+            || a.group.0.as_deref().map(folded) != b.group.0.as_deref().map(folded)
             || a.libraries.is_disjoint(&b.libraries)
         {
             continue;
@@ -506,9 +508,9 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
                 }
                 file.joined_by = Some(own.map_or(edge.pair, |own| own.pair));
                 if files.contains(&file.sha256) {
-                    let (root, at, own) = joins::origin(file, &mover.0.0);
+                    let (root, at, own) = joins::origin(file, mover.0.0.as_deref());
                     linked.moved.push(Moved {
-                        origin: (root, at.to_owned(), own.to_owned()),
+                        origin: (root, at.to_owned(), own.map(str::to_owned)),
                         from_series: mover.0.0.clone(),
                         to_series: host.0.0.clone(),
                         key: mover.1.clone(),

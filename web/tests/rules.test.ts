@@ -35,6 +35,7 @@ const rule = (over: Partial<Rule> = {}): Rule => ({
   set_kind: null,
   set_language: null,
   note: null,
+  kept_seed: false,
   ...over,
 })
 
@@ -59,14 +60,15 @@ afterEach(() => {
 })
 
 describe('the wire vocabularies', () => {
-  it('spells the four rule kinds the store parses', () => {
-    // `rules.rs`'s own `FromStr` — a fifth value here is a 400 the editor
+  it('spells the five rule kinds the store parses', () => {
+    // `rules.rs`'s own `FromStr` — a sixth value here is a 400 the editor
     // would offer in a dropdown.
     expect([...RULE_KINDS]).toEqual([
       'prefix',
       'regex',
       'builtin-volume',
       'builtin-chapter',
+      'builtin-series',
     ])
   })
 
@@ -415,6 +417,9 @@ describe('ruleMechanism', () => {
     expect(
       ruleMechanism(aRule({ kind: 'builtin-chapter', match_on: 'name' })),
     ).toBe('builtin on name → chapter')
+    expect(
+      ruleMechanism(aRule({ kind: 'builtin-series', match_on: 'parent' })),
+    ).toBe('builtin on parent → series')
   })
 
   it('names the fields a rule sets outright, in field order', () => {

@@ -85,7 +85,7 @@ pub(super) type Rank = (u8, Age, (bool, i64), GroupKey);
 
 /// A series' age: its row's id, or after every row by its title where it has
 /// none yet, as this derive's own series rows are minted after [`apply`].
-type Age = (bool, i64, String);
+type Age = (bool, i64, Option<String>);
 
 /// A group's [`Rank`] after its kind: its series' age, then its work's.
 type Standing = (Age, (bool, i64));
@@ -638,9 +638,9 @@ pub(super) fn apply(
                 }
                 moved.insert(candidate.sha256.clone(), host.clone());
                 report.joined += 1;
-                let (root, at, own) = origin(candidate, &from.0);
+                let (root, at, own) = origin(candidate, from.0.as_deref());
                 *tallies
-                    .entry((root, at.to_owned(), own.to_owned()))
+                    .entry((root, at.to_owned(), own.map(str::to_owned)))
                     .or_default()
                     .entry(series.clone())
                     .or_default() += 1;
@@ -919,11 +919,14 @@ pub(super) fn move_left_behind(
 /// How many of the files that joined from each [`origin`] went to each
 /// series. The origin names the series a file's name gave it, so a directory
 /// holding two series leads only the one whose files joined.
-type Tallies = BTreeMap<(i64, String, String), BTreeMap<String, usize>>;
+type Tallies = BTreeMap<(i64, String, Option<String>), BTreeMap<Option<String>, usize>>;
 
 /// Where a file comes from, as [`Tallies`] keys it: its root, its parent
 /// directory under that root, and `series`, the one its name gave it.
-pub(super) fn origin<'a>(candidate: &'a Candidate, series: &'a str) -> (i64, &'a str, &'a str) {
+pub(super) fn origin<'a>(
+    candidate: &'a Candidate,
+    series: Option<&'a str>,
+) -> (i64, &'a str, Option<&'a str>) {
     (
         candidate.root_id,
         super::parent_of(&candidate.rel_path),
@@ -946,14 +949,14 @@ fn follow(
     (held, stands): (&BTreeSet<GroupKey>, &BTreeMap<GroupKey, String>),
     report: &mut DeriveReport,
 ) -> BTreeMap<GroupKey, GroupKey> {
-    let leads: BTreeMap<(i64, &str, &str), &String> = tallies
+    let leads: BTreeMap<(i64, &str, Option<&str>), &Option<String>> = tallies
         .iter()
         .filter_map(|((root, at, own), counts)| {
             let (series, most) = counts.iter().max_by_key(|(_, n)| **n)?;
             counts
                 .iter()
                 .all(|(other, n)| other == series || n < most)
-                .then_some(((*root, at.as_str(), own.as_str()), series))
+                .then_some(((*root, at.as_str(), own.as_deref()), series))
         })
         .collect();
     let mut followed = BTreeMap::new();
@@ -966,16 +969,16 @@ fn follow(
         let Some(volume) = group.volume else {
             continue;
         };
-        let mut leading = group
-            .editions
-            .values()
-            .flatten()
-            .map(|candidate| leads.get(&origin(candidate, &group.series)).copied());
+        let mut leading = group.editions.values().flatten().map(|candidate| {
+            leads
+                .get(&origin(candidate, group.series.as_deref()))
+                .copied()
+        });
         let Some(Some(series)) = leading.next() else {
             continue;
         };
         if !leading.all(|lead| lead == Some(series))
-            || (held.contains(&key) && stands.get(&key) != Some(series))
+            || (held.contains(&key) && stands.get(&key) != series.as_ref())
         {
             continue;
         }
@@ -1361,7 +1364,7 @@ pub(super) fn ages<'e>(
     conn: &Connection,
     groups: &BTreeMap<GroupKey, Group>,
     edges: impl Iterator<Item = &'e Edge>,
-) -> Result<BTreeMap<String, Age>, String> {
+) -> Result<BTreeMap<Option<String>, Age>, String> {
     let mut stmt = conn
         .prepare_cached("SELECT id FROM series WHERE sort_title = ?1 ORDER BY id LIMIT 1")
         .map_err(|e| format!("reading the series' ages: {e}"))?;
@@ -1373,10 +1376,13 @@ pub(super) fn ages<'e>(
         if ages.contains_key(&group.series) {
             continue;
         }
-        let id: Option<i64> = stmt
-            .query_row([&group.series], |r| r.get(0))
-            .optional()
-            .map_err(|e| format!("reading the age of series `{}`: {e}", group.series))?;
+        let id: Option<i64> = match &group.series {
+            Some(title) => stmt
+                .query_row([title], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("reading the age of series `{title}`: {e}"))?,
+            None => None,
+        };
         ages.insert(
             group.series.clone(),
             (id.is_none(), id.unwrap_or_default(), group.series.clone()),
@@ -1392,7 +1398,7 @@ pub(super) fn standings(
     conn: &Connection,
     groups: &BTreeMap<GroupKey, Group>,
     edges: &[Edge],
-    ages: &BTreeMap<String, Age>,
+    ages: &BTreeMap<Option<String>, Age>,
 ) -> Result<BTreeMap<GroupKey, Standing>, String> {
     let placed = super::Placed::of(groups)?;
     let mut standing = BTreeMap::new();
@@ -1404,7 +1410,7 @@ pub(super) fn standings(
         let age = ages[&group.series].clone();
         let work = match age {
             (false, series_id, _) => {
-                super::held_work(conn, series_id, group, &placed)?.map(|(id, _, _)| id)
+                super::held_work(conn, Some(series_id), group, &placed)?.map(|(id, _, _)| id)
             }
             (true, ..) => None,
         };
@@ -1535,9 +1541,9 @@ fn shape(group: &Group, numbered: &HashSet<String>) -> Option<(Option<u64>, u64)
 }
 
 /// Each digest the groups hold, seated where it sits if it takes part (spec
-/// §1): in a group with a volume, read whole, and the only file of its
-/// edition or one of its spares, as a pair naming any copy of a set links
-/// the whole set (copies spec §4). The third condition, a library with
+/// §1): in a group with a series and a volume, read whole, and the only file
+/// of its edition or one of its spares, as a pair naming any copy of a set
+/// links the whole set (copies spec §4). The third condition, a library with
 /// matching on that reaches its directory or a copy's, is the pair's to ask,
 /// since a pair needs one library reaching both files. Bytes held in two
 /// places take no part: a pair names a file by its digest, so it cannot say
@@ -1578,7 +1584,12 @@ fn seats<'g>(
                     .flatten()
                     .copied()
                     .collect();
-                let takes_part = group.volume.is_some()
+                // A group in no series stands alone, its volume numbering it
+                // within no series, so it neither hosts nor joins a series'
+                // volume; and as none of its files joins, no origin in no
+                // series leads a group to `follow`.
+                let takes_part = group.series.is_some()
+                    && group.volume.is_some()
                     && (spare || candidates.len() == 1)
                     && whole.contains(&file.sha256);
                 let seat = takes_part.then(|| Seat {

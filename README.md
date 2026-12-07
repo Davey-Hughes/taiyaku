@@ -262,8 +262,8 @@ taiyaku library export --all --dir ./export
 # what decides, as JSON — derivation's input, not its output: edit it and
 # import it back to change how paths become series, editions, volumes and
 # chapters, then scan again to apply it. Nothing here is hidden in code; the
-# four defaults are ordinary rows, written once per database by migration 3
-# and scoped to every root, not seeded per root by a scan
+# four defaults are ordinary rows, written once per database by the
+# migrations and scoped to every root, not seeded per root by a scan
 taiyaku library rules > rules.json
 taiyaku library rules --import rules.json
 
@@ -286,6 +286,19 @@ taiyaku library proposals --reopen 4
 taiyaku library proposals --accepted
 taiyaku library proposals --unaccept 3
 ```
+
+**A scan finds a series by its directory.** A directory holding several
+books, or even one whose name carries a volume or chapter number, is a series
+named after it, and a directory below a root's top named as a volume belongs
+to the series above it. A book with no number in its name, alone in its
+directory, stands alone in no series, beside the series on the library page,
+and so does one directly in a library's directory unless its name reads a
+series before a volume number marked with a lower-case `v`, as
+`One Piece v01.cbz` does.
+This is the first of the default rules. It replaces the rule that took the
+series from the first directory under the root, in that rule's place where you
+moved it; where you changed that rule's pattern or settings, or turned it off,
+yours is kept, and the scan report and the rule list say so.
 
 **The rules and the roots are also reachable over HTTP now**, admin-only, under
 `/api/library/rules` and `/api/library/roots`. Three of those routes do

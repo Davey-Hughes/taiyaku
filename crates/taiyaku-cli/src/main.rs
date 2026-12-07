@@ -228,6 +228,10 @@ fn print_usage() {
          there where another library holds it; alone, as a library of its own)"
     );
     println!(
+        "       taiyaku library derive [--db PATH]  (derives the store from its last walks; \
+         walks no directory and writes nothing under one)"
+    );
+    println!(
         "       taiyaku library user grant-library|revoke-library <user> <library> [--db PATH]"
     );
     println!("       taiyaku library user every-library <user> [--db PATH]");

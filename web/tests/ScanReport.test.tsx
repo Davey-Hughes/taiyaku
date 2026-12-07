@@ -74,6 +74,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   unretired_editions: 0,
   dropped_page_flags: 0,
   dropped_alignments: 0,
+  kept_seed_rule: null,
   ...over,
 })
 
@@ -103,8 +104,10 @@ describe('ScanReport', () => {
 
   it('draws every field of both reports', () => {
     // Sixty-two: twelve from the walk, forty-five from the derive, and the
-    // five causes drawn under `unreadable`. The walk's thirteenth,
-    // `taken_over`, is drawn only when it is not zero, which it is not here.
+    // five causes drawn under `unreadable`. The derive's forty-sixth,
+    // `kept_seed_rule`, names a rule rather than counting, and is null here.
+    // The walk's thirteenth, `taken_over`, is drawn only when it is not zero,
+    // which it is not here.
     // Counted rather than spot-checked, because the failure this guards is a
     // field quietly dropped on the way out.
     const host = mount(<ScanReport outcome={finished()} />)
@@ -809,5 +812,48 @@ describe('ScanReport', () => {
     expect(
       host.querySelector('[data-field="bad_exclude_patterns"]')?.textContent,
     ).toContain('dangling')
+  })
+
+  // The whole line, so a change to any of its words fails. Position 2 and id
+  // 1 differ, so a line that drew the id where the position goes fails.
+  const KEPT_ON =
+    'Rule 2, “series from my first directory”, is your own version of the seeded rule that took the series from the first directory under the root, so it is kept.'
+  const kept = (enabled: boolean) =>
+    derived({
+      kept_seed_rule: {
+        id: 1,
+        position: 2,
+        name: 'series from my first directory',
+        enabled,
+      },
+    })
+
+  it('names a kept rule 1 by its position and name over the derive’s counts, saying it is kept', () => {
+    const host = mount(
+      <ScanReport outcome={finished({ derive: kept(true) })} />,
+    )
+    const lines = [...host.querySelectorAll('.kept-seed')]
+    expect(lines.map((line) => line.textContent)).toEqual([KEPT_ON])
+    // In the derive's section, between its heading and its counts.
+    expect(lines[0].parentElement?.classList.contains('derived')).toBe(true)
+    expect(lines[0].previousElementSibling?.className).toBe('report-heading')
+    expect(lines[0].nextElementSibling?.tagName).toBe('DL')
+    // A sentence and not a row: the rows the report draws are the same.
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(62)
+  })
+
+  it('says a kept rule 1 that is off is off', () => {
+    const host = mount(
+      <ScanReport outcome={finished({ derive: kept(false) })} />,
+    )
+    expect(
+      [...host.querySelectorAll('.kept-seed')].map((line) => line.textContent),
+    ).toEqual([`${KEPT_ON} It is off.`])
+  })
+
+  it('draws no kept-rule line where the migration kept no rule 1', () => {
+    const host = mount(<ScanReport outcome={finished()} />)
+    expect(host.querySelectorAll('.kept-seed')).toHaveLength(0)
+    expect(host.textContent).not.toContain('seeded rule')
   })
 })

@@ -864,6 +864,7 @@ describe('RootRow', () => {
           unretired_editions: 0,
           dropped_page_flags: 0,
           dropped_alignments: 0,
+          kept_seed_rule: null,
         },
       },
       last_scan_at: '2026-09-04 12:00:00',

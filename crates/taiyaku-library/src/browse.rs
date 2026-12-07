@@ -272,9 +272,10 @@ pub struct SeriesRef {
 
 /// A grid, or a search over one: series, and the works that belong to none.
 ///
-/// **Spec C1 §5.4.** `import` never writes `series_id`, so every hand-imported
-/// work has no series and no series-joined query can see it. Both the grid and
-/// search carry the same shape so one component renders either.
+/// **Spec C1 §5.4.** A book standing alone has no series, nor has a
+/// hand-imported work (`import` never writes `series_id`), so no series-joined
+/// query can see either. Both the grid and search carry the same shape so one
+/// component renders either.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchResults {
     pub series: Vec<SeriesCard>,
@@ -1306,12 +1307,11 @@ fn filed_in(conn: &Connection, work_id: i64) -> Result<Option<SeriesRef>, String
     .map_err(|e| format!("reading the work's series: {e}"))
 }
 
-/// The works belonging to no series, which no series-joined query can reach.
+/// The works belonging to no series, which no series-joined query can reach:
+/// each book a scan found standing alone, and every hand-imported work, since
+/// `import.rs` never writes `series_id` (spec C1 §5.4).
 ///
-/// **Spec C1 §5.4.** `import.rs` never writes `series_id` — `taiyaku.json` has
-/// no field for it — so this is every hand-imported work in the library.
-///
-/// **A restricted account sees none of them**, and that needs no branch: an
+/// **A restricted account sees no imported one**, and that needs no branch: an
 /// imported member has no `member_root` row, so no grant's `EXISTS` finds one.
 /// That is §5.1's rule applying unchanged, not a second one.
 ///

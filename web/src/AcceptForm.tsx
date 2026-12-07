@@ -131,9 +131,9 @@ import { invalidate } from './reads'
 /**
  * The two `rules::RuleKind` values a rule written from a proposal can take.
  *
- * The enum also holds `builtin-volume` and `builtin-chapter`, which are
- * extractors reading a number out of a filename rather than shapes a pattern
- * is matched with. Neither answers "this directory is that series".
+ * The enum also holds the builtin kinds, which take no pattern: two read a
+ * number out of a filename, and `builtin-series` reads a series from the
+ * root's shape. None answers "this directory is that series".
  */
 const MATCH_KINDS = ['prefix', 'regex']
 
