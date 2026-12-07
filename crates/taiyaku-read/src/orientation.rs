@@ -21,6 +21,67 @@ pub fn exif_orientation(page: &[u8]) -> Option<Orientation> {
     oriented(page, walk(page))
 }
 
+/// The JPEG orientation safe to use for sizing before a browser loads it.
+/// Browsers can disagree on repeated orientation tags even in one EXIF
+/// segment, so require a well-formed IFD0 with at most one orientation tag.
+#[must_use]
+pub fn unambiguous_exif_orientation(page: &[u8]) -> Option<Orientation> {
+    let walked = walk(page);
+    if let Walk::Ended {
+        first_exif: Some(tiff),
+        ..
+    } = walked
+    {
+        check_orientation_tags(tiff)?;
+    }
+    oriented(page, walked)
+}
+
+fn check_orientation_tags(tiff: &[u8]) -> Option<()> {
+    let little_endian = match tiff.get(..4)? {
+        b"II\x2a\0" => true,
+        b"MM\0\x2a" => false,
+        _ => return None,
+    };
+    let short = |bytes| {
+        if little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    };
+    let long = |bytes| {
+        if little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    };
+    let offset = usize::try_from(long(tiff.get(4..8)?.try_into().ok()?)).ok()?;
+    if offset < 8 {
+        return None;
+    }
+    let (count, entries) = tiff.get(offset..)?.split_at_checked(2)?;
+    let entries_len = usize::from(short(count.try_into().ok()?)) * 12;
+    // Reserve the following four-byte next-IFD pointer as well. Only IFD0
+    // describes the image; IFD1 can separately describe its thumbnail.
+    entries.get(..entries_len + 4)?;
+    let mut seen = false;
+    for entry in entries[..entries_len].as_chunks::<12>().0 {
+        if short(entry[..2].try_into().ok()?) != 0x0112 {
+            continue;
+        }
+        let format = short(entry[2..4].try_into().ok()?);
+        let count = long(entry[4..8].try_into().ok()?);
+        let value = short(entry[8..10].try_into().ok()?);
+        if seen || format != 3 || count != 1 || !(1..=8).contains(&value) {
+            return None;
+        }
+        seen = true;
+    }
+    Some(())
+}
+
 /// How many EXIF segments a JPEG's headers hold, walked marker by marker from
 /// its SOI to its first scan, where a decoder stops reading them: one in
 /// another segment's bytes, or in an image appended after the EOI, is not a
@@ -70,10 +131,14 @@ pub(crate) fn turns_a_quarter(orientation: Orientation) -> bool {
 }
 
 /// How far a walk of a JPEG's headers got through the bytes it was given.
-enum Walk {
+enum Walk<'a> {
     /// To its first scan, the headers ending at `end` past that scan's own
     /// header, or to its EOI, `end` past it, with `exif_segments` before.
-    Ended { end: usize, exif_segments: usize },
+    Ended {
+        end: usize,
+        exif_segments: usize,
+        first_exif: Option<&'a [u8]>,
+    },
     /// To bytes no JPEG starts with, or a segment whose length is under 2:
     /// no more of the page walks past them.
     Refused,
@@ -82,7 +147,7 @@ enum Walk {
 }
 
 /// The walk of `jpeg`'s headers, marker by marker from its SOI.
-fn walk(jpeg: &[u8]) -> Walk {
+fn walk(jpeg: &[u8]) -> Walk<'_> {
     if jpeg.len() < 3 {
         return Walk::Short;
     }
@@ -92,6 +157,7 @@ fn walk(jpeg: &[u8]) -> Walk {
     let byte = |at: usize| jpeg.get(at).copied();
     let length = |at: usize| Some(usize::from(u16::from_be_bytes([byte(at)?, byte(at + 1)?])));
     let (mut at, mut exif_segments) = (2, 0);
+    let mut first_exif = None;
     loop {
         // A decoder skips stray bytes on its way to the next marker, and reads
         // the segments after them; so does the walk.
@@ -111,6 +177,7 @@ fn walk(jpeg: &[u8]) -> Walk {
                 return Walk::Ended {
                     end: at + 2,
                     exif_segments,
+                    first_exif,
                 };
             }
             // A decoder reads the scan's own header before it stops, so the
@@ -123,6 +190,7 @@ fn walk(jpeg: &[u8]) -> Walk {
                 return Walk::Ended {
                     end: at + 2 + length,
                     exif_segments,
+                    first_exif,
                 };
             }
             // 0x00 after 0xFF is a stuffed byte, no marker, and the rest have
@@ -138,8 +206,11 @@ fn walk(jpeg: &[u8]) -> Walk {
                 let Some(body) = jpeg.get(at + 4..at + 2 + length) else {
                     return Walk::Short;
                 };
-                if marker == 0xe1 && body.starts_with(b"Exif\0\0") {
+                if marker == 0xe1
+                    && let Some(tiff) = body.strip_prefix(b"Exif\0\0")
+                {
                     exif_segments += 1;
+                    first_exif.get_or_insert(tiff);
                 }
                 at += 2 + length;
             }
@@ -148,7 +219,7 @@ fn walk(jpeg: &[u8]) -> Walk {
 }
 
 /// The orientation the headers `walked` from `jpeg` give.
-fn oriented(jpeg: &[u8], walked: Walk) -> Option<Orientation> {
+fn oriented(jpeg: &[u8], walked: Walk<'_>) -> Option<Orientation> {
     // Two EXIF segments in the headers are `None`, whatever each says: `image`
     // reads the last and Chromium the first, so a viewer may follow either.
     // Headers the decoder refuses are `None`; an orientation `image` cannot
@@ -157,6 +228,7 @@ fn oriented(jpeg: &[u8], walked: Walk) -> Option<Orientation> {
     let Walk::Ended {
         end,
         exif_segments: ..=1,
+        ..
     } = walked
     else {
         return None;

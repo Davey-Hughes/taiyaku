@@ -68,6 +68,9 @@ export interface Figure {
   before: number
   image: number
   alt: string
+  /** Intrinsic physical pixels as displayed, sent together when known. */
+  width?: number
+  height?: number
   link?: LinkTo
   /** Whether it is its EPUB document's whole content, no text beside it; none sent where it is not. */
   page?: boolean

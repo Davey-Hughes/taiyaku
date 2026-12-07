@@ -317,7 +317,7 @@ pub const COVER_LONG_EDGES: [u32; 3] = [256, 512, 768];
 ///
 /// `into_dimensions` parses the SOF marker and stops, where `decode` would
 /// rasterise the whole frame, so this costs a small fraction of a full decode.
-fn image_dimensions(page: &[u8]) -> Result<(u32, u32), String> {
+pub(crate) fn image_dimensions(page: &[u8]) -> Result<(u32, u32), String> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     let mut reader = image::ImageReader::new(std::io::Cursor::new(page))
