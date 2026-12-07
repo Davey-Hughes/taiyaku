@@ -23,7 +23,7 @@
  * that Back brings it back.
  */
 import { useRef } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router'
+import { useParams, useSearchParams } from 'react-router'
 import { useBack } from './back'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import { useGate } from './gate'
@@ -36,7 +36,6 @@ import {
 } from './library'
 import { messageOf } from './message'
 import { seriesPageRead } from './pageReads'
-import { readerLinkProps } from './readerLink'
 import { useReseat } from './reseat'
 import { useKeptScroll } from './scrollKeeper'
 import { PageLoading } from './settingsLayout'
@@ -44,6 +43,7 @@ import { useDocumentTitle } from './title'
 import { usePage } from './usePage'
 import { ViewMenu } from './ViewMenu'
 import { useVolumePanel } from './volumePanel'
+import { VolumeReaderLink } from './VolumeReaderLink'
 import { followTile, tileFocusTarget } from './volumeTile'
 import { VolumeTile } from './VolumeTile'
 
@@ -171,7 +171,7 @@ function Table({
                     </span>
                   </>
                 ) : (
-                  <Link {...readerLinkProps(w)}>{w.title}</Link>
+                  <VolumeReaderLink work={w}>{w.title}</VolumeReaderLink>
                 )}
                 {w.aligned && (
                   <span className="aligned" title="has an aligned edition">

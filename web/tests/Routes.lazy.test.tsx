@@ -31,7 +31,7 @@ import type { SeriesCard, WorkCard, WorkDetail } from '../src/library'
 import { ABOUT } from './support/about'
 import { deferred, settleUntil } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
-import { mount } from './support/mount'
+import { mount, rerender } from './support/mount'
 import { fakeStorage } from './support/storage'
 
 const ports = vi.hoisted(() => ({
@@ -46,6 +46,7 @@ const ports = vi.hoisted(() => ({
   status: vi.fn(),
   home: vi.fn(),
   grid: vi.fn(),
+  search: vi.fn(),
   oneSeries: vi.fn(),
   about: vi.fn(),
 }))
@@ -103,6 +104,7 @@ vi.mock('../src/library', async (importOriginal) => ({
   status: ports.status,
   home: ports.home,
   grid: ports.grid,
+  search: ports.search,
   oneSeries: ports.oneSeries,
 }))
 vi.mock('../src/about', async (importOriginal) => ({
@@ -285,6 +287,7 @@ beforeEach(() => {
     read: [],
   })
   ports.grid.mockResolvedValue({ series: [SEVEN_CARD], unfiled: [volume(9)] })
+  ports.search.mockResolvedValue({ series: [], unfiled: [], query: '' })
   ports.oneSeries.mockResolvedValue({
     series: { ...SEVEN_CARD, titles: [] },
     works: [volume(1), volume(2, true)],
@@ -308,7 +311,7 @@ async function settle() {
  * entries, the last current, in one render. Handed back rather than drawn
  * here, so a test can look at that render before anything else runs.
  */
-async function routes(): Promise<(entries: InitialEntry[]) => HTMLElement> {
+async function routes() {
   const [{ AppRoutes }, { GateContext }] = await Promise.all([
     import('../src/Routes'),
     import('../src/gate'),
@@ -318,18 +321,14 @@ async function routes(): Promise<(entries: InitialEntry[]) => HTMLElement> {
     navigate = useNavigate()
     return null
   }
-  return (entries) =>
-    mount(
-      <GateContext value={ADMIN}>
-        <MemoryRouter
-          initialEntries={entries}
-          initialIndex={entries.length - 1}
-        >
-          <AppRoutes />
-          <Nav />
-        </MemoryRouter>
-      </GateContext>,
-    )
+  return (entries: InitialEntry[], account = ADMIN) => (
+    <GateContext value={account}>
+      <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
+        <AppRoutes />
+        <Nav />
+      </MemoryRouter>
+    </GateContext>
+  )
 }
 
 /** The router's `navigate`, from the routes last drawn. */
@@ -337,7 +336,7 @@ let navigate: NavigateFunction | undefined
 
 /** `AppRoutes` at `entries`, with what it reads landed. */
 async function at(entries: InitialEntry[]): Promise<HTMLElement> {
-  const host = (await routes())(entries)
+  const host = mount((await routes())(entries))
   await settle()
   await settle()
   return host
@@ -464,7 +463,7 @@ describe('a comic opened while its chunk loads', () => {
     const { LazyApp } = await import('../src/routeChunks')
     await LazyApp.load()
     const draw = await routes()
-    const host = draw(['/read/v1'])
+    const host = mount(draw(['/read/v1']))
     const asked = ports.getSidecarWithEtag.mock.calls.length
     await settleUntil('page 1', () => pages(host).length > 0, WAIT)
     expect(asked).toBe(1)
@@ -894,4 +893,317 @@ describe('a link to a reader', () => {
       )
     },
   )
+})
+
+describe('ebook body warming from an ordinary reader link', () => {
+  const ebook = volume(2, true)
+  const missing = volume(3, true)
+  missing.editions[0].missing = 1
+
+  function pointer(
+    link: Element,
+    type = 'pointerover',
+    pointerType = 'mouse',
+    buttons = 0,
+  ) {
+    act(() => {
+      link.dispatchEvent(
+        new PointerEvent(type, { bubbles: true, pointerType, buttons }),
+      )
+    })
+  }
+
+  async function watchRequests(
+    respond: typeof globalThis.fetch = () => new Promise<Response>(() => {}),
+  ) {
+    const cache = await import('../src/bookPreload')
+    const fetch = vi.fn(respond)
+    vi.stubGlobal('fetch', fetch)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    return {
+      requested: () => fetch.mock.calls.map(([url]) => url),
+      stop: () => {
+        cache.clearBookPreload()
+        vi.useRealTimers()
+      },
+    }
+  }
+
+  const tick = (ms: number) => act(() => vi.advanceTimersByTime(ms))
+
+  it.each([
+    { address: '/', selector: '.grid', layout: 'grid' },
+    { address: '/?q=ebook', selector: '.search-hits', layout: 'grid' },
+    { address: '/series/7', selector: '.volumes', layout: 'grid' },
+    { address: '/series/7', selector: 'table.editions', layout: 'table' },
+  ])(
+    'warms after 200 ms of continuous mouse hover in $selector ($address)',
+    async ({ address, selector, layout }) => {
+      localStorage.setItem('taiyaku.prefs.browse', JSON.stringify({ layout }))
+      ports.grid.mockResolvedValue({ series: [], unfiled: [ebook] })
+      ports.search.mockResolvedValue({
+        series: [],
+        unfiled: [ebook],
+        query: 'ebook',
+      })
+      chunks.book.open()
+      const host = await at([address])
+      const link = need(host, `${selector} a[href="/book/v2"]`)
+      const { requested, stop } = await watchRequests()
+      try {
+        pointer(link)
+        await vi.dynamicImportSettled()
+        expect(chunks.bookAsked).toBe(1)
+        tick(199)
+        expect(requested()).toEqual([])
+        pointer(link, 'pointerout')
+        tick(200)
+        expect(requested()).toEqual([])
+        pointer(link)
+        tick(199)
+        expect(requested()).toEqual([])
+        tick(1)
+        expect(requested()).toEqual(['/api/works/v2/book'])
+      } finally {
+        stop()
+      }
+    },
+  )
+
+  it('only warms from a mouse on a readable ebook title, and a press or click cancels it', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.browse',
+      JSON.stringify({ panel: 'off' }),
+    )
+    ports.grid.mockResolvedValue({
+      series: [],
+      unfiled: [volume(9), ebook, missing],
+    })
+    chunks.app.open()
+    chunks.book.open()
+    const host = await at(['/'])
+    const book = need<HTMLAnchorElement>(host, '.grid a[href="/book/v2"]')
+    const { requested, stop } = await watchRequests()
+    try {
+      act(() => book.focus())
+      pointer(book, 'pointerover', 'touch')
+      tick(200)
+      pointer(book, 'pointerout', 'touch')
+      pointer(book, 'pointerover', 'pen')
+      tick(200)
+      pointer(book, 'pointerout', 'pen')
+      pointer(book, 'pointerover', 'mouse', 1)
+      tick(200)
+      pointer(book, 'pointerout')
+      pointer(need(host, '.grid a[href="/read/v9"]'))
+      pointer(need(host, '.grid .tile-unreadable'))
+      pointer(need(host, '.grid a[download]'))
+      tick(200)
+      expect(host.querySelector('.grid a[href="/book/v3"]')).toBeNull()
+      expect(requested()).toEqual([])
+      pointer(book)
+      tick(199)
+      pointer(book, 'pointerdown')
+      tick(1)
+      expect(requested()).toEqual([])
+      pointer(book, 'pointerout')
+      pointer(book)
+      tick(199)
+      act(() => {
+        book.addEventListener('click', (event) => event.preventDefault(), {
+          once: true,
+        })
+        book.dispatchEvent(
+          new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            ctrlKey: true,
+          }),
+        )
+      })
+      tick(1)
+      expect(requested()).toEqual([])
+    } finally {
+      stop()
+    }
+  })
+
+  it('cancels on account changes and disposal, and only warms for an account that can stream', async () => {
+    chunks.book.open()
+    const entries = ['/series/7']
+    const draw = await routes()
+    const host = mount(draw(entries))
+    await settle()
+    await settle()
+    const link = need(host, '.volumes a[href="/book/v2"]')
+    const other = { ...ADMIN, who: { ...ADMIN.who, user_id: 2 } }
+    const restricted = { ...other, who: { ...other.who, can_stream: false } }
+    const { requested, stop } = await watchRequests()
+    try {
+      pointer(link)
+      tick(199)
+      rerender(draw(entries, other))
+      tick(1)
+      expect(requested()).toEqual([])
+      pointer(link, 'pointerout')
+      pointer(link)
+      tick(199)
+      rerender(draw(entries, restricted))
+      tick(1)
+      expect(requested()).toEqual([])
+      pointer(link, 'pointerout')
+      pointer(link)
+      tick(200)
+      expect(requested()).toEqual([])
+      pointer(link, 'pointerout')
+      rerender(draw(entries, other))
+      expect(need(host, '.volumes a[href="/book/v2"]')).toBe(link)
+      pointer(link)
+      tick(199)
+      rerender(null)
+      tick(1)
+      expect(requested()).toEqual([])
+    } finally {
+      stop()
+    }
+  })
+
+  it.each([
+    {
+      situation: 'hides and stays hidden',
+      initiallyHidden: false,
+      finalHidden: true,
+      notify: true,
+    },
+    {
+      situation: 'hides and becomes visible again',
+      initiallyHidden: false,
+      finalHidden: false,
+      notify: true,
+    },
+    {
+      situation: 'hides before its visibility event',
+      initiallyHidden: false,
+      finalHidden: true,
+      notify: false,
+    },
+    {
+      situation: 'is already hidden when the pointer arrives',
+      initiallyHidden: true,
+      finalHidden: false,
+      notify: false,
+    },
+  ])(
+    'requires continuous visibility without a pointerout when the tab $situation',
+    async ({ initiallyHidden, finalHidden, notify }) => {
+      chunks.book.open()
+      const host = await at(['/series/7'])
+      const link = need(host, '.volumes a[href="/book/v2"]')
+      const hidden = vi
+        .spyOn(document, 'hidden', 'get')
+        .mockReturnValue(initiallyHidden)
+      const { requested, stop } = await watchRequests()
+      const show = (visible: boolean) => {
+        hidden.mockReturnValue(!visible)
+        act(() => {
+          document.dispatchEvent(new Event('visibilitychange'))
+        })
+      }
+      try {
+        pointer(link)
+        tick(199)
+        if (notify) show(false)
+        if (notify && !finalHidden) show(true)
+        else hidden.mockReturnValue(finalHidden)
+        tick(1)
+        expect(requested()).toEqual([])
+
+        show(true)
+        pointer(link, 'pointerout')
+        pointer(link)
+        show(true)
+        tick(200)
+        expect(requested()).toEqual(['/api/works/v2/book'])
+      } finally {
+        hidden.mockRestore()
+        stop()
+      }
+    },
+  )
+
+  it('keeps only the latest hover even if the earlier link leaves late', async () => {
+    ports.oneSeries.mockResolvedValue({
+      series: { ...SEVEN_CARD, titles: [] },
+      works: [ebook, volume(3, true)],
+    })
+    chunks.book.open()
+    const host = await at(['/series/7'])
+    const first = need(host, '.volumes a[href="/book/v2"]')
+    const second = need(host, '.volumes a[href="/book/v3"]')
+    const { requested, stop } = await watchRequests()
+    try {
+      pointer(first)
+      tick(100)
+      pointer(second)
+      tick(100)
+      expect(requested()).toEqual([])
+      pointer(first, 'pointerout')
+      tick(100)
+      expect(requested()).toEqual(['/api/works/v3/book'])
+    } finally {
+      stop()
+    }
+  })
+
+  it('drops hover intent at the synchronous foreground-401 invalidation fence', async () => {
+    chunks.book.open()
+    const [
+      { Gate },
+      { AppRoutes },
+      { getJson, Unauthenticated },
+      { subscribe },
+    ] = await Promise.all([
+      import('../src/Gate'),
+      import('../src/Routes'),
+      import('../src/api'),
+      import('../src/reads'),
+    ])
+    vi.stubGlobal('fetch', async () => Response.json(ADMIN.who))
+    const host = mount(
+      <Gate>
+        <MemoryRouter initialEntries={['/series/7']}>
+          <AppRoutes />
+        </MemoryRouter>
+      </Gate>,
+    )
+    await settle()
+    await settle()
+    const link = need(host, '.volumes a[href="/book/v2"]')
+    const { requested, stop } = await watchRequests(async (url) =>
+      url === '/api/library/status'
+        ? new Response(null, { status: 401 })
+        : new Promise<Response>(() => {}),
+    )
+    let linkAtInvalidation: boolean | undefined
+    // Flush the deadline at read invalidation, before React can remove the link.
+    const unsubscribe = subscribe('/api/library/series/7', () => {
+      linkAtInvalidation = link.isConnected
+      vi.advanceTimersByTime(1)
+    })
+    try {
+      pointer(link)
+      tick(199)
+      await act(async () => {
+        await expect(getJson('/api/library/status')).rejects.toBeInstanceOf(
+          Unauthenticated,
+        )
+      })
+      expect(linkAtInvalidation).toBe(true)
+      expect(link.isConnected).toBe(false)
+      expect(requested()).toEqual(['/api/library/status'])
+    } finally {
+      unsubscribe()
+      stop()
+    }
+  })
 })

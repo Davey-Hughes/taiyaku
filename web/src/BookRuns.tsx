@@ -3,11 +3,20 @@
  * text is drawn: the reader's blocks, the compare columns, the peek, the
  * interlinear line and the footnote popup.
  */
-import { Fragment, type ReactNode, useContext } from 'react'
+import { Fragment, type ReactNode, use } from 'react'
 import { bookImageUrl, imageLinkLabel, type LinkTo, type Mark } from './book'
 import { BookImageLoading } from './bookImageLoading'
 import type { Segment } from './bookNotes'
 import { noteColour } from './palette'
+
+function runFragment(key: number, words: ReactNode, images?: ReactNode) {
+  return (
+    <Fragment key={key}>
+      {images}
+      {words}
+    </Fragment>
+  )
+}
 
 /**
  * Runs of a block's words, each highlight a `<mark>` in its note's colour
@@ -25,14 +34,17 @@ export function Runs({
   furigana,
   imageVersion,
 }: {
-  runs: Segment[]
+  runs: Segment[] | string
   work: string
   edition: string
   furigana: boolean
   /** `edition`'s `image_version`, which its images' addresses carry. */
   imageVersion?: string
 }): ReactNode {
-  const loading = useContext(BookImageLoading)
+  // Match the general run's child structure so an unchanged sentence keeps
+  // its text node and any selection when a neighboring sentence gains a mark.
+  if (typeof runs === 'string') return [runFragment(0, runs)]
+  const loading = use(BookImageLoading)
   return runs.map((run, j) => {
     const has = (kind: Mark['kind']) => run.marks.some((m) => m.kind === kind)
     const ruby = run.rubyStart
@@ -72,37 +84,36 @@ export function Runs({
         </mark>
       )
     }
-    return (
-      <Fragment key={j}>
-        {run.images?.map((image, k) => {
-          if (image.kind !== 'image') return null
-          const drawn = (
-            <img
-              className="book-inline-image"
-              src={bookImageUrl(work, edition, image.image, imageVersion)}
-              alt={image.alt}
-              loading={loading}
-              decoding="async"
-            />
-          )
-          return (
-            <Fragment key={k}>
-              {image.link ? (
-                <Linked
-                  link={image.link}
-                  edition={edition}
-                  label={imageLinkLabel(image.link, image.alt)}
-                >
-                  {drawn}
-                </Linked>
-              ) : (
-                drawn
-              )}
-            </Fragment>
-          )
-        })}
-        {drawn}
-      </Fragment>
+    return runFragment(
+      j,
+      drawn,
+      run.images?.map((image, k) => {
+        if (image.kind !== 'image') return null
+        const drawn = (
+          <img
+            className="book-inline-image"
+            src={bookImageUrl(work, edition, image.image, imageVersion)}
+            alt={image.alt}
+            loading={loading}
+            decoding="async"
+          />
+        )
+        return (
+          <Fragment key={k}>
+            {image.link ? (
+              <Linked
+                link={image.link}
+                edition={edition}
+                label={imageLinkLabel(image.link, image.alt)}
+              >
+                {drawn}
+              </Linked>
+            ) : (
+              drawn
+            )}
+          </Fragment>
+        )
+      }),
     )
   })
 }
