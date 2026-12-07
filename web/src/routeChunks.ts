@@ -22,14 +22,14 @@ import { matchPath } from 'react-router'
 import type { AppProps } from './App'
 import type { BookReader } from './BookReader'
 import { PageNotLoaded, ReaderNotLoaded } from './ChunkFailed'
-import { READER_PATHS } from './keptPage'
+import { BOOK_READER_PATH, COMIC_READER_PATH } from './keptPage'
 
 /** A screen drawn from its chunk, which `load` fetches. */
 export interface ChunkScreen<P> {
   (props: P): ReactNode
   /**
-   * Fetches the chunk, once however often it is asked while that fetch is
-   * out or once it has landed; a fetch that failed is made again.
+   * Shares the pending or fulfilled load. After a rejection, the next call
+   * can attempt the import again.
    */
   load: () => Promise<ComponentType<P>>
 }
@@ -56,8 +56,8 @@ function chunk<P extends object>(
         return screen
       },
       (error: unknown) => {
-        // Forgotten, so the next ask fetches again: a failed fetch made
-        // ahead of the route, by a hover, costs the route nothing.
+        // Forget the rejection so a failed hover does not keep the route
+        // from attempting the import when it mounts.
         fetching = undefined
         throw error
       },
@@ -147,13 +147,13 @@ export const LazyLicence = chunk(
  * Fetches the chunk of the reader `path` opens, where it is a reader's: a
  * link to a work calls this as the pointer or focus reaches it, so the click
  * that follows finds the reader landed. The chunk alone: what the reader
- * reads is asked for only as it opens. A fetch that fails is left to the
- * route, which fetches again.
+ * reads is asked for only as it opens. After a preload rejects, the route
+ * can attempt the import when it mounts.
  */
 export function preloadReaderForPath(path: string): void {
-  const reader = matchPath(READER_PATHS[0], path)
+  const reader = matchPath(COMIC_READER_PATH, path)
     ? LazyApp
-    : matchPath(READER_PATHS[1], path)
+    : matchPath(BOOK_READER_PATH, path)
       ? LazyBookReader
       : undefined
   reader?.load().catch(() => undefined)

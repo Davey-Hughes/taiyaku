@@ -49,7 +49,7 @@
  * reached `localStorage`, what reached the mocked API, and whether an event's
  * default was prevented — all of which jsdom answers honestly.
  */
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import {
   afterEach,
   beforeEach,
@@ -767,8 +767,15 @@ describe('opening a work', () => {
   /** A notes read the network holds open costs the reader their notes, never their pages. */
   it('draws the first page while the notes read is still out', async () => {
     ports.getNotes.mockReturnValue(new Promise(() => {}))
-    const host = await open()
+    const onDrawn = vi.fn()
+    const host = await open({ onDrawn })
+    expect(ports.getNotes).toHaveBeenCalledWith(WORK)
     expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/2')])
+    expect(onDrawn).not.toHaveBeenCalled()
+    act(() => {
+      pageArea(host).querySelector('img')?.dispatchEvent(new Event('load'))
+    })
+    expect(onDrawn).toHaveBeenCalledOnce()
   })
 
   it('does not write the position back on the load that restored it', async () => {
@@ -1189,9 +1196,8 @@ describe('a work that fails to load — O176', () => {
    * can only watch the console. Here the instance stays mounted and its
    * effect is cancelled by `work` changing in place — which `Routes.tsx`'s
    * `key={work}` never lets happen in the app, and which is how a test holds
-   * a cancelled load and a live component at once. (`StrictMode`'s second
-   * effect run does the same on every mount in development; nothing here
-   * mounts under it.)
+   * a cancelled load and a live component at once. `StrictMode`'s second
+   * effect run can also cancel a load on the same instance.
    *
    * **The second load is left pending on purpose.** A session outranks a
    * failure, so a second load that answered would draw the reader whatever
@@ -1885,12 +1891,14 @@ describe('the note editor', () => {
   })
 
   it('a is inert while a note write is on the wire', async () => {
-    let release: (value: { doc: NotesDoc; etag: string }) => void = () => {}
-    ports.putNotes.mockImplementation(
-      (_w: string, _e: string, doc: NotesDoc) =>
-        new Promise((resolve) => {
-          release = () => resolve({ doc, etag: 'n2' })
-        }),
+    const write = deferred<void>()
+    // A failed assertion must still let the opener forget this write.
+    onTestFinished(async () => {
+      write.resolve()
+      await settle()
+    })
+    ports.putNotes.mockImplementation((_w: string, _e: string, doc: NotesDoc) =>
+      write.promise.then(() => ({ doc, etag: 'n2' })),
     )
     const host = await open()
     press('n')
@@ -1909,10 +1917,8 @@ describe('the note editor', () => {
     // was abandoned while it is still going to land.
     expect(press('a').defaultPrevented).toBe(true)
     expect(dialog(host, 'All notes')).toBeNull()
-    await act(async () => {
-      release({ doc: emptyNotes(), etag: 'n2' })
-      await new Promise((resolve) => realSetTimeout(resolve, 0))
-    })
+    write.resolve()
+    await settle()
     // Once the write lands the key works again.
     press('a')
     expect(dialog(host, 'All notes')).not.toBeNull()
@@ -3979,30 +3985,33 @@ describe('carrying the view across a swap', () => {
 
 describe('prefetch', () => {
   /**
-   * Every URL handed to an off-screen `Image`, in order.
+   * Every request made by an off-screen `Image`, in order.
    *
    * Two things in the reader build one, `App.tsx`'s prefetch effect and
    * `PageView`'s own decode, and the `<img>` elements on screen are React's,
    * which never pass through the constructor. So before a keypress, a URL for
    * any page other than the one on screen can only be prefetch's.
    */
-  function recordImages(): string[] {
-    const requested: string[] = []
+  function recordImages() {
+    const urls: string[] = []
+    const requests: [string, string | undefined][] = []
     class RecordingImage {
+      fetchPriority?: string
       private url = ''
       get src() {
         return this.url
       }
       set src(value: string) {
         this.url = value
-        requested.push(value)
+        urls.push(value)
+        requests.push([value, this.fetchPriority])
       }
       decode() {
         return Promise.resolve()
       }
     }
     vi.stubGlobal('Image', RecordingImage)
-    return requested
+    return { urls, requests }
   }
 
   /** The `?w=` a page URL asks for, or `null` for full size. */
@@ -4024,8 +4033,8 @@ describe('prefetch', () => {
 
   /**
    * Fire `load` on every image in the page area, as the browser does once the
-   * view the reader opened on has drawn, and let what that releases run:
-   * fetch-ahead waits for it.
+   * current view has loaded. All its images must load or fail before that
+   * view can be the first to settle and release fetch-ahead.
    */
   async function drawFirstView(host: HTMLElement) {
     act(() => {
@@ -4037,7 +4046,7 @@ describe('prefetch', () => {
   }
 
   it('warms the URL the next page is drawn at', async () => {
-    const requested = recordImages()
+    const { urls: requested } = recordImages()
     const host = await open()
     await drawFirstView(host)
     const { warmed, drawn } = await turn(host, requested)
@@ -4049,7 +4058,7 @@ describe('prefetch', () => {
   })
 
   it('warms again when a resize moves the rung', async () => {
-    const requested = recordImages()
+    const { urls: requested } = recordImages()
     const host = await open()
     await drawFirstView(host)
     const before = pages(host)[0]
@@ -4066,7 +4075,7 @@ describe('prefetch', () => {
   })
 
   it('warms again when a zoom moves the rung', async () => {
-    const requested = recordImages()
+    const { urls: requested } = recordImages()
     const host = await open()
     await drawFirstView(host)
     const before = pages(host)[0]
@@ -4084,7 +4093,7 @@ describe('prefetch', () => {
   // drawn cell carries and the prefetch does not, or the other way round,
   // warms an address no turn draws (O110).
   it('warms the URL the next page is drawn at, its version included', async () => {
-    const requested = recordImages()
+    const { urls: requested } = recordImages()
     const host = await openVersioned()
     await drawFirstView(host)
     const { warmed, drawn } = await turn(host, requested)
@@ -4092,23 +4101,46 @@ describe('prefetch', () => {
     expect(warmed).toContain(drawn)
   })
 
-  it('warms at low priority, and decodes the page a turn lands on at high', async () => {
-    const asked: [string, string | undefined][] = []
-    class RecordingImage {
-      fetchPriority?: string
-      private url = ''
-      get src() {
-        return this.url
-      }
-      set src(value: string) {
-        this.url = value
-        asked.push([value, this.fetchPriority])
-      }
-      decode() {
-        return Promise.resolve()
-      }
+  it('draws and warms a split spread by edition page, versioned by its slot’s member page', async () => {
+    const split = fakeResolver(
+      {
+        raw: [
+          { page: 0 },
+          { page: 1, half: 'R' },
+          { page: 1, half: 'L' },
+          { page: 2, half: 'R' },
+          { page: 2, half: 'L' },
+          { page: 3, half: 'R' },
+          { page: 3, half: 'L' },
+        ],
+        en: whole(4),
+      },
+      {},
+    )
+    // The member starts earlier than the edition: slot 3 draws edition
+    // page 2 from member page 12, and slot 5 draws page 3 from member page 13.
+    resolver = {
+      ...split,
+      dispose: vi.fn<() => void>(),
+      memberPage: (edition, slot) => {
+        const at = split.memberPage(edition, slot)
+        return at && { ...at, page: at.page + 10 }
+      },
     }
-    vi.stubGlobal('Image', RecordingImage)
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 3 })
+    const { urls: requested } = recordImages()
+    const host = await openVersioned()
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/raw/pages/2?w=1024&v=raw-12-2-j1',
+    ])
+    await drawFirstView(host)
+    const { warmed, drawn } = await turn(host, requested)
+    expect(drawn).toBe('/api/works/vol-01/raw/pages/3?w=1024&v=raw-13-2-j1')
+    expect(warmed).toContain(drawn)
+  })
+
+  it('warms at low priority, and decodes the page a turn lands on at high', async () => {
+    const { requests: asked } = recordImages()
     const host = await open()
     await drawFirstView(host)
     const warmed = [...asked]
@@ -4123,7 +4155,7 @@ describe('prefetch', () => {
   })
 
   it('warms nothing until the page opened on has drawn', async () => {
-    const requested = recordImages()
+    const { urls: requested } = recordImages()
     const host = await open()
     const held = [...requested]
     const [drawn] = pages(host)
@@ -4140,7 +4172,7 @@ describe('prefetch', () => {
     )
     // Slot 2 opens the pair at slots 2 and 3.
     ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 2 })
-    const requested = recordImages()
+    const { urls: requested } = recordImages()
     const host = await open()
     // The facing page is asked for with the first, not held behind it.
     expect(pages(host)).toEqual([
@@ -4166,19 +4198,28 @@ describe('prefetch', () => {
       'taiyaku.prefs.layout',
       JSON.stringify({ mode: 'scroll' }),
     )
-    const requested = recordImages()
+    const { requests } = recordImages()
     const host = await open()
+    expect(requests).toEqual([])
     press('Tab')
     click(button(host, 'Two pages'))
     await settle()
     // No `load` is fired: scroll mode warms nothing and its lazy pages may
     // never all load, so opening in it has already let fetch-ahead go.
-    expect(pages(host)).toHaveLength(2)
-    expect(requested).not.toEqual([])
+    expect(pages(host)).toEqual([
+      '/api/works/vol-01/raw/pages/3?w=768',
+      '/api/works/vol-01/raw/pages/2?w=768',
+    ])
+    expect(requests.toSorted(([a], [b]) => a.localeCompare(b))).toEqual([
+      ['/api/works/vol-01/raw/pages/0?w=768', 'low'],
+      ['/api/works/vol-01/raw/pages/1?w=768', 'low'],
+      ['/api/works/vol-01/raw/pages/4?w=768', 'low'],
+      ['/api/works/vol-01/raw/pages/5?w=768', 'low'],
+    ])
   })
 
   it('a turn before the first view draws warms once the view on screen has drawn', async () => {
-    const requested = recordImages()
+    const { urls: requested } = recordImages()
     const host = await open()
     press('ArrowLeft')
     await settle()
@@ -4389,6 +4430,65 @@ describe('the panels, driven by pointer rather than key', () => {
 // ---- notes that arrive after the first page — O564 ---------------------------
 
 describe('notes that arrive after the first page — O564', () => {
+  it('keeps the live notes and validator when a superseded read answers last', async () => {
+    const stale = deferred<{ doc: NotesDoc; etag: string }>()
+    const live = {
+      id: 'live',
+      edition: 'raw',
+      slot: 2,
+      body: 'live note',
+      created: '2026-01-01T00:00:00.000Z',
+      updated: '2026-01-01T00:00:00.000Z',
+    }
+    // Clear any queued reply if the effect starts fewer than two reads.
+    onTestFinished(() => {
+      ports.getNotes.mockReset()
+    })
+    ports.getNotes.mockReturnValueOnce(stale.promise).mockResolvedValueOnce({
+      doc: { work: WORK, notes: [live] },
+      etag: 'live',
+    })
+    // The effect restarts on the same instance, where stale setters would
+    // overwrite the live read. A real unmount would discard those setters.
+    const host = mount(
+      <StrictMode>
+        <GateContext value={administrator}>
+          <App work={WORK} onLeave={noop} />
+        </GateContext>
+      </StrictMode>,
+    )
+    await settle()
+    expect(ports.getNotes.mock.calls).toEqual([[WORK], [WORK]])
+    press('a')
+    expect(dialog(host, 'All notes')?.textContent).toContain('live note')
+
+    stale.resolve({
+      doc: {
+        work: WORK,
+        notes: [{ ...live, id: 'stale', body: 'stale note' }],
+      },
+      etag: 'stale',
+    })
+    await settle()
+    const review = dialog(host, 'All notes')?.textContent
+    expect(review).toContain('live note')
+    expect(review).not.toContain('stale note')
+    press('Escape')
+    press('n')
+    type(host.querySelector('textarea') as HTMLTextAreaElement, 'a new note')
+    await advance(700)
+    expect(ports.putNotes).toHaveBeenCalledWith(
+      WORK,
+      'live',
+      expect.objectContaining({
+        notes: expect.arrayContaining([
+          live,
+          expect.objectContaining({ body: 'a new note' }),
+        ]),
+      }),
+    )
+  })
+
   /**
    * `n` waits for the notes read, as the book reader's note does: a note
    * made before it answers would be lost, `writeGate` waiting for a document
@@ -4426,6 +4526,12 @@ describe('a reader opened again while its notes write is out — O657', () => {
   /** Closes the reader with a note still in its 700 ms, so closing sends it, held open. */
   async function closedMidWrite() {
     const write = deferred<{ doc: NotesDoc; etag: string }>()
+    // The opener shares pending writes across mounts, including the next test
+    // if an assertion fails before the body releases this one.
+    onTestFinished(async () => {
+      write.resolve({ doc: emptyNotes(), etag: 'n2' })
+      await settle()
+    })
     const host = await open()
     press('n')
     type(host.querySelector('textarea') as HTMLTextAreaElement, 'kept')

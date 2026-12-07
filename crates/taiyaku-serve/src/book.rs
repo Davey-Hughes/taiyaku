@@ -151,7 +151,7 @@ pub(crate) async fn get_book(
 /// One equal to the edition's `cover::book_image_version` makes both the `200`
 /// and the `304` `COVER_CACHE_CONTROL`, and any other is answered
 /// `PAGE_CACHE_CONTROL`, as `routes::serve_page` answers a page's.
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize)]
 pub(crate) struct BookImageQuery {
     v: Option<String>,
 }
@@ -209,15 +209,11 @@ pub(crate) async fn get_book_image(
     // Compared against the edition located here, so a `v` read before its
     // member changed is answered `PAGE_CACHE_CONTROL` and its address is never
     // kept over the new bytes.
-    let freshness = if query
+    let names_bytes = query
         .v
         .as_deref()
-        .is_some_and(|v| v == crate::cover::book_image_version(&edition.members[0].sha256))
-    {
-        crate::routes::COVER_CACHE_CONTROL
-    } else {
-        crate::routes::PAGE_CACHE_CONTROL
-    };
+        .is_some_and(|v| v == crate::cover::book_image_version(&edition.members[0].sha256));
+    let freshness = crate::routes::image_cache_control(names_bytes);
     if crate::routes::if_none_match_hits(&headers, &tag) {
         return crate::routes::not_modified(&tag, Some(freshness));
     }
@@ -314,11 +310,11 @@ struct Inputs<'a> {
     characters: &'a HashSet<String>,
 }
 
+type BookEdition<'a> = (&'a str, &'a taiyaku_core::Edition, std::path::PathBuf);
+
 /// `inputs`' book editions in the order [`document`] reads them, each with
 /// the path of its one file.
-fn book_editions<'a>(
-    inputs: &Inputs<'a>,
-) -> Vec<(&'a str, &'a taiyaku_core::Edition, std::path::PathBuf)> {
+fn book_editions<'a>(inputs: &Inputs<'a>) -> Vec<BookEdition<'a>> {
     inputs
         .sidecar
         .editions
@@ -406,7 +402,7 @@ fn sent_book(
             tag: Some(tag),
         });
     }
-    let (document, left_out) = document(&state.book_cache_dir(), inputs)?;
+    let (document, left_out) = document(&state.book_cache_dir(), inputs, editions)?;
     let body = bytes::Bytes::from(serde_json::to_vec(&document).map_err(|why| why.to_string())?);
     if left_out != gone {
         return Ok(SentBook::Document {
@@ -714,6 +710,7 @@ fn response_cache() -> &'static Mutex<ResponseCache> {
 fn document<'a>(
     books_dir: &std::path::Path,
     inputs: &Inputs<'a>,
+    editions: Vec<BookEdition<'a>>,
 ) -> Result<(serde_json::Value, Vec<&'a str>), String> {
     let Inputs {
         work,
@@ -726,7 +723,7 @@ fn document<'a>(
     let mut books = Vec::new();
     let mut unread = None;
     let mut left_out = Vec::new();
-    for (key, edition, path) in book_editions(inputs) {
+    for (key, edition, path) in editions {
         // A file no longer there since the last scan leaves its edition out,
         // logged, rather than closing the book: the hub falls to the first
         // edition read, as it does once a scan counts the file gone, and a

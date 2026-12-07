@@ -161,9 +161,9 @@ export interface Me {
 }
 
 /**
- * What follows `{sha256}-{offset}-` in a page's (`page`) and a tile's
- * (`tile`) version, as the server spells it, and the version of the JPEG it
- * makes for a JPEG XL page (`jxl`).
+ * The reader uses `page` and `tile` after `{sha256}-{offset}-` in asset URLs.
+ * The response also carries `jxl`, the server's version for the JPEG it makes
+ * from a JPEG XL page; the reader doesn't read that field separately.
  */
 export interface AssetVersions {
   page: string

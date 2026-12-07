@@ -30,8 +30,9 @@ import { drawnAddresses, hold, type Read, readSet } from './reads'
  */
 export const KEPT_PAGES = 1
 
-/** The readers' route paths; `Routes.tsx` draws its two reader routes at these. */
-export const READER_PATHS = ['/read/:work', '/book/:work'] as const
+export const COMIC_READER_PATH = '/read/:work'
+export const BOOK_READER_PATH = '/book/:work'
+const READER_PATHS = [COMIC_READER_PATH, BOOK_READER_PATH] as const
 
 /** Whether `pathname` is a reader's. */
 export function readerAt(pathname: string): boolean {

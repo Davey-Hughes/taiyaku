@@ -48,7 +48,6 @@ import {
   type HomeLists,
   type LibraryStatus,
   libraryParam,
-  readerPath,
   sortedTiles,
   tileMatchesChip,
   tilesOf,
@@ -60,8 +59,8 @@ import {
 } from './library'
 import { useDrawnWait } from './hooks'
 import { gridRead, homeRead, LIBRARY_STATUS } from './pageReads'
+import { readerLinkProps } from './readerLink'
 import { invalidate } from './reads'
-import { preloadReaderForPath } from './routeChunks'
 import {
   askScanFeed,
   jobsHolding,
@@ -792,13 +791,7 @@ export function Library() {
                           </span>
                         </span>
                       ) : (
-                        <Link
-                          to={readerPath(w)}
-                          onPointerEnter={() =>
-                            preloadReaderForPath(readerPath(w))
-                          }
-                          onFocus={() => preloadReaderForPath(readerPath(w))}
-                        >
+                        <Link {...readerLinkProps(w)}>
                           <ContinueCard w={w} eager={i < firstRow} />
                         </Link>
                       )}

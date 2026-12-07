@@ -2320,6 +2320,25 @@ fn a_read_past_the_cap_waits_for_a_returned_connection() {
     assert_eq!(library.readers_open(), MAX_READERS);
 }
 
+#[test]
+fn a_pooled_read_connection_is_query_only() {
+    let (_dir, library) = a_store_in_a_file("read-query-only");
+    let reader = library.read();
+    assert_eq!(library.readers_open(), 1, "the guard is a pooled reader");
+    let query_only: i64 = reader
+        .pragma_query_value(None, "query_only", |row| row.get(0))
+        .expect("reads the query_only pragma");
+    assert_eq!(query_only, 1, "the reader enables query_only");
+
+    let refused = reader
+        .execute("INSERT INTO library (name) VALUES (?1)", ["Manga"])
+        .expect_err("the reader refuses a valid write");
+    assert_eq!(
+        refused.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly)
+    );
+}
+
 /// A pooled connection reads what was committed after it last read, on the
 /// same connection: a session closed since must not read as live.
 #[test]

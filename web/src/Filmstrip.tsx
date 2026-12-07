@@ -707,9 +707,9 @@ export function Filmstrip({
   // every render of this component, whether or not the tiles it describes
   // changed. Depending on it directly would tear the scroll listener down
   // and reattach it on each of those renders — the same per-event cost the
-  // rAF throttle below exists to avoid. `onScroll` only needs whichever `units` was current as of the
-  // frame it handles, so a ref updated after every render gives it that
-  // without resubscribing.
+  // rAF throttle below exists to avoid. `onScroll` only needs the `units`
+  // current as of the frame it handles, so a ref updated after every render
+  // gives it that without resubscribing.
   //
   // `onFocusIn` below reads the tile's own `data-group` (see the tile
   // `<button>`'s own attribute) and not a `lo` ref kept the same way, added

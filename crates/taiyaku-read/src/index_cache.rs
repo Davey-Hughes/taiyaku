@@ -46,6 +46,7 @@ pub(crate) struct CacheStats {
     pub(crate) misses: usize,
 }
 
+/// An in-place listing change within one filesystem timestamp tick can go unnoticed.
 #[derive(Debug, Clone)]
 struct DirStamp {
     path: PathBuf,

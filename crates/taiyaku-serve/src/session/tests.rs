@@ -342,12 +342,6 @@ async fn a_cookie_alone_cannot_change_state_cross_site() {
     {
         let conn = state.library.conn();
         account::open_session(&conn, 1, &token, None, None).expect("opens");
-        let hashed = credential::token_sha256(&token);
-        conn.execute(
-            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
-            rusqlite::params![hashed],
-        )
-        .expect("backdates last_seen past throttle window");
     }
     let state = Arc::new(state);
     let cookie = format!("{COOKIE_NAME}={token}");
@@ -1964,12 +1958,6 @@ async fn a_valid_session_is_not_signed_out_by_an_origin_mismatch() {
     {
         let conn = state.library.conn();
         account::open_session(&conn, 1, &token, None, None).expect("opens");
-        let hashed = credential::token_sha256(&token);
-        conn.execute(
-            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
-            rusqlite::params![hashed],
-        )
-        .expect("backdates last_seen past throttle window");
     }
     let state = Arc::new(state);
     let cookie = format!("{COOKIE_NAME}={token}");
@@ -2034,12 +2022,6 @@ async fn guessing_the_current_password_is_rate_limited() {
     {
         let conn = state.library.conn();
         account::open_session(&conn, 1, &token, None, None).expect("opens");
-        let hashed = credential::token_sha256(&token);
-        conn.execute(
-            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
-            rusqlite::params![hashed],
-        )
-        .expect("backdates last_seen past throttle window");
     }
     let state = Arc::new(state);
     let cookie = format!("{COOKIE_NAME}={token}");

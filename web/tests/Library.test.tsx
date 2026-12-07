@@ -66,6 +66,12 @@ vi.mock('../src/library', async (importOriginal) => ({
   work: vi.fn(),
 }))
 
+// Link focus should exercise the card and panel without importing reader Wasm.
+vi.mock('../src/routeChunks', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/routeChunks')>()),
+  preloadReaderForPath: vi.fn(),
+}))
+
 vi.mock('../src/copies', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/copies')>()),
   // A pick of a copy in a book's panel.

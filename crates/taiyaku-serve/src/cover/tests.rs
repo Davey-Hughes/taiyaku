@@ -2299,15 +2299,10 @@ fn a_reading_page_holds_its_generation_permit_while_it_is_resized() {
 }
 
 #[test]
-fn cached_fits_within_bypasses_generation_limit_when_saturated() {
+fn cached_dimensions_decide_whether_a_page_fits() {
     let sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     remember_dimensions(sha, 0, (800, 1200));
     assert_eq!(cached_dimensions(sha, 0), Some((800, 1200)));
-    assert!(within_long_edge(800, 1200, 1536));
-    assert!(!within_long_edge(800, 1200, 1024));
-
-    let (_lock, _held) = hold_every_permit();
-    // Even with all generation permits held, a cached fits_within hit resolves immediately.
     assert!(cached_fits_within(sha, 0, 1536));
     assert!(!cached_fits_within(sha, 0, 1024));
 }

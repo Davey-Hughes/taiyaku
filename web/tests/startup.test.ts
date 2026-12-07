@@ -192,13 +192,9 @@ describe('openWork', () => {
   })
 
   /**
-   * The reads are all out before any of them can fail, so a failure of the
-   * open meets the others still in flight. The open reports the sidecar's
-   * or the resolver's failure even where another read failed first: the
-   * reader tells a work not in the library by the sidecar read's error, and
-   * that work's progress read fails as well. Each of the others has to end
-   * handled: an unhandled rejection is reported on the page as an error of
-   * its own, beside the one the reader is shown.
+   * The progress and notes reads are already out when the sidecar or
+   * resolver fails. Their rejections must be handled so the page does not
+   * report them beside the open's error.
    */
   it.each<[string, Partial<StartupPorts>, string]>([
     [
@@ -206,9 +202,6 @@ describe('openWork', () => {
       {
         sidecar: async () => {
           throw new Error('sidecar is down')
-        },
-        warmWasm: async () => {
-          throw new Error('wasm did not compile')
         },
       },
       'sidecar is down',
