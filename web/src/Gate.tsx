@@ -40,6 +40,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Unauthenticated, me, whenSignedOut, type Me } from './api'
 import { forgetBack } from './back'
+import { cancelBookHover } from './bookHover'
 import { leaveBookPreload } from './bookPreload'
 import { GateContext } from './gate'
 import { Login } from './Login'
@@ -75,6 +76,7 @@ export function Gate({ children }: GateProps) {
         // record outlive the unmount below the gate, and what they keep was
         // the account's that read it: the feed's may be an administrator's,
         // naming paths.
+        cancelBookHover()
         leaveBookPreload()
         emptyReads()
         resetScanFeed()
@@ -96,6 +98,7 @@ export function Gate({ children }: GateProps) {
   // in flight for the account signing out is dropped when it lands, and a
   // book's notes write it left queued never goes under the next account.
   const signOut = useCallback(() => {
+    cancelBookHover()
     leaveBookPreload()
     emptyReads()
     resetScanFeed()

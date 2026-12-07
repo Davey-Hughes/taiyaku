@@ -3,7 +3,6 @@
  * panel it opens (O283). A file of its own so that every grid that draws a
  * volume draws this one tile and its one panel.
  */
-import { Link } from 'react-router'
 import { useBrowsePrefs } from './browseModule'
 import { Cover } from './Cover'
 import { useGate } from './gate'
@@ -13,9 +12,9 @@ import {
   unreadable,
   type WorkCard,
 } from './library'
-import { readerLinkProps } from './readerLink'
 import type { PanelState } from './volumePanel'
 import { VolumePanel } from './VolumePanel'
+import { VolumeReaderLink } from './VolumeReaderLink'
 
 /**
  * The cover, and the marks on it — the part of a grid tile shared by
@@ -184,7 +183,7 @@ export function VolumeTile({
             <span className="unreadable">files missing — cannot be opened</span>
           </span>
         ) : (
-          <Link {...readerLinkProps(w)}>
+          <VolumeReaderLink work={w}>
             <VolumeCover
               w={w}
               shown={shown}
@@ -193,7 +192,7 @@ export function VolumeTile({
             />
             <span className="title">{w.title}</span>
             {meta !== undefined && <span className="meta">{meta}</span>}
-          </Link>
+          </VolumeReaderLink>
         )}
         {panel !== 'button' && download}
         {panel === 'button' && (

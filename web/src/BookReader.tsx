@@ -3449,31 +3449,62 @@ export function Sentences({
   upright?: boolean
   asideAfter?: (n: number) => ReactNode
 }) {
-  const drawn = { work, edition, furigana, imageVersion }
-  return pieces(
-    block.text,
-    block.sentences,
-    highlights,
-    block.marks,
-    found,
-    upright,
-  ).map((piece, j) => {
-    if (piece.sentence === undefined) {
-      return <Runs key={j} runs={piece.runs} {...drawn} />
-    }
-    const n = first + piece.sentence
+  const { text, sentences, marks } = block
+  const runProps = { work, edition, furigana, imageVersion }
+  const sentence = (j: number, index: number, words: ReactNode) => {
+    const n = first + index
     return (
       <Fragment key={j}>
         <span
           data-sentence={n}
           data-lit={(lit && n >= lit[0] && n < lit[1]) || undefined}
         >
-          <Runs runs={piece.runs} {...drawn} />
+          {words}
         </span>
         {asideAfter?.(n)}
       </Fragment>
     )
-  })
+  }
+
+  // Only slices the general renderer would draw as one plain text run.
+  if (
+    !marks?.length &&
+    !highlights.length &&
+    !found &&
+    !upright &&
+    sentences.every(
+      ([start, end], i) =>
+        Number.isInteger(start) &&
+        Number.isInteger(end) &&
+        start >= (i === 0 ? 0 : sentences[i - 1][1]) &&
+        start < end &&
+        end <= text.length,
+    )
+  ) {
+    const plain = (key: number, words: string) => (
+      <Runs key={key} runs={words} {...runProps} />
+    )
+    if (sentences.length === 0) return text ? [plain(0, text)] : null
+    const drawn: ReactNode[] = []
+    let at = 0
+    for (const [i, [start, end]] of sentences.entries()) {
+      if (at < start) drawn.push(plain(drawn.length, text.slice(at, start)))
+      const key = drawn.length
+      drawn.push(sentence(key, i, plain(key, text.slice(start, end))))
+      at = end
+    }
+    if (at < text.length) drawn.push(plain(drawn.length, text.slice(at)))
+    return drawn
+  }
+
+  return pieces(text, sentences, highlights, marks, found, upright).map(
+    (piece, j) => {
+      const words = <Runs key={j} runs={piece.runs} {...runProps} />
+      return piece.sentence === undefined
+        ? words
+        : sentence(j, piece.sentence, words)
+    },
+  )
 }
 
 /**

@@ -1,8 +1,8 @@
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { firstSentences } from '../src/book'
-import * as bookNotes from '../src/bookNotes'
 import { BookReader } from '../src/BookReader'
+import { Runs } from '../src/BookRuns'
 import { land } from './support/async'
 import './support/dialog'
 import { mount } from './support/mount'
@@ -10,12 +10,11 @@ import { fakeStorage } from './support/storage'
 
 // How many of a book's blocks the reader draws again for one thing a reader
 // does. An edition runs to thousands of blocks, and drawing them all again is
-// what a size step, a page turn or a sentence read aloud must not cost, so
-// each test counts the blocks whose words are cut into runs (`pieces`, once a
-// block) rather than timing anything.
-vi.mock('../src/bookNotes', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../src/bookNotes')>()
-  return { ...real, pieces: vi.fn(real.pieces) }
+// what a size step, a page turn or a sentence read aloud must not cost.
+// Both plain and annotated text go through Runs, so the count covers both.
+vi.mock('../src/BookRuns', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/BookRuns')>()
+  return { ...real, Runs: vi.fn(real.Runs) }
 })
 // Compared, each row draws a few blocks of every edition, and numbering a
 // whole edition's sentences for each row would cost the rows times the
@@ -44,7 +43,7 @@ const book = {
               sentences: [[0, 9]],
             }
           : {
-              text: 'Who asked. Nobody knew.',
+              text: `Who is ${String(i).padStart(2, '0')}? Nobody knew.`,
               heading: false,
               sentences: [
                 [0, 10],
@@ -124,12 +123,30 @@ function press(key: string) {
   })
 }
 
-/** How many blocks have had their words drawn since the last count. */
-function drawn(): number {
-  const pieces = vi.mocked(bookNotes.pieces)
-  const count = pieces.mock.calls.length
-  pieces.mockClear()
-  return count
+/** The words each run renderer received since the last count. */
+function drawn() {
+  const calls = vi.mocked(Runs)
+  const words = calls.mock.calls.map(([{ edition, runs }]) => ({
+    edition,
+    text:
+      typeof runs === 'string' ? runs : runs.map((run) => run.text).join(''),
+  }))
+  calls.mockClear()
+  return words
+}
+
+function blockStarts(edition: keyof typeof translated.editions) {
+  return translated.editions[edition].blocks.map(
+    ({ text, sentences: [[start, end]] }) => text.slice(start, end),
+  )
+}
+
+/** Each fixture block starts with one render of its first sentence. */
+function blocksDrawn(words: ReturnType<typeof drawn>, edition: 'en' | 'de') {
+  const starts = new Set(blockStarts(edition))
+  return words
+    .filter((word) => word.edition === edition && starts.has(word.text))
+    .map((word) => word.text)
 }
 
 /**
@@ -206,6 +223,7 @@ function voices() {
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', fakeStorage())
+  vi.mocked(Runs).mockClear()
 })
 
 afterEach(() => {
@@ -217,7 +235,9 @@ describe('the blocks the reader draws again', () => {
   it('draws every block when the book opens', async () => {
     // THE CONTROL: the count sees the blocks the reader draws.
     await opened()
-    expect(drawn()).toBeGreaterThanOrEqual(BLOCKS)
+    expect(new Set(blocksDrawn(drawn(), 'en'))).toEqual(
+      new Set(blockStarts('en')),
+    )
   })
 
   it('draws none again for a text size step', async () => {
@@ -230,7 +250,7 @@ describe('the blocks the reader draws again', () => {
     drawn()
     press('=')
     expect(size()).toBe('20px')
-    expect(drawn()).toBe(0)
+    expect(drawn()).toEqual([])
   })
 
   it('draws none again for a text size step, compared', async () => {
@@ -247,10 +267,12 @@ describe('the blocks the reader draws again', () => {
       host.querySelectorAll('.book-text[data-compared] .book-row'),
     ).toHaveLength(BLOCKS)
     // Both columns' blocks, the count's control.
-    expect(drawn()).toBeGreaterThanOrEqual(2 * BLOCKS)
+    const initial = drawn()
+    expect(blocksDrawn(initial, 'en').length).toBeGreaterThanOrEqual(BLOCKS)
+    expect(blocksDrawn(initial, 'de').length).toBeGreaterThanOrEqual(BLOCKS)
     press('=')
     expect(size()).toBe('20px')
-    expect(drawn()).toBe(0)
+    expect(drawn()).toEqual([])
   })
 
   it('numbers a compared edition’s sentences once each time it draws the rows, not once a row', async () => {
@@ -260,20 +282,19 @@ describe('the blocks the reader draws again', () => {
     )
     const numbered = vi.mocked(firstSentences)
     numbered.mockClear()
-    drawn()
     const host = await opened(translated)
     expect(
       host.querySelectorAll('.book-text[data-compared] .book-row'),
     ).toHaveLength(BLOCKS)
     // The German edition, which is compared but not read, so only the rows
-    // number its sentences; its block 15 alone starts "Offen", drawn once
+    // number its sentences; the first sentence of block 15 is drawn once
     // each time the rows are.
     const german = numbered.mock.calls.filter(([blocks]) =>
       blocks.some((block) => block.text.startsWith('Offen')),
     )
-    const drawings = vi
-      .mocked(bookNotes.pieces)
-      .mock.calls.filter(([text]) => text.startsWith('Offen'))
+    const drawings = blocksDrawn(drawn(), 'de').filter(
+      (text) => text === 'Offen ist.',
+    )
     expect(drawings.length).toBeGreaterThan(0)
     expect(german).toHaveLength(drawings.length)
   })
@@ -287,7 +308,7 @@ describe('the blocks the reader draws again', () => {
     )
     act(() => contents?.click())
     expect(contents?.getAttribute('aria-expanded')).toBe('true')
-    expect(drawn()).toBe(0)
+    expect(drawn()).toEqual([])
   })
 
   it('draws again only the block holding the sentence read aloud', async () => {
@@ -299,7 +320,9 @@ describe('the blocks the reader draws again', () => {
     drawn()
     speech.starts()
     expect(host.querySelectorAll('[data-sentence][data-lit]')).toHaveLength(1)
-    expect(drawn()).toBeLessThanOrEqual(2)
+    const blocks = blocksDrawn(drawn(), 'en')
+    expect(blocks.length).toBeGreaterThan(0)
+    expect(blocks.length).toBeLessThanOrEqual(2)
   })
 
   it('draws again only the blocks a peek leaves and goes to', async () => {
@@ -316,14 +339,10 @@ describe('the blocks the reader draws again', () => {
     drawn()
     doubleTap(sentence(5), 120_000)
     expect(peekedIn()).toBe('5')
-    // The blocks of the edition read, not the peek's own words, which are
-    // the German edition's.
-    const english = new Set(book.editions.en.blocks.map((block) => block.text))
-    const blocks = vi
-      .mocked(bookNotes.pieces)
-      .mock.calls.filter(([text]) => english.has(text))
-    expect(blocks.length).toBeGreaterThan(0)
-    expect(blocks.length).toBeLessThanOrEqual(2)
+    expect(blocksDrawn(drawn(), 'en').sort()).toEqual([
+      'Who is 03?',
+      'Who is 05?',
+    ])
   })
 
   it('leaves a block whose hidden translation is tapped open undrawn as reading aloud moves on elsewhere', async () => {
@@ -346,8 +365,10 @@ describe('the blocks the reader draws again', () => {
     drawn()
     speech.starts()
     expect(host.querySelectorAll('[data-sentence][data-lit]')).toHaveLength(1)
-    const pieces = vi.mocked(bookNotes.pieces).mock.calls
-    expect(pieces.length).toBeGreaterThan(0)
-    expect(pieces.filter(([text]) => text.startsWith('Offen'))).toEqual([])
+    const translations = drawn().filter(({ edition }) => edition === 'de')
+    expect(translations.length).toBeGreaterThan(0)
+    expect(translations.filter(({ text }) => text.startsWith('Offen'))).toEqual(
+      [],
+    )
   })
 })
