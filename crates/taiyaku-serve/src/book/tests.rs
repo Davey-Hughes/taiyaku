@@ -405,18 +405,15 @@ async fn pins_hold_only_against_the_works_own_hub() {
         )
     };
     let characters = HashSet::new();
-    let (book, left_out) = document(
-        &tmp.join("books"),
-        &Inputs {
-            work: &work,
-            sidecar: &seen,
-            pinned_to: "en",
-            pins: &pins,
-            book_keys: &books,
-            characters: &characters,
-        },
-    )
-    .unwrap();
+    let inputs = Inputs {
+        work: &work,
+        sidecar: &seen,
+        pinned_to: "en",
+        pins: &pins,
+        book_keys: &books,
+        characters: &characters,
+    };
+    let (book, left_out) = document(&tmp.join("books"), &inputs, book_editions(&inputs)).unwrap();
     assert!(left_out.is_empty(), "{left_out:?}");
     assert_eq!(book["hub"], "fr");
     let to_ko = book["alignments"]
@@ -1075,19 +1072,8 @@ fn illustrated(dir: &std::path::Path) -> Arc<crate::ServeState> {
 async fn image(
     state: &Arc<crate::ServeState>,
     principal: crate::auth::Principal,
-    at: (&str, &str),
-    if_none_match: Option<&str>,
-) -> Response {
-    image_at_version(state, principal, at, if_none_match, None).await
-}
-
-/// [`image`], its address carrying `?v=` where `version` is given.
-async fn image_at_version(
-    state: &Arc<crate::ServeState>,
-    principal: crate::auth::Principal,
     (edition, index): (&str, &str),
     if_none_match: Option<&str>,
-    version: Option<&str>,
 ) -> Response {
     let mut extensions = axum::http::Extensions::new();
     extensions.insert(principal);
@@ -1101,9 +1087,7 @@ async fn image_at_version(
     get_book_image(
         State(Arc::clone(state)),
         AxPath(("t".to_string(), edition.to_string(), index.to_string())),
-        axum::extract::Query(BookImageQuery {
-            v: version.map(str::to_string),
-        }),
+        axum::extract::Query(BookImageQuery { v: None }),
         headers,
         extensions,
     )
@@ -2527,44 +2511,52 @@ async fn two_book_requests_that_miss_an_alignment_together_align_it_once() {
 /// carrying any other version, another edition's included, is revalidated.
 #[tokio::test]
 async fn book_image_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
     let tmp = crate::test_support::Fixture::new("book-image-v");
-    let state = illustrated(&tmp);
+    let app = crate::routes::build_router(illustrated(&tmp));
     let en =
         crate::cover::book_image_version(&crate::test_support::sha256_of(&tmp.join("en.epub")));
     let ko =
         crate::cover::book_image_version(&crate::test_support::sha256_of(&tmp.join("ko.epub")));
-    let freshness = |response: &Response| {
-        response
-            .headers()
-            .get(axum::http::header::CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
+    let ask = |version: Option<&str>, if_none_match: Option<&str>| {
+        let mut uri = "/api/works/t/en/book/images/0".to_string();
+        if let Some(version) = version {
+            uri.push_str("?v=");
+            uri.push_str(version);
+        }
+        let mut request = Request::get(uri).header(
+            header::AUTHORIZATION,
+            crate::test_support::fixture_authorization(),
+        );
+        if let Some(tag) = if_none_match {
+            request = request.header(header::IF_NONE_MATCH, tag);
+        }
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
     };
 
-    let matching = image_at_version(&state, reader(), ("en", "0"), None, Some(&en)).await;
+    let matching = ask(Some(&en), None).await;
     assert_eq!(matching.status(), StatusCode::OK);
     assert_eq!(
-        freshness(&matching).as_deref(),
+        header_of(&matching, header::CACHE_CONTROL).as_deref(),
         Some(crate::routes::COVER_CACHE_CONTROL)
     );
-    let tag = matching
-        .headers()
-        .get(axum::http::header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .expect("the image's tag")
-        .to_string();
-    let revalidated = image_at_version(&state, reader(), ("en", "0"), Some(&tag), Some(&en)).await;
+    let tag = header_of(&matching, header::ETAG).expect("the image's tag");
+    let revalidated = ask(Some(&en), Some(&tag)).await;
     assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(
-        freshness(&revalidated).as_deref(),
+        header_of(&revalidated, header::CACHE_CONTROL).as_deref(),
         Some(crate::routes::COVER_CACHE_CONTROL)
     );
 
     for version in [Some("stale"), Some(ko.as_str()), None] {
-        let response = image_at_version(&state, reader(), ("en", "0"), None, version).await;
+        let response = ask(version, None).await;
         assert_eq!(response.status(), StatusCode::OK, "{version:?}");
         assert_eq!(
-            freshness(&response).as_deref(),
+            header_of(&response, header::CACHE_CONTROL).as_deref(),
             Some(crate::routes::PAGE_CACHE_CONTROL),
             "{version:?}"
         );
@@ -2703,6 +2695,16 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
             "{sha256}'s read is kept on disk"
         );
     }
+    let kept_en = books.join(format!("{en_sha}-read-v{version}.zst"));
+    // Old enough to pass the one-day use refresh interval.
+    let old_use = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&kept_en)
+        .and_then(|file| file.set_modified(old_use))
+        .expect("backdates the kept book");
+    let modified = || std::fs::metadata(&kept_en).unwrap().modified().unwrap();
+    let before = modified();
     let kept: Vec<String> = std::fs::read_dir(&books)
         .expect("the books directory")
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -2727,6 +2729,10 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
     // Caches of their own, empty, as a restarted server's are.
     let (reads, aligns) = (read_cache(), align_cache());
     let again_en = read_in(&reads, Some(&books), &en_sha, &en).expect("en is restored");
+    assert!(
+        modified() > before,
+        "a restore records use of the kept book"
+    );
     let again_fr = read_in(&reads, Some(&books), &fr_sha, &fr).expect("fr is restored");
     let again_found = aligned_in(
         &aligns,
@@ -2748,6 +2754,35 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
     assert_eq!(*again_en, *first_en);
     assert_eq!(*again_fr, *first_fr);
     assert_eq!(*again_found, *first_found);
+}
+
+#[test]
+fn an_empty_unheld_read_slot_is_evicted_past_kept() {
+    let tmp = crate::test_support::Fixture::new("book-read-orphan");
+    let cache = read_cache();
+    let orphan = ("orphan".to_string(), tmp.join("orphan.epub"));
+    cache
+        .lock()
+        .unwrap()
+        .insert(orphan.clone(), Slot::default());
+
+    for n in 0..KEPT {
+        let path = taiyaku_read::test_support::epub(
+            &tmp,
+            &format!("{n}.epub"),
+            &[&format!("Book {n} after an orphan.")],
+        );
+        let sha256 = crate::test_support::sha256_of(&path);
+        let _reads = HeldReads::of(&sha256, 0).evicting();
+        read_in(&cache, None, &sha256, &path).expect("each book reads");
+    }
+
+    let mut cached = cache.lock().unwrap();
+    assert!(
+        cached.get(&orphan).is_none(),
+        "the orphan is the oldest slot"
+    );
+    assert_eq!(cached.len(), KEPT);
 }
 
 #[test]
@@ -3487,6 +3522,23 @@ async fn a_document_sent_compressed_decodes_to_the_document_and_is_what_the_laye
     assert_eq!(layer_gzip.1.as_deref(), Some("gzip"));
     assert!(brotli == layer_brotli.2, "brotli as the layer sends it");
     assert!(gzip == layer_gzip.2, "gzip as the layer sends it");
+}
+
+#[tokio::test]
+async fn short_json_uses_identity_below_the_layer_threshold() {
+    for accept in ["gzip", "br"] {
+        for (len, expected) in [(31, None), (32, Some(accept))] {
+            let body = bytes::Bytes::from(format!("\"{}\"", "x".repeat(len - 2)));
+            let (status, layer, _) = through_the_layer(&body, accept).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(layer.as_deref(), expected, "{len} bytes, {accept}: layer");
+            assert_eq!(
+                coding_of(&body, &accepting(accept)).name(),
+                expected,
+                "{len} bytes, {accept}: book",
+            );
+        }
+    }
 }
 
 /// [`negotiated`] picks the coding the compression layer picks, for each way

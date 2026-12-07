@@ -1655,6 +1655,28 @@ fn a_zip_renamed_over_the_path_during_a_read_is_read_afresh_after_it() {
     serves_new_zip(&path);
 }
 
+#[test]
+fn directory_walk_calls_back_before_opening_each_directory() {
+    let dir = TempDir::new("directory-walk");
+    let root = dir.join("work");
+    let chapter = root.join("chapter");
+    let replacement = loose_files(&dir, "replacement", &["new.jpg"]);
+    let mut visited = Vec::new();
+    let pages = directory_page_paths_walked(&root, &mut |path| {
+        visited.push(path.to_path_buf());
+        if path == root {
+            loose_files(&dir, "work", &["chapter/old.jpg"]);
+        } else if path == chapter {
+            std::fs::rename(&chapter, dir.join("old-chapter")).unwrap();
+            std::fs::rename(&replacement, &chapter).unwrap();
+        }
+    })
+    .expect("the callback creates the root before the walk opens it");
+
+    assert_eq!(visited, [root, chapter.clone()]);
+    assert_eq!(pages, [chapter.join("new.jpg")]);
+}
+
 /// A directory work is listed once and served from that listing while every
 /// directory the walk read is unchanged, so an edit one level down, which
 /// leaves the work's own directory as it was, has to reach the next read: no

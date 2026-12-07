@@ -3,8 +3,8 @@ import { rules, selectors } from '../support/css'
 
 /**
  * A selector with a `:has()` in a compound before a subject that names nothing
- * (`names`) makes Chromium restyle the whole document on every insertion or
- * title, and a reader's open draws tens of thousands of elements
+ * makes Chromium restyle the whole document on every insertion or title
+ * write, and a reader's open draws tens of thousands of elements
  * (`docs/notes.md`, "Reader streaming, part 1"). Whether one such rule costs
  * anything depends on the rest of the sheet, so the shape is refused in every
  * stylesheet whatever else is there. `../restyle.browser.test.tsx` measures
@@ -41,15 +41,16 @@ function compounds(selector: string): string[] {
   return list
 }
 
+type SubjectShape = 'named' | 'unnamed' | 'costly'
+
 /**
- * Whether `compound` names a type, class, id or attribute outside `:not()`,
- * `:has()` and the `:nth-*()` pseudo-classes, or holds an `:is()` or
- * `:where()` each of whose arguments' subjects does. Any functional
- * pseudo-class but `:is()` and `:where()` is passed over whole: `:not()`,
- * `:has()` and `:nth-*()` by the rule, and `:dir()` and the like because
- * their arguments are not selectors.
+ * A type, class, id or attribute constrains the entire subject, even when
+ * an `:is()` or `:where()` beside it has a costly alternative. Those
+ * functions also constrain the subject if every alternative names its own.
+ * Other functional pseudo-classes don't name the subject.
  */
-function names(compound: string): boolean {
+function subjectShape(compound: string): SubjectShape {
+  let shape: SubjectShape = 'unnamed'
   let i = 0
   while (i < compound.length) {
     const char = compound[i]
@@ -65,29 +66,50 @@ function names(compound: string): boolean {
           else if (compound[end] === ')') depth--
           end++
         }
-        const argument = compound.slice(i + head.length, end - 1)
-        if (
-          (name === 'is' || name === 'where') &&
-          selectors(argument).every((one) => names(compounds(one).at(-1) ?? ''))
-        ) {
-          return true
+        if (name === 'is' || name === 'where') {
+          const argument = compound.slice(i + head.length, end - 1)
+          const alternatives = selectors(argument).map(selectorShape)
+          if (alternatives.every((one) => one === 'named')) return 'named'
+          if (alternatives.includes('costly')) shape = 'costly'
         }
       }
       i = end
     } else if (/[.#[a-z]/i.test(char)) {
-      return true
+      return 'named'
     } else {
       i++
     }
   }
-  return false
+  return shape
 }
 
-/** Whether `selector` has the shape above. */
-function costlyHas(selector: string): boolean {
+function selectorShape(selector: string): SubjectShape {
   const list = compounds(selector)
-  const subject = list.pop() ?? ''
-  return list.some((one) => one.includes(':has(')) && !names(subject)
+  const shape = subjectShape(list.pop() ?? '')
+  if (shape === 'unnamed' && list.some((one) => one.includes(':has('))) {
+    return 'costly'
+  }
+  return shape
+}
+
+function costlyHas(prelude: string): boolean {
+  // Escapes and attributes keep their naming effect without exposing their
+  // contents as syntax. Match escapes first so `\[` can't open an attribute.
+  // A CRLF after a hex escape counts as a single terminator.
+  const opaque = prelude.replace(
+    /\\(?:[\da-f]{1,6}(?:\r\n|[ \t\n\r\f])?|.)|\[(?:[^\]"'\\]|\\.|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*\]/gis,
+    (token) => (token.startsWith('\\') ? 'x' : '[]'),
+  )
+  return selectors(opaque).some(
+    (selector) => selectorShape(selector) === 'costly',
+  )
+}
+
+function costlyPreludes(css: string): string[] {
+  // Only the first space after a hex escape is part of the escape.
+  return rules(css, { rawPrelude: true })
+    .filter(({ prelude }) => costlyHas(prelude))
+    .map(({ prelude }) => prelude.trim())
 }
 
 describe('a :has() that restyles the whole document', () => {
@@ -103,7 +125,7 @@ describe('a :has() that restyles the whole document', () => {
   })
 
   it.each([
-    // The seven that restyled a reader's whole document.
+    // Pseudo-class-only subjects after a compound with `:has()`.
     'section:has(.callout[data-over-focus], .linked[data-over-focus]) :focus-visible',
     '.dir-browser:has(> .reading) > :not(.reading)',
     '.reader-readout:has(> .reader-help) > :first-child',
@@ -115,6 +137,16 @@ describe('a :has() that restyles the whole document', () => {
     'section:has(.c) :where(a, :hover):focus-visible',
     // The `:has()` need not be in the compound just before the subject.
     '.a:has(.b) .c :focus-visible',
+    // The combinator can be inside one of the subject's alternatives.
+    '.x :is(.a:has(.b) *, .target)',
+    '.x :where(.a:has(.b) > *)',
+    '.x :is(:where(.a:has(.b) > *))',
+    // Escaped brackets in a class do not start or end an attribute.
+    String.raw`.x :is(.row\[open\]:has(.b)[data-anchor] *)`,
+    String.raw`.x :is(.row\[:has(.b) *)`,
+    String.raw`.x :where(.row\]:has(.b) > *)`,
+    // A class name can hold a comma without ending the alternative.
+    String.raw`.x :is(.a:has(.b).row\,3 *)`,
   ])('flags %s', (selector) => {
     expect(costlyHas(selector)).toBe(true)
   })
@@ -125,7 +157,16 @@ describe('a :has() that restyles the whole document', () => {
     '.continue > ul > li:has(:focus-visible) > .panel-open',
     // A `:has()` in the subject alone.
     ':has(> .callout)',
-    // The nine that took the seven's place.
+    '.x :is(.a:has(.b))',
+    // An independently named subject or a named alternative target.
+    '.x :is(.a:has(.b) *).target',
+    '.x :where(.a:has(.b) .target, *)',
+    // Attribute contents cannot introduce a pseudo-class or an alternative.
+    '.x :is([data-note=":has()"] *)',
+    '.x :is(.a:has(.b) :where([aria-label="Items, 3"]))',
+    // An escaped backslash leaves the following attribute opener unescaped.
+    String.raw`.x :is(.row\\[data-note=":has()"] *)`,
+    // Typed focus targets and subjects after an attribute-based condition.
     'section:has(.callout[data-over-focus], .linked[data-over-focus]) :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible',
     '.dir-browser[data-slow] > :not(.reading)',
     '.reader-readout[data-help] > :first-child',
@@ -139,12 +180,21 @@ describe('a :has() that restyles the whole document', () => {
     expect(costlyHas(selector)).toBe(false)
   })
 
+  it('flags a descendant after a hex escape terminator in a stylesheet', () => {
+    const selector = String.raw`.x :is(.row:has(.b).name\5b  :hover)`
+    expect(costlyPreludes(`${selector} { color: red; }`)).toEqual([selector])
+  })
+
+  it('passes a hex escape terminator alone in a stylesheet', () => {
+    const selector = String.raw`.x :is(.row:has(.b).name\5b :hover)`
+    expect(costlyPreludes(`${selector} { color: red; }`)).toEqual([])
+    const withCrlf = selector.replace(' :hover', '\r\n:hover')
+    expect(costlyPreludes(`${withCrlf} { color: red; }`)).toEqual([])
+  })
+
   it('is in no stylesheet', () => {
     const costly = Object.entries(SOURCES).flatMap(([file, css]) =>
-      rules(css)
-        .flatMap(({ prelude }) => selectors(prelude))
-        .filter(costlyHas)
-        .map((selector) => `${file}: ${selector}`),
+      costlyPreludes(css).map((prelude) => `${file}: ${prelude}`),
     )
     expect(costly).toEqual([])
   })

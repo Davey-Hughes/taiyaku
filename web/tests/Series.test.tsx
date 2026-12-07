@@ -63,6 +63,12 @@ vi.mock('../src/library', async (importOriginal) => ({
   search: vi.fn(),
 }))
 
+// Link focus should exercise the card and panel without importing reader Wasm.
+vi.mock('../src/routeChunks', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/routeChunks')>()),
+  preloadReaderForPath: vi.fn(),
+}))
+
 vi.mock('../src/matches', () => ({
   splitMatch: vi.fn(),
   undoSplit: vi.fn(),

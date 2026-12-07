@@ -10,11 +10,10 @@ import { useGate } from './gate'
 import {
   type EditionCard,
   editionDownload,
-  readerPath,
   unreadable,
   type WorkCard,
 } from './library'
-import { preloadReaderForPath } from './routeChunks'
+import { readerLinkProps } from './readerLink'
 import type { PanelState } from './volumePanel'
 import { VolumePanel } from './VolumePanel'
 
@@ -185,11 +184,7 @@ export function VolumeTile({
             <span className="unreadable">files missing — cannot be opened</span>
           </span>
         ) : (
-          <Link
-            to={readerPath(w)}
-            onPointerEnter={() => preloadReaderForPath(readerPath(w))}
-            onFocus={() => preloadReaderForPath(readerPath(w))}
-          >
+          <Link {...readerLinkProps(w)}>
             <VolumeCover
               w={w}
               shown={shown}

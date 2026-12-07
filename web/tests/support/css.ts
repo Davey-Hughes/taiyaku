@@ -1,23 +1,8 @@
 /**
- * Shared parsing for the tests that read a stylesheet's own text rather than
- * render it. Its callers are `../index.css.test.ts`, `../theme.test.ts`,
- * `../classNames.test.ts`, `../builtStylesheet.test.ts`, and `../styles/`'s
- * `base.css.test.ts`, `admin-rules.css.test.ts`, `admin-config.css.test.ts`,
- * `admin-proposals.css.test.ts`, `admin-account.css.test.ts`,
- * `library.css.test.ts`, `phoneLayout.css.test.ts`, `reader.css.test.ts`,
- * `settings.css.test.ts`, `shell.css.test.ts` and `tokens.css.test.ts`.
- *
- * **Every one of them is a `.ts` in the `node` project, and that is a
- * constraint rather than a coincidence.** Vitest's default `css: false`
- * stubs a `?raw` CSS import to the empty string, and only that project
- * carries the `css.include` line turning it off — so the same import that
- * hands a caller here the whole stylesheet hands a `.test.tsx` beside it
- * `''`, and every `rules()` count over it silently becomes zero. The rule is
- * about the **jsdom** project, not about the extension:
- * `../AcceptForm.browser.test.tsx` imports `../src/styles/tokens.css?raw`
- * into a `.tsx` and is fine, because the `browser` project does not stub CSS
- * either. What must not happen is a stylesheet assertion in the
- * project that does.
+ * Read `?raw` stylesheets in the `node` project. Its `css.include` setting
+ * keeps Vitest from stubbing the stylesheet to `''`, which would silently
+ * turn every `rules()` count into zero in `jsdom`. The `browser` project
+ * also reads the text: `../AcceptForm.browser.test.tsx` uses `tokens.css?raw`.
  *
  * Comments are stripped and each rule is split into its prelude and its
  * body; a caller that needs individual selectors or what one of them styles
@@ -31,16 +16,22 @@ export function withoutComments(css: string): string {
 
 /**
  * Every rule in `css`: its prelude (whitespace collapsed to single spaces and
- * trimmed) and its body, the raw text between its braces. The prelude cannot
- * contain `;`, so a top-level `@import url(…);` is never swallowed into the
- * next rule's prelude; the body cannot contain `{` or `}`, so an at-rule that
- * wraps other rules — `@media`, `@supports` — never itself matches as one
- * rule, and only the rules nested inside it do. An at-rule with no nested
- * block, such as `@font-face`, matches like any other rule, prelude and all.
+ * trimmed unless `rawPrelude` is set) and its body, the raw text between
+ * its braces. The prelude cannot contain `;`, so a top-level `@import url(…);`
+ * is never swallowed into the next rule's prelude. The body cannot contain
+ * `{` or `}`, so only the rules nested inside `@media`, `@supports` and
+ * similar wrappers match. An at-rule with no nested block, such as
+ * `@font-face`, matches like any other rule, prelude and all.
  */
-export function rules(css: string): Array<{ prelude: string; body: string }> {
+export function rules(
+  css: string,
+  { rawPrelude = false }: { rawPrelude?: boolean } = {},
+): Array<{ prelude: string; body: string }> {
   return [...withoutComments(css).matchAll(/([^{};]+)\{([^{}]*)\}/g)].map(
-    (m) => ({ prelude: m[1].replace(/\s+/g, ' ').trim(), body: m[2] }),
+    (m) => ({
+      prelude: rawPrelude ? m[1] : m[1].replace(/\s+/g, ' ').trim(),
+      body: m[2],
+    }),
   )
 }
 

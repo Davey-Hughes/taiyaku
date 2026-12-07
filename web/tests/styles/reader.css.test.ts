@@ -553,6 +553,50 @@ describe('the progress line and its mark (O216, O286)', () => {
   })
 })
 
+describe('the reader readout', () => {
+  const FINE = '@media (any-pointer: fine)'
+
+  it.each([
+    ['.reader-help', 'display', 'inline-grid'],
+    [
+      '.reader-readout[data-help] > :first-child',
+      'margin-inline-start',
+      'auto',
+    ],
+    [
+      '.reader-readout[data-buttons] > :nth-last-child(1 of :not(.reader-help)):has(+ .reader-help)',
+      'margin-inline-end',
+      '0',
+    ],
+  ])('gives %s %s: %s when Help is shown', (prelude, property, value) => {
+    expect(
+      atRulesOf(readerSource, prelude)
+        .filter(({ at }) => at === FINE)
+        .flatMap(({ body }) => valuesOf(body, property)),
+    ).toEqual([value])
+  })
+
+  it.each([
+    ['.reader-readout[data-buttons]', 'justify-content', 'flex-start'],
+    ['.reader-readout[data-buttons]', 'overflow-x', 'auto'],
+    ['.reader-readout[data-buttons]', 'scrollbar-width', 'none'],
+    [
+      '.reader-readout[data-buttons] > :first-child',
+      'margin-inline-start',
+      'auto',
+    ],
+    [
+      '.reader-readout[data-buttons] > :nth-last-child(1 of :not(.reader-help))',
+      'margin-inline-end',
+      'auto',
+    ],
+    ['.reader-readout[data-buttons]::-webkit-scrollbar', 'display', 'none'],
+    ['.reader-readout[data-buttons] :focus-visible', 'outline-offset', '-2px'],
+  ])('gives %s %s: %s for the book controls', (prelude, property, value) => {
+    expect(declared(readerSource, prelude, property)).toEqual([value])
+  })
+})
+
 describe('the strip’s rail', () => {
   /**
    * O138. `Filmstrip.test.tsx` holds that the rail wears the class and

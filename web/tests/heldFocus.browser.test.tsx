@@ -565,7 +565,7 @@ describe('a directory’s page, held controls in a real browser', () => {
   })
 
   it.each([1280, 390])(
-    'lays a refusal of Remove from Manga…, pressed with Enter, over that button’s row and not Remove this directory’s, its focus and ring kept beneath it, and takes it away as the hold that refused it ends, so that a real mouse press on the button opens its dialog again, the 409 having its library’s status read again, at %i',
+    'lays a refusal of Remove from Manga… over its focused button, draws the ring on the callout and clears it when the hold ends, at %i',
     async (width) => {
       const both = [
         { id: 1, name: 'Manga' },
@@ -645,7 +645,12 @@ describe('a directory’s page, held controls in a real browser', () => {
         false,
       ])
       expect(document.activeElement).toBe(unlink)
+      expect(unlink.matches(':focus-visible')).toBe(true)
       expect(said.parentElement?.hasAttribute('data-over-focus')).toBe(true)
+      expect(getComputedStyle(unlink).outlineStyle).toBe('none')
+      const ring = getComputedStyle(said)
+      expect(ring.outlineStyle).toBe('solid')
+      expect(ring.outlineWidth).toBe('2px')
 
       await act(async () => {
         status.resolve({ ...idle(1), moves_held: true })

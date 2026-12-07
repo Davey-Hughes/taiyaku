@@ -29,7 +29,6 @@ import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import { useGate } from './gate'
 import {
   firstScreenCovers,
-  readerPath,
   type SeriesCard,
   unreadable,
   type WorkCard,
@@ -37,8 +36,8 @@ import {
 } from './library'
 import { messageOf } from './message'
 import { seriesPageRead } from './pageReads'
+import { readerLinkProps } from './readerLink'
 import { useReseat } from './reseat'
-import { preloadReaderForPath } from './routeChunks'
 import { useKeptScroll } from './scrollKeeper'
 import { PageLoading } from './settingsLayout'
 import { useDocumentTitle } from './title'
@@ -172,13 +171,7 @@ function Table({
                     </span>
                   </>
                 ) : (
-                  <Link
-                    to={readerPath(w)}
-                    onPointerEnter={() => preloadReaderForPath(readerPath(w))}
-                    onFocus={() => preloadReaderForPath(readerPath(w))}
-                  >
-                    {w.title}
-                  </Link>
+                  <Link {...readerLinkProps(w)}>{w.title}</Link>
                 )}
                 {w.aligned && (
                   <span className="aligned" title="has an aligned edition">

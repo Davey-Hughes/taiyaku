@@ -36807,6 +36807,14 @@ the plan, and the few figures taken.
 - **O298 is narrowed, not closed.** Books and alignments survive a restart
   under `<cache_root>/books/`, but a pin still moves the book's tag, so the
   reader is sent the whole book again.
+
+  The disk cache for book reads uses the last scanned digest; the in-memory
+  slot also includes the path (O334). If a book is replaced in place while the
+  scan still records the old digest, a persisted read can be restored under
+  that digest without rehashing the source, provided its path still exists.
+  On a cold miss, the server can read the replacement and persist it under
+  the old digest if the book read and image listing succeed. The hot-path review
+  accepted that window; O56 describes what a scan can miss.
 - **A screen for a chunk that did not load, `ChunkFailed.tsx`**, which the
   plan did not have. With the readers and the screens under Configuration in
   chunks of their own, a tab left open across a deploy asks for chunk names
@@ -36889,21 +36897,29 @@ task's report sits beside it (none of them committed).
   elements in the largest `UpdateLayoutTree` for each change with the sheet
   as at the base, 11–20 with the seven removed and 0–1 with every `:has()`
   removed (1 run each).
-- **The guards** (Task 3). `web/tests/styles/hasRestyle.css.test.ts` (node
-  project) reads every stylesheet under `web/src` and fails on a selector
-  with `:has(` in a compound before its subject when the subject compound
-  names no type, class, id or attribute outside `:not()`, `:has()` and the
-  `:nth-*()` pseudo-classes. An `:is()` or `:where()` names one only when
-  every argument's subject does. It cannot see a rule inside CSS nesting
-  (`web/src` has none), or a `:has()` inside the subject's own `:is()` or
-  `:where()` (`review-t3.md`).
+- **The guards as run in Part 1** (Task 3). `web/tests/styles/hasRestyle.css.test.ts`
+  (node project) read every stylesheet under `web/src` and failed on a
+  selector with `:has(` in a compound before a subject that names no type,
+  class, id or attribute. A subject's `:is()` or `:where()` counted as naming
+  one only when every argument's subject did. The rule reader could not
+  resolve a parent selector in native CSS nesting (`task-3-report.md`), and
+  the selector check missed the costly shape inside the subject's own
+  `:is()` or `:where()` (`review-t3.md`).
   `web/tests/restyle.browser.test.tsx` (browser project, Chromium) builds a
   60,021-element open with `index.css`, traces three changes (a `<p>` in
   `.book-text`, a `<div>` appended to `body`, a title write) and fails
-  when one restyles 1% of the elements or more. On the branch they restyle
+  when one restyles 1% of the elements or more. In the Part 1 runs they restyled
   17, 15 and 11, and with any one of the seven put back, 60,017–60,018 each
   (1 run each, load 120–124, `task-3-report.md`). CI does not run the
   browser project.
+
+The static guard now also checks for the costly shape inside alternatives
+of a subject's `:is()` or `:where()`, including when those functions are
+nested. A type, class, id or attribute on the enclosing subject still
+constrains it. This guard treats attribute contents and escapes as opaque
+before splitting selectors. It alone asks for the raw rule prelude so the
+space that terminates a hex escape stays distinct from a following
+descendant combinator. The native CSS nesting limit still applies.
 
 ### The seven replacements
 
@@ -36942,7 +36958,9 @@ Tasks 1 and 2 took 57 screenshots of the states these rules style, before and
 after, and compared them pixel by pixel. In the last comparison, after Task 2,
 all 57 were equal. On the way, single shots had differed in 1 to 13 pixels by
 1/255 or 2/255, between two runs with the old stylesheet as well as between the
-old and the new (`task-1-report.md`, `task-2-report.md`, load 20–138).
+old and the new (`task-1-report.md`, `task-2-report.md`). Load ranged from
+about 20 to 138 in the runs with a recorded reading; the first two
+old-stylesheet comparison pairs have no recorded load.
 
 ### What restyles the document after a book's draw (Task 4)
 
@@ -37087,9 +37105,12 @@ in ms, with the range, from navigation unless the row says otherwise.
 | a class toggled on `body` | 9 | 0.0 (0.0–0.1) | 0.0 (0.0–0.1) |
 | One Piece v14 at slot 20, two pages: page drawn | 3 | 76.7 (72.0–91.3) | 80.1 (72.0–83.5) |
 | the same, phone-like link: page drawn | 5 | 761.5 (748.2–765.9) | 580.4 (573.8–583.3) |
-| pages 20 and 21 sent | 5 | 407.9, 407.6 | 405.2, 405.2 |
-| pages 20 and 21 done | 5 | 753.4, 776.3 | 580.0, 591.0 |
+| page 20 sent | 5 | 407.9 (401.1–413.2) | 405.2 (399.3–407.6) |
+| page 21 sent | 5 | 407.6 (400.9–412.9) | 405.2 (399.2–407.3) |
+| page 20 done | 5 | 753.4 (747.6–758.2) | 580.0 (573.3–582.9) |
+| page 21 done | 5 | 776.3 (770.1–780.8) | 591.0 (584.8–593.3) |
 | the first fetch-ahead image started | 5 | 408.8 (402.0–414.5) | 592.6 (585.7–595.2) |
+| the first fetch-ahead request sent | 5 | 409.1 (402.2–414.7) | 593.1 (586.2–595.5) |
 | the same with fetch-ahead off: page drawn | 3 | 577.7 (575.4–581.6) | 575.4 (575.2–582.3) |
 
 Where War and Peace's scrolled open goes, profiled (5 runs per arm, each row

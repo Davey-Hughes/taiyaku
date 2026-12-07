@@ -1500,9 +1500,8 @@ function App({
     1 / view.w,
   )
 
-  // Whether the view the reader opened on has drawn, set once per mount by
-  // the effect beside `toldDrawn`'s. Declared here rather than beside it
-  // because the prefetch effect below lists it in its dependencies.
+  // Whether a view has settled for the first time, latched by the effect
+  // beside `toldDrawn`'s. Declared here because fetch-ahead depends on it.
   const [viewSettled, setViewSettled] = useState(false)
 
   // Warms the browser's own cache for the slots `modules/prefetch.ts`'s
@@ -1532,10 +1531,8 @@ function App({
   // biome-ignore lint/correctness/useExhaustiveDependencies: the three `session?.state.*` deps are triggers, not closure reads — this effect reads `sessionRef.current` and exists to re-run the prefetch window when the position moves. Removing them, which is what this rule suggests, would prefetch once and never again.
   useEffect(() => {
     const current = sessionRef.current
-    // Nothing is warmed until the view the reader opened on has drawn
-    // (`viewSettled`), so that view's pages go out alone rather than sharing
-    // the link with the window's: they are what the reader is waiting for, and
-    // the window is only a guess at what comes next.
+    // Until a view settles, its pages go out alone: they are what the reader
+    // is waiting for, and the window only guesses what comes next.
     if (!current || !viewSettled) return
     const shownNow = display(current.state, current.resolver)
     // Which pages are worth warming — groups rather than slots, and empty in
@@ -1774,12 +1771,11 @@ function App({
     return () => area.removeEventListener('load', tell, true)
   }, [hasSession, onDrawn])
 
-  // Lets fetch-ahead go (the prefetch effect above) once the view the reader
-  // opened on has drawn: every image in the page area loaded or failed, so a
-  // facing page is waited for too, and a broken page does not hold it back
-  // for good. Scroll mode lets it go at once: it warms nothing there
-  // (`prefetchTargets`), and its lazy pages may never all load. Once per
-  // mount, as `toldDrawn` is.
+  // Lets fetch-ahead go when the view on screen first settles, even after an
+  // early turn. A facing page counts too, and a failed image counts as settled
+  // so it cannot hold the window back. Scroll mode lets it go at once: it
+  // warms nothing there (`prefetchTargets`), and its lazy pages may never all
+  // load. Once per mount, as `toldDrawn` is.
   useEffect(() => {
     const area = pageAreaRef.current
     if (!hasSession || area === null || viewSettled) return

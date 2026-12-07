@@ -14328,6 +14328,8 @@ async fn until(ready: impl Fn() -> bool, what: &str) {
 }
 
 /// How many requests are queued for a generation permit.
+/// The count is process-wide: check queue or order mutations under nextest's
+/// isolation, or run one case at a time under plain Cargo.
 fn queued_for_a_permit() -> usize {
     crate::cover::GENERATION_LIMIT.waiting()
 }
