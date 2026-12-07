@@ -10,8 +10,13 @@ import {
   vi,
 } from 'vitest'
 import { lookUpAt } from '../src/api'
-import { bookImageUrl, CARDS_WAIT_MS, type CharacterCard } from '../src/book'
-import { selectionIn } from '../src/bookNotes'
+import {
+  bookImageUrl,
+  CARDS_WAIT_MS,
+  type CharacterCard,
+  type Mark,
+} from '../src/book'
+import * as bookNotes from '../src/bookNotes'
 import {
   clearBookPreload,
   preloadBook,
@@ -607,6 +612,96 @@ describe('BookReader', () => {
     expect(scrolledTo()).toEqual(['0'])
     expect(host.querySelector('.reader-top-bar')).toBeNull()
     expect(document.title).toContain('The Book')
+  })
+
+  it('draws plain blocks without building runs, keeping text nodes and absolute sentence IDs', async () => {
+    const pieces = vi.spyOn(bookNotes, 'pieces')
+    const text = ' \tA😀 \n B!  '
+    const { host } = await opened(undefined, {
+      ...book,
+      editions: {
+        en: {
+          ...book.editions.en,
+          blocks: [
+            book.editions.en.blocks[0],
+            {
+              text,
+              heading: false,
+              sentences: [
+                [2, 5],
+                [8, 9],
+                [9, 10],
+              ],
+              marks: [],
+            },
+            { text: ' no sentences here ', heading: false, sentences: [] },
+          ],
+        },
+      },
+      alignments: [],
+    })
+    const nodes = host.querySelector('[data-block="1"] [data-text]')?.childNodes
+    expect(
+      Array.from(nodes ?? [], (node) => [
+        node instanceof Element ? node.getAttribute('data-sentence') : null,
+        node.textContent,
+      ]),
+    ).toEqual([
+      [null, ' \t'],
+      ['1', 'A😀'],
+      [null, ' \n '],
+      ['2', 'B'],
+      ['3', '!'],
+      [null, '  '],
+    ])
+    const unsplit = host.querySelector('[data-block="2"] [data-text]')
+    expect(unsplit?.textContent).toBe(' no sentences here ')
+    expect(unsplit?.children).toHaveLength(0)
+    expect(pieces).not.toHaveBeenCalled()
+  })
+
+  it('keeps a native selection in the second sentence when a delayed highlight lands on the first', async () => {
+    const { fetch } = server(undefined, sentenced)
+    const notes = deferred<Response>()
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+      url === '/api/works/w/notes' ? notes.promise : fetch(url, init),
+    )
+    Element.prototype.scrollIntoView = vi.fn()
+    const host = mount(<BookReader work="w" onLeave={() => {}} />)
+    await land()
+    const second = host.querySelector('[data-block="1"] [data-sentence="2"]')
+    const text = second?.firstChild
+    if (!text) throw new Error('The second sentence has no text node')
+    const selection = window.getSelection()
+    if (!selection) throw new Error('No native selection')
+    const range = document.createRange()
+    range.setStart(text, 0)
+    range.setEnd(text, 6)
+    selection.removeAllRanges()
+    selection.addRange(range)
+    onTestFinished(() => selection.removeAllRanges())
+    expect(selection.toString()).toBe('Nobody')
+
+    const highlight = bookNotes.newNote('en', 1, 'yellow', new Date(0), {
+      start: 0,
+      end: 3,
+    })
+    await flush(() =>
+      notes.resolve(
+        Response.json(
+          { work: 'w', notes: [highlight] },
+          { headers: { etag: '"notes"' } },
+        ),
+      ),
+    )
+    await land()
+    expect(host.querySelector('[data-sentence="1"] mark')?.textContent).toBe(
+      'Who',
+    )
+    expect(selection.toString()).toBe('Nobody')
+    expect(second?.firstChild).toBe(text)
+    expect(selection.anchorNode).toBe(text)
+    expect(selection.focusNode).toBe(text)
   })
 
   it('resumes the saved edition at its saved block', async () => {
@@ -6334,7 +6429,9 @@ describe('a block’s marks', () => {
     const text = '坊ちゃんの話'
     const plain = await opened(undefined, marked(text, []))
     select(plain.host, 0, 1, 4)
-    const unmarked = selectionIn(plain.host.querySelector('.book-text'))
+    const unmarked = bookNotes.selectionIn(
+      plain.host.querySelector('.book-text'),
+    )
     expect(unmarked?.range).toEqual({ start: 1, end: 4 })
     const { host } = await opened(
       undefined,
@@ -6365,9 +6462,9 @@ describe('a block’s marks', () => {
     window.getSelection()?.removeAllRanges()
     window.getSelection()?.addRange(range)
     expect(window.getSelection()?.toString()).toBe('ちゃん')
-    expect(selectionIn(host.querySelector('.book-text'))?.range).toEqual(
-      unmarked?.range,
-    )
+    expect(
+      bookNotes.selectionIn(host.querySelector('.book-text'))?.range,
+    ).toEqual(unmarked?.range)
   })
 
   it('draws no reading with furigana off, the base text as it is', async () => {
@@ -8103,6 +8200,111 @@ describe('a book’s images set in links', () => {
   })
 })
 
+describe('sentences requiring general run construction', () => {
+  it.each<{
+    reason: string
+    sentences?: [number, number][]
+    text?: string
+    marks?: Mark[]
+    highlights?: Note[]
+    found?: [number, number]
+    upright?: boolean
+    html: string
+  }>([
+    {
+      reason: 'an empty sentence',
+      sentences: [[1, 1]],
+      html: '1<span data-sentence="4"></span>2abc',
+    },
+    {
+      reason: 'overlap',
+      sentences: [
+        [0, 3],
+        [2, 5],
+      ],
+      html: '<span data-sentence="4">12a</span><span data-sentence="5">abc</span>',
+    },
+    {
+      reason: 'reordered sentences',
+      sentences: [
+        [2, 5],
+        [0, 2],
+      ],
+      html: '12<span data-sentence="4">abc</span><span data-sentence="5">12</span>abc',
+    },
+    {
+      reason: 'out-of-bounds limits',
+      sentences: [[-1, 6]],
+      html: '<span data-sentence="4">12abc</span>',
+    },
+    {
+      reason: 'fractional limits',
+      sentences: [[0.5, 2.5]],
+      html: '<span data-sentence="4">12</span>abc',
+    },
+    {
+      reason: 'a mark',
+      marks: [{ kind: 'italic', start: 0, end: 2 }],
+      html: '<span data-sentence="4"><i>12</i>abc</span>',
+    },
+    {
+      reason: 'a highlight',
+      highlights: [
+        {
+          id: 'highlight',
+          edition: 'en',
+          slot: 0,
+          text: { start: 0, end: 2 },
+          color: 'yellow',
+          body: '',
+          created: '1970-01-01T00:00:00.000Z',
+          updated: '1970-01-01T00:00:00.000Z',
+        },
+      ],
+      html: '<span data-sentence="4"><mark data-note="highlight">12</mark>abc</span>',
+    },
+    {
+      reason: 'a search match',
+      found: [2, 5],
+      html: '<span data-sentence="4">12<mark class="book-found">abc</mark></span>',
+    },
+    {
+      reason: 'upright text',
+      upright: true,
+      text: '12 ',
+      sentences: [[0, 2]],
+      html: '<span data-sentence="4"><span class="book-upright">12</span></span> ',
+    },
+  ])(
+    'draws $reason with general runs',
+    ({
+      sentences = [[0, 5]],
+      text = '12abc',
+      marks,
+      highlights = [],
+      upright,
+      found,
+      html,
+    }) => {
+      const pieces = vi.spyOn(bookNotes, 'pieces')
+      const host = mount(
+        <Sentences
+          block={{ text, heading: false, sentences, marks }}
+          first={4}
+          highlights={highlights}
+          work="w"
+          edition="en"
+          furigana
+          found={found}
+          upright={upright}
+        />,
+      )
+      expect(host.innerHTML.replace(/ style="[^"]*"/g, '')).toBe(html)
+      expect(pieces).toHaveBeenCalledOnce()
+    },
+  )
+})
+
 describe('a search match lit in a block', () => {
   it('draws .book-found around exactly the match, leaving selection offsets alone', () => {
     const block = {
@@ -8155,7 +8357,7 @@ describe('a search match lit in a block', () => {
       range.setEnd(...point(to, true))
       window.getSelection()?.removeAllRanges()
       window.getSelection()?.addRange(range)
-      const got = selectionIn(on)?.range
+      const got = bookNotes.selectionIn(on)?.range
       window.getSelection()?.removeAllRanges()
       return got
     }
