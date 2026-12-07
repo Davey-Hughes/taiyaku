@@ -1,9 +1,12 @@
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { openBook } from '../src/book'
+import { leaveBookPreload, preloadBook } from '../src/bookPreload'
 import { SCAN_POLL_MS } from '../src/config'
 import type { LibraryStatus } from '../src/library'
 import {
   gridRead,
+  invalidateLibraryViews,
   LIBRARIES,
   LIBRARY_STATUS,
   libraryScan,
@@ -513,6 +516,60 @@ describe('the scan feed', () => {
     await wait(0)
     expect([whileOut, drawn(host)]).toEqual([[['3'], 2], ['4']])
   })
+
+  it.each(['scan end', 'library view invalidation'] as const)(
+    '%s discards the pending book snapshot before reread',
+    async (change) => {
+      const routes = holdRoutes(STATUS, GRID)
+      const feed = serveFeed(idle(3))
+      const fetch = globalThis.fetch
+      const response = deferred<Response>()
+      let signal: AbortSignal | null | undefined
+      const abortedAtGridRead: (boolean | undefined)[] = []
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input === GRID) abortedAtGridRead.push(signal?.aborted)
+        if (input !== '/api/works/w/book') return fetch(input, init)
+        if (init?.priority !== 'low')
+          return Promise.resolve(Response.json({ title: 'Fresh book' }))
+        signal = init.signal
+        return response.promise
+      })
+      const host = mount(
+        <>
+          <StatusAndGrid />
+          <Ended />
+        </>,
+      )
+      await wait(0)
+      routes.answer(STATUS, 0, mangaStatus(false))
+      routes.answer(GRID, 0, gridOf(0))
+      await wait(0)
+      preloadBook('w')
+      const opened = openBook('w', () => true)
+      try {
+        if (change === 'scan end') {
+          feed.answer(idle(4))
+          await wait(FEED_IDLE_MS)
+        } else {
+          void invalidateLibraryViews()
+          await wait(0)
+        }
+
+        expect(drawn(host)).toEqual(['3'])
+        response.resolve(
+          Response.json({ title: 'Old book' }, { headers: { etag: '"old"' } }),
+        )
+        expect((await opened).title).toBe('Fresh book')
+        expect(abortedAtGridRead).toEqual([undefined, true])
+        routes.answer(GRID, 1, gridOf(1))
+        if (change === 'scan end') routes.answer(STATUS, 1, mangaStatus(true))
+        await wait(0)
+        expect(drawn(host)).toEqual([change === 'scan end' ? '4' : '3'])
+      } finally {
+        leaveBookPreload()
+      }
+    },
+  )
 
   it.each([
     ['the status', 'the grid'],

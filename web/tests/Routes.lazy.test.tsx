@@ -29,7 +29,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BENEATH, BENEATH_ADDRESS, CAME_FROM } from '../src/back'
 import type { SeriesCard, WorkCard, WorkDetail } from '../src/library'
 import { ABOUT } from './support/about'
-import { settleUntil } from './support/async'
+import { deferred, settleUntil } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
 import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
@@ -741,6 +741,78 @@ describe('preloadReaderForPath', () => {
       [1, 1],
     ])
   })
+})
+
+describe('the speculative book at a committed route', () => {
+  async function pending(work = 'v2') {
+    const cache = await import('../src/bookPreload')
+    const response = deferred<Response>()
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async (_url, init) =>
+        new Headers(init?.headers).get('if-none-match') === '"book"'
+          ? new Response(null, { status: 304, headers: { etag: '"book"' } })
+          : response.promise,
+      )
+    vi.stubGlobal('fetch', fetch)
+    cache.preloadBook(work)
+    const signal = fetch.mock.calls[0][1]?.signal
+    if (!signal) throw new Error('No speculative request signal')
+    return { cache, response, signal }
+  }
+
+  it.each(['/book/v3', '/read/v2'])(
+    'leaves a pending preload for a different reader before the new chunk resolves (%s)',
+    async (path) => {
+      await at(['/'])
+      const { signal, cache } = await pending()
+      try {
+        await act(async () => navigate?.(path))
+        expect(signal.aborted).toBe(true)
+      } finally {
+        cache.clearBookPreload()
+      }
+    },
+  )
+
+  it('preserves an unclaimed entry across library routes', async () => {
+    await at(['/'])
+    const { cache, response, signal } = await pending()
+    try {
+      await act(async () => navigate?.('/series/7'))
+      await act(async () => navigate?.('/?library=1'))
+      response.resolve(Response.json({}, { headers: { etag: '"book"' } }))
+      const body = await cache.takeBookPreload('v2', () => true)
+      expect(await body?.text()).toBe('{}')
+      expect(signal.aborted).toBe(false)
+    } finally {
+      cache.clearBookPreload()
+    }
+  })
+
+  it.each(['an unclaimed', 'a claimed'] as const)(
+    'abandons %s request when backing out',
+    async (claim) => {
+      const host = await at(['/'])
+      const { cache, signal } = await pending()
+      try {
+        await act(async () => navigate?.('/book/%762'))
+        expect(host.querySelector('[data-testid="book"]')).toBeNull()
+        expect(signal.aborted).toBe(false)
+        const claimed =
+          claim === 'a claimed'
+            ? cache.takeBookPreload('v2', () => true)
+            : undefined
+        if (claim === 'a claimed') expect(claimed).toBeInstanceOf(Promise)
+        const outcome = claimed?.catch((error: unknown) => error)
+        await act(async () => navigate?.(-1))
+        expect(signal.aborted).toBe(true)
+        if (outcome) expect(await outcome).toMatchObject({ name: 'AbortError' })
+      } finally {
+        cache.clearBookPreload()
+      }
+    },
+  )
 })
 
 /** Each link that opens a reader, where it is drawn, and the reader it opens. */

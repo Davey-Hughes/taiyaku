@@ -15,16 +15,25 @@
  * hand. The wasm module is a module-level ES import, so it initialises once per
  * *page* and a remount costs a sidecar fetch and a resolver construction.
  */
-import { Activity, type ReactNode, useContext, useState } from 'react'
+import {
+  Activity,
+  type ReactNode,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import {
   Navigate,
   Route,
   Routes,
   UNSAFE_LocationContext,
   useLocation,
+  useMatch,
   useParams,
 } from 'react-router'
 import { type Destination, useBack, useBackTracker } from './back'
+import { leaveBookPreload, leaveOtherBookPreload } from './bookPreload'
 import { readsSeriesUnder } from './browseModule'
 import { useGate } from './gate'
 import {
@@ -277,6 +286,19 @@ export function AppRoutes() {
   useBackTracker()
   const { page, reveals, readerDrawn } = useKeptPages()
   const { pathname } = useLocation()
+  const isReader = readerAt(pathname)
+  const matchedBook = useMatch(BOOK_READER_PATH)
+  const bookWork = isReader ? matchedBook?.params.work : undefined
+  const previousBook = useRef<string | undefined>(undefined)
+  useLayoutEffect(() => {
+    // A reader chunk may still be loading. Use the committed route to
+    // abandon competing or departed work before a reader's passive fetch.
+    if (bookWork !== undefined) leaveOtherBookPreload(bookWork)
+    else if (isReader) leaveBookPreload()
+    else if (previousBook.current !== undefined)
+      leaveBookPreload(previousBook.current)
+    previousBook.current = bookWork
+  }, [bookWork, isReader])
   return (
     <>
       {page && (
@@ -290,7 +312,7 @@ export function AppRoutes() {
           </UNSAFE_LocationContext.Provider>
         </Activity>
       )}
-      {readerAt(pathname) && (
+      {isReader && (
         <ReaderDrawn value={readerDrawn}>{READER_ROUTES}</ReaderDrawn>
       )}
     </>

@@ -34,6 +34,7 @@ import {
   useNavigationType,
   useSearchParams,
 } from 'react-router'
+import { preloadBook } from './bookPreload'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import { useContinueRow } from './continueRow'
 import { Cover } from './Cover'
@@ -45,6 +46,7 @@ import {
   editionDownload,
   firstScreenCovers,
   type Grid,
+  hasBookEdition,
   type HomeLists,
   type LibraryStatus,
   libraryParam,
@@ -457,7 +459,8 @@ export function Library() {
   useKeptScroll(searching ? !searchWait : ready, { library: true })
 
   const { panel } = prefs
-  const mayDownload = useGate()?.who.can_download === true
+  const who = useGate()?.who
+  const mayDownload = who?.can_download === true
   const rowPanelId = useId()
   // A close by Escape, or by the card leaving the row's view, gives focus
   // back to the card's `i`, or in `on-select` mode, which draws none, to
@@ -542,6 +545,29 @@ export function Library() {
     () => continuing?.filter((w) => !unreadable(w)),
     [continuing],
   )
+  const firstBook =
+    stripDrawn && who?.can_stream === true
+      ? panelCards?.find(hasBookEdition)
+      : undefined
+  const keyboardLast = useRef(true)
+  const canPreload = firstBook !== undefined
+  useEffect(() => {
+    if (!canPreload) return
+    // As in focus.ts, read the modality on capture before a press moves
+    // focus, including presses on controls that stop the event bubbling.
+    const key = () => {
+      keyboardLast.current = true
+    }
+    const press = () => {
+      keyboardLast.current = false
+    }
+    window.addEventListener('keydown', key, true)
+    window.addEventListener('pointerdown', press, true)
+    return () => {
+      window.removeEventListener('keydown', key, true)
+      window.removeEventListener('pointerdown', press, true)
+    }
+  }, [canPreload])
   const rowPanel = useVolumePanel({
     mode: panel,
     works: panelCards,
@@ -754,7 +780,8 @@ export function Library() {
               <h2>Continue</h2>
               <ul ref={continueList}>
                 {home.continuing.map((w, i) => {
-                  const lost = unreadable(w)
+                  const link = unreadable(w) ? undefined : readerLinkProps(w)
+                  const lost = link === undefined
                   const selects = !lost && panel === 'on-select'
                   const drawsPanel = openCard?.slug === w.slug
                   return (
@@ -791,7 +818,26 @@ export function Library() {
                           </span>
                         </span>
                       ) : (
-                        <Link {...readerLinkProps(w)}>
+                        <Link
+                          {...link}
+                          onPointerEnter={
+                            w === firstBook
+                              ? (event) => {
+                                  link.onPointerEnter()
+                                  if (event.pointerType === 'mouse')
+                                    preloadBook(w.slug)
+                                }
+                              : link.onPointerEnter
+                          }
+                          onFocus={
+                            w === firstBook
+                              ? () => {
+                                  link.onFocus()
+                                  if (keyboardLast.current) preloadBook(w.slug)
+                                }
+                              : link.onFocus
+                          }
+                        >
                           <ContinueCard w={w} eager={i < firstRow} />
                         </Link>
                       )}

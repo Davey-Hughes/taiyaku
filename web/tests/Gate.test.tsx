@@ -12,11 +12,14 @@ import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { getJson, type Me } from '../src/api'
 import { forgetBack } from '../src/back'
+import { openBook } from '../src/book'
+import { leaveBookPreload, preloadBook } from '../src/bookPreload'
 import { Gate } from '../src/Gate'
 import { useGate } from '../src/gate'
 import { entryOf, read, readSet } from '../src/reads'
 import { type ScanFeed, useScanFeed } from '../src/scanFeed'
 import { lastLibraryAddress, useKeptScroll } from '../src/scrollKeeper'
+import { deferred } from './support/async'
 import { mount, rerender } from './support/mount'
 import { feedJob, serveFeed } from './support/scanFeed'
 
@@ -298,6 +301,41 @@ describe('the sign-in gate', () => {
     await settle()
     expect(guarded(host)).toBe('7/true')
   })
+
+  it.each(['sign-out', 'accepted viewer'] as const)(
+    '%s aborts a pending book opening before old bytes can be used',
+    async (boundary) => {
+      const { calls } = server(ADMIN)
+      const fetch = globalThis.fetch
+      const response = deferred<Response>()
+      let signal: AbortSignal | null | undefined
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input !== '/api/works/w/book') return fetch(input, init)
+        calls.push(input)
+        signal = init?.signal
+        return response.promise
+      })
+      const host = boundary === 'sign-out' ? await show() : undefined
+      preloadBook('w')
+      const opened = openBook('w', () => true).catch((why: unknown) => why)
+      try {
+        if (host) await click(host, 'sign-out')
+        else expect(guarded(await show())).toBe('7/true')
+
+        const abortedBeforeAnswer = signal?.aborted
+        response.resolve(
+          Response.json({ title: 'Old book' }, { headers: { etag: '"old"' } }),
+        )
+        expect(await opened).toMatchObject({ name: 'AbortError' })
+        expect(abortedBeforeAnswer).toBe(true)
+        expect(
+          calls.filter((call) => call === '/api/works/w/book'),
+        ).toHaveLength(1)
+      } finally {
+        leaveBookPreload()
+      }
+    },
+  )
 
   /** Spec §3.9: what the store keeps was read for the account that read it. */
   it('empties the read store on signing out', async () => {
