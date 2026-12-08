@@ -174,12 +174,12 @@ export function RuleList({
             {/* **A label of its own, with no words — O157.** The box has no
                 visible label, only its `aria-label`, so under a coarse pointer
                 the 24px box would be the whole tap target. `admin.css` grows
-                this label to 44×44 and leaves the box drawn at its own size;
-                the `aria-label` stays the box's name. The size is all it leaves
-                alone: the label takes its 44px of the row's layout, so the
-                rule's name has less width beside it and a long one can wrap one
-                line more. At a fine pointer the label is a flex box that draws
-                the box where it would sit without one. */}
+                this label to at least 44×44 without enlarging the box itself;
+                the `aria-label` stays the box's name. The label takes 44px of
+                the row's width, leaving less room beside it for a long name.
+                At a fine pointer the label centres the box in a band the
+                height of the first name line, with no native block margins
+                to offset it. */}
             <label className="enable">
               {/* Held from the send, as `AccountPage.tsx`'s boxes are
                   (O159): `aria-disabled` draws nothing on a box, and the
