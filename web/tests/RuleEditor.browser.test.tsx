@@ -293,6 +293,72 @@ describe('the Rules screen’s width', () => {
     return el
   }
 
+  it.each(['fine', 'coarse'] as const)(
+    'aligns the checkbox and number with the first line of a wrapped name under a %s pointer',
+    async (pointer) => {
+      if (pointer === 'coarse') onTestFinished(coarseRulesOn())
+      const host = await rulesAt(390, [
+        {
+          ...rule,
+          kept_seed: true,
+          note: 'Series from the first directory under the library root',
+        },
+      ])
+      const row = find(host, '.rule-row')
+      const label = find(row, 'label.enable')
+      const checkbox = find(label, 'input[type="checkbox"]')
+      const ordinal = find(row, '.ordinal')
+      const name = find(row, '.rule-name')
+      const range = document.createRange()
+      range.selectNodeContents(name)
+      const lines = range.getClientRects()
+      expect(lines[lines.length - 1].top).toBeGreaterThan(lines[0].top)
+      expect(
+        find(row, '.kept-seed').getBoundingClientRect().height,
+      ).toBeGreaterThan(0)
+      const painted = checkbox.getBoundingClientRect()
+      range.selectNodeContents(ordinal)
+      const centerY = (rect: DOMRect) => rect.top + rect.height / 2
+      for (const [part, rect] of [
+        ['checkbox', painted],
+        ['number', range.getBoundingClientRect()],
+      ] as const) {
+        expect
+          .soft(Math.abs(centerY(rect) - centerY(lines[0])), `${part} center`)
+          .toBeLessThanOrEqual(1)
+      }
+
+      if (pointer === 'coarse') {
+        const target = label.getBoundingClientRect()
+        expect(target.width).toBeGreaterThanOrEqual(44)
+        expect(target.height).toBeGreaterThanOrEqual(44)
+        expect(painted.width).toBe(24)
+        expect(painted.height).toBe(24)
+        expect(
+          Math.abs(
+            painted.left + painted.width / 2 - (target.left + target.width / 2),
+          ),
+        ).toBeLessThanOrEqual(1)
+        const x = target.left + target.width / 2
+        const y = target.top + 2
+        expect(y).toBeLessThan(painted.top)
+        expect(document.elementFromPoint(x, y)).toBe(label)
+
+        const enabled = page.getByRole('checkbox', { name: 'rule 1 enabled' })
+        await expect.element(enabled).toBeChecked()
+        await act(async () => {
+          await userEvent.click(label, {
+            position: {
+              x: x - target.left - label.clientLeft,
+              y: y - target.top - label.clientTop,
+            },
+          })
+        })
+        await expect.element(enabled).not.toBeChecked()
+      }
+    },
+  )
+
   /** The list's box, the rule's pane's box and the preview's box. */
   const boxesOf = (host: HTMLElement) => ({
     list: find(host, '.editor-panes > .settings-section:nth-child(1)'),

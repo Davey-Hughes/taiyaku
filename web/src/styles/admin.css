@@ -1016,6 +1016,7 @@
  * and it is the only affordance CSS can give a `draggable` element: it has
  * no state a rule can hook while a drag is in flight. */
 .rule-row {
+  --rule-enable-target: 0px;
   display: flex;
   align-items: start;
   gap: var(--space-2);
@@ -1046,20 +1047,27 @@
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* Share the centre of the name's first line, or the taller touch target.
+   In the ordinal's line-height, 1lh refers to the row's line height. */
 .rule-row .ordinal {
   color: var(--muted);
   font-size: var(--text-meta);
   font-variant-numeric: tabular-nums;
+  line-height: max(1lh, var(--rule-enable-target));
   min-width: 1.25em;
   text-align: right;
 }
 
-/* O157's wordless label around the enable box. A flex box so that, outside
- * the coarse block that grows it to 44×44, it draws the box where it would
- * sit with no label. Without a display of its own the label holds the box in
- * a line box, which puts the box lower (`docs/notes.md` "Admin follow-ups"). */
 .rule-row .enable {
   display: flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: max(1lh, var(--rule-enable-target));
+}
+
+/* The native block margins are asymmetric, even on the styled checkbox. */
+.rule-row .enable input {
+  margin-block: 0;
 }
 
 /* The disclosure is the whole line, so it stops looking like a button — the
@@ -1071,6 +1079,7 @@
   flex-direction: column;
   gap: 1px;
   padding: 0;
+  padding-block-start: max(0px, (var(--rule-enable-target) - 1lh) / 2);
   border: 0;
   background: none;
   color: inherit;
@@ -2992,11 +3001,12 @@
     translate: -50% -50%;
   }
 
+  .rule-row {
+    --rule-enable-target: 44px;
+  }
+
   .rule-row .enable {
-    display: inline-grid;
-    place-items: center;
-    min-inline-size: 44px;
-    min-block-size: 44px;
+    min-inline-size: var(--rule-enable-target);
   }
 
   :where(.proposals, .config) input[type="checkbox"],
