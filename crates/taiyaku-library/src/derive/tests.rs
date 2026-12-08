@@ -2123,11 +2123,17 @@ fn a_volume_less_work_still_matches_itself_on_the_next_derive() {
     // first takes it, `content_key` moves with it, and `import` inserts a
     // second work — leaving the reader's progress and notes on the first.
     //
-    // Both roots are directories of one library, where one one-shot in two
-    // directories is one work.
+    // Both roots are placed in one series so their volume-less editions share
+    // a series-scoped `Alone::Path` key across roots.
     let first = oneshot("derive-oneshot-a", 3);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (50, 'prefix', 'Oneshot/', 'path', 'Oneshot')",
+        [],
+    )
+    .expect("series rule for the volume-less work");
     let root =
         scan::add_root_in(&conn, first.path(), scan::InLibrary::Named("Manga")).expect("add");
     scan::scan_root(&conn, &root).expect("scan");
@@ -2177,8 +2183,8 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
             Some(2.0),
             None,
             Some("Ignored"),
-            "a/x.cbz",
-            std::path::Path::new("/r/a/x.cbz")
+            1,
+            "a/x.cbz"
         ),
         (
             Some("Alpha".to_string()),
@@ -2190,14 +2196,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
     // With no volume, the captured title comes before the path, so two
     // translations a rule titles alike are one work.
     assert_eq!(
-        derive::own_key(
-            Some("Alpha"),
-            None,
-            None,
-            Some("Book"),
-            "a/y.cbz",
-            std::path::Path::new("/r/a/y.cbz")
-        ),
+        derive::own_key(Some("Alpha"), None, None, Some("Book"), 1, "a/y.cbz"),
         (
             Some("Alpha".to_string()),
             None,
@@ -2206,19 +2205,73 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
         ),
     );
     assert_eq!(
-        derive::own_key(
-            Some("Alpha"),
-            None,
-            None,
-            None,
-            "a/z.cbz",
-            std::path::Path::new("/r/a/z.cbz")
-        ),
+        derive::own_key(Some("Alpha"), None, None, None, 1, "a/z.cbz"),
         (
             Some("Alpha".to_string()),
             None,
             None,
             Some(derive::Alone::Path("a/z.cbz".to_string())),
+        ),
+    );
+    // In no series, untitled entries include their root so equal relative
+    // paths in unrelated roots stay apart, while an explicit title capture
+    // under the same parent scope still groups across roots.
+    assert_eq!(
+        derive::own_key(None, None, None, None, 1, "raw-mono"),
+        (
+            None,
+            None,
+            None,
+            Some(derive::Alone::InRoot {
+                root_id: 1,
+                rel_path: "raw-mono".to_string(),
+            }),
+        ),
+    );
+    assert_eq!(
+        derive::own_key(None, None, None, None, 2, "raw-mono"),
+        (
+            None,
+            None,
+            None,
+            Some(derive::Alone::InRoot {
+                root_id: 2,
+                rel_path: "raw-mono".to_string(),
+            }),
+        ),
+    );
+    assert_eq!(
+        derive::own_key(None, None, None, None, 1, ""),
+        (
+            None,
+            None,
+            None,
+            Some(derive::Alone::InRoot {
+                root_id: 1,
+                rel_path: String::new(),
+            }),
+        ),
+    );
+    assert_ne!(
+        derive::own_key(None, None, None, None, 1, ""),
+        derive::own_key(None, None, None, None, 2, ""),
+    );
+    assert_eq!(
+        derive::own_key(
+            None,
+            None,
+            None,
+            Some("Stone"),
+            1,
+            "Author/Stone [en]/a.cbz"
+        ),
+        derive::own_key(
+            None,
+            None,
+            None,
+            Some("Stone"),
+            2,
+            "Author/Stone [ko]/b.cbz"
         ),
     );
 }
@@ -2234,14 +2287,7 @@ fn own_keys_sort_volume_less_first_then_by_volume_and_keep_half_volumes_apart() 
         .iter()
         .map(|&volume| {
             (
-                derive::own_key(
-                    Some("Alpha"),
-                    volume,
-                    None,
-                    None,
-                    "a/x.cbz",
-                    std::path::Path::new("/r/a/x.cbz"),
-                ),
+                derive::own_key(Some("Alpha"), volume, None, None, 1, "a/x.cbz"),
                 volume,
             )
         })
@@ -2252,34 +2298,22 @@ fn own_keys_sort_volume_less_first_then_by_volume_and_keep_half_volumes_apart() 
     // A half-volume is a volume of its own ("omnibus and half-volumes exist"),
     // not more pages of the whole one below it.
     assert_ne!(
-        derive::own_key(
-            Some("Alpha"),
-            Some(1.0),
-            None,
-            None,
-            "a/x.cbz",
-            std::path::Path::new("/r/a/x.cbz")
-        ),
-        derive::own_key(
-            Some("Alpha"),
-            Some(1.5),
-            None,
-            None,
-            "a/x.cbz",
-            std::path::Path::new("/r/a/x.cbz")
-        ),
+        derive::own_key(Some("Alpha"), Some(1.0), None, None, 1, "a/x.cbz"),
+        derive::own_key(Some("Alpha"), Some(1.5), None, None, 1, "a/x.cbz"),
     );
 }
 
 /// The own key an early pass holds a group back by is the key `place` files
 /// the entry under (O314 design §7), so a waiting file holds back the group it
 /// will join. Over a range beside the volume it starts, two copies of that
-/// volume under one key and a volume-less file, every candidate `place`
-/// files sits under its own key. A copy or a spare by bytes goes to its
-/// primary's group instead, so the fixture holds none.
+/// volume, a volume-less file and standalone entries at one relative path in
+/// two roots, every candidate `place` files sits under its own key. A copy or
+/// spare by bytes goes to its primary's group instead, so the fixture holds none.
 #[test]
 fn every_candidate_place_files_sits_under_its_own_key() {
     let tree = crate::tests::tempdir("own-key-place");
+    let first_dir = tree.path().join("first");
+    let second_dir = tree.path().join("second");
     let files = [
         ("Alpha/Alpha Extras.cbz", 1),
         ("Alpha/Alpha v01-03.cbz", 2),
@@ -2287,11 +2321,14 @@ fn every_candidate_place_files_sits_under_its_own_key() {
         ("Alpha/Alpha v01b.cbz", 4),
     ];
     for (rel_path, pages) in files {
-        write_archive(&tree.path().join(rel_path), pages);
+        write_archive(&first_dir.join(rel_path), pages);
     }
+    write_pages(&first_dir.join("raw-mono"), 2);
+    write_pages(&second_dir.join("raw-mono"), 3);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    scanned_root(&conn, tree.path(), None);
+    let first = scanned_root(&conn, &first_dir, None);
+    let second = scanned_root(&conn, &second_dir, None);
     let (engine, _) = crate::rules::Engine::load(&conn).expect("rules");
     let roots = scan::roots(&conn).expect("lists");
     let frozen = std::collections::HashSet::new();
@@ -2303,11 +2340,15 @@ fn every_candidate_place_files_sits_under_its_own_key() {
     else {
         panic!("nothing cancels the read");
     };
-    let own: BTreeMap<String, derive::GroupKey> = input
+    let own: BTreeMap<(i64, String), derive::GroupKey> = input
         .iter()
         .flat_map(|(root, kept)| {
-            kept.iter()
-                .map(move |(seen, _)| (seen.entry.rel_path.clone(), derive::own_key_of(seen, root)))
+            kept.iter().map(move |(seen, _)| {
+                (
+                    (root.id, seen.entry.rel_path.clone()),
+                    derive::own_key_of(seen, root),
+                )
+            })
         })
         .collect();
     let Outcome::Done(grouped) = derive::grouped(
@@ -2323,29 +2364,33 @@ fn every_candidate_place_files_sits_under_its_own_key() {
         panic!("nothing cancels the grouping");
     };
 
-    let mut filed: Vec<(String, bool)> = grouped
+    let mut filed: Vec<((i64, String), bool)> = grouped
         .groups
         .iter()
         .flat_map(|(key, group)| {
             group.editions.values().flatten().map(|candidate| {
-                (
-                    candidate.rel_path.clone(),
-                    own.get(&candidate.rel_path) == Some(key),
-                )
+                let id = (candidate.root_id, candidate.rel_path.clone());
+                let matched = own.get(&id) == Some(key);
+                (id, matched)
             })
         })
         .collect();
     filed.sort();
 
-    assert_eq!(
-        filed,
-        files.map(|(rel_path, _)| (rel_path.to_string(), true)),
-        "each file under its own key"
-    );
+    let mut expected: Vec<((i64, String), bool)> = files
+        .into_iter()
+        .map(|(rel_path, _)| ((first.id, rel_path.to_string()), true))
+        .chain([
+            ((first.id, "raw-mono".to_string()), true),
+            ((second.id, "raw-mono".to_string()), true),
+        ])
+        .collect();
+    expected.sort();
+    assert_eq!(filed, expected, "each file under its own key");
     assert_eq!(
         grouped.groups.len(),
-        3,
-        "the fixture: the range, volume 1 and the volume-less file are three groups"
+        5,
+        "the fixture: range, volume 1, volume-less in series, and two standalone entries are five groups"
     );
 }
 
@@ -3794,6 +3839,174 @@ fn two_roots_each_one_directory_of_images_are_two_works() {
             (None, None, vec![edition("raw", &["One/"])]),
             (None, None, vec![edition("raw", &["Two/"])]),
         ]
+    );
+}
+
+#[test]
+fn two_roots_each_one_directory_of_images_with_one_name_are_two_works() {
+    // Two roots sharing a directory name share both `""` and their last path
+    // component, so keying by either merges unrelated image roots into one
+    // work.
+    let tree = crate::tests::tempdir("derive-roots-same-name");
+    write_pages(&tree.path().join("a").join("Pages"), 3);
+    write_pages(&tree.path().join("b").join("Pages"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, &tree.path().join("a").join("Pages"), None);
+    scanned_root(&conn, &tree.path().join("b").join("Pages"), None);
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        works_under(&conn, tree.path()),
+        [
+            (None, None, vec![edition("raw", &["a/Pages/"])]),
+            (None, None, vec![edition("raw", &["b/Pages/"])]),
+        ]
+    );
+}
+
+#[test]
+fn standalone_books_at_one_relative_path_in_two_roots_are_two_works() {
+    // Standalone books have no series to namespace their relative path, so
+    // equal relative paths in different roots must stay separate works, while
+    // editions of a numbered work in a series still group across those roots.
+    let tree = crate::tests::tempdir("derive-standalone-same-relpath");
+    write_pages(&tree.path().join("first").join("raw-mono"), 3);
+    write_pages(&tree.path().join("second").join("raw-mono"), 4);
+    a_book(tree.path(), "first/Poems/Poems.epub", None);
+    a_book(tree.path(), "second/Poems/Poems.epub", None);
+    write_archive(&tree.path().join("first/Alpha/Alpha - v01.cbz"), 2);
+    write_archive(&tree.path().join("second/Alpha/Alpha - v01.cbz"), 5);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, &tree.path().join("first"), None);
+    let second = scanned_root(&conn, &tree.path().join("second"), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_edition_key)
+         VALUES (99, ?1, 'prefix', '', 'path', 'colour')",
+        [second.id],
+    )
+    .expect("edition rule for the second root");
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        works_under(&conn, tree.path()),
+        [
+            (
+                None,
+                None,
+                vec![edition("colour", &["second/Poems/Poems.epub"])],
+            ),
+            (None, None, vec![edition("colour", &["second/raw-mono"])]),
+            (
+                None,
+                None,
+                vec![edition("raw", &["first/Poems/Poems.epub"])]
+            ),
+            (None, None, vec![edition("raw", &["first/raw-mono"])]),
+            (
+                Some("Alpha".to_owned()),
+                Some(1.0),
+                vec![
+                    edition("colour", &["second/Alpha/Alpha - v01.cbz"]),
+                    edition("raw", &["first/Alpha/Alpha - v01.cbz"]),
+                ],
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_byte_identical_standalone_copy_across_roots_is_still_one_work() {
+    // Byte-identical files collapse before `own_key`, so root-scoping
+    // standalone keys keeps distinct books apart while one copy held under two
+    // roots stays a single work with both `member_root` rows.
+    let tree = crate::tests::tempdir("derive-standalone-copy-roots");
+    write_archive(&tree.path().join("first/Shared/Shared.cbz"), 3);
+    std::fs::create_dir_all(tree.path().join("second/Shared")).expect("mkdir");
+    std::fs::copy(
+        tree.path().join("first/Shared/Shared.cbz"),
+        tree.path().join("second/Shared/Shared.cbz"),
+    )
+    .expect("copy");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let first = scanned_root(&conn, &tree.path().join("first"), None);
+    let second = scanned_root(&conn, &tree.path().join("second"), None);
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        works_under(&conn, tree.path()),
+        [(
+            None,
+            None,
+            vec![edition("raw", &["first/Shared/Shared.cbz"])]
+        )]
+    );
+    let roots: Vec<i64> = conn
+        .prepare("SELECT root_id FROM member_root ORDER BY root_id")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads member_root");
+    assert_eq!(roots, [first.id, second.id]);
+}
+
+#[test]
+fn a_standalone_titled_work_keeps_its_hub_when_another_roots_edition_arrives() {
+    // An explicit title-capture rule still groups standalone translations
+    // across two roots under the same parent scope, and `held_work` preserves
+    // the original row and hub when an earlier-sorting edition arrives later.
+    let tree = crate::tests::tempdir("derive-standalone-titled-hub");
+    let fagles = "Homer/The Odyssey (Fagles)/The Odyssey (Fagles).cbz";
+    let lattimore = "Homer/The Odyssey (Lattimore)/The Odyssey (Lattimore).cbz";
+    write_archive(&tree.path().join("first").join(fagles), 3);
+    write_archive(&tree.path().join("second").join(lattimore), 5);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on)
+         VALUES (99, 'regex', '^Homer/(?<title>The Odyssey)\\b', 'path')",
+        [],
+    )
+    .expect("title rule");
+    scanned_root(&conn, &tree.path().join("first"), None);
+    derive::derive(&conn).expect("first derive");
+
+    let (id, series_id, hub): (i64, Option<i64>, String) = conn
+        .query_row("SELECT id, series_id, hub FROM work", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .expect("work");
+    assert_eq!((series_id, hub.as_str()), (None, "raw"));
+
+    let second = scanned_root(&conn, &tree.path().join("second"), None);
+    conn.execute(
+        "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_edition_key)
+         VALUES (98, ?1, 'prefix', '', 'path', 'colour')",
+        [second.id],
+    )
+    .expect("edition rule for the second root");
+    let report = derive::derive(&conn).expect("second derive");
+
+    assert_eq!(report.works, 1);
+    let (still, still_series, still_hub): (i64, Option<i64>, String) = conn
+        .query_row("SELECT id, series_id, hub FROM work", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .expect("work");
+    assert_eq!((still, still_series, still_hub.as_str()), (id, None, "raw"));
+    assert_eq!(
+        works_under(&conn, tree.path()),
+        [(
+            None,
+            None,
+            vec![
+                edition("colour", &[&format!("second/{lattimore}")]),
+                edition("raw", &[&format!("first/{fagles}")]),
+            ],
+        )]
     );
 }
 

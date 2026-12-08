@@ -1558,10 +1558,10 @@ fn measure_heights<'c>(
 /// [`DeriveReport::merged`]'s doc calls out, since member order is page order
 /// and every alignment offset derives from it.
 ///
-/// `rel_path` rather than the absolute path, so one volume-less work present
-/// in two roots is still one work — which is what
-/// `a_volume_less_work_still_matches_itself_on_the_next_derive` pins, and the
-/// same reason [`Candidate::rel_path`] exists for ordering.
+/// Within a series, `rel_path` rather than the absolute path keeps one
+/// volume-less work present in two roots as one work — what
+/// `a_volume_less_work_still_matches_itself_on_the_next_derive` pins; in no
+/// series, untitled entries include `root_id` so unrelated roots stay apart.
 ///
 /// Entries that carry a chapter *and* a volume still group by that volume,
 /// which is §7's chapter case and stays; an entry with a chapter and no
@@ -1574,51 +1574,49 @@ fn measure_heights<'c>(
 type GroupKey = (Option<String>, Option<u64>, Option<u64>, Option<Alone>);
 
 /// What a volume-less entry, or one in no series, is grouped by
-/// ([`GroupKey`]): the title a rule captured, so two translations a rule
-/// titles alike are one work; else its own path. A file's declared title
-/// groups nothing: no person chose it, and two books of one name are not
-/// one book. In no series the title is scoped by [`standalone_scope`], so
-/// two authors' books of one title stay apart. Variants rather than one
-/// string, so a title never meets a path that spells it, nor a title in a
-/// series one in none.
+/// ([`GroupKey`]): the title a rule captured, so translations titled alike
+/// group, else its own path. A file's declared title groups nothing: no person
+/// chose it. In no series a captured title is scoped by [`standalone_scope`]
+/// and an untitled path includes its root, so unrelated roots stay apart.
+/// Variants keep titles and paths disjoint.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Alone {
     Titled(String),
     Path(String),
+    InRoot { root_id: i64, rel_path: String },
     TitledUnder { scope: String, title: String },
 }
 
 /// The [`GroupKey`] an entry files under by itself: its series, its volume's
 /// bits, its range's end's bits, and, only where there is no volume or no
-/// series, the title a rule captured, else its own path (`path` is its
-/// absolute one). [`place`] keys every member by it, so a caller asking it
-/// agrees with `place` on every entry except a byte-identical file, a copy
-/// under another directory or a spare under one already holding its bytes,
-/// which `place` files under its primary's group, wherever that is.
+/// series, the title a rule captured, else its own path (with `root_id` in no
+/// series). [`place`] keys every member by it, so a caller asking it agrees
+/// with `place` on every entry except a byte-identical file, a copy under
+/// another directory or a spare under one already holding its bytes, which
+/// `place` files under its primary's group, wherever that is.
 fn own_key(
     series: Option<&str>,
     volume: Option<f64>,
     through: Option<f64>,
     titled: Option<&str>,
+    root_id: i64,
     rel_path: &str,
-    path: &std::path::Path,
 ) -> GroupKey {
-    // In no series, keyed by itself or its scoped title whatever its volume: a
-    // volume numbers a book within its series, so two `1 - …` books standing
-    // alone are two works. The volume stays on its work row.
+    // In no series, keyed by its scoped title or by `(root_id, rel_path)`
+    // whatever its volume: a volume numbers a book within its series, so two
+    // `1 - …` books standing alone are two works, and equal relative paths in
+    // unrelated roots have no series to join them. The volume stays on its
+    // work row.
     let Some(series) = series else {
         let alone = match titled {
             Some(title) => Alone::TitledUnder {
                 scope: standalone_scope(rel_path).to_string(),
                 title: title.to_string(),
             },
-            // A root's own entry is `""` in every root, so it keys by the root
-            // directory's own name: two roots of images are two works.
-            None if rel_path.is_empty() => Alone::Path(
-                path.file_name()
-                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
-            ),
-            None => Alone::Path(rel_path.to_string()),
+            None => Alone::InRoot {
+                root_id,
+                rel_path: rel_path.to_string(),
+            },
         };
         return (None, None, None, Some(alone));
     };
@@ -1651,8 +1649,8 @@ fn own_key_of(seen: &Seen, root: &Root) -> GroupKey {
         seen.resolved.volume,
         seen.resolved.through(),
         seen.resolved.title.as_deref(),
+        root.id,
         &seen.entry.rel_path,
-        &root.path.join(&seen.entry.rel_path),
     )
 }
 
@@ -2601,8 +2599,8 @@ fn place(
             volume,
             through,
             titled.as_deref(),
+            candidate.root_id,
             &candidate.rel_path,
-            std::path::Path::new(&candidate.path),
         );
         let group = groups.entry(key).or_insert_with(|| Group {
             series,
