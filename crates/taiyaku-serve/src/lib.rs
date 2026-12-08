@@ -34,6 +34,7 @@ mod cover;
 mod curation;
 mod dictionary;
 mod dirs_api;
+mod document;
 pub(crate) mod download;
 pub mod fingerprint;
 mod fingerprint_pass;
@@ -72,6 +73,7 @@ mod view;
 /// copy the bar was frozen with.
 pub mod volume_match;
 mod web;
+mod web_renderer;
 mod works;
 
 use std::io::Write as _;
@@ -777,9 +779,10 @@ pub async fn serve(
     // whatever is still open.
     let (stopping, stop_began) = tokio::sync::oneshot::channel::<()>();
     let log = state.log.clone();
+    let web = web.as_deref().map(crate::web::Web::discover);
     let server = axum::serve(
         listener,
-        crate::routes::build_router_serving(state, web.as_deref())
+        crate::routes::build_router_serving(state, web.clone())
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
@@ -808,6 +811,9 @@ pub async fn serve(
             Ok(())
         }
     };
+    if let Some(web) = web {
+        web.shutdown().await;
+    }
     // O123: every line already finished is on disk when `serve` returns, or
     // [`REQUEST_LOG_DRAIN`] has passed. A body still streaming is dropped as
     // the runtime shuts down, after this, and writes its own line.

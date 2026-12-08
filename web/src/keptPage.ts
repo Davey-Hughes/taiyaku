@@ -294,7 +294,10 @@ export function useKeptPages(): KeptPages {
 
 /** `at` with its history entry's `idx`, which `BrowserRouter` writes into `window.history.state`. */
 function arrivalAt(at: LocationValue): Arrival {
-  const idx = (window.history.state as { idx?: unknown } | null)?.idx
+  const idx =
+    typeof window === 'undefined'
+      ? undefined
+      : (window.history.state as { idx?: unknown } | null)?.idx
   return { at, idx: typeof idx === 'number' ? idx : undefined }
 }
 

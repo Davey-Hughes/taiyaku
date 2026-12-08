@@ -3,7 +3,9 @@ import {
   BrowserRouter,
   MemoryRouter,
   Route,
+  Router,
   Routes,
+  UNSAFE_createMemoryHistory,
   useLocation,
 } from 'react-router'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -11,17 +13,20 @@ import { page, userEvent } from 'vitest/browser'
 import * as aboutApi from '../src/about'
 import { Account } from '../src/Account'
 import type { Me } from '../src/api'
+import { AppRoutes } from '../src/Routes'
 import { GateContext } from '../src/gate'
 import '../src/index.css'
 import * as library from '../src/library'
 import { Library } from '../src/Library'
 import { Licence } from '../src/Licence'
+import { gridRead, homeRead } from '../src/pageReads'
 import { PHONE_LAYOUT, SIDEBAR_LAYOUT } from '../src/phoneLayout'
+import { invalidate } from '../src/reads'
 import { SEARCH_BOX_ID } from '../src/searchHits'
 import { Series } from '../src/Series'
 import { Shell } from '../src/Shell'
 import { ABOUT } from './support/about'
-import { deferred } from './support/async'
+import { deferred, flush, land, settleUntil } from './support/async'
 import { licenceTextsLanded } from './support/licence'
 import { focused } from './support/focused'
 import { lengthOf } from './support/length'
@@ -37,6 +42,7 @@ import {
   pressArea,
 } from './support/pointer'
 import { rootFontAt } from './support/rootFont'
+import { serveFeed } from './support/scanFeed'
 import { lowered, SIDEBAR_HEIGHT } from './support/shortWindow'
 
 /**
@@ -785,8 +791,9 @@ describe('the Library view’s heading row as the search box arrives', () => {
           land = resolve
         }),
       )
-      // The grid never answers: with rows it would bring the box on its own.
-      vi.mocked(library.grid).mockReturnValue(new Promise(() => {}))
+      // An empty grid lets the chips draw while the search box still waits
+      // for status. A grid with rows would bring the box on its own.
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
       const host = await at('/', width)
       // THE POINTER THIS CASE NAMES, read from a coarse-pointer rule that is
       // not View's or the row's: More's 44 px floor.
@@ -816,6 +823,302 @@ describe('the Library view’s heading row as the search box arrives', () => {
       expect(measure()).toEqual(before)
     },
   )
+})
+
+describe('a first Library draw', () => {
+  it.each(['quick', 'slow'] as const)(
+    'reveals a %s initial load without showing an empty shell first',
+    async (speed) => {
+      serveFeed({ ended: 0, libraries: [] })
+      await page.viewport(1440, 844)
+      const home = deferred<library.HomeLists>()
+      vi.mocked(library.home).mockReturnValueOnce(home.promise)
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(
+          <MemoryRouter>
+            <AppRoutes />
+          </MemoryRouter>,
+        )
+      })
+      expect(
+        need(host, '.library').checkVisibility({ visibilityProperty: true }),
+      ).toBe(false)
+
+      if (speed === 'slow') {
+        await settleUntil(
+          'the visible loading message',
+          () =>
+            host.querySelector('main [role="status"]')?.checkVisibility({
+              visibilityProperty: true,
+            }) === true,
+          2000,
+        )
+        expect(host.querySelector('.library-chips')).toBeNull()
+      }
+      await flush(() =>
+        home.resolve({ continuing: CONTINUING, added: [], read: [] }),
+      )
+      await land()
+      expect(
+        need(host, '.library').checkVisibility({ visibilityProperty: true }),
+      ).toBe(true)
+      expect(need(host, '.continue').checkVisibility()).toBe(true)
+      expect(need(host, '.library-chips').checkVisibility()).toBe(true)
+      expect(need(host, 'main .grid').checkVisibility()).toBe(true)
+    },
+  )
+
+  it('shows loading feedback if status is the only answer an empty Library still needs', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    const status = deferred<library.LibraryStatus>()
+    vi.mocked(library.status).mockReturnValueOnce(status.promise)
+    vi.mocked(library.grid).mockResolvedValueOnce({ series: [], unfiled: [] })
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(
+        <MemoryRouter>
+          <AppRoutes />
+        </MemoryRouter>,
+      )
+    })
+    await settleUntil(
+      'the visible loading message',
+      () =>
+        host.querySelector('main [role="status"]')?.checkVisibility({
+          visibilityProperty: true,
+        }) === true,
+      1000,
+    )
+    expect(host.querySelector('.library-chips')).toBeNull()
+    await flush(() =>
+      status.resolve({
+        libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+        restricted: false,
+      }),
+    )
+    await land()
+    expect(need(host, 'main .empty h2').textContent).toBe('Nothing to read yet')
+  })
+})
+
+describe('a first switch between Libraries', () => {
+  it('opens a fast uncached Library without drawing loading feedback', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    vi.mocked(library.grid).mockImplementation(async (id) => ({
+      series: id === 1 ? [series(30, 'Destination', 1)] : SERIES,
+      unfiled: [],
+    }))
+    const host = await at('/', 1440)
+    await flush(() =>
+      need<HTMLAnchorElement>(host, 'a[href="/?library=1"]').click(),
+    )
+    await land()
+    expect(need(host, 'main .grid').textContent).toContain('Destination')
+    expect(host.querySelector('.library-switch-loading')).toBeNull()
+  })
+
+  it('keeps the current selection and body until the destination can draw', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    const grid = deferred<library.Grid>()
+    const home = deferred<library.HomeLists>()
+    vi.mocked(library.grid)
+      .mockClear()
+      .mockImplementation((id) =>
+        id === 1
+          ? grid.promise
+          : Promise.resolve({ series: SERIES, unfiled: [] }),
+      )
+    vi.mocked(library.home)
+      .mockClear()
+      .mockImplementation((id) =>
+        id === 1
+          ? home.promise
+          : Promise.resolve({ continuing: CONTINUING, added: [], read: [] }),
+      )
+    const host = await at('/', 1440)
+    const current = () =>
+      host.querySelector('.sidebar a[aria-current="page"]')?.textContent
+    const original = need(host, 'main .grid')
+    const position = original.getBoundingClientRect().top
+    await flush(() =>
+      need<HTMLAnchorElement>(host, 'a[href="/?library=1"]').click(),
+    )
+    await land()
+    expect(current()).toBe('Libraries')
+    expect(host.querySelector('main .grid')).toBe(original)
+    expect(host.querySelector('.continue')).not.toBeNull()
+    expect(host.querySelector('.library-switch-loading')).toBeNull()
+    await expect
+      .element(page.getByText('Loading…', { exact: true }))
+      .toBeVisible()
+    expect(original.getBoundingClientRect().top).toBe(position)
+
+    await flush(() => home.resolve({ continuing: [], added: [], read: [] }))
+    await land()
+    expect(current()).toBe('Libraries')
+    expect(host.querySelector('main .grid')).toBe(original)
+
+    await flush(() =>
+      grid.resolve({ series: [series(30, 'Destination', 1)], unfiled: [] }),
+    )
+    await land()
+    expect(current()).toBe('Volumes')
+    expect(need(host, 'main .grid').textContent).toContain('Destination')
+    expect(host.querySelector('.continue')).toBeNull()
+    expect(host.querySelector('.library-switch-loading')).toBeNull()
+    expect(
+      vi.mocked(library.grid).mock.calls.filter(([id]) => id === 1),
+    ).toEqual([[1]])
+    expect(
+      vi.mocked(library.home).mock.calls.filter(([id]) => id === 1),
+    ).toEqual([[1]])
+  })
+
+  it('cancels a stalled Library switch with Escape and ignores its late answer', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    const grid = deferred<library.Grid>()
+    vi.mocked(library.grid).mockImplementation((id) =>
+      id === 1
+        ? grid.promise
+        : Promise.resolve({ series: SERIES, unfiled: [] }),
+    )
+    const host = await at('/', 1440)
+    const destination = need<HTMLAnchorElement>(host, 'a[href="/?library=1"]')
+    const source = need(host, 'main .grid')
+    await act(async () => {
+      destination.focus()
+      destination.click()
+    })
+    expect(destination.getAttribute('aria-busy')).toBe('true')
+    await act(async () => userEvent.keyboard('{Escape}'))
+    expect(destination.hasAttribute('aria-busy')).toBe(false)
+    await flush(() => grid.resolve({ series: [], unfiled: [] }))
+    await land()
+    expect(host.querySelector('main .grid')).toBe(source)
+    expect(need(host, '.sidebar a[aria-current="page"]').textContent).toBe(
+      'Libraries',
+    )
+  })
+
+  it('opens the latest choice even if it fails, and ignores the earlier answer', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    vi.mocked(library.status).mockResolvedValue({
+      libraries: [
+        { id: 1, name: 'Volumes', scanned: true },
+        { id: 2, name: 'Comics', scanned: true },
+      ],
+      restricted: false,
+    })
+    const earlier = deferred<library.Grid>()
+    const latest = deferred<library.Grid>()
+    vi.mocked(library.grid)
+      .mockClear()
+      .mockImplementation((id) => {
+        if (id === 1) return earlier.promise
+        if (id === 2) return latest.promise
+        return Promise.resolve({ series: SERIES, unfiled: [] })
+      })
+    const host = await at('/', 1440)
+    const choose = (id: number) =>
+      flush(() =>
+        need<HTMLAnchorElement>(host, `a[href="/?library=${id}"]`).click(),
+      )
+    const current = () =>
+      host.querySelector('.sidebar a[aria-current="page"]')?.textContent
+
+    await choose(1)
+    await expect
+      .element(page.getByText('Loading…', { exact: true }))
+      .toBeVisible()
+    await choose(2)
+    expect(current()).toBe('Libraries')
+    expect(need(host, 'a[href="/?library=1"]').hasAttribute('aria-busy')).toBe(
+      false,
+    )
+
+    await flush(() => latest.reject(new Error('Could not read Comics')))
+    await land()
+    expect(current()).toBe('Comics')
+    expect(need(host, 'main [role="alert"]').textContent).toBe(
+      'Could not read Comics',
+    )
+    expect(
+      vi.mocked(library.grid).mock.calls.filter(([id]) => id === 2),
+    ).toEqual([[2]])
+
+    await flush(() =>
+      earlier.resolve({ series: [series(30, 'Earlier', 1)], unfiled: [] }),
+    )
+    await land()
+    expect(current()).toBe('Comics')
+    expect(need(host, 'main [role="alert"]').textContent).toBe(
+      'Could not read Comics',
+    )
+  })
+
+  it('does not push a destination after history has already moved', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    const grid = deferred<library.Grid>()
+    vi.mocked(library.grid).mockImplementation((id) =>
+      id === 1
+        ? grid.promise
+        : Promise.resolve({ series: SERIES, unfiled: [] }),
+    )
+    const history = UNSAFE_createMemoryHistory()
+    let host!: HTMLElement
+    await act(async () => {
+      // Keep the old location committed, as BrowserRouter can while the
+      // history update's transition is still waiting for a commit.
+      host = mount(
+        <Router location={history.location} navigator={history}>
+          <Shell>
+            <Library />
+          </Shell>
+        </Router>,
+      )
+    })
+    await land()
+    await flush(() =>
+      need<HTMLAnchorElement>(host, 'a[href="/?library=1"]').click(),
+    )
+    await land()
+    expect(history.location.search).toBe('')
+
+    history.push('/series/7')
+    await flush(() => grid.resolve({ series: [], unfiled: [] }))
+    await land()
+    expect(history.location.pathname).toBe('/series/7')
+  })
+
+  it('keeps showing the source when a scan invalidates an unfinished switch', async () => {
+    serveFeed({ ended: 0, libraries: [] })
+    const before = deferred<library.Grid>()
+    const after = deferred<library.Grid>()
+    vi.mocked(library.grid)
+      .mockResolvedValueOnce({ series: SERIES, unfiled: [] })
+      .mockReturnValueOnce(before.promise)
+      .mockReturnValueOnce(after.promise)
+    const host = await at('/', 1440)
+    const current = () =>
+      host.querySelector('.sidebar a[aria-current="page"]')?.textContent
+    await flush(() =>
+      need<HTMLAnchorElement>(host, 'a[href="/?library=1"]').click(),
+    )
+    await land()
+    await act(async () => invalidate(gridRead(1), homeRead(1)))
+    await flush(() => before.resolve({ series: [], unfiled: [] }))
+    await land()
+    expect(current()).toBe('Libraries')
+    expect(need(host, 'main .grid').textContent).toContain(SERIES[0].title)
+
+    await flush(() =>
+      after.resolve({ series: [series(30, 'After scan', 1)], unfiled: [] }),
+    )
+    await land()
+    expect(current()).toBe('Volumes')
+    expect(need(host, 'main .grid').textContent).toContain('After scan')
+  })
 })
 
 /**

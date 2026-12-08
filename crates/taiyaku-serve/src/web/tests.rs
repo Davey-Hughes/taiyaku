@@ -10,7 +10,7 @@ use tower::ServiceExt as _;
 
 use crate::routes::build_router_serving;
 use crate::test_support::{Fixture, state};
-use crate::web::{HASHED, REVALIDATE};
+use crate::web::{HASHED, REVALIDATE, Web};
 
 const INDEX: &str = "<!doctype html><title>the app</title>";
 const SECRET: &str = "a file beside the app, never inside it";
@@ -40,7 +40,7 @@ fn built_app(tmp: &Fixture) -> PathBuf {
 
 /// One anonymous `GET` through the whole router, app included.
 async fn get(tmp: &Fixture, dist: &Path, path: &str) -> (StatusCode, HeaderMap, String) {
-    let router = build_router_serving(Arc::new(state(tmp)), Some(dist));
+    let router = build_router_serving(Arc::new(state(tmp)), Some(Web::discover(dist)));
     let response = router
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await
@@ -224,7 +224,7 @@ async fn the_request_log_records_what_the_app_served() {
     let (log, log_path) = crate::test_support::log(&tmp);
     let mut served = state(&tmp);
     served.log = Some(Arc::clone(&log));
-    let response = build_router_serving(Arc::new(served), Some(&dist))
+    let response = build_router_serving(Arc::new(served), Some(Web::discover(&dist)))
         .oneshot(Request::get("/read/some-work").body(Body::empty()).unwrap())
         .await
         .expect("answers");

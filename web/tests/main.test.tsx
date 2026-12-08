@@ -17,6 +17,7 @@
  */
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ABOUT } from './support/about'
 import { settleUntil } from './support/async'
 
 vi.mock('../src/App', () => ({ default: () => <div data-testid="reader" /> }))
@@ -24,6 +25,7 @@ vi.mock('../src/App', () => ({ default: () => <div data-testid="reader" /> }))
 afterEach(() => {
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
+  window.history.replaceState(null, '', '/')
 })
 
 it('puts the sign-in screen in front of a signed-out visitor at /', async () => {
@@ -57,6 +59,85 @@ it('puts the sign-in screen in front of a signed-out visitor at /', async () => 
   expect(root.querySelector('[role="alert"]')).toBeNull()
   expect(root.querySelector('[data-testid="reader"]')).toBeNull()
 })
+
+it('mounts the ordinary Account error screen when its document preload fails', async () => {
+  vi.resetModules()
+  vi.doMock('../src/Account', () => {
+    throw new Error('Account chunk unavailable')
+  })
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const account = {
+    user_id: 7,
+    admin: false,
+    can_download: true,
+    can_stream: true,
+    can_stamp: false,
+  }
+  const status = { libraries: [], restricted: true }
+  const requests = vi.fn(async (url: string) => {
+    if (url === '/api/me') return Response.json(account)
+    if (url === '/api/about') return Response.json(ABOUT)
+    if (url === '/api/library/status') return Response.json(status)
+    return new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', requests)
+  window.history.replaceState(null, '', '/account')
+  document.body.innerHTML =
+    '<div id="root" data-protected-document hidden><main>Private Account listing</main></div>'
+  const root = document.getElementById('root')!
+  const previous = root.firstElementChild!
+  const seed = document.createElement('script')
+  seed.id = 'document-start'
+  seed.type = 'application/json'
+  seed.textContent = JSON.stringify({
+    version: 1,
+    page: 'account',
+    url: '/account',
+    account,
+    status,
+    about: ABOUT,
+    presentation: {
+      coverSize: 144,
+      continueStrip: true,
+      seriesAndBooks: 'together',
+      panel: 'button',
+      alwaysShowAligned: false,
+      theme: 'system',
+      locale: 'en',
+    },
+    catalogOrigin: location.origin,
+    keys: [],
+    sessions: [],
+  })
+  document.body.append(seed)
+  try {
+    await act(async () => {
+      await import('../src/main')
+    })
+    await settleUntil(
+      'the private Account nodes cleared',
+      () => !previous.isConnected,
+      2_000,
+    )
+    await settleUntil(
+      'the ordinary chunk error',
+      () => root.querySelector('main [role="alert"]') !== null,
+      2_000,
+    )
+    expect(root.hasAttribute('data-protected-document')).toBe(false)
+    expect(root.hidden).toBe(false)
+    expect(seed.isConnected).toBe(false)
+    expect(root.querySelector('main [role="alert"]')?.textContent).toContain(
+      'This page was not loaded; reload the page to try again.',
+    )
+    expect(requests).toHaveBeenCalledWith('/api/me')
+    expect(location.pathname).toBe('/account')
+  } finally {
+    logged.mockRestore()
+    vi.doUnmock('../src/Account')
+  }
+})
+
 // A reader's address opened directly (a reload, a bookmark, a reopened tab)
 // asks for that reader's chunk as the page starts, beside the session check
 // rather than once it has answered, and the gate's first render and its

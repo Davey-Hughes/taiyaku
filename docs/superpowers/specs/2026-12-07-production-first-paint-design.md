@@ -1,0 +1,45 @@
+# Production first paint for Taiyaku
+
+## Intent and scope
+
+On a full browser reload, paint the authenticated page as one stable layout. Continue, the Library grid or empty/Scanning state, text, the build label, and the seal and wordmark should be in place before browser React starts. Hydration should retain that layout. Covers can fill their existing slots as they arrive. Preserve the current look and loading feedback without a splash or artificial delay.
+
+The first routes are `/` and valid `/?library=<id>` links, `/account`, and the canonical Libraries list at `/config/libraries`. Keep `/search` and root links with a nonempty `q`, Reader, Configuration redirects and nested panels, and unrelated routes on the current client path. Keep in-app navigation, cached Back, first-load feedback, invalidation, and sign-out behavior.
+
+## Approaches
+
+- **Chosen: Rust owns the document; a private Node worker renders React.** The official Docker image includes Node and the Vite server bundle. `taiyaku serve --web` can use the worker when installed alongside matching web assets. No worker is needed for API-only mode or for the existing standalone web app. This reuses the client UI and the Rust HTTP and authorization boundary, with one extra process in SSR-enabled deployments.
+- **Node front door.** Closest to the local proof, but makes a new proxy part of every request's path, including forwarding trusted client addresses, cookies, and streaming bodies.
+- **JavaScript engine embedded in Rust.** Could keep server rendering in a single executable, at the cost of maintaining a compatible React runtime, engine upgrades, and isolation inside the serving process. Standalone SSR without Node is outside this integration.
+
+## Request and rendering path
+
+1. Rust selects eligible document GETs at the existing web fallback. It resolves the browser session using the existing auth path, checks route permissions, and assembles typed snapshots with the same read logic as the corresponding API handlers. Preserve the login URL, existing redirects, and API/asset/OPDS routing. An empty or malformed `library` query must never become the all-Library view. Unsupported routes, signed-out requests, and decisions requiring a redirect or denial can use the existing client path, including the existing Configuration 403 presentation. Avoid a second public API or a browser startup fetch for the document snapshot.
+2. A supervised Node child uses private pipes and renders the same `Gate`, route, and components as the browser. The only inputs are the supported route, its authorized display data, and validated presentation preferences. Do not pass request headers, auth cookies, secrets, DB configuration, or inherited credential environment variables. The worker is trusted bundled application code and owns no authentication or database logic. Its page reads, identity, and scan state are request-local; rendering a document never reads or mutates another render's state.
+3. Rust inserts complete React HTML and an inert, HTML-safe JSON seed into the matching Vite template. Use React's normal text escaping and serialize embedded data so no value can end the element or inject markup. Keep CSP intact, including using a CSP-compatible representation of cover sizing. Personalized HTML is `private, no-store`; content-hashed JS, CSS, and fonts retain their existing asset caching policy. A single build produces the client and renderer, with a compatibility check before serving a rendered document.
+4. The browser resolves the same matched route module and seeds the authenticated Gate, address-keyed page reads, and scan state before calling `hydrateRoot`. The first client snapshot must match the server snapshot; bring in the matched route's CSS before first paint and keep unrelated chunks lazy. Consume the seed once, remove it from the DOM, and continue through the ordinary live polling and mutations. Seeded reads should not be repeated merely because the page hydrated. Existing account-change and unauthorized handling must clear seeded stores too.
+5. The web app remains available when the worker or bundle is absent, mismatched, busy, hung, or fails. Put a small, bounded time and concurrency budget around snapshot collection and rendering, fall back to the existing static entry document within that budget, and leave ordinary APIs unaffected. Do not send partial personalized HTML on failure. Bound queued work and message size; restart failed workers without requiring the app to restart. Choose specific limits against the packaged build and representative catalogs. Document how to disable SSR and how to spot degraded rendering without logging user data.
+
+If the browser freezes a protected page in its back/forward cache, conceal the protected DOM before caching. On a persisted restore, request a fresh document at the same URL to run the current Rust session and route guards before showing private content. This covers a sign-out, account switch, expired session, or changed grants while the page was away. The in-app Back path still uses the normal read cache.
+
+## What each document needs
+
+| Route | First-render data |
+| --- | --- |
+| Library | Authorized account and shell data, the scoped grid and Home/Continue, Library status, and the build label. Apply `show` and `sort` from the URL. For an empty grid, seed the fresh scoped scan feed. Observe scans before reading the grid so a scan transition can still trigger the normal poll and invalidation. |
+| Account | Current account and shell data, API-key listing metadata, current user's session listing (including which session is current), and About. Just-created key secrets are mutation results and must never enter a document seed. |
+| Configuration → Libraries | Current account and shell data, the Libraries list, and caller-visible scan state after the existing admin and non-device checks. Denied documents contain no Configuration paths or list data. |
+
+Use CSS for viewport-dependent layout, especially the narrow Continue track width before client measurement. Keep the existing pre-paint theme behavior. Where saved browser preferences affect the React markup, mirror only the required display values in a small, validated, versioned cookie alongside the existing preference writes. Preserve the current storage scope and treat that mirror as presentation input only. On an upgrade, if no valid mirror is available for a route that needs it, use the client path for that visit and populate the mirror from existing preferences. A hydrated document starts from the values used to render it; if a newer preference arrives, apply it as a normal update.
+
+The first render also needs consistent locale-sensitive output, such as Library title ordering or Account dates. Use explicit presentation inputs when needed. If the browser and Node still differ, carry the initial order or labels in the seed so hydration uses the same output; genuine live updates and user actions then use the normal client behavior.
+
+The prototype's first stylesheet carried seven existing WOFF2 files to stabilize text and the original seal in Firefox. Use that proven asset variant as a comparison point. Choose the smallest cacheable, hashed production variant that passes the same hard-reload check, and measure first paint and compressed stylesheet cost with representative Latin and multilingual catalogs. Do not inline the entire font inventory by default.
+
+## Acceptance checks
+
+- Build and run the official container through its ordinary entry point. Exercise SSR there, the standalone static path without Node, and fallback with an unavailable, incompatible, or stalled worker. Keep the existing anonymous and deep-link deployment probes passing. Confirm asset caching and CSP still work.
+- On the supported routes, inspect meaningful HTML with JavaScript blocked. Then let the client start and assert node reuse, stable layout, and no duplicate reads of seeded answers. Include populated, empty, active-scan, and narrowed Library views; Account; and the authorized Configuration panel.
+- Check signed-out, restricted, and cross-account requests, including parallel renders, sign-out, and a cached full-document Back after authorization changes. Verify no private HTML for denied content, no generated secret in Account HTML, and correct rendering of strings that require HTML or JSON escaping.
+- Cover saved preferences, migration from browser-only storage, in-app switches, Back, delayed loading, scan transitions, and ordinary cache invalidation.
+- Compare with the current branch at desktop and narrow widths. Use browser recordings for regular reload, native Firefox Ctrl+Shift+R, and cold/latency cases with larger and multilingual catalogs. Look for whole-page or text/wordmark flashes and movement during hydration. Measure time to meaningful paint and document and asset sizes. A repeatable, user-visible delay to meaningful paint is a regression even if the layout is steadier. Optimize the normal supported cases; let outlier requests fall back within the bounded render budget.

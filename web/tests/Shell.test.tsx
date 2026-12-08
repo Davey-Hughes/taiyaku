@@ -6,6 +6,7 @@ import type { Me } from '../src/api'
 import { useBrowsePrefs } from '../src/browseModule'
 import * as curation from '../src/curation'
 import { GateContext } from '../src/gate'
+import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import * as library from '../src/library'
 import { Library } from '../src/Library'
 import { LIBRARY_STATUS } from '../src/pageReads'
@@ -19,7 +20,7 @@ import {
   useStatusFailed,
 } from '../src/shell'
 import { ABOUT } from './support/about'
-import { deferred, flush } from './support/async'
+import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
 
@@ -768,7 +769,7 @@ describe('Shell', () => {
         </Shell>,
       )
       const root = host.querySelector<HTMLElement>('.library')
-      expect(root?.style.getPropertyValue('--cover-n')).toBe(drawn)
+      expect(root?.dataset.coverSize).toBe(drawn)
       const slice = JSON.parse(s.getItem('taiyaku.prefs.browse') ?? 'null')
       expect(slice).toMatchObject({ coverSize: saved })
       expect(slice).not.toHaveProperty('density')
@@ -1098,6 +1099,50 @@ describe('Shell', () => {
       })
       expect(menuButton(host).getAttribute('aria-expanded')).toBe('false')
     })
+
+    it.each(['Escape', 'the current link'])(
+      'lets %s cancel a pending switch whose feedback is inside the modal drawer',
+      async (cancelWith) => {
+        const grid = deferred<library.Grid>()
+        vi.mocked(library.grid).mockReturnValue(grid.promise)
+        const host = await settle(
+          <Shell>
+            <p>Source page</p>
+          </Shell>,
+        )
+        openMenu(host)
+        const column = menu(host)
+        const destination = column.querySelector<HTMLAnchorElement>(
+          'a[href="/?library=1"]',
+        )!
+        const current = column.querySelector<HTMLAnchorElement>(
+          'nav a[aria-current="page"]',
+        )!
+        await flush(() => destination.click())
+        expect(destination.getAttribute('aria-busy')).toBe('true')
+        await act(async () => {
+          await new Promise((resolve) =>
+            setTimeout(resolve, WAIT_DRAWN_AFTER_MS),
+          )
+        })
+        expect(column.querySelector('[role="status"]')?.textContent).toBe(
+          'Loading…',
+        )
+        await flush(() => {
+          if (cancelWith === 'Escape') {
+            document.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            )
+          } else current.click()
+        })
+        expect(destination.hasAttribute('aria-busy')).toBe(false)
+        expect(host.querySelector('.library-switch-loading')).toBeNull()
+        await flush(() => grid.resolve({ series: [], unfiled: [] }))
+        await land()
+        expect(column.querySelector('nav a[aria-current="page"]')).toBe(current)
+        expect(host.querySelector('main p')?.textContent).toBe('Source page')
+      },
+    )
 
     it('closes when the window leaves the phone layout, where the column is the sidebar again', async () => {
       const media = fakeMatchMedia()

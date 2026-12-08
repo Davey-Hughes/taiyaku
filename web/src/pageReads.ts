@@ -77,6 +77,9 @@ export const homeRead = (library: number | undefined) =>
     afterSaves(() => home(library)),
   )
 
+export const libraryReads = (library: number | undefined) =>
+  [gridRead(library), homeRead(library)] as const
+
 /**
  * Series `id` and its works, or only what `library` holds of them: a series
  * page's body. The two are separate entries, as their addresses are.

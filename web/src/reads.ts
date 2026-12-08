@@ -60,6 +60,23 @@ export interface Entry<T> {
   readonly stale: boolean
 }
 
+/** Exact entries read for an arrival before its page was shown. */
+export type PreparedReads = ReadonlyMap<string, Entry<unknown>>
+
+/** Installs document answers in the new tab's live store before hydration. */
+export function seedReads(
+  prepared: PreparedReads,
+  reads: readonly Read<unknown>[],
+): void {
+  for (const read of reads) {
+    const entry = prepared.get(read.address)
+    if (entry === undefined) continue
+    const slot = slotOf(read)
+    slot.entry = entry
+    slot.text = JSON.stringify(entry.answer)
+  }
+}
+
 type Outcome =
   | { readonly answered: true; readonly answer: unknown }
   | { readonly answered: false; readonly failure: unknown }
@@ -129,6 +146,7 @@ export const IDLE_KEPT = 50
  * last listener goes, and one never drawn stays where it was first read.
  */
 const slots = new Map<string, Slot>()
+let storeVersion = 0
 const listeners = new Map<string, Set<() => void>>()
 
 function slotOf(r: Read<unknown>): Slot {
@@ -421,6 +439,34 @@ export function readSet(reads: readonly Read<unknown>[]): Promise<void> {
 }
 
 /**
+ * Reads an impending page's set without showing it. An invalidation can
+ * overtake a request for a page that is not yet drawn; stay with the read
+ * until each address has a fresh outcome. A store reset ends the arrival.
+ */
+export async function prepareReads(
+  reads: readonly Read<unknown>[],
+  wanted: () => boolean,
+): Promise<PreparedReads | undefined> {
+  const startedIn = storeVersion
+  const release = hold(reads.map((r) => r.address))
+  try {
+    while (storeVersion === startedIn && wanted()) {
+      await readSet(reads)
+      if (storeVersion !== startedIn || !wanted()) return undefined
+      const entries = new Map<string, Entry<unknown>>()
+      for (const read of reads) {
+        const entry = entryOf(read)
+        if (entry === undefined || entry.stale) break
+        entries.set(read.address, entry)
+      }
+      if (reads.every((read) => entries.has(read.address))) return entries
+    }
+  } finally {
+    release()
+  }
+}
+
+/**
  * Marks each stale and reads the drawn ones now as one set, always with new
  * requests (§3.2, §3.6). Resolves once each address it sent a request for
  * holds the newest request's outcome: the set applied, and any request that
@@ -539,6 +585,7 @@ export function emptyReads(): void {
     .map(([address]) => address)
   // Dropping the slots drops their newest requests too, so an answer to one
   // started before this is overtaken when it lands, and nothing joins it.
+  storeVersion += 1
   slots.clear()
   notify(held)
 }

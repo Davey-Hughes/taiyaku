@@ -36,6 +36,7 @@ export function SeriesGrid({
   tiles,
   library,
   state,
+  firstScreen,
 }: {
   /** In the order drawn, in one list or, kept apart, in two. */
   tiles: readonly Tile[]
@@ -50,14 +51,15 @@ export function SeriesGrid({
    * as Library draws this grid anew at a search and a load.
    */
   state: PanelState
+  /** The caller's eager cover budget when it already accounts for the viewport. */
+  firstScreen?: number
 }) {
   const prefs = useBrowsePrefs()
   const { alwaysShowAligned } = prefs
-  const { grid } = firstScreenCovers(
-    coverSizeOf(prefs),
-    window.innerWidth,
-    window.innerHeight,
-  )
+  const grid =
+    firstScreen ??
+    firstScreenCovers(coverSizeOf(prefs), window.innerWidth, window.innerHeight)
+      .grid
   const apart = keepsApart(prefs)
   const id = useId()
   const drawn = {

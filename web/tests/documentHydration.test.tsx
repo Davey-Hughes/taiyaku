@@ -1,0 +1,546 @@
+/// <reference types="vitest/jsdom" />
+import { act } from 'react'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import themeJs from '../public/theme.js?raw'
+import { getJson } from '../src/api'
+import {
+  type DocumentStart,
+  hydrateDocument,
+  takeDocumentStart,
+} from '../src/documentStart'
+import {
+  ABOUT as aboutRead,
+  gridRead,
+  homeRead,
+  KEYS,
+  LIBRARY_STATUS,
+  SESSIONS,
+} from '../src/pageReads'
+import { entryOf } from '../src/reads'
+import { renderDocument } from '../src/renderDocument'
+import { FEED_IDLE_MS, type ScanFeed } from '../src/scanFeed'
+import { ABOUT } from './support/about'
+import { deferred, land } from './support/async'
+import { waitingLibrary, waitingLibraryScan } from './support/libraries'
+
+const SCANS = '/api/library/scans'
+const STATUS = '/api/library/status'
+const GRID = '/api/library/series?library=7'
+const HOME = '/api/library/home?library=7'
+
+const start: Extract<DocumentStart, { page: 'library' }> = {
+  version: 1,
+  page: 'library',
+  url: '/?library=7',
+  library: 7,
+  presentation: {
+    coverSize: 144,
+    continueStrip: true,
+    seriesAndBooks: 'together',
+    panel: 'button',
+    alwaysShowAligned: false,
+    theme: 'system',
+    locale: 'en',
+  },
+  account: {
+    user_id: 1,
+    admin: false,
+    can_download: true,
+    can_stream: true,
+    can_stamp: false,
+  },
+  status: {
+    libraries: [{ id: 7, name: 'Manga', scanned: true }],
+    restricted: true,
+  },
+  about: ABOUT,
+  grid: {
+    series: [
+      {
+        id: 3,
+        title: 'First series',
+        works: 1,
+        editions: 1,
+        aligned: 0,
+        added: 3,
+        unread: 1,
+        cover: '/cover/3',
+      },
+      {
+        id: 4,
+        title: 'Second series',
+        works: 1,
+        editions: 1,
+        aligned: 0,
+        added: 4,
+        unread: 1,
+        cover: '/cover/4',
+      },
+    ],
+    unfiled: [],
+  },
+  home: { continuing: [], added: [], read: [] },
+}
+
+async function documentAt(seed: DocumentStart): Promise<HTMLElement> {
+  window.history.replaceState(null, '', seed.url)
+  const root = document.createElement('div')
+  root.id = 'root'
+  root.innerHTML = await renderDocument(seed)
+  document.body.append(root)
+  return root
+}
+
+async function expireSession(root: HTMLElement) {
+  await act(async () => {
+    await expect(getJson('/api/session-expired')).rejects.toThrow()
+  })
+  expect(
+    root.querySelector('input[autocomplete="current-password"]'),
+  ).not.toBeNull()
+  expect(root.querySelector('.grid')).toBeNull()
+}
+
+afterEach(() => {
+  document.body.replaceChildren()
+  window.history.replaceState(null, '', '/')
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+it('hydrates_the_existing_grid_without_repeating_seeded_reads', async () => {
+  const requests = vi.fn((url: string) =>
+    Promise.resolve(
+      url === SCANS
+        ? Response.json({ ended: 0, libraries: [] })
+        : new Response(null, { status: 401 }),
+    ),
+  )
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(start)
+  const grid = root.querySelector('.grid')
+  expect(grid).not.toBeNull()
+  localStorage.setItem(
+    'taiyaku.prefs.browse',
+    '{"coverSize":192,"panel":"off"}',
+  )
+  const seed = document.createElement('script')
+  seed.id = 'document-start'
+  seed.type = 'application/json'
+  seed.textContent = JSON.stringify(start)
+  document.body.append(seed)
+
+  await act(async () => {
+    await import('../src/main')
+  })
+  await land()
+
+  expect(seed.isConnected).toBe(false)
+  expect(root.querySelector('.grid')).toBe(grid)
+  expect(root.querySelector('.library')?.getAttribute('data-cover-size')).toBe(
+    '192',
+  )
+  expect(root.querySelector('.version-label')?.textContent).toBe('5ee5159')
+  expect(requests.mock.calls.length).toBeGreaterThan(0)
+  expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
+    new Set([SCANS]),
+  )
+  expect(errors).not.toHaveBeenCalled()
+  await expireSession(root)
+  expect([
+    entryOf(LIBRARY_STATUS),
+    entryOf(gridRead(7)),
+    entryOf(homeRead(7)),
+    entryOf(aboutRead),
+  ]).toEqual([undefined, undefined, undefined, undefined])
+})
+
+it('hydrates_account_without_repeating_initial_reads', async () => {
+  const seed = {
+    version: start.version,
+    page: 'account' as const,
+    url: '/account?from=direct',
+    account: start.account,
+    status: start.status,
+    about: start.about,
+    presentation: start.presentation,
+    catalogOrigin: location.origin,
+    keys: [{ id: 8, name: 'Tablet', created: '2026-12-07', last_used: null }],
+    sessions: [
+      {
+        id: `document-${'a'.repeat(64)}`,
+        created: '2026-12-07',
+        last_seen: '2026-12-07',
+        user_agent: 'First browser',
+        ip: null,
+        current: true,
+      },
+      {
+        id: `document-${'b'.repeat(64)}`,
+        created: '2026-12-06',
+        last_seen: '2026-12-06',
+        user_agent: 'Spare browser',
+        ip: null,
+        current: false,
+      },
+    ],
+  }
+  const revoke = `/api/sessions/document-${'b'.repeat(64)}`
+  const requests = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === revoke && init?.method === 'DELETE') {
+      return new Response(null, { status: 204 })
+    }
+    if (url === '/api/sessions') {
+      return Response.json([{ ...seed.sessions[0], id: 'a'.repeat(64) }])
+    }
+    if (url === '/api/keys') return Response.json(seed.keys)
+    return new Response(null, { status: 401 })
+  })
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(seed)
+  const account = root.querySelector('.account')
+  const address = root.querySelector('.catalog-address-text')
+  expect(account?.textContent).toContain('Tablet')
+  expect(account?.textContent).toContain('First browser (this one)')
+  expect(address?.textContent).toBe(`${location.origin}/opds/v1.2/catalog`)
+  const script = document.createElement('script')
+  script.id = 'document-start'
+  script.type = 'application/json'
+  script.textContent = JSON.stringify(seed)
+  document.body.append(script)
+  const taken = takeDocumentStart()
+  expect(taken).toEqual(seed)
+  expect(script.isConnected).toBe(false)
+  const client = await act(() => hydrateDocument(root, taken!))
+  try {
+    await land()
+    expect(root.querySelector('.account')).toBe(account)
+    expect(root.querySelector('.catalog-address-text')).toBe(address)
+    expect(requests).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
+    const spare = [...root.querySelectorAll('button')].find(
+      (button) =>
+        button.textContent === 'Revoke' &&
+        button.closest('.settings-row')?.textContent?.includes('Spare browser'),
+    )
+    expect(spare).toBeDefined()
+    await act(async () => spare!.click())
+    await land()
+    expect(requests.mock.calls.map(([url]) => url)).toEqual([
+      revoke,
+      '/api/sessions',
+      '/api/keys',
+    ])
+    expect(root.textContent).not.toContain('Spare browser')
+    expect(root.textContent).toContain('First browser (this one)')
+    await expireSession(root)
+    expect(location.pathname).toBe('/account')
+    expect(entryOf(KEYS)).toBeUndefined()
+    expect(entryOf(SESSIONS)).toBeUndefined()
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_libraries_without_repeating_list_or_status', async () => {
+  vi.useFakeTimers()
+  const seed = {
+    version: start.version,
+    url: '/config/libraries',
+    page: 'configLibraries' as const,
+    account: { ...start.account, admin: true },
+    status: start.status,
+    about: start.about,
+    presentation: start.presentation,
+    libraries: [waitingLibrary],
+    scans: waitingLibraryScan,
+  }
+  const list = '/api/library/libraries'
+  const firstPoll = deferred<void>()
+  const requests = vi.fn(async (url: string) => {
+    if (url === SCANS) {
+      await firstPoll.promise
+      return Response.json({ ended: 1, libraries: [], jobs: [] })
+    }
+    if (url === STATUS) return Response.json(seed.status)
+    if (url === list) {
+      return Response.json({ libraries: [{ ...waitingLibrary, works: 13 }] })
+    }
+    if (url.startsWith('/api/library/proposals?')) {
+      return Response.json({ proposals: [], counts: {} })
+    }
+    return new Response(null, { status: 401 })
+  })
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(seed)
+  const table = root.querySelector('table.config-table')
+  expect(table?.textContent).toContain('Waiting for another job')
+  const script = document.createElement('script')
+  script.id = 'document-start'
+  script.type = 'application/json'
+  script.textContent = JSON.stringify(seed)
+  document.body.append(script)
+  const taken = takeDocumentStart()
+  expect(taken).toEqual(seed)
+  const client = await act(() => hydrateDocument(root, taken!))
+  try {
+    await land()
+    expect(root.querySelector('table.config-table')).toBe(table)
+    const initial = requests.mock.calls.map(([url]) => url)
+    expect(initial).toContain(SCANS)
+    expect(initial).not.toContain(list)
+    expect(initial).not.toContain(STATUS)
+    expect(errors).not.toHaveBeenCalled()
+
+    await act(async () => firstPoll.resolve())
+    await land()
+    const refreshed = requests.mock.calls.map(([url]) => url)
+    expect(refreshed.filter((url) => url === list)).toHaveLength(1)
+    expect(refreshed.filter((url) => url === STATUS)).toHaveLength(1)
+    expect(root.querySelector('table.config-table')).toBe(table)
+    expect(table?.textContent).toContain('13 works')
+    const polls = refreshed.filter((url) => url === SCANS).length
+    await act(() => vi.advanceTimersByTimeAsync(FEED_IDLE_MS))
+    expect(requests.mock.calls.filter(([url]) => url === SCANS)).toHaveLength(
+      polls + 1,
+    )
+    await expireSession(root)
+    expect(root.querySelector('table.config-table')).toBeNull()
+    expect(location.pathname).toBe('/config/libraries')
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+async function invalidatesFromScanSeed(empty: boolean) {
+  vi.useFakeTimers()
+  const scans: ScanFeed = {
+    ended: 0,
+    libraries: [{ id: 7, step: 'hashing' }],
+  }
+  const initial: DocumentStart = {
+    ...start,
+    status: empty
+      ? {
+          libraries: [{ id: 7, name: 'Manga', scanned: false }],
+          restricted: true,
+        }
+      : start.status,
+    grid: empty
+      ? { series: [], unfiled: [] }
+      : {
+          ...start.grid,
+          series: [{ ...start.grid.series[0], title: 'Previous series' }],
+        },
+    scans,
+  }
+  const firstPoll = deferred<void>()
+  const ended: ScanFeed = { ended: 1, libraries: [] }
+  const requests = vi.fn((url: string) => {
+    if (url === SCANS) return firstPoll.promise.then(() => Response.json(ended))
+    const answer =
+      url === STATUS
+        ? start.status
+        : url === GRID
+          ? start.grid
+          : url === HOME
+            ? start.home
+            : undefined
+    return Promise.resolve(
+      answer === undefined
+        ? new Response(null, { status: 401 })
+        : Response.json(answer),
+    )
+  })
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(initial)
+  const heading = root.querySelector('.empty h2')
+  const grid = root.querySelector('.grid')
+  if (empty) expect(heading?.textContent).toBe('Scanning')
+  else expect(grid?.textContent).toContain('Previous series')
+
+  await act(async () => hydrateDocument(root, initial))
+  await land()
+  expect(root.querySelector('.empty h2')).toBe(heading)
+  expect(root.querySelector('.grid')).toBe(grid)
+  expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
+    new Set([SCANS]),
+  )
+  requests.mockClear()
+
+  await act(async () => firstPoll.resolve())
+  await land()
+  expect(root.querySelector('.empty h2')).toBeNull()
+  expect(root.querySelector('.grid')?.textContent).toContain('First series')
+  const refreshed = requests.mock.calls
+    .map(([url]) => url)
+    .filter((url) => url !== SCANS)
+  expect(new Set(refreshed)).toEqual(new Set([GRID, HOME, STATUS]))
+  requests.mockClear()
+  await act(async () => vi.advanceTimersByTimeAsync(FEED_IDLE_MS))
+  expect(requests.mock.calls).toEqual([[SCANS]])
+  expect(errors).not.toHaveBeenCalled()
+  await expireSession(root)
+}
+
+it.each([true, false])(
+  'invalidates_on_the_first_poll_from_a_document_scan_seed (empty: %s)',
+  invalidatesFromScanSeed,
+)
+
+it('discards_an_unusable_document_seed', () => {
+  expect(takeDocumentStart()).toBeUndefined()
+  window.history.replaceState(null, '', start.url)
+  for (const text of [
+    '{',
+    'null',
+    JSON.stringify({ ...start, version: 2 }),
+    JSON.stringify({ ...start, page: 'account' }),
+    JSON.stringify({ ...start, url: '/' }),
+  ]) {
+    const seed = document.createElement('script')
+    seed.id = 'document-start'
+    seed.type = 'application/json'
+    seed.textContent = text
+    document.body.append(seed)
+    expect(takeDocumentStart()).toBeUndefined()
+    expect(seed.isConnected).toBe(false)
+  }
+})
+
+it('refreshes_the_seeded_scope_on_a_later_cached_arrival', async () => {
+  const requests = vi.fn((url: string) => {
+    switch (url) {
+      case SCANS:
+        return Promise.resolve(Response.json({ ended: 0, libraries: [] }))
+      case '/api/library/series':
+        return Promise.resolve(Response.json({ series: [], unfiled: [] }))
+      case '/api/library/home':
+      case HOME:
+        return Promise.resolve(Response.json(start.home))
+      case GRID:
+        return Promise.resolve(
+          Response.json({
+            series: [{ ...start.grid.series[0], title: 'Fresh scoped series' }],
+            unfiled: [],
+          }),
+        )
+      default:
+        return Promise.resolve(new Response(null, { status: 401 }))
+    }
+  })
+  vi.stubGlobal('fetch', requests)
+  const root = await documentAt(start)
+  await act(async () => hydrateDocument(root, start))
+  await land()
+
+  const allLibraries = root.querySelector<HTMLAnchorElement>('a.home')
+  if (allLibraries === null) throw new Error('no Library home link')
+  await act(async () => allLibraries.click())
+  await land()
+  expect(window.location.search).toBe('')
+
+  requests.mockClear()
+  const scoped = root.querySelector<HTMLAnchorElement>(
+    '.sidebar a[href="/?library=7"]',
+  )
+  if (scoped === null) throw new Error('no scoped Library link')
+  await act(async () => scoped.click())
+  await land()
+  expect(window.location.search).toBe('?library=7')
+  expect(requests.mock.calls.map(([url]) => url)).toEqual(
+    expect.arrayContaining([GRID, HOME]),
+  )
+  expect(root.querySelector('.grid')?.textContent).toContain(
+    'Fresh scoped series',
+  )
+  await expireSession(root)
+})
+
+it('restores_a_protected_document_through_the_current_session', async () => {
+  window.history.replaceState(null, '', start.url)
+  // The classic head script runs before the root exists and the entry module
+  // may never load. A protected root does not require a usable seed.
+  new Function('window', 'document', 'localStorage', themeJs)(
+    window,
+    document,
+    localStorage,
+  )
+  document.body.innerHTML = '<div id="root"><main>Private shelf</main></div>'
+  const beforeModule = document.querySelector<HTMLElement>('#root')!
+  const refresh = vi.fn(() => window.location.href)
+  jsdom.virtualConsole.on('jsdomError', refresh)
+  onTestFinished(() => {
+    jsdom.virtualConsole.off('jsdomError', refresh)
+  })
+  const hide = new PageTransitionEvent('pagehide', { persisted: true })
+  const restore = new PageTransitionEvent('pageshow', { persisted: true })
+  window.dispatchEvent(hide)
+  window.dispatchEvent(restore)
+  expect(beforeModule.hidden).toBe(false)
+  expect(refresh).not.toHaveBeenCalled()
+
+  beforeModule.setAttribute('data-protected-document', '')
+  window.dispatchEvent(new PageTransitionEvent('pageshow'))
+  expect(refresh).not.toHaveBeenCalled()
+  window.dispatchEvent(hide)
+  expect(beforeModule.hidden).toBe(true)
+  window.dispatchEvent(restore)
+  expect(refresh).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      message: 'Not implemented: navigation to another Document',
+    }),
+  )
+  expect(refresh).toHaveReturnedWith(window.location.origin + start.url)
+  expect(beforeModule.hidden).toBe(true)
+  beforeModule.remove()
+  refresh.mockClear()
+
+  vi.stubGlobal('fetch', async (url: string) => {
+    switch (url) {
+      case SCANS:
+        return Response.json({ ended: 0, libraries: [] })
+      case GRID:
+      case '/api/library/series':
+        return Response.json(start.grid)
+      case HOME:
+      case '/api/library/home':
+        return Response.json(start.home)
+      case STATUS:
+        return Response.json(start.status)
+      default:
+        return new Response(null, { status: 401 })
+    }
+  })
+  const root = await documentAt(start)
+  root.setAttribute('data-protected-document', '')
+  await act(async () => hydrateDocument(root, start))
+  await land()
+
+  const allLibraries = root.querySelector<HTMLAnchorElement>('a.home')
+  if (allLibraries === null) throw new Error('no Library home link')
+  await act(async () => allLibraries.click())
+  await land()
+  expect(window.location.search).toBe('')
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      window.addEventListener('popstate', () => resolve(), { once: true })
+      window.history.back()
+    })
+  })
+  await land()
+  expect(window.location.search).toBe('?library=7')
+  expect(root.hidden).toBe(false)
+  expect(refresh).not.toHaveBeenCalled()
+
+  window.dispatchEvent(hide)
+  expect(root.hidden).toBe(true)
+  window.dispatchEvent(restore)
+  expect(refresh).toHaveBeenCalledTimes(1)
+  await expireSession(root)
+})

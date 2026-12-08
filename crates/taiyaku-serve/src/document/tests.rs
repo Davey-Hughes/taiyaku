@@ -1,0 +1,1370 @@
+use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode, header};
+use axum::response::Response;
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use taiyaku_library::{EndObservation, Progress, account, credential, scan, state};
+use tower::ServiceExt as _;
+
+use crate::ServeState;
+use crate::routes::build_router_serving;
+use crate::scan_jobs::{self, JobEnded};
+use crate::test_support::{self, Fixture, body_string};
+use crate::web::Web;
+use crate::web_renderer::WebRenderer;
+
+const INDEX: &str = "<!doctype html><head><title>Taiyaku</title><script src=\"/theme.js\"></script><link rel=\"stylesheet\" href=\"/assets/App-Kd46Fm72.css\"></head><body><div id=\"root\"></div></body>";
+const APP_CSS: &str = "assets/App-Kd46Fm72.css";
+const CSS: &str = "assets/Library-Kd46Fm72.css";
+const ACCOUNT_CSS: &str = "assets/Account-Kd46Fm72.css";
+const CONFIG_CSS: &str = "assets/Config-Kd46Fm72.css";
+const FIRST_CSS: &str = "assets/first-paint-73a57cd0.css";
+const LATIN_SOURCE: &str = "assets/shippori-mincho-b1-latin-600-normal-AbCd1234.woff2";
+const LATIN_RULE: &str = r#"@font-face{font-family:Shippori Mincho B1;font-style:normal;font-display:swap;font-weight:600;src:url(/assets/shippori-mincho-b1-latin-600-normal-AbCd1234.woff2)format("woff2");unicode-range:U+??,U+2000-206F}"#;
+const THEME: &str = include_str!("../../../../web/public/theme.js");
+const TITLE: &str = "Second </script> & <Shelf>";
+const SUCCESS: &str = r#""html":"<main>rendered</main>""#;
+
+fn display() -> Value {
+    json!({
+        "version": 1, "coverSize": 104, "seriesAndBooks": "apart",
+        "continueStrip": false, "panel": "off", "alwaysShowAligned": true,
+        "theme": "ink", "locale": "sv-SE", "origin": "http://books.example:8080"
+    })
+}
+
+fn display_cookie(display: &Value) -> String {
+    format!(
+        "taiyaku_display={}",
+        URL_SAFE_NO_PAD.encode(display.to_string())
+    )
+}
+
+async fn paired_app(
+    fixture: &Fixture,
+    state: &Arc<ServeState>,
+    reply: &str,
+) -> (Router, Arc<WebRenderer>) {
+    let (router, renderer, _) = paired_title_app(fixture, state, reply, &[], 0).await;
+    (router, renderer)
+}
+
+async fn paired_title_app(
+    fixture: &Fixture,
+    state: &Arc<ServeState>,
+    reply: &str,
+    ranges: &[&str],
+    padding: usize,
+) -> (Router, Arc<WebRenderer>, Vec<String>) {
+    let dist = fixture.join("dist");
+    let companion = fixture.join("dist-renderer");
+    fs::create_dir_all(dist.join("assets")).unwrap();
+    fs::create_dir(&companion).unwrap();
+    fs::write(dist.join("index.html"), INDEX).unwrap();
+    fs::write(dist.join("theme.js"), THEME).unwrap();
+    fs::write(dist.join(CSS), "body {}").unwrap();
+    fs::write(dist.join(ACCOUNT_CSS), "body {}").unwrap();
+    fs::write(dist.join(CONFIG_CSS), "body {}").unwrap();
+    let mut entry = String::new();
+    let mut title_faces = Vec::new();
+    let mut title_coverage = Vec::new();
+    for (index, ranges) in ranges.iter().enumerate() {
+        let font_path = format!("assets/shippori-mincho-b1-{index}-600-normal-AbCd1234.woff2");
+        let src = format!("url(/{font_path})");
+        let mut font = b"wOF2".to_vec();
+        font.resize(4 + 3 * padding, 0);
+        fs::write(dist.join(font_path), &font).unwrap();
+        let rule = format!(
+            r#"@font-face{{font-family:Shippori Mincho B1;font-style:normal;font-display:swap;font-weight:600;src:{src}format("woff2");unicode-range:{ranges}}}"#
+        );
+        let face = rule.replace(
+            &src,
+            &format!("url(data:font/woff2;base64,{})", STANDARD.encode(&font)),
+        );
+        let hash: String = Sha256::digest(&face)[..4]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let file = format!("assets/title-face-{hash}.css");
+        fs::write(dist.join(&file), &face).unwrap();
+        title_faces.push(json!({"file": file, "bytes": face.len(), "ranges": ranges}));
+        let mut points: Vec<_> = ranges
+            .split(',')
+            .map(|range| u32::from_str_radix(&range[2..], 16).unwrap())
+            .collect();
+        points.sort_unstable();
+        let covered: Vec<_> = points.into_iter().map(|cp| [cp, cp]).collect();
+        title_coverage.push(json!({"fontSha256": font_digest(&font), "ranges": covered}));
+        entry.push_str(&rule);
+    }
+    entry.push_str(r#"@font-face{font-family:Shippori Mincho B1;font-style:normal;font-display:swap;font-weight:600;src:url(data:font/woff2;base64,d09GMgU=)format("woff2");unicode-range:U+2020}"#);
+    title_coverage
+        .push(json!({"fontSha256": font_digest(b"wOF2\x05"), "ranges": [[0x2020, 0x2020]]}));
+    entry.push_str(LATIN_RULE);
+    title_coverage.push(json!({"fontSha256": font_digest(b"wOF2\x06"), "ranges": [[0, 255]]}));
+    fs::write(dist.join(LATIN_SOURCE), b"wOF2\x06").unwrap();
+    fs::write(
+        dist.join(FIRST_CSS),
+        LATIN_RULE.replace(
+            &format!("/{LATIN_SOURCE}"),
+            "data:font/woff2;base64,d09GMgY=",
+        ),
+    )
+    .unwrap();
+    fs::write(dist.join(APP_CSS), entry).unwrap();
+    let build_id: String = Sha256::digest(INDEX)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let theme_sha: String = Sha256::digest(THEME)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    fs::write(
+        companion.join("pair.json"),
+        json!({
+            "version": 2,
+            "buildId": build_id,
+            "css": {"library": [CSS], "account": [ACCOUNT_CSS], "config-libraries": [CONFIG_CSS]},
+            "historyGuard": {"version": 1, "themeSha256": theme_sha},
+            "firstCss": {"original": APP_CSS, "overlay": FIRST_CSS},
+            "titleFaces": title_faces,
+            "titleCoverage": title_coverage,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        companion.join("worker.mjs"),
+        format!(
+            r#"printf '%s\n' "$$" > "$0.pid"
+               printf '%s\n' '{{"version":2,"buildId":"{build_id}"}}'
+               while IFS= read -r message; do
+                 id=${{message#'{{"id":"'}}
+                 id=${{id%%'"'*}}
+                 printf '{{"id":"%s",{reply}}}\n' "$id"
+               done"#
+        ),
+    )
+    .unwrap();
+    let renderer = Arc::new(WebRenderer::start_test_shell(&dist).await);
+    // Route and slot assertions should survive a busy test runner.
+    let web = Web::new(&dist, Some(Arc::clone(&renderer)), Duration::from_secs(2));
+    let files = title_faces
+        .iter()
+        .map(|face| face["file"].as_str().unwrap().to_owned())
+        .collect();
+    (
+        build_router_serving(Arc::clone(state), Some(web)),
+        renderer,
+        files,
+    )
+}
+
+fn font_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn cookie(state: &ServeState, user: i64, timing: &str) -> String {
+    let token = credential::mint_token();
+    let conn = state.library.conn();
+    account::open_session(&conn, user, &token, None, None).unwrap();
+    if timing == "expired" {
+        conn.execute(
+            "UPDATE session SET expires = datetime('now', '-1 day') WHERE token_sha256 = ?1",
+            [credential::token_sha256(&token)],
+        )
+        .unwrap();
+    } else if timing == "slide" {
+        conn.execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes') WHERE token_sha256 = ?1",
+            [credential::token_sha256(&token)],
+        )
+        .unwrap();
+    }
+    format!("{}={token}", crate::session::COOKIE_NAME)
+}
+
+fn get(url: &str, cookie: &str) -> Request<Body> {
+    raw_get(url, &format!("{cookie}; {}", display_cookie(&display())))
+}
+
+fn raw_get(url: &str, cookie: &str) -> Request<Body> {
+    Request::get(url)
+        .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+        .header(header::HOST, "books.example:8080")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn display_mirror_matches_only_the_effective_browser_origin() {
+    let fixture = Fixture::new("document-origin");
+    let mut state = test_support::state(&fixture);
+    state.auth.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+    let state = Arc::new(state);
+    let session = cookie(&state, 1, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    let request_for = |session: String| {
+        move |origin: Option<&str>, host: &str, trusted: bool, scheme: Option<&str>| {
+            let mut value = display();
+            if let Some(origin) = origin {
+                value["origin"] = json!(origin);
+            } else {
+                value.as_object_mut().unwrap().remove("origin");
+            }
+            let mut req = raw_get("/", &format!("{session}; {}", display_cookie(&value)));
+            req.headers_mut()
+                .insert(header::HOST, host.parse().unwrap());
+            if let Some(scheme) = scheme {
+                req.headers_mut()
+                    .insert("x-forwarded-proto", scheme.parse().unwrap());
+                req.headers_mut()
+                    .insert("x-forwarded-host", "public.example:443".parse().unwrap());
+            }
+            let peer = if trusted {
+                [10, 0, 0, 1]
+            } else {
+                [192, 0, 2, 1]
+            };
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((peer, 12345))));
+            req
+        }
+    };
+    let ask = request_for(session);
+    let host = "Books.Example:8080";
+    let http = Some("http://books.example:8080");
+    let https = Some("https://public.example");
+    let mut repeated_host = ask(http, host, false, None);
+    repeated_host
+        .headers_mut()
+        .append(header::HOST, "books.example:8081".parse().unwrap());
+    let mut repeated_scheme = ask(https, host, true, Some("https"));
+    repeated_scheme
+        .headers_mut()
+        .append("x-forwarded-proto", "http".parse().unwrap());
+    for req in [
+        ask(None, "Books.Example:8081", false, None),
+        ask(http, "Books.Example:8081", false, None),
+        ask(
+            Some("https://books.example:8080"),
+            host,
+            false,
+            Some("https"),
+        ),
+        ask(https, host, false, Some("https")),
+        ask(Some("http://public.example"), host, true, Some("https")),
+        ask(
+            Some("https://public.example:8443"),
+            host,
+            true,
+            Some("https"),
+        ),
+        ask(https, host, true, Some("https,http")),
+        ask(http, host, true, None),
+        ask(
+            Some("http://books.example"),
+            "books.example:65536",
+            false,
+            None,
+        ),
+        repeated_host,
+        repeated_scheme,
+    ] {
+        assert_eq!(body_string(request(&router, req).await).await, INDEX);
+    }
+    let mut authority_only = ask(http, host, false, None);
+    authority_only.headers_mut().remove(header::HOST);
+    *authority_only.version_mut() = axum::http::Version::HTTP_2;
+    *authority_only.uri_mut() = "http://Books.Example:8080/".parse().unwrap();
+    for req in [
+        ask(http, host, false, Some("https")),
+        ask(
+            Some("http://books.example:8081"),
+            "Books.Example:8081",
+            false,
+            None,
+        ),
+        ask(
+            Some("http://books.example"),
+            "Books.Example:80",
+            false,
+            None,
+        ),
+        ask(
+            Some("http://[::1]:8080"),
+            "[0:0:0:0:0:0:0:1]:8080",
+            false,
+            None,
+        ),
+        ask(
+            Some("http://[::ffff:c000:201]"),
+            "[::ffff:192.0.2.1]",
+            false,
+            None,
+        ),
+        ask(https, host, true, Some("https")),
+        ask(Some("http://public.example:443"), host, true, Some("http")),
+        authority_only,
+    ] {
+        renderer.wait_until_ready().await;
+        let start = seed(request(&router, req).await).await;
+        assert_eq!(start["presentation"]["coverSize"], 104);
+        assert!(start["presentation"].get("origin").is_none());
+    }
+    renderer.shutdown().await;
+
+    for trust_proxy in [false, true] {
+        let fixture = Fixture::new("document-secure-origin");
+        let mut state = test_support::state(&fixture);
+        state.auth.secure_cookies = true;
+        if trust_proxy {
+            state.auth.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+        }
+        let state = Arc::new(state);
+        let ask = request_for(cookie(&state, 1, "fresh"));
+        let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+        for req in [
+            ask(http, host, false, None),
+            ask(http, host, false, Some("https")),
+        ] {
+            assert_eq!(
+                body_string(request(&router, req).await).await,
+                INDEX,
+                "secure-cookie mode alone cannot verify the browser's scheme"
+            );
+        }
+        if trust_proxy {
+            let start = seed(request(&router, ask(https, host, true, Some("https"))).await).await;
+            assert_eq!(start["presentation"]["coverSize"], 104);
+        }
+        renderer.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    let session = cookie(&state, 1, "fresh");
+    let (router, renderer) = paired_app(
+        &fixture,
+        &state,
+        r#""html":"<main>rendered</main>","titleOrder":["series:2","series:1"]"#,
+    )
+    .await;
+    let url = "/?show=unread&sort=title";
+    let mut invalid = vec!["".into(), "; taiyaku_display=malformed".into()];
+    for (key, value) in [
+        ("version", json!(2)),
+        ("coverSize", json!(145)),
+        ("coverSize", json!(242)),
+        ("continueStrip", json!("false")),
+        ("panel", json!("unexpected")),
+        ("locale", json!("en<script>")),
+        ("locale", json!("zh-Hant-TW-other")),
+        ("account", json!({"admin": true})),
+    ] {
+        let mut display = display();
+        display[key] = value;
+        invalid.push(format!("; {}", display_cookie(&display)));
+    }
+    let valid = display_cookie(&display());
+    invalid.push(format!("; {valid}; {valid}"));
+    for extra in invalid {
+        let html =
+            body_string(request(&router, raw_get(url, &format!("{session}{extra}"))).await).await;
+        assert_eq!(html, INDEX);
+    }
+    let start = seed(request(&router, get(url, &session)).await).await;
+    assert_eq!(start["url"], url);
+    assert_eq!(start["titleOrder"], json!(["series:2", "series:1"]));
+    assert_eq!(
+        start["presentation"],
+        json!({
+            "coverSize": 104, "seriesAndBooks": "apart", "continueStrip": false,
+            "panel": "off", "alwaysShowAligned": true, "theme": "ink", "locale": "sv-SE"
+        })
+    );
+    renderer.shutdown().await;
+}
+
+async fn request(router: &Router, request: Request<Body>) -> Response {
+    router.clone().oneshot(request).await.unwrap()
+}
+
+async fn seed(response: Response) -> Value {
+    rendered_seed(response, CSS).await
+}
+
+async fn rendered_seed(response: Response, stylesheet: &str) -> Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    let html = body_string(response).await;
+    let (json, _) = html
+        .split_once(r#"<script id="document-start" type="application/json">"#)
+        .unwrap_or_else(|| panic!("expected a rendered document, got {html}"))
+        .1
+        .split_once("</script>")
+        .expect("closed seed");
+    assert!(!json.contains('<'), "{json}");
+    assert!(html.contains(r#"<div id="root" data-protected-document><main>rendered</main></div>"#));
+    assert!(html.contains(&format!(r#"<link rel="stylesheet" href="/{stylesheet}">"#)));
+    let styles = format!(
+        r#"<link rel="stylesheet" href="/{APP_CSS}"><link rel="stylesheet" href="/{FIRST_CSS}">"#
+    );
+    assert!(
+        html.contains(&styles),
+        "expected adjacent entry and overlay stylesheets"
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    test_support::assert_the_security_headers(&headers, "/");
+    serde_json::from_str(json).expect("valid inert JSON")
+}
+
+#[tokio::test]
+async fn renders_only_the_authorized_canonical_libraries_list() {
+    let nested = test_support::router_over_a_library_nested_in_another();
+    let fixture = Fixture::new("document-config-libraries");
+    let state = &nested.state;
+    let (reader, roots) = {
+        let conn = state.library.conn();
+        let reader = conn
+            .query_row("SELECT id FROM user WHERE name = 'manga'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        (reader, scan::roots(&conn).unwrap())
+    };
+    let admin = cookie(state, 1, "fresh");
+    let reader = cookie(state, reader, "fresh");
+    let (router, renderer) = paired_app(&fixture, state, SUCCESS).await;
+    let _held = test_support::holding_the_job(state);
+    let job = scan_jobs::reserve(state, &roots, std::time::Instant::now(), None).unwrap();
+    *job.libraries.lock().unwrap() =
+        scan_jobs::held_libraries(&state.library.conn(), &roots).unwrap();
+    let url = "/config/libraries";
+    let list = "/api/library/libraries";
+    let device = |path| {
+        let mut request = raw_get(path, &display_cookie(&display()));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            test_support::fixture_authorization().parse().unwrap(),
+        );
+        request
+    };
+    for path in [
+        "/config",
+        "/config/roots",
+        "/config/unknown",
+        "/config/new-library",
+        "/config/libraries/",
+        "/config/libraries/Kids",
+        "/config/libraries/Kids/dirs/1",
+        "/config/users",
+    ] {
+        assert_eq!(
+            body_string(request(&router, get(path, &admin)).await).await,
+            INDEX,
+            "{path}"
+        );
+    }
+    for req in [
+        get(url, &reader),
+        device(url),
+        raw_get(url, &display_cookie(&display())),
+    ] {
+        assert_eq!(body_string(request(&router, req).await).await, INDEX);
+    }
+    for req in [get(list, &reader), device(list)] {
+        let response = request(&router, req).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = body_string(response).await;
+        assert!(!body.contains("Manga"));
+        assert!(!body.contains("Kids"));
+    }
+    assert_eq!(
+        request(&router, raw_get("/api/me", &display_cookie(&display())))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    renderer.wait_until_ready().await;
+    let start = rendered_seed(request(&router, get(url, &admin)).await, CONFIG_CSS).await;
+    assert_eq!(start["page"], "configLibraries");
+    assert_eq!(start["url"], url);
+    assert_eq!(start["account"]["admin"], true);
+    assert_eq!(start["libraries"][0]["name"], "Kids");
+    assert_eq!(
+        start["libraries"][0]["dirs"][0]["last_scan_status"],
+        "waiting"
+    );
+    assert_eq!(start["scans"]["jobs"][0]["step"], "waiting");
+    assert_eq!(
+        start["scans"]["jobs"][0]["dirs"].as_array().unwrap().len(),
+        roots.len()
+    );
+    for (path, field) in [
+        (list, "libraries"),
+        ("/api/library/status", "status"),
+        ("/api/library/scans", "scans"),
+    ] {
+        let response = request(&router, get(path, &admin)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut answer: Value = serde_json::from_str(&body_string(response).await).unwrap();
+        if field == "libraries" {
+            answer = answer["libraries"].take();
+        } else if field == "scans" {
+            // Elapsed wall time naturally advances between the document and API.
+            answer["jobs"][0]["elapsed_secs"] = start["scans"]["jobs"][0]["elapsed_secs"].clone();
+        }
+        assert_eq!(start[field], answer);
+    }
+}
+
+#[tokio::test]
+async fn account_document_contains_only_its_owners_metadata() {
+    let fixture = Fixture::new("document-account");
+    let mut state = test_support::state(&fixture);
+    state.auth.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+    state.auth.secure_cookies = true;
+    let state = Arc::new(state);
+    let (second, first_key, second_key) = {
+        let conn = state.library.conn();
+        let second = account::add(&conn, "second", "test password", "user").unwrap();
+        (
+            second,
+            account::create_key(&conn, 1, "Owner's <tablet>").unwrap(),
+            account::create_key(&conn, second, "Other reader").unwrap(),
+        )
+    };
+    let first_token = credential::mint_token();
+    let spare_token = credential::mint_token();
+    let second_token = credential::mint_token();
+    let expired_token = credential::mint_token();
+    {
+        let conn = state.library.conn();
+        account::open_session(&conn, 1, &first_token, Some("First browser"), None).unwrap();
+        account::open_session(&conn, 1, &spare_token, Some("Spare browser"), None).unwrap();
+        account::open_session(&conn, second, &second_token, Some("Other browser"), None).unwrap();
+        account::open_session(&conn, 1, &expired_token, Some("Expired browser"), None).unwrap();
+        conn.execute(
+            "UPDATE session SET expires = datetime('now', '-1 day') WHERE token_sha256 = ?1",
+            [credential::token_sha256(&expired_token)],
+        )
+        .unwrap();
+    }
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    let url = "/account?from=direct";
+    let ask = |token: &str, origin: Option<&str>, trusted: bool| {
+        let mut cookies = format!("{}={token}", crate::session::COOKIE_NAME);
+        if let Some(origin) = origin {
+            let mut prefs = display();
+            prefs["origin"] = json!(origin);
+            cookies.push_str(&format!("; {}", display_cookie(&prefs)));
+        }
+        let mut req = raw_get(url, &cookies);
+        let peer = if trusted {
+            [10, 0, 0, 1]
+        } else {
+            [192, 0, 2, 1]
+        };
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((peer, 12345))));
+        req.headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        req
+    };
+    let https = "https://books.example:8080";
+    let http = "http://books.example:8080";
+    let mut api = ask(&first_token, Some(https), true);
+    *api.uri_mut() = "/api/sessions".parse().unwrap();
+    let legacy: Value =
+        serde_json::from_str(&body_string(request(&router, api).await).await).unwrap();
+    assert!(legacy.as_array().unwrap().iter().any(|row| {
+        row["user_agent"] == "Expired browser"
+            && row["id"] == credential::token_sha256(&expired_token)
+    }));
+    let mut device = ask("", Some(https), true);
+    device.headers_mut().insert(
+        header::AUTHORIZATION,
+        test_support::fixture_authorization().parse().unwrap(),
+    );
+    let mut signed_out = ask("", Some(https), true);
+    let mut prefs = display();
+    prefs["origin"] = json!(https);
+    signed_out
+        .headers_mut()
+        .insert(header::COOKIE, display_cookie(&prefs).parse().unwrap());
+    for req in [
+        signed_out,
+        device,
+        ask(&first_token, None, true),
+        ask(&first_token, Some(http), true),
+        ask(&first_token, Some(http), false),
+    ] {
+        assert_eq!(body_string(request(&router, req).await).await, INDEX);
+    }
+    for (token, owner, key, browser, foreign_key, foreign_browser, sessions) in [
+        (
+            &first_token,
+            1,
+            "Owner's <tablet>",
+            "First browser",
+            "Other reader",
+            "Other browser",
+            2,
+        ),
+        (
+            &second_token,
+            second,
+            "Other reader",
+            "Other browser",
+            "Owner's",
+            "First browser",
+            1,
+        ),
+    ] {
+        renderer.wait_until_ready().await;
+        let response = request(&router, ask(token, Some(https), true)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let html = body_string(response).await;
+        assert!(html.contains(&format!(r#"<link rel="stylesheet" href="/{ACCOUNT_CSS}">"#)));
+        assert!(!html.contains(CSS));
+        assert!(
+            html.contains(r#"<div id="root" data-protected-document><main>rendered</main></div>"#),
+            "{html}"
+        );
+        for sensitive in [
+            &first_token,
+            &spare_token,
+            &second_token,
+            &first_key,
+            &second_key,
+        ] {
+            assert!(!html.contains(sensitive));
+            assert!(!html.contains(&credential::token_sha256(sensitive)));
+        }
+        assert!(!html.contains(foreign_key));
+        assert!(!html.contains(foreign_browser));
+        assert!(!html.contains("Expired browser"));
+        assert!(!html.contains("<tablet>"));
+        let (_, tail) = html
+            .split_once(r#"<script id="document-start" type="application/json">"#)
+            .unwrap();
+        let start: Value = serde_json::from_str(tail.split_once("</script>").unwrap().0).unwrap();
+        assert_eq!(start["page"], "account");
+        assert_eq!(start["url"], url);
+        assert_eq!(start["catalogOrigin"], https);
+        assert_eq!(start["account"]["user_id"], owner);
+        assert_eq!(
+            start["keys"].as_array().unwrap().len(),
+            if owner == 1 { 2 } else { 1 }
+        );
+        assert!(
+            start["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == key)
+        );
+        let rows = start["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), sessions);
+        let current: Vec<_> = rows.iter().filter(|row| row["current"] == true).collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["user_agent"], browser);
+        let stored = credential::token_sha256(token);
+        let reference =
+            Sha256::digest([b"taiyaku:document-session-id:v1\0", stored.as_bytes()].concat());
+        let hex: String = reference.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(current[0]["id"], format!("document-{hex}"));
+    }
+    renderer.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_document_uses_the_all_library_grant_or_first_decoded_id() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    {
+        let conn = state.library.conn();
+        conn.execute("UPDATE library SET name = ?1 WHERE id = 2", [TITLE])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO user (id, name, password_hash, role, every_library)
+             VALUES (2, 'fixture reader', 'unused', 'user', 0)",
+            [],
+        )
+        .unwrap();
+        account::grant_library(&conn, 2, 1).unwrap();
+        account::grant_library(&conn, 2, 2).unwrap();
+    }
+    let cookie = cookie(&state, 2, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    let all = seed(request(&router, get("/", &cookie)).await).await;
+    assert_eq!(all["library"], Value::Null);
+    assert_eq!(all["account"]["user_id"], 2);
+    assert_eq!(all["status"]["restricted"], true);
+    assert_eq!(all["grid"]["series"].as_array().unwrap().len(), 2);
+    assert!(
+        all["scans"]["ended"].is_u64(),
+        "populated grid has a baseline"
+    );
+
+    let url = "/?library=%32&library=1&%71=&q=hidden";
+    renderer.wait_until_ready().await;
+    let scoped = seed(request(&router, get(url, &cookie)).await).await;
+    assert_eq!(scoped["url"], url);
+    assert_eq!(scoped["library"], 2);
+    assert_eq!(scoped["grid"]["series"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["grid"]["series"][0]["title"], "Series B");
+    assert!(
+        scoped["status"]["libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|library| { library["id"] == 2 && library["name"] == TITLE })
+    );
+}
+
+#[tokio::test]
+async fn library_links_only_the_titles_in_its_scoped_grid_before_the_overlay() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "UPDATE series_title SET title = 'Été + 雨 Я' WHERE title = 'Series A'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE work SET title = '雨' WHERE series_id IN (SELECT id FROM series_title WHERE title = 'Series B')", [])
+            .unwrap();
+        conn.execute("UPDATE library SET name = '밤' WHERE id = 1", [])
+            .unwrap();
+    }
+    let (router, renderer, files) = paired_title_app(
+        &fixture,
+        &state,
+        SUCCESS,
+        &["U+042F", "U+96E8", "U+002B", "U+BC24"],
+        0,
+    )
+    .await;
+    let cookie = cookie(&state, 1, "fresh");
+    let mixed = body_string(request(&router, get("/?library=1", &cookie)).await).await;
+    let styles = [APP_CSS, &files[0], &files[1], FIRST_CSS, CSS];
+    let positions: Vec<_> = styles
+        .iter()
+        .map(|file| {
+            mixed
+                .find(file)
+                .unwrap_or_else(|| panic!("missing {file} from scoped mixed title document"))
+        })
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(mixed.matches("/assets/title-face-").count(), 2);
+
+    state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot) VALUES (1, 1, 'raw', 1)",
+            [],
+        )
+        .unwrap();
+    for route in [
+        "/?library=2",
+        "/?library=1&show=multi&sort=added",
+        "/?library=1&show=unread",
+        "/account",
+        "/config/libraries",
+    ] {
+        renderer.wait_until_ready().await;
+        let html = body_string(request(&router, get(route, &cookie)).await).await;
+        assert!(html.contains("data-protected-document"), "{route}");
+        assert!(!html.contains("/assets/title-face-"), "{route}");
+    }
+}
+
+#[tokio::test]
+async fn library_links_continue_only_titles_when_the_strip_is_drawn() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    {
+        let conn = state.library.conn();
+        conn.execute("UPDATE work SET title = '雨 Я' WHERE id = 1", [])
+            .unwrap();
+        conn.execute("UPDATE work SET title = '밤' WHERE id = 2", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot) VALUES (1, 1, 'raw', 0)",
+            [],
+        )
+        .unwrap();
+        state::put_progress_in_order_with_end(
+            &conn,
+            &state::ProgressOrder::default(),
+            state::Arrival::next(),
+            2,
+            1,
+            &Progress {
+                edition: "raw".into(),
+                slot: 1,
+            },
+            state::Numbering::Store,
+            |_, at| {
+                Ok(Some(EndObservation::Comic {
+                    at: at.expect("the final page of the second work").clone(),
+                }))
+            },
+        )
+        .expect("records work 2's observed end");
+    }
+    let (router, renderer, files) = paired_title_app(
+        &fixture,
+        &state,
+        SUCCESS,
+        &["U+96E8", "U+042F", "U+BC24"],
+        0,
+    )
+    .await;
+    let cookie = cookie(&state, 1, "fresh");
+    for enabled in [true, false] {
+        let mut prefs = display();
+        prefs["continueStrip"] = json!(enabled);
+        renderer.wait_until_ready().await;
+        let html = body_string(
+            request(
+                &router,
+                raw_get(
+                    "/?show=unread",
+                    &format!("{cookie}; {}", display_cookie(&prefs)),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert!(html.contains("data-protected-document"));
+        assert_eq!(
+            html.matches("/assets/title-face-").count(),
+            if enabled { 2 } else { 0 }
+        );
+        assert_eq!(html.contains(&files[0]), enabled);
+        assert_eq!(html.contains(&files[1]), enabled);
+        assert!(
+            !html.contains(&files[2]),
+            "finished works are not rendered in Continue"
+        );
+    }
+}
+
+#[tokio::test]
+async fn continue_only_titles_obey_the_first_paint_font_budget() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    let ranges: Vec<_> = (0..13)
+        .map(|index| format!("U+{:X}", 0x4e00 + index))
+        .collect();
+    let title: String = (0..13)
+        .map(|index| char::from_u32(0x4e00 + index).unwrap())
+        .collect();
+    {
+        let conn = state.library.conn();
+        conn.execute("UPDATE work SET title = ?1 WHERE id = 1", [title])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot) VALUES (1, 1, 'raw', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let ranges: Vec<_> = ranges.iter().map(String::as_str).collect();
+    let (router, _, _) = paired_title_app(&fixture, &state, SUCCESS, &ranges, 0).await;
+    let cookie = cookie(&state, 1, "slide");
+    let mut prefs = display();
+    prefs["continueStrip"] = json!(true);
+    let response = request(
+        &router,
+        raw_get(
+            "/?show=unread",
+            &format!("{cookie}; {}", display_cookie(&prefs)),
+        ),
+    )
+    .await;
+    assert!(response.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(body_string(response).await, INDEX);
+}
+
+#[tokio::test]
+async fn over_budget_title_faces_fall_back_and_keep_session_renewal() {
+    for (count, padding) in [(13, 0), (10, 10_000)] {
+        let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+        let ranges: Vec<_> = (0..count)
+            .map(|index| format!("U+{:X}", 0x4e00 + index))
+            .collect();
+        let title: String = (0..count)
+            .map(|index| char::from_u32(0x4e00 + index).unwrap())
+            .collect();
+        state
+            .library
+            .conn()
+            .execute(
+                "UPDATE series_title SET title = ?1 WHERE title = 'Series A'",
+                [title],
+            )
+            .unwrap();
+        let ranges: Vec<_> = ranges.iter().map(String::as_str).collect();
+        let (router, _, _) = paired_title_app(&fixture, &state, SUCCESS, &ranges, padding).await;
+        let cookie = cookie(&state, 1, "slide");
+        let response = request(&router, get("/", &cookie)).await;
+        assert!(
+            response.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with(&format!("{cookie};"))
+        );
+        assert_eq!(body_string(response).await, INDEX);
+    }
+}
+
+#[tokio::test]
+async fn library_links_the_face_for_a_glyph_missing_from_the_overlapping_latin_overlay() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE series_title SET title = 'Archive ※' WHERE title = 'Series A'",
+            [],
+        )
+        .unwrap();
+    let (router, _, files) = paired_title_app(&fixture, &state, SUCCESS, &["U+203B"], 0).await;
+    let cookie = cookie(&state, 1, "fresh");
+    let html = body_string(request(&router, get("/", &cookie)).await).await;
+    assert!(
+        html.contains(&files[0]),
+        "U+203B is absent from the Latin cmap"
+    );
+}
+
+#[tokio::test]
+async fn library_keeps_source_priority_when_copying_a_face_would_shadow_a_later_inline_glyph() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE series_title SET title = 'Archive 雨 †' WHERE title = 'Series A'",
+            [],
+        )
+        .unwrap();
+    let (router, _, _) = paired_title_app(&fixture, &state, SUCCESS, &["U+96E8,U+2020"], 0).await;
+    let cookie = cookie(&state, 1, "fresh");
+    assert_eq!(
+        body_string(request(&router, get("/", &cookie)).await).await,
+        INDEX
+    );
+}
+
+#[tokio::test]
+async fn only_protected_html_uses_the_content_versioned_bootstrap() {
+    let fixture = Fixture::new("document-bootstrap");
+    let state = Arc::new(test_support::state(&fixture));
+    let current = cookie(&state, 1, "fresh");
+    let (router, _) = paired_app(&fixture, &state, SUCCESS).await;
+    let html = body_string(request(&router, get("/", &current)).await).await;
+    let versioned = html
+        .split_once(r#"<script src="/theme.js?v="#)
+        .expect("the protected document must bypass the unversioned theme cache")
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let digest: String = Sha256::digest(THEME)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(versioned, digest);
+    assert!(html.find("/theme.js?v=").unwrap() < html.find("</head>").unwrap());
+    let theme = request(&router, get(&format!("/theme.js?v={versioned}"), "")).await;
+    assert_eq!(theme.status(), StatusCode::OK);
+    assert_eq!(body_string(theme).await, THEME);
+    assert_eq!(
+        body_string(request(&router, get("/", "")).await).await,
+        INDEX
+    );
+}
+
+#[tokio::test]
+async fn only_html_document_gets_with_a_current_cookie_can_render() {
+    let fixture = Fixture::new("document-eligibility");
+    let state = Arc::new(test_support::state(&fixture));
+    let current = cookie(&state, 1, "fresh");
+    let expired = cookie(&state, 1, "expired");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    for path in [
+        "/?library=&library=2",
+        "/?library=9007199254740992",
+        "/?library=foo",
+        "/?library=01",
+        "/?library=999",
+        "/?%71=a&q=",
+        "/?q=+",
+        "/search",
+        "/index.html",
+    ] {
+        let response = request(&router, get(path, &current)).await;
+        assert_eq!(body_string(response).await, INDEX, "{path}");
+    }
+    for credential in [
+        "Basic bG9jYWw6Zml4dHVyZQ==",
+        &test_support::fixture_authorization(),
+    ] {
+        let header_only = |url| {
+            let mut request = get(url, &expired);
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, credential.parse().unwrap());
+            request
+        };
+        assert_eq!(
+            body_string(request(&router, header_only("/")).await).await,
+            INDEX
+        );
+        assert_eq!(
+            request(&router, header_only("/api/me")).await.status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        body_string(request(&router, get("/", &expired)).await).await,
+        INDEX
+    );
+
+    for accept in ["application/json", "text/html;q=0,*/*;q=0.8"] {
+        let mut non_html = get("/", &current);
+        non_html
+            .headers_mut()
+            .insert(header::ACCEPT, accept.parse().unwrap());
+        assert_eq!(body_string(request(&router, non_html).await).await, INDEX);
+    }
+    let mut fetch = get("/", &current);
+    fetch
+        .headers_mut()
+        .insert("sec-fetch-dest", "empty".parse().unwrap());
+    assert_eq!(body_string(request(&router, fetch).await).await, INDEX);
+    let mut head = get("/", &current);
+    *head.method_mut() = Method::HEAD;
+    let head = request(&router, head).await;
+    assert_ne!(head.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert!(body_string(head).await.is_empty());
+
+    let mut range = get("/", &current);
+    range
+        .headers_mut()
+        .insert(header::RANGE, "bytes=0-8".parse().unwrap());
+    let ranged = request(&router, range).await;
+    assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body_string(ranged).await, &INDEX[..9]);
+    let asset = request(&router, get(&format!("/{CSS}"), &current)).await;
+    assert_eq!(asset.headers()[header::CACHE_CONTROL], crate::web::HASHED);
+    assert_eq!(body_string(asset).await, "body {}");
+    assert_eq!(
+        request(&router, get("/api/no-route", &current))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let me: Value =
+        serde_json::from_str(&body_string(request(&router, get("/api/me", &current)).await).await)
+            .unwrap();
+    let mut navigation = get("/", &current);
+    navigation
+        .headers_mut()
+        .insert("sec-fetch-dest", "document".parse().unwrap());
+    renderer.wait_until_ready().await;
+    let open = seed(request(&router, navigation).await).await;
+    assert_eq!(open["account"], me);
+    assert_eq!(open["grid"], json!({"series": [], "unfiled": []}));
+    assert_eq!(
+        open["status"],
+        json!({"libraries": [], "restricted": false})
+    );
+
+    state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO user (id, name, password_hash, role, every_library)
+         VALUES (2, 'restricted reader', 'unused', 'user', 0)",
+            [],
+        )
+        .unwrap();
+    let restricted = cookie(&state, 2, "fresh");
+    renderer.wait_until_ready().await;
+    let open = seed(request(&router, get("/", &restricted)).await).await;
+    assert_eq!(open["status"], json!({"libraries": [], "restricted": true}));
+}
+
+#[tokio::test]
+async fn a_sliding_cookie_is_reissued_on_success_and_render_fallback() {
+    for (reply, rendered) in [(SUCCESS, true), (r#""error":"render_failed""#, false)] {
+        let fixture = Fixture::new("document-slide");
+        let state = Arc::new(test_support::state(&fixture));
+        let cookie = cookie(&state, 1, "slide");
+        let (router, _) = paired_app(&fixture, &state, reply).await;
+        let response = request(&router, get("/", &cookie)).await;
+        let renewed = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("sliding cookie")
+            .to_str()
+            .unwrap();
+        assert!(renewed.starts_with(&format!("{cookie};")));
+        assert!(renewed.contains("Max-Age=2592000"));
+        if rendered {
+            seed(response).await;
+        } else {
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            assert_eq!(body_string(response).await, INDEX);
+        }
+    }
+}
+
+#[tokio::test]
+async fn library_grant_and_directory_reach_are_distinct() {
+    let nested = test_support::router_over_a_library_nested_in_another();
+    let fixture = Fixture::new("document-nested");
+    let state = &nested.state;
+    let user = state
+        .library
+        .conn()
+        .query_row("SELECT id FROM user WHERE name = 'manga'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let cookie = cookie(state, user, "fresh");
+    let (router, renderer) = paired_app(&fixture, state, SUCCESS).await;
+    let roots = scan::roots(&state.library.conn()).unwrap();
+    let job = scan_jobs::reserve(state, &roots, std::time::Instant::now(), None).unwrap();
+    *job.libraries.lock().unwrap() =
+        vec![(nested.manga, "Manga".into()), (nested.kids, "Kids".into())];
+    let allowed = seed(
+        request(
+            &router,
+            get(&format!("/?library={}", nested.manga), &cookie),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        allowed["status"]["libraries"],
+        json!([{"id": nested.manga, "name": "Manga", "scanned": true}])
+    );
+    assert_eq!(
+        allowed["grid"]["series"].as_array().unwrap().len(),
+        2,
+        "the parent reaches both directories"
+    );
+    assert_eq!(
+        allowed["scans"]["libraries"],
+        json!([{"id": nested.manga, "step": "waiting"}])
+    );
+    assert!(allowed["scans"].get("jobs").is_none());
+    renderer.wait_until_ready().await;
+    let denied = request(&router, get(&format!("/?library={}", nested.kids), &cookie)).await;
+    assert_eq!(body_string(denied).await, INDEX);
+}
+
+fn at_grid(state: &ServeState, action: impl FnOnce() + Send + 'static) {
+    let mut action = Some(action);
+    state
+        .library
+        .conn()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event
+                    && sql.starts_with("SELECT g.id, g.title, g.works")
+                    && let Some(action) = action.take()
+                {
+                    action();
+                }
+            }),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scan_completion_preserves_the_pre_grid_markers_and_updates_empty_display() {
+    for populated in [false, true] {
+        let (state, fixture) = if populated {
+            let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+            (state, fixture)
+        } else {
+            let fixture = Fixture::new("document-empty-scan");
+            let state = Arc::new(test_support::state(&fixture));
+            let root = fixture.join("unscanned");
+            fs::create_dir(&root).unwrap();
+            scan::add_root(&state.library.conn(), &root).unwrap();
+            (state, fixture)
+        };
+        let cookie = cookie(&state, 1, "fresh");
+        let (router, _) = paired_app(&fixture, &state, SUCCESS).await;
+        let roots = scan::roots(&state.library.conn()).unwrap();
+        let job = scan_jobs::reserve(&state, &roots, std::time::Instant::now(), None).unwrap();
+        *job.libraries.lock().unwrap() =
+            scan_jobs::held_libraries(&state.library.conn(), &roots).unwrap();
+        // The grid's first statement witnesses a synthetic scan completion.
+        at_grid(&state, move || job.end(JobEnded::Finished));
+        let start = seed(request(&router, get("/", &cookie)).await).await;
+        assert_eq!(start["scans"]["ended"], 0);
+        assert_eq!(
+            start["scans"]["libraries"].as_array().unwrap().is_empty(),
+            !populated
+        );
+        assert_eq!(
+            start["grid"]["series"].as_array().unwrap().is_empty(),
+            !populated
+        );
+        if !populated {
+            assert_eq!(start["status"]["libraries"][0]["scanned"], false);
+        }
+        let poll = request(&router, get("/api/library/scans", &cookie)).await;
+        let live: Value = serde_json::from_str(&body_string(poll).await).unwrap();
+        assert_eq!(live["ended"], 1);
+        assert_eq!(live["libraries"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn an_empty_document_draws_a_scan_that_starts_during_its_grid_read() {
+    let fixture = Fixture::new("document-starting-scan");
+    let state = Arc::new(test_support::state(&fixture));
+    let root = fixture.join("unscanned");
+    fs::create_dir(&root).unwrap();
+    let roots = {
+        let conn = state.library.conn();
+        scan::add_root(&conn, &root).unwrap();
+        conn.execute(
+            "INSERT INTO user (id, name, password_hash, role, every_library)
+             VALUES (2, 'reader', 'unused', 'user', 0)",
+            [],
+        )
+        .unwrap();
+        account::grant_library(&conn, 2, 1).unwrap();
+        scan::roots(&conn).unwrap()
+    };
+    let cookie = cookie(&state, 2, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+
+    let idle = seed(request(&router, get("/?library=1", &cookie)).await).await;
+    assert_eq!(idle["grid"], json!({"series": [], "unfiled": []}));
+    assert_eq!(idle["status"]["libraries"][0]["scanned"], false);
+    assert_eq!(idle["scans"]["libraries"], json!([]));
+
+    let scan_state = Arc::clone(&state);
+    at_grid(&state, move || {
+        let job = scan_jobs::reserve(&scan_state, &roots, std::time::Instant::now(), None).unwrap();
+        *job.libraries.lock().unwrap() = vec![(1, "Granted".into()), (2, "Hidden".into())];
+    });
+    renderer.wait_until_ready().await;
+    let start = seed(request(&router, get("/?library=1", &cookie)).await).await;
+    assert_eq!(start["grid"], idle["grid"]);
+    assert_eq!(start["scans"]["ended"], idle["scans"]["ended"]);
+    assert_eq!(start["scans"]["written"], idle["scans"]["written"]);
+    assert_eq!(
+        start["scans"]["libraries"],
+        json!([{"id": 1, "step": "waiting"}])
+    );
+    assert!(start["scans"].get("jobs").is_none());
+}
+
+#[tokio::test]
+async fn timed_out_snapshot_keeps_its_slot_and_reissues_a_resolved_cookie() {
+    let fixture = Fixture::new("document-timeout");
+    let state = Arc::new(test_support::state(&fixture));
+    let sliding = cookie(&state, 1, "slide");
+    let fresh = cookie(&state, 1, "fresh");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    let (entered, entering) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    at_grid(&state, move || {
+        let _ = entered.send(());
+        let _ = released.recv();
+    });
+    let first = {
+        let router = router.clone();
+        tokio::spawn(async move { request(&router, get("/", &sliding)).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), entering)
+        .await
+        .unwrap()
+        .unwrap();
+    let fallback = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fallback.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(body_string(fallback).await, INDEX);
+    assert!(
+        renderer.try_reserve().is_none(),
+        "the blocking read still owns admission"
+    );
+    let next = tokio::time::timeout(Duration::from_secs(1), request(&router, get("/", &fresh)))
+        .await
+        .unwrap();
+    assert_eq!(body_string(next).await, INDEX);
+
+    let pid_file = fixture.join("dist-renderer/worker.mjs.pid");
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    assert!(
+        std::process::Command::new("/bin/kill")
+            .args(["-KILL", pid.trim()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    renderer.wait_until_ready().await;
+    assert_ne!(
+        fs::read_to_string(pid_file).unwrap(),
+        pid,
+        "replacement handshook"
+    );
+    let after_restart =
+        tokio::time::timeout(Duration::from_secs(1), request(&router, get("/", &fresh)))
+            .await
+            .expect("a new worker must not admit a read behind the still-blocked snapshot");
+    assert_eq!(body_string(after_restart).await, INDEX);
+
+    release.send(()).unwrap();
+    let rendered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = request(&router, get("/", &fresh)).await;
+            if response.headers()[header::CACHE_CONTROL] == "private, no-store" {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the replacement can render when the snapshot releases admission");
+    seed(rendered).await;
+}

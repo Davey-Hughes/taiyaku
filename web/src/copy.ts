@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useDocumentPaint } from './shell'
 
 /** How long what a copy did is drawn and said. */
 export const RESULT_SHOWN_MS = 2000
@@ -33,7 +34,11 @@ export function useCopy() {
   // with nothing putting the state back between them; compared by its word,
   // the second "Copied" would end when the first one's two seconds did.
   const [shown, setShown] = useState<{ result: CopyResult } | undefined>()
-  const canCopy = window.isSecureContext && navigator.clipboard !== undefined
+  const documentPaint = useDocumentPaint()
+  const canCopy =
+    !documentPaint &&
+    window.isSecureContext &&
+    navigator.clipboard !== undefined
 
   useEffect(() => {
     if (shown === undefined) return

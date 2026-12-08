@@ -274,13 +274,13 @@ export function useScrollerSwap(main: RefObject<HTMLElement | null>): void {
 
     observer.observe(document.documentElement)
     changed.observe(content, { childList: true, subtree: true })
-    // The covers' size, which the shell sets on `main`'s parent's style
-    // (`--cover-n`): a step moves no scroll and draws no child where the
-    // page does not anchor, so nothing else would end the pairing.
+    // A cover-size step on `main`'s parent moves no scroll and draws no
+    // child where the page does not anchor, so nothing else would end
+    // the pairing.
     if (content.parentElement !== null) {
       changed.observe(content.parentElement, {
         attributes: true,
-        attributeFilter: ['style'],
+        attributeFilter: ['style', 'data-cover-size'],
       })
     }
     document.addEventListener('scroll', later, { capture: true, passive: true })

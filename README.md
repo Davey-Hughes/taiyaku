@@ -165,6 +165,7 @@ taiyaku serve taiyaku.json --addr 127.0.0.1:8484 --trusted-proxy 10.0.0.0/8
 #   proxy_set_header Host              $http_host;
 #   proxy_set_header X-Forwarded-Host  $http_host;
 #   proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+#   proxy_set_header X-Forwarded-Proto $scheme;
 #
 # without the first two, nginx's default rewrites Host to the upstream and
 # taiyaku's CSRF check compares two different authorities — every login 403s.
@@ -173,6 +174,8 @@ taiyaku serve taiyaku.json --addr 127.0.0.1:8484 --trusted-proxy 10.0.0.0/8
 # with --trusted-proxy but no X-Forwarded-Host of the proxy's own, a client can
 # supply one. if TLS terminates at the proxy and nothing is forwarded, use
 # --secure-cookies alone.
+# The paired web renderer also needs the public scheme from the trusted
+# proxy. Without an unambiguous X-Forwarded-Proto it serves the static app.
 
 # beside Stump: English editions come from the instance, raws from disk,
 # resolved once at startup and cached beside the sidecar
@@ -643,6 +646,31 @@ on 8484 and runs as uid 99, gid 100 (Unraid's `nobody:users`). It needs three ma
 | `/cache` | covers, tiles and reading-size pages, swept daily to a 10 GiB cap by default | no — all of it regenerates |
 | `/media` | the share your libraries' directories are in | it is your library |
 
+The image enables server-rendered first paint for signed-in Library, Account
+and Configuration → Libraries pages when it has the browser's presentation
+preferences. Rust still serves HTTP and starts a private Node worker from
+`/app/web-renderer` alongside the matching assets in `/app/web`. Set
+`TAIYAKU_SSR: "0"` in Compose's `environment` to serve the static app entry
+instead. The app also falls back to that entry if the renderer is missing,
+incompatible or unavailable, and on the first visit if the browser needs to
+save its preferences. An API-only `taiyaku serve` needs no Node; a standalone
+`serve --web DIR` with only the static build or without Node on `PATH` still
+runs the client-rendered app. To enable rendering on a standalone install,
+build both artifacts with `pnpm run build:renderer` from `web/`, keep the
+matching renderer in the sibling `DIR-renderer`, and put Node 26 on `PATH`.
+
+To check first paint locally, sign in, open a supported page, then use the
+browser's developer tools to block the app's hashed entry JavaScript request
+and reload. Before unblocking it, evaluate
+`document.querySelector('#root[data-protected-document]') !== null` in the
+console. `true` means the server rendered the document; `false` means the
+static entry was served. Hydration can remove the marker, and a static
+response that renews the session cookie can also send
+`Cache-Control: private, no-store`. Unblock the entry script and reload to
+resume using the app. If an eligible reload consistently serves the static
+entry, check the matching files, proxy settings and SSR switch. Share only
+the boolean result.
+
 A compose file in the shape this repository is meant to be deployed with:
 
 ```yaml
@@ -854,6 +882,14 @@ marked `Secure` until it is set). Then:
 
 Taiyaku prints each of the two proxy warnings once per start, so after step 2
 look for new lines, not old ones.
+
+For first paint over TLS, trust the immediate proxy as above (or use
+`--trusted-proxy`). Have it set a single `X-Forwarded-Proto` to the verified
+public scheme and preserve the verified public host and port under the
+existing `Host`/`X-Forwarded-Host` policy, overwriting client-supplied forwarded
+values. `--secure-cookies` alone still supports secure sessions behind TLS
+termination and serves the static app entry: the cookie setting does not tell
+the server the public scheme.
 
 Updates arrive through WUD watching `:latest` (labels `wud.watch=true`,
 `wud.watch.digest=true`, `wud.trigger.include=docker.redeploy`). To roll back,

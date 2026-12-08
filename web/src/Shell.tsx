@@ -12,8 +12,8 @@
  * The theme's tokens throughout — see `styles/tokens.css`.
  */
 import {
-  type CSSProperties,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -30,20 +30,33 @@ import {
   loadBrowsePrefs,
 } from './browseModule'
 import { INBOX_MIN_SCORE, inboxTotal, listProposals } from './curation'
+import {
+  DocumentPreferences,
+  libraryPresentation,
+  syncDocumentPreferences,
+} from './documentPreferences'
 import { useGate } from './gate'
-import { usePrefsMap } from './hooks'
+import { useDrawnWait, usePrefsMap } from './hooks'
 import { useOnReveal } from './pageSlot'
 import type { LibraryStatus } from './library'
+import { useLibraryLinks } from './libraryLinks'
 import { fieldChanged, sliceFor, sliceReset } from './module'
 import { LIBRARY_STATUS } from './pageReads'
 import { usePhoneBar } from './phoneBar'
 import { SIDEBAR_LAYOUT } from './phoneLayout'
 import { resetPrefs, savePrefs } from './prefs'
 import { landFocus } from './landFocus'
-import { InboxRefreshContext, STATUS_FAILED, StatusContext } from './shell'
+import {
+  InboxRefreshContext,
+  PreparedLibraryReads,
+  STATUS_FAILED,
+  StatusContext,
+  useDocumentPaint,
+} from './shell'
 import { TO_TOP } from './scrollKeeper'
 import { useScrollerSwap } from './scrollerSwap'
 import { SEARCH_BOX_ID } from './searchHits'
+import { PageLoading } from './settingsLayout'
 import { Sidebar } from './Sidebar'
 import { ThemeControl } from './ThemeControl'
 import { usePage } from './usePage'
@@ -56,6 +69,11 @@ import { messageOf } from './message'
  * depends on `modules` by identity (`[modules, map, save]`, `hooks.ts`).
  */
 const BROWSE_MODULES = browseRegistry.all()
+
+function saveBrowsePrefs(id: string, prefs: object): void {
+  savePrefs(id, prefs)
+  syncDocumentPreferences()
+}
 
 /**
  * What makes the sidebar column a modal dialog, while — and only while — the
@@ -98,8 +116,23 @@ export function Shell({ children }: { children: React.ReactNode }) {
   // "a second registry, not a second implementation" — but the state and its
   // persistence are the hook's. An updater must stay pure (React may invoke it
   // more than once), so nothing persists from inside `setMap`'s own updater.
-  const [map, setMap] = usePrefsMap(BROWSE_MODULES, loadBrowsePrefs, savePrefs)
-  const prefs = sliceFor(map, browseModule)
+  const documentPaint = useDocumentPaint()
+  const presentation = useContext(DocumentPreferences)
+  const [map, setMap] = usePrefsMap(
+    BROWSE_MODULES,
+    typeof window === 'undefined'
+      ? (_id, defaults) => defaults
+      : loadBrowsePrefs,
+    saveBrowsePrefs,
+  )
+  const live = sliceFor(map, browseModule)
+  const prefs = useMemo(
+    () =>
+      documentPaint
+        ? { ...browseModule.defaults, ...presentation }
+        : { ...live, ...libraryPresentation(live) },
+    [documentPaint, live, presentation],
+  )
 
   const change = useCallback(
     (key: string, raw: unknown) => {
@@ -116,6 +149,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
   // takes effect".
   const reset = useCallback(() => {
     resetPrefs(browseModule.id)
+    syncDocumentPreferences()
     setMap((prev) => sliceReset(prev, browseRegistry, browseModule.id))
   }, [setMap])
   const controls = useMemo(() => ({ change, reset }), [change, reset])
@@ -187,6 +221,17 @@ export function Shell({ children }: { children: React.ReactNode }) {
   useScrollerSwap(mainRef)
   const location = useLocation()
   const arrival = useNavigationType()
+  const { cancel, follow, prepared, waitingFor } = useLibraryLinks()
+  const switchDrawn = useDrawnWait(waitingFor !== undefined)
+  const switchLoading = switchDrawn && (
+    <div className="library-switch-loading">
+      <PageLoading drawn />
+    </div>
+  )
+  const closeMenu = () => {
+    cancel()
+    setMenuOpen(false)
+  }
   usePhoneBar(barRef, trackRef, menuOpen, {
     path: location.pathname,
     search: location.search,
@@ -247,10 +292,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const classes = ['library', menuOpen ? 'menu-open' : '']
     .filter(Boolean)
     .join(' ')
-  // The cover width as a bare number: `library.css` derives the tile's width
-  // and its gap from it, so the stylesheet keeps the gap's curve.
-  const coverStyle = { '--cover-n': coverSizeOf(prefs) } as CSSProperties
-
   return (
     <BrowsePrefsContext.Provider value={prefs}>
       <BrowseControlsContext.Provider value={controls}>
@@ -261,7 +302,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
               (statusFailure === undefined ? undefined : STATUS_FAILED)
             }
           >
-            <div className={classes} style={coverStyle}>
+            <div className={classes} data-cover-size={coverSizeOf(prefs)}>
               {/* O174: a sighted keyboard user's way past the sidebar. Focus
                   moves by hand rather than by following `#content`, which
                   would put a fragment in the URL and a history entry for Back
@@ -318,6 +359,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
                       state={TO_TOP}
                       className="home"
                       aria-label="taiyaku, Libraries"
+                      aria-busy={waitingFor === '/' || undefined}
+                      onClick={(event) => follow(event, '/')}
                     >
                       <Wordmark />
                     </Link>
@@ -362,6 +405,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   state={TO_TOP}
                   className="wordmark-home"
                   aria-label="taiyaku, Libraries"
+                  aria-busy={waitingFor === '/' || undefined}
+                  onClick={(event) => follow(event, '/')}
                 >
                   <Wordmark />
                 </Link>
@@ -369,15 +414,18 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   type="button"
                   className="menu-close"
                   aria-label="Close menu"
-                  onClick={() => {
-                    setMenuOpen(false)
-                  }}
+                  onClick={closeMenu}
                 >
                   <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M6 6l12 12M18 6L6 18" />
                   </svg>
                 </button>
-                <Sidebar libraries={status?.libraries ?? []} />
+                <Sidebar
+                  libraries={status?.libraries ?? []}
+                  onLibraryClick={follow}
+                  waitingFor={waitingFor}
+                />
+                {menuOpen && switchLoading}
                 {/* Theme last (the user's ruling of 2026-10-27): a
                       browser draws a hovered link's address over the
                       window's bottom-left corner, so Theme, which holds no
@@ -395,15 +443,16 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   className="scrim"
                   aria-label="Close menu"
                   tabIndex={-1}
-                  onClick={() => {
-                    setMenuOpen(false)
-                  }}
+                  onClick={closeMenu}
                 />
               )}
               <main id="content" ref={mainRef} inert={menuOpen}>
                 {failure !== undefined && <p role="alert">{failure}</p>}
-                {children}
+                <PreparedLibraryReads value={prepared}>
+                  {children}
+                </PreparedLibraryReads>
               </main>
+              {!menuOpen && switchLoading}
             </div>
           </StatusContext.Provider>
         </InboxRefreshContext.Provider>
