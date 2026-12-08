@@ -31,6 +31,8 @@ import {
 export type Style = {
   track: number
   gap: number
+  /** The laid row gap, where the grid measures it separately. */
+  rowGap?: number
   fill: boolean
   /** The rows' heights, top to bottom, or undefined where unreadable. */
   rows: number[] | undefined
@@ -107,15 +109,35 @@ const columnOf = (geometry: Geometry, index: number) => index % geometry.columns
 const rowOf = (geometry: Geometry, index: number) =>
   Math.floor(index / geometry.columns)
 
-function styleOf(list: HTMLElement): Style {
+function styleOf(list: HTMLElement, height: number): Style {
   const style = getComputedStyle(list)
-  const rows = style.gridTemplateRows
+  const tracks = style.gridTemplateRows
     .split(/\s+/)
     .map((track) => Number.parseFloat(track))
     .filter((track) => Number.isFinite(track))
+  const gap = pxOf(style.getPropertyValue('--tile-gap'))
+  let rowGap = gap
+  let rows: number[] | undefined = tracks
+  if (list.classList.contains('grid') && tracks.length > 0) {
+    if (tracks.length % 3 === 0) {
+      // A tile spans three tracks and two gaps. Read their used gap from
+      // the laid height so fractional-pixel rounding cannot build up.
+      const tracksHeight = tracks.reduce((sum, track) => sum + track, 0)
+      rowGap = Math.max(0, (height - tracksHeight) / (tracks.length - 1))
+      rows = Array.from({ length: tracks.length / 3 }, (_, row) => {
+        const start = row * 3
+        return (
+          tracks[start] + tracks[start + 1] + tracks[start + 2] + 2 * rowGap
+        )
+      })
+    } else {
+      rows = undefined
+    }
+  }
   return {
     track: pxOf(style.getPropertyValue('--tile-min')),
-    gap: pxOf(style.getPropertyValue('--tile-gap')),
+    gap,
+    rowGap,
     fill: Number(style.getPropertyValue('--tile-fill').trim()) === 1,
     rows,
   }
@@ -132,7 +154,7 @@ export function geometryOf(
   style: Style,
   count: number,
 ): Geometry | undefined {
-  const { track, gap, fill, rows } = style
+  const { track, gap, rowGap = gap, fill, rows } = style
   if (!(track > 0 && gap >= 0 && width > 0) || rows === undefined) {
     return undefined
   }
@@ -150,7 +172,7 @@ export function geometryOf(
   let top = 0
   for (const height of rows) {
     tops.push(top)
-    top += height + gap
+    top += height + rowGap
   }
   return { count, columns, column, pitch, tops, heights: rows }
 }
@@ -353,7 +375,7 @@ function laid(
     was.height !== height ||
     was.count !== count ||
     columnsIn(width, was.style.track, was.style.gap) !== was.geometry?.columns
-  const style = fresh ? styleOf(list) : was.style
+  const style = fresh ? styleOf(list, height) : was.style
   const geometry = fresh
     ? geometryOf(width, style, count)
     : was.geometry === undefined

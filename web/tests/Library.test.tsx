@@ -2679,7 +2679,7 @@ describe('the library page’s View panel — spec §2', () => {
     ).toEqual(['visually-hidden', 'search-box', 'view-menu'])
   })
 
-  it('holds Continue strip, Back from reading, Panel, Cover size, Series and books, Always show aligned and Reset, in sentence case', async () => {
+  it('holds Continue strip, Back from reading, Panel, Cover size, Show full grid titles, Series and books, Always show aligned and Reset, in sentence case', async () => {
     const panel = openView(await mountWithView())
     // `control`, as the slider's label names its range by `for`.
     expect(
@@ -2696,6 +2696,7 @@ describe('the library page’s View panel — spec §2', () => {
       ['Back from reading', 'SELECT', ['Series page', 'Where you came from']],
       ['Panel', 'SELECT', ['Off', 'Button', 'On-select']],
       ['Cover size', 'range', []],
+      ['Show full grid titles', 'checkbox', []],
       ['Series and books', 'SELECT', ['Together', 'Apart']],
       ['Always show aligned', 'checkbox', []],
     ])

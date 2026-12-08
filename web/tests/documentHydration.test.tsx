@@ -39,6 +39,7 @@ const start: Extract<DocumentStart, { page: 'library' }> = {
     seriesAndBooks: 'together',
     panel: 'button',
     alwaysShowAligned: false,
+    showFullGridTitles: false,
     theme: 'system',
     locale: 'en',
   },

@@ -37353,3 +37353,19 @@ outside the drawn checkbox toggles the non-selected rule without selecting
 it. In the live preview, New Library help and Add directory padding both
 toggled their checkboxes and showed the hand cursor. Physical touch remains
 unverified.
+
+## Grid titles and count lines (O702, O703)
+
+Library, search and series volume grids clip titles to two lines by
+default, leaving the full text in the tile. The shared View setting “Show
+full grid titles” goes into the document display mirror. The Rust test
+accepts a legacy v1 mirror without that field and rejects a string in its
+place; at 390 px the browser test renders the document with the setting on
+and checks that hydration keeps its full caption and first-paint height.
+
+Library tiles share a count track per row, with any warning below its
+own count. Chromium checks the “N volumes”, “Book” and “N editions” tops
+within half a pixel at 1280 and 390 px, together and apart, with full and
+clipped titles. Before the shared tracks the full-title mixed row at
+1280 px differed by 72.75 px. A shorter row uses less title space, and
+opening a book's details panel leaves the tiles in place.

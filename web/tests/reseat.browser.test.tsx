@@ -163,10 +163,11 @@ function laidNow(host: HTMLElement): Laid {
 }
 
 /** Each frame the grid is laid at a new size in, read after the page's observers. */
-function watched(host: HTMLElement): Laid[] {
-  const seen: Laid[] = []
+function watched(host: HTMLElement, probe?: Element) {
+  const seen: (Laid & { probeGliding: boolean })[] = []
   const observer = new ResizeObserver(() => {
-    seen.push(laidNow(host))
+    const probeGliding = probe !== undefined && reseatOf(probe) !== undefined
+    seen.push({ ...laidNow(host), probeGliding })
   })
   observer.observe(need(host, 'main .grid'))
   beforeUnmount(() => observer.disconnect())
@@ -184,9 +185,53 @@ const offBy = (cover: DOMRect, was: DOMRect) =>
   )
 
 describe('a glide starts where each cover is drawn', () => {
+  it.each([
+    [2400, 100],
+    [24000, 1000],
+  ])(
+    'holds the viewed cover through a Cover size step that changes the gap (scroll %i)',
+    async (scroll, count) => {
+      vi.mocked(library.grid).mockResolvedValue({
+        series: Array.from({ length: count }, (_, i) => series(i + 1)),
+        unfiled: [],
+      })
+      const host = await homeGrid({ width: 1280, coverSize: 131 })
+      const range = await slider()
+      await wheeledTo(host, scroll)
+      const before = laidNow(host)
+      const top = topIn(before)
+      expect(top).toBeGreaterThan(0)
+      expect(before.columns).toBe(7)
+      const tile = need(host, 'main .grid').children[top]
+      const seen = watched(host, tile)
+
+      await act(async () => range.focus({ preventScroll: true }))
+      await act(async () => {
+        await userEvent.keyboard('{ArrowRight}')
+      })
+      await frames(2)
+      const changed = seen.find((frame) => frame.columns === 6)
+      if (changed === undefined)
+        throw new Error('no frame changed to six columns')
+      expect(changed.probeGliding, 'the viewed cover is gliding').toBe(true)
+      const offset = (frame: Laid) => frame.covers[top].top - frame.line
+      expect(
+        Math.abs(offset(changed) - offset(before)),
+        'the viewed cover at the start of the glide',
+      ).toBeLessThanOrEqual(1)
+
+      await afterMotion()
+      expect(
+        Math.abs(offset(laidNow(host)) - offset(before)),
+        'the same cover after the glide',
+      ).toBeLessThanOrEqual(1)
+    },
+  )
+
   it('through the scroll Chromium anchors in the frame the columns change', async () => {
-    // Seven 131 px columns across the grid; at 132, six.
-    const host = await homeGrid({ width: 1280, coverSize: 131 })
+    // Six 154 px columns; the next slider step is 156 px and fits five.
+    // Both sizes use the capped gap.
+    const host = await homeGrid({ width: 1280, coverSize: 154 })
     await act(async () => {
       await userEvent.click(need(host, '.view-button'))
     })

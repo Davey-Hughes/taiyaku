@@ -181,7 +181,12 @@ async function open(tile: HTMLElement) {
 describe('a book’s panel on the library grid', () => {
   it('a book’s panel opens over the rows below, under its tile, and moves no tile', async () => {
     onTestFinished(pointerRulesAs('mouse'))
-    const { tiles, columns } = await drawn(1280)
+    const { host, tiles } = await drawnFrom(MIXED_COUNTS, {
+      width: 1280,
+      browse: { showFullGridTitles: true },
+    })
+    const grid = the(host.querySelector('ul.grid'), 'grid')
+    const columns = columnsOf(grid, 144)
     const tile = tiles[1]
     const below = tiles[1 + columns.n]
     // The fixture tells: the tile is a book's, and a row lies below it.
@@ -413,6 +418,29 @@ const MARKED: GridAnswer = {
   ],
 }
 
+const MIXED_COUNTS: GridAnswer = {
+  series: [
+    aSeries(1, 'A Journey over the Mountains'),
+    aSeries(2, 'D Series'),
+    aSeries(3, 'F Series'),
+    aSeries(4, 'G Series'),
+    aSeries(5, 'I Series'),
+    aSeries(6, 'K Series'),
+  ],
+  unfiled: [
+    titled(1, 'B Book'),
+    titled(
+      2,
+      'C The long journey over the mountains and across the sea to a faraway lighthouse',
+      { editions: [editionOf('raw', 1), editionOf('en')] },
+    ),
+    titled(3, 'E Book'),
+    titled(4, 'H Book'),
+    titled(5, 'J Book'),
+    titled(6, 'L Book'),
+  ],
+}
+
 /** One word longer than a phone's column, which only a break anywhere fits. */
 const ONE_LONG_WORD = 'Kagaminokuninoharisugawanokanzenbanjoukan'
 
@@ -549,6 +577,93 @@ function pillOf(mark: Element) {
 }
 
 describe('the library grid’s tiles as the owner approved them', () => {
+  it.each([
+    [1280, false, 'together', 6],
+    [1280, true, 'together', 6],
+    [1280, false, 'apart', 6],
+    [1280, true, 'apart', 6],
+    [390, false, 'together', 2],
+    [390, true, 'together', 2],
+    [390, false, 'apart', 2],
+    [390, true, 'apart', 2],
+  ] as const)(
+    'aligns Library counts per visual row with full or clipped titles (%i px, full: %s, %s)',
+    async (width, showFullGridTitles, seriesAndBooks, columns) => {
+      const { host, main, tileOf } = await drawnFrom(MIXED_COUNTS, {
+        width,
+        browse: { showFullGridTitles, seriesAndBooks },
+      })
+      const grids = [...host.querySelectorAll('ul.grid')]
+      expect(
+        [...host.querySelectorAll('.grid-section > h2')].map(
+          (heading) => heading.textContent,
+        ),
+      ).toEqual(seriesAndBooks === 'apart' ? ['Series', 'Books'] : [])
+      const layouts = grids.map((grid) => {
+        expect(columnsOf(grid, 144).n).toBe(columns)
+        const byTop = new Map<number, Element[]>()
+        for (const tile of grid.querySelectorAll(':scope > li')) {
+          const top = rect(tile).top
+          byTop.set(top, [...(byTop.get(top) ?? []), tile])
+        }
+        return [...byTop].sort(([a], [b]) => a - b).map(([, row]) => row)
+      })
+      expect(layouts.map((rows) => rows.map((row) => row.length))).toEqual(
+        seriesAndBooks === 'apart'
+          ? Array.from({ length: 2 }, () => Array(6 / columns).fill(columns))
+          : [Array(12 / columns).fill(columns)],
+      )
+      expect(main.scrollWidth).toBe(main.clientWidth)
+      expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+        document.documentElement.clientWidth,
+      )
+
+      const mixed = [
+        tileOf(MIXED_COUNTS.series[0].title),
+        tileOf(MIXED_COUNTS.unfiled[0].title),
+        tileOf(MIXED_COUNTS.unfiled[1].title),
+      ]
+      const caption = (tile: Element) =>
+        the(tile.querySelector('.title'), 'title')
+      const label = (tile: Element) => the(tile.querySelector('.meta'), 'count')
+      expect(mixed.map((tile) => label(tile).textContent)).toEqual([
+        '3 volumes',
+        'Book',
+        '2 editions',
+      ])
+      if (width === 1280 && seriesAndBooks === 'together') {
+        expect(layouts[0][0]).toEqual(expect.arrayContaining(mixed))
+      }
+      const lost = caption(mixed[2])
+      const twoLines = 2 * Number.parseFloat(getComputedStyle(lost).lineHeight)
+      expect(rect(lost).height).toBeGreaterThan(rect(caption(mixed[1])).height)
+      if (showFullGridTitles) {
+        expect(rect(lost).height).toBeGreaterThan(twoLines + 1)
+      } else {
+        expect(Math.abs(rect(lost).height - twoLines)).toBeLessThanOrEqual(0.5)
+      }
+
+      for (const row of layouts.flat()) {
+        const titles = row.map((tile) => rect(caption(tile)).top)
+        expect(titles).toEqual(Array(row.length).fill(titles[0]))
+        const counts = row.map((tile) => rect(label(tile)).top)
+        expect(
+          Math.max(...counts) - Math.min(...counts),
+          `count tops in the row starting with ${caption(row[0]).textContent}`,
+        ).toBeLessThanOrEqual(0.5)
+      }
+      if (width === 1280 && seriesAndBooks === 'together') {
+        const second = tileOf(MIXED_COUNTS.series[3].title)
+        const titleToCount = (tile: Element) =>
+          rect(label(tile)).top - rect(caption(tile)).top
+        expect(titleToCount(second)).toBeLessThan(titleToCount(mixed[2]))
+      }
+      const warning = the(mixed[2].querySelector('.unreadable'), 'warning')
+      expect(warning).toBeVisible()
+      expect(rect(warning).top).toBeGreaterThan(rect(label(mixed[2])).bottom)
+    },
+  )
+
   it('a series tile draws its stack and a book tile none', async () => {
     const { main, tileOf } = await drawnFrom(MARKED, { width: 1280 })
     const series = tileOf('Editions Series')
@@ -985,6 +1100,124 @@ const ALIGNED_SERIES = {
     }),
   ),
 }
+
+it('shares full grid titles across Library, search and series View', async () => {
+  const long = (kind: string) =>
+    `${kind}: The long journey over the mountains and across the sea to a faraway lighthouse`
+  const series = aSeries(1, long('Series'))
+  const readable = titled(1, long('Readable book'))
+  const unreadable = titled(2, long('Unreadable book'), {
+    editions: [editionOf('raw', 1)],
+  })
+  const volume = titled(3, long('Volume'), { volume: 1 })
+  const grid = { series: [series], unfiled: [readable, unreadable] }
+  vi.mocked(library.grid).mockResolvedValue(grid)
+  vi.mocked(library.search).mockResolvedValue({ ...grid, query: 'journey' })
+  vi.mocked(library.oneSeries).mockResolvedValue({
+    series: { ...series, titles: [] },
+    works: [volume],
+  })
+  const host = await homePage({
+    width: 1280,
+    who: READER,
+    browse: { showFullGridTitles: 'true' },
+    routes: (
+      <Route
+        path="/series/:id"
+        element={
+          <Shell>
+            <Series />
+          </Shell>
+        }
+      />
+    ),
+  })
+  await settleUntil(
+    'the three Library tiles',
+    () => host.querySelectorAll('ul.grid > li').length === 3,
+    2000,
+  )
+  await document.fonts.ready
+
+  const view = page.getByRole('button', { name: 'View' })
+  const box = page.getByRole('checkbox', { name: 'Show full grid titles' })
+  const titles = (list: Element, expected: string[], full: boolean) => {
+    expect(list.getAttribute('data-full-titles')).toBe(full ? '' : null)
+    const captions = [...list.querySelectorAll('.title')]
+    expect(captions.map((caption) => caption.textContent).sort()).toEqual(
+      [...expected].sort(),
+    )
+    for (const caption of captions) {
+      const twoLines =
+        2 * Number.parseFloat(getComputedStyle(caption).lineHeight)
+      const height = rect(caption).height
+      if (full) {
+        expect(height, caption.textContent).toBeGreaterThan(twoLines + 1)
+      } else {
+        expect(
+          Math.abs(height - twoLines),
+          caption.textContent,
+        ).toBeLessThanOrEqual(1)
+      }
+    }
+  }
+  const libraryList = the(host.querySelector('ul.grid'), 'Library grid')
+  const libraryTitles = [series.title, readable.title, unreadable.title]
+  titles(libraryList, libraryTitles, false)
+  const link = the(libraryList.querySelector('.tile-body > a'), 'reader link')
+  expect(link).toHaveAccessibleName(`${readable.title} Book`)
+  const lost = the(
+    libraryList.querySelector('.tile-unreadable'),
+    'unreadable tile',
+  )
+  const warning = the(lost.querySelector('.unreadable'), 'unreadable warning')
+  expect(warning).toBeVisible()
+  expect(warning).toHaveTextContent('files missing — cannot be opened')
+  expect(lost.closest('li')?.querySelector('a[href^="/book/"]')).toBeNull()
+
+  await real(() => view.click())
+  const input = box.element()
+  expect(input).toBeInstanceOf(HTMLInputElement)
+  expect(input).not.toBeChecked()
+  await real(() => box.click())
+  expect(input).toBeChecked()
+  expect(storedBrowse().showFullGridTitles).toBe(true)
+  titles(libraryList, libraryTitles, true)
+  await real(() =>
+    page
+      .getByRole('combobox', { name: 'Series and books' })
+      .selectOptions('apart'),
+  )
+  await real(() => userEvent.keyboard('{Escape}'))
+  await real(() =>
+    page.getByRole('searchbox', { name: 'Search' }).fill('journey'),
+  )
+  await settleUntil(
+    'the two Apart search lists',
+    () => host.querySelectorAll('.search-hits ul.grid').length === 2,
+    2000,
+  )
+  const [seriesHits, bookHits] = host.querySelectorAll('.search-hits ul.grid')
+  titles(seriesHits, [series.title], true)
+  titles(bookHits, [readable.title, unreadable.title], true)
+
+  await real(() =>
+    page.getByRole('link', { name: new RegExp(series.title) }).click(),
+  )
+  await settleUntil(
+    'the series volume',
+    () => host.querySelector('.volumes > li') !== null,
+    2000,
+  )
+  const volumes = the(host.querySelector('ul.volumes'), 'series volumes')
+  titles(volumes, [volume.title], true)
+  await real(() => view.click())
+  expect(box.element()).toBeChecked()
+  await real(() => page.getByRole('button', { name: 'Reset' }).click())
+  expect(box.element()).not.toBeChecked()
+  expect(storedBrowse().showFullGridTitles).toBe(false)
+  titles(volumes, [volume.title], false)
+})
 
 /**
  * The library grid's marks wait for a pointer as a series page's do (O416):
