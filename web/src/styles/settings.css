@@ -519,6 +519,39 @@ section:has(.callout[data-over-focus], .linked[data-over-focus])
   min-block-size: 1lh;
 }
 
+/* The label takes presses over the option without naming it with its help.
+   A grant's list item owns its padding; the checkbox paints over the label. */
+.settings-row-check-hit-area:not(.settings-group > li > *),
+.settings-group > li:has(> .settings-row-check-hit-area) {
+  position: relative;
+}
+
+/* Give the grant fieldset room for the side hit targets without changing
+   where its contents line up in the box. */
+fieldset.settings-group:has(
+  > .settings-group > li > .settings-row-check-hit-area
+) {
+  margin-inline: calc(1px - var(--settings-box-inset));
+  padding-inline: calc(var(--settings-box-inset) - 1px);
+}
+
+.settings-row-check-hit-area .settings-row-label::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline: calc(1px - var(--settings-box-inset));
+}
+
+.settings-row-check-hit-area > .settings-row-control > input {
+  position: relative;
+}
+
+.settings-row-check-hit-area:has(> .settings-row-control > input:enabled)
+  .settings-row-label,
+.settings-row-check-hit-area > .settings-row-control > input:enabled {
+  cursor: pointer;
+}
+
 /* A box that shares its control with a button, as the password's does,
    leaves the label's column room for its help. */
 .settings-row-control
@@ -905,8 +938,7 @@ section:has(.callout[data-over-focus], .linked[data-over-focus])
     align-items: center;
   }
 
-  /* A checkbox row's first line is a finger's target, 44px tall, all of it:
-     a press anywhere on it ticks the box. So the label takes the whole
+  /* A checkbox row's first line gives the finger 44px. The label takes the whole
      line, across the gap and the box's column, and the box is drawn over
      its end. The label's words keep the first column, its grid being the
      row's own columns, and the help takes the line under them, so the box

@@ -1437,7 +1437,7 @@ export function RootRow({
           )}
         </Row>
         {TEXT_FIELDS.filter((field) => field.group === 'scan').map(textRow)}
-        <Row label="Keeps documents under .taiyaku/" check>
+        <Row label="Keeps documents under .taiyaku/" check checkHitArea="row">
           {(ids) => (
             <input
               type="checkbox"
