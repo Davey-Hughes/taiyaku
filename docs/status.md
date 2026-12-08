@@ -180,7 +180,7 @@ and, for libraries whose directories overlap,
 
 ## What is built
 
-Six crates, 5844 tests, plus 6,926 in `web/`'s TypeScript — 2,356 in the `node`
+Six crates, 5848 tests, plus 6,926 in `web/`'s TypeScript — 2,356 in the `node`
 project and 4,570 in the `jsdom` one — and three thousand two hundred and
 ninety-seven more in a **browser** project of its own (each two-page test counted
 once for each of Chromium, WebKit and Firefox that runs it, and the thirty-nine
@@ -267,7 +267,7 @@ unmeasured when the browser is absent. That adds `@vitest/browser`,
 `@vitest/browser-playwright` and `playwright` to `web/`'s dev dependencies;
 the runtime list above is unchanged. That list did not grow for L1: zoom is a CSS transform and
 a page of arithmetic, and its corpus experiment fingerprints with `image` and
-`rayon` exactly as `align` already did. Twenty-six of the 5844 are standing checks in
+`rayon` exactly as `align` already did. Twenty-six of the 5848 are standing checks in
 the corpus run (`corpus::`) — seventeen in `crates/taiyaku-cli` (ten in `src/corpus.rs`,
 three in `src/corpus/tests.rs` and four in `src/score_corpus.rs`; the three in
 `corpus/tests.rs` and two of `score_corpus.rs`'s, which run on fixtures, need
