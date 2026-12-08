@@ -167,17 +167,25 @@ pub(crate) async fn home(
     Query(query): Query<HomeQuery>,
 ) -> Response {
     on_the_library(state, "the home lists", move |conn| {
-        match browse::home(conn, &principal.access, principal.user_id, query.library) {
-            Ok(home) => Json(serde_json::json!({
-                "continuing": home.continuing.iter().map(work_json).collect::<Vec<_>>(),
-                "added": home.added.iter().map(work_json).collect::<Vec<_>>(),
-                "read": home.read.iter().map(work_json).collect::<Vec<_>>(),
-            }))
-            .into_response(),
+        match home_body(conn, &principal, query.library) {
+            Ok(home) => Json(home).into_response(),
             Err(why) => failed("the home lists", &why),
         }
     })
     .await
+}
+
+pub(crate) fn home_body(
+    conn: &rusqlite::Connection,
+    principal: &Principal,
+    library: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let home = browse::home(conn, &principal.access, principal.user_id, library)?;
+    Ok(serde_json::json!({
+        "continuing": home.continuing.iter().map(work_json).collect::<Vec<_>>(),
+        "added": home.added.iter().map(work_json).collect::<Vec<_>>(),
+        "read": home.read.iter().map(work_json).collect::<Vec<_>>(),
+    }))
 }
 
 /// The grid's `?library=`, and `?root=`, which is named here
@@ -209,29 +217,28 @@ pub(crate) async fn series(
             .into_response();
     }
     on_the_library(state, "the series listing", move |conn| {
-        let series = match browse::series(conn, &principal.access, principal.user_id, query.library)
-        {
-            Ok(series) => series,
-            Err(why) => return failed("the series listing", &why),
-        };
-        // **`query.library` here too.** Fetched without it, this would answer
-        // a library-agnostic list beside a library-scoped grid — one response,
-        // two different questions.
-        // `browse` leaves every imported work out of it in SQL, from §5.1's
-        // own NULL-excludes-itself rule: an imported member sits under no
-        // directory, and asking for a library asks for what is in its directories.
-        let unfiled =
-            match browse::unfiled(conn, &principal.access, principal.user_id, query.library) {
-                Ok(unfiled) => unfiled,
-                Err(why) => return failed("the unfiled works", &why),
-            };
-        Json(serde_json::json!({
-            "series": series.iter().map(series_json).collect::<Vec<_>>(),
-            "unfiled": unfiled.iter().map(work_json).collect::<Vec<_>>(),
-        }))
-        .into_response()
+        match grid_body(conn, &principal, query.library) {
+            Ok(grid) => Json(grid).into_response(),
+            Err((what, why)) => failed(what, &why),
+        }
     })
     .await
+}
+
+pub(crate) fn grid_body(
+    conn: &rusqlite::Connection,
+    principal: &Principal,
+    library: Option<i64>,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let series = browse::series(conn, &principal.access, principal.user_id, library)
+        .map_err(|why| ("the series listing", why))?;
+    // Imported works sit under no directory and a narrowed grid excludes them.
+    let unfiled = browse::unfiled(conn, &principal.access, principal.user_id, library)
+        .map_err(|why| ("the unfiled works", why))?;
+    Ok(serde_json::json!({
+        "series": series.iter().map(series_json).collect::<Vec<_>>(),
+        "unfiled": unfiled.iter().map(work_json).collect::<Vec<_>>(),
+    }))
 }
 
 /// The optional `?library=` a series page carries: the library whose page it
@@ -599,23 +606,28 @@ pub(crate) async fn status(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    on_the_library(
-        state,
-        "the library status",
-        move |conn| match browse::status(conn, &principal.access) {
-            Ok(status) => Json(serde_json::json!({
-                "libraries": status.libraries.iter().map(|l| serde_json::json!({
-                    "id": l.id,
-                    "name": l.name,
-                    "scanned": l.scanned,
-                })).collect::<Vec<_>>(),
-                "restricted": status.restricted,
-            }))
-            .into_response(),
+    on_the_library(state, "the library status", move |conn| {
+        match status_body(conn, &principal) {
+            Ok(status) => Json(status).into_response(),
             Err(why) => failed("the library status", &why),
-        },
-    )
+        }
+    })
     .await
+}
+
+pub(crate) fn status_body(
+    conn: &rusqlite::Connection,
+    principal: &Principal,
+) -> Result<serde_json::Value, String> {
+    let status = browse::status(conn, &principal.access)?;
+    Ok(serde_json::json!({
+        "libraries": status.libraries.iter().map(|l| serde_json::json!({
+            "id": l.id,
+            "name": l.name,
+            "scanned": l.scanned,
+        })).collect::<Vec<_>>(),
+        "restricted": status.restricted,
+    }))
 }
 
 #[cfg(test)]

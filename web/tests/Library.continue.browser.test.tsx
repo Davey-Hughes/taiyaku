@@ -14,7 +14,7 @@ import { invalidate } from '../src/reads'
 import { NEAR_PX } from '../src/reseatTiming'
 import { Shell } from '../src/Shell'
 import { ABOUT } from './support/about'
-import { settleUntil } from './support/async'
+import { deferred, flush, settleUntil } from './support/async'
 import { columnsOf } from './support/columns'
 import {
   gridColumns,
@@ -37,6 +37,7 @@ import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { coarseRulesOn } from './support/pointer'
 import { rootFontAt } from './support/rootFont'
+import { serveFeed } from './support/scanFeed'
 
 /**
  * The home page's Continue row (spec O288): over the grid's columns (item 2,
@@ -103,6 +104,69 @@ function need<T extends Element = HTMLElement>(
   if (!found) throw new Error(`no ${selector}`)
   return found
 }
+
+describe('the Library on a cold load', () => {
+  it.each([
+    { width: 1280, height: 800, first: 'home', strip: 'populated' },
+    { width: 1280, height: 800, first: 'grid', strip: 'populated' },
+    { width: 580, height: 520, first: 'home', strip: 'populated' },
+    { width: 580, height: 520, first: 'grid', strip: 'populated' },
+    { width: 580, height: 520, first: 'grid', strip: 'empty' },
+    { width: 580, height: 520, first: 'grid', strip: 'disabled' },
+  ])(
+    'draws the chips in their final place at $width px with $first first and Continue $strip',
+    async ({ width, height, first, strip }) => {
+      serveFeed({ ended: 0, libraries: [] })
+      const home = deferred<library.HomeLists>()
+      const grid = deferred<library.Grid>()
+      vi.mocked(library.home).mockReturnValueOnce(home.promise)
+      vi.mocked(library.grid).mockReturnValueOnce(grid.promise)
+      const answers = {
+        home: () =>
+          home.resolve({
+            continuing: inProgress(strip === 'empty' ? 0 : 1),
+            added: [],
+            read: [],
+          }),
+        grid: () => grid.resolve({ series: [seriesCard(1)], unfiled: [] }),
+      }
+      const tops = new Set<number>()
+      eachFrame(() => {
+        const chips = document.querySelector('main .library-chips')
+        if (chips?.checkVisibility({ visibilityProperty: true })) {
+          tops.add(chips.getBoundingClientRect().top)
+        }
+      })
+      const host = await homePage({
+        width,
+        height,
+        browse: { continueStrip: strip !== 'disabled' },
+      })
+      await document.fonts.ready
+
+      await frames(3)
+      await flush(first === 'home' ? answers.home : answers.grid)
+      await frames(3)
+      const beforeBoth = [...tops]
+      await flush(first === 'home' ? answers.grid : answers.home)
+      await settleUntil(
+        'the Library grid',
+        () => host.querySelector('main .grid > li') !== null,
+        2000,
+      )
+      await frames(3)
+
+      expect(host.querySelector('.continue') !== null).toBe(
+        strip === 'populated',
+      )
+      const finalTop = need(host, '.library-chips').getBoundingClientRect().top
+      expect({ beforeBoth, visible: [...tops] }).toEqual({
+        beforeBoth: [],
+        visible: [finalTop],
+      })
+    },
+  )
+})
 
 /**
  * The home page at `width` px (by `height`, or `homePage`'s default), the

@@ -512,10 +512,8 @@ pub(crate) async fn guard(
     // is dropped thirty days later however often it was used, while the row
     // says signed in. Only for a cookie: a key has no session to extend.
     if by == By::Cookie
-        && slid_cookie
         && let Some(token) = cookie
-        && let Ok(value) =
-            axum::http::HeaderValue::from_str(&crate::session::set_cookie(&token, secure_cookies))
+        && let Some(value) = crate::session::renewed_cookie(&token, secure_cookies, slid_cookie)
     {
         response.headers_mut().append(header::SET_COOKIE, value);
     }

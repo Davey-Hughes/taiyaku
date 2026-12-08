@@ -12,7 +12,12 @@
  * between its three choices and a screen reader names it by its legend;
  * `shell.css` draws them as one segmented row.
  */
-import { useState } from 'react'
+import { useContext, useState } from 'react'
+import {
+  DocumentPreferences,
+  syncDocumentPreferences,
+} from './documentPreferences'
+import { useDocumentPaint } from './shell'
 import {
   applyTheme,
   loadTheme,
@@ -28,11 +33,16 @@ const LABELS: Record<ThemeChoice, string> = {
 }
 
 export function ThemeControl() {
-  const [choice, setChoice] = useState<ThemeChoice>(loadTheme)
+  const documentPaint = useDocumentPaint()
+  const presentation = useContext(DocumentPreferences)
+  const [choice, setChoice] = useState<ThemeChoice>(() =>
+    typeof window === 'undefined' ? 'system' : loadTheme(),
+  )
 
   const choose = (next: ThemeChoice) => {
     setChoice(next)
     saveTheme(next)
+    syncDocumentPreferences()
     applyTheme(next, document.documentElement)
   }
 
@@ -46,7 +56,10 @@ export function ThemeControl() {
               type="radio"
               name="theme"
               value={option}
-              checked={choice === option}
+              checked={
+                (documentPaint ? (presentation?.theme ?? 'system') : choice) ===
+                option
+              }
               onChange={() => {
                 choose(option)
               }}

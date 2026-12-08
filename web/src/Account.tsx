@@ -35,6 +35,7 @@ import { entryOf, invalidate, type Read, subscribe } from './reads'
 import { Refusal } from './Refusal'
 import { useFocusAfterRevoke } from './revokeFocus'
 import { PageHeader, PageLoading, Row, Section } from './settingsLayout'
+import { useDocumentPaint } from './shell'
 import { usePage } from './usePage'
 
 /**
@@ -227,6 +228,7 @@ export type AccountProps = {
        * is mounted, so it takes no `visible` and has nothing to close.
        */
       placement: 'page'
+      catalogOrigin?: string
     }
 )
 
@@ -234,6 +236,8 @@ export function Account(props: AccountProps) {
   const { onSignedOut } = props
   const visible = props.placement === 'page' || props.visible
   const look = LOOKS[props.placement ?? 'panel']
+  // Before React can handle submit, Enter or a click would send a native GET.
+  const hydrating = useDocumentPaint()
   const panelRef = useRef<HTMLDivElement>(null)
   usePanelFocus(panelRef, props.placement !== 'page' && visible)
   /**
@@ -544,6 +548,7 @@ export function Account(props: AccountProps) {
   // markup, names it there and ties it to its label.
   const currentBox = {
     type: 'password',
+    readOnly: hydrating,
     autoComplete: 'current-password',
     value: current,
     onChange: (e: ChangeEvent<HTMLInputElement>) => {
@@ -554,6 +559,7 @@ export function Account(props: AccountProps) {
 
   const nextBox = {
     type: 'password',
+    readOnly: hydrating,
     autoComplete: 'new-password',
     value: next,
     onChange: (e: ChangeEvent<HTMLInputElement>) => {
@@ -566,6 +572,7 @@ export function Account(props: AccountProps) {
     type: 'password',
     autoComplete: 'new-password',
     ...confirmation.confirmBox,
+    readOnly: hydrating,
     onChange: (e: ChangeEvent<HTMLInputElement>) => {
       setPasswordRefusal(null)
       confirmation.confirmBox.onChange(e)
@@ -574,6 +581,7 @@ export function Account(props: AccountProps) {
 
   const keyNameBox = {
     ref: keyNameRef,
+    readOnly: hydrating,
     placeholder: 'Which device is this for?',
     value: keyName,
     onChange: (e: ChangeEvent<HTMLInputElement>) => {
@@ -594,6 +602,7 @@ export function Account(props: AccountProps) {
   const changeButton = (
     <HeldButton
       type="submit"
+      disabled={hydrating}
       className={look.wide}
       held={busyDrawn || differ}
       onHeldPress={confirmation.heldPress}
@@ -623,7 +632,12 @@ export function Account(props: AccountProps) {
     )
 
   const createButton = (
-    <HeldButton type="submit" className={look.button} held={busyDrawn}>
+    <HeldButton
+      type="submit"
+      disabled={hydrating}
+      className={look.button}
+      held={busyDrawn}
+    >
       Create
     </HeldButton>
   )
@@ -633,7 +647,12 @@ export function Account(props: AccountProps) {
   // refused Create lies over the rows above New key, and with no room there
   // it would cover the box it answers.
   const address = (
-    <CatalogAddress catalog={catalog} className={look.button} keepsButtonRoom />
+    <CatalogAddress
+      catalog={catalog}
+      origin={props.placement === 'page' ? props.catalogOrigin : undefined}
+      className={look.button}
+      keepsButtonRoom
+    />
   )
 
   const secretWords = (

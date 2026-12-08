@@ -471,6 +471,9 @@ export type Sort = 'title' | 'added'
 const titleOf = (tile: Tile) =>
   tile.kind === 'series' ? tile.series.title : tile.work.title
 
+export const tileKey = (tile: Tile) =>
+  tile.kind === 'series' ? `series:${tile.series.id}` : `book:${tile.work.id}`
+
 const addedOf = (tile: Tile) =>
   tile.kind === 'series' ? tile.series.added : tile.work.id
 
@@ -478,11 +481,15 @@ const addedOf = (tile: Tile) =>
  * A sorted copy, never the caller's array reordered under it. `added` is
  * newest first, by a series' newest work id or a book's own; ties keep order.
  */
-export function sortedTiles(tiles: readonly Tile[], sort: Sort): Tile[] {
+export function sortedTiles(
+  tiles: readonly Tile[],
+  sort: Sort,
+  locale?: string,
+): Tile[] {
   return [...tiles].sort((a, b) =>
     sort === 'added'
       ? addedOf(b) - addedOf(a)
-      : titleOf(a).localeCompare(titleOf(b)),
+      : titleOf(a).localeCompare(titleOf(b), locale),
   )
 }
 

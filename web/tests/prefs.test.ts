@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  readDocumentPreferences,
+  syncDocumentPreferences,
+} from '../src/documentPreferences'
 import { NAMESPACE, loadPrefs, resetPrefs, savePrefs } from '../src/prefs'
 import { fakeStorage } from './support/storage'
 
@@ -21,6 +25,25 @@ function throwingStorage(): Storage {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+})
+
+it('uses browser display defaults and leaves the app usable when cookies are blocked', () => {
+  vi.stubGlobal('localStorage', fakeStorage())
+  vi.stubGlobal('location', { protocol: 'https:' })
+  vi.stubGlobal('document', {
+    set cookie(_: string) {
+      throw new Error('cookie store blocked')
+    },
+  })
+  expect(readDocumentPreferences()).toMatchObject({
+    coverSize: 144,
+    continueStrip: true,
+    seriesAndBooks: 'together',
+    panel: 'button',
+    alwaysShowAligned: false,
+    theme: 'system',
+  })
+  expect(() => syncDocumentPreferences()).not.toThrow()
 })
 
 describe('prefs', () => {

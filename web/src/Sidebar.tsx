@@ -41,12 +41,19 @@ import {
   withView,
 } from './library'
 import { TO_TOP } from './scrollKeeper'
+import type { LibraryClick } from './libraryLinks'
 
 export interface SidebarProps {
   libraries: LibraryEntry[]
+  onLibraryClick?: LibraryClick
+  waitingFor?: string
 }
 
-export function Sidebar({ libraries }: SidebarProps) {
+export function Sidebar({
+  libraries,
+  onLibraryClick,
+  waitingFor,
+}: SidebarProps) {
   const { pathname } = useLocation()
   const [params] = useSearchParams()
   // `/?library=N` is a library's page; the heading is current only on `/`
@@ -64,6 +71,8 @@ export function Sidebar({ libraries }: SidebarProps) {
         <Link
           to="/"
           state={TO_TOP}
+          aria-busy={waitingFor === '/' || undefined}
+          onClick={(event) => onLibraryClick?.(event, '/')}
           aria-current={
             pathname === '/' && shown === undefined ? 'page' : undefined
           }
@@ -73,17 +82,22 @@ export function Sidebar({ libraries }: SidebarProps) {
       </h2>
       {libraries.length > 0 && (
         <ul className="sidebar-libraries">
-          {libraries.map((library) => (
-            <li key={library.id}>
-              <Link
-                to={pageOf(library.id)}
-                state={TO_TOP}
-                aria-current={shown === library.id ? 'page' : undefined}
-              >
-                {library.name}
-              </Link>
-            </li>
-          ))}
+          {libraries.map((library) => {
+            const to = pageOf(library.id)
+            return (
+              <li key={library.id}>
+                <Link
+                  to={to}
+                  state={TO_TOP}
+                  aria-current={shown === library.id ? 'page' : undefined}
+                  aria-busy={waitingFor === to || undefined}
+                  onClick={(event) => onLibraryClick?.(event, to)}
+                >
+                  {library.name}
+                </Link>
+              </li>
+            )
+          })}
         </ul>
       )}
     </nav>

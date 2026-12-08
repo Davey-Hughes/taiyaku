@@ -135,7 +135,7 @@ import {
   SPLIT_EDITIONS,
   USERS as USER_LIST,
 } from './pageReads'
-import { entryOf, invalidate, readSet } from './reads'
+import { entryOf, invalidate } from './reads'
 import { reveal } from './reveal'
 import { onScanEnd } from './scanFeed'
 import { DeriveSection } from './ScanReport'
@@ -251,14 +251,12 @@ export function Libraries() {
     void invalidate(LIST, LIBRARY_STATUS)
   }, [])
 
-  // The status beside the arrival's read of the list, which is `usePage`'s.
-  // Not in that page's set, which would hold the screen's body until the
-  // sidebar's answer came. A read out for it already is joined; when both
-  // are drawn at once the shell's own joins this one, since a component's
-  // effects run before its parent's.
-  useEffect(() => {
-    void readSet([LIBRARY_STATUS])
-  }, [])
+  // A list can draw as soon as its own answer arrives. Keeping the sidebar
+  // status in a separate set means a slow status answer cannot hold the table.
+  // The shell joins this read if it is already out, and a document supplies
+  // both mounts with the same prepared status. Scan completion and writes
+  // still invalidate status alongside the list.
+  usePage([LIBRARY_STATUS])
 
   /** The page the effect below last saw. */
   const pageSeen = useRef(pathname)

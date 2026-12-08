@@ -43,6 +43,13 @@ pub(crate) async fn feed(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
 ) -> Response {
+    Json(feed_body(&state, &extensions)).into_response()
+}
+
+pub(crate) fn feed_body(
+    state: &ServeState,
+    extensions: &axum::http::Extensions,
+) -> serde_json::Value {
     // Read before the jobs, and a job is marked ended before it is counted:
     // an answer whose marker counts a job's end never lists that job.
     let ended = state.jobs_ended.ended.load(Ordering::SeqCst);
@@ -50,7 +57,7 @@ pub(crate) async fn feed(
     // an answer whose marker counts a pass shows that pass's count. The
     // volumes are in the store before either.
     let written = state.jobs_ended.written.load(Ordering::SeqCst);
-    let jobs: Vec<JobRead> = running_jobs(&state)
+    let jobs: Vec<JobRead> = running_jobs(state)
         .into_iter()
         .map(|job| {
             let snapshot = job.snapshot();
@@ -70,8 +77,8 @@ pub(crate) async fn feed(
         }
     }
 
-    if crate::session::administers(&extensions) {
-        return Json(serde_json::json!({
+    if crate::session::administers(extensions) {
+        return serde_json::json!({
             "ended": ended,
             "written": written,
             "libraries": held_json(&held),
@@ -79,17 +86,15 @@ pub(crate) async fn feed(
                 .iter()
                 .map(|(job, snapshot, libraries)| job_json(job, *snapshot, libraries))
                 .collect::<Vec<_>>(),
-        }))
-        .into_response();
+        });
     }
-    let access = crate::auth::access_of(&extensions);
+    let access = crate::auth::access_of(extensions);
     held.retain(|library, _| access.grants(*library));
-    Json(serde_json::json!({
+    serde_json::json!({
         "ended": ended,
         "written": written,
         "libraries": held_json(&held),
-    }))
-    .into_response()
+    })
 }
 
 /// `POST /api/library/scans/{job}/cancel`, an administrator's: asks running

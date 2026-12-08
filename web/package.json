@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:renderer": "tsc -b && node scripts/build-renderer.mjs",
     "typecheck": "tsc -b",
     "lint": "biome check ./src ./tests",
     "format": "biome format --write ./src ./tests",
@@ -27,6 +28,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.7",
+    "@types/fontkit": "2.0.9",
     "@types/node": "^26.2.0",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",
@@ -34,6 +36,7 @@
     "@vitest/browser": "^4.1.10",
     "@vitest/browser-playwright": "^4.1.10",
     "@vitest/coverage-v8": "^4.1.10",
+    "fontkit": "2.0.4",
     "jsdom": "^30.0.1",
     "playwright": "^1.62.1",
     "typescript": "~7.0.2",

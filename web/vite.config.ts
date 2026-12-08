@@ -46,7 +46,7 @@ const TWO_PAGES = 'tests/**/*.spread.browser.test.tsx'
 // would be a production-facing change made for a development convenience, and
 // `serve` has no browser-specific assumptions today — a constraint the design
 // keeps deliberately, so a native shell can use the same API.
-export default defineConfig({
+export default defineConfig(({ isSsrBuild }) => ({
   plugins: [react()],
   // `@fontsource`'s `.woff` fallbacks, removed before Vite emits them: every
   // browser that can draw the tokens loads the `.woff2` beside each one. See
@@ -189,6 +189,8 @@ export default defineConfig({
         // above, for the same reason: a handful of lines binding `Labeller`
         // to the real ports and calling `createRoot`, nothing to assert.
         'src/label.tsx',
+        // Exercised as a standalone Node process by renderWorker.test.ts.
+        'src/renderWorker.ts',
       ],
       reporter: ['text', 'json-summary'],
       // **Set at the end, at what was achieved, minus two points.** Not chosen
@@ -243,7 +245,7 @@ export default defineConfig({
     // `build.target`, which the scripts are built for, is not set.
     // `tests/builtStylesheet.test.ts` builds the stylesheet and holds it.
     cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5', 'ios17.5'],
-    rollupOptions: {
+    rolldownOptions: isSsrBuild ? undefined : {
       // Two entries. Without this Vite takes index.html alone and the
       // labeller silently does not ship -- there is no error, just a missing
       // page.
@@ -284,4 +286,4 @@ export default defineConfig({
       '/opds': { target: process.env.TAIYAKU_SERVE ?? 'http://127.0.0.1:8080', changeOrigin: false },
     },
   },
-})
+}))

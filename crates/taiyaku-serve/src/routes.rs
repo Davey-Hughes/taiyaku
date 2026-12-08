@@ -3849,12 +3849,8 @@ pub fn build_router(state: Arc<ServeState>) -> Router {
 /// answering every path no route matched (see [`crate::web`]).
 ///
 /// **A parameter rather than a field on [`ServeState`]**: where the app lives
-/// is fixed for the life of the process and read once, here, while the state
-/// is built by hand across this crate's tests, none of which serve an app.
-pub(crate) fn build_router_serving(
-    state: Arc<ServeState>,
-    web: Option<&std::path::Path>,
-) -> Router {
+/// is fixed at web setup, while the state is shared with API-only callers.
+pub(crate) fn build_router_serving(state: Arc<ServeState>, web: Option<crate::web::Web>) -> Router {
     let log = state.log.clone();
     let guarded = guarded_routes()
         .into_iter()
@@ -3908,9 +3904,12 @@ pub(crate) fn build_router_serving(
     // sit inside `per_reader_by_default` and give the app's files `private,
     // no-store`; one set after the log layer below would be the only thing
     // `--log-requests` could not see.
-    if let Some(dir) = web {
-        let web = crate::web::Web::new(dir);
-        app = app.fallback(move |request: axum::extract::Request| web.clone().answer(request));
+    if let Some(web) = web {
+        app = app.fallback(
+            move |State(state): State<Arc<ServeState>>, request: axum::extract::Request| {
+                web.clone().answer(state, request)
+            },
+        );
     }
     // **After the fallback**: `Router::layer` wraps only what is already
     // registered, so a fallback set after this line would answer the app's

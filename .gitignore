@@ -171,6 +171,7 @@ out/
 
 # Vite build output (Note: dist/ also in Python section for sdist)
 dist/
+/web/dist-renderer/
 
 .cache/
 *.tsbuildinfo

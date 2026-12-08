@@ -104,8 +104,8 @@
   }
 }
 
-/* A tile's width and least gap, from the bare cover size `Shell.tsx` sets
- * as `--cover-n` (O285), on `.library` so that the grid, the Continue row
+/* A tile's width and least gap, from the cover size on `.library` (O285),
+ * so that the grid, the Continue row
  * and a series page's volumes share them. The gap narrows under the
  * default size, since small covers far apart read as scattered. Registered
  * as lengths, so a script reads them in px from the computed style, and
@@ -134,6 +134,299 @@
   --tile-fill: 0;
 }
 
+/* The slider's discrete sizes keep personalized HTML free of style attributes. */
+[data-cover-size="96"] {
+  --cover-n: 96;
+}
+[data-cover-size="97"] {
+  --cover-n: 97;
+}
+[data-cover-size="98"] {
+  --cover-n: 98;
+}
+[data-cover-size="99"] {
+  --cover-n: 99;
+}
+[data-cover-size="100"] {
+  --cover-n: 100;
+}
+[data-cover-size="101"] {
+  --cover-n: 101;
+}
+[data-cover-size="102"] {
+  --cover-n: 102;
+}
+[data-cover-size="103"] {
+  --cover-n: 103;
+}
+[data-cover-size="104"] {
+  --cover-n: 104;
+}
+[data-cover-size="105"] {
+  --cover-n: 105;
+}
+[data-cover-size="106"] {
+  --cover-n: 106;
+}
+[data-cover-size="107"] {
+  --cover-n: 107;
+}
+[data-cover-size="108"] {
+  --cover-n: 108;
+}
+[data-cover-size="109"] {
+  --cover-n: 109;
+}
+[data-cover-size="110"] {
+  --cover-n: 110;
+}
+[data-cover-size="111"] {
+  --cover-n: 111;
+}
+[data-cover-size="112"] {
+  --cover-n: 112;
+}
+[data-cover-size="113"] {
+  --cover-n: 113;
+}
+[data-cover-size="114"] {
+  --cover-n: 114;
+}
+[data-cover-size="115"] {
+  --cover-n: 115;
+}
+[data-cover-size="116"] {
+  --cover-n: 116;
+}
+[data-cover-size="117"] {
+  --cover-n: 117;
+}
+[data-cover-size="118"] {
+  --cover-n: 118;
+}
+[data-cover-size="119"] {
+  --cover-n: 119;
+}
+[data-cover-size="120"] {
+  --cover-n: 120;
+}
+[data-cover-size="121"] {
+  --cover-n: 121;
+}
+[data-cover-size="122"] {
+  --cover-n: 122;
+}
+[data-cover-size="123"] {
+  --cover-n: 123;
+}
+[data-cover-size="124"] {
+  --cover-n: 124;
+}
+[data-cover-size="125"] {
+  --cover-n: 125;
+}
+[data-cover-size="126"] {
+  --cover-n: 126;
+}
+[data-cover-size="127"] {
+  --cover-n: 127;
+}
+[data-cover-size="128"] {
+  --cover-n: 128;
+}
+[data-cover-size="129"] {
+  --cover-n: 129;
+}
+[data-cover-size="130"] {
+  --cover-n: 130;
+}
+[data-cover-size="131"] {
+  --cover-n: 131;
+}
+[data-cover-size="132"] {
+  --cover-n: 132;
+}
+[data-cover-size="133"] {
+  --cover-n: 133;
+}
+[data-cover-size="134"] {
+  --cover-n: 134;
+}
+[data-cover-size="135"] {
+  --cover-n: 135;
+}
+[data-cover-size="136"] {
+  --cover-n: 136;
+}
+[data-cover-size="137"] {
+  --cover-n: 137;
+}
+[data-cover-size="138"] {
+  --cover-n: 138;
+}
+[data-cover-size="139"] {
+  --cover-n: 139;
+}
+[data-cover-size="140"] {
+  --cover-n: 140;
+}
+[data-cover-size="141"] {
+  --cover-n: 141;
+}
+[data-cover-size="142"] {
+  --cover-n: 142;
+}
+[data-cover-size="143"] {
+  --cover-n: 143;
+}
+[data-cover-size="144"] {
+  --cover-n: 144;
+}
+[data-cover-size="146"] {
+  --cover-n: 146;
+}
+[data-cover-size="148"] {
+  --cover-n: 148;
+}
+[data-cover-size="150"] {
+  --cover-n: 150;
+}
+[data-cover-size="152"] {
+  --cover-n: 152;
+}
+[data-cover-size="154"] {
+  --cover-n: 154;
+}
+[data-cover-size="156"] {
+  --cover-n: 156;
+}
+[data-cover-size="158"] {
+  --cover-n: 158;
+}
+[data-cover-size="160"] {
+  --cover-n: 160;
+}
+[data-cover-size="162"] {
+  --cover-n: 162;
+}
+[data-cover-size="164"] {
+  --cover-n: 164;
+}
+[data-cover-size="166"] {
+  --cover-n: 166;
+}
+[data-cover-size="168"] {
+  --cover-n: 168;
+}
+[data-cover-size="170"] {
+  --cover-n: 170;
+}
+[data-cover-size="172"] {
+  --cover-n: 172;
+}
+[data-cover-size="174"] {
+  --cover-n: 174;
+}
+[data-cover-size="176"] {
+  --cover-n: 176;
+}
+[data-cover-size="178"] {
+  --cover-n: 178;
+}
+[data-cover-size="180"] {
+  --cover-n: 180;
+}
+[data-cover-size="182"] {
+  --cover-n: 182;
+}
+[data-cover-size="184"] {
+  --cover-n: 184;
+}
+[data-cover-size="186"] {
+  --cover-n: 186;
+}
+[data-cover-size="188"] {
+  --cover-n: 188;
+}
+[data-cover-size="190"] {
+  --cover-n: 190;
+}
+[data-cover-size="192"] {
+  --cover-n: 192;
+}
+[data-cover-size="194"] {
+  --cover-n: 194;
+}
+[data-cover-size="196"] {
+  --cover-n: 196;
+}
+[data-cover-size="198"] {
+  --cover-n: 198;
+}
+[data-cover-size="200"] {
+  --cover-n: 200;
+}
+[data-cover-size="202"] {
+  --cover-n: 202;
+}
+[data-cover-size="204"] {
+  --cover-n: 204;
+}
+[data-cover-size="206"] {
+  --cover-n: 206;
+}
+[data-cover-size="208"] {
+  --cover-n: 208;
+}
+[data-cover-size="210"] {
+  --cover-n: 210;
+}
+[data-cover-size="212"] {
+  --cover-n: 212;
+}
+[data-cover-size="214"] {
+  --cover-n: 214;
+}
+[data-cover-size="216"] {
+  --cover-n: 216;
+}
+[data-cover-size="218"] {
+  --cover-n: 218;
+}
+[data-cover-size="220"] {
+  --cover-n: 220;
+}
+[data-cover-size="222"] {
+  --cover-n: 222;
+}
+[data-cover-size="224"] {
+  --cover-n: 224;
+}
+[data-cover-size="226"] {
+  --cover-n: 226;
+}
+[data-cover-size="228"] {
+  --cover-n: 228;
+}
+[data-cover-size="230"] {
+  --cover-n: 230;
+}
+[data-cover-size="232"] {
+  --cover-n: 232;
+}
+[data-cover-size="234"] {
+  --cover-n: 234;
+}
+[data-cover-size="236"] {
+  --cover-n: 236;
+}
+[data-cover-size="238"] {
+  --cover-n: 238;
+}
+[data-cover-size="240"] {
+  --cover-n: 240;
+}
+
 /* A card is a grid tile's width and sits over the grid's columns, also
  * once the row overflows: `continueRow.ts` sets the grid's spread gap or its
  * filled column, and with neither the row keeps the least gap. The padding,
@@ -143,7 +436,7 @@
  * scrollbar. `> ul`, here and below: the open card's panel, beside the
  * list in the section, draws lists of its own. */
 .continue > ul {
-  --track: var(--continue-col, var(--tile-min));
+  --track: var(--continue-col, var(--first-column, var(--tile-min)));
   list-style: none;
   margin: calc(-1 * var(--space-1)) calc(-1 * var(--space-1)) 0;
   padding: var(--space-1) var(--space-1) var(--space-2);
@@ -151,8 +444,49 @@
   grid-template-columns: repeat(auto-fill, var(--track));
   grid-auto-columns: var(--track);
   grid-auto-flow: column;
-  gap: var(--continue-gap, var(--tile-gap));
+  gap: var(--continue-gap, var(--first-gap, var(--tile-gap)));
   overflow-x: auto;
+}
+
+@supports (width: calc(1px * round(down, tan(atan2(2px, 1px)), 1))) {
+  :where([data-protected-document]) .continue {
+    container-type: inline-size;
+  }
+
+  /* Match the grid's auto-fill count using the same minima. The angle
+   * functions divide lengths in engines without CSS typed division. */
+  :where([data-protected-document]) .continue > ul {
+    --columns: max(
+      1,
+      round(
+        down,
+        tan(
+          atan2(100cqi + var(--tile-gap), var(--tile-min) + var(--tile-gap))
+        ) +
+        0.0000001,
+        1
+      )
+    );
+    --gaps: max(1, var(--columns) - 1);
+    --first-gap: max(
+      var(--tile-gap),
+      calc(
+        min(1, var(--columns) - 1) *
+        (100cqi - var(--columns) * var(--tile-min)) /
+        var(--gaps)
+      )
+    );
+  }
+
+  @media (width < 900px) or (height < 500px) {
+    :where([data-protected-document]) .continue > ul {
+      --first-column: calc(
+        (100cqi - (var(--columns) - 1) * var(--tile-gap)) /
+        var(--columns)
+      );
+      --first-gap: var(--tile-gap);
+    }
+  }
 }
 
 /* Registered as numbers, so a side's fade can ease in and out: an

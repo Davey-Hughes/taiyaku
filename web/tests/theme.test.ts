@@ -84,9 +84,13 @@ describe('the pre-paint script, public/theme.js', () => {
       if (stored !== null) storage.setItem('taiyaku.prefs.theme', stored)
 
       const painted = fakeRoot()
-      new Function('localStorage', 'document', themeJs)(storage, {
-        documentElement: painted,
-      })
+      new Function('localStorage', 'document', 'window', themeJs)(
+        storage,
+        {
+          documentElement: painted,
+        },
+        new EventTarget(),
+      )
 
       vi.stubGlobal('localStorage', storage)
       const applied = fakeRoot()
