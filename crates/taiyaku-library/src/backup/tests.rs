@@ -60,6 +60,53 @@ fn a_backup_opens_as_a_library_and_still_holds_the_work() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_reopened_backup_keeps_end_evidence_on_its_position() {
+    use crate::state::{self, Numbering};
+    use crate::{EndObservation, Progress};
+
+    let dir = scratch("end-evidence");
+    let db = dir.join("library.db");
+    let library = Library::open(&db).expect("opens a library");
+    let revision = EndObservation::epub_revision("abc", 1);
+    assert_eq!(revision, "epub-v1:abc:1");
+    let end = EndObservation::Epub { revision };
+    let into = directory_for(&db);
+    let taken = {
+        let conn = library.conn();
+        conn.execute_batch(
+            "INSERT INTO work (id, slug, content_key, title, reading, hub)
+               VALUES (1, 'w', 'w', 'Work', 'rtl', 'raw');",
+        )
+        .expect("seeding a work");
+        state::put_progress_at_with_end(
+            &conn,
+            1,
+            1,
+            &Progress {
+                edition: "raw".into(),
+                slot: 0,
+            },
+            Some("2026-01-01 00:00:00"),
+            Numbering::Store,
+            Some(&end),
+        )
+        .expect("seeding an observed position");
+        take(&conn, &into).expect("takes a backup")
+    };
+    let restored = Library::open(&into.join(&taken.name)).expect("opens the backup");
+    let positions = state::progress(&restored.conn(), 1, 1).expect("reading the restored position");
+    assert_eq!(positions.len(), 1);
+    let wire = serde_json::to_value(&positions[0]).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "edition": "raw", "slot": 0, "updated": "2026-01-01 00:00:00",
+            "end": {"kind": "epub", "revision": "epub-v1:abc:1"}
+        })
+    );
+}
+
 /// `list` answers newest first and reports each file's real size, so a screen
 /// can render "3 backups, newest 2026-09-04" without a second stat call.
 #[test]

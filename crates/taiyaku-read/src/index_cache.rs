@@ -9,14 +9,20 @@ const DEFAULT_INDEX_CAPACITY: usize = 128;
 const MAX_POOLED_HANDLES: usize = 32;
 const MAX_HANDLES_PER_ARCHIVE: usize = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileStamp {
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
+
+/// The filesystem identity and change times of an opened archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
 impl FileStamp {
@@ -30,12 +36,35 @@ impl FileStamp {
             ino: meta.ino(),
             #[cfg(unix)]
             dev: meta.dev(),
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
         }
     }
 
-    pub(crate) fn of_path(path: &Path) -> Result<Self, String> {
+    /// The stamp of the file currently named by `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file's metadata cannot be read.
+    pub fn of_path(path: &Path) -> Result<Self, String> {
         let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self::from_metadata(&meta))
+    }
+
+    /// The stamp of the open file, even if its path now names another file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the handle's metadata cannot be read.
+    pub fn of_file(file: &File) -> std::io::Result<Self> {
+        file.metadata().map(|meta| Self::from_metadata(&meta))
+    }
+
+    /// Whether the stamp can distinguish an equal-size replacement with the
+    /// same modification time.
+    #[must_use]
+    pub const fn identifies_file(self) -> bool {
+        cfg!(unix) && self.modified.is_some()
     }
 }
 

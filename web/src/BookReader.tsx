@@ -39,6 +39,7 @@ import {
   OPENING_SAVE_WAIT_MS,
   progressSavedWithin,
   putProgress,
+  type StoredProgress,
   Unauthenticated,
 } from './api'
 import { type Destination, destination } from './back'
@@ -87,6 +88,7 @@ import {
   type Anchor,
   addProgress,
   anchorOf,
+  bookEndView,
   bringIntoSight,
   canSpreadVertically,
   keepsRead,
@@ -100,6 +102,7 @@ import {
   type Pages,
   pagesOf,
   pageTurnedBy,
+  placeBookEnd,
   readingAt,
   readPlaced,
   resumeBlock,
@@ -249,8 +252,10 @@ interface Place {
   read?: Anchor['read']
   /** The block the book was left at, as it opens: placed by its own words where `keepsRead` holds. */
   saved?: boolean
-  /** Placed again as a docked panel sets the text in beside it or lets it out. */
-  setIn?: boolean
+  /** The same reading move can settle again after an image or a set-in. */
+  settleAgain?: ReadingMove
+  /** The look-up's narrower layout does not change the reading position. */
+  temporary?: boolean
   /**
    * Laid out again where it stands, by a text size, a setting, a pin, a window
    * size, an image or a docked panel's set-in, rather than moved to: a match
@@ -302,9 +307,10 @@ function backTo(
   place: Place | undefined,
   committed: Place | undefined,
   anchor: Anchor,
+  settleAgain?: ReadingMove,
 ): Place | undefined {
   return place && place === committed
-    ? { edition: place.edition, ...anchor, relaid: true }
+    ? { edition: place.edition, ...anchor, relaid: true, settleAgain }
     : place
 }
 
@@ -494,6 +500,53 @@ const lookUpPanelOf = (text: HTMLElement | null) =>
 /** How far a text is scrolled. */
 type ScrollSpot = { left: number; top: number }
 
+type ProgressView = {
+  host: HTMLElement
+  edition: string
+  revision: string | undefined
+  lastBlock: number
+}
+
+/** A changed scroll range can itself move the viewport without any input. */
+const scrollRange = (host: HTMLElement) =>
+  `${host.clientWidth}:${host.clientHeight}:${host.scrollWidth}:${host.scrollHeight}`
+
+const WHEEL_SCROLL_MS = 300
+
+type WheelScroll = ScrollSpot & {
+  event: WheelEvent
+  range: string
+  until: number
+}
+
+function followsWheel(host: HTMLElement, range: string, wheel?: WheelScroll) {
+  if (
+    !wheel ||
+    wheel.range !== range ||
+    wheel.event.defaultPrevented ||
+    performance.now() > wheel.until
+  ) {
+    return false
+  }
+  return (
+    (host.scrollLeft - wheel.left) * wheel.event.deltaX > 0 ||
+    (host.scrollTop - wheel.top) * wheel.event.deltaY > 0
+  )
+}
+
+const sameProgressView = (a: ProgressView, b: ProgressView) =>
+  a.host === b.host && a.edition === b.edition && a.revision === b.revision
+
+type ReadingMove = {
+  view: ProgressView
+  fresh: boolean
+  end?: ReturnType<typeof bookEndView>
+  saved?: StoredProgress
+}
+
+const awaitsEnd = (move: ReadingMove) =>
+  move.end === undefined || move.end === 'pending' || move.end === 'covered'
+
 /** A word being looked up. */
 type LookingUp = {
   /** The edition the block is of, which a swap may since have left. */
@@ -614,9 +667,6 @@ export function BookReader({
   // the text is laid out now, so a panel opened and closed beside text it
   // sets in would take the reader back a line each time.
   const placedAt = useRef<ScrollSpot>(undefined)
-  // Whether that placing was the one a docked panel's set-in causes, which
-  // keeps the reader where they were in a layout of another width.
-  const placedSetIn = useRef(false)
   // Where the sight check last left the text, whose scroll is not the reader's
   // either, and whether the reader has gone on since the look-up was asked: an
   // answer landing after that must not take them back to the word.
@@ -631,11 +681,16 @@ export function BookReader({
   // which the text laid out again keeps (`Place.relaid`): what `steppedFrom`
   // goes on from, whether or not its words can be seen.
   const heldMatch = useRef<Match>(undefined)
-  // Set by `savePlacing`, for the place effect to save the page it shows.
-  const savePlaced = useRef(false)
-  // The place the book would open at if left now: the one it opened at, until
-  // a save names another. Saving it again would send what is held already.
-  const reopensAt = useRef<Place>(undefined)
+  const progressView = useRef<ProgressView>(undefined)
+  const progressRange = useRef('')
+  const wheelScroll = useRef<WheelScroll>(undefined)
+  const readingMove = useRef<ReadingMove>(undefined)
+  const observationFrame = useRef(0)
+  const readingPlace = useRef<Place>(undefined)
+  const freshPlace = useRef<Place>(undefined)
+  const restoreEnd = useRef<StoredProgress>(undefined)
+  const savedPosition = useRef<StoredProgress>(undefined)
+  const readingPosition = useRef<StoredProgress>(undefined)
   const pressed = useRef<{ x: number; y: number; at: number }>(undefined)
   // Where the last press anywhere on the reader was, which `pressed` is only
   // for the text: the second tap of a double tap may land on anything.
@@ -778,6 +833,7 @@ export function BookReader({
   // reader again and an edition runs to thousands of blocks.
   const edition = book && place ? book.editions[place.edition] : undefined
   const editionKey = place?.edition ?? ''
+  const lastBlock = edition ? edition.blocks.length - 1 : 0
   // What hangs on the edition alone is keyed by it rather than by `place`,
   // which changes with every placing: a size step, a resize or a panel set
   // in would otherwise rebuild every block of the book.
@@ -852,7 +908,7 @@ export function BookReader({
   }, [book, shownEdition, others, other])
   // A swap to a compared edition puts it first and the one left in its place.
   const lastRead = useRef<string>(undefined)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const left = lastRead.current
     const now = shownEdition
     lastRead.current = now
@@ -924,20 +980,6 @@ export function BookReader({
         : undefined,
     [book, shownEdition, notes.notes],
   )
-  // The page follows the sentence read aloud, turned only once it is off it.
-  useEffect(() => {
-    if (speaking === undefined || !edition || !firsts || !place) return
-    const block = firsts.findLastIndex((first) => first <= speaking)
-    const range = edition.blocks[block]?.sentences[speaking - firsts[block]]
-    if (!range) return
-    const at = { block, at: range[0] }
-    if (place.block === at.block && place.at === at.at) return
-    // Looked for as a match is, since compared a block's words are drawn in
-    // its row's column rather than on their own.
-    if (!matchShows(text.current, { block, start: range[0] })) {
-      setPlace({ edition: place.edition, ...at })
-    }
-  }, [speaking, edition, firsts, place])
   useEffect(() => () => stopReading.current?.(), [])
 
   // The translations tapped open, by the block they are in. Worked out apart
@@ -1247,7 +1289,7 @@ export function BookReader({
       getProgress(work),
     )
     opening.book ??= openBook(work, () => opening.live)
-    Promise.all([opening.book, stored.catch(() => undefined)])
+    Promise.all([opening.book, stored.catch(() => null)])
       .then(([loaded, saved]) => {
         if (!live) return
         const resumed = saved && saved.edition in loaded.editions
@@ -1279,7 +1321,15 @@ export function BookReader({
               block: 0,
               figure: leading > 0 ? -leading : undefined,
             }
-        reopensAt.current = opening
+        savedPosition.current = saved ?? undefined
+        restoreEnd.current =
+          resumed &&
+          saved.end?.kind === 'epub' &&
+          saved.end.revision ===
+            loaded.editions[saved.edition].progress_revision
+            ? saved
+            : undefined
+        freshPlace.current = saved === undefined ? opening : undefined
         setPlace(opening)
       })
       .catch((why: unknown) => {
@@ -1290,31 +1340,124 @@ export function BookReader({
     }
   }, [work])
 
-  const save = useMemo(() => {
-    const put = debounce(
-      (at: Place) =>
-        void putProgress(work, { edition: at.edition, slot: at.block }).catch(
-          () => undefined,
-        ),
-      SAVE_AFTER_MS,
-    )
-    return Object.assign(
-      (at: Place) => {
-        reopensAt.current = at
-        put(at)
-      },
-      { flush: put.flush },
-    )
-  }, [work])
-  useEffect(() => () => save.flush(), [save])
-  // What a placing saves as it is asked for, which paged the place effect
-  // replaces with the page it comes to show.
-  const savePlacing = useCallback(
-    (at: Place) => {
-      savePlaced.current = true
-      save(at)
+  const save = useMemo(
+    () =>
+      debounce((position: StoredProgress) => {
+        savedPosition.current = position
+        void putProgress(work, position).catch(() => undefined)
+      }, SAVE_AFTER_MS),
+    [work],
+  )
+  const cancelObservation = useCallback(() => {
+    cancelAnimationFrame(observationFrame.current)
+    readingMove.current = undefined
+    wheelScroll.current = undefined
+  }, [])
+  useEffect(() => {
+    const hide = () => {
+      if (document.visibilityState === 'hidden') save.flush()
+    }
+    document.addEventListener('visibilitychange', hide)
+    window.addEventListener('pagehide', save.flush)
+    return () => {
+      document.removeEventListener('visibilitychange', hide)
+      window.removeEventListener('pagehide', save.flush)
+      cancelObservation()
+      save.flush()
+    }
+  }, [save, cancelObservation])
+
+  const observe = useCallback(
+    (move: ReadingMove) => {
+      cancelAnimationFrame(observationFrame.current)
+      observationFrame.current = requestAnimationFrame(() => {
+        const { view, fresh } = move
+        const { host, edition, revision, lastBlock } = view
+        if (
+          readingMove.current !== move ||
+          progressView.current !== view ||
+          host !== text.current ||
+          !host.isConnected ||
+          host.dataset.edition !== edition
+        ) {
+          return
+        }
+        const result = revision ? bookEndView(host, edition) : 'away'
+        move.end = result
+        const end =
+          result === 'shown' && revision
+            ? ({ kind: 'epub', revision } as const)
+            : undefined
+        const held = savedPosition.current
+        if (
+          lastBlock < 0 ||
+          (!end &&
+            (fresh ||
+              (result !== 'away' &&
+                held?.edition === edition &&
+                held.end?.kind === 'epub' &&
+                held.end.revision === revision)))
+        ) {
+          return
+        }
+        const slot = Math.min(resumeBlock(host), lastBlock)
+        if (move.saved?.slot === slot && move.saved.end === undefined && !end)
+          return
+        const position = { edition, slot, ...(end && { end }) }
+        move.saved = position
+        readingPosition.current = position
+        save(position)
+      })
     },
     [save],
+  )
+  const observeMove = useCallback(
+    (fresh = false) => {
+      const view = progressView.current
+      if (!view) return
+      const move: ReadingMove = { view, fresh }
+      readingMove.current = move
+      observe(move)
+    },
+    [observe],
+  )
+  const beginReadingMove = useCallback(() => {
+    cancelObservation()
+    save.cancel()
+    restoreEnd.current = undefined
+    readingPosition.current = undefined
+  }, [cancelObservation, save])
+  const savePlacing = useCallback(
+    (at: Place) => {
+      window.clearTimeout(tapWait.current)
+      tapWait.current = undefined
+      beginReadingMove()
+      readingPlace.current = at
+      setPlace(at)
+    },
+    [beginReadingMove],
+  )
+
+  // The page follows the sentence read aloud, turned only once it is off it.
+  useEffect(() => {
+    if (speaking === undefined || !edition || !firsts || !place) return
+    const block = firsts.findLastIndex((first) => first <= speaking)
+    const range = edition.blocks[block]?.sentences[speaking - firsts[block]]
+    if (!range) return
+    const at = { block, at: range[0] }
+    if (place.block === at.block && place.at === at.at) return
+    if (!matchShows(text.current, { block, start: range[0] })) {
+      savePlacing({ edition: place.edition, ...at })
+    }
+  }, [speaking, edition, firsts, place, savePlacing])
+
+  const turnReading = useCallback(
+    (by: number) => {
+      beginReadingMove()
+      turn(text.current, by)
+      observeMove()
+    },
+    [beginReadingMove, observeMove],
   )
 
   // A swap, the book's first draw, or the text laid out again scrolls to the
@@ -1322,9 +1465,18 @@ export function BookReader({
   // any amount; paged, off its page (`onScroll`, which tells the placing's own
   // scroll by `placedAt`). Scrolling by hand sets no `place`, so it never
   // fights the reader.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the panel is read, not a trigger: one opened or closed beside the text comes here as the place its set-in commits.
+  const revision = edition?.progress_revision
   useLayoutEffect(() => {
-    if (!place) return
+    const host = text.current
+    if (!place || !host) return
+    const previous = readingMove.current
+    const view = { host, edition: place.edition, revision, lastBlock }
+    if (progressView.current && !sameProgressView(progressView.current, view)) {
+      save.cancel()
+      readingPosition.current = undefined
+    }
+    progressView.current = view
+    cancelObservation()
     // The anchor put back is the reader staying; any other place is a move.
     if (
       place.block !== anchor.current.block ||
@@ -1343,65 +1495,79 @@ export function BookReader({
     if (!own && !place.relaid) heldMatch.current = undefined
     // A row's start can lie pages before the saved block's words, and a panel
     // and its closing go by those words, so the book opens on them too.
-    const words = place.saved && keepsRead(text.current)
-    const stood = text.current && {
-      left: text.current.scrollLeft,
-      top: text.current.scrollTop,
+    const words = place.saved && keepsRead(host)
+    const restore = restoreEnd.current
+    const restored =
+      restore?.edition === place.edition &&
+      restore.end?.kind === 'epub' &&
+      restore.end.revision === revision &&
+      placeBookEnd(host, place.edition)
+    if (!restored) {
+      show(
+        host,
+        place.block,
+        place.at,
+        words ? { read: { block: place.block, at: 0 } } : place,
+      )
     }
-    show(
-      text.current,
-      place.block,
-      place.at,
-      words ? { read: { block: place.block, at: 0 } } : place,
-    )
     const at = place.at ?? 0
-    anchor.current = {
-      block: place.block,
-      at,
-      figure: place.figure,
-      into: place.into,
-      // None at a match, held and named by this place, which a panel keeps in
-      // view rather than the page's first character. None taken with `into`
-      // either: that page was named by the row, and a character taken here
-      // would name another once the panel closes.
-      read:
-        place.read ??
-        (own || place.into !== undefined
-          ? undefined
-          : readPlaced(text.current, { block: place.block, at })),
-    }
-    placedAt.current = text.current
-      ? { left: text.current.scrollLeft, top: text.current.scrollTop }
-      : undefined
-    placedSetIn.current = place.setIn === true
-    setTop(place.block)
-    setPages(pagesOf(text.current, layout?.entries ?? [], place.block))
-    // A placing on the page already showing sends no scroll for `onScroll` to
-    // save from, and the block it named can be one carried onto this page,
-    // which a book opened at it would go pages back for.
-    if (savePlaced.current) {
-      if (text.current?.dataset.paged !== undefined) {
-        save({ edition: place.edition, block: resumeBlock(text.current) })
-      }
+    anchor.current = restored
+      ? anchorOf(host)
+      : {
+          block: place.block,
+          at,
+          figure: place.figure,
+          into: place.into,
+          // None at a match, held and named by this place, which a panel keeps in
+          // view rather than the page's first character. None taken with `into`
+          // either: that page was named by the row, and a character taken here
+          // would name another once the panel closes.
+          read:
+            place.read ??
+            (own || place.into !== undefined
+              ? undefined
+              : readPlaced(host, { block: place.block, at })),
+        }
+    placedAt.current = { left: host.scrollLeft, top: host.scrollTop }
+    progressRange.current = scrollRange(host)
+    const block = restored ? topBlock(host) : place.block
+    setTop(block)
+    setPages(pagesOf(host, layout?.entries ?? [], block))
+    if (place === readingPlace.current || place === freshPlace.current) {
+      observeMove(place === freshPlace.current)
+      readingPlace.current = undefined
+      freshPlace.current = undefined
     } else if (
-      stood &&
-      scrolledTo(text.current, stood) &&
-      !place.saved &&
-      !(place.setIn && panel === 'lookup')
+      previous &&
+      place.settleAgain === previous &&
+      sameProgressView(previous.view, view)
     ) {
-      // Nor does the text laid out again where it stands, by a size step or
-      // a window made shorter, though the page can now begin at another
-      // block: the one saved from the old layout would reopen pages on. Not
-      // the book's opening, the place already saved, nor the look-up's set-in,
-      // which saves nothing for the reason `onScroll` gives.
-      const block = resumeBlock(text.current)
-      const last = reopensAt.current
-      if (last?.edition !== place.edition || last.block !== block) {
-        save({ edition: place.edition, block })
+      const move = { ...previous, view }
+      readingMove.current = move
+      observe(move)
+    } else {
+      const last = readingPosition.current
+      if (last?.edition === view.edition && !last.end && !place.temporary) {
+        // Keep an ordinary bookmark usable in the new layout after a read.
+        // A rearrangement alone never creates or replaces end evidence.
+        const slot = Math.min(resumeBlock(host), lastBlock)
+        if (slot !== last.slot) {
+          const next = { edition: view.edition, slot }
+          readingPosition.current = next
+          save(next)
+        }
       }
     }
-    savePlaced.current = false
-  }, [place, layout, save])
+  }, [
+    place,
+    layout,
+    revision,
+    lastBlock,
+    cancelObservation,
+    observe,
+    observeMove,
+    save,
+  ])
 
   // The text's settings as last asked for, ahead of the drawing that shows
   // them, so a size step can tell whether it changes the size at all.
@@ -1467,10 +1633,27 @@ export function BookReader({
   const linePx = typeset.textSize * typeset.lineSpacing
   useEffect(() => {
     const host = text.current
-    if (!host || !vertical || pagedPref || !loaded) return
+    if (!host || pagedPref || !loaded) return
     const onWheel = (event: WheelEvent) => {
+      wheelScroll.current = undefined
       if (event.ctrlKey) return
-      if (Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
+      if (!vertical || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) {
+        if (!event.isTrusted) return
+        // An image can change the range without moving the scrollport. Take
+        // a baseline before the wheel's default action; only motion on that
+        // layout can distinguish its scroll from a layout adjustment.
+        const range = scrollRange(host)
+        if (range !== progressRange.current) {
+          wheelScroll.current = {
+            range,
+            left: host.scrollLeft,
+            top: host.scrollTop,
+            event,
+            until: performance.now() + WHEEL_SCROLL_MS,
+          }
+        }
+        return
+      }
       event.preventDefault()
       const unit =
         event.deltaMode === WheelEvent.DOM_DELTA_LINE
@@ -1478,11 +1661,16 @@ export function BookReader({
           : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
             ? host.clientWidth
             : 1
+      beginReadingMove()
       addProgress(host, event.deltaY * unit)
+      observeMove()
     }
     host.addEventListener('wheel', onWheel, { passive: false })
-    return () => host.removeEventListener('wheel', onWheel)
-  }, [vertical, pagedPref, loaded, linePx])
+    return () => {
+      wheelScroll.current = undefined
+      host.removeEventListener('wheel', onWheel)
+    }
+  }, [vertical, pagedPref, loaded, linePx, beginReadingMove, observeMove])
 
   // An image drawn once the text is laid out pushes what follows it on, a
   // page or more where the text is paged, so the reader goes back to the
@@ -1495,12 +1683,32 @@ export function BookReader({
     const keep = (event: Event) => {
       const image = event.target
       if (!(image instanceof HTMLImageElement)) return
-      if (!movesAnchor(host, anchor.current, image)) return
-      setPlace((p) => backTo(p, placedBefore.current, anchor.current))
+      const move = readingMove.current
+      const committed = placedBefore.current
+      const held = anchor.current
+      if (restoreEnd.current || movesAnchor(host, anchor.current, image)) {
+        cancelAnimationFrame(observationFrame.current)
+        const retry = move && awaitsEnd(move) ? move : undefined
+        setPlace((p) => backTo(p, committed, held, retry))
+      } else if (move && (!move.end || move.end === 'pending')) {
+        observe(move)
+      }
     }
     host.addEventListener('load', keep, true)
-    return () => host.removeEventListener('load', keep, true)
-  }, [loaded])
+    host.addEventListener('error', keep, true)
+    const fonts = () => {
+      if (!restoreEnd.current) return
+      const committed = placedBefore.current
+      const held = anchor.current
+      setPlace((p) => backTo(p, committed, held))
+    }
+    document.fonts?.addEventListener('loadingdone', fonts)
+    return () => {
+      host.removeEventListener('load', keep, true)
+      host.removeEventListener('error', keep, true)
+      document.fonts?.removeEventListener('loadingdone', fonts)
+    }
+  }, [loaded, observe])
 
   // Vertical turned on or off, a layout, paging or two pages switched, or a
   // docked panel opened or closed where `book.css` sets the text in beside
@@ -1512,6 +1720,7 @@ export function BookReader({
   // goes over the text, which is not laid out again, so nothing is placed.
   const setIn = docked && sidebarLayout()
   const setInBefore = useRef(setIn)
+  const comparedColumns = comparing ? JSON.stringify(columnKeys) : undefined
   // biome-ignore lint/correctness/useExhaustiveDependencies: the layout's own keys are triggers, not reads: the text they set out is what is laid out again.
   useLayoutEffect(() => {
     const placed = placedBefore.current !== place
@@ -1520,16 +1729,29 @@ export function BookReader({
     setInBefore.current = setIn
     if (placed) return
     const held = redrawn ? anchor.current : whole(anchor.current)
+    const temporary = redrawn && panel === 'lookup'
+    const retry = readingMove.current
     setPlace(
       (p) =>
         p && {
           edition: p.edition,
           ...held,
-          setIn: redrawn || undefined,
+          temporary,
+          settleAgain:
+            !temporary && (redrawn || comparing) && retry && awaitsEnd(retry)
+              ? retry
+              : undefined,
           relaid: true,
         },
     )
-  }, [place, vertical, mode, pagedPref, setIn, spread])
+  }, [place, vertical, mode, pagedPref, setIn, spread, comparedColumns])
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the bars' DOM is measured after a chrome commit.
+  useLayoutEffect(() => {
+    const move = readingMove.current
+    if (panel === 'lookup') cancelObservation()
+    else if (move?.end === 'covered') observe(move)
+  }, [panel, bars, cancelObservation, observe])
 
   // At phone size the look-up's panel goes over the text, on the side of the
   // screen away from its word. Before the sight check below, which measures
@@ -1655,12 +1877,13 @@ export function BookReader({
   // measured now: the text has already been laid out at the new width.
   useEffect(() => {
     const keep = () => {
+      cancelObservation()
       setPlace((p) => backTo(p, placedBefore.current, whole(anchor.current)))
       setResizes((n) => n + 1)
     }
     window.addEventListener('resize', keep)
     return () => window.removeEventListener('resize', keep)
-  }, [])
+  }, [cancelObservation])
 
   // To edition `to`, at the counterpart of the block at the top, lit, or at
   // `landing`, a place already in `to`, which a search match is.
@@ -1680,7 +1903,7 @@ export function BookReader({
       const near = Math.min(from, read - 1)
       const block =
         landing?.block ?? row?.[0] ?? counterpart(book, place.edition, to, near)
-      setPlace({ edition: to, block, at: landing?.at })
+      savePlacing({ edition: to, block, at: landing?.at })
       if (!landing) setLit(row ?? span(book, place.edition, to, near))
       setPeek(undefined)
       setPaired(undefined)
@@ -1688,7 +1911,6 @@ export function BookReader({
       // Each edition is read at its own pace in characters: a translation
       // runs shorter or longer than its original.
       session.current.paced = { since: Date.now(), read: 0 }
-      savePlacing({ edition: to, block })
     },
     [book, place, comparing, columnKeys, savePlacing],
   )
@@ -1703,8 +1925,7 @@ export function BookReader({
         swapTo(m.edition, { block: m.block, at: m.start })
         return
       }
-      setPlace({ edition: m.edition, block: m.block, at: m.start })
-      savePlacing({ edition: m.edition, block: m.block })
+      savePlacing({ edition: m.edition, block: m.block, at: m.start })
     },
     [place, swapTo, savePlacing],
   )
@@ -1785,7 +2006,7 @@ export function BookReader({
         )
       } else if (intent.kind === 'view') swapTo(intent.edition)
       else if (intent.kind === 'account') setPanel('account')
-      else if (intent.kind === 'step') turn(text.current, intent.by)
+      else if (intent.kind === 'step') turnReading(intent.by)
       else if (intent.kind === 'library') onLeave()
     }
     function onKey(event: KeyboardEvent) {
@@ -1958,6 +2179,7 @@ export function BookReader({
     resizeText,
     pagedPref,
     spreadable,
+    turnReading,
   ])
 
   // The route hears once that the text is drawn (`onDrawn`): `book` and
@@ -2081,7 +2303,6 @@ export function BookReader({
     setPrefs((map) => fieldChanged(map, registry, id, key, raw))
   }
   const go = (block: number) => {
-    setPlace({ edition: place.edition, block })
     savePlacing({ edition: place.edition, block })
   }
   // Block `block` of edition `to`, gone to by its counterpart in the edition
@@ -2502,7 +2723,7 @@ export function BookReader({
           // A double-click's second click there, where it turns the page
           // again, has selected a word on the page it turns from.
           window.getSelection()?.removeAllRanges()
-          turn(text.current, page)
+          turnReading(page)
           // A finger's mousedown comes after the turn, onto what the new
           // page drew under it, where a web link would take focus and
           // Enter and Space with it. So it is held, and focus leaves what
@@ -2526,7 +2747,7 @@ export function BookReader({
               return next
             })
           } else if (panel) setPanel(undefined)
-          else if (page !== 0) turn(text.current, page)
+          else if (page !== 0) turnReading(page)
           else setBars((b) => !b)
         }, TAP_MS)
       }}
@@ -2589,6 +2810,7 @@ export function BookReader({
               : textStyle
           }
           lang={edition.language ?? undefined}
+          data-edition={editionKey}
           data-typeface={typeset.typeface}
           data-page={typeset.page}
           data-justify={typeset.justify || undefined}
@@ -2601,6 +2823,12 @@ export function BookReader({
           data-upscale={upscale || undefined}
           onScroll={() => {
             const host = text.current
+            const range = host ? scrollRange(host) : ''
+            const reflow =
+              progressRange.current !== range &&
+              !(host && followsWheel(host, range, wheelScroll.current))
+            wheelScroll.current = undefined
+            progressRange.current = range
             const placing = scrolledTo(host, placedAt.current)
             // The sight check's scroll is the app moving the text, not the
             // reader: it ends no hold and saves no place.
@@ -2635,15 +2863,9 @@ export function BookReader({
             }
             setTop(now)
             setPages(pagesOf(text.current, entries, now))
-            // Beside the look-up the text is set in narrower. The set-in's own
-            // placing keeps the reader where they were, in a layout they never
-            // read in, so the block saved before still names their page and
-            // one taken here can reopen a page early at full width. Any other
-            // placing, a size step, a resize or reading aloud, lays the text
-            // out again or moves the reader, which leaves that block stale.
-            const kept = placing && placedSetIn.current && panel === 'lookup'
-            if (!sight && !kept) {
-              save({ edition: place.edition, block: resumeBlock(host) })
+            if (!placing && !sight && !reflow && !readingPlace.current) {
+              beginReadingMove()
+              observeMove()
             }
           }}
           onPointerMove={(event) => {
@@ -2751,7 +2973,6 @@ export function BookReader({
                   // lands on the row's first block, which can be pages before.
                   const { into: _, read: __, ...placed } = back
                   const to = keepsRead(text.current) ? back : placed
-                  setPlace(to)
                   savePlacing(to)
                   setBack(undefined)
                 }}
@@ -2891,7 +3112,6 @@ export function BookReader({
           book={book}
           notes={notes.notes}
           onOpen={(note) => {
-            setPlace({ edition: note.edition, block: note.slot })
             savePlacing({ edition: note.edition, block: note.slot })
             opening(note.id)
           }}

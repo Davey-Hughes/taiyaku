@@ -2735,6 +2735,7 @@ async fn every_route_declares_its_grant_posture() {
                 &split_work.sidecar(),
                 taiyaku_library::state::Arrival::next(),
                 crate::works::Mint::Bridge,
+                None,
             )
             .expect("stores a position");
         }
@@ -3203,6 +3204,7 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
                         &work,
                         merged.user_id(reader),
                         &work.sidecar(),
+                        None,
                     )
                     .expect("reads progress")
                     .into_iter()

@@ -28,7 +28,7 @@ use rusqlite::Connection;
 mod remake;
 
 /// The schema version this build expects.
-pub const SCHEMA_VERSION: u32 = 38;
+pub const SCHEMA_VERSION: u32 = 39;
 
 /// One step of [`MIGRATIONS`]: SQL, or a Rust pass where the rule it applies
 /// lives in Rust and SQL cannot call it (O282's slugs).
@@ -50,7 +50,7 @@ enum Migration {
 /// the two diverge silently. `002` adds one column to `migrated_document`
 /// rather than changing the table `001` creates, for exactly that reason.
 /// A pass is held to the same rule; see [`Migration::Pass`] for what it costs.
-const MIGRATIONS: [Migration; 38] = [
+const MIGRATIONS: [Migration; 39] = [
     Migration::Sql(include_str!("schema/001_initial.sql")),
     Migration::Sql(include_str!("schema/002_absorbed.sql")),
     Migration::Sql(include_str!("schema/003_scanner.sql")),
@@ -89,6 +89,7 @@ const MIGRATIONS: [Migration; 38] = [
     Migration::Sql(include_str!("schema/036_automatic.sql")),
     Migration::Sql(include_str!("schema/037_chapter_matches.sql")),
     Migration::Sql(include_str!("schema/038_directory_series_rule.sql")),
+    Migration::Sql(include_str!("schema/039_progress_end.sql")),
 ];
 
 /// The version a database reaches is the number of migrations applied to it,

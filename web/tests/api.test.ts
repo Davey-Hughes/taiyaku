@@ -262,8 +262,33 @@ describe('network calls', () => {
       ),
     )
 
-    await expect(getProgress('taiyaku')).resolves.toEqual(progress)
+    await expect(getProgress('taiyaku')).resolves.toStrictEqual(progress)
   })
+
+  it.each([
+    { kind: 'epub', revision: 'epub-v1:abc:1' },
+    { kind: 'comic', at: { sha256: 'abc', nth: 0, page: 3 } },
+  ])(
+    'getProgress retains $kind evidence from the newest position',
+    async (end) => {
+      const progress = { edition: 'raw', slot: 0, end }
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              positions: [
+                { ...progress, updated: '2026-08-27 10:00:00' },
+                { edition: 'en', slot: 12, updated: '2026-08-27 09:00:00' },
+              ],
+            }),
+          ),
+        ),
+      )
+
+      await expect(getProgress('taiyaku')).resolves.toStrictEqual(progress)
+    },
+  )
 
   it('getProgress takes the newest position out of the set the server answers', async () => {
     // The fixture is built so the right answer ('raw'/7, the head of the

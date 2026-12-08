@@ -414,7 +414,7 @@ fn zip_can_read(entry: &zip::read::ZipFileEntry<'_>) -> bool {
 /// comes back short. The header is filled by `format::read_header`, because the
 /// tar magic sits at offset 257 and one `read` may stop before it. A read error
 /// assumes no header, and the zip reader then gives the answer.
-fn refuse_unsupported_container(
+pub(crate) fn refuse_unsupported_container(
     source: &mut impl Read,
     path: &Path,
 ) -> Result<crate::Format, String> {
@@ -698,7 +698,30 @@ fn zip_member_page(path: &Path, held: HeldZip, index: usize) -> Result<Page, Str
 /// archive holds no entry of that name, or if its compressed data does not
 /// decode.
 pub fn archive_page(path: &Path, name: &str) -> Result<Page, String> {
-    archive_page_with_budget(path, name, None)
+    archive_page_in(path, name, None, None)
+}
+
+/// Read an image entry only from the ZIP identified by `expected`.
+///
+/// # Errors
+///
+/// Returns an error if the archive or entry cannot be read, or if the file
+/// changes before or while the entry is read.
+pub fn archive_page_at(path: &Path, name: &str, expected: FileStamp) -> Result<Page, String> {
+    let page = archive_page_in(path, name, Some(expected), None)?;
+    check_archive_stamp(path, FileStamp::of_path(path)?, Some(expected))?;
+    Ok(page)
+}
+
+fn check_archive_stamp(
+    path: &Path,
+    stamp: FileStamp,
+    expected: Option<FileStamp>,
+) -> Result<(), String> {
+    if expected.is_some_and(|expected| expected != stamp) {
+        return Err(format!("{}: archive changed while reading", path.display()));
+    }
+    Ok(())
 }
 
 /// Read a stored or deflated ZIP member by the same name as [`archive_page`].
@@ -710,16 +733,18 @@ pub fn archive_page_bounded(
     member_limit: u64,
     remaining: &mut u64,
 ) -> Option<Page> {
-    archive_page_with_budget(path, name, Some((member_limit, remaining))).ok()
+    archive_page_in(path, name, None, Some((member_limit, remaining))).ok()
 }
 
-fn archive_page_with_budget(
+fn archive_page_in(
     path: &Path,
     name: &str,
+    expected: Option<FileStamp>,
     budget: Option<(u64, &mut u64)>,
 ) -> Result<Page, String> {
     let bounded = budget.is_some();
     if let Some(mut held) = crate::index_cache::checkout_zip(path) {
+        check_archive_stamp(path, held.stamp, expected)?;
         let page = entry_page(&mut held.zip, path, name, budget);
         if bounded || page.is_ok() {
             crate::index_cache::checkin_zip(path.to_path_buf(), held.stamp, held.zip, held.entries);
@@ -728,22 +753,25 @@ fn archive_page_with_budget(
     }
     match open_archive_stamped(path)? {
         (Archive::Zip(mut zip), stamp) => {
+            check_archive_stamp(path, stamp, expected)?;
             let page = entry_page(&mut zip, path, name, budget);
             if bounded || page.is_ok() {
                 crate::index_cache::checkin_zip(path.to_path_buf(), stamp, zip, None);
             }
             page
         }
-        // Listed first, so it is refused as the listings refuse it: a read by
-        // name stops at its entry, before a cut or a refused entry after it.
+        // List first so a cut or refused entry after the requested page still
+        // refuses an ordinary RAR read, as it does a listing.
         #[cfg(rar)]
-        (Archive::Rar, _) => {
+        (Archive::Rar, _) if expected.is_none() => {
             if bounded {
                 return Err(format!("{}: not a ZIP archive", path.display()));
             }
             rar_entries(path)?;
             rar_page(path, name.to_string())
         }
+        #[cfg(rar)]
+        (Archive::Rar, _) => Err(format!("{}: expected a ZIP archive", path.display())),
     }
 }
 
@@ -759,6 +787,17 @@ fn entry_page(
         let entry = zip.by_name(name).map_err(zip_error)?;
         return read_entry(entry, path, name.to_string());
     };
+    bounded_entry_page(zip, path, name, member_limit, remaining)
+}
+
+pub(crate) fn bounded_entry_page<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    path: &Path,
+    name: &str,
+    member_limit: u64,
+    remaining: &mut u64,
+) -> Result<Page, String> {
+    let zip_error = |e| format!("{}: {name}: {e}", path.display());
     let index = zip
         .index_for_name(name)
         .ok_or_else(|| zip_error(zip::result::ZipError::FileNotFound))?;

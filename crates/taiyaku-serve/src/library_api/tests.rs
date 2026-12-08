@@ -457,7 +457,7 @@ async fn home_carries_a_work_the_reader_has_started() {
         let conn = state.library.conn();
         conn.execute(
             "INSERT INTO progress (user_id, work_id, edition, slot, updated)
-             SELECT 1, id, 'raw', 3, '2026-08-19T00:00:00Z' FROM work LIMIT 1",
+             SELECT 1, id, 'raw', 0, '2026-08-19T00:00:00Z' FROM work LIMIT 1",
             [],
         )
         .expect("records a position");
@@ -468,6 +468,637 @@ async fn home_carries_a_work_the_reader_has_started() {
     assert_eq!(continuing.len(), 1, "the started work is being continued");
     assert_eq!(continuing[0]["title"], "Scanned");
     assert_eq!(body["read"].as_array().expect("read").len(), 0);
+}
+
+/// Saves `slot` of `edition` on work `slug` through `router`, as a reader's
+/// `PUT /api/works/{work}/progress` does, numbered as the sidecar it is sent.
+async fn put_position(router: &axum::Router, slug: &str, edition: &str, slot: u32) {
+    put_progress_body(
+        router,
+        slug,
+        serde_json::json!({"edition": edition, "slot": slot}),
+    )
+    .await;
+}
+
+async fn put_progress_body(router: &axum::Router, slug: &str, body: serde_json::Value) {
+    let response = test_support::send_json(
+        router,
+        axum::http::Method::PUT,
+        &format!("/api/works/{slug}/progress"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::NO_CONTENT,
+        "saves {body} on {slug}"
+    );
+}
+
+/// The slugs on `home`'s `strip`, in its order.
+fn slugs_on(home: &serde_json::Value, strip: &str) -> Vec<String> {
+    home[strip]
+        .as_array()
+        .unwrap_or_else(|| panic!("a strip {strip}: {home}"))
+        .iter()
+        .map(|card| card["slug"].as_str().expect("a slug").to_string())
+        .collect()
+}
+
+/// The card of `slug` on `home`'s `strip`.
+fn card_on<'a>(home: &'a serde_json::Value, strip: &str, slug: &str) -> &'a serde_json::Value {
+    home[strip]
+        .as_array()
+        .and_then(|cards| cards.iter().find(|card| card["slug"] == slug))
+        .unwrap_or_else(|| panic!("{slug} on {strip}: {home}"))
+}
+
+#[tokio::test]
+async fn an_observed_book_end_leaves_continue_until_the_reader_moves_back() {
+    let tmp = test_support::Fixture::new("book-last-and-previous-block");
+    let (state, slug) = test_support::one_book(&tmp, &["One.", "Two.", "Three."]);
+    let router = test_support::authenticating(crate::build_router(state.clone()), &state.library);
+    let book = get_json(&router, &format!("/api/works/{slug}/book")).await;
+    assert_eq!(
+        book["editions"]["raw"]["blocks"]
+            .as_array()
+            .expect("blocks")
+            .len(),
+        3
+    );
+    let digest: String = state
+        .library
+        .conn()
+        .query_row("SELECT sha256 FROM member", [], |row| row.get(0))
+        .expect("the scanned EPUB's digest");
+    let revision = taiyaku_library::EndObservation::epub_revision(&digest, 3);
+    put_progress_body(
+        &router,
+        &slug,
+        serde_json::json!({
+            "edition": "raw", "slot": 2, "end": {"kind": "epub", "revision": revision}
+        }),
+    )
+    .await;
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "read"), std::slice::from_ref(&slug));
+    assert!(slugs_on(&home, "continuing").is_empty());
+
+    put_position(&router, &slug, "raw", 1).await;
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&slug));
+    assert!(slugs_on(&home, "read").is_empty());
+}
+
+#[tokio::test]
+async fn a_one_block_book_finishes_only_with_current_end_evidence() {
+    let tmp = test_support::Fixture::new("book-last-block");
+    let (state, slug) = test_support::one_book(&tmp, &["One block."]);
+    let router = test_support::authenticating(crate::build_router(state.clone()), &state.library);
+    let book = get_json(&router, &format!("/api/works/{slug}/book")).await;
+    let editions: Vec<_> = book["editions"]
+        .as_object()
+        .unwrap_or_else(|| panic!("the book's editions: {book}"))
+        .iter()
+        .collect();
+    let [(edition, sent)] = <[_; 1]>::try_from(editions)
+        .unwrap_or_else(|editions| panic!("the fixture: one edition, not {}", editions.len()));
+    assert_eq!(sent["blocks"].as_array().expect("its blocks").len(), 1);
+    let digest: String = state
+        .library
+        .conn()
+        .query_row("SELECT sha256 FROM member", [], |row| row.get(0))
+        .expect("the scanned EPUB's digest");
+    let revision = taiyaku_library::EndObservation::epub_revision(&digest, 1);
+    let end = serde_json::json!({"kind": "epub", "revision": revision});
+    let comic = serde_json::json!({"kind": "comic", "at": {"sha256": digest, "nth": 0, "page": 0}});
+    let unknown = serde_json::json!({"kind": "future"});
+    let path = format!("/api/works/{slug}/progress");
+
+    for (claim, finishes) in [
+        (None, false),
+        (Some(&end), true),
+        (None, false),
+        (Some(&comic), false),
+        (Some(&end), true),
+        (Some(&unknown), false),
+        (Some(&end), true),
+    ] {
+        let mut body = serde_json::json!({"edition": edition, "slot": 0});
+        if let Some(claim) = claim {
+            body["end"] = claim.clone();
+        }
+        put_progress_body(&router, &slug, body).await;
+        let stored: Option<String> = state
+            .library
+            .conn()
+            .query_row("SELECT end_observation FROM progress", [], |row| row.get(0))
+            .expect("the winning write");
+        assert_eq!(stored.is_some(), finishes, "{claim:?}: persisted evidence");
+        let progress = get_json(&router, &path).await;
+        let position = &progress["positions"][0];
+        assert_eq!(position["slot"], 0);
+        assert_eq!(position.get("end"), finishes.then_some(&end), "{claim:?}");
+        let home = get_json(&router, "/api/library/home").await;
+        let (strip, other) = if finishes {
+            ("read", "continuing")
+        } else {
+            ("continuing", "read")
+        };
+        assert_eq!(
+            slugs_on(&home, strip),
+            std::slice::from_ref(&slug),
+            "{claim:?}"
+        );
+        assert!(slugs_on(&home, other).is_empty(), "{claim:?}");
+    }
+
+    let tree = tmp.join("tree");
+    taiyaku_read::test_support::epub(
+        &tree.join("Book"),
+        "Book v01.epub",
+        &["A replacement block."],
+    );
+    {
+        let conn = state.library.conn();
+        let root = taiyaku_library::scan::roots(&conn)
+            .expect("roots")
+            .remove(0);
+        taiyaku_library::scan::scan_root(&conn, &root).expect("rescans");
+        taiyaku_library::derive::derive(&conn).expect("derives the replacement");
+        let (new_digest, pages): (String, u32) = conn
+            .query_row("SELECT sha256, pages FROM member", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("the replacement member");
+        assert_ne!(new_digest, digest);
+        assert_eq!(pages, 1, "the replacement has the same block count");
+    }
+    // Deliberately keep the old registry: evidence is checked against the
+    // current catalog even when the route still uses the old numbering.
+    let progress = get_json(&router, &path).await;
+    assert_eq!(progress["positions"][0]["slot"], 0);
+    assert!(progress["positions"][0].get("end").is_none());
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&slug));
+    assert!(slugs_on(&home, "read").is_empty());
+    put_progress_body(
+        &router,
+        &slug,
+        serde_json::json!({"edition": edition, "slot": 0, "end": end}),
+    )
+    .await;
+    let stored: Option<String> = state
+        .library
+        .conn()
+        .query_row("SELECT end_observation FROM progress", [], |row| row.get(0))
+        .expect("the stale save still wrote");
+    assert!(stored.is_none(), "a stale PUT must not store evidence");
+}
+
+#[tokio::test]
+async fn an_imported_epub_end_survives_a_hidden_resume_anchor() {
+    use taiyaku_library::{migrate, scan, state};
+
+    let tmp = test_support::Fixture::new("book-end-hidden-resume");
+    let (serve, slug) = test_support::one_book(&tmp, &["One.", "Two."]);
+    let hidden_root = tmp.join("hidden");
+    let hidden = hidden_root.join("Comic");
+    test_support::write_pages(&hidden, 1);
+    let hidden_digest = taiyaku_read::member_digest(&hidden).expect("the hidden member's digest");
+    let (end, visible_digest) = {
+        let conn = serve.library.conn();
+        let (work, edition, book_root, digest): (i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT e.work_id, e.id, m.root_id, m.sha256
+                   FROM edition e JOIN member m ON m.edition_id = e.id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("the sole scanned EPUB");
+        let root = scan::add_root(&conn, &hidden_root).expect("adds the hidden root");
+        scan::scan_root(&conn, &root).expect("scans the hidden member");
+        conn.execute(
+            "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+             VALUES (?1, 1, ?2, ?3, 1, ?4)",
+            rusqlite::params![
+                edition,
+                hidden.to_str().expect("path"),
+                hidden_digest,
+                root.id
+            ],
+        )
+        .expect("the new layout has the hidden member after the book");
+        test_support::grant_root(&conn, book_root);
+        let end = serde_json::json!({
+            "kind": "epub",
+            "revision": taiyaku_library::EndObservation::epub_revision(&digest, 2),
+        });
+        // The document's slot 2 names the last block in a layout with
+        // the hidden member first. EPUB import preserves that slot number.
+        std::fs::write(
+            tmp.join("taiyaku.progress.json"),
+            serde_json::json!({
+                "taiyaku_progress": 2,
+                "positions": [{"edition": "raw", "slot": 2, "updated": "2026-08-02 09:00:00", "end": end}],
+            }).to_string(),
+        )
+        .expect("writes the portable progress document");
+        let imported =
+            migrate::work(&conn, work, 1, &tmp.join("taiyaku.json")).expect("imports progress");
+        assert_eq!(imported.progress, Some(migrate::ProgressOutcome::Applied));
+        let saved = state::progress_anchored_in(&conn, work, 1, state::Numbering::Store)
+            .expect("reads the imported anchor");
+        assert_eq!(saved[0].slot, 2);
+        assert_eq!(
+            saved[0].at.as_ref().expect("stored anchor").sha256,
+            hidden_digest
+        );
+        (end, digest)
+    };
+    let works = crate::works::from_library(&serve.library).expect("projects the reordered edition");
+    let (router, _) =
+        test_support::router_over(serve.library.clone(), crate::Works::fixed(works), &tmp);
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "read"), std::slice::from_ref(&slug));
+    assert!(slugs_on(&home, "continuing").is_empty());
+
+    let progress = get_json(&router, &format!("/api/works/{slug}/progress")).await;
+    let position = &progress["positions"][0];
+    assert_eq!(
+        position["slot"], 1,
+        "resume falls back to the last visible block"
+    );
+    assert_eq!(
+        position["at"]["sha256"], visible_digest,
+        "sends the visible anchor"
+    );
+    assert_eq!(
+        position["end"], end,
+        "the visible book revision is still current"
+    );
+}
+
+async fn put_comic_end(
+    router: &axum::Router,
+    slug: &str,
+    edition: &str,
+    slot: u32,
+    at: &taiyaku_core::MemberPage,
+) {
+    put_progress_body(
+        router,
+        slug,
+        serde_json::json!({
+            "edition": edition, "slot": slot, "at": at, "end": {"kind": "comic", "at": at}
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn comic_progress_after_a_spread_edit_follows_the_page_and_half() {
+    let (_router, state, fixture, [slug, next]) = two_volumes_of_two_editions();
+    let library = &state.library;
+    let (work, mut doc) = {
+        let conn = library.conn();
+        let work = conn
+            .query_row("SELECT id FROM work WHERE slug = ?1", [&slug], |row| {
+                row.get(0)
+            })
+            .expect("the source work");
+        (
+            work,
+            taiyaku_library::project::sidecar(&conn, work).expect("projects"),
+        )
+    };
+    let source = fixture.path().join("hub/Series/Series - v01/taiyaku.json");
+    doc.editions.get_mut("en").expect("hub").credits = vec![3];
+    let edit_spreads = |doc: &mut taiyaku_core::Sidecar, spreads: &[u32]| {
+        doc.editions.get_mut("en").expect("hub").spreads = spreads.to_vec();
+        std::fs::write(&source, doc.to_json()).expect("edits the sidecar");
+        let id = taiyaku_library::import::reimport(&library.conn(), doc, &source)
+            .expect("reimports")
+            .0;
+        assert_eq!(id, work);
+        let works = crate::works::from_library(library).expect("projects the new registry");
+        test_support::router_over(library.clone(), crate::Works::fixed(works), &fixture).0
+    };
+    let path = format!("/api/works/{slug}/progress");
+    let router = edit_spreads(&mut doc, &[0]);
+    let early = doc.editions["en"]
+        .member_page(3, doc.work.reading)
+        .expect("the whole penultimate page");
+    put_comic_end(&router, &slug, "en", 3, &early).await;
+    let router = edit_spreads(&mut doc, &[]);
+    let raw_slot: u32 = library
+        .conn()
+        .query_row(
+            "SELECT slot FROM progress WHERE work_id = ?1",
+            [work],
+            |row| row.get(0),
+        )
+        .expect("the slot saved before the edit");
+    assert_eq!(raw_slot, 3, "the raw slot now coincides with the end");
+    let saved = get_json(&router, &path).await;
+    assert_eq!(
+        saved["positions"][0]["slot"], 2,
+        "the anchor still names the penultimate page"
+    );
+    assert!(saved["positions"][0].get("end").is_none());
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&slug));
+    assert!(slugs_on(&home, "read").is_empty());
+
+    let terminal = doc.editions["en"]
+        .member_page(3, doc.work.reading)
+        .expect("the terminal credit");
+    put_comic_end(&router, &slug, "en", 3, &terminal).await;
+    let router = edit_spreads(&mut doc, &[0]);
+    let saved = get_json(&router, &path).await;
+    assert_eq!(
+        saved["positions"][0]["slot"], 4,
+        "the same terminal page moved"
+    );
+    assert_eq!(
+        saved["positions"][0]["end"],
+        serde_json::json!({"kind": "comic", "at": terminal})
+    );
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "read"), std::slice::from_ref(&slug));
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&next));
+
+    let router = edit_spreads(&mut doc, &[3]);
+    let first_half = doc.editions["en"]
+        .member_page(3, doc.work.reading)
+        .expect("first half");
+    let last_half = doc.editions["en"]
+        .member_page(4, doc.work.reading)
+        .expect("terminal half");
+    let saved = get_json(&router, &path).await;
+    assert_eq!(
+        saved["positions"][0]["slot"], 3,
+        "the whole page restores on the first half"
+    );
+    assert!(saved["positions"][0].get("end").is_none());
+    put_comic_end(&router, &slug, "en", 3, &first_half).await;
+    assert!(
+        get_json(&router, &path).await["positions"][0]
+            .get("end")
+            .is_none()
+    );
+    put_comic_end(&router, &slug, "en", 4, &last_half).await;
+    assert_eq!(
+        get_json(&router, &path).await["positions"][0]["end"],
+        serde_json::json!({"kind": "comic", "at": last_half})
+    );
+    let router = edit_spreads(&mut doc, &[]);
+    let saved = get_json(&router, &path).await;
+    assert_eq!(
+        saved["positions"][0]["slot"], 3,
+        "the lost half still restores at the end"
+    );
+    assert!(saved["positions"][0].get("end").is_none());
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(&slug));
+    assert!(slugs_on(&home, "read").is_empty());
+    // The same obsolete half is still accepted as an ordinary anchored save.
+    put_comic_end(&router, &slug, "en", 3, &last_half).await;
+    let stored: Option<String> = library
+        .conn()
+        .query_row(
+            "SELECT end_observation FROM progress WHERE work_id = ?1",
+            [work],
+            |row| row.get(0),
+        )
+        .expect("the approximate save wrote its resume position");
+    assert!(stored.is_none());
+}
+
+#[tokio::test]
+async fn only_the_exact_visible_comic_end_proves_completion() {
+    use test_support::Reader;
+
+    let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+    let library = &merged.state.library;
+    let kid = merged.user_id(Reader::KidsOnly);
+    let slug = &merged.slug;
+    let path = format!("/api/works/{slug}/progress");
+    {
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO page_flag (edition_id, kind, page)
+             SELECT id, 'spread', 4 FROM edition WHERE key = 'raw'",
+            [],
+        )
+        .expect("the last visible page is a spread");
+    }
+    let fixture = test_support::Fixture::new("visible-comic-end");
+    let rebuild = || {
+        let works = crate::works::from_library(library).expect("projects the current layout");
+        let (_, state) =
+            test_support::router_over(library.clone(), crate::Works::fixed(works), &fixture);
+        test_support::authenticating_as(crate::build_router(state), library, kid)
+    };
+    let router = rebuild();
+    let doc = |doc: serde_json::Value| {
+        taiyaku_core::Sidecar::from_json(&doc.to_string()).expect("the actual served numbering")
+    };
+    let visible = doc(get_json(&router, &format!("/api/works/{slug}")).await);
+    for (slot, finishes) in [(2, false), (3, true)] {
+        let at = visible.editions["raw"]
+            .member_page(slot, visible.work.reading)
+            .expect("a visible crop");
+        put_comic_end(&router, slug, "raw", slot, &at).await;
+        let progress = get_json(&router, &path).await;
+        assert_eq!(progress["positions"][0]["slot"], slot);
+        let end = serde_json::json!({"kind": "comic", "at": at});
+        assert_eq!(
+            progress["positions"][0].get("end"),
+            finishes.then_some(&end)
+        );
+        let home = get_json(&router, "/api/library/home").await;
+        let strip = if finishes { "read" } else { "continuing" };
+        assert_eq!(slugs_on(&home, strip), std::slice::from_ref(slug));
+    }
+    {
+        let conn = library.conn();
+        conn.execute("DELETE FROM page_flag WHERE kind = 'spread'", [])
+            .expect("the visible end is a whole page again");
+        taiyaku_library::account::grant_library(&conn, kid, 70).expect("temporarily grants Manga");
+    }
+    let router = rebuild();
+    let full = doc(get_json(&router, &format!("/api/works/{slug}")).await);
+    let hidden = full.editions["raw"]
+        .member_page(8, full.work.reading)
+        .expect("the later member's end");
+    put_comic_end(&router, slug, "raw", 8, &hidden).await;
+    assert_eq!(
+        get_json(&router, &path).await["positions"][0]["end"],
+        serde_json::json!({"kind": "comic", "at": hidden})
+    );
+    library
+        .conn()
+        .execute(
+            "DELETE FROM user_library WHERE user_id = ?1 AND library_id = 70",
+            [kid],
+        )
+        .expect("narrows the grant again");
+    let saved = get_json(&router, &path).await;
+    assert_eq!(
+        saved["positions"][0]["slot"], 2,
+        "the hidden page falls back to the visible end"
+    );
+    assert!(saved["positions"][0].get("end").is_none());
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(slugs_on(&home, "continuing"), std::slice::from_ref(slug));
+    assert!(slugs_on(&home, "read").is_empty());
+}
+
+/// A series of two volumes, each of two editions: `en`, the hub, from one
+/// directory, and `raw` from another, three pages in volume 1. Answers the
+/// volumes' slugs in order.
+///
+/// # Panics
+///
+/// Panics if the tree cannot be written, a scan or the derive fails, or the
+/// store is not that shape.
+fn two_volumes_of_two_editions() -> (
+    axum::Router,
+    std::sync::Arc<crate::ServeState>,
+    test_support::Fixture,
+    [String; 2],
+) {
+    let fixture = test_support::Fixture::new("next-volume-card");
+    for (dir, pages) in [("hub", 4), ("other", 3)] {
+        for (volume, more) in [("v01", 0), ("v02", 1)] {
+            test_support::write_pages(
+                &fixture
+                    .path()
+                    .join(dir)
+                    .join("Series")
+                    .join(format!("Series - {volume}")),
+                pages + more,
+            );
+        }
+    }
+    let library = test_support::library();
+    let slugs = {
+        let conn = library.conn();
+        for (dir, key) in [("hub", Some("en")), ("other", None)] {
+            let root = taiyaku_library::scan::add_root(&conn, &fixture.path().join(dir))
+                .unwrap_or_else(|e| panic!("adds {dir}: {e}"));
+            if let Some(key) = key {
+                taiyaku_library::scan::update_root(
+                    &conn,
+                    root.id,
+                    &taiyaku_library::scan::RootPatch {
+                        edition_key: Some(Some(key.to_string())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("keys {dir} as `{key}`: {e}"));
+            }
+        }
+        for root in taiyaku_library::scan::roots(&conn).expect("lists the roots") {
+            taiyaku_library::scan::scan_root(&conn, &root).expect("scans");
+        }
+        taiyaku_library::derive::derive(&conn).expect("derives the series");
+        let works: Vec<(String, f64, String, String)> = conn
+            .prepare(
+                "SELECT w.slug, w.volume, w.hub,
+                        (SELECT group_concat(key, ' ')
+                           FROM (SELECT key FROM edition WHERE work_id = w.id ORDER BY key))
+                   FROM work w ORDER BY w.volume",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+            })
+            .expect("lists the works");
+        let shape: Vec<(f64, &str, &str)> = works
+            .iter()
+            .map(|(_, volume, hub, keys)| (*volume, hub.as_str(), keys.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            [(1.0, "en", "en raw"), (2.0, "en", "en raw")],
+            "the fixture: volumes 1 and 2, each of en, the hub, and raw"
+        );
+        let slugs: Vec<String> = works.into_iter().map(|(slug, ..)| slug).collect();
+        <[String; 2]>::try_from(slugs).expect("two volumes")
+    };
+    let works = crate::works::from_library(&library).expect("projects the scanned works");
+    let (router, state) = test_support::router_over(library, crate::Works::fixed(works), &fixture);
+    (router, state, fixture, slugs)
+}
+
+/// A next volume is listed on Continue as the ordinary card, so the client
+/// draws and opens it as any other: its keys are a continuing card's, at the
+/// top and on each edition. It opens the hub, `en`, though volume 1 was read
+/// in `raw`, and is unread.
+#[tokio::test]
+async fn a_next_volume_card_has_a_continuing_cards_keys() {
+    let (router, state, _fixture, [v01, v02]) = two_volumes_of_two_editions();
+    put_position(&router, &v01, "raw", 0).await;
+    let started = get_json(&router, "/api/library/home").await;
+    let continuing = card_on(&started, "continuing", &v01);
+    assert_eq!(
+        (&continuing["opens"], &continuing["unread"]),
+        (&serde_json::json!("raw"), &serde_json::json!(false)),
+        "the fixture: a started card opens the edition read, not the hub"
+    );
+
+    let document = get_json(&router, &format!("/api/works/{v01}")).await;
+    let raw = &document["editions"]["raw"];
+    assert_eq!(
+        raw["spreads"],
+        serde_json::json!([]),
+        "the fixture: no spreads"
+    );
+    let pages: u64 = raw["members"]
+        .as_array()
+        .expect("raw's members")
+        .iter()
+        .map(|member| member["pages"].as_u64().expect("pages"))
+        .sum();
+    assert_eq!(pages, 3, "the fixture: volume 1's raw");
+    let works = state.works.snapshot();
+    let work = works.iter().find(|work| work.id == v01).expect("volume 1");
+    let doc = work.sidecar();
+    let at = doc.editions["raw"]
+        .member_page(2, doc.work.reading)
+        .expect("raw's last page");
+    put_comic_end(&router, &v01, "raw", 2, &at).await;
+
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(
+        slugs_on(&home, "continuing"),
+        std::slice::from_ref(&v02),
+        "volume 2 is next"
+    );
+    assert_eq!(
+        slugs_on(&home, "read"),
+        std::slice::from_ref(&v01),
+        "volume 1 is finished"
+    );
+    let next = card_on(&home, "continuing", &v02);
+    assert_eq!(keys_of(next), keys_of(continuing), "the card's keys");
+    let editions = |card: &serde_json::Value| -> Vec<Vec<String>> {
+        card["editions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("editions: {card}"))
+            .iter()
+            .map(keys_of)
+            .collect()
+    };
+    assert_eq!(editions(next), editions(continuing), "each edition's keys");
+    assert_eq!(
+        next["opens"], "en",
+        "the hub, not raw, which volume 1 was read in"
+    );
+    assert_eq!(next["unread"], true, "nothing of volume 2 is read");
 }
 
 /// A store error becomes a **500, not a panic**, on every browse route.
@@ -771,7 +1402,7 @@ async fn the_home_lists_narrow_to_the_library_the_query_names() {
         let conn = state.library.conn();
         conn.execute(
             "INSERT INTO progress (user_id, work_id, edition, slot, updated)
-             SELECT 1, id, 'raw', 3, '2026-10-17T00:00:00Z' FROM work",
+             SELECT 1, id, 'raw', 0, '2026-10-17T00:00:00Z' FROM work",
             [],
         )
         .expect("records a position");
@@ -2007,27 +2638,24 @@ mod narrowing {
         (count("members"), count("pages"), count("missing"))
     }
 
-    /// Home opened from a library counts each card on each of its strips as
-    /// the series page does (decision 15): by what the account opens, 9 pages
-    /// of `raw` for the administrator and Both where Kids' share is 3. The
-    /// work is on `added`, then on `continuing` once the reader holds a
-    /// position on it, then on `read` once that position is finished.
+    /// Home opened from a library counts each card on each strip as the series
+    /// page does (decision 15): 9 pages of `raw` for the administrator and Both
+    /// where Kids' share is 3. The work is on `continuing` once the reader
+    /// saves the slot before its last through the progress route, and on `read`
+    /// in its place once it observes its last. That end is the last slot the
+    /// account's grant sees, stored in the whole edition's numbering: 8, or 4
+    /// for Kids, sent part2 alone; not the listing's, which at Kids' library
+    /// shows the administrator part2 alone.
     #[tokio::test]
     async fn home_counts_an_edition_by_what_its_account_opens_whichever_library_it_is_opened_from()
     {
         let merged = test_support::router_over_an_edition_merged_from_two_libraries();
-        let work_id: i64 = merged
-            .state
-            .library
-            .conn()
-            .query_row("SELECT id FROM work", [], |row| row.get(0))
-            .expect("the work");
-        for (reader, query, members, pages) in [
-            (Reader::Administrator, "?library=80", 3, 9),
-            (Reader::Administrator, "?library=70", 3, 9),
-            (Reader::Both, "?library=80", 3, 9),
-            (Reader::KidsOnly, "?library=80", 1, 3),
-            (Reader::MangaOnly, "?library=70", 2, 6),
+        for (reader, query, members, pages, sent, stored) in [
+            (Reader::Administrator, "?library=80", 3, 9, 8, 8),
+            (Reader::Administrator, "?library=70", 3, 9, 8, 8),
+            (Reader::Both, "?library=80", 3, 9, 8, 8),
+            (Reader::KidsOnly, "?library=80", 1, 3, 2, 4),
+            (Reader::MangaOnly, "?library=70", 2, 6, 5, 8),
         ] {
             merged
                 .state
@@ -2035,42 +2663,62 @@ mod narrowing {
                 .conn()
                 .execute("DELETE FROM progress", [])
                 .expect("clears positions");
-            for (strip, finished) in [
+            for (strip, saved) in [
                 ("added", None),
-                ("continuing", Some(false)),
-                ("read", Some(true)),
+                ("continuing", Some((sent - 1, stored - 1))),
+                ("read", Some((sent, stored))),
             ] {
-                if let Some(finished) = finished {
-                    merged
-                        .state
-                        .library
-                        .conn()
-                        .execute(
-                            "INSERT OR REPLACE INTO progress
-                                    (user_id, work_id, edition, slot, completed_at)
-                             VALUES (?1, ?2, 'raw', 0,
-                                     CASE WHEN ?3 THEN datetime('now') END)",
-                            rusqlite::params![merged.user_id(reader), work_id, finished],
-                        )
-                        .expect("a position");
+                let what = format!("{reader:?} {query} {strip}");
+                if let Some((slot, _)) = saved {
+                    let router = merged.router(reader);
+                    if strip == "read" {
+                        let uri = format!("/api/works/{}", merged.slug);
+                        let sent = get_json(router, &uri).await;
+                        let doc = taiyaku_core::Sidecar::from_json(&sent.to_string())
+                            .expect("the reader's numbering");
+                        let at = doc.editions["raw"]
+                            .member_page(slot, doc.work.reading)
+                            .expect("the visible end");
+                        put_comic_end(router, &merged.slug, "raw", slot, &at).await;
+                    } else {
+                        put_position(router, &merged.slug, "raw", slot).await;
+                    }
                 }
+                assert_eq!(
+                    stored_on_raw(&merged, reader),
+                    saved.map(|(_, full)| full).into_iter().collect::<Vec<_>>(),
+                    "{what}: the slot stored"
+                );
                 let home =
                     get_json(merged.router(reader), &format!("/api/library/home{query}")).await;
-                let card = home[strip]
-                    .as_array()
-                    .and_then(|cards| {
-                        cards
-                            .iter()
-                            .find(|card| card["slug"] == merged.slug.as_str())
-                    })
-                    .unwrap_or_else(|| panic!("{reader:?} {query}: the work on {strip}: {home}"));
+                for listed in ["continuing", "read"] {
+                    assert_eq!(
+                        slugs_on(&home, listed).contains(&merged.slug),
+                        listed == strip,
+                        "{what}: the work on {listed}: {home}"
+                    );
+                }
                 assert_eq!(
-                    raw_of(card, &format!("{reader:?} {query} {strip}")),
+                    raw_of(card_on(&home, strip, &merged.slug), &what),
                     (members, pages),
-                    "{reader:?} {query}: home's {strip} card's raw"
+                    "{what}: the card's raw"
                 );
             }
         }
+    }
+
+    /// The slots `reader` holds on `raw`, as the store numbers them.
+    fn stored_on_raw(merged: &EditionMergedFromTwoLibraries, reader: Reader) -> Vec<u32> {
+        merged
+            .state
+            .library
+            .conn()
+            .prepare("SELECT slot FROM progress WHERE user_id = ?1 AND edition = 'raw'")
+            .and_then(|mut stmt| {
+                stmt.query_map([merged.user_id(reader)], |row| row.get(0))?
+                    .collect()
+            })
+            .expect("reads the positions")
     }
 
     /// The files and pages of `raw` on a work `card`.

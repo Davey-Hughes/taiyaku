@@ -35,6 +35,7 @@ export interface GroupViewProps {
   reading: Direction
   src: (slot: number) => string
   alt: (slot: number) => string
+  observeEnd?: boolean
   /**
    * Which edge a slot's artwork is pulled to, asked rather than computed here
    * so the page this draws and the geometry that measures it cannot disagree.
@@ -56,6 +57,7 @@ export function GroupView({
   reading,
   src,
   alt,
+  observeEnd,
   hug,
   buffered,
   decodeQueue,
@@ -75,6 +77,7 @@ export function GroupView({
       <PageView
         src={src(slot)}
         alt={alt(slot)}
+        endCell={observeEnd}
         hug={hug(group, slot)}
         buffered={buffered}
         decodeQueue={decodeQueue}
@@ -119,6 +122,7 @@ export function GroupView({
         <PageView
           src={src(first)}
           alt={alt(first)}
+          endCell={observeEnd}
           buffered={buffered}
           decodeQueue={decodeQueue}
           cohort={cohort}
@@ -182,6 +186,7 @@ export function GroupView({
         <PageView
           src={src(second)}
           alt={alt(second)}
+          endCell={observeEnd && !cells.alone}
           buffered={buffered}
           decodeQueue={decodeQueue}
           cohort={cohort}

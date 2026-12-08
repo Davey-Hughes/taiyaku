@@ -1,4 +1,5 @@
 use super::*;
+use crate::finished::tests::comic_position;
 use crate::scan::tests::{write_archive, write_pages};
 use crate::{Library, Progress, derive, scan, state};
 
@@ -10,7 +11,7 @@ use crate::{Library, Progress, derive, scan, state};
 /// own. **That library is numbered 70**, apart from the directories, so a
 /// narrowing that read a library id as a directory id finds nothing rather
 /// than the English directory that happens to share its number.
-fn two_root_library() -> (
+pub(crate) fn two_root_library() -> (
     Library,
     i64,
     i64,
@@ -716,25 +717,73 @@ fn continuing_is_ordered_by_when_each_work_was_last_read() {
     );
 }
 
-/// A finished position moves from `continuing` to `read`.
+/// An observation at the end counts even without `completed_at`.
 #[test]
-fn a_completed_position_is_read_rather_than_continuing() {
-    let (library, _, _, _en, _raw) = two_root_library();
+fn a_position_at_its_end_is_read_and_completed_at_decides_nothing() {
+    let (library, _, _dir) = two_volume_library();
     let conn = library.conn();
-    let work_id: i64 = conn
-        .query_row("SELECT id FROM work LIMIT 1", [], |row| row.get(0))
-        .expect("reads");
+    let (v1, v2) = (work_of_volume(&conn, 1.0), work_of_volume(&conn, 2.0));
     conn.execute(
         "INSERT INTO progress (user_id, work_id, edition, slot, updated, completed_at)
-         VALUES (1, ?1, 'raw', 0, '2026-08-19T00:00:00Z', '2026-08-19T00:00:00Z')",
-        [work_id],
+         VALUES (1, ?1, 'raw', 0, '2026-08-19 00:00:00', '2026-08-19 00:00:00'),
+                (1, ?2, 'raw', 1, '2026-08-19 00:00:00', NULL)",
+        [v1, v2],
     )
-    .expect("finished position");
+    .expect("volume 1 marked completed on its first slot, volume 2 on its end");
+
+    let legacy = home(&conn, &Access::Every, 1, None).expect("reads legacy positions");
+    assert_eq!(card_ids(&legacy.continuing), [v1, v2]);
+    assert!(
+        legacy.read.is_empty(),
+        "even a terminal slot needs evidence"
+    );
+    comic_position(&conn, v2, "raw", 1, "2026-08-19 00:00:00");
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&home.continuing),
+        [v1],
+        "volume 1 is on its first slot, whatever its completed_at says"
+    );
+    assert_eq!(
+        card_ids(&home.read),
+        [v2],
+        "volume 2 is on its end, with no completed_at"
+    );
+    assert!(
+        card_ids(&home.added).contains(&v2),
+        "a finished work is still newly added"
+    );
+}
+
+/// A spread is two slots, so a volume ending in one ends on the spread's
+/// second slot. Each volume's last page, page 2, is a spread: volume 1 is
+/// left on slot 2, the spread's first, and volume 2 on slot 3, its end.
+#[test]
+fn a_volume_left_on_its_last_pairs_first_slot_is_still_continuing() {
+    let dir = crate::tests::tempdir("browse-last-spread");
+    write_pages(&dir.path().join("Series").join("Series - v01"), 3);
+    write_pages(&dir.path().join("Series").join("Series - v02"), 3);
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("adds the root");
+    scan::scan_root(&conn, &root).expect("scans");
+    derive::derive(&conn).expect("derives");
+    let (v1, v2) = (work_of_volume(&conn, 1.0), work_of_volume(&conn, 2.0));
+    conn.execute(
+        "INSERT INTO page_flag (edition_id, kind, page) SELECT id, 'spread', 2 FROM edition",
+        [],
+    )
+    .expect("makes each volume's last page a spread");
+    comic_position(&conn, v1, "raw", 2, "2026-08-19 00:00:00");
+    comic_position(&conn, v2, "raw", 3, "2026-08-19 00:00:00");
 
     let home = home(&conn, &Access::Every, 1, None).expect("reads home");
-    assert!(home.continuing.is_empty());
-    assert_eq!(home.read.len(), 1);
-    assert_eq!(home.added.len(), 1, "the work is still newly added");
+    assert_eq!(
+        card_ids(&home.continuing),
+        [v1],
+        "slot 2 is the spread's first half, not the end"
+    );
+    assert_eq!(card_ids(&home.read), [v2], "slot 3 is the end");
 }
 
 /// `two_root_library`'s two roots (`en`, `raw`), but **two volumes** in each
@@ -778,7 +827,7 @@ fn continuing_sorts_on_the_newest_position_a_work_holds() {
         1,
         &Progress {
             edition: "en".into(),
-            slot: 1,
+            slot: 0,
         },
     )
     .expect("an old en position");
@@ -794,7 +843,7 @@ fn continuing_sorts_on_the_newest_position_a_work_holds() {
         1,
         &Progress {
             edition: "raw".into(),
-            slot: 1,
+            slot: 0,
         },
     )
     .expect("a position in between");
@@ -809,7 +858,7 @@ fn continuing_sorts_on_the_newest_position_a_work_holds() {
         1,
         &Progress {
             edition: "raw".into(),
-            slot: 1,
+            slot: 0,
         },
     )
     .expect("a fresh raw position, newer than both of the above");
@@ -823,49 +872,133 @@ fn continuing_sorts_on_the_newest_position_a_work_holds() {
     );
 }
 
-/// Finishing one edition while reading another does not put a work in both
-/// lists.
+/// The newest position decides whether a work is finished: the one its card
+/// opens, whatever another edition's says. `en` stands on its end and `raw`
+/// on its first slot, and only which is newer changes between the reads. In
+/// the third they share a second, which goes to `en` as `opens` breaks it.
 #[test]
-fn a_work_finished_in_one_edition_and_open_in_another_is_still_continuing() {
-    let (library, _en, _raw) = library_with_two_works();
-    let ids = work_ids(&library);
+fn the_newest_position_decides_whether_a_work_is_finished() {
+    let (library, _, _, _en, _raw) = two_root_library();
     let conn = library.conn();
-
-    state::put_progress(
-        &conn,
-        ids[0],
-        1,
-        &Progress {
-            edition: "raw".into(),
-            slot: 3,
-        },
-    )
-    .expect("a raw position");
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |row| row.get(0))
+        .expect("the one work");
     conn.execute(
-        "UPDATE progress SET completed_at = '2026-01-01 00:00:00'
-          WHERE work_id = ?1 AND edition = 'raw'",
-        [ids[0]],
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'en', 1, '2026-08-02 09:00:00'),
+                (1, ?1, 'raw', 0, '2026-08-02 08:00:00')",
+        [work],
     )
-    .expect("finishes the raw edition");
-    state::put_progress(
-        &conn,
-        ids[0],
-        1,
-        &Progress {
-            edition: "en".into(),
-            slot: 1,
-        },
-    )
-    .expect("an open en position");
+    .expect("en on its end, raw on its first slot");
+    comic_position(&conn, work, "en", 1, "2026-08-02 09:00:00");
+    let dated = |en: &str, raw: &str| {
+        conn.execute(
+            "UPDATE progress SET updated = CASE edition WHEN 'en' THEN ?1 ELSE ?2 END",
+            [en, raw],
+        )
+        .expect("dates the two positions");
+        home(&conn, &Access::Every, 1, None).expect("reads home")
+    };
 
-    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    let en_newer = dated("2026-08-02 09:00:00", "2026-08-02 08:00:00");
+    assert_eq!(card_ids(&en_newer.read), [work], "en, on its end, is newer");
     assert!(
-        home.continuing.iter().any(|w| w.id == ids[0]),
-        "an unfinished edition keeps the work continuing"
+        en_newer.continuing.is_empty(),
+        "and raw's open position does not keep it: {:?}",
+        card_ids(&en_newer.continuing)
+    );
+
+    let raw_newer = dated("2026-08-02 09:00:00", "2026-08-02 10:00:00");
+    assert_eq!(
+        card_ids(&raw_newer.continuing),
+        [work],
+        "raw, on its first slot, is newer"
     );
     assert!(
-        !home.read.iter().any(|w| w.id == ids[0]),
-        "and it must not also be sitting in Read"
+        raw_newer.read.is_empty(),
+        "and en's end does not finish it: {:?}",
+        card_ids(&raw_newer.read)
+    );
+
+    let one_second = dated("2026-08-02 10:00:00", "2026-08-02 10:00:00");
+    assert_eq!(
+        card_ids(&one_second.read),
+        [work],
+        "a tie goes to en, before raw"
+    );
+    assert!(one_second.continuing.is_empty(), "so nothing continues");
+    assert_eq!(
+        one_second.read[0].opens, "en",
+        "the card opens the edition that decided"
+    );
+}
+
+/// An edition that grows past a finished position is being read again: its
+/// end is read afresh from the edition as it is now. A second member of two
+/// pages joins volume 1 after its reader reached the first member's last page.
+#[test]
+fn an_edition_grown_past_a_finished_position_is_continuing_again() {
+    let (library, _, _dir) = two_volume_library();
+    let conn = library.conn();
+    let (v1, v2) = (work_of_volume(&conn, 1.0), work_of_volume(&conn, 2.0));
+    comic_position(&conn, v1, "raw", 1, "2026-08-02 09:00:00");
+
+    let before = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(card_ids(&before.read), [v1], "finished at two pages");
+    assert_eq!(
+        card_ids(&before.continuing),
+        [v2],
+        "so not continuing, and volume 2 is next"
+    );
+
+    conn.execute(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         SELECT edition_id, ordinal + 1, path || '-more', 'more-' || sha256, 2, root_id
+           FROM member
+          WHERE edition_id = (SELECT id FROM edition WHERE work_id = ?1)",
+        [v1],
+    )
+    .expect("a second member joins the edition");
+
+    let after = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&after.continuing),
+        [v1],
+        "slot 1 is now the first member's last page, not the end"
+    );
+    assert!(after.read.is_empty(), "so no longer read");
+}
+
+/// A newest position on an edition the grant hides is not at an end, even when
+/// an older one, on an edition it shows, is: the grant was narrowed after the
+/// reading, and the work stays in Continue even though both positions carry
+/// terminal evidence.
+#[test]
+fn a_newest_position_the_grant_hides_keeps_the_work_continuing() {
+    let (library, _en_id, raw_id, _en, _raw) = two_root_library();
+    let conn = library.conn();
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |row| row.get(0))
+        .expect("the one work");
+    comic_position(&conn, work, "raw", 1, "2026-08-02 08:00:00");
+    comic_position(&conn, work, "en", 1, "2026-08-02 09:00:00");
+    let before = home(&conn, &Access::Every, 1, None).expect("reads home before narrowing");
+    assert_eq!(
+        card_ids(&before.read),
+        [work],
+        "en's evidence is valid with both grants"
+    );
+
+    let home = home(&conn, &Access::roots(vec![raw_id]), 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&home.continuing),
+        [work],
+        "the newest position is on an edition the grant hides"
+    );
+    assert!(
+        home.read.is_empty(),
+        "raw's end is not the newest position: {:?}",
+        card_ids(&home.read)
     );
 }
 
@@ -1668,7 +1801,7 @@ fn the_narrowing_reads_the_dirs_the_library_and_the_grant_share() {
 }
 
 /// Each of home's three lists narrows. Positions: continuing on Manga's work
-/// and comics' `Other`; finished on comics' `Series`.
+/// and comics' `Other`; on its end on comics' `Series`, two pages long.
 #[test]
 fn every_home_list_narrows_to_the_library() {
     let s = two_library_store();
@@ -1699,18 +1832,15 @@ fn every_home_list_narrows_to_the_library() {
     };
     {
         let conn = s.library.conn();
-        for (work, edition, done) in [
-            (manga_work, "en", None),
-            (other_work, "raw", None),
-            (comics_series_work, "raw", Some("2026-10-17T00:00:00Z")),
-        ] {
+        for (work, edition, slot) in [(manga_work, "en", 0), (other_work, "raw", 0)] {
             conn.execute(
-                "INSERT INTO progress (user_id, work_id, edition, slot, updated, completed_at)
-                 VALUES (1, ?1, ?2, 0, '2026-10-17T00:00:00Z', ?3)",
-                rusqlite::params![work, edition, done],
+                "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+                 VALUES (1, ?1, ?2, ?3, '2026-10-17T00:00:00Z')",
+                rusqlite::params![work, edition, slot],
             )
             .expect("a position");
         }
+        comic_position(&conn, comics_series_work, "raw", 1, "2026-10-17T00:00:00Z");
     }
     let conn = s.library.conn();
     let ids = |works: &[WorkCard]| works.iter().map(|w| w.id).collect::<Vec<_>>();
@@ -2672,10 +2802,10 @@ fn an_edition_walked_as_a_reflowable_epub_is_a_book() {
          INSERT INTO work (id, content_key, slug, title, reading, hub)
          VALUES (1, 'k', 'w', 'W', 'ltr', 'en');
          INSERT INTO edition (id, work_id, key, label)
-         VALUES (1, 1, 'en', 'en'), (2, 1, 'ko', 'ko'), (3, 1, 'fr', 'fr');
+         VALUES (1, 1, 'ko', 'ko'), (2, 1, 'en', 'en'), (3, 1, 'fr', 'fr');
          INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
-         VALUES (1, 1, 0, '/library/en.epub', 'a', 3248, 1),
-                (2, 2, 0, '/library/ko.cbz', 'b', 120, 1),
+         VALUES (1, 1, 0, '/library/ko.cbz', 'b', 120, 1),
+                (2, 2, 0, '/library/en.epub', 'a', 3248, 1),
                 (3, 3, 0, '/library/fr.epub', 'c', 900, 1);
          INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
          VALUES (1, 'en.epub', 'file', 'epub-reflow', 100, 0),
@@ -2685,7 +2815,7 @@ fn an_edition_walked_as_a_reflowable_epub_is_a_book() {
 
     let books = books_among(&conn, &[1, 2, 3]).expect("lists");
 
-    assert_eq!(books, HashSet::from([1]));
+    assert_eq!(books, HashSet::from([2]));
 }
 
 /// One edition's missing count, as [`missing_by_edition`] answers it.
@@ -2707,6 +2837,15 @@ fn missing_for(conn: &Connection, access: &Access, edition_id: i64) -> usize {
 /// nothing else. Each root names its own edition key, so every work carries
 /// two editions and the per-edition half of the N+1 is reachable.
 fn library_with_volumes(volumes: usize) -> (Library, crate::tests::TempDir, crate::tests::TempDir) {
+    let library = Library::open_in_memory().expect("in-memory");
+    let (en, raw) = scan_two_editions(&library, volumes);
+    (library, en, raw)
+}
+
+fn scan_two_editions(
+    library: &Library,
+    volumes: usize,
+) -> (crate::tests::TempDir, crate::tests::TempDir) {
     let en = crate::tests::tempdir("browse-count-en");
     let raw = crate::tests::tempdir("browse-count-raw");
     for v in 1..=volumes {
@@ -2715,7 +2854,6 @@ fn library_with_volumes(volumes: usize) -> (Library, crate::tests::TempDir, crat
         write_pages(&raw.path().join("Series").join(&name), 2);
     }
 
-    let library = Library::open_in_memory().expect("in-memory");
     {
         let conn = library.conn();
         // Directories of one library, as `two_root_library`'s are and for its
@@ -2744,7 +2882,7 @@ fn library_with_volumes(volumes: usize) -> (Library, crate::tests::TempDir, crat
         }
         derive::derive(&conn).expect("derives");
     }
-    (library, en, raw)
+    (en, raw)
 }
 
 /// How many SQL statements one `one_series` listing issues.
@@ -3888,15 +4026,11 @@ fn card_ids(works: &[WorkCard]) -> Vec<i64> {
     works.iter().map(|w| w.id).collect()
 }
 
-/// A position on `work_id`'s `raw` edition for reader 1, finished or not.
-fn position_on(conn: &Connection, work_id: i64, completed: bool) {
-    conn.execute(
-        "INSERT INTO progress (user_id, work_id, edition, slot, updated, completed_at)
-         VALUES (1, ?1, 'raw', 0, '2026-08-19T00:00:00Z',
-                 CASE WHEN ?2 THEN '2026-08-19T00:00:00Z' END)",
-        rusqlite::params![work_id, completed],
-    )
-    .expect("a position");
+/// A position on `work_id`'s `raw` edition for reader 1: on its end when
+/// `finished`, on its first slot otherwise. Every caller's volumes are two
+/// pages with no spread, so the end is slot 1.
+fn position_on(conn: &Connection, work_id: i64, finished: bool) {
+    position_at(conn, work_id, finished, "2026-08-19T00:00:00Z");
 }
 
 /// One directory holding `Series` in two volumes and `Other` in one.
@@ -4212,5 +4346,531 @@ fn visible_editions_names_no_missing_work() {
         named,
         [[slug(v1)], [slug(v1)]],
         "volume 1 only, for every access and for a grant"
+    );
+}
+
+/// Every work's arrival unless a test moves it: before every read here, so a
+/// next volume's `since` is its series' last read.
+const ARRIVED: &str = "2026-08-01 00:00:00";
+
+/// Libraries of one directory each, numbered 70, 80, … apart from their
+/// directories, holding the `(series, volume)`s their slices name, two pages
+/// each, so a volume's end is slot 1. Every edition is `raw`, and every work
+/// arrived at [`ARRIVED`].
+struct Shelves {
+    library: Library,
+    /// Each slice's library id, in order.
+    libraries: Vec<i64>,
+    dirs: Vec<crate::tests::TempDir>,
+}
+
+fn shelves(libraries: &[&[(&str, u32)]]) -> Shelves {
+    let dirs: Vec<_> = libraries
+        .iter()
+        .enumerate()
+        .map(|(i, volumes)| {
+            let dir = crate::tests::tempdir(&format!("browse-shelf-{i}"));
+            for (series, volume) in *volumes {
+                write_pages(
+                    &dir.path()
+                        .join(series)
+                        .join(format!("{series} - v{volume:02}")),
+                    2,
+                );
+            }
+            dir
+        })
+        .collect();
+
+    let library = Library::open_in_memory().expect("in-memory");
+    let ids = {
+        let conn = library.conn();
+        let ids = (70..)
+            .step_by(10)
+            .zip(&dirs)
+            .map(|(id, dir): (i64, _)| {
+                let name = format!("Library {id}");
+                conn.execute(
+                    "INSERT INTO library (id, name) VALUES (?1, ?2)",
+                    rusqlite::params![id, name],
+                )
+                .expect("a library, numbered apart from its directory");
+                let root = scan::add_root_in(&conn, dir.path(), scan::InLibrary::Named(&name))
+                    .expect("adds a directory");
+                scan::scan_root(&conn, &root).expect("scans");
+                id
+            })
+            .collect();
+        derive::derive(&conn).expect("derives");
+        conn.execute("UPDATE work SET imported = ?1", [ARRIVED])
+            .expect("dates every arrival");
+        ids
+    };
+    Shelves {
+        library,
+        libraries: ids,
+        dirs,
+    }
+}
+
+/// Volume `volume`'s work in the series titled `series`.
+fn work_in(conn: &Connection, series: &str, volume: u32) -> i64 {
+    conn.query_row(
+        "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id
+          WHERE s.sort_title = ?1 AND w.volume = ?2",
+        rusqlite::params![series, f64::from(volume)],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|e| panic!("{series} volume {volume}: {e}"))
+}
+
+/// Reader 1's position on `work`'s `raw` edition, saved at `at`: on its
+/// end when `to_end`, on its first slot otherwise.
+fn position_at(conn: &Connection, work: i64, to_end: bool, at: &str) {
+    if to_end {
+        comic_position(conn, work, "raw", 1, at);
+        return;
+    }
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, ?1, 'raw', 0, ?2)",
+        rusqlite::params![work, at],
+    )
+    .expect("a position");
+}
+
+/// Sets when `work` arrived.
+fn arrived(conn: &Connection, work: i64, at: &str) {
+    conn.execute(
+        "UPDATE work SET imported = ?1 WHERE id = ?2",
+        rusqlite::params![at, work],
+    )
+    .expect("dates the arrival");
+}
+
+/// Volume 1 finished brings volume 2 into Continue, as the card any listing
+/// of volume 2 holds, and volume 3 waits behind it.
+#[test]
+fn a_finished_volume_brings_the_next_into_continue() {
+    let s = shelves(&[&[("Series", 1), ("Series", 2), ("Series", 3)]]);
+    let conn = s.library.conn();
+    let (v1, v2) = (work_in(&conn, "Series", 1), work_in(&conn, "Series", 2));
+    position_at(&conn, v1, true, "2026-08-02 09:00:00");
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(card_ids(&home.continuing), [v2], "volume 2, and not 3");
+    assert_eq!(card_ids(&home.read), [v1], "volume 1 is read");
+
+    let listed = works_of(
+        &conn,
+        &Access::Every,
+        &Access::Every,
+        1,
+        "w.id = ?",
+        &[&v2],
+        "w.id",
+    )
+    .expect("lists volume 2");
+    let (card, want) = (&home.continuing[0], &listed[0]);
+    assert_eq!(card.id, want.id, "id");
+    assert_eq!(card.slug, want.slug, "slug");
+    assert_eq!(card.title, want.title, "title");
+    assert_eq!(card.volume, want.volume, "volume");
+    assert_eq!(card.volume_end, want.volume_end, "volume_end");
+    assert_eq!(card.editions, want.editions, "editions");
+    assert_eq!(card.aligned, want.aligned, "aligned");
+    assert_eq!(card.pages, want.pages, "pages");
+    assert_eq!(card.opens, want.opens, "opens");
+    assert_eq!(card.unread, want.unread, "unread");
+}
+
+/// 5 finished and read last, 6 never opened, 7 half-read: the furthest read
+/// is 7, unfinished, so Continue holds 7 and not 6.
+#[test]
+fn an_unfinished_furthest_read_shows_only_itself() {
+    let s = shelves(&[&[("Series", 5), ("Series", 6), ("Series", 7)]]);
+    let conn = s.library.conn();
+    let (v5, v7) = (work_in(&conn, "Series", 5), work_in(&conn, "Series", 7));
+    position_at(&conn, v7, false, "2026-08-02 09:00:00");
+    position_at(&conn, v5, true, "2026-08-02 10:00:00");
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&home.continuing),
+        [v7],
+        "7 alone: 6 is no next while 7 is unfinished"
+    );
+    assert_eq!(card_ids(&home.read), [v5], "5 is read");
+}
+
+/// One series over two libraries, 1–3 and 5 in the first and 4 in the
+/// second, 3 finished, the account granted both. The furthest read and the
+/// next are the account's, so 4 is next; a page decides only whether it shows.
+#[test]
+fn a_next_volume_shows_only_on_a_page_that_holds_it() {
+    let s = shelves(&[
+        &[("Series", 1), ("Series", 2), ("Series", 3), ("Series", 5)],
+        &[("Series", 4)],
+    ]);
+    let conn = s.library.conn();
+    let series: i64 = conn
+        .query_row("SELECT COUNT(DISTINCT series_id) FROM work", [], |row| {
+            row.get(0)
+        })
+        .expect("counts the series");
+    assert_eq!(series, 1, "the fixture: one series over both libraries");
+    let (v3, v4) = (work_in(&conn, "Series", 3), work_in(&conn, "Series", 4));
+    position_at(&conn, v3, true, "2026-08-02 09:00:00");
+
+    let continuing = |library: Option<i64>| {
+        card_ids(
+            &home(&conn, &Access::Every, 1, library)
+                .expect("reads home")
+                .continuing,
+        )
+    };
+    assert_eq!(
+        continuing(Some(s.libraries[1])),
+        [v4],
+        "the library holding 4"
+    );
+    assert_eq!(
+        continuing(Some(s.libraries[0])),
+        Vec::<i64>::new(),
+        "the library holding 1–3 and 5, and not 4"
+    );
+    assert_eq!(continuing(None), [v4], "every library");
+}
+
+/// The last volume leaves Continue when finished, and a volume that arrives
+/// later comes back by its arrival: after Other's read, which was itself after
+/// the finish, so the series' last read alone would sort it behind Other.
+#[test]
+fn the_last_volume_leaves_and_a_new_one_comes_back_by_its_arrival() {
+    let s = shelves(&[&[("Series", 1), ("Series", 2), ("Series", 3), ("Other", 1)]]);
+    let conn = s.library.conn();
+    let (v3, other) = (work_in(&conn, "Series", 3), work_in(&conn, "Other", 1));
+    position_at(&conn, v3, true, "2026-08-02 08:00:00");
+    position_at(&conn, other, false, "2026-08-02 09:00:00");
+
+    let before = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&before.continuing),
+        [other],
+        "nothing from the series"
+    );
+    assert_eq!(card_ids(&before.read), [v3], "3 is read");
+
+    write_pages(&s.dirs[0].path().join("Series").join("Series - v04"), 2);
+    for root in scan::roots(&conn).expect("re-reads the roots") {
+        scan::scan_root(&conn, &root).expect("scans volume 4");
+    }
+    derive::derive(&conn).expect("derives volume 4");
+    let v4 = work_in(&conn, "Series", 4);
+    arrived(&conn, v4, "2026-08-02 10:00:00");
+
+    let after = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&after.continuing),
+        [v4, other],
+        "4 arrived at 10:00, after Other's read at 09:00"
+    );
+}
+
+/// Next volumes merge with the continuing works by time, and the cap comes
+/// after. Ongoing's twenty volumes are read an hour apart, 01:00 to 20:00.
+/// Alpha 2 arrived at 07:30, after its series' last read at 05:30; Beta 2 at
+/// 12:30, before its series' last read at 14:30. Continuing works fall between
+/// each pair of times, so either time alone moves the card.
+#[test]
+fn continue_merges_next_volumes_by_time_before_its_cap() {
+    let mut volumes: Vec<(&str, u32)> = (1..=20).map(|v| ("Ongoing", v)).collect();
+    volumes.extend([("Alpha", 1), ("Alpha", 2), ("Beta", 1), ("Beta", 2)]);
+    let s = shelves(&[volumes.as_slice()]);
+    let conn = s.library.conn();
+    let ongoing: Vec<i64> = (1..=20).map(|v| work_in(&conn, "Ongoing", v)).collect();
+    for (hour, work) in (1..).zip(&ongoing) {
+        position_at(&conn, *work, false, &format!("2026-08-02 {hour:02}:00:00"));
+    }
+    let (alpha, beta) = (work_in(&conn, "Alpha", 2), work_in(&conn, "Beta", 2));
+    position_at(
+        &conn,
+        work_in(&conn, "Alpha", 1),
+        true,
+        "2026-08-02 05:30:00",
+    );
+    arrived(&conn, alpha, "2026-08-02 07:30:00");
+    position_at(
+        &conn,
+        work_in(&conn, "Beta", 1),
+        true,
+        "2026-08-02 14:30:00",
+    );
+    arrived(&conn, beta, "2026-08-02 12:30:00");
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    // Ongoing 20 to 15, Beta 2, Ongoing 14 to 8, Alpha 2, Ongoing 7 to 3.
+    let mut want: Vec<i64> = ongoing[14..].iter().rev().copied().collect();
+    want.push(beta);
+    want.extend(ongoing[7..14].iter().rev());
+    want.push(alpha);
+    want.extend(ongoing[2..7].iter().rev());
+    assert_eq!(
+        card_ids(&home.continuing),
+        want,
+        "Beta 2 by 14:30, Alpha 2 by 07:30, and Ongoing 1 and 2 past the cap"
+    );
+}
+
+/// A next volume opens its hub and is unread, whichever edition its series
+/// was read in: volume 1 was finished in `en`, and `raw` is the hub.
+#[test]
+fn a_next_volume_opens_its_hub_and_is_unread() {
+    let (library, _en, _raw) = library_with_two_works();
+    let ids = work_ids(&library);
+    let conn = library.conn();
+    conn.execute("UPDATE work SET hub = 'raw'", [])
+        .expect("makes raw the hub");
+    comic_position(&conn, ids[0], "en", 1, "2026-08-02 09:00:00");
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(card_ids(&home.continuing), [ids[1]], "volume 2 is next");
+    let next = &home.continuing[0];
+    assert_eq!(
+        next.opens, "raw",
+        "the hub, not the edition volume 1 was read in"
+    );
+    assert!(next.unread, "nothing of volume 2 is read");
+}
+
+#[test]
+fn home_uses_one_snapshot_when_progress_on_a_successor_arrives() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static WRITER: std::cell::RefCell<Option<(Library, i64)>> =
+            const { std::cell::RefCell::new(None) };
+        static WRITTEN: std::cell::RefCell<Option<Result<(), String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn save_at_first_row(event: TraceEvent<'_>) {
+        if let TraceEvent::Row(_) = event
+            && let Some((writer, v2)) = WRITER.with(|writer| writer.borrow_mut().take())
+        {
+            let saved = state::put_progress(
+                &writer.conn(),
+                v2,
+                1,
+                &Progress {
+                    edition: "en".into(),
+                    slot: 0,
+                },
+            );
+            WRITTEN.with(|written| *written.borrow_mut() = Some(saved));
+        }
+    }
+
+    let dir = crate::tests::tempdir("browse-home-one-snapshot");
+    let db = dir.path().join("library.db");
+    let reader = Library::open(&db).expect("opens the reader's store");
+    let (_en, _raw) = scan_two_editions(&reader, 2);
+    let mut conn = reader.conn();
+    let (v1, v2) = (work_in(&conn, "Series", 1), work_in(&conn, "Series", 2));
+    position_at(&conn, v1, true, "2026-08-02 09:00:00");
+    conn.execute("UPDATE work SET hub = 'raw' WHERE id = ?1", [v2])
+        .expect("makes the hub differ from the saved edition");
+
+    let writer = Library::open(&db).expect("opens a separate writer on the same file");
+    WRITER.with(|pending| *pending.borrow_mut() = Some((writer, v2)));
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_ROW, Some(save_at_first_row))
+        .expect("installs the trace");
+    // Without a library filter the first row comes from the positions query.
+    let in_flight = home(&conn, &Access::Every, 1, None);
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears the trace");
+
+    WRITTEN.with(|written| {
+        written
+            .borrow_mut()
+            .take()
+            .expect("the first position row triggered the save")
+            .expect("the separate writer committed volume 2's position");
+    });
+    let in_flight = in_flight.expect("reads home during the save");
+    assert_eq!(card_ids(&in_flight.read), [v1], "volume 1 is finished");
+    assert_eq!(
+        card_ids(&in_flight.continuing),
+        [v2],
+        "volume 2 appears only once"
+    );
+    assert!(
+        in_flight.continuing[0].unread,
+        "volume 2 is an unread suggestion"
+    );
+    assert_eq!(
+        in_flight.continuing[0].opens, "raw",
+        "the suggestion opens the hub"
+    );
+
+    let after = home(&conn, &Access::Every, 1, None).expect("reads home after the save");
+    assert_eq!(card_ids(&after.read), [v1], "volume 1 stays finished");
+    assert_eq!(
+        card_ids(&after.continuing),
+        [v2],
+        "volume 2 is still listed once"
+    );
+    assert!(!after.continuing[0].unread, "volume 2 now has a position");
+    assert_eq!(after.continuing[0].opens, "en", "opens the saved edition");
+}
+
+/// Times sort as times, though a document writes `…T…Z` and SQLite `… …`,
+/// and a same-day `…T…Z` sorts after every `… …` as a string. Each case
+/// puts the `…T…Z` time on the earlier side, so comparing strings flips it:
+/// Other's read, then Series' last read, then Series 2's arrival. `read` is
+/// held to the same, with Done 1 finished either side of Series 1.
+#[test]
+fn times_from_a_document_and_from_sqlite_sort_as_times() {
+    let s = shelves(&[&[("Series", 1), ("Series", 2), ("Other", 1), ("Done", 1)]]);
+    let conn = s.library.conn();
+    let (v1, v2) = (work_in(&conn, "Series", 1), work_in(&conn, "Series", 2));
+    let (other, done) = (work_in(&conn, "Other", 1), work_in(&conn, "Done", 1));
+    let dated = |other_read: &str, v1_read: &str, v2_arrived: &str, done_read: &str| {
+        conn.execute("DELETE FROM progress", [])
+            .expect("clears the positions");
+        position_at(&conn, other, false, other_read);
+        position_at(&conn, v1, true, v1_read);
+        position_at(&conn, done, true, done_read);
+        arrived(&conn, v2, v2_arrived);
+        home(&conn, &Access::Every, 1, None).expect("reads home")
+    };
+
+    let other_document = dated(
+        "2026-08-02T08:30:00Z",
+        "2026-08-02 08:00:00",
+        "2026-08-02 09:00:00",
+        "2026-08-02T07:30:00Z",
+    );
+    assert_eq!(
+        card_ids(&other_document.continuing),
+        [v2, other],
+        "Series 2 arrived at 09:00, after Other's read at 08:30"
+    );
+    assert_eq!(
+        card_ids(&other_document.read),
+        [v1, done],
+        "Series 1 read at 08:00, after Done 1 at 07:30"
+    );
+
+    let series_document = dated(
+        "2026-08-02 08:30:00",
+        "2026-08-02T08:00:00Z",
+        "2026-08-02 07:00:00",
+        "2026-08-02 08:15:00",
+    );
+    assert_eq!(
+        card_ids(&series_document.continuing),
+        [other, v2],
+        "Other read at 08:30, after Series' last read at 08:00"
+    );
+    assert_eq!(
+        card_ids(&series_document.read),
+        [done, v1],
+        "Done 1 read at 08:15, after Series 1 at 08:00"
+    );
+
+    let arrival_document = dated(
+        "2026-08-02 08:00:00",
+        "2026-08-02 06:00:00",
+        "2026-08-02T07:00:00Z",
+        "2026-08-02T05:00:00Z",
+    );
+    assert_eq!(
+        card_ids(&arrival_document.continuing),
+        [other, v2],
+        "Other read at 08:00, after Series 2 arrived at 07:00"
+    );
+    assert_eq!(
+        card_ids(&arrival_document.read),
+        [v1, done],
+        "Series 1 read at 06:00, after Done 1 at 05:00"
+    );
+}
+
+/// `names`, each in volumes 1 and 2, with volume 1 of every other one
+/// finished, which brings its volume 2, and of the rest half-read.
+fn read_shelves(names: &[&str]) -> Shelves {
+    let volumes: Vec<(&str, u32)> = names
+        .iter()
+        .flat_map(|name| [(*name, 1), (*name, 2)])
+        .collect();
+    let s = shelves(&[volumes.as_slice()]);
+    {
+        let conn = s.library.conn();
+        for (i, name) in names.iter().enumerate() {
+            position_at(
+                &conn,
+                work_in(&conn, name, 1),
+                i % 2 == 0,
+                "2026-08-02 09:00:00",
+            );
+        }
+    }
+    s
+}
+
+/// How many statements one `home` issues, and how many cards its
+/// `continuing` and `read` list.
+fn statements_reading_home(library: &Library) -> (usize, (usize, usize)) {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static HOME_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn count(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(..) = event {
+            HOME_STATEMENTS.with(|statements| statements.set(statements.get() + 1));
+        }
+    }
+
+    let mut conn = library.conn();
+    HOME_STATEMENTS.with(|statements| statements.set(0));
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count))
+        .expect("traces all SQLite statements");
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears the trace");
+    (
+        HOME_STATEMENTS.with(std::cell::Cell::get),
+        (home.continuing.len(), home.read.len()),
+    )
+}
+
+/// **O85.** `home` costs the same number of statements however many
+/// positions, finished works and next volumes its reader has.
+#[test]
+fn home_costs_the_same_number_of_statements_however_many_works_it_lists() {
+    let small = read_shelves(&["Alpha", "Beta"]);
+    let large = read_shelves(&["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"]);
+
+    let (small_cost, small_lists) = statements_reading_home(&small.library);
+    let (large_cost, large_lists) = statements_reading_home(&large.library);
+
+    assert_eq!(
+        small_lists,
+        (2, 1),
+        "the small fixture: Alpha 2 and Beta 1 continuing, Alpha 1 read"
+    );
+    assert_eq!(
+        large_lists,
+        (6, 3),
+        "the large fixture: three next volumes and three half-read continuing, three read"
+    );
+    assert!(small_cost > 0, "the trace counted Home's statements");
+    assert_eq!(
+        small_cost, large_cost,
+        "home cost {small_cost} statements over {small_lists:?} cards and \
+         {large_cost} over {large_lists:?}: its cost must not grow with the \
+         positions, finished works or next volumes it reads",
     );
 }

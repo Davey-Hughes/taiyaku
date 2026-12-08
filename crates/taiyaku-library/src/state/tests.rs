@@ -546,6 +546,63 @@ fn put_progress_leaves_completed_at_and_read_count_alone() {
     assert_eq!(read_count, 2, "and so must the number of times it was read");
 }
 
+#[test]
+fn an_ordinary_save_clears_end_evidence_even_on_the_same_slot() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let place = Progress {
+        edition: "raw-mono".into(),
+        slot: 299,
+    };
+    let end = r#"{"kind":"comic","at":{"sha256":"deadbeef","nth":0,"page":299}}"#;
+    let observation = serde_json::from_str::<EndObservation>(end).expect("a comic observation");
+    put_progress_at_with_end(
+        &conn,
+        work,
+        1,
+        &place,
+        Some("2026-01-02 00:00:00"),
+        Numbering::Store,
+        Some(&observation),
+    )
+    .expect("marked save");
+    conn.execute(
+        "UPDATE progress SET completed_at = '2026-01-01', read_count = 3",
+        [],
+    )
+    .expect("recording reading history");
+    let marked = progress_anchored_in(&conn, work, 1, Numbering::Store).expect("marked position");
+    let wire = serde_json::to_value(&marked[0]).expect("serialising a position");
+    assert_eq!(
+        wire["end"],
+        serde_json::from_str::<serde_json::Value>(end).unwrap()
+    );
+    assert_eq!(wire["at"], wire["end"]["at"]);
+    assert_eq!(wire["updated"], "2026-01-02 00:00:00");
+    assert_eq!(serde_json::from_value::<Position>(wire).unwrap(), marked[0]);
+
+    put_progress(&conn, work, 1, &place).expect("partial save in the same slot");
+
+    let intact: bool = conn
+        .query_row(
+            "SELECT slot = 299 AND end_observation IS NULL
+                    AND at_sha256 = 'deadbeef' AND at_nth = 0 AND at_page = 299
+                    AND completed_at = '2026-01-01' AND read_count = 3 FROM progress",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reading the updated row");
+    assert!(intact);
+    let partial = progress(&conn, work, 1).expect("partial position");
+    assert!(
+        serde_json::to_value(&partial[0])
+            .unwrap()
+            .get("end")
+            .is_none()
+    );
+}
+
 /// `slot` on `raw-mono`, put in the order its save arrived in.
 fn put_in_order(
     conn: &Connection,
@@ -575,6 +632,99 @@ fn held_slot(conn: &Connection, (user_id, work_id): (i64, i64)) -> Option<u32> {
     held.iter()
         .find(|position| position.edition == "raw-mono")
         .map(|position| position.slot)
+}
+
+#[test]
+fn superseded_and_rolled_back_saves_leave_the_position_and_end_evidence_intact() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let key = (1, work);
+    let order = library.progress_order();
+    let (superseded, winner, retry, failing) = (
+        Arrival::next(),
+        Arrival::next(),
+        Arrival::next(),
+        Arrival::next(),
+    );
+    let evidence = r#"{"kind":"comic","at":{"sha256":"deadbeef","nth":0,"page":299}}"#;
+    let place = |slot| Progress {
+        edition: "raw-mono".into(),
+        slot,
+    };
+    assert_eq!(
+        put_progress_in_order_with_end(
+            &conn,
+            order,
+            winner,
+            work,
+            1,
+            &place(299),
+            Numbering::Store,
+            |tx, at| {
+                assert!(!tx.is_autocommit());
+                let at = at.expect("the saved anchor").clone();
+                assert_eq!((&*at.sha256, at.page), ("deadbeef", 299));
+                Ok(Some(EndObservation::Comic { at }))
+            },
+        ),
+        Ok(Landed::Written)
+    );
+    conn.execute_batch(
+        "CREATE TABLE refused_at_commit (
+           work_id INTEGER REFERENCES work(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse_slot_99 AFTER UPDATE ON progress WHEN NEW.slot = 99
+         BEGIN INSERT INTO refused_at_commit VALUES (-1); END;",
+    )
+    .expect("a commit that fails for slot 99");
+
+    let held = || {
+        conn.query_row("SELECT slot, end_observation FROM progress", [], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .expect("reading the held position")
+    };
+    assert_eq!(
+        put_progress_in_order_with_end(
+            &conn,
+            order,
+            superseded,
+            work,
+            1,
+            &place(3),
+            Numbering::Store,
+            |_, _| panic!("a superseded observation must not be evaluated"),
+        ),
+        Ok(Landed::Superseded)
+    );
+    assert_eq!(held(), (299, Some(evidence.to_owned())));
+
+    let failure = put_progress_in_order_with_end(
+        &conn,
+        order,
+        failing,
+        work,
+        1,
+        &place(99),
+        Numbering::Store,
+        |_, at| {
+            Ok(Some(EndObservation::Comic {
+                at: at.expect("new anchor").clone(),
+            }))
+        },
+    )
+    .expect_err("commit fails");
+    assert!(
+        failure.starts_with("committing progress for work "),
+        "{failure}"
+    );
+    assert_eq!(held(), (299, Some(evidence.to_owned())));
+
+    assert_eq!(
+        put_in_order(&conn, order, retry, key, 7),
+        Ok(Landed::Written)
+    );
+    assert_eq!(held(), (7, None));
 }
 
 /// Three of one reader's saves on one work end at the last arrival's slot,

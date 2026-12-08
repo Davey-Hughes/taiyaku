@@ -65,8 +65,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
-use taiyaku_core::{Alignment, Direction, Edition, MemberPage, Sidecar, Slot, SlotSpan, Source};
+use taiyaku_core::{
+    Alignment, Direction, Edition, MemberPage, Sidecar, Slot, SlotOf, SlotSpan, Source,
+};
 
+use crate::EndObservation;
 use crate::state::{AtColumns, at_from_columns, resolve_note, resolve_position};
 
 /// What one absorption moved.
@@ -1996,6 +1999,10 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         moved.collisions += collisions;
         moved.aliases += move_aliases(&tx, from_work, into_work, from_key, into_key)?;
     }
+    // Equal slot sequences can still divide their pages among members differently.
+    for key in map.values().collect::<BTreeSet<_>>() {
+        keep_position_end_identity(&tx, into_work, key)?;
+    }
 
     // `saturating_sub` rather than a bare `-`, and it can only ever be a
     // no-op: nothing in the loop above inserts a row that neither side
@@ -2133,6 +2140,7 @@ pub(crate) fn move_edition(
         .and_then(|count| usize::try_from(count).map_err(|e| format!("counting: {e}")))?;
     let held = positions_on(&tx, into_work)?;
     moved.positions = move_positions(&tx, from_work, into_work, key, key)?;
+    keep_position_end_identity(&tx, into_work, key)?;
     moved.notes = move_notes(&tx, from_work, into_work, key, key)?;
     (moved.truth_pages, moved.collisions) = move_truth(&tx, from_work, into_work, key, key)?;
     moved.aliases = move_aliases(&tx, from_work, into_work, key, key)?;
@@ -2243,9 +2251,9 @@ fn move_positions(
     conn.execute(
         "INSERT INTO progress
            (user_id, work_id, edition, slot, updated, completed_at, read_count,
-            at_sha256, at_nth, at_page, at_half)
+            at_sha256, at_nth, at_page, at_half, end_observation)
          SELECT user_id, ?2, ?4, slot, updated, completed_at, read_count,
-                at_sha256, at_nth, at_page, at_half
+                at_sha256, at_nth, at_page, at_half, end_observation
            FROM progress WHERE work_id = ?1 AND edition = ?3
          ON CONFLICT(user_id, work_id, edition) DO UPDATE SET
            slot = excluded.slot,
@@ -2255,11 +2263,64 @@ fn move_positions(
            at_sha256 = excluded.at_sha256,
            at_nth = excluded.at_nth,
            at_page = excluded.at_page,
-           at_half = excluded.at_half
+           at_half = excluded.at_half,
+           end_observation = excluded.end_observation
          WHERE excluded.updated > progress.updated",
         rusqlite::params![from_work, into_work, from_key, into_key],
     )
     .map_err(|e| format!("moving positions off work {from_work}: {e}"))
+}
+
+// A fold can keep a resume position using a whole-page or spare-copy fallback.
+// The original observation can only be kept on the content it actually named.
+fn keep_position_end_identity(conn: &Connection, work: i64, key: &str) -> Result<(), String> {
+    let failed = |e| format!("keeping observed ends on `{key}` of work {work}: {e}");
+    let marked = conn
+        .prepare(
+            "SELECT user_id, at_sha256, at_nth, at_page, at_half, end_observation
+               FROM progress WHERE work_id = ?1 AND edition = ?2 AND end_observation IS NOT NULL",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(rusqlite::params![work, key], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        at_columns(row, 1)?,
+                        EndObservation::from_column(row, 5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(failed)?;
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let layout = crate::project::layout(conn, work, key)?;
+    for (user, columns, end) in marked {
+        let at = anchor(columns, Table::Progress, work, key)?;
+        let unchanged =
+            layout
+                .as_ref()
+                .zip(end.as_ref())
+                .is_some_and(|((edition, reading), end)| match end {
+                    EndObservation::Comic { at: seen } => {
+                        at.as_ref() == Some(seen)
+                            && matches!(edition.slot_of(seen, *reading), Some(SlotOf::Exact(_)))
+                    }
+                    EndObservation::Epub { revision } => edition.members.iter().any(|member| {
+                        EndObservation::epub_revision(&member.sha256, member.pages) == *revision
+                    }),
+                });
+        if !unchanged {
+            conn.execute(
+                "UPDATE progress SET end_observation = NULL
+                  WHERE work_id = ?1 AND edition = ?2 AND user_id = ?3",
+                rusqlite::params![work, key, user],
+            )
+            .map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// How many reading positions one work carries, over every edition key.

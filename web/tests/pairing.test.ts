@@ -5,6 +5,7 @@ import {
   correctionTiles,
   type Group,
   groups,
+  savedSlot,
   secondCellAlone,
   stepToGroup,
 } from '../src/pairing'
@@ -661,5 +662,41 @@ describe('skipping is presentational', () => {
     // Same slot table in both worlds — only which entries are reachable
     // differs. `slots.length` is what the position readout divides by.
     expect(slots.length).toBe(6)
+  })
+})
+
+describe('savedSlot', () => {
+  // An arrow stands the reader on a group's first slot, and the server counts
+  // a volume finished only at its last slot (O809).
+  const tiles = (...all: number[][]): Group[] => all.map((slots) => ({ slots }))
+
+  it('writes the last slot from the last pair', () => {
+    expect(savedSlot(tiles([0], [1, 2], [3, 4]), 3, 4)).toBe(4)
+  })
+
+  it('writes the slot stood on from an earlier pair', () => {
+    expect(savedSlot(tiles([0], [1, 2], [3, 4]), 1, 4)).toBe(1)
+  })
+
+  it('writes the slot stood on from the first group', () => {
+    expect(savedSlot(tiles([0], [1, 2], [3, 4]), 0, 4)).toBe(0)
+  })
+
+  it('writes the last slot from the last group drawn when a credit set aside ends the edition', () => {
+    // Slot 3 is skipped, so `[1, 2]` is the last thing on screen.
+    expect(savedSlot(tiles([0], [1, 2]), 1, 3)).toBe(3)
+  })
+
+  it('writes the last slot from a last page standing alone', () => {
+    expect(savedSlot(tiles([0, 1], [2]), 2, 2)).toBe(2)
+  })
+
+  it('writes a slot no group holds as it is', () => {
+    // Slots 3 and 4 are set aside past the last group drawn.
+    expect(savedSlot(tiles([0, 1], [2]), 3, 4)).toBe(3)
+  })
+
+  it('writes the slot as it is when nothing is grouped', () => {
+    expect(savedSlot([], 2, 5)).toBe(2)
   })
 })

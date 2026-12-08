@@ -1983,11 +1983,12 @@ async fn get_progress(
         Err(refusal) => return refusal,
     };
 
+    let account = crate::auth::access_of(&extensions);
     // O12: a read of `state.library`. `serve_page`'s reasoning above applies to
     // it unchanged.
     let loaded = tokio::task::spawn_blocking(move || {
         let found = state.find_blocking(&id).map_err(NoProgress::NotFound)?;
-        crate::progress::load(&state.library, &found, user_id, view.full())
+        crate::progress::load(&state.library, &found, user_id, view.full(), Some(&account))
             .map(|mut positions| {
                 // A position on an edition outside the grant is left out, as
                 // `get_sidecar` leaves the edition out, and so is one past a
@@ -1996,7 +1997,18 @@ async fn get_progress(
                 // answer below is 204, nothing recorded.
                 positions.retain_mut(|position| {
                     let slot = match view.slot_from_full(&position.edition, position.slot) {
-                        Some(FromFull::Visible(slot) | FromFull::Hidden { fallback: slot }) => slot,
+                        Some(FromFull::Visible(slot)) => slot,
+                        Some(FromFull::Hidden { fallback }) => {
+                            // A comic observation names the saved page; an
+                            // EPUB revision is independent of the resume block.
+                            if matches!(
+                                position.end,
+                                Some(taiyaku_library::EndObservation::Comic { .. })
+                            ) {
+                                position.end = None;
+                            }
+                            fallback
+                        }
                         Some(FromFull::Outside) | None => return false,
                     };
                     // Found in the numbering the stored slot was resolved in
@@ -2008,8 +2020,11 @@ async fn get_progress(
                         .zip(position.at.as_ref())
                         .and_then(|(edition, at)| edition.slot_of(at, full.work.reading))
                         .is_some();
-                    position.at =
+                    let at =
                         view.anchor_sent(&position.edition, slot, position.at.as_ref(), resolves);
+                    position.end =
+                        crate::progress::observation_sent(position, &view, slot, at.as_ref());
+                    position.at = at;
                     position.slot = slot;
                     true
                 });
@@ -2043,7 +2058,7 @@ async fn put_progress(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
     AxPath(id): AxPath<String>,
-    axum::Json(body): axum::Json<crate::progress::Body>,
+    axum::Json(mut body): axum::Json<crate::progress::Body>,
 ) -> Response {
     // Before anything this handler awaits, so that one reader's saves are
     // ordered as they reached it, after the auth layer and the body's read,
@@ -2060,6 +2075,7 @@ async fn put_progress(
         Ok(view) => view,
         Err(refusal) => return refusal,
     };
+    let account = crate::auth::access_of(&extensions);
 
     // Validation moves in here with the write rather than staying outside it.
     // It reads the in-memory sidecar and blocks on nothing, but splitting the
@@ -2076,8 +2092,9 @@ async fn put_progress(
         })?;
         let sent = match &body.at {
             Some(at) => {
-                let held = crate::progress::load(&state.library, &found, user_id, view.full())
-                    .map_err(NoProgress::Failed)?;
+                let held =
+                    crate::progress::load(&state.library, &found, user_id, view.full(), None)
+                        .map_err(NoProgress::Failed)?;
                 let stored = held
                     .iter()
                     .find(|position| position.edition == body.edition)
@@ -2136,6 +2153,9 @@ async fn put_progress(
                     body.edition
                 ))
             })?;
+        let observation = body
+            .observation(&view, sent, slot)
+            .map(|end| (&account, end));
         let progress = crate::Progress {
             edition: body.edition,
             slot,
@@ -2148,6 +2168,7 @@ async fn put_progress(
             view.full(),
             arrival,
             crate::works::Mint::of(&state.works),
+            observation,
         )
         .map_err(NoProgress::from)
     })

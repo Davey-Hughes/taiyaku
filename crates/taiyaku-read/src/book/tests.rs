@@ -3,6 +3,16 @@ use std::{fmt::Write as _, path::PathBuf};
 
 use crate::test_support::TempDir;
 
+#[test]
+fn a_text_only_epub_has_an_empty_image_listing() {
+    let dir = TempDir::new("epub-image-list");
+    let path = crate::test_support::epub(&dir, "text.epub", &["One paragraph."]);
+    let file = File::open(&path).unwrap();
+    let (book, images) = book_with_images(&path, &file).unwrap();
+    assert_eq!(book.blocks[0].text, "One paragraph.");
+    assert_eq!(images, Some(vec![]));
+}
+
 /// An EPUB whose package sits at `package_path`, listing `manifest` (id, href,
 /// media type) and reading `spine` (ids) in that order, with `files` (archive
 /// path, contents) written into the archive in the order given.
@@ -14,6 +24,43 @@ struct Epub<'a> {
 }
 
 const XHTML: &str = "application/xhtml+xml";
+
+#[cfg(unix)]
+#[test]
+fn bounded_epub_images_stay_with_the_parsed_book_when_its_path_is_replaced() {
+    let dir = TempDir::new("epub-open-images");
+    let replacement = TempDir::new("epub-replacement-images");
+    let write = |dir: &Path, text: &str, art: &str| {
+        Epub {
+            package_path: "content.opf",
+            manifest: &[("d", "doc.xhtml", XHTML), ("f", "cover.png", "image/png")],
+            spine: &["d"],
+            files: &[("doc.xhtml", &xhtml(text)), ("cover.png", art)],
+        }
+        .write(dir)
+    };
+    let path = write(&dir, "<p>Original text.</p>", "original image");
+    let file = File::open(&path).unwrap();
+    let (book, images) = open_book_with_images(&path, &file).unwrap();
+    let mut images = images.unwrap();
+    std::fs::rename(
+        write(&replacement, "<p>New text.</p>", "replacement image"),
+        &path,
+    )
+    .unwrap();
+
+    assert_eq!(book.blocks[0].text, "Original text.");
+    assert_eq!(images.names(), ["cover.png"]);
+    let mut remaining = 512;
+    let art = images
+        .bounded_page("cover.png", 512, &mut remaining)
+        .unwrap();
+    assert_eq!(art.bytes, b"original image");
+    assert_eq!(
+        crate::archive_page(&path, "cover.png").unwrap().bytes,
+        b"replacement image"
+    );
+}
 
 impl Epub<'_> {
     fn write(&self, dir: &Path) -> PathBuf {

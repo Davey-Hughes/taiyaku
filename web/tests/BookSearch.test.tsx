@@ -497,12 +497,13 @@ describe('searching a book', () => {
     })
   }
 
-  it('saves the match the first step goes to as the reader’s place', async () => {
+  it('saves the opening block displayed by the search placement', async () => {
     const host = await opened(alternating, 6)
     press('/')
     await search(host, 'ron')
     press('Enter', {}, box(host) as Element)
     expect(lit(host)).toEqual([['7', 'ron']])
+    scrolledPast(7)
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 1100))
     })

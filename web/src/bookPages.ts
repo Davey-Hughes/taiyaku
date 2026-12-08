@@ -228,6 +228,205 @@ export function resumeBlock(text: HTMLElement | null): number {
   return carried ?? opened
 }
 
+type BookEnd =
+  | { kind: 'text'; node: Text; at: number }
+  | { kind: 'image'; image: HTMLImageElement | null; holder: Element }
+
+/**
+ * Skip trailing whitespace and default-ignorable Unicode code points,
+ * counting a supplementary control as two UTF-16 units. The offset still
+ * addresses the original shaped text, where a range measures its glyph.
+ */
+function lastContentOffset(text: string): number {
+  for (let end = text.length; end > 0; ) {
+    const ignored = text
+      .slice(Math.max(0, end - 2), end)
+      .match(/(?:\s|\p{Default_Ignorable_Code_Point})$/u)
+    if (!ignored) return end - 1
+    end -= ignored[0].length
+  }
+  return -1
+}
+
+/** The last piece of the edition's own content in reading order. */
+function bookEnd(root: HTMLElement, active: string): BookEnd | undefined {
+  const compared = root.dataset.compared !== undefined
+  if (
+    !compared &&
+    root.dataset.edition !== undefined &&
+    root.dataset.edition !== active
+  ) {
+    return undefined
+  }
+  for (let row = root.lastElementChild; row; row = row.previousElementSibling) {
+    const cell = compared
+      ? [...row.children].find(
+          (child) => child.getAttribute('data-column') === active,
+        )
+      : undefined
+    for (
+      let block = compared ? cell?.lastElementChild : row;
+      block;
+      block = compared ? block.previousElementSibling : null
+    ) {
+      if (block.hasAttribute('data-figure')) {
+        return {
+          kind: 'image',
+          image: block.querySelector('img'),
+          holder: block,
+        }
+      }
+      const words = compared
+        ? block.hasAttribute('data-pick') && block
+        : block.querySelector(':scope > [data-text]')
+      if (!words) continue
+      const node = wordNodes(words).findLast(
+        (node) => lastContentOffset(node.data) >= 0,
+      )
+      const image = [
+        ...words.querySelectorAll<HTMLImageElement>('img.book-inline-image'),
+      ].findLast((image) => !image.closest('[data-aside]'))
+      if (
+        image &&
+        (!node ||
+          node.compareDocumentPosition(image) &
+            Node.DOCUMENT_POSITION_FOLLOWING)
+      ) {
+        return { kind: 'image', image, holder: image }
+      }
+      if (node) {
+        return { kind: 'text', node, at: lastContentOffset(node.data) }
+      }
+    }
+  }
+  return undefined
+}
+
+/** The actual art, excluding the empty room around a page image set to contain. */
+function endArtwork(image: HTMLImageElement | null): DOMRect | undefined {
+  if (!image?.complete || !image.naturalWidth || !image.naturalHeight)
+    return undefined
+  const style = getComputedStyle(image)
+  if (style.visibility !== 'visible') return undefined
+  const box = image.getBoundingClientRect()
+  if (style.objectFit !== 'contain') return box
+  const art = paintedBox(
+    { w: image.naturalWidth, h: image.naturalHeight },
+    { w: box.width, h: box.height },
+  )
+  return new DOMRect(box.left + art.x, box.top + art.y, art.w, art.h)
+}
+
+function endBox(end: BookEnd): DOMRect | undefined {
+  if (end.kind === 'image') return endArtwork(end.image)
+  const parent = end.node.parentElement
+  if (!parent || getComputedStyle(parent).visibility !== 'visible')
+    return undefined
+  return glyphRect(end.node, end.at)
+}
+
+/** The scrollport excludes the border and the space taken by scrollbars. */
+function bookViewport(root: HTMLElement): DOMRect | undefined {
+  if (!root.isConnected || root.clientWidth <= 0 || root.clientHeight <= 0)
+    return undefined
+  const box = root.getBoundingClientRect()
+  return new DOMRect(
+    box.left + root.clientLeft,
+    box.top + root.clientTop,
+    root.clientWidth,
+    root.clientHeight,
+  )
+}
+
+/** The endpoint must overlap the scrollport and its trailing edge must have come into view. */
+export function showsBookEnd(root: HTMLElement, active: string): boolean {
+  return bookEndView(root, active) === 'shown'
+}
+
+export function bookEndView(
+  root: HTMLElement,
+  active: string,
+): 'shown' | 'covered' | 'pending' | 'unavailable' | 'away' | 'past' {
+  const screen = bookViewport(root)
+  const end = screen && bookEnd(root, active)
+  if (!screen || !end) return 'unavailable'
+  const flow = flowOf(root)
+  if (
+    end.kind === 'image' &&
+    (!end.image?.complete || !end.image.naturalWidth)
+  ) {
+    const holder = end.holder.getClientRects()[0]
+    if (
+      holder &&
+      holder.right >= screen.left &&
+      holder.left < screen.right &&
+      holder.bottom >= screen.top &&
+      holder.top < screen.bottom
+    ) {
+      return end.image && !end.image.complete ? 'pending' : 'unavailable'
+    }
+    if (holder && blockEnd(flow, holder) <= blockStart(flow, screen))
+      return 'past'
+    return 'away'
+  }
+  const rect = endBox(end)
+  if (!rect || rect.width <= 0 || rect.height <= 0) return 'unavailable'
+  // A scroll can land on a whole pixel even when the end falls between two.
+  if (blockEnd(flow, rect) > blockEnd(flow, screen) + 1) return 'away'
+  if (blockEnd(flow, rect) <= blockStart(flow, screen)) return 'past'
+  const left = Math.max(rect.left, screen.left)
+  const right = Math.min(rect.right, screen.right)
+  const top = Math.max(rect.top, screen.top)
+  const bottom = Math.min(rect.bottom, screen.bottom)
+  if (right <= left || bottom <= top) return 'unavailable'
+
+  // The bars sit over the scrollport and can be present before they fade in.
+  // A panel can sit beside the text instead, so only its overlap matters.
+  const covers = root
+    .closest('.book-reader')
+    ?.querySelectorAll(
+      '.reader-top-bar, .reader-bottom-bar, :scope[data-panel] .docked-panel',
+    )
+  for (const cover of covers ?? []) {
+    const box = cover.getBoundingClientRect()
+    if (
+      Math.min(right, box.right) <= Math.max(left, box.left) ||
+      Math.min(bottom, box.bottom) <= Math.max(top, box.top)
+    )
+      continue
+    const style = getComputedStyle(cover)
+    if (style.visibility === 'visible' && Number(style.opacity) > 0)
+      return 'covered'
+  }
+  return 'shown'
+}
+
+/**
+ * Place the screen holding the endpoint, using a figure's reserved box while
+ * it loads. True means a placement was possible; the settled view must still
+ * be measured to tell whether it shows the end.
+ */
+export function placeBookEnd(root: HTMLElement, active: string): boolean {
+  const screen = bookViewport(root)
+  const end = screen && bookEnd(root, active)
+  if (!screen || !end) return false
+  const drawn = endBox(end)
+  // A lazy figure can have no height yet, but its laid-out wrapper still
+  // gives us a position to scroll to so the browser can start the request.
+  const rect =
+    drawn ?? (end.kind === 'image' ? end.holder.getClientRects()[0] : undefined)
+  if (!rect || (drawn && (drawn.width <= 0 || drawn.height <= 0))) return false
+  const flow = flowOf(root)
+  const edge = blockEnd(flow, rect)
+  const size = pageSize(root, flow)
+  const inside = edge - Math.min(HAIR, (edge - blockStart(flow, rect)) / 2)
+  const to = flow.paged
+    ? Math.floor(along(root, flow, inside) / size) * size
+    : Math.ceil(progress(root, flow) + edge - blockEnd(flow, screen))
+  setProgress(root, Math.max(0, to), flow)
+  return true
+}
+
 /** The blocks that `child` of `text` opens, each with the box a book opened at it is placed by. */
 function openingsIn(
   text: HTMLElement,
@@ -783,21 +982,22 @@ export function wordNodes(words: Element): Text[] {
 function charRect(words: HTMLElement, at: number): DOMRect | undefined {
   let left = at
   for (const node of wordNodes(words)) {
-    const length = node.length
-    if (left < length) {
-      // The digits of an upright number share one column's width between
-      // them, so each alone would leave half the column off the screen.
-      const upright = node.parentElement?.closest('.book-upright')
-      if (upright) return upright.getBoundingClientRect()
-      const range = document.createRange()
-      range.setStart(node, left)
-      range.setEnd(node, left + 1)
-      if (typeof range.getClientRects !== 'function') return undefined
-      return range.getClientRects()[0] ?? range.getBoundingClientRect()
-    }
-    left -= length
+    if (left < node.length) return glyphRect(node, left)
+    left -= node.length
   }
   return undefined
+}
+
+function glyphRect(node: Text, at: number): DOMRect | undefined {
+  // The digits of an upright number share one column's width between
+  // them, so each alone would leave half the column off the screen.
+  const upright = node.parentElement?.closest('.book-upright')
+  if (upright) return upright.getBoundingClientRect()
+  const range = document.createRange()
+  range.setStart(node, at)
+  range.setEnd(node, at + 1)
+  if (typeof range.getClientRects !== 'function') return undefined
+  return range.getClientRects()[0] ?? range.getBoundingClientRect()
 }
 
 /**

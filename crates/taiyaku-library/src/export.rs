@@ -481,7 +481,7 @@ pub(crate) fn stem_of(sidecar_path: Option<&str>) -> String {
 }
 
 /// Each versioned sibling's suffix, the key its version sits under, and the
-/// version this build writes. A suffix with no row here declares no version,
+/// highest version this build writes. A suffix with no row here declares no version,
 /// so it is never [`newer_sibling`].
 const VERSIONED: [(&str, &str, u32); 5] = [
     ("json", "taiyaku", taiyaku_core::VERSION),
@@ -500,7 +500,7 @@ const VERSIONED: [(&str, &str, u32); 5] = [
 ];
 
 /// Whether the file at `path` declares its document's version above the one
-/// this build writes. Writing over it would drop every field this build has no
+/// this build handles. Writing over it would drop every field this build has no
 /// name for and stamp it with an older number, and removing it would lose it
 /// whole, so an in-place export keeps it, absorbed or not (O264).
 fn newer_sibling(path: &Path, suffix: &str) -> bool {
