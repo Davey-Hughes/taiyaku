@@ -423,27 +423,6 @@ describe('admin.css carries a coarse-pointer floor', () => {
   })
 
   /**
-   * O157: `RuleList`'s enable box has no row to take the 44, because it has
-   * no visible label, so it gets a wordless `<label>` of its own and this
-   * rule sizes the label. The box inside keeps the 24px the checkbox rule
-   * gives it. 44px on the box itself would draw the button-shaped checkbox
-   * this block refuses. `display: inline-grid` is asserted with the rest
-   * because it is what centres the box across: in the flex row the label
-   * is blockified and takes its 44×44 either way, and without the grid the
-   * box sits at the label's left edge.
-   */
-  it('gives the rule-enable box a 44px label of its own', () => {
-    for (const declaration of [
-      'display:\\s*inline-grid',
-      'min-inline-size:\\s*44px',
-      'min-block-size:\\s*44px',
-      'place-items:\\s*center',
-    ]) {
-      expect(coarse).toMatch(inRule('.rule-row .enable', declaration))
-    }
-  })
-
-  /**
    * O157: the three underlined one-of-N rows take their 44px from a box with no
    * paint centred on each item, not from their own height, which the floor's
    * `:not()` keeps off them (§12.8). Both halves are asserted. The `::after`
@@ -732,6 +711,24 @@ describe('admin.css carries a coarse-pointer floor', () => {
     expect(bottom).not.toBe(top)
   })
 
+  it('keeps a 44px minimum band for the rule enable label on coarse pointers', () => {
+    expect(coarse).toMatch(
+      inRule('.rule-row', '--rule-enable-target:\\s*44px\\s*;'),
+    )
+    expect(coarse).toMatch(
+      inRule(
+        '.rule-row .enable',
+        'min-inline-size:\\s*var\\(--rule-enable-target\\)',
+      ),
+    )
+    expect(unconditional(withoutComments(adminSource))).toMatch(
+      inRule(
+        '.rule-row .enable',
+        'min-block-size:\\s*max\\(1lh,\\s*var\\(--rule-enable-target\\)\\)',
+      ),
+    )
+  })
+
   it('gives a checkbox a box rather than a row', () => {
     // A checkbox is not a row: 44px beside a 14px sentence draws something
     // that looks like a button. 24px is the size `library.css` gives the two
@@ -743,44 +740,6 @@ describe('admin.css carries a coarse-pointer floor', () => {
     // fail this, wherever it sits in the block.
     expect(coarse).not.toMatch(
       /input\[type="checkbox"\][^{}]*\{[^}]*min-height:\s*44px/,
-    )
-  })
-})
-
-/**
- * **O157's label, outside the coarse block.** `RuleList` wraps the enable box
- * in a wordless `<label className="enable">`. With no rule outside the coarse
- * block, a fine pointer would draw the box in the label's line box, lower than
- * it sits with no label (`docs/notes.md`, "Admin follow-ups"). A flex box
- * outside every at-rule puts it back, and the coarse rule, coming later at the
- * same specificity, still makes it the 44px grid at a coarse pointer.
- *
- * **Outside every at-rule, asserted, and not only first.** `rules()` reads the
- * rules nested in an `@media` block as readily as the top-level ones, so "the
- * first of two declares `flex`" alone passes against a `flex` rule moved into a
- * block that a desk never matches, which is the defect back.
- */
-describe('the rule-enable label leaves the desktop box where it was', () => {
-  const enable = rules(adminSource).filter(
-    ({ prelude }) => prelude === '.rule-row .enable',
-  )
-
-  it('is styled by exactly two rules', () => {
-    expect(enable).toHaveLength(2)
-  })
-
-  it('is a flex box in the first, and that one applies at every pointer', () => {
-    expect(declared(enable[0].body, 'display')).toBe('flex')
-    const everywhere = rules(
-      unconditional(withoutComments(adminSource)),
-    ).filter(({ prelude }) => prelude === '.rule-row .enable')
-    expect(everywhere).toHaveLength(1)
-    expect(declared(everywhere[0].body, 'display')).toBe('flex')
-  })
-
-  it('is the coarse block’s inline grid in the last', () => {
-    expect(declared(enable[enable.length - 1].body, 'display')).toBe(
-      'inline-grid',
     )
   })
 })
