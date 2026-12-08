@@ -9,7 +9,13 @@
  * own; a section is h3 beneath either. The level is the document outline
  * and the class is the look, so moving a page does not restyle it.
  */
-import { type ReactElement, type ReactNode, type Ref, useId } from 'react'
+import {
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+  type Ref,
+  useId,
+} from 'react'
 import { Link, useLocation } from 'react-router'
 
 type Level = 1 | 2 | 3 | 4
@@ -268,6 +274,8 @@ export type RowProps = {
    * box alone on a line under its words reads as a different control.
    */
   check?: boolean
+  /** Include help and padding in the target of a single native checkbox. */
+  checkHitArea?: 'row'
 } & (
   | {
       group?: never
@@ -309,6 +317,7 @@ export function Row({
   label,
   help,
   check = false,
+  checkHitArea,
   action = false,
   group,
   children,
@@ -321,10 +330,26 @@ export function Row({
   const labelId = group === undefined ? undefined : `${id}-label`
   const form = typeof children === 'function'
   const control = form ? children(ids) : children
+  const labelled = form && !action && group === undefined
+  const fullCheck =
+    check &&
+    checkHitArea === 'row' &&
+    labelled &&
+    isValidElement<{ type?: string }>(control) &&
+    control.type === 'input' &&
+    control.props.type === 'checkbox'
   return (
-    <div className={check ? 'settings-row settings-row-check' : 'settings-row'}>
+    <div
+      className={
+        fullCheck
+          ? 'settings-row settings-row-check settings-row-check-hit-area'
+          : check
+            ? 'settings-row settings-row-check'
+            : 'settings-row'
+      }
+    >
       <div className="settings-row-text">
-        {form && !action && group === undefined ? (
+        {labelled ? (
           <label className="settings-row-label" htmlFor={ids.control}>
             {/* One element, because under a coarse pointer a check row's
                 label is a grid (`settings.css`) and each child of a grid is

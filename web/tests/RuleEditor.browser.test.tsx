@@ -303,6 +303,7 @@ describe('the Rules screen’s width', () => {
           kept_seed: true,
           note: 'Series from the first directory under the library root',
         },
+        { ...rule, note: 'Another rule' },
       ])
       const row = find(host, '.rule-row')
       const label = find(row, 'label.enable')
@@ -339,22 +340,43 @@ describe('the Rules screen’s width', () => {
             painted.left + painted.width / 2 - (target.left + target.width / 2),
           ),
         ).toBeLessThanOrEqual(1)
-        const x = target.left + target.width / 2
-        const y = target.top + 2
-        expect(y).toBeLessThan(painted.top)
-        expect(document.elementFromPoint(x, y)).toBe(label)
+        await pick(host, 0)
+        const second = find(host, '.rule-row:nth-child(2)')
+        const enable = find(second, 'label.enable')
+        const select = find(second, 'button.select')
+        const firstSelect = find(row, 'button.select')
+        const bounds = enable.getBoundingClientRect()
+        const x = bounds.left + bounds.width / 2
+        const y = bounds.top + 2
+        expect(y).toBeLessThan(
+          find(enable, 'input').getBoundingClientRect().top,
+        )
+        expect(document.elementFromPoint(x, y)).toBe(enable)
 
-        const enabled = page.getByRole('checkbox', { name: 'rule 1 enabled' })
-        await expect.element(enabled).toBeChecked()
+        const firstTick = page.getByRole('checkbox', { name: 'rule 1 enabled' })
+        const secondTick = page.getByRole('checkbox', {
+          name: 'rule 2 enabled',
+        })
+        expect(firstSelect.getAttribute('aria-current')).toBe('true')
+        await expect.element(secondTick).toBeChecked()
         await act(async () => {
-          await userEvent.click(label, {
+          await userEvent.click(enable, {
             position: {
-              x: x - target.left - label.clientLeft,
-              y: y - target.top - label.clientTop,
+              x: x - bounds.left - enable.clientLeft,
+              y: y - bounds.top - enable.clientTop,
             },
           })
         })
-        await expect.element(enabled).not.toBeChecked()
+        await expect.element(firstTick).toBeChecked()
+        await expect.element(secondTick).not.toBeChecked()
+        expect(firstSelect.getAttribute('aria-current')).toBe('true')
+        expect(select.hasAttribute('aria-current')).toBe(false)
+
+        await act(async () => userEvent.click(select))
+        expect(firstSelect.hasAttribute('aria-current')).toBe(false)
+        expect(select.getAttribute('aria-current')).toBe('true')
+        await expect.element(firstTick).toBeChecked()
+        await expect.element(secondTick).not.toBeChecked()
       }
     },
   )
