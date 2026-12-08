@@ -1,7 +1,7 @@
-import { act } from 'react'
+import { act, StrictMode, useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Login } from '../src/Login'
-import { mount } from './support/mount'
+import { mount, rerender } from './support/mount'
 
 const noop = () => {}
 
@@ -34,8 +34,74 @@ const submit = async (host: HTMLElement) => {
 }
 
 describe('Login', () => {
+  function Prefill({
+    name,
+    password,
+    nameDisabled = false,
+  }: {
+    name: string
+    password: string
+    nameDisabled?: boolean
+  }) {
+    // A preceding layout effect can set DOM values before Login assigns focus.
+    useLayoutEffect(() => {
+      const inputs = fields(document.body)
+      inputs.name.value = name
+      inputs.password.value = password
+      inputs.name.disabled = nameDisabled
+    }, [name, password, nameDisabled])
+    return null
+  }
+
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('focuses Name when the empty form opens', () => {
+    const host = mount(<Login onSignedIn={noop} />)
+    expect(document.activeElement).toBe(fields(host).name)
+  })
+
+  it.each([
+    { reason: 'filled', name: 'davey' },
+    { reason: 'disabled', name: '', nameDisabled: true },
+  ])('focuses Password when Name is $reason', ({ name, nameDisabled }) => {
+    const host = mount(
+      <>
+        <Prefill name={name} nameDisabled={nameDisabled} password="" />
+        <Login onSignedIn={noop} />
+      </>,
+    )
+    expect(document.activeElement).toBe(fields(host).password)
+  })
+
+  it('leaves focus alone when both credentials are filled', () => {
+    mount(
+      <>
+        <Prefill name="davey" password="a password" />
+        <Login onSignedIn={noop} />
+      </>,
+    )
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('keeps the reader’s focus on Password after typing and rerendering', () => {
+    const host = mount(
+      <StrictMode>
+        <Login onSignedIn={noop} />
+      </StrictMode>,
+    )
+    const { password } = fields(host)
+    password.focus()
+    type(password, 'a password')
+    expect(document.activeElement).toBe(password)
+
+    rerender(
+      <StrictMode>
+        <Login onSignedIn={() => {}} />
+      </StrictMode>,
+    )
+    expect(document.activeElement).toBe(password)
   })
 
   it('sends what was typed and reports success upward', async () => {
@@ -111,12 +177,15 @@ describe('Login', () => {
     const onSignedIn = vi.fn()
 
     const host = mount(<Login onSignedIn={onSignedIn} />)
+    const { password } = fields(host)
+    password.focus()
     await submit(host)
 
     const alert = host.querySelector('[role="alert"]')
     expect(alert?.textContent).toMatch(/did not match/)
     expect(onSignedIn).not.toHaveBeenCalled()
     expect(host.querySelector('form')).not.toBeNull()
+    expect(document.activeElement).toBe(password)
   })
 
   it('distinguishes being rate-limited from being wrong', async () => {

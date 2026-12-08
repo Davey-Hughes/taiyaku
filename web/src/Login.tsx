@@ -1,4 +1,10 @@
-import { useState, type CSSProperties, type FormEvent } from 'react'
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from 'react'
 import { login } from './api'
 import { messageOf } from './message'
 import { useDocumentTitle } from './title'
@@ -93,6 +99,19 @@ export function Login({ onSignedIn }: LoginProps) {
   const [password, setPassword] = useState('')
   const [failure, setFailure] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const formRef = useRef<HTMLFormElement>(null)
+  const assignedInitialFocus = useRef(false)
+
+  useLayoutEffect(() => {
+    if (assignedInitialFocus.current) return
+    assignedInitialFocus.current = true
+    // Read live values in case a password manager has already filled them.
+    const inputs =
+      formRef.current?.querySelectorAll<HTMLInputElement>('input:enabled')
+    Array.from(inputs ?? [])
+      .find((input) => input.value === '')
+      ?.focus()
+  }, [])
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
@@ -115,7 +134,7 @@ export function Login({ onSignedIn }: LoginProps) {
 
   return (
     <main className="login" style={overlayStyle}>
-      <form style={panelStyle} onSubmit={submit}>
+      <form ref={formRef} style={panelStyle} onSubmit={submit}>
         <h1 style={headingStyle}>
           <Wordmark />
         </h1>
