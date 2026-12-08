@@ -2,7 +2,7 @@ name: mutants
 
 # Mutation testing, **one crate at a time, run by hand**, gating nothing.
 #
-# `ci.yml` is the gate: five jobs, ten-minute bounds, run on every push to
+# `ci.yml` is the gate: five jobs, twenty-minute bounds, run on every push to
 # `main` and every pull request. This is not one of them and must never become
 # one. The sweep is far past what a gate can cost, and a job that is slow enough
 # to be skipped, or red often enough to be ignored, is worse than no job at all,
