@@ -29,6 +29,8 @@ pub(crate) struct DocumentPresentation {
     origin: String,
     cover_size: u16,
     series_and_books: Grouping,
+    #[serde(default)]
+    show_full_grid_titles: bool,
     continue_strip: bool,
     panel: Panel,
     always_show_aligned: bool,

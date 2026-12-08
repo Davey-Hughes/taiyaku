@@ -373,6 +373,7 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
         ("coverSize", json!(145)),
         ("coverSize", json!(242)),
         ("continueStrip", json!("false")),
+        ("showFullGridTitles", json!("true")),
         ("panel", json!("unexpected")),
         ("locale", json!("en<script>")),
         ("locale", json!("zh-Hant-TW-other")),
@@ -396,9 +397,15 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
         start["presentation"],
         json!({
             "coverSize": 104, "seriesAndBooks": "apart", "continueStrip": false,
-            "panel": "off", "alwaysShowAligned": true, "theme": "ink", "locale": "sv-SE"
+            "panel": "off", "alwaysShowAligned": true, "showFullGridTitles": false,
+            "theme": "ink", "locale": "sv-SE"
         })
     );
+    let mut full_titles = display();
+    full_titles["showFullGridTitles"] = json!(true);
+    let req = raw_get(url, &format!("{session}; {}", display_cookie(&full_titles)));
+    let start = seed(request(&router, req).await).await;
+    assert_eq!(start["presentation"]["showFullGridTitles"], true);
     renderer.shutdown().await;
 }
 

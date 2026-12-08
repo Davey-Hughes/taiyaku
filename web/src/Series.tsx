@@ -53,6 +53,7 @@ const SERIES_VIEW: readonly (keyof BrowsePrefs)[] = [
   'editionSelector',
   'panel',
   'coverSize',
+  'showFullGridTitles',
   'alwaysShowAligned',
 ]
 
@@ -249,7 +250,13 @@ function Table({
 
 export function Series() {
   const prefs = useBrowsePrefs()
-  const { layout, editionSelector, panel, alwaysShowAligned } = prefs
+  const {
+    layout,
+    editionSelector,
+    panel,
+    alwaysShowAligned,
+    showFullGridTitles,
+  } = prefs
   // `undefined` where no gate sits above this screen, and `gate.ts`'s own
   // rule is that the safe reading of that is "no account known" rather than a
   // permissive one — so the control appears only on an explicit `true`.
@@ -395,6 +402,7 @@ export function Series() {
               ref={volumes}
               className="volumes"
               data-aligned={alwaysShowAligned ? 'always' : undefined}
+              data-full-titles={showFullGridTitles ? '' : undefined}
             >
               {loaded.works.map((w, i) => {
                 // `undefined` under `'all'` means "whatever this volume leads

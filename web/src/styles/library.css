@@ -593,6 +593,49 @@
   gap: var(--tile-gap);
 }
 
+/* A row shares its cover, title and count tracks; a warning stays with
+ * its count. Zero subgrid gap leaves only caption spacing inside the tile.
+ * Between tiles the grid gap keeps the scroll anchor's margins stable. */
+.grid > li {
+  display: grid;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+  gap: 0;
+}
+
+.grid > li > :first-child,
+.grid > li > .tile-body > :first-child {
+  display: grid;
+  grid-row: 1 / 4;
+  grid-template-rows: subgrid;
+  gap: 0;
+}
+
+:where(.grid > li > a, .grid > li > .tile-body > :first-child) > .cover-box {
+  grid-row: 1;
+}
+
+:where(.grid > li > a, .grid > li > .tile-body > :first-child) > .title {
+  grid-row: 2;
+  align-self: start;
+}
+
+:where(.grid > li > a, .grid > li > .tile-body > :first-child)
+  > :is(.meta, .tile-count) {
+  grid-row: 3;
+}
+
+.grid .tile-count {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+:where(.grid > li > a, .grid > li > .tile-body > :first-child)
+  > :is(.title, .meta, .tile-count) {
+  margin-block-start: 0.35rem;
+}
+
 .grid-section + .grid-section {
   margin-top: var(--space-5);
 }
@@ -705,6 +748,9 @@
   overflow-wrap: anywhere;
 }
 
+:is(.grid, .volumes):where(:not([data-full-titles]))
+  :where(a, .tile-unreadable)
+  > .title,
 .continue > :where(ul) .title {
   display: -webkit-box;
   -webkit-box-orient: vertical;

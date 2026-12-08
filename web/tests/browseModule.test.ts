@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   type BrowsePrefs,
   browseModule,
@@ -8,9 +8,11 @@ import {
   coverSizeOf,
   coverSizeScale,
   keepsApart,
+  loadBrowsePrefs,
   putsSeriesUnder,
 } from '../src/browseModule'
 import { fieldsOf } from '../src/settingsPanel'
+import { fakeStorage } from './support/storage'
 
 describe('the browse module', () => {
   it('declares §3’s preset A as its defaults', () => {
@@ -19,6 +21,7 @@ describe('the browse module', () => {
       editionSelector: true,
       panel: 'button',
       coverSize: 144,
+      showFullGridTitles: false,
       seriesAndBooks: 'together',
       continueStrip: true,
       alwaysShowAligned: false,
@@ -37,11 +40,30 @@ describe('the browse module', () => {
       ['editionSelector', 'boolean'],
       ['panel', 'select'],
       ['coverSize', 'slider'],
+      ['showFullGridTitles', 'boolean'],
       ['seriesAndBooks', 'select'],
       ['continueStrip', 'boolean'],
       ['alwaysShowAligned', 'boolean'],
       ['backFromReading', 'select'],
     ])
+  })
+
+  it.each([
+    [{}, false],
+    [{ showFullGridTitles: true }, true],
+    [{ showFullGridTitles: 'true' }, false],
+  ])('loads full grid titles from %j as %s', (stored, expected) => {
+    const storage = fakeStorage()
+    storage.setItem('taiyaku.prefs.browse', JSON.stringify(stored))
+    vi.stubGlobal('localStorage', storage)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+
+    expect(loadBrowsePrefs('browse', browseModule.defaults)).toHaveProperty(
+      'showFullGridTitles',
+      expected,
+    )
   })
 
   it('declares the cover size a slider on its own scale, 144 at the middle', () => {

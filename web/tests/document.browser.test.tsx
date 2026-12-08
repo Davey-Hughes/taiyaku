@@ -17,6 +17,7 @@ const presentation = {
   seriesAndBooks: 'apart',
   continueStrip: true,
   alwaysShowAligned: false,
+  showFullGridTitles: false,
   theme: 'system',
   locale: 'sv',
 } as const
@@ -65,14 +66,14 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function serveReads(ready?: Promise<void>) {
+function serveReads(ready?: Promise<void>, data = start) {
   const answers: Record<string, unknown> = {
-    '/api/me': start.account,
-    '/api/library/status': start.status,
-    '/api/library/series': start.grid,
-    '/api/library/home': start.home,
-    '/api/library/scans': start.scans,
-    '/api/about': start.about,
+    '/api/me': data.account,
+    '/api/library/status': data.status,
+    '/api/library/series': data.grid,
+    '/api/library/home': data.home,
+    '/api/library/scans': data.scans,
+    '/api/about': data.about,
   }
   vi.stubGlobal('fetch', async (url: string) => {
     await ready
@@ -104,6 +105,7 @@ it('migrates_legacy_prefs_before_rendering_the_next_document', async () => {
     coverSize: 104,
     continueStrip: false,
     seriesAndBooks: 'apart',
+    showFullGridTitles: false,
   })
   expect(mirror()).not.toHaveProperty('show')
   const html = await renderDocument({
@@ -130,13 +132,34 @@ it('migrates_legacy_prefs_before_rendering_the_next_document', async () => {
   expect(host.querySelector('.continue')).not.toBeNull()
   expect(mirror().continueStrip).toBe(true)
   await act(async () => {
+    await userEvent.click(
+      page.getByRole('checkbox', { name: 'Show full grid titles' }),
+    )
+  })
+  expect(mirror().showFullGridTitles).toBe(true)
+  await act(async () => {
     await userEvent.click(page.getByRole('button', { name: 'Reset' }))
   })
-  expect(mirror()).toMatchObject({ coverSize: 144, seriesAndBooks: 'together' })
+  expect(mirror()).toMatchObject({
+    coverSize: 144,
+    seriesAndBooks: 'together',
+    showFullGridTitles: false,
+  })
 })
 
 it('keeps_the_narrow_layout_on_hydration', async () => {
-  serveReads()
+  const title =
+    'Älg on a long journey over the mountains and across the sea to a faraway lighthouse'
+  const ordered = {
+    ...start,
+    grid: {
+      ...start.grid,
+      series: [{ ...start.grid.series[0], title }, start.grid.series[1]],
+    },
+    presentation: { ...presentation, showFullGridTitles: true },
+    titleOrder: ['series:1', 'series:2'],
+  }
+  serveReads(undefined, { ...start, grid: ordered.grid })
   const previous = window.location.href
   const size = [window.innerWidth, window.innerHeight] as const
   onTestFinished(() => page.viewport(...size))
@@ -145,19 +168,25 @@ it('keeps_the_narrow_layout_on_hydration', async () => {
     localStorage.removeItem(BROWSE_KEY)
   })
   history.replaceState(null, '', '/')
-  localStorage.setItem(BROWSE_KEY, JSON.stringify(presentation))
+  localStorage.setItem(BROWSE_KEY, JSON.stringify(ordered.presentation))
   await page.viewport(390, 820)
   const root = document.createElement('div')
   root.id = 'root'
   root.setAttribute('data-protected-document', '')
-  const ordered = { ...start, titleOrder: ['series:1', 'series:2'] }
   root.innerHTML = await renderDocument(ordered)
   document.body.append(root)
   onTestFinished(() => root.remove())
+  await document.fonts.ready
   const list = root.querySelector('.continue > ul')!
   const card = list.firstElementChild!
   const grid = root.querySelector('.grid > li')!
-  expect(grid.textContent).toContain('Älg')
+  const caption = grid.querySelector('.title')!
+  expect(caption.textContent).toBe(title)
+  expect(grid.parentElement?.getAttribute('data-full-titles')).toBe('')
+  const twoLines = () =>
+    2 * Number.parseFloat(getComputedStyle(caption).lineHeight)
+  const captionHeight = caption.getBoundingClientRect().height
+  expect(captionHeight).toBeGreaterThan(twoLines())
   expect(root.querySelector('.library')?.hasAttribute('style')).toBe(false)
   const width = card.getBoundingClientRect().width
   expect(width).toBeGreaterThan(104)
@@ -170,6 +199,10 @@ it('keeps_the_narrow_layout_on_hydration', async () => {
     expect(root.querySelector('.continue > ul')).toBe(list)
     expect(list.firstElementChild).toBe(card)
     expect(root.querySelector('.grid > li')).toBe(grid)
+    expect(grid.querySelector('.title')).toBe(caption)
+    expect(grid.parentElement?.getAttribute('data-full-titles')).toBe('')
+    expect(caption.getBoundingClientRect().height).toBeGreaterThan(twoLines())
+    expect(caption.getBoundingClientRect().height).toBeCloseTo(captionHeight, 0)
     expect(card.getBoundingClientRect().width).toBeCloseTo(width, 0)
     expect(root.querySelector('.wordmark .seal')).toBe(seal)
   } finally {

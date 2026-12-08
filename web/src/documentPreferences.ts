@@ -11,6 +11,7 @@ import { loadTheme, type ThemeChoice } from './theme'
 type LibraryPresentation = Pick<
   BrowsePrefs,
   | 'coverSize'
+  | 'showFullGridTitles'
   | 'seriesAndBooks'
   | 'continueStrip'
   | 'panel'
@@ -30,6 +31,7 @@ export function libraryPresentation(prefs: BrowsePrefs): LibraryPresentation {
   const defaults = browseModule.defaults
   return {
     coverSize: coverSizeOf(prefs),
+    showFullGridTitles: prefs.showFullGridTitles === true,
     seriesAndBooks: keepsApart(prefs) ? 'apart' : 'together',
     continueStrip:
       typeof prefs.continueStrip === 'boolean'

@@ -104,6 +104,7 @@ const LIBRARY_VIEW: readonly (keyof BrowsePrefs)[] = [
   'backFromReading',
   'panel',
   'coverSize',
+  'showFullGridTitles',
   'seriesAndBooks',
   'alwaysShowAligned',
 ]

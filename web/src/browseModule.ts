@@ -119,6 +119,7 @@ export interface BrowsePrefs {
    * series page's volumes alike (O285).
    */
   coverSize: number
+  showFullGridTitles: boolean
   /**
    * The library page's series and books: one grid in the page's order, or
    * Series then Books, each in it.
@@ -152,6 +153,7 @@ export const browseModule: ReaderModule<BrowsePrefs> = {
     editionSelector: true,
     panel: 'button',
     coverSize: COVER_DEFAULT,
+    showFullGridTitles: false,
     seriesAndBooks: 'together',
     continueStrip: true,
     alwaysShowAligned: false,
@@ -166,6 +168,7 @@ export const browseModule: ReaderModule<BrowsePrefs> = {
   // A slider rather than a number box: a few px is judged by eye, and the
   // covers move as it is dragged.
   sliders: { coverSize: coverSizeScale },
+  fieldLabels: { showFullGridTitles: 'Show full grid titles' },
 }
 
 /**
@@ -192,7 +195,12 @@ export function loadBrowsePrefs(id: string, defaults: object): object {
       : density === 'compact'
         ? 104
         : browseModule.defaults.coverSize
-  return { ...defaults, ...rest, coverSize }
+  return {
+    ...defaults,
+    ...rest,
+    coverSize,
+    showFullGridTitles: rest.showFullGridTitles === true,
+  }
 }
 
 /**
