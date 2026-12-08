@@ -548,16 +548,32 @@ export const POLL_MISSES_ALLOWED = 3
 
 // --- pure helpers ---------------------------------------------------------
 
+export const SCAN_INTERVAL_UNIT_SECS = {
+  minutes: 60,
+  hours: 3600,
+  days: 86400,
+} as const
+
+export type ScanIntervalUnit = keyof typeof SCAN_INTERVAL_UNIT_SECS
+
+/** The largest exact unit for a positive interval, falling back to minutes. */
+export function scanIntervalUnit(secs: number): ScanIntervalUnit {
+  if (secs > 0) {
+    if (secs % SCAN_INTERVAL_UNIT_SECS.days === 0) return 'days'
+    if (secs % SCAN_INTERVAL_UNIT_SECS.hours === 0) return 'hours'
+  }
+  return 'minutes'
+}
+
 /**
- * A scan interval in the units the Scan schedule's control counts it in:
- * hours where it is a whole number of them, and minutes otherwise, so that
- * 90 minutes reads `90m` where it was set as 90 minutes. Minutes round down,
- * as the control draws them, and an interval under a minute, which only an
- * old store holds, reads in seconds.
+ * A scan interval in the editor's units, rounding minutes down. A legacy
+ * interval under a minute reads in seconds.
  */
 export function humanInterval(secs: number): string {
-  if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}h`
-  if (secs >= 60) return `${Math.floor(secs / 60)}m`
+  if (secs >= SCAN_INTERVAL_UNIT_SECS.minutes) {
+    const unit = scanIntervalUnit(secs)
+    return `${Math.floor(secs / SCAN_INTERVAL_UNIT_SECS[unit])}${unit[0]}`
+  }
   return `${secs}s`
 }
 
@@ -640,8 +656,8 @@ export function lastScan(
  * C4 §3's regime facts, from what this client knows — watch, interval, and
  * last and next scan, in Part C §4.3's order — each beside what it is *about*.
  *
- * The spec's own example reads
- * `watching 156 directories · scanning every 24h · last scan 2h ago, 0 changes`.
+ * The spec's example would now read
+ * `watching 156 directories · scanning every 1d · last scan 2h ago, 0 changes`.
  * Two of those figures are not available here: the directory count and the
  * change count both belong to a scan report, not to a `root` row, so this
  * draws the facts the row does carry and `ScanReport` draws the rest.

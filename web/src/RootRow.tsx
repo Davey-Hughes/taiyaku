@@ -71,6 +71,9 @@ import {
   type Root,
   type RootPatch,
   type RemovalAnswer,
+  SCAN_INTERVAL_UNIT_SECS,
+  scanIntervalUnit,
+  type ScanIntervalUnit,
   type ScanOutcome,
   scanStatus,
   startScan,
@@ -348,18 +351,16 @@ const MIN_EVERY_SECS = 300
 
 /**
  * What choosing Every saves where neither the store nor the row keeps an
- * interval for it: a day, drawn as 24 hours for the admin to change. Saved
- * without waiting for a count, so that the radio reads Every against another
- * choice in the store only while the writes before it, the read it waits for
- * and its own write are out: the interval a row keeps can be older than an
- * Every another tab has saved since, which saving it unread would undo
- * (O319).
+ * interval for it: one day. Saved without waiting for a count, so that the
+ * radio reads Every against another choice in the store only while the
+ * writes before it, the read it waits for and its own write are out. The
+ * interval a row keeps can be older than an Every another tab has saved
+ * since, which saving it unread would undo (O319).
  */
-const DEFAULT_EVERY_SECS = 86400
-
-/** Seconds in each of Every's units. */
-const UNIT_SECS = { minutes: 60, hours: 3600 } as const
-type Unit = keyof typeof UNIT_SECS
+const DEFAULT_EVERY_SECS = SCAN_INTERVAL_UNIT_SECS.days
+const MIN_EVERY_MINUTES = Math.ceil(
+  MIN_EVERY_SECS / SCAN_INTERVAL_UNIT_SECS.minutes,
+)
 
 /** The Scan schedule's choices, as its radios' values. */
 type Choice = 'automatic' | 'every' | 'off'
@@ -371,7 +372,7 @@ const SCHEDULE = 'Scan schedule'
 const EVERY_BOX = 'scan_every'
 
 /** The one sentence a count the page will not send gets. */
-const BAD_EVERY = `Every has to be a whole number of minutes or hours, at least ${MIN_EVERY_SECS / 60} minutes.`
+const BAD_EVERY = `Use a whole number, at least ${MIN_EVERY_MINUTES} minutes.`
 
 /**
  * The choice a stored interval is drawn as: null Automatic, 0 or less Off,
@@ -383,42 +384,47 @@ function choiceOf(stored: number | null): Choice {
   return stored <= 0 ? 'off' : 'every'
 }
 
-/**
- * The unit Every's count is drawn in: hours where the stored interval is a
- * whole number of them, and minutes otherwise, as for a schedule that is
- * not Every, whose count starts empty.
- */
-function unitOf(stored: number | null): Unit {
-  return stored !== null && stored > 0 && stored % UNIT_SECS.hours === 0
-    ? 'hours'
-    : 'minutes'
+function unitOf(stored: number | null): ScanIntervalUnit {
+  return scanIntervalUnit(stored ?? 0)
 }
 
-/** Every's count as drawn: the stored interval in its unit, rounded down. */
+function boundEveryCount(count: number, unit: ScanIntervalUnit): number {
+  return unit === 'minutes' ? Math.max(count, MIN_EVERY_MINUTES) : count
+}
+
+/** Every's count as drawn, with the same minutes floor the scheduler uses. */
 function countOf(stored: number | null): string {
   if (choiceOf(stored) !== 'every') return ''
-  return String(Math.floor((stored as number) / UNIT_SECS[unitOf(stored)]))
+  const unit = unitOf(stored)
+  const count = Math.floor((stored as number) / SCAN_INTERVAL_UNIT_SECS[unit])
+  return String(boundEveryCount(count, unit))
 }
 
 /**
- * The seconds Every's count asks for in `unit`: nothing for an empty box, or
- * for one at `stored` where that is at least the minimum, and `BAD_EVERY` for
- * an entry that is not a whole number, that the box cannot read, or that is
- * under the minimum.
+ * Commit the entered count in `unit`, applying the minutes floor to the box
+ * even when the result already matches `stored` and needs no write.
  */
 function everySecs(
   stored: number | null,
   box: HTMLInputElement,
-  unit: Unit,
+  unit: ScanIntervalUnit,
 ): number | typeof BAD_EVERY | undefined {
   // `<input type=number>` reads an unparseable entry such as `12e` as `''`,
   // the same as an emptied box, which sends nothing. `badInput` is the only
   // thing that tells them apart.
   if (box.validity.badInput) return BAD_EVERY
   if (box.value === '') return undefined
-  const count = Number(box.value)
-  const secs = count * UNIT_SECS[unit]
-  if (!Number.isInteger(count) || secs < MIN_EVERY_SECS) return BAD_EVERY
+  const entered = box.valueAsNumber
+  const count = boundEveryCount(entered, unit)
+  const secs = count * SCAN_INTERVAL_UNIT_SECS[unit]
+  if (
+    !Number.isInteger(count) ||
+    !Number.isSafeInteger(secs) ||
+    secs < MIN_EVERY_SECS
+  ) {
+    return BAD_EVERY
+  }
+  if (count !== entered) box.valueAsNumber = count
   if (secs === stored) return undefined
   return secs
 }
@@ -431,7 +437,7 @@ function everySecs(
 function leftPatch(
   row: Root,
   box: HTMLInputElement | HTMLTextAreaElement,
-  unit: Unit,
+  unit: ScanIntervalUnit,
   stored: number | null,
 ): RootPatch | undefined {
   const field = TEXT_FIELDS.find((one) => one.name === box.name)
@@ -698,12 +704,9 @@ export function RootRow({
    */
   const [choice, setChoice] = useState(() => choiceOf(root.scan_interval_secs))
   const [unit, setUnit] = useState(() => unitOf(root.scan_interval_secs))
-  /**
-   * Every's count as its box holds it, which the unit's words agree with.
-   * The box is not controlled by it: it starts the box, which is drawn
-   * afresh, by `boxDraw`, whenever the schedule is drawn from the row.
-   */
+  /** The starting count for the box redrawn by `boxDraw`. */
   const [count, setCount] = useState(() => countOf(root.scan_interval_secs))
+  const [invalidEvery, setInvalidEvery] = useState(false)
   const [boxDraw, setBoxDraw] = useState(0)
   /** The choice and unit as last drawn, for an answer or a going that comes after. */
   const choiceNow = useRef(choice)
@@ -712,8 +715,12 @@ export function RootRow({
   unitNow.current = unit
   /** Every's count box, which its unit's change sends. */
   const everyBox = useRef<HTMLInputElement>(null)
+  const everyUnit = useRef<HTMLSelectElement>(null)
   /** The schedule as the row draws `stored`, Every's count in a box afresh. */
   const drawSchedule = useCallback((stored: number | null) => {
+    // A discarded draft must not be sent as the row goes.
+    edited.current.delete(EVERY_BOX)
+    setInvalidEvery(false)
     setChoice(choiceOf(stored))
     setUnit(unitOf(stored))
     setCount(countOf(stored))
@@ -768,8 +775,7 @@ export function RootRow({
   // The same for the Scan schedule, unless the read brings back this row's
   // own write (`sentSchedules`), which also settles each written before it.
   // Every's count is drawn afresh with it, so that the count and its unit
-  // always say one interval. A count typed in the box this replaces or
-  // takes away is no longer on the page, so it is not sent as the row goes.
+  // always say one interval.
   useEffect(() => {
     const stored = root.scan_interval_secs
     if (choiceOf(stored) === 'every') {
@@ -784,7 +790,6 @@ export function RootRow({
     }
     sent.length = 0
     drawSchedule(stored)
-    edited.current.delete(EVERY_BOX)
   }, [root.scan_interval_secs, drawSchedule])
 
   // Read by the edits sent as the row goes, which answer after it has.
@@ -1067,30 +1072,23 @@ export function RootRow({
    * not.
    */
   const chooseSchedule = (next: Choice) => {
-    // A count typed in and not left goes with Every's box: sent as the row
-    // goes, it would undo this choice.
-    edited.current.delete(EVERY_BOX)
-    setChoice(next)
     const refused = () => {
       // A radio left on a refused choice says the store holds what it does
       // not, and a press on it sends nothing, since a checked radio fires no
       // change; so it goes back, as the checkbox does. Not over a choice
-      // made since, which has its own answer coming. A count typed in the box
-      // this takes away goes with it, as a read's does.
+      // made since, which has its own answer coming.
       if (choiceNow.current === next) {
-        edited.current.delete(EVERY_BOX)
         drawSchedule(knownInterval(sentSchedules.current, latest.current))
       }
     }
     if (next !== 'every') {
-      saveSchedule(next === 'off' ? 0 : null, refused)
+      const secs = next === 'off' ? 0 : null
+      drawSchedule(secs)
+      saveSchedule(secs, refused)
       return
     }
     const kept = everyKept.current ?? DEFAULT_EVERY_SECS
-    // In its unit, so that the count the box starts with and the unit
-    // beside it say the same interval.
-    setUnit(unitOf(kept))
-    setCount(countOf(kept))
+    drawSchedule(kept)
     scheduleWords.current += 1
     const word = scheduleWords.current
     everyWord.current = word
@@ -1110,11 +1108,7 @@ export function RootRow({
           return
         }
         const secs = stored ?? everyKept.current ?? DEFAULT_EVERY_SECS
-        if (secs !== kept) {
-          // A count typed in the box this replaces goes, as a read's does.
-          edited.current.delete(EVERY_BOX)
-          drawSchedule(secs)
-        }
+        if (secs !== kept) drawSchedule(secs)
         saveSchedule(secs, refused)
       })
   }
@@ -1149,16 +1143,17 @@ export function RootRow({
   }
 
   /** Send Every's count in `inUnit`, or say why it is not sent. */
-  const sendEvery = (box: HTMLInputElement, inUnit: Unit) => {
+  const sendEvery = (box: HTMLInputElement, inUnit: ScanIntervalUnit) => {
     const secs = everySecs(
       knownInterval(sentSchedules.current, root),
       box,
       inUnit,
     )
     if (typeof secs === 'string') {
-      setFailure(secs)
+      setInvalidEvery(true)
       return
     }
+    setInvalidEvery(false)
     if (secs === undefined) return
     setFailure(undefined)
     saveSchedule(secs, () => {
@@ -1168,11 +1163,23 @@ export function RootRow({
       // Kept for a retry only where the store holds Every: otherwise the
       // radio would read Every against the choice the store holds.
       const known = knownInterval(sentSchedules.current, latest.current)
-      if (choiceOf(known) !== 'every') {
-        edited.current.delete(EVERY_BOX)
-        drawSchedule(known)
-      }
+      if (choiceOf(known) !== 'every') drawSchedule(known)
     })
+  }
+
+  const leaveEvery = (e: FocusEvent<HTMLInputElement | HTMLSelectElement>) => {
+    const box = everyBox.current
+    // The count and unit are one draft. Leave the raw count for a unit
+    // change to interpret before applying its floor.
+    if (
+      box === null ||
+      e.relatedTarget === box ||
+      e.relatedTarget === everyUnit.current ||
+      !edited.current.delete(EVERY_BOX)
+    ) {
+      return
+    }
+    sendEvery(box, unit)
   }
 
   const textRow = (field: TextField) => (
@@ -1211,6 +1218,22 @@ export function RootRow({
     </Row>
   )
 
+  const facts = regimeFacts(root, probe, running)
+  const scheduleFactSpace: Partial<Record<string, [string, string?]>> = {
+    // A positive i64 in minutes can take 18 digits and the widest unit
+    // letter. Use the widest bundled digit if the tabular face falls back.
+    'scan every': ['automatic', '888888888888888888m'],
+    'next scan': [root.last_scan_at ? inUtc(root.last_scan_at) : 'due', 'off'],
+  }
+  if (root.last_scan_at === null && !running) {
+    const [, , lastOff] = regimeFacts(
+      { ...root, scan_interval_secs: 0 },
+      probe,
+      running,
+    )
+    scheduleFactSpace['last scan'] = [lastOff.value]
+  }
+
   return (
     <>
       <PageHeader
@@ -1224,12 +1247,17 @@ export function RootRow({
         description={
           <>
             <dl ref={factEnds} className="regime">
-              {regimeFacts(root, probe, running).map(({ label, value }) => (
-                <div key={label}>
-                  <dt>{label}</dt>
-                  <dd>{value}</dd>
-                </div>
-              ))}
+              {facts.map(({ label, value }) => {
+                const [space, also] = scheduleFactSpace[label] ?? []
+                return (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd data-schedule-space={space} data-schedule-also={also}>
+                      {space === undefined ? value : <span>{value}</span>}
+                    </dd>
+                  </div>
+                )
+              })}
             </dl>
             {alsoIn.length > 0 && (
               <p className="also-in">
@@ -1341,7 +1369,24 @@ export function RootRow({
       <Section title="How it is scanned">
         <Row
           label={SCHEDULE}
-          help={`Every is at least ${MIN_EVERY_SECS / 60} minutes. With Off, the server scans it only when Scan directory or Scan library is pressed.`}
+          help={
+            <>
+              <span className="scan-schedule-minimum">
+                <span aria-hidden={invalidEvery || undefined}>
+                  Every is at least {MIN_EVERY_MINUTES} minutes.
+                </span>
+                <span
+                  className="scan-schedule-refusal"
+                  aria-hidden={!invalidEvery || undefined}
+                  role={invalidEvery ? 'alert' : undefined}
+                >
+                  {BAD_EVERY}
+                </span>
+              </span>{' '}
+              With Off, the server scans it only when Scan directory or Scan
+              library is pressed.
+            </>
+          }
           group="radiogroup"
         >
           {(ids) => (
@@ -1369,59 +1414,46 @@ export function RootRow({
                   />
                   <span>Every</span>
                 </label>
-                {choice === 'every' && (
-                  <>
-                    <input
-                      key={boxDraw}
-                      ref={everyBox}
-                      type="number"
-                      name={EVERY_BOX}
-                      aria-label="Scan every"
-                      aria-describedby={ids.help}
-                      min="1"
-                      step="1"
-                      defaultValue={count}
-                      onFocus={() => {
-                        edited.current.delete(EVERY_BOX)
-                      }}
-                      onChange={(e) => {
-                        edited.current.set(EVERY_BOX, e.target)
-                        setCount(e.target.value)
-                      }}
-                      onBlur={(e) => {
-                        // Nothing typed since this box was focused: nothing
-                        // to send, though its count may be the stored
-                        // interval rounded down and so not equal to it.
-                        if (!edited.current.has(EVERY_BOX)) return
-                        edited.current.delete(EVERY_BOX)
-                        sendEvery(e.target, unit)
-                      }}
-                    />
-                    <select
-                      name="scan_every_unit"
-                      aria-label="Scan every unit"
-                      aria-describedby={ids.help}
-                      value={unit}
-                      onChange={(e) => {
-                        const next = e.target.value as Unit
-                        setUnit(next)
-                        // Sent with its unit now, so not again as the row
-                        // goes.
-                        edited.current.delete(EVERY_BOX)
-                        if (everyBox.current !== null) {
-                          sendEvery(everyBox.current, next)
-                        }
-                      }}
-                    >
-                      <option value="minutes">
-                        {Number(count) === 1 ? 'minute' : 'minutes'}
-                      </option>
-                      <option value="hours">
-                        {Number(count) === 1 ? 'hour' : 'hours'}
-                      </option>
-                    </select>
-                  </>
-                )}
+                <input
+                  key={boxDraw}
+                  ref={everyBox}
+                  type="number"
+                  name={EVERY_BOX}
+                  aria-label="Scan every"
+                  aria-describedby={ids.help}
+                  aria-invalid={invalidEvery || undefined}
+                  min={unit === 'minutes' ? MIN_EVERY_MINUTES : 1}
+                  step="1"
+                  defaultValue={count}
+                  disabled={choice !== 'every'}
+                  onChange={(e) => {
+                    edited.current.set(EVERY_BOX, e.target)
+                  }}
+                  onBlur={leaveEvery}
+                />
+                <select
+                  ref={everyUnit}
+                  name="scan_every_unit"
+                  aria-label="Scan every unit"
+                  aria-describedby={ids.help}
+                  value={unit}
+                  disabled={choice !== 'every'}
+                  onChange={(e) => {
+                    const next = e.target.value as ScanIntervalUnit
+                    setUnit(next)
+                    // Sent with its unit now, so not again as the row
+                    // goes.
+                    edited.current.delete(EVERY_BOX)
+                    if (everyBox.current !== null) {
+                      sendEvery(everyBox.current, next)
+                    }
+                  }}
+                  onBlur={leaveEvery}
+                >
+                  <option value="minutes">minutes</option>
+                  <option value="hours">hours</option>
+                  <option value="days">days</option>
+                </select>
               </div>
               <label>
                 <input
