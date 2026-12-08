@@ -6,6 +6,7 @@ import { playwright } from '@vitest/browser-playwright'
 // rather than a silently ignored block.
 import { defaultExclude, defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
+import { favicons } from './favicons.ts'
 import { stripWoff } from './src/stripWoff.ts'
 
 // taiyaku-wasm is a `link:` dependency, linked into node_modules from
@@ -47,7 +48,7 @@ const TWO_PAGES = 'tests/**/*.spread.browser.test.tsx'
 // `serve` has no browser-specific assumptions today — a constraint the design
 // keeps deliberately, so a native shell can use the same API.
 export default defineConfig(({ isSsrBuild }) => ({
-  plugins: [react()],
+  plugins: isSsrBuild ? [react()] : [react(), favicons()],
   // `@fontsource`'s `.woff` fallbacks, removed before Vite emits them: every
   // browser that can draw the tokens loads the `.woff2` beside each one. See
   // `src/stripWoff.ts`.
