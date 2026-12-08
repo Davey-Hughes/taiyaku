@@ -269,6 +269,30 @@
   overflow-wrap: anywhere;
 }
 
+/* Size a schedule fact for its alternative words in the same cell, so
+   saving a choice cannot rewrap the header above the settings. */
+.page-description .regime dd[data-schedule-space] {
+  display: grid;
+  font-family: var(--font-figures);
+  font-variant-numeric: tabular-nums;
+}
+
+.page-description .regime dd[data-schedule-space] > span,
+.page-description .regime dd[data-schedule-space]::before,
+.page-description .regime dd[data-schedule-also]::after {
+  grid-area: 1 / 1;
+}
+
+.page-description .regime dd[data-schedule-space]::before {
+  content: attr(data-schedule-space) / "";
+  visibility: hidden;
+}
+
+.page-description .regime dd[data-schedule-also]::after {
+  content: attr(data-schedule-also) / "";
+  visibility: hidden;
+}
+
 /* What a directory's page says of the other libraries holding it, and of
    the directories around and inside it, under the facts and a step from
    them, as the facts are a step from the title. */
@@ -597,9 +621,8 @@ fieldset.settings-group:has(
   gap: var(--space-2);
 }
 
-/* Every's count and its unit on Every's line, after its label and not in
-   it, each as wide as what it holds: at a row control's own widths each
-   would take a line of its own under the label. */
+/* Every's count and unit sit after its label. Reserve the same width
+   whether they are disabled or showing a chosen interval. */
 .settings-choices .scan-every {
   display: flex;
   flex-wrap: wrap;
@@ -607,12 +630,31 @@ fieldset.settings-group:has(
   gap: var(--space-2);
 }
 
-.settings-choices .scan-every > input {
+.settings-choices .scan-every > :is(input, select) {
   width: 6rem;
 }
 
-.settings-choices .scan-every > select {
-  width: auto;
+/* The longer hint sets the space so showing the refusal never moves the row. */
+.scan-schedule-minimum {
+  display: grid;
+}
+
+.scan-schedule-minimum > span {
+  grid-area: 1 / 1;
+}
+
+.scan-schedule-minimum > [aria-hidden="true"] {
+  visibility: hidden;
+}
+
+.scan-schedule-refusal {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.settings-choices .scan-every > input[aria-invalid="true"] {
+  border-color: var(--danger);
+  box-shadow: inset 0 0 0 1px var(--danger);
 }
 
 /* A box too narrow for a label beside its control puts the label above.

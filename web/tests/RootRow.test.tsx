@@ -295,7 +295,7 @@ describe('RootRow', () => {
     // defaulted to a claim either way).
     expect(pairs).toEqual([
       ['watch', 'unknown — probed when a directory is added'],
-      ['scan every', '24h'],
+      ['scan every', '1d'],
       ['last scan', 'never'],
       ['next scan', 'due'],
     ])
@@ -483,7 +483,7 @@ describe('RootRow', () => {
         next_scan_at: '2026-11-24 10:00:00',
       })
       const facts = () => factsOf(host)
-      const scanEvery = ['scan every', '24h']
+      const scanEvery = ['scan every', '1d']
       const nextScan = ['next scan', inUtc('2026-11-24 10:00:00')]
       expect(facts().slice(1)).toEqual([
         scanEvery,
@@ -1418,11 +1418,11 @@ const chosen = (host: HTMLElement) =>
     .find((radio) => radio.checked)
     ?.closest('label')?.textContent
 
-/** Every's count, drawn only while Every is chosen. */
+/** Every's count. */
 const everyBox = (host: HTMLElement) =>
   host.querySelector<HTMLInputElement>('input[name="scan_every"]')
 
-/** Every's unit, drawn only while Every is chosen. */
+/** Every's unit. */
 const everyUnit = (host: HTMLElement) =>
   host.querySelector<HTMLSelectElement>('select[name="scan_every_unit"]')
 
@@ -1444,7 +1444,7 @@ async function choose(host: HTMLElement, words: string) {
 }
 
 /** Pick Every's unit from its list, touching nothing else. */
-async function pickUnit(host: HTMLElement, unit: 'minutes' | 'hours') {
+async function pickUnit(host: HTMLElement, unit: 'minutes' | 'hours' | 'days') {
   const select = everyUnit(host)
   if (!select) throw new Error('no unit drawn')
   await act(async () => {
@@ -1475,6 +1475,12 @@ const scheduleOf = (host: HTMLElement) => [
   everyUnit(host)?.value,
 ]
 
+function expectInactiveEvery(host: HTMLElement, choice: 'Automatic' | 'Off') {
+  expect(scheduleOf(host)).toEqual([choice, '', 'minutes'])
+  expect(everyBox(host)?.disabled).toBe(true)
+  expect(everyUnit(host)?.disabled).toBe(true)
+}
+
 /** Make Every's box report an entry it cannot read, as `12e` is. */
 function unreadable(host: HTMLElement) {
   const box = everyBox(host)
@@ -1490,16 +1496,16 @@ const alertOf = (host: HTMLElement) =>
   host.querySelector('[role="alert"]')?.textContent
 
 /** The sentence a count the page will not send gets, written out. */
-const UNDER_MINIMUM =
-  'Every has to be a whole number of minutes or hours, at least 5 minutes.'
+const UNDER_MINIMUM = 'Use a whole number, at least 5 minutes.'
 
 describe('RootRow, the Scan schedule', () => {
   it('draws a row of three radios, Every’s count and its unit after Every’s label, named and helped as written', async () => {
-    const host = await settle()
+    const host = await settle({ scan_interval_secs: 300 })
     const schedule = row(section(host, 'How it is scanned'), 'Scan schedule')
     const help = helpOf(schedule)
-    expect(help?.textContent).toBe(
-      'Every is at least 5 minutes. With Off, the server scans it only when Scan directory or Scan library is pressed.',
+    expect(help?.textContent).toContain('Every is at least 5 minutes.')
+    expect(help?.textContent).toContain(
+      'With Off, the server scans it only when Scan directory or Scan library is pressed.',
     )
     expect(schedule.querySelector('[role="radiogroup"]')).not.toBeNull()
     expect(
@@ -1520,13 +1526,14 @@ describe('RootRow, the Scan schedule', () => {
       ['type', 'min', 'step', 'aria-label', 'aria-describedby'].map((name) =>
         box.getAttribute(name),
       ),
-    ).toEqual(['number', '1', '1', 'Scan every', help.id])
+    ).toEqual(['number', '5', '1', 'Scan every', help.id])
     expect(
       ['aria-label', 'aria-describedby'].map((name) => unit.getAttribute(name)),
     ).toEqual(['Scan every unit', help.id])
     expect([...unit.options].map((one) => one.textContent)).toEqual([
       'minutes',
       'hours',
+      'days',
     ])
     // After Every's label and outside it, then Off's: a control inside a
     // label is that label's too.
@@ -1545,40 +1552,53 @@ describe('RootRow, the Scan schedule', () => {
     }
   })
 
-  it('draws the stored value as its choice, a count in hours where it is whole hours and in minutes rounded down otherwise, and sends nothing', async () => {
-    const drawn = async (scan_interval_secs: number | null) => {
+  it('draws the stored scan choice and sends nothing', async () => {
+    for (const [scan_interval_secs, choice] of [
+      [null, 'Automatic'],
+      [0, 'Off'],
+      [-60, 'Off'],
+    ] as const) {
       const host = await settle({ scan_interval_secs })
-      return [chosen(host), everyBox(host)?.value, everyUnit(host)?.value]
+      expectInactiveEvery(host, choice)
     }
-    expect(await drawn(null)).toEqual(['Automatic', undefined, undefined])
-    expect(await drawn(0)).toEqual(['Off', undefined, undefined])
-    expect(await drawn(-60)).toEqual(['Off', undefined, undefined])
-    expect(await drawn(86400)).toEqual(['Every', '24', 'hours'])
-    expect(await drawn(900)).toEqual(['Every', '15', 'minutes'])
-    expect(await drawn(5400)).toEqual(['Every', '90', 'minutes'])
-    expect(await drawn(330)).toEqual(['Every', '5', 'minutes'])
     expect(config.patchRoot).not.toHaveBeenCalled()
   })
 
-  it('saves Off as 0 and Automatic as null at once, and draws no count for either', async () => {
+  it.each([
+    [86400, '1', 'days'],
+    [172800, '2', 'days'],
+    [90000, '25', 'hours'],
+    [900, '15', 'minutes'],
+    [5400, '90', 'minutes'],
+    [330, '5', 'minutes'],
+  ])(
+    'draws %i seconds as count %s and unit %s without writing on draw or blur',
+    async (scan_interval_secs, count, unit) => {
+      const host = await settle({ scan_interval_secs })
+      expect(scheduleOf(host)).toEqual(['Every', count, unit])
+      expect(config.patchRoot).not.toHaveBeenCalled()
+      await tabThrough(host, 'scan_every')
+      expect(config.patchRoot).not.toHaveBeenCalled()
+    },
+  )
+
+  it('saves Off as 0 and Automatic as null at once, and disables Every’s fields for both', async () => {
     const host = await settle()
     await choose(host, 'Off')
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 0 }],
     ])
-    expect(chosen(host)).toBe('Off')
-    expect(everyBox(host)).toBeNull()
+    expectInactiveEvery(host, 'Off')
 
     await choose(host, 'Automatic')
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 0 }],
       [3, { scan_interval_secs: null }],
     ])
-    expect(chosen(host)).toBe('Automatic')
-    expect(everyBox(host)).toBeNull()
+    expectInactiveEvery(host, 'Automatic')
   })
 
-  it('saves 24 hours for choosing Every with no interval kept where the store holds none, and draws it in hours, from Automatic and from Off', async () => {
+  it('saves and draws one day when choosing Every without a kept interval, from Automatic and from Off', async () => {
     // A directory each, so that each row's radios are a group of their own.
     for (const [id, scan_interval_secs] of [
       [3, null],
@@ -1589,9 +1609,10 @@ describe('RootRow, the Scan schedule', () => {
       await choose(host, 'Every')
       expect(scheduleOf(host), String(scan_interval_secs)).toEqual([
         'Every',
-        '24',
-        'hours',
+        '1',
+        'days',
       ])
+      expect(everyUnit(host)?.selectedOptions[0]?.textContent).toBe('days')
     }
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 86400 }],
@@ -1615,7 +1636,16 @@ describe('RootRow, the Scan schedule', () => {
     ])
   })
 
-  it('sends nothing for a count under 5 minutes, not whole or unreadable, says why, and sends 5 minutes', async () => {
+  it('saves two days when the count is changed from one day and blurred', async () => {
+    const host = await settle({ scan_interval_secs: 86400 })
+    await edit(host, 'scan_every', '2')
+    expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
+      [3, { scan_interval_secs: 172800 }],
+    ])
+    expect(everyUnit(host)?.selectedOptions[0]?.textContent).toBe('days')
+  })
+
+  it('bounds minutes and refuses fractional counts above the minimum or unreadable counts', async () => {
     const refused = async (
       entry: string,
       over: Partial<config.Root> = { scan_interval_secs: 900 },
@@ -1627,26 +1657,22 @@ describe('RootRow, the Scan schedule', () => {
       await edit(host, 'scan_every', entry)
       return [vi.mocked(config.patchRoot).mock.calls.length, alertOf(host)]
     }
-    for (const entry of ['4', '0', '-5', '1.5']) {
-      expect(await refused(entry), entry).toEqual([0, UNDER_MINIMUM])
-    }
+    expect(await refused('5.5')).toEqual([0, UNDER_MINIMUM])
     // A count of hours that is not whole is refused, though it is whole
     // seconds.
-    expect(await refused('1.5', { scan_interval_secs: 86400 })).toEqual([
+    expect(await refused('1.5', { scan_interval_secs: 7200 })).toEqual([
       0,
       UNDER_MINIMUM,
     ])
     expect(await refused('', {}, unreadable)).toEqual([0, UNDER_MINIMUM])
 
     vi.mocked(config.patchRoot).mockClear()
-    const host = await settle({ scan_interval_secs: 900 })
-    await edit(host, 'scan_every', '4')
-    expect(alertOf(host)).toBe(UNDER_MINIMUM)
-    await edit(host, 'scan_every', '5')
-    expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
-      [3, { scan_interval_secs: 300 }],
-    ])
-    expect(alertOf(host)).toBeUndefined()
+    for (const entry of ['4', '4.5', '0', '-5']) {
+      expect(await refused(entry), entry).toEqual([1, undefined])
+      expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
+        [3, { scan_interval_secs: 300 }],
+      ])
+    }
   })
 
   it('sends nothing and says nothing for an emptied box, nor for one typed back to the stored value', async () => {
@@ -1660,16 +1686,37 @@ describe('RootRow, the Scan schedule', () => {
     expect(alertOf(stored)).toBeUndefined()
   })
 
+  it.each(['104249991375', '1e304'])(
+    'shows the invalid hint when %s days cannot be saved as safe integer seconds',
+    async (count) => {
+      const host = await settle({ scan_interval_secs: 86400 })
+      await edit(host, 'scan_every', count)
+      expect(alertOf(host)).toBe(UNDER_MINIMUM)
+      expect(everyBox(host)?.value).toBe(count)
+      expect(config.patchRoot).not.toHaveBeenCalled()
+    },
+  )
+
+  it('shows the invalid hint when a unit change makes the entered count unsafe', async () => {
+    const host = await settle({ scan_interval_secs: 420 })
+    await typeAndStay(host, 'scan_every', '104249991375')
+    await pickUnit(host, 'days')
+    expect(alertOf(host)).toBe(UNDER_MINIMUM)
+    expect(scheduleOf(host)).toEqual(['Every', '104249991375', 'days'])
+    expect(config.patchRoot).not.toHaveBeenCalled()
+  })
+
   it('sends nothing and says nothing for a box tabbed through untouched, though its count is the stored value rounded down', async () => {
-    // 330 seconds is drawn as 5 minutes, and 90 as 1, so only what was
+    // 330 seconds rounds to 5 minutes, and 90 is bounded to 5, so only what was
     // typed can tell a send from a tab through.
     const five = await settle({ scan_interval_secs: 330 })
     await tabThrough(five, 'scan_every')
-    const one = await settle({ scan_interval_secs: 90 })
-    await tabThrough(one, 'scan_every')
+    const legacy = await settle({ scan_interval_secs: 90 })
+    expect(everyBox(legacy)?.value).toBe('5')
+    await tabThrough(legacy, 'scan_every')
     expect(config.patchRoot).not.toHaveBeenCalled()
     expect(alertOf(five)).toBeUndefined()
-    expect(alertOf(one)).toBeUndefined()
+    expect(alertOf(legacy)).toBeUndefined()
   })
 
   it('draws the server’s refusal in its own words', async () => {
@@ -1696,7 +1743,7 @@ describe('RootRow, the Scan schedule', () => {
       [3, { scan_interval_secs: 0 }],
     ])
     expect(chosen(every)).toBe('Every')
-    expect(everyBox(every)?.value).toBe('24')
+    expect(everyBox(every)?.value).toBe('1')
     expect(alertOf(every)).toBe('the store is locked')
 
     const off = await settle({ scan_interval_secs: 0 })
@@ -1748,9 +1795,12 @@ describe('RootRow, the Scan schedule', () => {
   it('saves the stored interval again, its count refilled, when Every is chosen after this row’s Off, read back or not', async () => {
     const sent = await settle()
     await choose(sent, 'Off')
+    expectInactiveEvery(sent, 'Off')
     await choose(sent, 'Every')
     await flush()
-    expect(scheduleOf(sent)).toEqual(['Every', '24', 'hours'])
+    expect(scheduleOf(sent)).toEqual(['Every', '1', 'days'])
+    expect(everyBox(sent)?.disabled).toBe(false)
+    expect(everyUnit(sent)?.disabled).toBe(false)
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 0 }],
       [3, { scan_interval_secs: 86400 }],
@@ -1811,7 +1861,7 @@ describe('RootRow, the Scan schedule', () => {
       [3, { scan_interval_secs: 0 }],
       [3, { scan_interval_secs: 86400 }],
     ])
-    expect(scheduleOf(host)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(host, 'Off')
     expect(alertOf(host)).toBe('the store is locked')
   })
 
@@ -1826,9 +1876,9 @@ describe('RootRow, the Scan schedule', () => {
     await choose(host, 'Off')
     await choose(host, 'Every')
     await flush()
-    expect(scheduleOf(host)).toEqual(['Every', '24', 'hours'])
+    expect(scheduleOf(host)).toEqual(['Every', '1', 'days'])
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
-      [3, { scan_interval_secs: 43200 }],
+      [3, { scan_interval_secs: 1036800 }],
       [3, { scan_interval_secs: 0 }],
       [3, { scan_interval_secs: 86400 }],
     ])
@@ -1850,7 +1900,7 @@ describe('RootRow, the Scan schedule', () => {
       ),
     )
     await flush()
-    expect(scheduleOf(host)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(host, 'Off')
     await unmountRow()
     await flush()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
@@ -1859,7 +1909,7 @@ describe('RootRow, the Scan schedule', () => {
     ])
   })
 
-  it('sends nothing as the row goes for a count typed while Every’s 24 hours is out, once that is refused, and draws Automatic again', async () => {
+  it('sends nothing as the row goes for a count typed while Every’s one day is out, once that is refused, and draws Automatic again', async () => {
     const LOCKED = new Error(
       '/api/library/roots/3: 500 {"error":"the store is locked"}',
     )
@@ -1870,7 +1920,7 @@ describe('RootRow, the Scan schedule', () => {
     await typeAndStay(automatic, 'scan_every', '12')
     await flush(() => day.reject(LOCKED))
     await flush()
-    expect(scheduleOf(automatic)).toEqual(['Automatic', undefined, undefined])
+    expectInactiveEvery(automatic, 'Automatic')
     await unmountRow()
     await flush()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
@@ -1878,7 +1928,7 @@ describe('RootRow, the Scan schedule', () => {
     ])
   })
 
-  it('goes back to Automatic when its 24 hours and a count left after it are both refused, and keeps a refused count where the store holds Every', async () => {
+  it('goes back to Automatic when its one day and a count left after it are both refused, and keeps a refused count where the store holds Every', async () => {
     const LOCKED = new Error(
       '/api/library/roots/3: 500 {"error":"the store is locked"}',
     )
@@ -1894,9 +1944,9 @@ describe('RootRow, the Scan schedule', () => {
     await flush()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 86400 }],
-      [3, { scan_interval_secs: 10800 }],
+      [3, { scan_interval_secs: 259200 }],
     ])
-    expect(scheduleOf(host)).toEqual(['Automatic', undefined, undefined])
+    expectInactiveEvery(host, 'Automatic')
     expect(alertOf(host)).toBe('the store is locked')
     await unmountRow()
 
@@ -1909,7 +1959,7 @@ describe('RootRow, the Scan schedule', () => {
     expect(alertOf(every)).toBe('the store is locked')
   })
 
-  it('sends nothing as the row goes for a count typed after the 24 hours is refused, once the count before it is refused too', async () => {
+  it('sends nothing as the row goes for a count typed after the one day is refused, once the count before it is refused too', async () => {
     const LOCKED = new Error(
       '/api/library/roots/3: 500 {"error":"the store is locked"}',
     )
@@ -1923,16 +1973,16 @@ describe('RootRow, the Scan schedule', () => {
     await edit(host, 'scan_every', '3')
     await flush(() => day.reject(LOCKED))
     await flush()
-    expect(scheduleOf(host)).toEqual(['Every', '3', 'hours'])
+    expect(scheduleOf(host)).toEqual(['Every', '3', 'days'])
     await typeAndStay(host, 'scan_every', '5')
     await flush(() => count.reject(LOCKED))
     await flush()
-    expect(scheduleOf(host)).toEqual(['Automatic', undefined, undefined])
+    expectInactiveEvery(host, 'Automatic')
     await unmountRow()
     await flush()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 86400 }],
-      [3, { scan_interval_secs: 10800 }],
+      [3, { scan_interval_secs: 259200 }],
     ])
   })
 
@@ -1989,7 +2039,7 @@ describe('RootRow, the Scan schedule', () => {
     await choose(refill, 'Every')
     await flush()
     await flush()
-    expect(scheduleOf(refill)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(refill, 'Off')
     await choose(refill, 'Every')
     await flush()
     expect(intervals()).toEqual([0, 900, 900])
@@ -1998,7 +2048,7 @@ describe('RootRow, the Scan schedule', () => {
 
   it('saves 5 minutes when Every is chosen after Off where the store held less, as the scheduler reads it', async () => {
     const host = await settle({ scan_interval_secs: 60 })
-    expect(scheduleOf(host)).toEqual(['Every', '1', 'minutes'])
+    expect(scheduleOf(host)).toEqual(['Every', '5', 'minutes'])
     await choose(host, 'Off')
     await flush()
     await choose(host, 'Every')
@@ -2026,14 +2076,14 @@ describe('RootRow, the Scan schedule', () => {
     await typeAndStay(host, 'scan_every', '12')
     await flush(() => off.resolve(undefined))
     await readAgain(0)
-    expect(scheduleOf(host)).toEqual(['Every', '12', 'hours'])
+    expect(scheduleOf(host)).toEqual(['Every', '12', 'days'])
     // Still typed in, so sent as the row goes.
     await unmountRow()
     await flush()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 0 }],
       [3, { scan_interval_secs: 86400 }],
-      [3, { scan_interval_secs: 43200 }],
+      [3, { scan_interval_secs: 1036800 }],
     ])
   })
 
@@ -2041,13 +2091,13 @@ describe('RootRow, the Scan schedule', () => {
     // A press on Off leaves the box first, so the count and Off go in turn,
     // and the page reads the row after each answer: the first read can
     // bring back the count while Off is still on its way.
-    const host = await settle()
+    const host = await settle({ scan_interval_secs: 21600 })
     await edit(host, 'scan_every', '12')
     await choose(host, 'Off')
     await readAgain(43200)
-    expect(scheduleOf(host)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(host, 'Off')
     await readAgain(0)
-    expect(scheduleOf(host)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(host, 'Off')
   })
 
   it('goes back to the count this row wrote when Off after it is refused, and keeps it when that count is read back', async () => {
@@ -2056,7 +2106,7 @@ describe('RootRow, the Scan schedule', () => {
       .mockRejectedValueOnce(
         new Error('/api/library/roots/3: 500 {"error":"the store is locked"}'),
       )
-    const host = await settle()
+    const host = await settle({ scan_interval_secs: 21600 })
     await edit(host, 'scan_every', '12')
     await choose(host, 'Off')
     await flush()
@@ -2075,34 +2125,34 @@ describe('RootRow, the Scan schedule', () => {
     expect(scheduleOf(host)).toEqual(['Every', '15', 'minutes'])
     await flush(() => off.resolve(undefined))
     await readAgain(0)
-    expect(scheduleOf(host)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(host, 'Off')
   })
 
   it('sends a count that equals the row as last read when this row has written another since', async () => {
-    // The row still says 24 hours until 12 is read back; the store holds 12.
+    // The row last read one day; the store holds the two days just written.
     const host = await settle()
-    await edit(host, 'scan_every', '12')
+    await edit(host, 'scan_every', '2')
     await flush()
-    await edit(host, 'scan_every', '24')
+    await edit(host, 'scan_every', '1')
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
-      [3, { scan_interval_secs: 43200 }],
+      [3, { scan_interval_secs: 172800 }],
       [3, { scan_interval_secs: 86400 }],
     ])
   })
 
-  it('names the unit to agree with the count: one minute, one hour, and more in the plural', async () => {
+  it('keeps each unit plural as the count changes', async () => {
     const words = (host: HTMLElement) =>
       [...(everyUnit(host)?.options ?? [])].map((one) => one.textContent)
     const hour = await settle({ scan_interval_secs: 3600 })
-    expect(words(hour)).toEqual(['minute', 'hour'])
+    expect(words(hour)).toEqual(['minutes', 'hours', 'days'])
     await typeAndStay(hour, 'scan_every', '2')
-    expect(words(hour)).toEqual(['minutes', 'hours'])
+    expect(words(hour)).toEqual(['minutes', 'hours', 'days'])
     await typeAndStay(hour, 'scan_every', '1')
-    expect(words(hour)).toEqual(['minute', 'hour'])
+    expect(words(hour)).toEqual(['minutes', 'hours', 'days'])
     await typeAndStay(hour, 'scan_every', '')
-    expect(words(hour)).toEqual(['minutes', 'hours'])
+    expect(words(hour)).toEqual(['minutes', 'hours', 'days'])
     await readAgain(60)
-    expect(words(hour)).toEqual(['minute', 'hour'])
+    expect(words(hour)).toEqual(['minutes', 'hours', 'days'])
     expect(everyUnit(hour)?.value).toBe('minutes')
   })
 })
@@ -2134,15 +2184,15 @@ describe('RootRow, Every chosen on a page older than the store (O319)', () => {
       .mocked(config.patchRoot)
       .mock.calls.map(([, patch]) => patch.scan_interval_secs)
 
-  it('chooses Every on a page that read Automatic, after another tab saved Every 6 hours, and saves 6 hours', async () => {
+  it('chooses Every on a page that read Automatic, after another tab saved Every two days, and saves two days', async () => {
     const host = await stale()
-    vi.mocked(config.listRoots).mockResolvedValue(listing(21600))
+    vi.mocked(config.listRoots).mockResolvedValue(listing(172800))
     await choose(host, 'Every')
     await flush()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
-      [3, { scan_interval_secs: 21600 }],
+      [3, { scan_interval_secs: 172800 }],
     ])
-    expect(scheduleOf(host)).toEqual(['Every', '6', 'hours'])
+    expect(scheduleOf(host)).toEqual(['Every', '2', 'days'])
   })
 
   it('saves the interval kept where the store holds no Every', async () => {
@@ -2168,7 +2218,7 @@ describe('RootRow, Every chosen on a page older than the store (O319)', () => {
     await flush(() => read.resolve(listing(21600)))
     await flush()
     expect(intervals()).toEqual([0])
-    expect(scheduleOf(host)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(host, 'Off')
   })
 
   it.each([
@@ -2258,7 +2308,7 @@ describe('RootRow, Every chosen on a page older than the store (O319)', () => {
     await flush(() => read.resolve(listing(0)))
     await flush()
     expect(intervals()).toEqual([])
-    expect(scheduleOf(host)).toEqual(['Off', undefined, undefined])
+    expectInactiveEvery(host, 'Off')
   })
 
   it('only the newer Every saves when a read of the row, not a write, comes between the two choices', async () => {
@@ -2281,12 +2331,16 @@ describe('RootRow, Every chosen on a page older than the store (O319)', () => {
     expect(scheduleOf(host)).toEqual(['Every', '1', 'hours'])
   })
 
-  it('sends no count typed in the box Every’s read draws afresh, as the row goes', async () => {
+  it('sends no count replaced by Every’s read while the unit picker is focused', async () => {
     const read = deferred<Listing>()
     vi.mocked(config.listRoots).mockReturnValueOnce(read.promise)
     const host = await stale()
     await choose(host, 'Every')
+    await act(async () => everyBox(host)?.focus())
     await typeAndStay(host, 'scan_every', '12')
+    await act(async () => everyUnit(host)?.focus())
+    expect(document.activeElement).toBe(everyUnit(host))
+    expect(intervals()).toEqual([])
     await flush(() => read.resolve(listing(21600)))
     await flush()
     expect(scheduleOf(host)).toEqual(['Every', '6', 'hours'])
@@ -2965,19 +3019,23 @@ describe('RootRow, an edit still in its box when the row goes', () => {
     expect(onChanged).toHaveBeenCalledTimes(3)
   })
 
-  it('sends Every’s count in the unit drawn, hours as hours, and a count typed after choosing Every in the hours it saved', async () => {
-    const hours = await settle()
+  it('sends Every’s count in the unit drawn, hours as hours and the default after choosing Every as days', async () => {
+    const hours = await settle({ scan_interval_secs: 3600 })
     await typeAndStay(hours, 'scan_every', '2')
     await unmountRow()
     const chosenNow = await settle({ scan_interval_secs: null })
     await choose(chosenNow, 'Every')
     await typeAndStay(chosenNow, 'scan_every', '10')
+    expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
+      [3, { scan_interval_secs: 7200 }],
+      [3, { scan_interval_secs: 86400 }],
+    ])
     await unmountRow()
     await flush()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 7200 }],
       [3, { scan_interval_secs: 86400 }],
-      [3, { scan_interval_secs: 36000 }],
+      [3, { scan_interval_secs: 864000 }],
     ])
   })
 
@@ -2998,26 +3056,71 @@ describe('RootRow, an edit still in its box when the row goes', () => {
   })
 
   it('sends a count once when its unit was changed before the row went', async () => {
-    const host = await settle({ scan_interval_secs: 900 })
-    await typeAndStay(host, 'scan_every', '10')
-    await pickUnit(host, 'hours')
-    expect(config.patchRoot).toHaveBeenCalledTimes(1)
+    const host = await settle({ scan_interval_secs: 7200 })
+    await pickUnit(host, 'days')
+    expect(scheduleOf(host)).toEqual(['Every', '2', 'days'])
+    expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
+      [3, { scan_interval_secs: 172800 }],
+    ])
     await unmountRow()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
-      [3, { scan_interval_secs: 36000 }],
+      [3, { scan_interval_secs: 172800 }],
     ])
   })
+
+  it('sends a pending count in its old unit when the row goes with the picker focused', async () => {
+    const host = await settle({ scan_interval_secs: 420 })
+    await act(async () => everyBox(host)?.focus())
+    await typeAndStay(host, 'scan_every', '2')
+    await act(async () => everyUnit(host)?.focus())
+    expect(document.activeElement).toBe(everyUnit(host))
+    expect(config.patchRoot).not.toHaveBeenCalled()
+
+    await unmountRow()
+    expect(config.patchRoot).toHaveBeenCalledExactlyOnceWith(3, {
+      scan_interval_secs: 300,
+    })
+  })
+
+  it.each(['104249991375', '1e304'])(
+    'sends nothing when the row goes with %s days pending',
+    async (count) => {
+      const host = await settle({ scan_interval_secs: 86400 })
+      await typeAndStay(host, 'scan_every', count)
+      await unmountRow()
+      expect(config.patchRoot).not.toHaveBeenCalled()
+    },
+  )
 
   it('sends no count typed in before Off was chosen by a click that left the box focused', async () => {
     // A mouse leaves the box before its click lands, which sends the count
     // first (`Config.browser.test.tsx`). `HTMLElement.click()` moves no
     // focus, so the count is still typed in when Off is chosen.
-    const host = await settle({ scan_interval_secs: 900 })
+    const host = await settle({ scan_interval_secs: 172800 })
     await typeAndStay(host, 'scan_every', '10')
+    expect(scheduleOf(host)).toEqual(['Every', '10', 'days'])
     await choose(host, 'Off')
+    await flush()
+    expectInactiveEvery(host, 'Off')
     await unmountRow()
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 0 }],
+    ])
+  })
+
+  it('refills Every from the kept two days rather than the draft discarded on Off', async () => {
+    const host = await settle({ scan_interval_secs: 172800 })
+    await typeAndStay(host, 'scan_every', '10')
+    expect(scheduleOf(host)).toEqual(['Every', '10', 'days'])
+    await choose(host, 'Off')
+    await flush()
+    expectInactiveEvery(host, 'Off')
+    await choose(host, 'Every')
+    await flush()
+    expect(scheduleOf(host)).toEqual(['Every', '2', 'days'])
+    expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
+      [3, { scan_interval_secs: 0 }],
+      [3, { scan_interval_secs: 172800 }],
     ])
   })
 
@@ -3035,18 +3138,18 @@ describe('RootRow, an edit still in its box when the row goes', () => {
     await flush(() => off.resolve(undefined))
     await flush()
     await flush()
-    // No 24 hours: Every reads the store only once Off is answered, and the
+    // No default day: Every reads the store only once Off is answered, and the
     // count sent as the row went is a newer word, which it yields to.
     expect(vi.mocked(config.patchRoot).mock.calls).toEqual([
       [3, { scan_interval_secs: 0 }],
-      [3, { scan_interval_secs: 43200 }],
+      [3, { scan_interval_secs: 1036800 }],
     ])
   })
 
-  it('sends no count typed in a box the row has since drawn afresh or taken away', async () => {
+  it('sends no count typed before a read replaces or disables Every’s fields', async () => {
     // A row read again with another interval, from elsewhere, draws a new
     // box, in its own unit, over the count typed; and a row read again as
-    // Off draws none.
+    // Off clears and disables it.
     const again = (scan_interval_secs: number) =>
       act(async () => {
         rerender(
@@ -3069,7 +3172,7 @@ describe('RootRow, an edit still in its box when the row goes', () => {
     const taken = await settle({ scan_interval_secs: 900 })
     await typeAndStay(taken, 'scan_every', '30')
     await again(0)
-    expect(everyBox(taken)).toBeNull()
+    expectInactiveEvery(taken, 'Off')
     await unmountRow()
     expect(config.patchRoot).not.toHaveBeenCalled()
   })
@@ -3093,7 +3196,7 @@ describe('RootRow, an edit still in its box when the row goes', () => {
     await typeAndStay(host, 'edition_key', 'enx')
     await typeAndStay(host, 'edition_key', 'en')
     await typeAndStay(host, 'scan_every', '10')
-    await typeAndStay(host, 'scan_every', '24')
+    await typeAndStay(host, 'scan_every', '1')
     await unmountRow()
     expect(config.patchRoot).not.toHaveBeenCalled()
   })
@@ -3111,11 +3214,13 @@ describe('RootRow, an edit still in its box when the row goes', () => {
     expect(config.patchRoot).not.toHaveBeenCalled()
   })
 
-  it('sends no count under 5 minutes', async () => {
+  it('sends the minimum for a lower minute count typed before leaving', async () => {
     const host = await settle({ scan_interval_secs: 900 })
     await typeAndStay(host, 'scan_every', '4')
     await unmountRow()
-    expect(config.patchRoot).not.toHaveBeenCalled()
+    expect(config.patchRoot).toHaveBeenCalledExactlyOnceWith(3, {
+      scan_interval_secs: 300,
+    })
   })
 
   it('sends no count the box could not read', async () => {

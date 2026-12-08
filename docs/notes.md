@@ -37369,3 +37369,33 @@ within half a pixel at 1280 and 390 px, together and apart, with full and
 clipped titles. Before the shared tracks the full-title mixed row at
 1280 px differed by 72.75 px. A shorter row uses less title space, and
 opening a book's details panel leaves the tiles in place.
+
+## O707 and O708: directory scan schedules (2026-12-08)
+
+Every's count and unit stay visible. Automatic and Off show a blank count
+and minutes in disabled fields. Every first shows the kept interval, or
+one day by default, and reads the current schedule before writing.
+The facts above the form reserve space for the full supported interval
+range from the first draw. This can make them wrap earlier, but keeps
+the form in place through a radio change, a read that returns a wider
+interval, and the saved summary. The visible facts still describe the
+saved schedule.
+
+The editor and the two summaries share a conversion that prefers exact
+days, then hours. Opening an existing interval does not write it:
+`90000` seconds draws as 25 hours and `330` draws as 5 minutes without
+rounding the saved value.
+Moving between the count and unit does not save. A unit change interprets
+the entered count in the new unit; leaving both fields without changing
+units commits in the old one. In minutes, a count below five (including
+4.5) is brought up to five. Fractions that remain after applying that
+floor, unreadable counts, and counts that cannot be saved as safe integer
+seconds show a warning in the existing schedule hint without shifting
+the form.
+
+Chromium checks absolute form positions and unchanged scroll at desktop
+and 390 px, and checks the wider refill at 454 px and near the interval
+limit at 390 px. At 454 px the form moved 21 px on the authoritative read
+before the fixed reservation; the same case passes with it. The tests
+also cover keyboard order and the count write followed by the Off write.
+The owner accepted the schedule on the combined live preview.

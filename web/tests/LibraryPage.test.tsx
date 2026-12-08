@@ -1094,7 +1094,7 @@ describe('LibraryPage, a library and its directories', () => {
     ).toEqual([
       {
         links: [['/media/Manga/Volumes', '/config/libraries/Manga/dirs/1']],
-        cells: ['/media/Manga/Volumes', '24h', 'Never', ''],
+        cells: ['/media/Manga/Volumes', '1d', 'Never', ''],
       },
       {
         links: [['/media/Manga/Chapters', '/config/libraries/Manga/dirs/4']],

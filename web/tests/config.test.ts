@@ -59,8 +59,10 @@ describe('TABS', () => {
 })
 
 describe('humanInterval', () => {
-  it('reads a day as hours, not 86400 seconds', () => {
-    expect(humanInterval(86400)).toBe('24h')
+  it('reads whole days as days and other whole hours as hours', () => {
+    expect(humanInterval(86400)).toBe('1d')
+    expect(humanInterval(172800)).toBe('2d')
+    expect(humanInterval(90000)).toBe('25h')
   })
 
   it('reads a quarter hour as minutes', () => {
