@@ -1902,8 +1902,10 @@ mod names {
     fn zip_reads(name: &[u8]) -> String {
         let placeholder = "x".repeat(name.len());
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        // Not the time of writing: its DOS bytes can be 0x78, which the count below would find.
         let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+            .compression_method(zip::CompressionMethod::Stored)
+            .last_modified_time(zip::DateTime::default());
         zip.start_file(placeholder.as_str(), options)
             .expect("the entry starts");
         zip.write_all(b"page").expect("the entry writes");
