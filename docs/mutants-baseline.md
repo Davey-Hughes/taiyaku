@@ -187,6 +187,12 @@ it mutates only changed code and takes minutes.
 | 2026-12-05 | content matching PR 5b, chapters in the match pass, `--since` the branch's base, started 15:36 UTC (266 mutants) and stopped by a 2 h tool limit after 222; the other 44 by `--file crates/taiyaku-serve/src/match_pass/chapters.rs` (38 mutants, 49 m) and the 6 of `volume_match.rs` put wrong by hand | **Over the 266: 212 caught, 30 unviable, 24 missed, 0 timeouts; both runs' unmutated baselines passed.** The `--since` run tested 222 (171 caught, 28 unviable, 23 missed), the file sweep 38 (35 caught, 2 unviable, 1 missed), and the 6 by hand (`leaders`' `!` deleted, `votes` as five constant maps) each fail 7 to 22 `taiyaku-serve` tests. 29 of the unviable replace a body with a `Default` the type does not derive and one puts `\|\|` in a let chain (`chapter_name.rs:184:9`); `NewChapterPair::turned`, the one function with no viable mutant, was put wrong by hand five ways, and each fails `a_same_number_pair_is_kept_smaller_digest_first`. Of the 24 missed, 21 are in `taiyaku-read`'s `chapter_name.rs`, and cargo-mutants runs only the mutated package's tests (O87); seven `taiyaku-read` tests kill them now, and `--file crates/taiyaku-read/src/chapter_name.rs` then found 98 caught, 5 unviable and no survivor outside the baseline. `match_pass/chapters.rs:40:34`, `read`'s `&&` as `\|\|`, was a real gap: with it a volume pair under `IN_VOLUME_BAR` anchored its chapter, so a volume arriving would not look the chapter up again; `a_chapter_paired_with_its_volume_under_the_bar_is_re_checked_by_a_new_volume` kills it. The other two are equivalent and accepted below: `chapter_matches.rs:273:69` and `match_pass.rs:947:10`. |
 | 2026-12-05 | content matching PR 5b, chapters in the match pass, the whole sweep again: `--since` the branch's base, run before its restack onto main (266 mutants, 2 h) | **235 caught, 29 unviable, 2 missed; the unmutated baseline passed, and no survivor outside the baseline.** The 2 missed are the equivalents accepted below, `chapter_matches.rs:273:69` and `match_pass.rs:947:10`. |
 | 2026-12-06 | books with no series PR 2, `--since main` over the whole branch, started 06:49 UTC (297 mutants, 4 h), with no `RUST_TEST_THREADS` | **236 caught, 55 unviable, 6 missed, 0 timeouts; the unmutated baseline passed.** Each of the 6 missed is killed by a test added after the sweep, watched failing with its mutant put in by hand: `Group::named` as `""` and as `"xyzzy"` (`derive.rs:1785:9`), which names a group in a derive's refusal, by `a_failed_write_of_a_book_in_no_series_names_its_file`; `frozen_shape` as `Ok(Default::default())` (`:1921:5`) by `preview/tests.rs`' `a_paused_series_directory_is_previewed_as_its_derive_reads_it`; and in `rules/shape.rs`, `Shape::of`'s `!` (`:71:24`), equivalent where every directory has an entry of its own, by `every_directory_above_a_book_is_a_container` over some of a root's entries, its `>` as `>=` (`:83:56`) by `a_directory_of_no_pages_is_no_book`, and `Shape::read`'s `==` as `!=` (`:114:34`) by `read_takes_the_roots_nested_in_its_own`. Of the 55 unviable, 54 replace a body with a `Default` or a constructor the type lacks and one makes `rel_paths_by_series`' `&&` a `\|\|`. Five functions had no viable mutant: `RuleKind::from_str`, `Engine::compile`, `fields_settable_by`, `fill::derive_filling_at` and `proposals::accept_with`. Put wrong by hand on 2026-12-06, the first three fail tests: without the `builtin-series` arm 13 `rules::` tests fail, with `seeded_rule_four` made `false` `seeded_rule_four_gives_a_lone_book_a_series_only_with_a_volume` fails, and with an empty `BuiltinSeries` arm three `preview::` tests fail. The branch changed only a call's argument in `derive_filling_at` and a comment in `accept_with`. |
+| 2026-12-06 | Continue shows the next volume (O809), `--since main` before rebasing onto #372, with `RUST_TEST_THREADS=8 CARGO_INCREMENTAL=0` (55 mutants, 43 m) | **36 caught, 18 unviable, 1 missed, 0 timeouts; the unmutated baseline passed.** The 18 unviable are 15 whole-body replacements asking for an unavailable `Default`, `pair_values` yielding a `&mut _` where `&dyn ToSql` is required, and two replacements putting `\|\|` in a let chain. The one survivor, `next_volume.rs:127:27`, is equivalent and accepted below. |
+| 2026-12-07 | Continue shows the next volume (O809), rebased onto #372: all 55 mutants in the diff from `origin/main`, with `CARGO_INCREMENTAL=0 RUST_TEST_THREADS=8`, against `browse::tests`, `finished::tests` and `next_volume::tests` (8 m); the survivor rerun against all `taiyaku-library` tests | **36 caught, 18 unviable for the same reasons, 1 missed, 0 timeouts; both unmutated baselines passed.** The three modules included a failing test for every prior catch, and caught every one again. The full-package rerun of `next_volume.rs:127:27` also survived; it is accepted below, and no survivor was outside the baseline. |
+| 2026-12-07 | O809 review fixes, `--since origin/main` at #374 (`0228df70`), product tree `693447b4`, full per-package suites with `CARGO_INCREMENTAL=0 RUST_TEST_THREADS=8` | **263 mutants: 176 caught, 58 unviable, 29 missed, 0 timeouts; unmutated baseline passed, script exit 1.** Of the 58 unviable, 50 need an unavailable `Default`, seven put `\|\|` in a let chain, and one yields a mutable reference where a shared `ToSql` reference is required. Three misses are equivalent, including the existing `waiting_series` tie and the two zero-block guards below. The other 26 are real and remain outside the baseline. Existing server tests caught 11 in downstream replays; isolated probes distinguished the other 15. |
+| 2026-12-07 | O809 after 9a–9d and the #377 rebase, `--since d1da5eff` at `3c4de3b2`, full per-package suites | **278 mutants: 208 caught, 66 unviable, 4 missed, 0 timeouts; unmutated baseline passed, script exit 1.** The 26 historical real misses were caught (24 unchanged payloads and two moved predicates). The three known equivalents still match. The new `read_in` retry mutant retains an unverified cache entry after its opened EPUB's stamp changes. It remains outside the baseline. |
+| 2026-12-07 | O809 terminal inline image patch (`2c084cce`), exact delta after the #377 full sweep | **12 rerun: 8 caught, 4 missed; unmutated baseline passed, baseline guard exit 1.** All eight endpoint-helper candidates were caught. The three equivalents and the real retry/cache mutant reproduced. Matching the other 266 payloads to their full-run outcomes gives 208 caught, 66 unviable and 4 missed before the retry witness. |
+| 2026-12-07 | O809 retry/cache witness, one exact replay of `book.rs:1430:78` | `a_book_whose_stamp_changes_during_read_is_not_cached` passes normally and fails the old-slot eviction assertion with the exact `read_in` mutant. The final candidate listing is identical to the patched listing. The #377 full sweep supplies 266 matching outcomes, the delta supplies 11, and this replay supplies one: **278 candidates, 209 caught, 66 unviable, 3 equivalent misses, 0 timeouts.** The baseline guard accepts all three remaining misses. |
 
 <!-- entries -->
 
@@ -757,6 +763,14 @@ it mutates only changed code and takes minutes.
   component. So `held.contains(group)` is false at that check whichever way
   the host comparison goes, and the check stands as a guard.
 
+### `crates/taiyaku-library/src/finished.rs`
+
+- `crates/taiyaku-library/src/finished.rs:464:19: replace > with >= in epub_revision`
+  Equivalent. `Narrowed::new` has already refused a layout with no visible
+  pages. The pattern then requires exactly one visible member, so that
+  member contributed at least one page. The zero-block and one-block
+  catalog probes produced the same results with either comparison.
+
 ### `crates/taiyaku-library/src/import.rs`
 
 - `crates/taiyaku-library/src/import.rs:445:36: replace && with || in drop_stale_spoke`
@@ -915,6 +929,16 @@ it mutates only changed code and takes minutes.
   and prints the total on every run for exactly that reason. Triaging one means
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
+
+### `crates/taiyaku-library/src/next_volume.rs`
+
+- `crates/taiyaku-library/src/next_volume.rs:127:27: replace > with >= in waiting_series`
+  **Equivalent: on a tie the series' newest read is overwritten with the
+  text it already holds.** The line keeps the greatest `read_at` among a
+  series' positioned works, starting from the empty string. `>=` adds only
+  the case where the two are equal, and `clone_from` then writes the same
+  string. It stops being equivalent if that branch ever does more than copy
+  the time.
 
 ### `crates/taiyaku-library/src/preview.rs`
 
@@ -1356,6 +1380,14 @@ it mutates only changed code and takes minutes.
   It stops being equivalent if the two counters ever move to different tables or
   different connections. `session::tests::a_failure_the_limiter_cannot_record_is_answered_as_a_lockout`
   and its `Basic` twin cover the case where both fail.
+
+### `crates/taiyaku-serve/src/book.rs`
+
+- `crates/taiyaku-serve/src/book.rs:950:37: replace > with >= in document`
+  Equivalent. With zero blocks the later lookup would require a zero-block
+  revision. The catalog's `finished::epub_revisions` cannot supply one:
+  narrowing refuses the edition before minting a revision. A token for a
+  positive block count cannot match the zero-block token.
 
 ### `crates/taiyaku-serve/src/fingerprint_pass/read.rs`
 

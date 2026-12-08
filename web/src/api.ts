@@ -517,16 +517,20 @@ export async function getSidecar(work: string): Promise<string> {
   return (await getSidecarWithEtag(work)).json
 }
 
+export type EndObservation =
+  | { kind: 'comic'; at: At }
+  | { kind: 'epub'; revision: string }
+
 export interface StoredProgress {
   edition: string
   slot: number
   /**
    * The page `slot` showed when the position was recorded: the server places
    * the position by it ahead of `slot`, so a renumbering before the write
-   * cannot move it (O240). Sent, never read back: `getProgress` answers the
-   * slot alone.
+   * cannot move it (O240). `getProgress` does not return this resume anchor.
    */
   at?: At
+  end?: EndObservation
 }
 
 /** One position per edition, as the server stores them. */
@@ -552,7 +556,9 @@ export async function getProgress(
     throw new Error(`reading progress: ${res.status} ${await res.text()}`)
   const body = (await res.json()) as { positions?: ServerPosition[] }
   const newest = body.positions?.[0]
-  return newest ? { edition: newest.edition, slot: newest.slot } : undefined
+  if (!newest) return undefined
+  const { edition, slot, end } = newest
+  return end === undefined ? { edition, slot } : { edition, slot, end }
 }
 
 /**

@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import {
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import { flushSync } from 'react-dom'
 import {
   Unauthenticated,
@@ -192,7 +198,14 @@ import {
 import { NoteList } from './NoteList'
 import { NotePanel } from './NotePanel'
 import { work as workDetail, type WorkDetail } from './library'
-import { cellOf, groups, type Group, type Mode } from './pairing'
+import {
+  cellOf,
+  cellsFor,
+  groups,
+  savedSlot,
+  type Group,
+  type Mode,
+} from './pairing'
 import { loadPrefs, resetPrefs, savePrefs } from './prefs'
 import { display, navigate, swap } from './reading'
 import { labelOf, readerName, titleLines } from './readerTitle'
@@ -395,6 +408,412 @@ export interface AppProps {
   onDrawn?: () => void
 }
 
+type ComicEndView = {
+  work: string
+  edition: string
+  scope: readonly [
+    resolver: Resolver,
+    slot: number,
+    layout: Layout,
+    reading: Direction,
+    pageVersion: string | undefined,
+    group: string,
+    spread: boolean | undefined,
+  ]
+  urls: string[]
+  scroll: boolean
+  selected: boolean
+  endPosition: () => StoredProgress | undefined
+  partialPosition: (slot: number) => StoredProgress
+}
+
+type EndScrollGesture =
+  | { kind: 'input'; forward: boolean; event: Event; until: number }
+  | { kind: 'scrollbar'; pointerId: number; released: boolean }
+
+type EndScrollInput = {
+  top: number
+  geometry: number[]
+  gesture: EndScrollGesture
+}
+
+const END_SCROLL_INPUT_MS = 300
+
+function endScrollGeometry(area: HTMLElement, top: number): number[] {
+  const end = area
+    .querySelector('[data-comic-end-cell]')
+    ?.getBoundingClientRect()
+  return [
+    area.clientWidth,
+    area.clientHeight,
+    area.scrollHeight,
+    // Content coordinates: user scrolling moves the viewport, not this edge.
+    end ? end.top - area.getBoundingClientRect().top + top : 0,
+    end?.height ?? 0,
+  ]
+}
+
+function readEndScroll(area: HTMLElement, input: EndScrollInput) {
+  const top = area.scrollTop
+  const delta = top - input.top
+  const geometry = endScrollGeometry(area, top)
+  const stable = geometry.every(
+    (value, i) => Math.abs(value - input.geometry[i]) < 0.5,
+  )
+  const { gesture } = input
+  const scrollbar = gesture.kind === 'scrollbar'
+  const now = performance.now()
+  const valid =
+    stable &&
+    (scrollbar || (!gesture.event.defaultPrevented && now <= gesture.until))
+  const atBottom = top >= area.scrollHeight - area.clientHeight - 1
+
+  input.top = top
+  // After a reflow during a drag, start measuring from the new geometry.
+  // A wheel/key/touch token cannot attribute that compensating move to input.
+  if (scrollbar) input.geometry = geometry
+  if (valid && !scrollbar && gesture.event.type === 'touchmove' && delta)
+    gesture.until = now + END_SCROLL_INPUT_MS
+  return {
+    keepInput: scrollbar ? !gesture.released : valid,
+    towardEnd:
+      valid &&
+      (scrollbar
+        ? delta > 0
+        : gesture.forward && (delta > 0 || (delta === 0 && atBottom))),
+    away: valid && delta < 0,
+    atBottom,
+  }
+}
+
+function intersects(box: DOMRect, area: DOMRect): boolean {
+  return (
+    area.width > 0 &&
+    area.height > 0 &&
+    box.width > 0 &&
+    box.height > 0 &&
+    box.left < area.right &&
+    area.left < box.right &&
+    box.top < area.bottom &&
+    area.top < box.bottom
+  )
+}
+
+function artworkInView(image: HTMLImageElement, area: DOMRect): boolean {
+  const box = image.getBoundingClientRect()
+  const style = getComputedStyle(image)
+  if (style.visibility === 'hidden' || !intersects(box, area)) return false
+  const art = paintedBox(
+    { w: image.naturalWidth, h: image.naturalHeight },
+    { w: box.width, h: box.height },
+    style.objectPosition.startsWith('0%')
+      ? 'left-edge'
+      : style.objectPosition.startsWith('100%')
+        ? 'right-edge'
+        : 'centre',
+  )
+  return intersects(
+    new DOMRect(box.x + art.x, box.y + art.y, art.w, art.h),
+    area,
+  )
+}
+
+function endCandidate(view: ComicEndView) {
+  const position = view.endPosition()
+  return position && { position, enteredView: false }
+}
+
+/** Progress proof belongs to a committed target, even while its old pixels are on screen. */
+function ComicEndProgress({
+  host,
+  view,
+  attempt,
+  fresh,
+  finished,
+  write,
+}: {
+  host: RefObject<HTMLDivElement | null>
+  view: ComicEndView | undefined
+  attempt: number
+  fresh: boolean
+  finished: RefObject<string | undefined>
+  write: (work: string, position: StoredProgress) => void
+}) {
+  const previousAttempt = useRef<number | undefined>(undefined)
+  const committed = useRef<ComicEndView | undefined>(undefined)
+  const candidate = useRef<ReturnType<typeof endCandidate>>(undefined)
+  const scrollInput = useRef<EndScrollInput | undefined>(undefined)
+  const check = useConstant(
+    () =>
+      (fromScroll = false, failed?: EventTarget | null) => {
+        const area = host.current
+        const current = committed.current
+        if (
+          !area?.isConnected ||
+          !current ||
+          document.visibilityState === 'hidden'
+        )
+          return
+        const input = fromScroll ? scrollInput.current : undefined
+        if (!candidate.current && !input) return
+
+        const bounds = area.getBoundingClientRect()
+        const images = [
+          ...area.querySelectorAll<HTMLImageElement>('[data-comic-end-cell]'),
+        ]
+        const visible = (image: HTMLImageElement) =>
+          artworkInView(image, bounds)
+        if (input) {
+          const scroll = readEndScroll(area, input)
+          if (!scroll.keepInput) scrollInput.current = undefined
+          const endVisible = images.some(visible)
+          if (scroll.towardEnd && (endVisible || scroll.atBottom)) {
+            if (finished.current !== current.edition)
+              candidate.current ??= endCandidate(current)
+          } else if (scroll.away && !endVisible) {
+            candidate.current = undefined
+            if (finished.current === current.edition) {
+              const group = [
+                ...area.querySelectorAll<HTMLElement>(
+                  '[data-comic-scroll-slot]',
+                ),
+              ].find((group) =>
+                intersects(group.getBoundingClientRect(), bounds),
+              )
+              if (group) {
+                finished.current = undefined
+                write(
+                  current.work,
+                  current.partialPosition(
+                    Number(group.dataset.comicScrollSlot),
+                  ),
+                )
+              }
+            }
+          }
+        }
+
+        const pending = candidate.current
+        if (!pending || images.length !== current.urls.length) return
+        if (current.scroll) {
+          const end = images[0].getBoundingClientRect()
+          // A lazy final image can reserve only a line at the viewport edge.
+          // Let the initial scroll position it before counting that line.
+          const inView =
+            intersects(end, bounds) ||
+            (end.height === 0 &&
+              bounds.height > 0 &&
+              end.top >= bounds.top &&
+              end.top <= bounds.bottom + 1)
+          if (!inView && pending.enteredView) {
+            candidate.current = undefined
+            return
+          }
+          if (inView && (fromScroll || end.height > 0))
+            pending.enteredView = true
+        }
+        let ready = true
+        for (const [index, image] of images.entries()) {
+          const expected = current.urls[index]
+          const matches = image.getAttribute('src') === expected
+          const loaded =
+            matches && image.currentSrc === image.src && image.complete
+          if (
+            matches &&
+            image.complete &&
+            !image.naturalWidth &&
+            (loaded || (image === failed && !image.currentSrc))
+          ) {
+            candidate.current = undefined
+            return
+          }
+          if (
+            !loaded ||
+            !image.naturalWidth ||
+            !image.naturalHeight ||
+            !visible(image)
+          )
+            ready = false
+        }
+        if (!ready) return
+        candidate.current = undefined
+        finished.current = current.edition
+        write(current.work, pending.position)
+      },
+  )
+
+  const scrolling = view?.scroll === true
+  // Update eligibility in the same commit as the image markers. A later
+  // size rung can supply artwork for the same target; a different group can't.
+  useLayoutEffect(() => {
+    const last = committed.current
+    const explicit =
+      previousAttempt.current !== undefined &&
+      previousAttempt.current !== attempt
+    const first = previousAttempt.current === undefined
+    previousAttempt.current = attempt
+    if (
+      !view ||
+      !last ||
+      view.work !== last.work ||
+      view.edition !== last.edition ||
+      !view.scope.every((part, i) => part === last.scope[i]) ||
+      explicit
+    ) {
+      candidate.current = undefined
+      scrollInput.current = undefined
+    }
+    committed.current = view
+    if (view?.selected && (explicit || (first && fresh))) {
+      candidate.current = endCandidate(view)
+    }
+    check()
+  })
+
+  useLayoutEffect(() => {
+    const area = host.current
+    if (!area) return
+    let frame = 0
+    const afterScroll = () => {
+      if (!frame)
+        frame = requestAnimationFrame(() => {
+          frame = 0
+          check(true)
+        })
+    }
+    const beginScroll = (gesture: EndScrollGesture) => {
+      if (!committed.current?.scroll) return
+      const top = area.scrollTop
+      scrollInput.current = {
+        top,
+        geometry: endScrollGeometry(area, top),
+        gesture,
+      }
+      afterScroll()
+    }
+    const input = (forward: boolean, event: Event) =>
+      beginScroll({
+        kind: 'input',
+        forward,
+        event,
+        until: performance.now() + END_SCROLL_INPUT_MS,
+      })
+    const onScrollEnd = () => {
+      if (scrollInput.current?.gesture.kind !== 'input') return
+      check(true)
+      scrollInput.current = undefined
+    }
+    const onScrollbarDown = (event: PointerEvent) => {
+      if (
+        !event.isTrusted ||
+        event.button !== 0 ||
+        event.pointerType === 'touch' ||
+        event.target !== area ||
+        area.offsetWidth === area.clientWidth
+      )
+        return
+      const left = area.getBoundingClientRect().left + area.clientLeft
+      if (event.clientX >= left && event.clientX < left + area.clientWidth)
+        return
+      beginScroll({
+        kind: 'scrollbar',
+        pointerId: event.pointerId,
+        released: false,
+      })
+    }
+    const onScrollbarUp = (event: PointerEvent) => {
+      const gesture = scrollInput.current?.gesture
+      if (
+        gesture?.kind !== 'scrollbar' ||
+        gesture.pointerId !== event.pointerId
+      )
+        return
+      if (event.type === 'pointercancel') {
+        scrollInput.current = undefined
+      } else {
+        gesture.released = true
+        afterScroll()
+      }
+    }
+    const onBlur = () => {
+      scrollInput.current = undefined
+    }
+    const onWheel = (event: WheelEvent) => {
+      if (event.isTrusted && !event.ctrlKey && event.deltaY)
+        input(event.deltaY > 0, event)
+    }
+    let touchY: number | undefined
+    const onTouch = (event: TouchEvent) => {
+      if (!event.isTrusted) return
+      const y =
+        event.touches.length === 1 ? event.touches[0].clientY : undefined
+      if (
+        event.type === 'touchmove' &&
+        touchY !== undefined &&
+        y !== undefined &&
+        y !== touchY
+      )
+        input(y < touchY, event)
+      touchY = y
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        !event.isTrusted ||
+        event.defaultPrevented ||
+        controlKind(event.target) !== 'none'
+      )
+        return
+      if (event.key === 'PageDown' || event.key === 'End') input(true, event)
+      if (event.key === 'PageUp' || event.key === 'Home') input(false, event)
+    }
+    const onLoad = (event: Event) => {
+      if (
+        event.target instanceof HTMLImageElement &&
+        event.target.hasAttribute('data-comic-end-cell')
+      )
+        check()
+    }
+    const onError = (event: Event) => check(false, event.target)
+    const onVisibility = () => check()
+    area.addEventListener('load', onLoad, true)
+    area.addEventListener('error', onError, true)
+    if (scrolling) {
+      area.addEventListener('scroll', afterScroll, { passive: true })
+      area.addEventListener('scrollend', onScrollEnd)
+      area.addEventListener('pointerdown', onScrollbarDown)
+      window.addEventListener('pointerup', onScrollbarUp, true)
+      window.addEventListener('pointercancel', onScrollbarUp, true)
+      window.addEventListener('blur', onBlur)
+      // Take the scroll offset before the default action; compositor
+      // scrolling can already have moved it by the time a passive listener runs.
+      area.addEventListener('wheel', onWheel, { passive: false })
+      area.addEventListener('touchstart', onTouch, { passive: true })
+      area.addEventListener('touchmove', onTouch, { passive: false })
+      area.addEventListener('keydown', onKeyDown)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('resize', onVisibility)
+    return () => {
+      cancelAnimationFrame(frame)
+      area.removeEventListener('load', onLoad, true)
+      area.removeEventListener('error', onError, true)
+      area.removeEventListener('scroll', afterScroll)
+      area.removeEventListener('scrollend', onScrollEnd)
+      area.removeEventListener('pointerdown', onScrollbarDown)
+      window.removeEventListener('pointerup', onScrollbarUp, true)
+      window.removeEventListener('pointercancel', onScrollbarUp, true)
+      window.removeEventListener('blur', onBlur)
+      area.removeEventListener('wheel', onWheel)
+      area.removeEventListener('touchstart', onTouch)
+      area.removeEventListener('touchmove', onTouch)
+      area.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('resize', onVisibility)
+    }
+  }, [check, host, scrolling])
+  return null
+}
+
 function App({
   work,
   onLeave,
@@ -405,6 +824,9 @@ function App({
   onDrawn,
 }: AppProps) {
   const [session, setSession] = useState<Session>()
+  const [endAttempt, setEndAttempt] = useState(0)
+  const [fresh, setFresh] = useState(false)
+  const finishedEdition = useRef<string | undefined>(undefined)
   // O176: what the load threw, when it threw anything but a 401, as
   // `ReaderFailed.tsx`'s `LoadFailure` — the slug for a `WorkNotFound` or a
   // `WorkMissing`, and for anything else the sentence `messageOf` makes. No
@@ -964,6 +1386,11 @@ function App({
           setNotesHistory(emptyHistory(read.notes.notes))
         })
         if (cancelled) return
+        setFresh(opened.progress === undefined)
+        finishedEdition.current =
+          opened.progress?.end?.kind === 'comic'
+            ? opened.progress.edition
+            : undefined
         setSession(opened.session)
         setEtag(opened.etag)
       })
@@ -1302,6 +1729,7 @@ function App({
      */
     function readerIntent(intent: ReadingIntent) {
       if (intent.kind === 'step') {
+        setEndAttempt((count) => count + 1)
         // A turn carries both zoom and pan (spec §3) and re-clamps. Not a
         // mapping: same edition, same coordinate space.
         //
@@ -1392,7 +1820,12 @@ function App({
   const recordProgress = useConstant(
     () => (work: string, position: { edition: string; slot: number }) => {
       const { edition, slot } = position
-      const at = sessionRef.current?.resolver.memberPage(edition, slot)
+      const resolver = sessionRef.current?.resolver
+      // Keep the earlier save until the final group is actually presented.
+      const last = (resolver?.slotCount(edition) ?? 0) - 1
+      if (savedSlot(groupedRef.current ?? [], slot, last) === last) return
+      const at = resolver?.memberPage(edition, slot)
+      finishedEdition.current = undefined
       writeProgress(work, { edition, slot, at })
     },
   )
@@ -1429,7 +1862,7 @@ function App({
   // writers are handed to it; nothing else here holds a pending write.
   useFlushOnHide(writeProgress, saveNotes)
 
-  // Progress is written here, and only here — on a change to
+  // Ordinary progress is written on a change to
   // `state.authority`/`state.slot`, which is exactly what `navigate` changes
   // and `swap` never does (`swap` only ever assigns `state.viewing`; see
   // `reading.ts`). The three fields are passed as scalars rather than as the
@@ -1844,6 +2277,7 @@ function App({
   // `nearestPaired` returned), and `takeOffered` is what resolves it into
   // the viewed edition and commits authority there.
   function take(slot: number) {
+    setEndAttempt((count) => count + 1)
     setSession((prev) =>
       prev
         ? { ...prev, state: takeOffered(prev.state, slot, prev.resolver) }
@@ -1855,6 +2289,7 @@ function App({
   // `navigate` directly — not `swap`. A tile is a destination the reader
   // chose, not another edition to peek at and return from.
   function goToSlot(slot: number) {
+    setEndAttempt((count) => count + 1)
     setSession((prev) =>
       prev ? { ...prev, state: navigate(prev.state, slot) } : prev,
     )
@@ -2352,6 +2787,54 @@ function App({
       pageLongEdge,
       assetVersion(resolver, shown.edition, slot, pageSuffix),
     )
+  const finalGroup = grouped.at(-1)
+  let comicEndView: ComicEndView | undefined
+  if (
+    work === session.work &&
+    at?.edition === state.authority &&
+    finalGroup &&
+    (mode === 'scroll' || current === finalGroup) &&
+    !pending &&
+    !accountOpen &&
+    !settingsVisible &&
+    !helpVisible &&
+    !creditsVisible &&
+    panelMode !== 'edit' &&
+    panelMode !== 'review'
+  ) {
+    const edition = at.edition
+    const cells = cellsFor(finalGroup, effectiveReading)
+    const urls = [pageAt(cells.first)]
+    if (!cells.alone) urls.push(pageAt(cells.second))
+    comicEndView = {
+      work,
+      edition,
+      scope: [
+        resolver,
+        state.slot,
+        layout,
+        effectiveReading,
+        pageSuffix,
+        finalGroup.slots.join(','),
+        finalGroup.spread,
+      ],
+      urls,
+      scroll: mode === 'scroll',
+      selected: current === finalGroup,
+      // D1(a): trailing skipped credits need no artwork, but the saved
+      // position and evidence still name the edition's actual last slot.
+      endPosition: () => {
+        const slot = slots.length - 1
+        const at = resolver.memberPage(edition, slot)
+        return at && { edition, slot, at, end: { kind: 'comic', at } }
+      },
+      partialPosition: (slot) => ({
+        edition,
+        slot,
+        at: resolver.memberPage(edition, slot),
+      }),
+    }
+  }
   // 1-based — `alt` text is read by a person (directly, or by a screen
   // reader), the same category `Gap`'s page numbers below fall into, so it
   // gets the same conversion at the same kind of boundary: the internal,
@@ -2854,6 +3337,7 @@ function App({
       reading={effectiveReading}
       src={pageAt}
       alt={altAt}
+      observeEnd={comicEndView !== undefined && group === finalGroup}
       hug={hugFor}
       buffered={buffered}
       decodeQueue={swapQueue}
@@ -3183,6 +3667,9 @@ function App({
               <div
                 key={i}
                 ref={i === currentIndex ? currentGroupRef : undefined}
+                data-comic-scroll-slot={
+                  g === finalGroup ? undefined : g.slots[0]
+                }
                 // Positioned, so each group's own overlay measures against the
                 // page in *this* group rather than the scrolling column.
                 style={{ position: 'relative' }}
@@ -3258,6 +3745,14 @@ function App({
           />
         )}
       </div>
+      <ComicEndProgress
+        host={pageAreaRef}
+        view={comicEndView}
+        attempt={endAttempt}
+        fresh={fresh}
+        finished={finishedEdition}
+        write={writeProgress}
+      />
       {at && annotationsPrefs.reveal && notesPlacement === 'below' && (
         <NoteList
           here={here}

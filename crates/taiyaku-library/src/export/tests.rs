@@ -505,6 +505,8 @@ fn exporting_writes_every_position_across_editions() {
     assert!(exported.written.contains(&progress_path));
 
     let text = std::fs::read_to_string(&progress_path).expect("reads back");
+    let wire: serde_json::Value = serde_json::from_str(&text).expect("progress JSON");
+    assert_eq!(wire["taiyaku_progress"], 1);
     let positions = crate::progressdoc::from_json(&text).expect("parses");
     assert_eq!(
         positions.len(),
@@ -1097,10 +1099,7 @@ fn an_in_place_export_keeps_a_document_a_newer_taiyaku_wrote_even_one_it_absorbe
         ),
         (
             &progress_path,
-            format!(
-                r#"{{"taiyaku_progress": {}, "from": "newer"}}"#,
-                crate::progressdoc::VERSION + 1
-            ),
+            r#"{"taiyaku_progress": 3, "from": "newer"}"#.to_owned(),
         ),
         (
             &truth_path,

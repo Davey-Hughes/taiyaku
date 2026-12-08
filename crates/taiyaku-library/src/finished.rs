@@ -1,0 +1,469 @@
+//! Where an edition ends for a reader, and which observations still prove it (O809).
+//!
+//! The end comes from `taiyaku_core`'s [`Edition::slots`] and [`Narrowed`],
+//! built from the store's `member` and `page_flag` rows. No SQL counts
+//! spreads into slots, so the reader's numbering and this end have one
+//! derivation and cannot disagree.
+
+// Imported rather than written inline, so that a `cargo-mutants` body
+// replacement naming `HashMap::new()` compiles (see `browse`'s imports).
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, ToSql};
+use taiyaku_core::{Direction, Edition, Member, MemberPage, Narrowed, SlotOf};
+use taiyaku_read::Format;
+
+use crate::account::Access;
+use crate::browse::{MEMBER_SCAN, holes, member_under, prepare};
+use crate::state::{AtColumns, at_from_columns};
+use crate::{EndObservation, Position};
+
+/// An edition as `last_slots` is asked for it: (work id, edition key).
+type Asked = (i64, String);
+
+#[derive(Default)]
+struct Members {
+    members: Vec<Member>,
+    visible: Vec<bool>,
+    formats: Vec<Option<Format>>,
+}
+
+struct Layout {
+    edition: Edition,
+    visible: Vec<bool>,
+    formats: Vec<Option<Format>>,
+    reading: Direction,
+}
+
+/// The last slot `account` can see in each (work id, edition key), in the whole
+/// edition's numbering; absent where it sees no member with a page, or the
+/// edition is gone. The slot locates the end; finishing also requires a
+/// current observation of it.
+///
+/// **The account's grant, never a listing's `library`:** the reader is sent
+/// the edition as the account sees it, so that is where its last page is.
+/// At most three statements, however many editions it is asked for (O85).
+///
+/// # Errors
+///
+/// Returns an error if a stored reading direction is not one this crate
+/// writes, or if a query fails.
+pub fn last_slots(
+    conn: &Connection,
+    account: &Access,
+    editions: &[Asked],
+) -> Result<HashMap<Asked, u32>, String> {
+    Ok(layouts_of(conn, account, editions)?
+        .into_iter()
+        .filter_map(|(asked, layout)| {
+            end_of(&layout.edition, &layout.visible, layout.reading).map(|end| (asked, end))
+        })
+        .collect())
+}
+
+fn layouts_of(
+    conn: &Connection,
+    account: &Access,
+    editions: &[Asked],
+) -> Result<HashMap<Asked, Layout>, String> {
+    if editions.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let members = members_of(conn, account, editions)?;
+    let mut spreads = spreads_of(conn, editions)?;
+    let readings = readings_of(conn, editions)?;
+
+    let mut out = HashMap::new();
+    for (asked, members) in members {
+        let Some(&reading) = readings.get(&asked.0) else {
+            continue;
+        };
+        // A label or a credit flag moves no slot, so neither is read.
+        let edition = Edition {
+            label: String::new(),
+            members: members.members,
+            spreads: spreads.remove(&asked).unwrap_or_default(),
+            credits: Vec::new(),
+        };
+        out.insert(
+            asked,
+            Layout {
+                edition,
+                visible: members.visible,
+                formats: members.formats,
+                reading,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// The last slot of `edition` a reader who sees `visible` of its members can
+/// stand on, in the whole edition's numbering; `None` where they see no page.
+fn end_of(edition: &Edition, visible: &[bool], reading: Direction) -> Option<u32> {
+    if visible.iter().all(|&seen| seen) {
+        let last = edition.slots(reading).len().checked_sub(1)?;
+        return u32::try_from(last).ok();
+    }
+    let narrowed = Narrowed::new(edition, visible)?;
+    let last = narrowed.edition().slots(reading).len().checked_sub(1)?;
+    narrowed.slot_to_full(u32::try_from(last).ok()?, reading)
+}
+
+/// `(?, ?)` once per asked edition, for `(e.work_id, e.key) IN (VALUES …)`.
+fn pair_holes(n: usize) -> String {
+    std::iter::repeat_n("(?, ?)", n)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The values [`pair_holes`] binds, in hole order.
+fn pair_values(editions: &[Asked]) -> impl Iterator<Item = &dyn ToSql> {
+    editions
+        .iter()
+        .flat_map(|(work_id, key)| [work_id as &dyn ToSql, key as &dyn ToSql])
+}
+
+/// Each asked edition's members in ordinal order, each with whether `account`
+/// sees it, flagged by the clause `browse::visible_members` reads, so a member
+/// counts here exactly when the reader is sent it.
+fn members_of(
+    conn: &Connection,
+    account: &Access,
+    editions: &[Asked],
+) -> Result<HashMap<Asked, Members>, String> {
+    // `1` and the clause's leading ` AND …` make the flag; the clause's holes
+    // come first in the text, so the grant's directories are bound first.
+    let seen = account.grant_clause(|holes| member_under("m", holes));
+    let sql = format!(
+        "SELECT e.work_id, e.key, m.path, m.sha256, m.pages, 1{seen},
+                se.format, se.pages, se.sha256, se.held_sha256
+           FROM edition e
+           JOIN member m ON m.edition_id = e.id
+           {MEMBER_SCAN}
+          WHERE (e.work_id, e.key) IN (VALUES {})
+          ORDER BY e.work_id, e.key, m.ordinal",
+        pair_holes(editions.len())
+    );
+    let mut params: Vec<&dyn ToSql> = account.bound().iter().map(|r| r as &dyn ToSql).collect();
+    params.extend(pair_values(editions));
+
+    let mut stmt =
+        prepare(conn, &sql).map_err(|e| format!("preparing the edition ends' members: {e}"))?;
+    let rows = stmt
+        .query_map(params.as_slice(), |row| {
+            let member = Member {
+                path: row.get(2)?,
+                sha256: row.get(3)?,
+                pages: row.get(4)?,
+            };
+            let format = row
+                .get::<_, Option<String>>(6)?
+                .as_deref()
+                .and_then(Format::from_token);
+            let measured = row.get::<_, Option<u32>>(7)?;
+            let digest = row.get::<_, Option<String>>(8)?;
+            let held = row.get::<_, Option<String>>(9)?;
+            let format = format.filter(|format| match format {
+                // A scan counts the replacement before derive confirms its
+                // digest. The count alone cannot distinguish the revisions.
+                Format::EpubReflow => {
+                    digest.as_ref() == Some(&member.sha256) && measured == Some(member.pages)
+                }
+                _ => digest
+                    .as_ref()
+                    .map_or(held.is_none(), |sha| sha == &member.sha256),
+            });
+            Ok((
+                (row.get::<_, i64>(0)?, row.get::<_, String>(1)?),
+                member,
+                row.get::<_, bool>(5)?,
+                format,
+            ))
+        })
+        .map_err(|e| format!("listing the edition ends' members: {e}"))?;
+    let mut out: HashMap<Asked, Members> = HashMap::new();
+    for row in rows {
+        let (asked, member, seen, format) =
+            row.map_err(|e| format!("reading the edition ends' members: {e}"))?;
+        let members = out.entry(asked).or_default();
+        members.members.push(member);
+        members.visible.push(seen);
+        members.formats.push(format);
+    }
+    Ok(out)
+}
+
+/// Each asked edition's spread pages, ascending, in the whole edition's
+/// numbering; an edition with none has no entry.
+fn spreads_of(conn: &Connection, editions: &[Asked]) -> Result<HashMap<Asked, Vec<u32>>, String> {
+    let sql = format!(
+        "SELECT e.work_id, e.key, f.page
+           FROM edition e
+           JOIN page_flag f ON f.edition_id = e.id
+          WHERE f.kind = 'spread' AND (e.work_id, e.key) IN (VALUES {})
+          ORDER BY e.work_id, e.key, f.page",
+        pair_holes(editions.len())
+    );
+    let params: Vec<&dyn ToSql> = pair_values(editions).collect();
+    let mut stmt =
+        prepare(conn, &sql).map_err(|e| format!("preparing the edition ends' spreads: {e}"))?;
+    let rows = stmt
+        .query_map(params.as_slice(), |row| {
+            Ok((
+                (row.get::<_, i64>(0)?, row.get::<_, String>(1)?),
+                row.get::<_, u32>(2)?,
+            ))
+        })
+        .map_err(|e| format!("listing the edition ends' spreads: {e}"))?;
+    let mut out: HashMap<Asked, Vec<u32>> = HashMap::new();
+    for row in rows {
+        let (asked, page) = row.map_err(|e| format!("reading the edition ends' spreads: {e}"))?;
+        out.entry(asked).or_default().push(page);
+    }
+    Ok(out)
+}
+
+/// The reading direction of each asked edition's work, which orders a spread's
+/// halves.
+fn readings_of(conn: &Connection, editions: &[Asked]) -> Result<HashMap<i64, Direction>, String> {
+    let works: Vec<i64> = editions
+        .iter()
+        .map(|(work_id, _)| *work_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let sql = format!(
+        "SELECT id, reading FROM work WHERE id IN ({})",
+        holes(works.len())
+    );
+    let mut stmt =
+        prepare(conn, &sql).map_err(|e| format!("preparing the edition ends' readings: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(&works), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("listing the edition ends' readings: {e}"))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (work_id, reading) =
+            row.map_err(|e| format!("reading the edition ends' readings: {e}"))?;
+        out.insert(work_id, crate::project::parse_direction(&reading)?);
+    }
+    Ok(out)
+}
+
+/// One reader's newest position on a work: the row `browse::opens_by_work`
+/// names, so the edition a card opens and whether its work is finished are
+/// read off one position.
+pub(crate) struct Newest {
+    pub edition: String,
+    at: Option<MemberPage>,
+    end: Option<EndObservation>,
+    /// When the reader last read the work, in any edition: the greatest
+    /// `datetime(updated)` over its positions, so a document's `…T…Z` and
+    /// SQLite's `… …` compare as times.
+    pub read_at: String,
+}
+
+/// Each work `user_id` holds a position on, with its newest position.
+///
+/// **`opens_by_work`'s `ORDER BY`, string for string** (`updated DESC,
+/// edition`): the card's edition and its finished state must name one row,
+/// in a tie and across mixed time formats alike. Only `read_at` reads the
+/// times as times. One statement, however many positions the reader holds
+/// (O85).
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub(crate) fn newest_positions(
+    conn: &Connection,
+    user_id: i64,
+) -> Result<HashMap<i64, Newest>, String> {
+    let mut stmt = prepare(
+        conn,
+        "SELECT p.work_id, p.edition,
+                MAX(datetime(p.updated)) OVER (PARTITION BY p.work_id),
+                p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation
+           FROM progress p
+          WHERE p.user_id = ?
+          ORDER BY p.work_id, p.updated DESC, p.edition",
+    )
+    .map_err(|e| format!("preparing the newest positions: {e}"))?;
+    let mut read = || -> rusqlite::Result<_> {
+        let mut rows = stmt.query([user_id])?;
+        let mut out = HashMap::new();
+        while let Some(row) = rows.next()? {
+            // The first row per work is its newest, as ordered above.
+            let std::collections::hash_map::Entry::Vacant(entry) = out.entry(row.get(0)?) else {
+                continue;
+            };
+            entry.insert(Newest {
+                edition: row.get(1)?,
+                // If datetime cannot read any time, use the earliest of times.
+                read_at: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                // An incomplete legacy anchor cannot prove an end.
+                at: at_from_columns(AtColumns {
+                    sha256: row.get(3)?,
+                    nth: row.get(4)?,
+                    page: row.get(5)?,
+                    half: row.get(6)?,
+                })
+                .ok()
+                .flatten(),
+                end: EndObservation::from_column(row, 7)?,
+            });
+        }
+        Ok(out)
+    };
+    read().map_err(|e| format!("reading the newest positions: {e}"))
+}
+
+/// The works whose newest position proves an end under the current grant.
+///
+/// # Errors
+///
+/// Returns an error if [`last_slots`] does.
+pub(crate) fn finished(
+    conn: &Connection,
+    account: &Access,
+    newest: &HashMap<i64, Newest>,
+) -> Result<HashSet<i64>, String> {
+    let asked: Vec<Asked> = newest
+        .iter()
+        .filter(|(_, at)| at.end.is_some())
+        .map(|(work_id, at)| (*work_id, at.edition.clone()))
+        .collect();
+    Ok(layouts_of(conn, account, &asked)?
+        .into_iter()
+        .filter_map(|((work, _), layout)| {
+            let position = &newest[&work];
+            approves(&layout, position.at.as_ref(), position.end.as_ref()?).then_some(work)
+        })
+        .collect())
+}
+
+/// Whether a live observation matches the current end and the anchor this
+/// write will store. Called inside the progress write transaction.
+///
+/// # Errors
+///
+/// Returns an error if the current layout cannot be queried.
+pub fn accepts_observation(
+    conn: &Connection,
+    account: &Access,
+    work: i64,
+    key: &str,
+    saved: Option<&MemberPage>,
+    end: &EndObservation,
+) -> Result<bool, String> {
+    let asked = (work, key.to_owned());
+    let layouts = layouts_of(conn, account, std::slice::from_ref(&asked))?;
+    Ok(layouts.get(&asked).is_some_and(|layout| {
+        approves(layout, saved, end)
+            && match end {
+                EndObservation::Comic { .. } => true,
+                // A settled EPUB view may resume in an earlier block. Its
+                // anchor must still belong to the visible, revision-bound member.
+                EndObservation::Epub { .. } => {
+                    let Some(SlotOf::Exact(slot)) =
+                        saved.and_then(|at| layout.edition.slot_of(at, layout.reading))
+                    else {
+                        return false;
+                    };
+                    Narrowed::new(&layout.edition, &layout.visible).is_some_and(|narrowed| {
+                        matches!(
+                            narrowed.slot_from_full(slot, layout.reading),
+                            taiyaku_core::FromFull::Visible(_)
+                        )
+                    })
+                }
+            }
+    }))
+}
+
+/// Current EPUB revisions under the reader's grant, for the requested edition
+/// keys. The caller must still verify the bytes and numbering it serves.
+///
+/// # Errors
+///
+/// Returns an error if the current layouts cannot be queried.
+pub fn epub_revisions(
+    conn: &Connection,
+    account: &Access,
+    work: i64,
+    keys: &HashSet<String>,
+) -> Result<HashMap<String, String>, String> {
+    let asked: Vec<_> = keys.iter().map(|key| (work, key.clone())).collect();
+    Ok(layouts_of(conn, account, &asked)?
+        .into_iter()
+        .filter_map(|((_, key), layout)| Some((key, epub_revision(&layout)?)))
+        .collect())
+}
+
+/// Strip stored evidence before any anchor normalization or restore fallback.
+pub(crate) fn retain_current_observations(
+    conn: &Connection,
+    account: &Access,
+    work: i64,
+    positions: &mut [Position],
+) -> Result<(), String> {
+    let asked = positions
+        .iter()
+        .filter(|position| position.end.is_some())
+        .map(|position| (work, position.edition.clone()))
+        .collect::<Vec<_>>();
+    let layouts = layouts_of(conn, account, &asked)?;
+    for position in positions {
+        if position.end.as_ref().is_some_and(|end| {
+            !layouts
+                .get(&(work, position.edition.clone()))
+                .is_some_and(|layout| approves(layout, position.at.as_ref(), end))
+        }) {
+            position.end = None;
+        }
+    }
+    Ok(())
+}
+
+fn approves(layout: &Layout, saved: Option<&MemberPage>, end: &EndObservation) -> bool {
+    match end {
+        EndObservation::Comic { at } => {
+            saved == Some(at)
+                && visible_formats(layout)
+                    .all(|format| format.is_some_and(|format| Format::PAGED.contains(&format)))
+                && matches!(
+                    layout.edition.slot_of(at, layout.reading),
+                    Some(SlotOf::Exact(slot))
+                        if end_of(&layout.edition, &layout.visible, layout.reading) == Some(slot)
+                )
+        }
+        EndObservation::Epub { revision } => epub_revision(layout).as_ref() == Some(revision),
+    }
+}
+
+fn visible_formats(layout: &Layout) -> impl Iterator<Item = Option<Format>> {
+    layout
+        .formats
+        .iter()
+        .copied()
+        .zip(&layout.visible)
+        .filter_map(|(format, seen)| seen.then_some(format))
+}
+
+fn epub_revision(layout: &Layout) -> Option<String> {
+    if !visible_formats(layout).eq([Some(Format::EpubReflow)]) {
+        return None;
+    }
+    let narrowed = Narrowed::new(&layout.edition, &layout.visible)?;
+    let visible = narrowed.edition();
+    let [member] = visible.members.as_slice() else {
+        return None;
+    };
+    (member.pages > 0 && visible.spreads.is_empty())
+        .then(|| EndObservation::epub_revision(&member.sha256, member.pages))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

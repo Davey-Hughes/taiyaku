@@ -98,6 +98,8 @@ export interface NotesRead {
 
 export interface Opened {
   session: Session
+  /** Distinguishes a confirmed fresh opening from a read-only restore. */
+  progress: StoredProgress | undefined
   etag: string | undefined
   /**
    * The notes read, which the open does not wait for. Never rejects: a failed
@@ -150,6 +152,7 @@ export async function openWork(
   const progress = await progressRead
   const state = restore(progress, hub, resolver)
   return {
+    progress,
     session: {
       work: slug,
       resolver,

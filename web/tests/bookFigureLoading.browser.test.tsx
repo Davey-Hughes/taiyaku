@@ -1,10 +1,18 @@
 import { act } from 'react'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { cdp, page, userEvent } from 'vitest/browser'
+import { cdp, page, server, userEvent } from 'vitest/browser'
 import type { Book } from '../src/book'
 import { BookReader } from '../src/BookReader'
-import { type Anchor, shows, topOf } from '../src/bookPages'
+import {
+  type Anchor,
+  bookEndView,
+  placeBookEnd,
+  shows,
+  showsBookEnd,
+  topOf,
+} from '../src/bookPages'
 import '../src/index.css'
+import { mouse } from './support/mouse'
 import { mount, rerender } from './support/mount'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
@@ -101,7 +109,13 @@ async function opened(
   paged: boolean,
   slot: number,
   payload: Book = book,
-  tall = '',
+  {
+    tall = '',
+    end,
+  }: {
+    tall?: string
+    end?: { kind: 'epub'; revision: string }
+  } = {},
 ): Promise<HTMLElement> {
   addresses.run = crypto.randomUUID()
   addresses.tall = tall
@@ -119,7 +133,7 @@ async function opened(
       }
       if (init?.method === 'PUT') return new Response(null, { status: 204 })
       return Response.json({
-        positions: [{ edition: 'en', slot, updated: 'now' }],
+        positions: [{ edition: 'en', slot, end, updated: 'now' }],
       })
     }),
   )
@@ -151,6 +165,39 @@ function onScreen(text: HTMLElement, image: HTMLElement): boolean {
     box.bottom > screen.top &&
     box.top < screen.bottom
   )
+}
+
+async function holdTallFigure() {
+  const session = cdp()
+  let requestId: string | undefined
+  const paused = (event: { requestId: string }) => {
+    requestId = event.requestId
+  }
+  // Initialize the CDP handler before the fire-and-forget listener RPC.
+  await session.send('Fetch.disable')
+  session.on('Fetch.requestPaused', paused)
+  await session.send('Fetch.enable', {
+    patterns: [{ urlPattern: '*/held-book-figure.svg?*' }],
+  })
+  return {
+    async load() {
+      expect(await until(() => requestId !== undefined)).toBe(true)
+      const held = requestId
+      if (held === undefined) throw new Error('figure request was not held')
+      await act(async () => {
+        await session.send('Fetch.fulfillRequest', {
+          requestId: held,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'image/svg+xml' }],
+          body: btoa(addresses.tallImage),
+        })
+      })
+    },
+    async dispose() {
+      await session.send('Fetch.disable')
+      session.off('Fetch.requestPaused', paused)
+    },
+  }
 }
 
 /**
@@ -219,7 +266,7 @@ describe('a paged book’s figures', () => {
       const { width, height } = figures(text)[0].getBoundingClientRect()
       return { width, height }
     }
-    const legacy = await opened(true, saved.block, book, 'settled')
+    const legacy = await opened(true, saved.block, book, { tall: 'settled' })
     expect(
       await until(() => figures(legacy).every((image) => image.complete)),
     ).toBe(true)
@@ -241,17 +288,7 @@ describe('a paged book’s figures', () => {
     const nextTop = topOf(legacy)
     rerender(null)
 
-    const session = cdp()
-    let requestId: string | undefined
-    const paused = (event: { requestId: string }) => {
-      requestId = event.requestId
-    }
-    // Initialize the CDP handler before the fire-and-forget listener RPC.
-    await session.send('Fetch.disable')
-    session.on('Fetch.requestPaused', paused)
-    await session.send('Fetch.enable', {
-      patterns: [{ urlPattern: '*/held-book-figure.svg?*' }],
-    })
+    const held = await holdTallFigure()
     try {
       const payload = {
         ...book,
@@ -264,11 +301,7 @@ describe('a paged book’s figures', () => {
           },
         },
       }
-      const text = await opened(true, saved.block, payload, 'held')
-      expect(await until(() => requestId !== undefined)).toBe(true)
-      const heldRequest = requestId
-      if (heldRequest === undefined)
-        throw new Error('figure request was not held')
+      const text = await opened(true, saved.block, payload, { tall: 'held' })
       expect(figures(text)[0].complete).toBe(false)
       await pressed('Tab')
       const expectSavedPage = () => {
@@ -278,14 +311,7 @@ describe('a paged book’s figures', () => {
         expect(box(text)).toEqual(fitted)
       }
       expectSavedPage()
-      await act(async () => {
-        await session.send('Fetch.fulfillRequest', {
-          requestId: heldRequest,
-          responseCode: 200,
-          responseHeaders: [{ name: 'Content-Type', value: 'image/svg+xml' }],
-          body: btoa(addresses.tallImage),
-        })
-      })
+      await held.load()
       expect(await until(() => figures(text)[0].naturalWidth === 400)).toBe(
         true,
       )
@@ -297,8 +323,7 @@ describe('a paged book’s figures', () => {
       expect(readout(text)).toBe(nextPage)
       expect(topOf(text)).toEqual(nextTop)
     } finally {
-      await session.send('Fetch.disable')
-      session.off('Fetch.requestPaused', paused)
+      await held.dispose()
     }
   })
 
@@ -342,5 +367,417 @@ describe('a scrolled book’s figures', () => {
     expect(loaded, 'figures loaded while scrolling back').toContain('figure 0')
     expect(turns.filter(({ held }) => !held)).toEqual([])
     expect(placed).not.toHaveBeenCalled()
+  })
+})
+
+describe('the rendered book end', () => {
+  const plate: Book = {
+    ...book,
+    editions: {
+      en: {
+        ...book.editions.en,
+        progress_revision: 'plate-revision',
+        blocks: [
+          { text: WORDS, heading: false, sentences: [[0, WORDS.length]] },
+        ],
+        figures: [{ before: 1, image: 0, alt: 'last plate', page: true }],
+      },
+      ja: {
+        ...book.editions.en,
+        progress_revision: 'other-revision',
+        blocks: [
+          {
+            text: WORDS.repeat(80),
+            heading: false,
+            sentences: [],
+          },
+        ],
+        figures: [],
+      },
+    },
+  }
+  const writes = () =>
+    vi
+      .mocked(fetch)
+      .mock.calls.flatMap(([url, init]) =>
+        url === '/api/works/w/progress' && init?.method === 'PUT'
+          ? [JSON.parse(String(init.body))]
+          : [],
+      )
+  const end = { kind: 'epub', revision: 'plate-revision' } as const
+
+  function ordinaryEnding(height: number): Book {
+    return {
+      ...plate,
+      editions: {
+        en: {
+          ...plate.editions.en,
+          progress_revision: `figure-${height}`,
+          figures: [
+            { before: 1, image: 0, alt: 'last figure', width: 400, height },
+          ],
+        },
+      },
+    }
+  }
+
+  it.skipIf(server.browser !== 'chromium')(
+    'does not prove an ordinary ending from its reserved box before the art loads',
+    async () => {
+      const held = await holdTallFigure()
+      try {
+        const text = await opened(true, 0, ordinaryEnding(1600), {
+          tall: 'held',
+        })
+        const [image] = figures(text)
+        expect(onScreen(text, image)).toBe(false)
+        await pressed('PageDown')
+        expect(onScreen(text, image)).toBe(true)
+        const before = image.getBoundingClientRect()
+        expect(before.height).toBeGreaterThan(0)
+        expect(image.naturalWidth).toBe(0)
+        expect(bookEndView(text, 'en')).toBe('pending')
+        await act(() => new Promise((done) => setTimeout(done, 1150)))
+        expect(writes().every((write) => !write.end)).toBe(true)
+
+        await held.load()
+        expect(await until(() => showsBookEnd(text, 'en'))).toBe(true)
+        expect(image.getBoundingClientRect()).toEqual(before)
+        expect(await until(() => writes().some((write) => write.end))).toBe(
+          true,
+        )
+        rerender(null)
+        await settled()
+        expect(writes().filter((write) => write.end)).toEqual([
+          {
+            edition: 'en',
+            slot: 0,
+            end: { kind: 'epub', revision: 'figure-1600' },
+          },
+        ])
+      } finally {
+        await held.dispose()
+      }
+    },
+  )
+
+  it.each([true, false])(
+    'restores a dimensioned ending read-only across intrinsic sizes, paged=%s',
+    async (paged) => {
+      for (const height of [300, 1600]) {
+        const text = await opened(paged, 0, ordinaryEnding(height), {
+          tall: height === 1600 ? 'settled' : '',
+          end: { kind: 'epub', revision: `figure-${height}` },
+        })
+        const [image] = figures(text)
+        await image.decode()
+        expect(image.naturalHeight).toBe(height)
+        expect(await until(() => showsBookEnd(text, 'en'))).toBe(true)
+        await page.viewport(800, 570)
+        await settled()
+        expect(await until(() => showsBookEnd(text, 'en'))).toBe(true)
+        rerender(null)
+        await settled()
+        expect(writes()).toEqual([])
+      }
+    },
+  )
+
+  it.skipIf(server.browser !== 'chromium')(
+    'saves on a single wheel after the scrolled plate grows without moving the viewport',
+    async () => {
+      const text = await opened(false, 0, plate)
+      const [image] = figures(text)
+      await image.decode()
+      await settled()
+      const { top, bottom, x } = text.getBoundingClientRect()
+      await mouse.moveTo(x + text.clientWidth / 2, (top + bottom) / 2)
+      const offset = text.scrollTop
+      const height = text.scrollHeight
+      const scrolled = vi.fn()
+      text.addEventListener('scroll', scrolled)
+      await act(async () => {
+        image.src = `data:image/svg+xml,${encodeURIComponent(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="645"><rect width="240" height="645" fill="#444"/></svg>',
+        )}`
+        await image.decode()
+      })
+      await settled()
+      expect(text.scrollHeight).toBeGreaterThan(height)
+      expect(text.scrollTop).toBe(offset)
+      expect(scrolled).not.toHaveBeenCalled()
+      expect(image.getBoundingClientRect().bottom).toBeGreaterThan(bottom)
+      expect(writes()).toEqual([])
+
+      await act(() => mouse.wheel(10000))
+      expect(await until(() => text.scrollTop > offset)).toBe(true)
+      const art = image.getBoundingClientRect()
+      expect(art.top).toBeGreaterThanOrEqual(top)
+      expect(art.bottom).toBeLessThanOrEqual(bottom)
+      expect(
+        document.elementFromPoint(
+          art.x + art.width / 2,
+          art.y + art.height / 2,
+        ),
+      ).toBe(image)
+      await act(() => new Promise((done) => setTimeout(done, 1150)))
+      expect(scrolled).toHaveBeenCalledTimes(1)
+      expect(writes()).toEqual([{ edition: 'en', slot: 0, end }])
+    },
+  )
+
+  it('does not save when layout clamps a restored viewport onto the plate', async () => {
+    const last = plate.editions.en
+    const lead = WORDS.repeat(50)
+    const longer: Book = {
+      ...plate,
+      editions: {
+        en: {
+          ...last,
+          blocks: [
+            { text: lead, heading: false, sentences: [[0, lead.length]] },
+            ...last.blocks,
+          ],
+          figures: [{ before: 2, image: 0, alt: 'last plate', page: true }],
+        },
+      },
+    }
+    const text = await opened(false, 1, longer, { end })
+    const [image] = figures(text)
+    await image.decode()
+    await settled()
+    const offset = text.scrollTop
+    const height = text.scrollHeight
+    expect(offset).toBeGreaterThan(0)
+    const first = text.querySelector<HTMLElement>('[data-block="0"]')
+    const scrolled = vi.fn()
+    text.addEventListener('scroll', scrolled)
+    await act(async () => {
+      first?.style.setProperty('display', 'none')
+    })
+    expect(await until(() => scrolled.mock.calls.length > 0)).toBe(true)
+    expect(text.scrollTop).toBeLessThan(offset)
+    expect(text.scrollHeight).toBeLessThan(height)
+    const art = image.getBoundingClientRect()
+    expect(art.top).toBeGreaterThanOrEqual(text.getBoundingClientRect().top)
+    expect(art.bottom).toBeLessThanOrEqual(text.getBoundingClientRect().bottom)
+    await act(() => new Promise((done) => setTimeout(done, 1150)))
+    expect(writes()).toEqual([])
+  })
+
+  it.each(['load', 'error', 'switch', 'leave', 'resize'] as const)(
+    'only proves a trailing plate drawn for the current move (%s)',
+    async (outcome) => {
+      const text = await opened(true, 0, plate)
+      const [image] = figures(text)
+      await image.decode()
+      const complete = vi.spyOn(image, 'complete', 'get')
+      complete.mockReturnValue(false)
+      expect(onScreen(text, image)).toBe(false)
+      await pressed('PageDown')
+      expect(onScreen(text, image)).toBe(true)
+      await act(() => new Promise((done) => setTimeout(done, 1150)))
+      expect(writes()).toEqual([{ edition: 'en', slot: 0 }])
+      if (outcome === 'switch') await pressed(' ')
+      if (outcome === 'leave') rerender(null)
+      if (outcome === 'resize') {
+        await page.viewport(800, 570)
+        await settled()
+      }
+      await act(async () => {
+        complete.mockRestore()
+        if (outcome === 'error') {
+          image.src = 'data:,'
+          await expect(image.decode()).rejects.toThrow()
+        } else {
+          image.dispatchEvent(new Event('load'))
+        }
+      })
+      await settled()
+      rerender(null)
+      await settled()
+      expect(writes().filter((write) => write.end)).toEqual(
+        outcome === 'load' ? [{ edition: 'en', slot: 0, end }] : [],
+      )
+      if (outcome === 'switch') {
+        expect(writes().at(-1)).toEqual({ edition: 'ja', slot: 0 })
+      }
+    },
+  )
+
+  it('restores the trailing illustration through layout without a write', async () => {
+    const text = await opened(true, 0, plate, { end })
+    const [image] = figures(text)
+    await image.decode()
+    await page.viewport(800, 570)
+    await settled()
+    expect(onScreen(text, image)).toBe(true)
+    rerender(null)
+    await settled()
+    expect(writes()).toEqual([])
+  })
+
+  it('places a trailing plate while pending and observes only the painted image', async () => {
+    const text = await opened(true, 0, {
+      ...book,
+      editions: {
+        en: {
+          ...book.editions.en,
+          blocks: [
+            { text: WORDS, heading: false, sentences: [[0, WORDS.length]] },
+          ],
+          figures: [{ before: 1, image: 0, alt: 'last plate', page: true }],
+        },
+      },
+    })
+    const figure = text.querySelector<HTMLElement>(
+      '[data-page-image]',
+    ) as HTMLElement
+    const image = figures(text)[0]
+    const screen = text.getBoundingClientRect()
+    expect(figure.getBoundingClientRect().left).toBeGreaterThan(screen.right)
+    expect(showsBookEnd(text, 'en')).toBe(false)
+
+    await act(async () => {
+      const source = `data:image/svg+xml,${encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="400"><!-- ${addresses.run} --><rect width="80" height="400"/></svg>`,
+      )}`
+      image.src = source
+      expect(image.complete).toBe(false)
+      expect(placeBookEnd(text, 'en')).toBe(true)
+      expect(onScreen(text, figure)).toBe(true)
+      expect(showsBookEnd(text, 'en')).toBe(false)
+      await image.decode()
+      await new Promise((done) => requestAnimationFrame(done))
+    })
+    await act(async () => {
+      text.dataset.upscale = 'true'
+      await new Promise((done) => requestAnimationFrame(done))
+    })
+    const box = image.getBoundingClientRect()
+    expect(box.width).toBeGreaterThan(400)
+    expect(showsBookEnd(text, 'en')).toBe(true)
+    expect(showsBookEnd(text, 'other-edition')).toBe(false)
+    expect(placeBookEnd(text, 'other-edition')).toBe(false)
+
+    // Scroll partway between pages: the image element's right side is
+    // clipped, but the tall centred artwork is already fully on screen.
+    await act(async () => {
+      text.scrollLeft -= 150
+      await new Promise((done) => requestAnimationFrame(done))
+    })
+    expect(image.getBoundingClientRect().right).toBeGreaterThan(screen.right)
+    const paintedRight = box.left + (box.width + box.height / 5) / 2 + 150
+    expect(paintedRight).toBeLessThan(screen.right)
+    expect(showsBookEnd(text, 'en')).toBe(true)
+
+    await act(async () => {
+      image.src = 'data:,'
+      await expect(image.decode()).rejects.toThrow()
+    })
+    expect(image.complete).toBe(true)
+    expect(image.naturalWidth).toBe(0)
+    expect(onScreen(text, figure)).toBe(true)
+    expect(showsBookEnd(text, 'en')).toBe(false)
+  })
+
+  it('ends at the final inline image before trailing invisible controls', async () => {
+    const words = `${WORDS}\u2063\u{e0001}`
+    const text = await opened(false, 0, {
+      ...book,
+      editions: {
+        en: {
+          ...book.editions.en,
+          blocks: [
+            {
+              text: words,
+              heading: false,
+              sentences: [[0, words.length]],
+              marks: [
+                {
+                  kind: 'image',
+                  start: WORDS.length,
+                  end: WORDS.length,
+                  image: 0,
+                  alt: 'last inline image',
+                },
+              ],
+            },
+          ],
+          figures: [],
+        },
+      },
+    })
+    const image = text.querySelector<HTMLImageElement>(
+      '.book-inline-image',
+    ) as HTMLImageElement
+    await until(() => image.complete)
+    expect(image.naturalHeight).toBeGreaterThan(0)
+    const screen = text.getBoundingClientRect()
+    const prose = text.querySelector('[data-text]') as HTMLElement
+    expect(prose.getBoundingClientRect().bottom).toBeLessThan(screen.bottom)
+    expect(onScreen(text, image)).toBe(true)
+    expect(showsBookEnd(text, 'en')).toBe(true)
+    const source = image.src
+    await act(async () => {
+      image.src = `data:image/png,${addresses.run}`
+      expect(image.complete).toBe(false)
+      expect(onScreen(text, image)).toBe(true)
+      expect(showsBookEnd(text, 'en')).toBe(false)
+      await expect(image.decode()).rejects.toThrow()
+      image.src = source
+      await image.decode()
+    })
+    await act(async () => {
+      image.style.height = '900px'
+      await new Promise((done) => requestAnimationFrame(done))
+    })
+    expect(onScreen(text, image)).toBe(true)
+    expect(image.getBoundingClientRect().bottom).toBeGreaterThan(screen.bottom)
+    expect(showsBookEnd(text, 'en')).toBe(false)
+
+    await act(async () => {
+      expect(placeBookEnd(text, 'en')).toBe(true)
+      await new Promise((done) => requestAnimationFrame(done))
+    })
+    expect(
+      Math.abs(image.getBoundingClientRect().bottom - screen.bottom),
+    ).toBeLessThanOrEqual(1)
+    expect(showsBookEnd(text, 'en')).toBe(true)
+  })
+
+  it('places a lazy trailing figure before it has a height when scrolled', async () => {
+    const edition = book.editions.en
+    const text = await opened(false, 0, {
+      ...book,
+      editions: {
+        en: {
+          ...edition,
+          figures: [{ before: edition.blocks.length, image: 0, alt: '' }],
+        },
+      },
+    })
+    const image = figures(text)[0]
+    const figure = image.closest('figure') as HTMLElement
+    const screen = text.getBoundingClientRect()
+    expect(figure.getBoundingClientRect().top).toBeGreaterThan(screen.bottom)
+    expect(image.complete).toBe(false)
+    expect(figure.getBoundingClientRect().height).toBe(0)
+
+    await act(async () => {
+      expect(placeBookEnd(text, 'en')).toBe(true)
+      expect(figure.getBoundingClientRect().top).toBeLessThan(screen.bottom)
+      expect(showsBookEnd(text, 'en')).toBe(false)
+      await new Promise((done) => requestAnimationFrame(done))
+    })
+    expect(await until(() => image.naturalWidth > 0)).toBe(true)
+    await act(async () => {
+      expect(placeBookEnd(text, 'en')).toBe(true)
+      await new Promise((done) => requestAnimationFrame(done))
+    })
+    expect(image.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      screen.bottom + 1,
+    )
+    expect(showsBookEnd(text, 'en')).toBe(true)
   })
 })

@@ -1,5 +1,5 @@
-use super::{from_json, to_json};
-use crate::Position;
+use super::{ProgressDoc, from_json, to_json};
+use crate::{EndObservation, Position};
 
 /// The legacy form, byte for byte as it exists on disk.
 ///
@@ -54,12 +54,12 @@ fn the_versioned_form_reads_every_position() {
 /// A version this build does not know is refused rather than guessed at.
 #[test]
 fn an_unknown_version_is_refused_by_name() {
-    let why = from_json(r#"{"taiyaku_progress":2,"positions":[]}"#)
+    let why = from_json(r#"{"taiyaku_progress":3,"positions":[]}"#)
         .expect_err("a newer document must not be read as though it were this one");
     assert!(
-        why.contains("taiyaku_progress 2 document"),
+        why.contains("taiyaku_progress 3 document"),
         "the refusal must name the version it found, not just any message \
-         containing a 2, got: {why}"
+         containing a 3, got: {why}"
     );
 }
 
@@ -70,8 +70,71 @@ fn export_writes_the_versioned_form_only() {
         slot: 11,
         updated: "2026-08-27 09:00:00".into(),
         at: None,
+        end: None,
     }])
     .expect("serialising");
     assert!(json.contains("\"taiyaku_progress\": 1"), "got: {json}");
     assert!(json.contains("\"positions\""), "got: {json}");
+}
+
+#[test]
+fn direct_v1_serde_omits_end_evidence() {
+    let timestamp = "2026-08-27 09:00:00";
+    let position = Position {
+        edition: "raw".into(),
+        slot: 11,
+        updated: timestamp.into(),
+        at: Some(taiyaku_core::MemberPage {
+            sha256: "abc".into(),
+            nth: 0,
+            page: 11,
+            half: None,
+        }),
+        end: Some(EndObservation::Epub {
+            revision: "epub-v1:abc:12".into(),
+        }),
+    };
+    let exported = serde_json::to_value(ProgressDoc {
+        taiyaku_progress: 1,
+        positions: vec![position],
+    })
+    .unwrap();
+    assert_eq!(
+        exported,
+        serde_json::json!({
+            "taiyaku_progress": 1,
+            "positions": [{"edition": "raw", "slot": 11, "updated": timestamp,
+                           "at": {"sha256": "abc", "nth": 0, "page": 11}}]
+        })
+    );
+}
+
+#[test]
+fn v1_serde_ignores_an_extra_end_field() {
+    let incoming = r#"{"positions":[
+        {"edition":"raw","slot":11,"updated":"2026-08-27 09:00:00",
+         "at":{"sha256":"abc","nth":0,"page":11},"end":false}],"taiyaku_progress":1}"#;
+    let restored: ProgressDoc = serde_json::from_str(incoming).expect("v1 ignores unknown fields");
+    assert_eq!(restored.positions[0].at.as_ref().unwrap().page, 11);
+    assert_eq!(restored.positions[0].end, None);
+    let recorded = from_json(incoming).expect("the production reader also ignores v1 end");
+    assert_eq!(recorded[0].place.slot, 11);
+    assert_eq!(recorded[0].end, None);
+}
+
+#[test]
+fn an_explicit_null_progress_version_is_not_a_bare_position() {
+    from_json(r#"{"taiyaku_progress":null,"edition":"raw","slot":11}"#)
+        .expect_err("an explicit null version must not land as bare progress");
+}
+
+#[test]
+fn an_invalid_v2_observation_does_not_fall_back_to_bare_progress() {
+    assert!(
+        from_json(
+            r#"{"taiyaku_progress":2,"edition":"raw","slot":11,"positions":[
+            {"edition":"raw","slot":11,"updated":"2026-08-27 09:00:00","end":false}]}"#
+        )
+        .is_err()
+    );
 }

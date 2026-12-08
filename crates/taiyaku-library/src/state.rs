@@ -66,7 +66,7 @@ use taiyaku_core::{
     TruthEdition, TruthRegion,
 };
 
-use crate::{Note, Notes, Position, Progress, Region, TextRange};
+use crate::{EndObservation, Note, Notes, Position, Progress, Region, TextRange};
 
 // --- progress ----------------------------------------------------------
 
@@ -101,12 +101,17 @@ pub fn progress_in(
     user_id: i64,
     numbering: Numbering<'_>,
 ) -> Result<Vec<Position>, String> {
-    read_progress(conn, work_id, user_id, numbering, |position, _| position)
+    read_progress(conn, work_id, user_id, numbering, None).map(|mut positions| {
+        for position in &mut positions {
+            position.at = None;
+        }
+        positions
+    })
 }
 
 /// [`progress_in`], each position's `at` the page its row names, as stored,
 /// whether or not `numbering` holds it: what serve sends a reader to echo
-/// (O240). No other read fills `at`, so an export carries none.
+/// (O240). The unanchored export read carries no `at`.
 ///
 /// # Errors
 ///
@@ -117,24 +122,39 @@ pub fn progress_anchored_in(
     user_id: i64,
     numbering: Numbering<'_>,
 ) -> Result<Vec<Position>, String> {
-    read_progress(conn, work_id, user_id, numbering, |position, at| Position {
-        at,
-        ..position
-    })
+    read_progress(conn, work_id, user_id, numbering, None)
 }
 
-/// Each position resolved in `numbering`, handed to `answer` with the page
-/// its row names.
+/// [`progress_anchored_in`] with only evidence that still matches the account's
+/// visible content. Restore fallbacks never participate in that decision.
+///
+/// # Errors
+///
+/// As [`progress_anchored_in`], or if the current layout cannot be read.
+pub fn progress_anchored_for_reader(
+    conn: &Connection,
+    work_id: i64,
+    user_id: i64,
+    numbering: Numbering<'_>,
+    account: &crate::account::Access,
+) -> Result<Vec<Position>, String> {
+    let _snapshot = crate::one_snapshot(conn)
+        .map_err(|e| format!("starting a progress snapshot for work {work_id}: {e}"))?;
+    read_progress(conn, work_id, user_id, numbering, Some(account))
+}
+
+/// Each position resolved in `numbering`, with the page its row names.
 fn read_progress(
     conn: &Connection,
     work_id: i64,
     user_id: i64,
     numbering: Numbering<'_>,
-    answer: fn(Position, Option<MemberPage>) -> Position,
+    account: Option<&crate::account::Access>,
 ) -> Result<Vec<Position>, String> {
     let mut statement = conn
         .prepare(
-            "SELECT edition, slot, updated, at_sha256, at_nth, at_page, at_half FROM progress
+            "SELECT edition, slot, updated, at_sha256, at_nth, at_page, at_half, end_observation
+               FROM progress
               WHERE work_id = ?1 AND user_id = ?2
               ORDER BY updated DESC, edition ASC",
         )
@@ -147,6 +167,7 @@ fn read_progress(
                     slot: row.get(1)?,
                     updated: row.get(2)?,
                     at: None,
+                    end: EndObservation::from_column(row, 7)?,
                 },
                 AtColumns {
                     sha256: row.get(3)?,
@@ -160,30 +181,42 @@ fn read_progress(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| format!("reading progress for work {work_id}, user {user_id}: {e}"))?;
 
-    // The primary key holds one row per edition key, so each layout is read
-    // once.
-    rows.into_iter()
+    let mut positions = rows
+        .into_iter()
         .map(|(mut position, columns)| {
-            let at = at_from_columns(columns).map_err(|e| {
+            position.at = at_from_columns(columns).map_err(|e| {
                 format!(
                     "the position of user {user_id} on work {work_id}, edition `{}`, has {e}",
                     position.edition
                 )
             })?;
-            let layout = layout_in(conn, work_id, &position.edition, numbering)?;
-            let layout = layout
-                .as_ref()
-                .map(|(edition, reading)| (edition.as_ref(), *reading));
-            let shown = match (layout, at.as_ref()) {
-                (Some((edition, _)), Some(at)) => {
-                    past_spares(conn, work_id, &position.edition, edition, at)?
-                }
-                _ => None,
-            };
-            position.slot = resolve_position(layout, position.slot, shown.as_ref().or(at.as_ref()));
-            Ok(answer(position, at))
+            Ok(position)
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    if let Some(account) = account {
+        crate::finished::retain_current_observations(conn, account, work_id, &mut positions)?;
+    }
+
+    // The primary key holds one row per edition key, so each layout is read
+    // once.
+    for position in &mut positions {
+        let layout = layout_in(conn, work_id, &position.edition, numbering)?;
+        let layout = layout
+            .as_ref()
+            .map(|(edition, reading)| (edition.as_ref(), *reading));
+        let shown = match (layout, position.at.as_ref()) {
+            (Some((edition, _)), Some(at)) => {
+                past_spares(conn, work_id, &position.edition, edition, at)?
+            }
+            _ => None,
+        };
+        position.slot = resolve_position(
+            layout,
+            position.slot,
+            shown.as_ref().or(position.at.as_ref()),
+        );
+    }
+    Ok(positions)
 }
 
 /// Record where a reader got to, now.
@@ -223,7 +256,7 @@ pub fn put_progress_in(
 ///
 /// An upsert on `(user_id, work_id, edition)`: it does not touch
 /// `completed_at` or `read_count`, which nothing in this module's interface
-/// manages.
+/// manages. A save without an observation clears any earlier proof.
 ///
 /// **`ON CONFLICT … DO UPDATE` naming the columns a position is made of
 /// rather than `INSERT OR REPLACE`, and that is the whole of the promise
@@ -267,24 +300,64 @@ pub fn put_progress_at(
     updated: Option<&str>,
     numbering: Numbering<'_>,
 ) -> Result<(), String> {
+    put_progress_at_with_end(conn, work_id, user_id, progress, updated, numbering, None)
+}
+
+/// Save a recorded position with its original evidence, without reinterpreting it.
+pub(crate) fn put_progress_at_with_end(
+    conn: &Connection,
+    work_id: i64,
+    user_id: i64,
+    progress: &Progress,
+    updated: Option<&str>,
+    numbering: Numbering<'_>,
+    end: Option<&EndObservation>,
+) -> Result<(), String> {
+    let at = progress_anchor(conn, work_id, progress, numbering)?;
+    upsert_progress(conn, work_id, user_id, progress, updated, at.as_ref(), end)
+}
+
+fn progress_anchor(
+    conn: &Connection,
+    work_id: i64,
+    progress: &Progress,
+    numbering: Numbering<'_>,
+) -> Result<Option<MemberPage>, String> {
     // The page the slot shows in `numbering` is written beside it on insert
     // and on a page turn alike (O244), all NULL past the end or on an edition
     // the layout does not hold. A `DO UPDATE` without the four would keep the
     // first page a reader stood on, and `progress` would answer it.
-    let at = layout_in(conn, work_id, &progress.edition, numbering)?
-        .and_then(|(edition, reading)| edition.member_page(progress.slot, reading));
-    let (sha256, nth, page, half) = at_columns(at.as_ref());
+    Ok(layout_in(conn, work_id, &progress.edition, numbering)?
+        .and_then(|(edition, reading)| edition.member_page(progress.slot, reading)))
+}
+
+fn upsert_progress(
+    conn: &Connection,
+    work_id: i64,
+    user_id: i64,
+    progress: &Progress,
+    updated: Option<&str>,
+    at: Option<&MemberPage>,
+    end: Option<&EndObservation>,
+) -> Result<(), String> {
+    let (sha256, nth, page, half) = at_columns(at);
+    let end = end
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("serialising end evidence for work {work_id}, user {user_id}: {e}"))?;
     conn.execute(
         "INSERT INTO progress
-           (user_id, work_id, edition, slot, updated, at_sha256, at_nth, at_page, at_half)
-         VALUES (?1, ?2, ?3, ?4, coalesce(?5, datetime('now')), ?6, ?7, ?8, ?9)
+           (user_id, work_id, edition, slot, updated, at_sha256, at_nth, at_page, at_half,
+            end_observation)
+         VALUES (?1, ?2, ?3, ?4, coalesce(?5, datetime('now')), ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(user_id, work_id, edition) DO UPDATE SET
            slot = excluded.slot,
            updated = excluded.updated,
            at_sha256 = excluded.at_sha256,
            at_nth = excluded.at_nth,
            at_page = excluded.at_page,
-           at_half = excluded.at_half",
+           at_half = excluded.at_half,
+           end_observation = excluded.end_observation",
         params![
             user_id,
             work_id,
@@ -294,7 +367,8 @@ pub fn put_progress_at(
             sha256,
             nth,
             page,
-            half
+            half,
+            end
         ],
     )
     .map_err(|e| format!("writing progress for work {work_id}, user {user_id}: {e}"))?;
@@ -354,6 +428,39 @@ pub fn put_progress_in_order(
     progress: &Progress,
     numbering: Numbering<'_>,
 ) -> Result<Landed, String> {
+    put_progress_in_order_with_end(
+        conn,
+        order,
+        arrival,
+        work_id,
+        user_id,
+        progress,
+        numbering,
+        |_, _| Ok(None),
+    )
+}
+
+/// Like [`put_progress_in_order`], with evidence chosen while the write lock
+/// is held. `observe` sees the same transaction and anchor used for the upsert
+/// and is skipped entirely for a superseded save. `None` clears prior evidence.
+///
+/// # Errors
+///
+/// As [`put_progress_in_order`], or if `observe` fails.
+#[expect(clippy::too_many_arguments)]
+pub fn put_progress_in_order_with_end(
+    conn: &Connection,
+    order: &ProgressOrder,
+    arrival: Arrival,
+    work_id: i64,
+    user_id: i64,
+    progress: &Progress,
+    numbering: Numbering<'_>,
+    observe: impl FnOnce(
+        &Transaction<'_>,
+        Option<&MemberPage>,
+    ) -> Result<Option<EndObservation>, String>,
+) -> Result<Landed, String> {
     // IMMEDIATE whatever `conn` was configured with, so the check below runs
     // holding the store's write lock and no other save writes between it and
     // this one's write.
@@ -370,7 +477,17 @@ pub fn put_progress_in_order(
     {
         return Ok(Landed::Superseded);
     }
-    put_progress_in(&held, work_id, user_id, progress, numbering)?;
+    let at = progress_anchor(&held, work_id, progress, numbering)?;
+    let end = observe(&held, at.as_ref())?;
+    upsert_progress(
+        &held,
+        work_id,
+        user_id,
+        progress,
+        None,
+        at.as_ref(),
+        end.as_ref(),
+    )?;
     held.commit()
         .map_err(|e| format!("committing progress for work {work_id}: {e}"))?;
     written.insert((user_id, work_id), arrival);

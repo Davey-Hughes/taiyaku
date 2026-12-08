@@ -64,6 +64,8 @@ jxl-oxide = { version = "0.12.6", features = ["image"] }
 # page's image header. Same version jxl-oxide resolves to, so the resolver
 # unifies one copy rather than two.
 jxl-oxide-common = "1.0.0"
+# Only Unicode properties are needed to match the reader's visible text end.
+regex = { version = "1.13", default-features = false, features = ["std", "unicode-bool", "unicode-gencat"] }
 # Already in the dependency tree via taiyaku-library — named directly here
 # only so `works.rs`'s bridge from a slug-keyed `Work` to the library's
 # numeric `work.id` can name `rusqlite::Connection` and use

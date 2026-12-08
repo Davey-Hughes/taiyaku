@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::{Library, Note, Progress, Region};
+use crate::{EndObservation, Library, Note, Progress, Region};
 
 /// A temp root nobody else is using — `taiyaku-cli`'s own `library/tests.rs`
 /// carries the identical idiom under the identical name, for the identical
@@ -68,7 +68,12 @@ fn a_progress_json_beside_the_sidecar_migrates_the_reading_position() {
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();
     let (work_id, path) = a_work(&conn, &root);
-    write_sibling(&root, "progress.json", r#"{"edition":"raw-mono","slot":7}"#);
+    write_sibling(
+        &root,
+        "progress.json",
+        r#"{"edition":"raw-mono","slot":299,"end":{"kind":"comic",
+            "at":{"sha256":"deadbeef","nth":0,"page":299}}}"#,
+    );
 
     let report = work(&conn, work_id, THE_READER, &path).expect("migrates");
     assert_eq!(report.progress, Some(ProgressOutcome::Applied));
@@ -76,7 +81,8 @@ fn a_progress_json_beside_the_sidecar_migrates_the_reading_position() {
     let recovered = state::progress(&conn, work_id, THE_READER).expect("reads");
     assert_eq!(recovered.len(), 1, "a position was recorded");
     assert_eq!(recovered[0].edition, "raw-mono");
-    assert_eq!(recovered[0].slot, 7);
+    assert_eq!(recovered[0].slot, 299);
+    assert_eq!(recovered[0].end, None);
 }
 
 /// A versioned document carrying more than one position must land *every*
@@ -96,7 +102,8 @@ fn a_versioned_progress_json_migrates_every_position() {
         &root,
         "progress.json",
         r#"{"taiyaku_progress":1,"positions":[
-             {"edition":"raw-mono","slot":7,"updated":"2026-08-27 09:00:00"},
+             {"edition":"raw-mono","slot":299,"updated":"2026-08-27 09:00:00",
+              "end":{"kind":"comic","at":{"sha256":"deadbeef","nth":0,"page":299}}},
              {"edition":"full-color","slot":33,"updated":"2026-08-27 09:24:41"}]}"#,
     );
 
@@ -113,8 +120,9 @@ fn a_versioned_progress_json_migrates_every_position() {
         .iter()
         .map(|p| (p.edition.as_str(), p.slot))
         .collect();
-    assert_eq!(by_edition.get("raw-mono"), Some(&7));
+    assert_eq!(by_edition.get("raw-mono"), Some(&299));
     assert_eq!(by_edition.get("full-color"), Some(&33));
+    assert!(recovered.iter().all(|p| p.end.is_none()));
     assert_eq!(
         recovered
             .iter()
@@ -127,6 +135,100 @@ fn a_versioned_progress_json_migrates_every_position() {
         "each position kept the time the document recorded, and the newer \
          one is the head a reader resumes into"
     );
+}
+
+#[test]
+fn portable_end_observations_round_trip_with_only_exact_comic_anchors() {
+    let root = scratch("progress-evidence");
+    let path = root.join("taiyaku.json");
+    let layout = r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
+        "editions":{"raw":{"label":"R","members":[
+          {"path":"raw.cbz","sha256":"deadbeef","pages":6}],"spreads":[5]},
+        "book":{"label":"B","members":[{"path":"book.epub","sha256":"cafe","pages":4}]}},
+        "hub":"raw","alignments":[]}"#;
+    let library = Library::open_in_memory().unwrap();
+    let conn = library.conn();
+    let doc = taiyaku_core::Sidecar::from_json(layout).unwrap();
+    let id = crate::import::sidecar(&conn, &doc, &path).unwrap();
+    let original = EndObservation::Comic {
+        at: taiyaku_core::MemberPage {
+            sha256: "deadbeef".into(),
+            nth: 0,
+            page: 5,
+            half: Some(taiyaku_core::Half::Left),
+        },
+    };
+    let book = EndObservation::Epub {
+        revision: "epub-v1:cafe:4".into(),
+    };
+    // A book's original evidence is independent of its ordinary resume block.
+    for (edition, slot, updated, end) in [
+        ("raw", 6, "2026-08-27 09:00:00", &original),
+        ("book", 2, "2026-08-27 09:24:41", &book),
+    ] {
+        state::put_progress_at_with_end(
+            &conn,
+            id,
+            THE_READER,
+            &Progress {
+                edition: edition.into(),
+                slot,
+            },
+            Some(updated),
+            state::Numbering::Store,
+            Some(end),
+        )
+        .unwrap();
+    }
+    export::work(&conn, id, THE_READER, None).unwrap();
+    let text = std::fs::read_to_string(root.join("taiyaku.progress.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["taiyaku_progress"], 2);
+    assert!(json["positions"][1].get("at").is_none());
+
+    for (layout, slot, end) in [
+        (layout.to_owned(), 6, Some(&original)),
+        (layout.replace("[5]", "[1,5]"), 7, Some(&original)),
+        // The original page still exists even when it is no longer the end.
+        (
+            layout.replace(
+                "\"pages\":6}]",
+                "\"pages\":6},{\"path\":\"extra.cbz\",\"sha256\":\"bb\",\"pages\":1}]",
+            ),
+            6,
+            Some(&original),
+        ),
+        (layout.replace("deadbeef", "faded"), 6, None),
+        // Page 5 is now whole, and would open at slot 7 on an approximate match.
+        (layout.replace("[5]", "[0,1]"), 6, None),
+    ] {
+        let library = Library::open_in_memory().unwrap();
+        let conn = library.conn();
+        let doc = taiyaku_core::Sidecar::from_json(&layout).unwrap();
+        let id = crate::import::sidecar(&conn, &doc, &path).unwrap();
+        let report = work(&conn, id, THE_READER, &path).unwrap();
+        assert_eq!(report.progress, Some(ProgressOutcome::Applied));
+        let rows = state::progress(&conn, id, THE_READER).unwrap();
+        let [epub, comic] = rows.as_slice() else {
+            panic!("expected the two original positions: {rows:?}");
+        };
+        assert_eq!(
+            (&*epub.edition, epub.slot, &*epub.updated),
+            ("book", 2, "2026-08-27 09:24:41")
+        );
+        assert_eq!(epub.end.as_ref(), Some(&book));
+        assert_eq!(
+            (&*comic.edition, comic.slot, &*comic.updated),
+            ("raw", slot, "2026-08-27 09:00:00")
+        );
+        assert_eq!(comic.end.as_ref(), end, "{layout}");
+        if let Some(EndObservation::Comic { at }) = end {
+            let anchored =
+                state::progress_anchored_in(&conn, id, THE_READER, state::Numbering::Store)
+                    .unwrap();
+            assert_eq!(anchored[1].at.as_ref(), Some(at));
+        }
+    }
 }
 
 #[test]
@@ -146,7 +248,13 @@ fn a_position_already_recorded_is_not_overwritten_by_the_file() {
         },
     )
     .expect("recording the live position");
-    write_sibling(&root, "progress.json", r#"{"edition":"raw-mono","slot":7}"#);
+    write_sibling(
+        &root,
+        "progress.json",
+        r#"{"taiyaku_progress":2,"positions":[{"edition":"raw-mono","slot":299,
+            "updated":"2099-08-27 09:00:00","end":{"kind":"comic",
+            "at":{"sha256":"deadbeef","nth":0,"page":299}}}]}"#,
+    );
 
     let report = work(&conn, work_id, THE_READER, &path).expect("migrates");
     assert_eq!(report.progress, Some(ProgressOutcome::AlreadyPresent));
@@ -154,6 +262,32 @@ fn a_position_already_recorded_is_not_overwritten_by_the_file() {
     let recovered = state::progress(&conn, work_id, THE_READER).expect("reads");
     assert_eq!(recovered.len(), 1, "still recorded");
     assert_eq!(recovered[0].slot, 42, "the file must not have won");
+    assert_eq!(recovered[0].end, None);
+}
+
+#[test]
+fn an_explicit_null_progress_version_does_not_write_or_settle_the_file() {
+    let root = scratch("progress-null-version");
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let (work_id, path) = a_work(&conn, &root);
+    write_sibling(
+        &root,
+        "progress.json",
+        r#"{"taiyaku_progress":null,"edition":"raw-mono","slot":11}"#,
+    );
+
+    let report = work(&conn, work_id, THE_READER, &path).expect("does not fail the import");
+    assert!(
+        matches!(report.progress, Some(ProgressOutcome::Malformed(_))),
+        "{report:?}"
+    );
+    assert!(
+        state::progress(&conn, work_id, THE_READER)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(marker(&conn, work_id, PROGRESS).unwrap(), None);
 }
 
 #[test]
@@ -201,8 +335,9 @@ fn a_database_error_partway_through_a_progress_json_writes_nothing_and_is_retrie
     write_sibling(
         &root,
         "progress.json",
-        r#"{"taiyaku_progress":1,"positions":[
-             {"edition":"raw-mono","slot":7,"updated":"2026-08-27 09:00:00"},
+        r#"{"taiyaku_progress":2,"positions":[
+             {"edition":"raw-mono","slot":7,"updated":"2026-08-27 09:00:00",
+              "end":{"kind":"comic","at":{"sha256":"deadbeef","nth":0,"page":7}}},
              {"edition":"full-color","slot":33,"updated":"2026-08-27 09:24:41"},
              {"edition":"en-fan","slot":2,"updated":"2026-08-27 09:30:00"}]}"#,
     );
@@ -241,11 +376,9 @@ fn a_database_error_partway_through_a_progress_json_writes_nothing_and_is_retrie
         "the next import applies the document rather than reading a partial \
          write as a position already held"
     );
-    let by_edition: BTreeMap<String, u32> = state::progress(&conn, work_id, THE_READER)
-        .expect("reads")
-        .into_iter()
-        .map(|p| (p.edition, p.slot))
-        .collect();
+    let rows = state::progress(&conn, work_id, THE_READER).expect("reads");
+    assert!(matches!(rows[2].end, Some(EndObservation::Comic { .. })));
+    let by_edition: BTreeMap<String, u32> = rows.into_iter().map(|p| (p.edition, p.slot)).collect();
     assert_eq!(
         by_edition,
         BTreeMap::from([

@@ -412,8 +412,10 @@ async fn pins_hold_only_against_the_works_own_hub() {
         pins: &pins,
         book_keys: &books,
         characters: &characters,
+        revisions: &HashMap::new(),
     };
-    let (book, left_out) = document(&tmp.join("books"), &inputs, book_editions(&inputs)).unwrap();
+    let (book, left_out, _) =
+        document(&tmp.join("books"), &inputs, &book_editions(&inputs)).unwrap();
     assert!(left_out.is_empty(), "{left_out:?}");
     assert_eq!(book["hub"], "fr");
     let to_ko = book["alignments"]
@@ -601,31 +603,28 @@ impl Drop for KeptWhole {
 }
 
 #[tokio::test]
-async fn a_book_is_read_once_for_its_files_hash_and_again_for_a_new_one() {
-    // The file is changed under the hash the scan recorded, so a second read
-    // of it would send the changed text. The cache is held whole, so that
-    // other tests reading books in the same process cannot evict it between
-    // the requests and have the file read again.
+async fn a_book_is_read_once_for_its_file_identity_and_again_after_a_change() {
     let _whole = KeptWhole::hold();
     let tmp = crate::test_support::Fixture::new("book-read-once");
     let first_block = |book: serde_json::Value| book["editions"]["en"]["blocks"][0]["text"].clone();
     let state = shelf(&tmp, &[("en", &["As first read."])]);
-    assert_eq!(
-        first_block(json_of(get(&state, reader()).await).await),
-        "As first read."
-    );
+    let digest = crate::test_support::sha256_of(&tmp.join("en.epub"));
+    let reads = HeldReads::of(&digest, 0);
+    for _ in 0..2 {
+        assert_eq!(
+            first_block(json_of(get(&state, reader()).await).await),
+            "As first read."
+        );
+    }
+    assert_eq!(reads.reads(), 1);
 
     taiyaku_read::test_support::epub(&tmp, "en.epub", &["As changed."]);
     assert_eq!(
         first_block(json_of(get(&state, reader()).await).await),
-        "As first read.",
-        "a second request reads no file for a hash already read"
-    );
-    assert_eq!(
-        first_block(json_of(get(&shelf(&tmp, &[("en", &["As changed."])]), reader()).await).await),
         "As changed.",
-        "a new hash is read afresh"
+        "the changed file cannot reuse a parsed projection under the old catalog digest"
     );
+    assert_eq!(reads.reads(), 2);
 }
 
 /// A pin of `edition`'s block 1 to the hub's block 1, which the three
@@ -837,17 +836,296 @@ fn hub_gone(dir: &std::path::Path, keys: &[&str]) -> (Arc<crate::ServeState>, St
 }
 
 async fn get_slug(state: &Arc<crate::ServeState>, slug: &str) -> serde_json::Value {
-    let mut extensions = axum::http::Extensions::new();
-    extensions.insert(reader());
-    let response = get_book(
-        State(Arc::clone(state)),
-        AxPath(slug.to_string()),
-        axum::http::HeaderMap::new(),
-        extensions,
-    )
-    .await;
+    let response = get_slug_if(state, slug, reader(), None).await;
     assert_eq!(response.status(), StatusCode::OK);
     json_of(response).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn progress_revision_tracks_a_scanned_same_count_replacement() {
+    let tmp = crate::test_support::Fixture::new("book-progress-revision");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["Old text."]);
+    let dir = tmp.join("tree/Book");
+    let path = dir.join("Book v01.epub");
+    let previous = crate::test_support::sha256_of(&path);
+    let first = get_slug_if(&state, &slug, reader(), None).await;
+    let tag = header_of(&first, axum::http::header::ETAG).unwrap();
+    let first = json_of(first).await;
+    assert_eq!(
+        first["editions"]["raw"]["progress_revision"],
+        format!("epub-v1:{previous}:1")
+    );
+
+    let replacement = taiyaku_read::test_support::epub(&dir, "next.epub", &["New text."]);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        std::fs::metadata(&replacement).unwrap().len()
+    );
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::File::open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+
+    let pending = get_slug_if(&state, &slug, reader(), Some(&tag)).await;
+    assert_eq!(pending.status(), StatusCode::OK);
+    assert_ne!(header_of(&pending, axum::http::header::ETAG), Some(tag));
+    let pending = json_of(pending).await;
+    let raw = &pending["editions"]["raw"];
+    assert_eq!(raw["blocks"][0]["text"], "New text.");
+    assert!(raw.get("progress_revision").is_none());
+
+    // Ensure the scan sees a change as well as the server's file-identity check.
+    std::fs::File::open(&path)
+        .unwrap()
+        .set_modified(modified + std::time::Duration::from_secs(2))
+        .unwrap();
+    {
+        let conn = state.library.conn();
+        let root = taiyaku_library::scan::roots(&conn).unwrap().remove(0);
+        taiyaku_library::scan::scan_root(&conn, &root).unwrap();
+        taiyaku_library::derive::derive(&conn).unwrap();
+    }
+    let mut refreshed = crate::test_support::state(&tmp);
+    refreshed.library = Arc::clone(&state.library);
+    refreshed.works = crate::Works::fixed(crate::works::from_library(&state.library).unwrap());
+    let latest = get_slug(&Arc::new(refreshed), &slug).await;
+    let digest = crate::test_support::sha256_of(&path);
+    assert_ne!(previous, digest);
+    assert_eq!(
+        latest["editions"]["raw"]["progress_revision"],
+        format!("epub-v1:{digest}:1")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn book_revalidation_drops_evidence_from_an_unconfirmed_scan() {
+    let tmp = crate::test_support::Fixture::new("book-progress-pending-scan");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["Still the same text."]);
+    let response = get_slug_if(&state, &slug, reader(), None).await;
+    let tag = header_of(&response, axum::http::header::ETAG).unwrap();
+    let verified = json_of(response).await;
+    assert!(verified["editions"]["raw"]["progress_revision"].is_string());
+
+    state.library.conn().execute(
+        "UPDATE scan_entry SET held_sha256 = sha256, sha256 = NULL WHERE format = 'epub-reflow'",
+        [],
+    ).unwrap();
+    let pending = get_slug_if(&state, &slug, reader(), Some(&tag)).await;
+    assert_eq!(pending.status(), StatusCode::OK);
+    let mut expected = verified;
+    expected["editions"]["raw"]
+        .as_object_mut()
+        .unwrap()
+        .remove("progress_revision");
+    assert_eq!(
+        json_of(pending).await,
+        expected,
+        "old clients still get the whole book shape"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scan_that_loses_confirmation_during_rendering_prevents_evidence() {
+    let tmp = crate::test_support::Fixture::new("book-progress-scan-race");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["Can still be read."]);
+    let digest = crate::test_support::sha256_of(&tmp.join("tree/Book/Book v01.epub"));
+    let held = HeldReads::of(&digest, 2);
+    let reading = {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { get_slug(&state, &slug).await })
+    };
+    tokio::task::spawn_blocking(move || {
+        wait_until(|| held.reads() == 1, "the document did not begin reading");
+        state
+            .library
+            .conn()
+            .execute(
+                "UPDATE scan_entry SET held_sha256 = sha256, sha256 = NULL WHERE format = 'epub-reflow'",
+                [],
+            )
+            .unwrap();
+        held.release();
+    })
+    .await
+    .unwrap();
+    let body = reading.await.unwrap();
+    assert_eq!(
+        body["editions"]["raw"]["blocks"][0]["text"],
+        "Can still be read."
+    );
+    assert!(body["editions"]["raw"].get("progress_revision").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_body_cannot_use_a_catalog_snapshot_that_lost_confirmation() {
+    book_after_late_change(BookReply::Warm, LateChange::Catalog);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_304_cannot_use_a_catalog_snapshot_that_lost_confirmation() {
+    book_after_late_change(BookReply::Conditional, LateChange::Catalog);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_body_cannot_survive_an_archive_swap_during_catalog_confirmation() {
+    book_after_late_change(BookReply::Warm, LateChange::Archive);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warm_304_cannot_survive_an_archive_swap_during_catalog_confirmation() {
+    book_after_late_change(BookReply::Conditional, LateChange::Archive);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cold_document_loses_evidence_after_an_archive_swap_during_catalog_confirmation() {
+    book_after_late_change(BookReply::Cold, LateChange::Archive);
+}
+
+#[cfg(unix)]
+enum BookReply {
+    Warm,
+    Conditional,
+    Cold,
+}
+
+#[cfg(unix)]
+enum LateChange {
+    Catalog,
+    Archive,
+}
+
+#[cfg(unix)]
+fn book_after_late_change(reply: BookReply, change: LateChange) {
+    let tmp = crate::test_support::Fixture::new("book-warm-confirmation");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["Still readable."]);
+    let work = state.works.get(&slug).unwrap();
+    let sidecar = work.sidecar();
+    let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let mut headers = accepting("identity");
+    let SentBook::Document {
+        body,
+        tag: Some(tag),
+        ..
+    } = sent_book(&sent, &state, &work, &sidecar, &Access::Every, &headers).unwrap()
+    else {
+        panic!("expected a tagged document");
+    };
+    assert!(
+        sent.lock().unwrap().get(&tag).is_some(),
+        "warm serialized body"
+    );
+    let mut expected: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        expected["editions"]["raw"]
+            .as_object_mut()
+            .unwrap()
+            .remove("progress_revision")
+            .is_some()
+    );
+
+    let book_keys = books_of(&state.library.read(), &work).unwrap();
+    let revisions = catalog_revisions(&state, &work, &Access::Every, &book_keys).unwrap();
+    let inputs = Inputs {
+        work: &work,
+        sidecar: &sidecar,
+        pinned_to: &sidecar.hub,
+        pins: &[],
+        book_keys: &book_keys,
+        characters: &HashSet::new(),
+        revisions: &revisions,
+    };
+    if matches!(reply, BookReply::Conditional) {
+        headers.insert(axum::http::header::IF_NONE_MATCH, tag.parse().unwrap());
+    }
+    let cold = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
+    let cache = if matches!(reply, BookReply::Cold) {
+        &cold
+    } else {
+        &sent
+    };
+
+    let mut replacement = match change {
+        LateChange::Catalog => {
+            state.library.conn().execute(
+                "UPDATE scan_entry SET held_sha256 = sha256, sha256 = NULL WHERE format = 'epub-reflow'",
+                [],
+            ).unwrap();
+            None
+        }
+        LateChange::Archive => Some(taiyaku_read::test_support::epub(
+            &tmp,
+            "replacement.epub",
+            &["The replacement text."],
+        )),
+    };
+    let mut reads = 0;
+    let SentBook::Document { body, tag, .. } =
+        sent_projection(cache, &state, &inputs, &headers, || {
+            reads += 1;
+            // Replace the archive inside the late lookup, after the request has
+            // chosen its original tag, while leaving the scan rows untouched.
+            let swapped = replacement.take().map(|replacement| {
+                std::fs::rename(replacement, tmp.join("tree/Book/Book v01.epub")).unwrap();
+            });
+            let current = catalog_revisions(&state, &work, &Access::Every, &book_keys);
+            if swapped.is_some() {
+                assert_eq!(current.as_ref(), Ok(&revisions));
+            }
+            current
+        })
+        .unwrap()
+    else {
+        panic!("the old tag cannot revalidate after the catalog or archive changes");
+    };
+    let actual: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    match (change, reply) {
+        (LateChange::Catalog, _) | (_, BookReply::Cold) => assert_eq!(actual, expected),
+        (LateChange::Archive, _) => {
+            let edition = &actual["editions"]["raw"];
+            assert_eq!(edition["blocks"][0]["text"], "The replacement text.");
+            assert!(edition.get("progress_revision").is_none());
+        }
+    }
+    assert!(tag.is_none());
+    assert_eq!(
+        reads, 1,
+        "confirm the catalog once at the response boundary"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_numbering_that_does_not_match_the_projection_cannot_supply_evidence() {
+    let tmp = crate::test_support::Fixture::new("book-progress-wrong-count");
+    let (state, slug) = crate::test_support::one_book(&tmp, &["Only one."]);
+    {
+        let conn = state.library.conn();
+        conn.execute("UPDATE member SET pages = 2", []).unwrap();
+        conn.execute(
+            "UPDATE scan_entry SET pages = 2 WHERE format = 'epub-reflow'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut refreshed = crate::test_support::state(&tmp);
+    refreshed.library = Arc::clone(&state.library);
+    refreshed.works = crate::Works::fixed(crate::works::from_library(&state.library).unwrap());
+
+    let body = get_slug(&Arc::new(refreshed), &slug).await;
+    let raw = &body["editions"]["raw"];
+    assert_eq!(raw["blocks"].as_array().unwrap().len(), 1);
+    assert_eq!(raw["blocks"][0]["text"], "Only one.");
+    assert!(raw.get("progress_revision").is_none());
 }
 
 #[tokio::test]
@@ -1216,20 +1494,23 @@ async fn a_book_image_is_served_by_its_index() {
         .unwrap();
     assert_eq!(bytes.as_ref(), png(200).as_slice(), "map.png, the second");
 
-    let tag = headers[axum::http::header::ETAG].to_str().unwrap();
-    let again = image(&state, reader(), ("en", "1"), Some(tag)).await;
-    assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
-    assert_eq!(
-        again.headers()[axum::http::header::CACHE_CONTROL],
-        crate::routes::PAGE_CACHE_CONTROL,
-        "a 304 without it leaves the client's entry as stale as it was"
-    );
-    let other = image(&state, reader(), ("en", "0"), None).await;
-    assert_ne!(
-        other.headers()[axum::http::header::ETAG],
-        headers[axum::http::header::ETAG],
-        "each image of a member has a tag of its own"
-    );
+    #[cfg(unix)]
+    {
+        let tag = headers[axum::http::header::ETAG].to_str().unwrap();
+        let again = image(&state, reader(), ("en", "1"), Some(tag)).await;
+        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            again.headers()[axum::http::header::CACHE_CONTROL],
+            crate::routes::PAGE_CACHE_CONTROL,
+            "a 304 without it leaves the client's entry as stale as it was"
+        );
+        let other = image(&state, reader(), ("en", "0"), None).await;
+        assert_ne!(
+            other.headers()[axum::http::header::ETAG],
+            headers[axum::http::header::ETAG],
+            "each image of a member has a tag of its own"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1322,15 +1603,16 @@ async fn a_book_image_for_an_account_that_may_not_stream_is_refused() {
 /// A work, slug `t`, of one book edition, `en`, the EPUB `dir/{file}`, held
 /// as a scan holds it.
 fn one_book(dir: &std::path::Path, file: &str) -> Arc<crate::ServeState> {
-    let shelf = dir.to_string_lossy().into_owned();
-    let sha256 = crate::test_support::sha256_of(&dir.join(file));
+    let path = dir.join(file);
+    let sha256 = crate::test_support::sha256_of(&path);
+    let encoded_path = serde_json::to_string(&path).unwrap();
     let sidecar = Sidecar::from_json(&format!(
         r#"{{
           "taiyaku": 1,
           "work": {{ "title": "T", "reading": "ltr" }},
           "editions": {{
             "en": {{ "label": "English", "members": [
-              {{ "path": "{shelf}/{file}", "sha256": "{sha256}", "pages": 1 }} ], "spreads": [] }}
+              {{ "path": {encoded_path}, "sha256": "{sha256}", "pages": 1 }} ], "spreads": [] }}
           }},
           "hub": "en",
           "alignments": []
@@ -1345,6 +1627,172 @@ fn one_book(dir: &std::path::Path, file: &str) -> Arc<crate::ServeState> {
         sidecar,
     )]);
     Arc::new(state)
+}
+
+fn confirmed_one_block_book(dir: &std::path::Path, file: &str) -> Arc<crate::ServeState> {
+    let state = one_book(dir, file);
+    let digest = crate::test_support::sha256_of(&dir.join(file));
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE scan_entry SET sha256 = ?1, pages = 1 WHERE rel_path = ?2",
+            rusqlite::params![digest, file],
+        )
+        .unwrap();
+    state
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_omitted_terminal_image_prevents_progress_evidence() {
+    let mut revisions = Vec::new();
+    for (name, body) in [
+        ("figure.epub", r#"<p>End.</p><img src="missing.png"/>"#),
+        ("inline.epub", r#"<p>End.<img src="MAP.png"/></p>"#),
+    ] {
+        let tmp = crate::test_support::Fixture::new("book-missing-end");
+        let path = illustrated_epub(
+            &tmp,
+            name,
+            body,
+            &[("map.png", &png(2)), ("Map.png", &png(3))],
+        );
+        assert_eq!(taiyaku_read::member_page_names(&path).unwrap().len(), 2);
+        let state = confirmed_one_block_book(&tmp, name);
+        let sent = json_of(get(&state, reader()).await).await;
+        let edition = &sent["editions"]["en"];
+        assert_eq!(edition["blocks"][0]["text"], "End.");
+        assert!(edition["blocks"][0].get("marks").is_none());
+        assert!(edition.get("figures").is_none());
+        assert!(edition["image_version"].is_string());
+        revisions.push(edition.get("progress_revision").cloned());
+    }
+    assert_eq!(revisions, [None, None], "trailing figure and inline image");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inline_image_evidence_uses_the_last_visible_text() {
+    for (prefix, suffix, earlier) in [
+        ("End.", "\u{2063}", false),
+        ("終.", " \u{e0100}", false),
+        ("終.\u{2063}", "\u{e0100}", false),
+        ("終.", "終\u{2063}", true),
+        ("終.", "𠮷\u{e0100}", true),
+    ] {
+        for (src, revision) in [("missing.png", earlier), ("map.png", true)] {
+            let tmp = crate::test_support::Fixture::new("book-inline-end-tail");
+            let body = format!(r#"<p>{prefix}<img src="{src}"/>{suffix}</p>"#);
+            illustrated_epub(&tmp, "end.epub", &body, &[("map.png", &png(2))]);
+            let state = confirmed_one_block_book(&tmp, "end.epub");
+            let sent = json_of(get(&state, reader()).await).await;
+            let edition = &sent["editions"]["en"];
+            let block = &edition["blocks"][0];
+            assert_eq!(block["text"], format!("{prefix}{suffix}"));
+            if src == "map.png" {
+                assert_eq!(block["marks"][0]["image"], 0);
+            } else {
+                assert!(block.get("marks").is_none());
+            }
+            assert!(edition["image_version"].is_string());
+            assert_eq!(
+                edition["progress_revision"].is_string(),
+                revision,
+                "{prefix:?} then {src} then {suffix:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_numbered_terminal_image_can_supply_a_revision_before_loading() {
+    let tmp = crate::test_support::Fixture::new("book-numbered-end");
+    let path = illustrated_epub(
+        &tmp,
+        "end.epub",
+        r#"<p><img src="missing.png"/>End.</p><img src="broken.png"/>"#,
+        &[("broken.png", b"not a PNG")],
+    );
+    let state = confirmed_one_block_book(&tmp, "end.epub");
+    let sent = json_of(get(&state, reader()).await).await;
+    let edition = &sent["editions"]["en"];
+    assert!(edition["blocks"][0].get("marks").is_none());
+    assert_eq!(edition["figures"][0]["image"], 0);
+    assert_eq!(edition["figures"][0]["before"], 1);
+    let digest = crate::test_support::sha256_of(&path);
+    assert_eq!(edition["progress_revision"], format!("epub-v1:{digest}:1"));
+    assert_eq!(served_bytes(&state, "0").await, b"not a PNG");
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_verification_requires_a_strong_matching_stamp() {
+    let tmp = crate::test_support::Fixture::new("book-verification");
+    let path = taiyaku_read::test_support::epub(&tmp, "end.epub", &["End."]);
+    let stamp = FileStamp::of_path(&path).unwrap();
+    assert!(
+        stamp.identifies_file(),
+        "the fixture needs a modification time"
+    );
+    let weak = stamp.without_modification_time();
+    assert!(!weak.identifies_file());
+    let file = std::fs::File::open(&path).unwrap();
+    assert_eq!(
+        verified_archive(&file, Some(weak), |_| Ok(weak)),
+        None,
+        "matching weak stamps cannot verify the archive"
+    );
+    assert_eq!(
+        verified_archive(&file, Some(weak), FileStamp::of_file),
+        None,
+        "a strong stamp must still match the expected stamp"
+    );
+    assert_eq!(
+        verified_archive(&file, Some(stamp), FileStamp::of_file),
+        Some((crate::test_support::sha256_of(&path), stamp))
+    );
+}
+
+#[cfg_attr(unix, ignore = "requires a platform without strong file identity")]
+#[tokio::test]
+async fn a_book_with_weak_file_identity_still_serves_untagged_text_and_images() {
+    use axum::http::header;
+
+    let tmp = crate::test_support::Fixture::new("book-weak-identity");
+    let png = png(45);
+    illustrated_epub(
+        &tmp,
+        "end.epub",
+        r#"<p>End.</p><img src="map.png"/>"#,
+        &[("map.png", &png)],
+    );
+    let state = confirmed_one_block_book(&tmp, "end.epub");
+    for tag in [None, Some("\"a-tag-from-a-verified-copy\"")] {
+        let response = get_slug_if(&state, "t", reader(), tag).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::ETAG));
+        let book = json_of(response).await;
+        let edition = &book["editions"]["en"];
+        assert_eq!(edition["blocks"][0]["text"], "End.");
+        assert_eq!(edition["figures"][0]["image"], 0);
+        assert!(edition.get("progress_revision").is_none());
+        assert!(edition.get("image_version").is_none());
+    }
+    let image = image(&state, reader(), ("en", "0"), None).await;
+    assert_eq!(image.status(), StatusCode::OK);
+    assert!(!image.headers().contains_key(header::ETAG));
+    assert_eq!(
+        image.headers()[header::CACHE_CONTROL],
+        crate::routes::PAGE_CACHE_CONTROL
+    );
+    assert_eq!(
+        axum::body::to_bytes(image.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+        png
+    );
 }
 
 #[tokio::test]
@@ -1467,9 +1915,10 @@ async fn figure_sizes_are_restored_from_disk_with_the_jpeg_orientation_applied()
     let digest = crate::test_support::sha256_of(&path);
     read_in(&read_cache(), Some(&state.book_cache_dir()), &digest, &path)
         .expect("prepare the book without warming the route's memory cache");
-    std::fs::write(&path, "no zip: a restore reads nothing of the file").unwrap();
+    let reads = HeldReads::of(&digest, 0);
 
     let book = json_of(get(&state, reader()).await).await;
+    assert_eq!(reads.reads(), 0, "a verified restore needs no fresh parse");
     assert_eq!(
         book["editions"]["en"]["figures"],
         serde_json::json!([
@@ -1959,6 +2408,60 @@ fn a_request_late_to_take_out_its_failed_read_leaves_a_newer_read_in_the_cache()
 /// or evict from.
 fn read_cache() -> Mutex<ReadCache> {
     Mutex::new(ReadCache::new(KEPT))
+}
+
+#[test]
+fn a_failed_book_read_is_retried_with_the_same_stamp() {
+    let tmp = crate::test_support::Fixture::new("book-read-retry");
+    let path = tmp.join("broken.epub");
+    std::fs::write(&path, b"not a ZIP: book retry fixture").unwrap();
+    let stamp = FileStamp::of_path(&path).unwrap();
+    let digest = crate::test_support::sha256_of(&path);
+    let reads = HeldReads::of(&digest, 0);
+    let cache = read_cache();
+    assert!(read_in(&cache, None, &digest, &path).is_err());
+    assert_eq!(reads.reads(), 1);
+    assert_eq!(FileStamp::of_path(&path).unwrap(), stamp);
+    assert!(read_in(&cache, None, &digest, &path).is_err());
+    assert_eq!(reads.reads(), 2, "a failed read cannot keep its cache slot");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_book_whose_stamp_changes_during_read_is_not_cached() {
+    let tmp = crate::test_support::Fixture::new("book-stamp-during-read");
+    let text = "Readable after its timestamp changes.";
+    let path = taiyaku_read::test_support::epub(&tmp, "changing.epub", &[text]);
+    let digest = crate::test_support::sha256_of(&path);
+    let stamp = FileStamp::of_path(&path).expect("the original stamp");
+    assert!(stamp.identifies_file(), "the file can be verified");
+    let file = std::fs::File::open(&path).expect("the file opens");
+    let modified = file.metadata().unwrap().modified().unwrap();
+    let cache = read_cache();
+
+    let book = std::thread::scope(|scope| {
+        // Hold the reader between verification and parsing. Dropping the hold
+        // on failure lets the reader finish before the scope joins it.
+        let held = HeldReads::of(&digest, 2);
+        let reader = scope.spawn(|| read_in(&cache, None, &digest, &path));
+        wait_until(|| held.reads() == 1, "the reader never reached the parse");
+        file.set_modified(modified + std::time::Duration::from_secs(3))
+            .expect("the modification time changes");
+        assert_ne!(FileStamp::of_path(&path).unwrap(), stamp);
+        held.release();
+        reader
+            .join()
+            .expect("the reader does not panic")
+            .expect("the changed file still reads")
+    });
+
+    assert_eq!(book.book.blocks[0].text, text);
+    assert!(book.archive.is_none(), "the read lost verification");
+    let key = (digest, path, Some(stamp));
+    assert!(
+        cache.lock().unwrap().get(&key).is_none(),
+        "a read that lost verification cannot keep the old cache slot"
+    );
 }
 
 /// A cache for [`aligned_in`] of a test's own.
@@ -2615,6 +3118,7 @@ fn an_alignment_is_kept_apart_by_its_pins_and_by_which_file_comes_first() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn two_book_requests_that_miss_an_alignment_together_align_it_once() {
     let tmp = crate::test_support::Fixture::new("book-aligned-together");
@@ -2657,6 +3161,7 @@ async fn two_book_requests_that_miss_an_alignment_together_align_it_once() {
 /// A book image's `?v=` is its edition's `cover::book_image_version`: an
 /// address that carries it is kept for good, `200` and `304` alike, and one
 /// carrying any other version, another edition's included, is revalidated.
+#[cfg(unix)]
 #[tokio::test]
 async fn book_image_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
     use axum::http::{Request, header};
@@ -2700,7 +3205,14 @@ async fn book_image_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
         Some(crate::routes::COVER_CACHE_CONTROL)
     );
 
-    for version in [Some("stale"), Some(ko.as_str()), None] {
+    let mismatched = ask(Some(&ko), None).await;
+    assert_eq!(mismatched.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        header_of(&mismatched, header::CACHE_CONTROL).as_deref(),
+        Some(crate::routes::PAGE_CACHE_CONTROL)
+    );
+    let legacy = en.replace(&format!("-b{BOOK_CACHE_VERSION}"), "-b1");
+    for version in [Some("stale"), Some(legacy.as_str()), None] {
         let response = ask(version, None).await;
         assert_eq!(response.status(), StatusCode::OK, "{version:?}");
         assert_eq!(
@@ -2711,9 +3223,68 @@ async fn book_image_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_old_versioned_image_cannot_read_replacement_bytes_or_return_304() {
+    let tmp = crate::test_support::Fixture::new("book-old-version-race");
+    let state = illustrated(&tmp);
+    let path = tmp.join("en.epub");
+    let digest = crate::test_support::sha256_of(&path);
+    let version = crate::cover::book_image_version(&digest);
+    let tag = format!("\"{version}-p0\"");
+    let held = HeldReads::of(&digest, 2);
+    let request = |if_none_match: Option<String>| {
+        let state = Arc::clone(&state);
+        let version = version.clone();
+        async move {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(tag) = if_none_match {
+                headers.insert(axum::http::header::IF_NONE_MATCH, tag.parse().unwrap());
+            }
+            let mut extensions = axum::http::Extensions::new();
+            extensions.insert(reader());
+            get_book_image(
+                State(state),
+                AxPath(("t".into(), "en".into(), "0".into())),
+                axum::extract::Query(BookImageQuery { v: Some(version) }),
+                headers,
+                extensions,
+            )
+            .await
+        }
+    };
+    let pending = tokio::spawn(request(None));
+    let _tmp = tokio::task::spawn_blocking(move || {
+        wait_until(
+            || held.reads() == 1,
+            "the versioned image did not begin reading",
+        );
+        let replacement = illustrated_epub(&tmp, "next.epub", ILLUSTRATED, &[("g.png", &png(99))]);
+        std::fs::rename(replacement, path).unwrap();
+        held.release();
+        tmp
+    })
+    .await
+    .unwrap();
+    assert!(!pending.await.unwrap().status().is_success());
+    let conditional = request(Some(tag)).await;
+    assert!(!conditional.status().is_success());
+    assert_ne!(conditional.status(), StatusCode::NOT_MODIFIED);
+}
+
 /// [`get`], sending `if_none_match` as `If-None-Match` where given.
+#[cfg(unix)]
 async fn get_if(
     state: &Arc<crate::ServeState>,
+    principal: crate::auth::Principal,
+    if_none_match: Option<&str>,
+) -> Response {
+    get_slug_if(state, "t", principal, if_none_match).await
+}
+
+async fn get_slug_if(
+    state: &Arc<crate::ServeState>,
+    slug: &str,
     principal: crate::auth::Principal,
     if_none_match: Option<&str>,
 ) -> Response {
@@ -2728,7 +3299,7 @@ async fn get_if(
     }
     get_book(
         State(Arc::clone(state)),
-        AxPath("t".to_string()),
+        AxPath(slug.to_string()),
         headers,
         extensions,
     )
@@ -2744,6 +3315,7 @@ fn header_of(response: &Response, name: axum::http::header::HeaderName) -> Optio
         .map(str::to_string)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn book_endpoint_returns_etag_no_cache_image_version_and_304() {
     let tmp = crate::test_support::Fixture::new("book-etag");
@@ -2779,6 +3351,7 @@ async fn book_endpoint_returns_etag_no_cache_image_version_and_304() {
     assert!(body.is_empty(), "a 304 sends no body");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn put_pin_changes_book_etag_and_invalidates_serialized_response_cache() {
     let tmp = crate::test_support::Fixture::new("book-etag-pin");
@@ -2807,6 +3380,7 @@ async fn put_pin_changes_book_etag_and_invalidates_serialized_response_cache() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
     let tmp = crate::test_support::Fixture::new("book-kept-on-disk");
@@ -2871,9 +3445,6 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
         "the sweep reads the alignment's name as the hub's: {kept:?}"
     );
 
-    // Spoiled under its hash, so a book read again rather than restored would
-    // fail; a restore reads nothing of the file.
-    std::fs::write(&en, "no zip: a restore reads nothing of the file").unwrap();
     // Caches of their own, empty, as a restarted server's are.
     let (reads, aligns) = (read_cache(), align_cache());
     let again_en = read_in(&reads, Some(&books), &en_sha, &en).expect("en is restored");
@@ -2902,13 +3473,16 @@ fn book_read_and_align_persist_to_disk_and_survive_memory_clear() {
     assert_eq!(*again_en, *first_en);
     assert_eq!(*again_fr, *first_fr);
     assert_eq!(*again_found, *first_found);
+
+    std::fs::write(&en, "no zip: a restore must verify the current bytes").unwrap();
+    assert!(read_in(&read_cache(), Some(&books), &en_sha, &en).is_err());
 }
 
 #[test]
 fn an_empty_unheld_read_slot_is_evicted_past_kept() {
     let tmp = crate::test_support::Fixture::new("book-read-orphan");
     let cache = read_cache();
-    let orphan = ("orphan".to_string(), tmp.join("orphan.epub"));
+    let orphan = ("orphan".to_string(), tmp.join("orphan.epub"), None);
     cache
         .lock()
         .unwrap()
@@ -2962,6 +3536,7 @@ fn book_lru_evicts_oldest_without_wiping_other_entries() {
     assert_eq!(reads.reads(), 2, "the oldest book went to make room");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_book_kept_on_disk_is_not_restored_for_a_copy_whose_file_is_gone() {
     let tmp = crate::test_support::Fixture::new("book-kept-copy-gone");
@@ -2982,6 +3557,7 @@ fn a_book_kept_on_disk_is_not_restored_for_a_copy_whose_file_is_gone() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_kept_file_that_does_not_restore_is_read_afresh_and_written_again() {
     let tmp = crate::test_support::Fixture::new("book-kept-spoiled");
@@ -3080,11 +3656,12 @@ fn a_books_tag_moves_with_each_input_its_document_is_built_from() {
             pins,
             book_keys: &book_keys,
             characters,
+            revisions: &HashMap::new(),
         };
-        let editions: Vec<(&str, &taiyaku_core::Edition, bool)> = sidecar
+        let editions: Vec<_> = sidecar
             .editions
             .iter()
-            .map(|(key, edition)| (key.as_str(), edition, gone.contains(&key.as_str())))
+            .map(|(key, edition)| (key.as_str(), edition, gone.contains(&key.as_str()), None))
             .collect();
         book_tag(&inputs, &editions)
     };
@@ -3185,6 +3762,7 @@ fn a_books_tag_moves_with_each_input_its_document_is_built_from() {
 
 /// [`sent_book`] for [`get`]'s work in `state`, through `sent`: the
 /// document, serialized, and its tag, or the tag a `304` answers.
+#[cfg(unix)]
 fn sent_through(
     sent: &Mutex<ResponseCache>,
     state: &crate::ServeState,
@@ -3198,13 +3776,23 @@ fn sent_through(
             axum::http::HeaderValue::from_str(tag).unwrap(),
         );
     }
-    match sent_book(sent, state, &work, &work.sidecar(), &headers).expect("the book is sent") {
+    match sent_book(
+        sent,
+        state,
+        &work,
+        &work.sidecar(),
+        &Access::Every,
+        &headers,
+    )
+    .expect("the book is sent")
+    {
         SentBook::Unchanged(tag) => (None, Some(tag)),
         SentBook::Document { body, tag, .. } => (Some(body), tag),
     }
 }
 
 /// The keys of the editions a serialized document sends.
+#[cfg(unix)]
 fn sent_editions(body: &[u8]) -> Vec<String> {
     let book: serde_json::Value = serde_json::from_slice(body).unwrap();
     book["editions"]
@@ -3215,30 +3803,29 @@ fn sent_editions(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn a_document_kept_under_its_tag_is_sent_without_reading_a_book() {
     let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
-    let (one, two) = (
-        crate::test_support::Fixture::new("book-sent-kept-one"),
-        crate::test_support::Fixture::new("book-sent-kept-two"),
-    );
+    let tmp = crate::test_support::Fixture::new("book-sent-kept");
     let paragraphs: &[&str] = &["Sent again without a read."];
-    let (body, tag) = sent_through(&sent, &shelf(&one, &[("en", paragraphs)]), None);
+    let state = shelf(&tmp, &[("en", paragraphs)]);
+    let digest = crate::test_support::sha256_of(&tmp.join("en.epub"));
+    let reads = HeldReads::of(&digest, 0);
+    let (body, tag) = sent_through(&sent, &state, None);
     let (body, tag) = (body.expect("a document"), tag.expect("its tag"));
 
-    // The same book in another directory, so its tag is the first's, spoiled
-    // under its digest: a read of it would fail.
-    let state = shelf(&two, &[("en", paragraphs)]);
-    std::fs::write(
-        two.join("en.epub"),
-        "no zip: a document kept is sent unread",
-    )
-    .unwrap();
     let (again, again_tag) = sent_through(&sent, &state, None);
     assert_eq!(again_tag.as_ref(), Some(&tag));
-    assert_eq!(again, Some(body), "the document kept is sent");
+    assert_eq!(
+        again.as_ref().unwrap().as_ptr(),
+        body.as_ptr(),
+        "the serialized document is reused"
+    );
+    assert_eq!(reads.reads(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_document_that_left_an_edition_out_is_not_kept_and_its_tag_moves_when_the_file_returns() {
     let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
@@ -3270,10 +3857,9 @@ async fn a_document_that_left_an_edition_out_is_not_kept_and_its_tag_moves_when_
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn a_document_whose_editions_are_not_the_ones_its_tag_was_taken_over_is_sent_untagged() {
-    // Held whole, so the book read while its file was there is still in the
-    // cache once the file is gone.
+async fn a_cached_document_cannot_revalidate_after_an_edition_goes_missing() {
     let _whole = KeptWhole::hold();
     let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
     let tmp = crate::test_support::Fixture::new("book-sent-untagged");
@@ -3284,22 +3870,63 @@ async fn a_document_whose_editions_are_not_the_ones_its_tag_was_taken_over_is_se
         "the book is tagged while its files are there"
     );
 
-    // A document built now sends `ko` from the read kept of it, while its
-    // tag is taken over `ko`'s file gone.
     std::fs::remove_file(tmp.join("ko.epub")).unwrap();
-    let mut fresh = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
-    let (body, tag) = sent_through(&fresh, &state, None);
-    assert_eq!(
-        sent_editions(&body.expect("a document")),
-        ["en", "ja", "ko"]
-    );
-    assert_eq!(
-        tag, None,
-        "no copy of it is answered 304 for another document"
-    );
-    assert_eq!(fresh.get_mut().unwrap().len(), 0, "nor is it kept");
+    let (body, now) = sent_through(&sent, &state, tag.as_deref());
+    assert_eq!(sent_editions(&body.expect("a document")), ["en", "ja"]);
+    assert_ne!(tag, now);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_editions_tag_does_not_revalidate_an_unreadable_path() {
+    let tmp = crate::test_support::Fixture::new("book-gone-unreadable");
+    let state = books(&tmp, "en", false);
+    let path = tmp.join("ko.epub");
+    std::fs::remove_file(&path).unwrap();
+    let missing = get(&state, reader()).await;
+    assert_eq!(missing.status(), StatusCode::OK);
+    let tag = header_of(&missing, axum::http::header::ETAG).expect("missing edition tag");
+    assert_eq!(
+        get_if(&state, reader(), Some(&tag)).await.status(),
+        StatusCode::NOT_MODIFIED
+    );
+
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    assert!(
+        path.try_exists().is_err(),
+        "a symlink loop gives a stat error"
+    );
+    let unreadable = get_if(&state, reader(), Some(&tag)).await;
+    assert_eq!(unreadable.status(), StatusCode::NOT_FOUND);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn text_read_without_an_image_listing_is_served_untagged() {
+    let tmp = crate::test_support::Fixture::new("book-unlisted");
+    let path = illustrated_epub(&tmp, "end.epub", "<p>End.</p>", &[]);
+    let state = confirmed_one_block_book(&tmp, "end.epub");
+    let listed = get(&state, reader()).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert!(header_of(&listed, axum::http::header::ETAG).is_some());
+    assert!(json_of(listed).await["editions"]["en"]["progress_revision"].is_string());
+
+    // The ZIP parser accepts a prefix, but a RAR signature prevents a ZIP
+    // image listing with or without a RAR backend.
+    let mut replacement = b"Rar!\x1a\x07\x00".to_vec();
+    replacement.extend(std::fs::read(&path).unwrap());
+    std::fs::write(&path, replacement).unwrap();
+    let response = get(&state, reader()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header_of(&response, axum::http::header::ETAG), None);
+    let body = json_of(response).await;
+    let edition = &body["editions"]["en"];
+    assert_eq!(edition["blocks"][0]["text"], "End.");
+    assert!(edition.get("progress_revision").is_none());
+    assert!(edition.get("image_version").is_none());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_book_images_tag_carries_its_format_version() {
     let tmp = crate::test_support::Fixture::new("book-image-tag-version");
@@ -3314,7 +3941,7 @@ async fn a_book_images_tag_carries_its_format_version() {
 /// The digest [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
 /// expects of its fixture under [`BOOK_CACHE_VERSION`].
 const KEPT_OUTPUT: (u32, &str) = (
-    3,
+    4,
     "866dff261c1d84ecbbe4e8f52dbd26212c48dceb3316c81e107e50a59b0e02cf",
 );
 
@@ -3400,11 +4027,15 @@ fn a_change_to_the_output_kept_on_disk_bumps_book_cache_version() {
         ],
         &[("cover.png", &png(50)), ("g.png", &png(10))],
     );
-    let read = |path: &std::path::Path| read_afresh(path).expect("the fixture reads").0;
+    let read = |path: &std::path::Path| {
+        read_afresh(path, &std::fs::File::open(path).unwrap())
+            .expect("the fixture reads")
+            .0
+    };
     let (en, fr) = (read(&en), read(&fr));
     let found = align_afresh(&en.book.blocks, &fr.book.blocks, &[(1, 1)]);
     let long = align_afresh(&blocks(&LONG_EN), &blocks(&LONG_FR), &[]);
-    let output = serde_json::to_string(&(&*en, &*fr, &*found, &*long)).expect("serializes");
+    let output = serde_json::to_string(&(&en, &fr, &*found, &*long)).expect("serializes");
     assert_eq!(
         (BOOK_CACHE_VERSION, hex_digest(output.as_bytes()).as_str()),
         KEPT_OUTPUT,
@@ -3490,8 +4121,8 @@ fn a_change_to_the_output_kept_on_disk_bumps_book_cache_version() {
     );
 }
 
-#[test]
-fn a_book_whose_images_did_not_list_is_not_kept_on_disk() {
+#[tokio::test]
+async fn a_book_whose_images_did_not_list_has_no_revision_and_is_not_kept_on_disk() {
     let tmp = crate::test_support::Fixture::new("book-images-unlisted");
     let books = tmp.join("books");
     // Past a 7-Zip signature the zip reader still finds the archive, while
@@ -3518,22 +4149,43 @@ fn a_book_whose_images_did_not_list_is_not_kept_on_disk() {
     assert!(read.images.is_empty(), "{:?}", read.images);
     assert!(
         !read_file(&books, &sha256).expect("a file name").exists(),
-        "a book whose images did not list is not kept on disk, where the failure would outlast \
-         the moment it happened in"
+        "an incomplete projection is not persisted"
     );
+    let state = one_book(&tmp, "en.epub");
+    state
+        .library
+        .conn()
+        .execute("UPDATE scan_entry SET sha256 = ?1, pages = 1", [&sha256])
+        .unwrap();
+    let book = json_of(get(&state, reader()).await).await;
+    let edition = &book["editions"]["en"];
+    assert_eq!(
+        edition["blocks"][0]["text"],
+        "Read with its images unlisted."
+    );
+    assert!(edition.get("figures").is_none());
+    assert!(edition.get("progress_revision").is_none());
 }
 
 /// [`sent_book`] for [`get`]'s work in `state`, through `sent`, for a
 /// request whose `Accept-Encoding` is `accept`: the body, its coding and its
 /// tag.
+#[cfg(unix)]
 fn sent_in(
     sent: &Mutex<ResponseCache>,
     state: &crate::ServeState,
     accept: &str,
 ) -> (bytes::Bytes, Coding, Option<String>) {
     let work = state.works.get("t").unwrap();
-    match sent_book(sent, state, &work, &work.sidecar(), &accepting(accept))
-        .expect("the book is sent")
+    match sent_book(
+        sent,
+        state,
+        &work,
+        &work.sidecar(),
+        &Access::Every,
+        &accepting(accept),
+    )
+    .expect("the book is sent")
     {
         SentBook::Document { body, coding, tag } => (body, coding, tag),
         SentBook::Unchanged(tag) => panic!("no tag was sent, yet {tag} was answered 304"),
@@ -3610,6 +4262,7 @@ fn header_of_any(
 
 /// A document's first request in a coding compresses it, and every later one
 /// is sent what was kept: compressing a long book costs more than sending it.
+#[cfg(unix)]
 #[test]
 fn a_kept_document_is_compressed_once_in_each_coding_it_is_asked_in() {
     let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
@@ -3639,6 +4292,7 @@ fn a_kept_document_is_compressed_once_in_each_coding_it_is_asked_in() {
 /// A document sent compressed is the document once decoded, byte for byte,
 /// and is the very bytes the compression layer would have sent for it, so
 /// keeping it compressed sends nothing larger.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_document_sent_compressed_decodes_to_the_document_and_is_what_the_layer_sends() {
     let sent = Mutex::new(ResponseCache::new(RESPONSE_KEPT));
@@ -3763,6 +4417,7 @@ async fn get_accepting(state: &Arc<crate::ServeState>, accept: &str) -> Response
 
 /// A coding refused with `q=0` is not sent: another the request takes is,
 /// and where it takes no other, the document as it is.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_coding_refused_with_a_zero_weight_is_not_sent() {
     let tmp = crate::test_support::Fixture::new("book-coding-refused");
@@ -3849,19 +4504,24 @@ async fn through_the_router_a_book_is_compressed_once_and_keeps_its_tag_and_vary
         serde_json::from_slice(&json).expect("JSON once decoded, so compressed once");
     assert_eq!(book["hub"], "en");
 
-    let tag = named(axum::http::header::ETAG).expect("a tag");
-    let (status, again, _) = ask(Some(&tag)).await;
-    assert_eq!(status, StatusCode::NOT_MODIFIED);
-    assert_eq!(
-        [
-            header_of_any(&again, axum::http::header::ETAG),
-            header_of_any(&again, axum::http::header::CACHE_CONTROL),
-        ],
-        [
-            Some(tag),
-            Some(crate::routes::DOCUMENT_CACHE_CONTROL.to_string())
-        ]
-    );
+    #[cfg(not(unix))]
+    assert!(named(axum::http::header::ETAG).is_none());
+    #[cfg(unix)]
+    {
+        let tag = named(axum::http::header::ETAG).expect("a tag");
+        let (status, again, _) = ask(Some(&tag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            [
+                header_of_any(&again, axum::http::header::ETAG),
+                header_of_any(&again, axum::http::header::CACHE_CONTROL),
+            ],
+            [
+                Some(tag),
+                Some(crate::routes::DOCUMENT_CACHE_CONTROL.to_string())
+            ]
+        );
+    }
 }
 
 /// A document of megabytes, the size of the books kept compressed, is sent

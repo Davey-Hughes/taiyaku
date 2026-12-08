@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_thirty_eight() {
-    assert_eq!(SCHEMA_VERSION, 38);
+fn the_schema_version_is_thirty_nine() {
+    assert_eq!(SCHEMA_VERSION, 39);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4363,6 +4363,39 @@ fn migration_37_adds_the_chapter_store() {
     );
     let wrote = conn.execute(mark, rusqlite::params![Option::<&str>::None, "12"]);
     assert!(wrote.is_err(), "a mark naming no digest: {wrote:?}");
+}
+
+#[test]
+fn end_evidence_migration_keeps_the_legacy_terminal_position_without_proof() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    migrate_with(&conn, &MIGRATIONS[..38]).expect("migrates to 38");
+    conn.execute_batch(
+        "INSERT INTO work (id, slug, content_key, title, reading, hub)
+           VALUES (1, 'w', 'w', 'Work', 'rtl', 'raw');
+         INSERT INTO edition (id, work_id, key, label) VALUES (1, 1, 'raw', 'Raw');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages)
+           VALUES (1, 0, 'w.cbz', 'abc', 3);
+         INSERT INTO progress (user_id, work_id, edition, slot, updated, completed_at,
+                               read_count, at_sha256, at_nth, at_page)
+           VALUES (1, 1, 'raw', 2, '2026-01-01 00:00:00', '2025-01-01 00:00:00',
+                   4, 'abc', 0, 2);",
+    )
+    .expect("a legacy terminal position");
+
+    migrate_with(&conn, &MIGRATIONS).expect("migrates to latest");
+
+    let intact: bool = conn
+        .query_row(
+            "SELECT slot = 2 AND end_observation IS NULL
+                    AND updated = '2026-01-01 00:00:00'
+                    AND completed_at = '2025-01-01 00:00:00' AND read_count = 4
+                    AND at_sha256 = 'abc' AND at_nth = 0 AND at_page = 2 AND at_half IS NULL
+               FROM progress WHERE user_id = 1 AND work_id = 1 AND edition = 'raw'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reading the migrated row and its evidence");
+    assert!(intact);
 }
 
 /// The rules as migration 38 leaves them, in `(ordinal, id)` order, over a

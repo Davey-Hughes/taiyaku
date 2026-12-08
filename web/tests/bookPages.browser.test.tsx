@@ -1,15 +1,26 @@
 import { act, type CSSProperties } from 'react'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
 import { BookReader } from '../src/BookReader'
 import {
   type Anchor,
+  canSpreadVertically,
   kept,
   onPage,
   pagesOf,
   pageTurnedBy,
+  placeBookEnd,
   readingArea,
   show,
   shows,
+  showsBookEnd,
   topBlock,
   topOf,
   turn,
@@ -200,6 +211,278 @@ function flowing(
 }
 
 const forty = Array.from({ length: 40 }, () => SAID.repeat(2))
+
+describe('the rendered book end', () => {
+  for (const covered of [true, false]) {
+    it(`${covered ? 'rejects an end covered by' : 'keeps an end clear of'} the real reader bars`, async () => {
+      onTestFinished(() => {
+        localStorage.removeItem('taiyaku.prefs.book-layout')
+        localStorage.removeItem('taiyaku.prefs.book-text')
+        vi.unstubAllGlobals()
+      })
+      const words = WORDS.slice(0, covered ? 2700 : 230).trimEnd()
+      const host = await opening(
+        {
+          ...illustrated,
+          editions: {
+            en: {
+              ...illustrated.editions.en,
+              blocks: [
+                { text: words, heading: false, sentences: [[0, words.length]] },
+              ],
+              figures: [],
+            },
+          },
+        },
+        { edition: 'en', slot: 0 },
+        { mode: 'scroll', paged: false },
+      )
+      const root = textOf(host)
+      await act(async () => {
+        expect(placeBookEnd(root, 'en')).toBe(true)
+        await new Promise((done) => requestAnimationFrame(done))
+      })
+      expect(showsBookEnd(root, 'en')).toBe(true)
+      const before = root.scrollTop
+      const endpoint = () => charAt(root, { block: 0, at: words.length - 1 })
+      await pressed('Tab')
+      const bottomBar = host.querySelector('.reader-bottom-bar') as HTMLElement
+      await vi.waitFor(() =>
+        expect(Number(getComputedStyle(bottomBar).opacity)).toBe(1),
+      )
+      expect(root.scrollTop).toBe(before)
+      const tail = endpoint()
+      const screen = root.getBoundingClientRect()
+      expect(tail.bottom).toBeLessThanOrEqual(screen.bottom + 1)
+      const hit = document.elementFromPoint(
+        (tail.left + tail.right) / 2,
+        (tail.top + tail.bottom) / 2,
+      )
+      if (covered) {
+        expect(tail.top).toBeGreaterThan(bottomBar.getBoundingClientRect().top)
+        expect(hit?.closest('.reader-bottom-bar')).toBe(bottomBar)
+      } else {
+        expect(tail.bottom).toBeLessThan(bottomBar.getBoundingClientRect().top)
+        expect(hit?.closest('.book-text')).toBe(root)
+      }
+      expect(showsBookEnd(root, 'en')).toBe(!covered)
+      if (covered) {
+        bottomBar.style.transition = 'none'
+        bottomBar.style.opacity = '0'
+        expect(getComputedStyle(bottomBar).opacity).toBe('0')
+        expect(bottomBar.getBoundingClientRect().top).toBeLessThan(tail.top)
+        expect(showsBookEnd(root, 'en')).toBe(true)
+      }
+      await pressed('Escape')
+      expect(host.querySelector('.reader-bottom-bar')).toBeNull()
+      expect(root.scrollTop).toBe(before)
+      expect(showsBookEnd(root, 'en')).toBe(true)
+    })
+  }
+
+  it.each([
+    { name: 'zero-width space', glyph: '終', tail: '\u200b' },
+    { name: 'invisible separator', glyph: '終', tail: '\u2063' },
+    { name: 'combining grapheme joiner', glyph: 'e\u0301', tail: '\u034f' },
+    { name: 'supplementary tag', glyph: '👩‍🔬', tail: '\u{e007f}' },
+    { name: 'emoji presentation selector', glyph: '✈\ufe0f', tail: '\u2063' },
+  ])(
+    'observes and places the last shaped glyph before a trailing $name',
+    ({ glyph, tail }) => {
+      const before = `${WORDS.slice(0, 2700)} `
+      const root = flowing({ vertical: false, paged: false }, [
+        `${before}${glyph}${tail}`,
+      ])
+      const screen = root.getBoundingClientRect()
+      const node = root.querySelector('[data-text]')?.firstChild as Text
+      const range = document.createRange()
+      range.setStart(node, before.length)
+      range.setEnd(node, before.length + glyph.length)
+      const drawn = () => range.getBoundingClientRect()
+      expect(drawn().top).toBeGreaterThan(screen.bottom)
+      root.scrollTop = root.scrollHeight
+      expect(drawn().width).toBeGreaterThan(0)
+      expect(drawn().bottom).toBeLessThan(screen.bottom)
+      expect(showsBookEnd(root, 'en')).toBe(true)
+
+      root.scrollTop = 0
+      expect(placeBookEnd(root, 'en')).toBe(true)
+      expect(drawn().top).toBeGreaterThan(screen.top)
+      expect(drawn().bottom).toBeLessThanOrEqual(screen.bottom + 1)
+      expect(showsBookEnd(root, 'en')).toBe(true)
+    },
+  )
+
+  for (const flow of FLOWS) {
+    it(`places the last fragment of a long terminal paragraph, ${named(flow)}`, () => {
+      const words = SAID.repeat(25)
+      const root = flowing(flow, [words])
+      const tail = () => charAt(root, { block: 0, at: words.length - 1 })
+      const screen = root.getBoundingClientRect()
+      turn(root, 1)
+      expect(shows(root, topOf(root))).toBe(true)
+      if (!flow.vertical && flow.paged) {
+        expect(tail().left).toBeGreaterThan(screen.right)
+      } else if (flow.vertical && !flow.paged) {
+        expect(tail().right).toBeLessThan(screen.left)
+      } else {
+        expect(tail().top).toBeGreaterThan(screen.bottom)
+      }
+      expect(showsBookEnd(root, 'ja')).toBe(false)
+
+      expect(placeBookEnd(root, 'ja')).toBe(true)
+      expect(tail().left).toBeGreaterThanOrEqual(screen.left - 1)
+      expect(tail().right).toBeLessThanOrEqual(screen.right + 1)
+      expect(tail().top).toBeGreaterThanOrEqual(screen.top - 1)
+      expect(tail().bottom).toBeLessThanOrEqual(screen.bottom + 1)
+      expect(showsBookEnd(root, 'ja')).toBe(true)
+    })
+  }
+
+  it('stops at the selected column’s visible edge within a longer comparison', () => {
+    const host = mount(
+      <div
+        className="book-text"
+        data-compared
+        style={{ width: 540, height: 180, fontSize: 16, lineHeight: 1.5 }}
+      >
+        <div className="book-row" data-block={0}>
+          <div className="book-cell" data-column="en">
+            <p data-pick="left:0">{WORDS.slice(0, 1250)}</p>
+          </div>
+          <div className="book-cell" data-column="ja">
+            <p data-pick="right:0">
+              {SAID.repeat(10)}
+              <strong>終</strong>
+              <span data-aside>{SAID.repeat(3)}</span>
+            </p>
+          </div>
+        </div>
+        <div className="book-row" data-block={1}>
+          <div className="book-cell" data-column="en">
+            <p data-pick="left:1">{WORDS.slice(0, 1700)}</p>
+          </div>
+          <div className="book-cell" data-column="ja" />
+        </div>
+      </div>,
+    )
+    const root = host.firstElementChild as HTMLElement
+    const screen = root.getBoundingClientRect()
+    const end = root.querySelector('strong') as HTMLElement
+    expect(end.getBoundingClientRect().top).toBeGreaterThan(screen.bottom)
+    expect(showsBookEnd(root, 'ja')).toBe(false)
+
+    expect(placeBookEnd(root, 'ja')).toBe(true)
+    expect(
+      Math.abs(end.getBoundingClientRect().bottom - screen.bottom),
+    ).toBeLessThanOrEqual(1)
+    expect(showsBookEnd(root, 'ja')).toBe(true)
+    expect(showsBookEnd(root, 'en')).toBe(false)
+    expect(showsBookEnd(root, 'missing')).toBe(false)
+    expect(placeBookEnd(root, 'missing')).toBe(false)
+
+    root.scrollTop = root.scrollHeight
+    expect(end.getBoundingClientRect().bottom).toBeLessThan(screen.top)
+    expect(showsBookEnd(root, 'ja')).toBe(false)
+    expect(showsBookEnd(root, 'en')).toBe(true)
+  })
+
+  for (const vertical of [false, true]) {
+    for (const second of [false, true]) {
+      it.runIf(!vertical || canSpreadVertically())(
+        `places the ${second ? 'second' : 'first'} half of a ${vertical ? 'vertical' : 'horizontal'} spread after a cover`,
+        () => {
+          const host = mount(
+            <div className="book-area" style={{ width: 600, height: 300 }}>
+              <div
+                className="book-text"
+                data-vertical={vertical || undefined}
+                data-paged
+                data-spread
+                data-cover
+                style={
+                  {
+                    '--book-text-size': '16px',
+                    '--book-line-spacing': 1.6,
+                    '--book-column-width': '400px',
+                  } as CSSProperties
+                }
+              >
+                <p data-block={0}>
+                  <span data-text>Cover</span>
+                </p>
+                {second && (
+                  <p data-block={1} style={{ breakBefore: 'column' }}>
+                    <span data-text>First half</span>
+                  </p>
+                )}
+                <p
+                  data-block={second ? 2 : 1}
+                  style={{ breakBefore: 'column' }}
+                >
+                  <span data-text>End</span>
+                </p>
+              </div>
+            </div>,
+          )
+          const root = textOf(host)
+          const tail = () => charAt(root, { block: second ? 2 : 1, at: 2 })
+          const screen = root.getBoundingClientRect()
+          const middle = (screen.left + screen.right) / 2
+          if (vertical) expect(tail().right).toBeLessThan(screen.left)
+          else expect(tail().left).toBeGreaterThan(screen.right)
+          expect(showsBookEnd(root, 'ja')).toBe(false)
+
+          expect(placeBookEnd(root, 'ja')).toBe(true)
+          expect(Math.abs(root.scrollLeft)).toBe(root.clientWidth)
+          const leftHalf = vertical === second
+          expect(tail().left).toBeGreaterThan(leftHalf ? screen.left : middle)
+          expect(tail().right).toBeLessThan(leftHalf ? middle : screen.right)
+          expect(showsBookEnd(root, 'ja')).toBe(true)
+        },
+      )
+    }
+  }
+
+  it('does not count the last words underneath the search panel', () => {
+    const host = mount(
+      <div
+        className="book-reader"
+        data-panel="search"
+        style={{ position: 'relative' }}
+      >
+        <div className="book-text" style={{ width: 400, height: 220 }}>
+          <p data-block={0}>
+            <span data-text>End.</span>
+          </p>
+        </div>
+        <div
+          className="docked-panel"
+          role="dialog"
+          aria-label="Search"
+          style={{
+            position: 'absolute',
+            inset: '0 auto auto 0',
+            width: 200,
+            height: 120,
+          }}
+        />
+      </div>,
+    )
+    const root = textOf(host)
+    const tail = charAt(root, { block: 0, at: 3 })
+    const panel = host.querySelector<HTMLElement>(
+      '.docked-panel',
+    ) as HTMLElement
+    expect(tail.right).toBeLessThan(panel.getBoundingClientRect().right)
+    expect(tail.bottom).toBeLessThan(panel.getBoundingClientRect().bottom)
+    expect(showsBookEnd(root, 'en')).toBe(false)
+
+    panel.style.left = '220px'
+    expect(tail.right).toBeLessThan(panel.getBoundingClientRect().left)
+    expect(showsBookEnd(root, 'en')).toBe(true)
+  })
+})
 
 describe('bookPages, in each of the four flows', () => {
   for (const flow of FLOWS) {

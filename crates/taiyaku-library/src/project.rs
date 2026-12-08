@@ -337,7 +337,7 @@ fn run_entry(columns: RunColumns) -> Result<RunEntry, String> {
     })
 }
 
-fn parse_direction(text: &str) -> Result<Direction, String> {
+pub(crate) fn parse_direction(text: &str) -> Result<Direction, String> {
     match text {
         "rtl" => Ok(Direction::RightToLeft),
         "ltr" => Ok(Direction::LeftToRight),

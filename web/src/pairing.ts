@@ -476,3 +476,15 @@ function nearestGroup(all: Group[], slot: number, by: 1 | -1): number {
   }
   return behind ? behind.slots[0] : slot
 }
+
+/**
+ * The slot a position is written at: `last` while the group holding `slot`
+ * is the last one drawn, and `slot` otherwise, a slot no group holds included.
+ *
+ * An arrow and notes use the slot the reader stands on; an observed end
+ * instead names the actual last slot, including a second half or trailing
+ * skipped credits. This mapping alone is not evidence of presentation.
+ */
+export function savedSlot(all: Group[], slot: number, last: number): number {
+  return all.at(-1)?.slots.includes(slot) ? last : slot
+}

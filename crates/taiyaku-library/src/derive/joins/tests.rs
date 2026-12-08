@@ -4270,6 +4270,23 @@ fn place(conn: &Connection, work_id: i64, key: &str, slot: u32) {
     .expect("a reading position");
 }
 
+fn mark_raw_end(conn: &Connection, work_id: i64, sha256: &str) {
+    let end = serde_json::json!({
+        "kind": "comic",
+        "at": {"sha256": sha256, "nth": 0, "page": 2}
+    });
+    assert_eq!(
+        conn.execute(
+            "UPDATE progress SET end_observation = ?1
+              WHERE work_id = ?2 AND user_id = 1 AND edition = 'ja' AND slot = 2
+                AND at_sha256 = ?3 AND at_nth = 0 AND at_page = 2 AND at_half IS NULL",
+            rusqlite::params![end.to_string(), work_id, sha256],
+        ),
+        Ok(1),
+        "marks the reader's exact anchor"
+    );
+}
+
 /// A `progress` row, every column but the reader's, so a move that rewrote
 /// any of them shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -4284,13 +4301,14 @@ struct Place {
     at_nth: Option<i64>,
     at_page: Option<i64>,
     at_half: Option<String>,
+    end: Option<String>,
 }
 
 /// Every reading position in the store.
 fn places(conn: &Connection) -> Vec<Place> {
     conn.prepare(
         "SELECT work_id, edition, slot, updated, completed_at, read_count,
-                at_sha256, at_nth, at_page, at_half
+                at_sha256, at_nth, at_page, at_half, end_observation
            FROM progress ORDER BY work_id, edition",
     )
     .and_then(|mut stmt| {
@@ -4306,6 +4324,7 @@ fn places(conn: &Connection) -> Vec<Place> {
                 at_nth: r.get(7)?,
                 at_page: r.get(8)?,
                 at_half: r.get(9)?,
+                end: r.get(10)?,
             })
         })?
         .collect()
@@ -4415,6 +4434,7 @@ fn a_position_and_a_note_follow_a_join_and_come_back_on_a_split() {
     let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
     reader(&conn);
     place(&conn, raws, "ja", 2);
+    mark_raw_end(&conn, raws, &ja);
     note(&conn, raws, "ja", RAW_NOTE, "the raw's note");
     let (placed, written) = (places(&conn), noted(&conn));
     assert_eq!(
@@ -4498,6 +4518,7 @@ fn a_file_whose_bytes_changed_after_joining_goes_back_with_its_position() {
     let (english, raws) = (holder(&conn, &en), holder(&conn, &ja));
     reader(&conn);
     place(&conn, raws, "ja", 2);
+    mark_raw_end(&conn, raws, &ja);
     let placed = places(&conn);
     derive::derive(&conn).expect("derives the join");
     assert_eq!(holder(&conn, &ja), english, "the fixture: the raw joined");
@@ -4529,9 +4550,10 @@ fn a_file_whose_bytes_changed_after_joining_goes_back_with_its_position() {
         places(&conn),
         [Place {
             work_id: back,
+            end: None,
             ..placed[0].clone()
         }],
-        "the place came back as it was saved"
+        "the place came back as it was saved, without proof about the replaced bytes"
     );
     let read_back: Vec<(String, u32)> = state::progress(&conn, back, 1)
         .expect("reads the place")
