@@ -97,6 +97,19 @@ function declarations(token: string): Array<{ where: string; value: string }> {
 }
 
 describe('the built stylesheet', () => {
+  it('provides a stylesheet rule for every cover size offered by the slider', () => {
+    const coverRules = declarations('--cover-n')
+    for (const size of [
+      ...Array.from({ length: 49 }, (_, index) => 96 + index),
+      ...Array.from({ length: 48 }, (_, index) => 146 + 2 * index),
+    ]) {
+      expect(coverRules).toContainEqual({
+        where: `[data-cover-size="${size}"]`,
+        value: String(size),
+      })
+    }
+  })
+
   it('reads the paired tokens from tokens.css, by the rule that pairs them', () => {
     // A guard on the lists the next test walks: a pattern that matched
     // nothing would leave it passing over no tokens at all.

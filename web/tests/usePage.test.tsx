@@ -579,4 +579,32 @@ describe('usePage', () => {
       'a2 b2',
     ])
   })
+
+  it('uses an arrival’s prepared entry once, then rereads it on reveal', async () => {
+    const a = address<string>('/api/a')
+    const reading = readSet([a.read])
+    a.requests[0].resolve('prepared')
+    await reading
+    const entry = entryOf(a.read)
+    if (entry === undefined) throw new Error('no prepared entry')
+    const prepared = new Map([[a.read.address, entry]])
+    function Probe() {
+      const { answers } = usePage<[string]>([a.read], prepared)
+      return <p>{answers[0]}</p>
+    }
+    const host = mount(
+      <Reveals value={0}>
+        <Probe />
+      </Reveals>,
+    )
+    expect(host.textContent).toBe('prepared')
+    expect(a.fetch).toHaveBeenCalledTimes(1)
+    rerender(
+      <Reveals value={1}>
+        <Probe />
+      </Reveals>,
+    )
+    expect(a.fetch).toHaveBeenCalledTimes(2)
+    expect(host.textContent).toBe('prepared')
+  })
 })

@@ -8,6 +8,7 @@ import type {
   LibraryDir,
   LibraryScanStatus,
 } from '../../src/libraries'
+import type { ScanFeed } from '../../src/scanFeed'
 import { emptyDerive } from './derive'
 
 /**
@@ -46,6 +47,36 @@ export const manga = (over: Partial<Library> = {}): Library => ({
   dirs: [dir(1, '/media/Manga/Volumes'), dir(2, '/media/Manga/Chapters')],
   ...over,
 })
+
+export const waitingLibrary = manga({
+  name: 'Private <Manga>',
+  dirs: [
+    {
+      ...dir(1, '/private/manga', [{ id: 7, name: 'Private <Manga>' }]),
+      last_scan_status: 'waiting',
+    },
+  ],
+})
+
+export const waitingLibraryScan: ScanFeed = {
+  ended: 0,
+  libraries: [{ id: 7, step: 'waiting' }],
+  jobs: [
+    {
+      id: 1,
+      kind: 'scan',
+      step: 'waiting',
+      done: null,
+      of: null,
+      dir: null,
+      dirs: [{ id: 1, path: '/private/manga' }],
+      libraries: [{ id: 7, name: 'Private <Manga>' }],
+      elapsed_secs: 2,
+      cancelling: false,
+      ready: null,
+    },
+  ],
+}
 
 /** The status of library `id` while nothing in it is scanning. */
 export const idle = (id: number): LibraryScanStatus => ({

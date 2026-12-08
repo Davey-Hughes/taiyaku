@@ -12,9 +12,10 @@
 //!
 //! Spec A2 §4 is the design.
 
-use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode, header};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{Extensions, HeaderMap, Method, StatusCode, Uri, header, uri::Authority};
 use axum::response::{IntoResponse as _, Response};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use taiyaku_library::credential::WorkingMemory;
 
@@ -415,16 +416,7 @@ pub(crate) fn effective_host(
             .and_then(|value| value.to_str().ok())
             .map(str::to_string)
     };
-    let peer = extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0.ip());
-    let trusted = peer.is_some_and(|peer| {
-        config
-            .trusted_proxies
-            .iter()
-            .any(|range| range.contains(peer))
-    });
-    if trusted {
+    if trusted_proxy(config, extensions) {
         // **`get_all` and the first entry** — deliberately the opposite end
         // from `client_of`'s, and the asymmetry is the point rather than an
         // oversight. `X-Forwarded-For` grows `client, proxy1, proxy2`, so the
@@ -446,6 +438,94 @@ pub(crate) fn effective_host(
         }
     }
     text("host")
+}
+
+fn trusted_proxy(config: &AuthConfig, extensions: &Extensions) -> bool {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| {
+            config
+                .trusted_proxies
+                .iter()
+                .any(|range| range.contains(peer.0.ip()))
+        })
+}
+
+/// Canonical browser origin for document presentation. A trusted proxy must
+/// supply the public scheme. Secure cookies alone can mean TLS termination
+/// outside that trust boundary, so they give no public scheme.
+pub(crate) fn effective_origin(
+    config: &AuthConfig,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Option<String> {
+    if headers.get_all(header::HOST).iter().nth(1).is_some() {
+        return None;
+    }
+    let (scheme, default_port) = if trusted_proxy(config, extensions) {
+        let mut values = headers.get_all("x-forwarded-proto").iter();
+        let scheme = values.next()?.to_str().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        match scheme {
+            "http" => ("http", 80),
+            "https" => ("https", 443),
+            _ => return None,
+        }
+    } else if !config.secure_cookies {
+        ("http", 80)
+    } else {
+        return None;
+    };
+    let authority: Authority = match effective_host(config, extensions, headers) {
+        Some(host) => host.parse().ok()?,
+        None if !headers.contains_key(header::HOST) => uri.authority()?.clone(),
+        None => return None,
+    };
+    let host = authority.host();
+    // Requiring the host prefix also excludes an authority with userinfo.
+    let suffix = authority.as_str().strip_prefix(host)?;
+    let port = if suffix.is_empty() {
+        default_port
+    } else {
+        let digits = suffix.strip_prefix(':')?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()?
+    };
+    let host = if let Some(ip) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        let ip: Ipv6Addr = ip.parse().ok()?;
+        // Browsers serialize mapped addresses with a hexadecimal tail.
+        if let Some(ipv4) = ip.to_ipv4_mapped() {
+            let [a, b, c, d] = ipv4.octets();
+            format!(
+                "[::ffff:{:x}:{:x}]",
+                u16::from_be_bytes([a, b]),
+                u16::from_be_bytes([c, d])
+            )
+        } else {
+            format!("[{ip}]")
+        }
+    } else if !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+    {
+        host.to_ascii_lowercase()
+    } else {
+        return None;
+    };
+    Some(if port == default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    })
 }
 
 /// The session token this request presents, if it presents one.
@@ -471,6 +551,17 @@ pub(crate) enum FromCookie {
     /// from `Unknown` so the guard can answer 403 rather than signing the reader
     /// out — see `auth::Resolved::CrossSite`.
     CrossSite,
+}
+
+pub(crate) fn renewed_cookie(
+    token: &str,
+    secure: bool,
+    slid: bool,
+) -> Option<axum::http::HeaderValue> {
+    if !slid {
+        return None;
+    }
+    axum::http::HeaderValue::from_str(&set_cookie(token, secure)).ok()
 }
 
 /// Resolve a [`Principal`] from the session cookie, if there is one and the
@@ -930,8 +1021,8 @@ fn principal_of(extensions: &axum::http::Extensions) -> Option<&Principal> {
 /// 403 rather than 401: the credential is valid and the caller is who they say,
 /// which is exactly why a re-authentication prompt would be the wrong answer.
 ///
-/// **Called directly only by this module's own six self-service routes.**
-/// Everything administrative reaches it through
+/// Account's self-service APIs and document use this gate directly.
+/// Administrative routes reach it through
 /// [`administering_or_forbidden`], which asks the role question first.
 // **A refusal that asserts something untrue is a defect.** The message is
 // worded for the boundary itself rather than for whichever routes happen to
@@ -1024,25 +1115,30 @@ pub(crate) async fn list_keys(
     }
     let listed = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        taiyaku_library::account::keys_of(&conn, user_id)
+        keys_body(&conn, user_id)
     })
     .await;
     match listed {
-        Ok(Ok(keys)) => (axum::Json(
-            keys.into_iter()
-                .map(|key| {
-                    serde_json::json!({
-                        "id": key.id,
-                        "name": key.name,
-                        "created": key.created,
-                        "last_used": key.last_used,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        ),)
-            .into_response(),
+        Ok(Ok(keys)) => axum::Json(keys).into_response(),
         _ => failed("listing keys"),
     }
+}
+
+pub(crate) fn keys_body(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+) -> Result<Vec<serde_json::Value>, String> {
+    Ok(taiyaku_library::account::keys_of(conn, user_id)?
+        .into_iter()
+        .map(|key| {
+            serde_json::json!({
+                "id": key.id,
+                "name": key.name,
+                "created": key.created,
+                "last_used": key.last_used,
+            })
+        })
+        .collect())
 }
 
 #[derive(serde::Deserialize)]
@@ -1122,27 +1218,63 @@ pub(crate) async fn list_sessions(
     let listed = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
         taiyaku_library::account::sessions_of(&conn, user_id, token.as_deref())
+            .map(|sessions| sessions_body(sessions, |id| id))
     })
     .await;
     match listed {
-        Ok(Ok(sessions)) => (axum::Json(
-            sessions
-                .into_iter()
-                .map(|s| {
-                    serde_json::json!({
-                        "id": s.id,
-                        "created": s.created,
-                        "last_seen": s.last_seen,
-                        "user_agent": s.user_agent,
-                        "ip": s.ip,
-                        "current": s.current,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        ),)
-            .into_response(),
+        Ok(Ok(sessions)) => axum::Json(sessions).into_response(),
         _ => failed("listing sessions"),
     }
+}
+
+pub(crate) fn document_sessions_body(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    token: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let sessions = taiyaku_library::account::live_sessions_of(conn, user_id, Some(token))?;
+    Ok(sessions_body(sessions, |id| document_session_id(&id)))
+}
+
+fn sessions_body(
+    sessions: Vec<taiyaku_library::account::SessionSummary>,
+    session_id: impl Fn(String) -> String,
+) -> Vec<serde_json::Value> {
+    sessions
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": session_id(s.id),
+                "created": s.created,
+                "last_seen": s.last_seen,
+                "user_agent": s.user_agent,
+                "ip": s.ip,
+                "current": s.current,
+            })
+        })
+        .collect()
+}
+
+/// A document can name a session for revocation without handing its stored
+/// token hash to the renderer. Ordinary API listings still use the legacy ID.
+fn document_session_id(stored_id: &str) -> String {
+    let digest = taiyaku_library::credential::token_sha256(&format!(
+        "taiyaku:document-session-id:v1\0{stored_id}"
+    ));
+    format!("document-{digest}")
+}
+
+fn resolve_document_session_id(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    reference: &str,
+) -> Result<Option<String>, String> {
+    Ok(
+        taiyaku_library::account::live_sessions_of(conn, user_id, None)?
+            .into_iter()
+            .map(|session| session.id)
+            .find(|id| document_session_id(id) == reference),
+    )
 }
 
 pub(crate) async fn revoke_session(
@@ -1158,6 +1290,21 @@ pub(crate) async fn revoke_session(
     }
     let revoked = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
+        let id = if let Some(digest) = id.strip_prefix("document-") {
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Ok(false);
+            }
+            match resolve_document_session_id(&conn, user_id, &id)? {
+                Some(stored_id) => stored_id,
+                None => return Ok(false),
+            }
+        } else {
+            id
+        };
         taiyaku_library::account::revoke_session(&conn, user_id, &id)
     })
     .await;
@@ -1342,19 +1489,22 @@ pub(crate) async fn whoami(request: Request) -> Response {
         // in.
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
-    (axum::Json(serde_json::json!({
-    "user_id": principal.user_id,
-    "admin": principal.role == crate::auth::Role::Admin,
-    "can_download": principal.can_download,
-    "can_stream": principal.can_stream,
-    "can_stamp": principal.can_stamp,
-    "asset_versions": {
-        "page": crate::cover::page_version_suffix(),
-        "tile": crate::cover::tile_version_suffix(),
-        "jxl": crate::cover::JXL_JPEG_VERSION.to_string(),
-    },
-    })),)
-        .into_response()
+    axum::Json(me_body(principal)).into_response()
+}
+
+pub(crate) fn me_body(principal: &Principal) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": principal.user_id,
+        "admin": principal.role == crate::auth::Role::Admin,
+        "can_download": principal.can_download,
+        "can_stream": principal.can_stream,
+        "can_stamp": principal.can_stamp,
+        "asset_versions": {
+            "page": crate::cover::page_version_suffix(),
+            "tile": crate::cover::tile_version_suffix(),
+            "jxl": crate::cover::JXL_JPEG_VERSION.to_string(),
+        },
+    })
 }
 
 #[cfg(test)]

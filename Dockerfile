@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 #
-# taiyaku: the server, the web app it serves, and nothing else. Four stages:
-# the WebAssembly package the app imports, the app, the server binary, and a
-# slim runtime holding the last two. See
+# taiyaku: the server and the web app it serves. Four stages: the WebAssembly
+# package the app imports, the paired web app and renderer, the server binary,
+# and a slim runtime holding the last two stages' output. See
 # docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md §3.2.
 #
 # Versions follow what CI already pins: `rust:1-trixie` and
@@ -52,7 +52,7 @@ COPY web/ ./
 # it the build below fails to resolve the import.
 COPY LICENSE /src/LICENSE
 COPY --from=wasm /src/crates/taiyaku-wasm/pkg /src/crates/taiyaku-wasm/pkg
-RUN pnpm run build
+RUN pnpm run build:renderer
 
 ########################  3. The server  ########################################
 FROM rust:1-trixie AS server
@@ -92,7 +92,7 @@ RUN --mount=type=cache,id=taiyaku-cargo-registry,sharing=locked,target=/usr/loca
 
 ########################  4. Runtime  ###########################################
 FROM debian:trixie-slim AS runtime
-# `libarchive13t64` is the one library the binary links that this image lacks.
+# The server links `libarchive13t64` for RAR; Node also needs `libatomic1`.
 # SQLite is compiled into the binary, so its security fixes arrive through
 # `libsqlite3-sys` in `Cargo.lock` and never through `apt`, and `ureq`'s TLS
 # roots are compiled in, so no `ca-certificates`. `apt-get upgrade` runs so that
@@ -100,12 +100,15 @@ FROM debian:trixie-slim AS runtime
 # republished with them.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
- && apt-get install -y --no-install-recommends libarchive13t64 \
+ && apt-get install -y --no-install-recommends libarchive13t64 libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /config /cache \
  && chown 99:100 /config /cache
 COPY --from=server /usr/local/bin/taiyaku /usr/local/bin/taiyaku
 COPY --from=web /src/web/dist /app/web
+# `serve --web` discovers this sibling; only /app/web is served over HTTP.
+COPY --from=web /src/web/dist-renderer /app/web-renderer
+COPY --from=web /usr/local/bin/node /usr/local/bin/node
 COPY --chmod=0755 deploy/probe.sh /usr/local/bin/taiyaku-probe
 # The database lands at /config/taiyaku/library.db and its backups beside it;
 # covers and tiles under /cache/taiyaku. Map /config somewhere backed up and

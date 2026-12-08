@@ -78,7 +78,11 @@ pub(crate) fn build_label(
 /// yet, the script watches none of git's state, so once git can answer, the
 /// label reads "unknown build" until one of those Rust files changes.
 pub(crate) async fn about() -> Response {
-    (axum::Json(about_body(&this_label())),).into_response()
+    axum::Json(current_about()).into_response()
+}
+
+pub(crate) fn current_about() -> serde_json::Value {
+    about_body(&this_label())
 }
 
 /// This binary's label, from the three values its build was given.

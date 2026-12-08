@@ -123,7 +123,7 @@ fn roots_if_held(conn: &rusqlite::Connection, id: i64) -> Result<Vec<scan::Root>
 /// every library holding it as `{id, name}`, ascending by id, this one too,
 /// and [`nesting_json`]'s two keys. A directory among `waiting` reads `waiting`
 /// ([`roots_with_last_scan`]).
-fn libraries_json(
+pub(crate) fn libraries_json(
     conn: &rusqlite::Connection,
     waiting: &HashSet<i64>,
 ) -> Result<Vec<serde_json::Value>, String> {

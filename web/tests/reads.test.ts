@@ -13,6 +13,7 @@ import {
   invalidate,
   invalidatePrefix,
   markStale,
+  prepareReads,
   type Read,
   read,
   readNow,
@@ -75,6 +76,18 @@ function fetchesOf(r: Read<unknown>) {
 
 /** Lets every request already settled run its handlers. */
 const landed = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+it('abandons prepared navigation reads when the account’s store is reset', async () => {
+  const a = address<string>('/api/old-session')
+  const prepared = prepareReads([a.read], () => true)
+  emptyReads()
+  a.requests[0].resolve('old session')
+
+  expect(await prepared).toBeUndefined()
+  expect(fetchesOf(a.read)).toBe(1)
+  expect(entryOf(a.read)).toBeUndefined()
+  expect(heldCounts().pinned).toBe(0)
+})
 
 /** Reads `path` and lands its own path as the answer: kept, and drawn by nothing. */
 async function kept(path: string) {

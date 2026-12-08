@@ -25,6 +25,27 @@
   background: var(--bg);
 }
 
+/* Keep the themed canvas in view until the initial Library can draw with
+ * its shell, or the wait lasts long enough for the loading state. */
+.library:has(> main > .page-head[data-first-wait]) {
+  visibility: hidden;
+}
+
+.library-switch-loading {
+  position: fixed;
+  z-index: 11;
+  inset-inline-end: var(--space-4);
+  inset-block-end: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  pointer-events: none;
+}
+
+.library-switch-loading p {
+  margin: 0;
+}
+
 /* The column holds the navigation and, at its foot, the build's label, More
  * and the theme switch. A flex column so the navigation takes the height and
  * the foot sits at the bottom; the foot is sticky there, so a long libraries

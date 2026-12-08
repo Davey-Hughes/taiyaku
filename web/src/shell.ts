@@ -5,8 +5,38 @@
  * non-component export sharing a file with a component defeats React Fast
  * Refresh, and biome's `style/useComponentExportOnlyModules` refuses it.
  */
-import { createContext, useContext } from 'react'
-import type { LibraryStatus } from './library'
+import { createContext, useContext, useSyncExternalStore } from 'react'
+import type { Grid, LibraryStatus } from './library'
+import type { PreparedReads } from './reads'
+
+/** Set only at the document's initial route, before an in-app navigation. */
+export const FirstLibraryDraw = createContext(false)
+
+export interface LibraryOrder {
+  grid: Grid
+  keys: readonly string[]
+}
+
+/** Order belongs to the document's grid answer, until a live read replaces it. */
+export const InitialLibraryOrder = createContext<LibraryOrder | undefined>(
+  undefined,
+)
+
+const subscribeToDocumentPaint = () => () => {}
+
+/** Use the document's display inputs before taking up the browser's values. */
+export function useDocumentPaint(): boolean {
+  return useSyncExternalStore(
+    subscribeToDocumentPaint,
+    () => false,
+    () => true,
+  )
+}
+
+/** Entries a Library link already read for the destination now being drawn. */
+export const PreparedLibraryReads = createContext<PreparedReads | undefined>(
+  undefined,
+)
 
 /** What `StatusContext` holds where the status read failed, none kept. */
 export const STATUS_FAILED = 'failed'

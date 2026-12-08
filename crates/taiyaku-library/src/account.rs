@@ -1559,7 +1559,7 @@ pub struct SessionSummary {
     pub current: bool,
 }
 
-/// One account's open sessions, newest first.
+/// One account's sessions, newest first, including any unswept expired rows.
 ///
 /// # Errors
 ///
@@ -1569,16 +1569,38 @@ pub fn sessions_of(
     user_id: i64,
     current_token: Option<&str>,
 ) -> Result<Vec<SessionSummary>, String> {
+    session_rows(conn, user_id, current_token, true)
+}
+
+/// One account's live sessions, newest first.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn live_sessions_of(
+    conn: &Connection,
+    user_id: i64,
+    current_token: Option<&str>,
+) -> Result<Vec<SessionSummary>, String> {
+    session_rows(conn, user_id, current_token, false)
+}
+
+fn session_rows(
+    conn: &Connection,
+    user_id: i64,
+    current_token: Option<&str>,
+    include_expired: bool,
+) -> Result<Vec<SessionSummary>, String> {
     let current = current_token.map(credential::token_sha256);
     let mut statement = conn
         .prepare(
             "SELECT token_sha256, created, last_seen, user_agent, ip
-               FROM session WHERE user_id = ?1
+               FROM session WHERE user_id = ?1 AND (?2 OR expires > datetime('now'))
               ORDER BY last_seen DESC",
         )
         .map_err(|e| format!("preparing the session list: {e}"))?;
     let rows = statement
-        .query_map(params![user_id], |row| {
+        .query_map(params![user_id, include_expired], |row| {
             let id: String = row.get("token_sha256")?;
             Ok(SessionSummary {
                 current: current.as_deref() == Some(id.as_str()),

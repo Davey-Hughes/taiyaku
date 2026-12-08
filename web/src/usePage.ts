@@ -29,7 +29,9 @@
  * and must not be read again for that.
  */
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useReducer,
@@ -39,7 +41,14 @@ import {
 } from 'react'
 import { useDrawnWait } from './hooks'
 import { useReveals } from './pageSlot'
-import { type Entry, entryOf, type Read, readSet, subscribe } from './reads'
+import {
+  type Entry,
+  entryOf,
+  type PreparedReads,
+  type Read,
+  readSet,
+  subscribe,
+} from './reads'
 
 export interface Page<T extends readonly unknown[]> {
   /**
@@ -61,6 +70,17 @@ export interface Page<T extends readonly unknown[]> {
 type Reads = readonly (Read<unknown> | undefined)[]
 type Entries = readonly (Entry<unknown> | undefined)[]
 
+/** The initial document's entries, independent of the live tab's store. */
+export const DocumentReads = createContext<PreparedReads | undefined>(undefined)
+
+function wasPrepared(
+  prepared: PreparedReads | undefined,
+  address: string,
+  entry: Entry<unknown> | undefined,
+): boolean {
+  return entry !== undefined && !entry.stale && prepared?.get(address) === entry
+}
+
 /** The list's addresses as one string, `null` for a read not named yet. */
 function keyOf(reads: Reads): string {
   return JSON.stringify(reads.map((r) => r?.address ?? null))
@@ -76,12 +96,24 @@ function addressesIn(key: string): Set<string> {
  * ready. An empty list is ready, and hands back no answer and no failure,
  * whatever `T` names: a page that reads nothing for now, such as a closed
  * panel, passes `[]`.
+ *
+ * A prepared entry counts as read for this arrival only while it still
+ * matches the store. The page subscribes as usual and rereads on reveal.
  */
 export function usePage<T extends readonly unknown[]>(
   reads: { readonly [K in keyof T]: Read<T[K]> | undefined } | readonly [],
+  arrival?: PreparedReads,
 ): Page<T> {
   const list = reads as Reads
   const key = keyOf(list)
+  const documentReads = useContext(DocumentReads)
+  const prepared = arrival ?? documentReads
+  const serverEntries = useMemo(() => {
+    const named = JSON.parse(key) as (string | null)[]
+    return named.map((address) =>
+      address === null ? undefined : documentReads?.get(address),
+    )
+  }, [key, documentReads])
 
   const subscribeAll = useCallback(
     (changed: () => void) => {
@@ -95,14 +127,18 @@ export function usePage<T extends readonly unknown[]>(
   // The same array while every entry is the same object, as
   // `useSyncExternalStore` needs of a snapshot.
   const snapshot = useRef<Entries>([])
-  const entries = useSyncExternalStore(subscribeAll, () => {
-    const now = list.map((r) => (r === undefined ? undefined : entryOf(r)))
-    const kept = snapshot.current
-    if (now.length !== kept.length || now.some((e, i) => e !== kept[i])) {
-      snapshot.current = now
-    }
-    return snapshot.current
-  })
+  const entries = useSyncExternalStore(
+    subscribeAll,
+    () => {
+      const now = list.map((r) => (r === undefined ? undefined : entryOf(r)))
+      const kept = snapshot.current
+      if (now.length !== kept.length || now.some((e, i) => e !== kept[i])) {
+        snapshot.current = now
+      }
+      return snapshot.current
+    },
+    () => serverEntries,
+  )
 
   /** Addresses whose read by this mount has settled. */
   const settled = useRef(new Set<string>())
@@ -130,7 +166,8 @@ export function usePage<T extends readonly unknown[]>(
     // arrival, or the progress the reader saved would never be drawn. What
     // has settled stays settled, so the answers and failures kept are drawn
     // until the reads land.
-    if (readFor.current !== reveals) {
+    const revealed = readFor.current !== reveals
+    if (revealed) {
       readFor.current = reveals
       listed.current = new Set()
     }
@@ -149,8 +186,12 @@ export function usePage<T extends readonly unknown[]>(
     // still out is joined, not sent again.
     const fresh = list.filter((r): r is Read<unknown> => {
       if (r === undefined) return false
-      if (!listed.current.has(r.address)) return true
       const entry = entryOf(r)
+      if (!listed.current.has(r.address)) {
+        if (revealed || !wasPrepared(prepared, r.address, entry)) return true
+        settled.current.add(r.address)
+        return false
+      }
       return entry === undefined || entry.stale
     })
     listed.current = now
@@ -172,7 +213,7 @@ export function usePage<T extends readonly unknown[]>(
       // again to see it. An answer counted already.
       if (failed) drawAgain()
     })
-  }, [key, reveals])
+  }, [key, prepared, reveals])
 
   const settledNow = list.every((r, i) => {
     const entry = entries[i]
@@ -180,7 +221,9 @@ export function usePage<T extends readonly unknown[]>(
       r !== undefined &&
       entry !== undefined &&
       !entry.stale &&
-      (entry.answer !== undefined || settled.current.has(r.address))
+      (entry.answer !== undefined ||
+        settled.current.has(r.address) ||
+        wasPrepared(prepared, r.address, entry))
     )
   })
   const [held, setHeld] = useState({ key, ready: settledNow })
@@ -196,11 +239,12 @@ export function usePage<T extends readonly unknown[]>(
     const named = JSON.parse(key) as (string | null)[]
     return entries.map((e, i) => {
       const address = named[i]
-      return address !== null && settled.current.has(address)
+      return address !== null &&
+        (settled.current.has(address) || wasPrepared(prepared, address, e))
         ? e?.failure
         : undefined
     })
-  }, [entries, key, settles])
+  }, [entries, key, prepared, settles])
   return {
     ready,
     answers: answers as unknown as Page<T>['answers'],

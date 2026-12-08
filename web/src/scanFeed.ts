@@ -41,7 +41,7 @@
  * pages draw at once; only words drawn from it may be out of date, so the
  * reader's scan line reads `useScanFeedStale` and keeps its room without them.
  */
-import { useSyncExternalStore } from 'react'
+import { createContext, useContext, useSyncExternalStore } from 'react'
 import { getJson, sendJson } from './api'
 import { humanBytes } from './bytes'
 import { expectBody, SCAN_POLL_MS } from './config'
@@ -124,6 +124,14 @@ export interface ScanFeed {
   libraries: { id: number; step: ScanStep }[]
   /** Every running job, sent to an administrator only. */
   jobs?: FeedJob[]
+}
+
+/** The feed sampled for this document's first render. */
+export const DocumentScans = createContext<ScanFeed | undefined>(undefined)
+
+/** Sets the live poll's comparison point before any page subscribes. */
+export function seedScanFeed(answer: ScanFeed): void {
+  latest = answer
 }
 
 /** How the server answers a cancel: asked, or how the job had ended. */
@@ -353,7 +361,12 @@ function stop(): void {
  * again on each one published. While any component draws it, the tab polls.
  */
 export function useScanFeed(): ScanFeed | undefined {
-  return useSyncExternalStore(subscribe, () => latest)
+  const initial = useContext(DocumentScans)
+  return useSyncExternalStore(
+    subscribe,
+    () => latest,
+    () => initial,
+  )
 }
 
 /**
@@ -363,7 +376,11 @@ export function useScanFeed(): ScanFeed | undefined {
  * has ended.
  */
 export function useScanFeedStale(): boolean {
-  return useSyncExternalStore(subscribe, () => stale)
+  return useSyncExternalStore(
+    subscribe,
+    () => stale,
+    () => false,
+  )
 }
 
 /**

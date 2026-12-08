@@ -17,6 +17,7 @@
  */
 import {
   Activity,
+  createContext,
   type ReactNode,
   useContext,
   useLayoutEffect,
@@ -32,6 +33,7 @@ import {
   useMatch,
   useParams,
 } from 'react-router'
+import type { Me } from './api'
 import { type Destination, useBack, useBackTracker } from './back'
 import { leaveBookPreload, leaveOtherBookPreload } from './bookPreload'
 import { readsSeriesUnder } from './browseModule'
@@ -57,8 +59,28 @@ import {
 } from './routeChunks'
 import { Search } from './Search'
 import { Series } from './Series'
+import {
+  FirstLibraryDraw,
+  InitialLibraryOrder,
+  type LibraryOrder,
+} from './shell'
 import { Shell } from './Shell'
 import { useDocumentTitle } from './title'
+import type { PreparedReads } from './reads'
+import { DocumentScans, type ScanFeed } from './scanFeed'
+import type { DocumentPresentation } from './documentPreferences'
+import { DocumentReads } from './usePage'
+
+export interface InitialDocument {
+  account: Me
+  reads: PreparedReads
+  scans?: ScanFeed
+  presentation: DocumentPresentation
+  libraryOrder?: LibraryOrder
+  catalogOrigin?: string
+}
+
+const InitialCatalogOrigin = createContext<string | undefined>(undefined)
 
 /**
  * The reader, keyed by the slug in the URL. Its exits (the top bar's button,
@@ -159,8 +181,15 @@ function WayOut({ work, draw }: { work: string; draw: DrawReader }) {
  */
 function AccountScreen() {
   const gate = useGate()
+  const catalogOrigin = useContext(InitialCatalogOrigin)
   useDocumentTitle('Account')
-  return <LazyAccount placement="page" onSignedOut={() => gate?.signOut()} />
+  return (
+    <LazyAccount
+      placement="page"
+      catalogOrigin={catalogOrigin}
+      onSignedOut={() => gate?.signOut()}
+    />
+  )
 }
 
 /** About at a URL of its own, reached from the build's label above More. */
@@ -282,10 +311,22 @@ const READER_ROUTES = (
  * hiding it runs its layout cleanups, where the scroll keeper saves its
  * scroll, before the reader's nodes go in.
  */
-export function AppRoutes() {
+export function AppRoutes({ initial }: { initial?: InitialDocument }) {
   useBackTracker()
   const { page, reveals, readerDrawn } = useKeptPages()
-  const { pathname } = useLocation()
+  const location = useLocation()
+  const { pathname } = location
+  const [first, setFirst] = useState(() =>
+    pathname === '/' || initial !== undefined ? location.key : undefined,
+  )
+  if (first !== undefined && first !== location.key) setFirst(undefined)
+  const gate = useGate()
+  // A navigation or the Gate's next account must draw from the live store.
+  const initialPage =
+    first === location.key && gate?.who === initial?.account
+      ? initial
+      : undefined
+
   const isReader = readerAt(pathname)
   const matchedBook = useMatch(BOOK_READER_PATH)
   const bookWork = isReader ? matchedBook?.params.work : undefined
@@ -308,7 +349,23 @@ export function AppRoutes() {
               given, so giving it to a hidden page and not to a shown one
               would change the tree's shape and remount it. */}
           <UNSAFE_LocationContext.Provider value={page.at}>
-            <Reveals.Provider value={reveals}>{PAGE_ROUTES}</Reveals.Provider>
+            <Reveals.Provider value={reveals}>
+              <FirstLibraryDraw
+                value={
+                  pathname === '/' && first === location.key && !page.hidden
+                }
+              >
+                <DocumentReads value={initialPage?.reads}>
+                  <DocumentScans value={initialPage?.scans}>
+                    <InitialLibraryOrder value={initialPage?.libraryOrder}>
+                      <InitialCatalogOrigin value={initialPage?.catalogOrigin}>
+                        {PAGE_ROUTES}
+                      </InitialCatalogOrigin>
+                    </InitialLibraryOrder>
+                  </DocumentScans>
+                </DocumentReads>
+              </FirstLibraryDraw>
+            </Reveals.Provider>
           </UNSAFE_LocationContext.Provider>
         </Activity>
       )}

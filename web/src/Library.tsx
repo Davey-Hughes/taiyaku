@@ -27,7 +27,7 @@
  * one set, so a return draws what was kept in its first render and reads it
  * again, and a first visit draws both in one step.
  */
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   Link,
   useLocation,
@@ -51,6 +51,7 @@ import {
   type LibraryStatus,
   libraryParam,
   sortedTiles,
+  tileKey,
   tileMatchesChip,
   tilesOf,
   unreadable,
@@ -60,11 +61,12 @@ import {
   withView,
 } from './library'
 import { useDrawnWait } from './hooks'
-import { gridRead, homeRead, LIBRARY_STATUS } from './pageReads'
+import { libraryReads, LIBRARY_STATUS } from './pageReads'
 import { readerLinkProps } from './readerLink'
 import { invalidate } from './reads'
 import {
   askScanFeed,
+  DocumentScans,
   jobsHolding,
   libraryStep,
   type ScanFeed,
@@ -75,7 +77,14 @@ import {
 } from './scanFeed'
 import { SeriesGrid } from './SeriesGrid'
 import { PageLoading } from './settingsLayout'
-import { useLibraryStatus, useStatusFailed } from './shell'
+import {
+  FirstLibraryDraw,
+  InitialLibraryOrder,
+  PreparedLibraryReads,
+  useDocumentPaint,
+  useLibraryStatus,
+  useStatusFailed,
+} from './shell'
 import { volumeWords } from './readerTitle'
 import { useDocumentTitle } from './title'
 import { messageOf } from './message'
@@ -228,10 +237,11 @@ function EmptyView({
   query?: string
 }) {
   const feed = useScanFeed()
-  // An answer kept from before the view was drawn was read for a page that
-  // has gone, at any age: no feed page beside this one keeps it fresh. So
-  // only an answer since then says whether a scan holds the library.
-  const [kept] = useState(feed)
+  const seed = useContext(DocumentScans)
+  const [freshOnArrival] = useState(seed !== undefined && seed === feed)
+  // A kept answer from another page does not say whether a scan holds this
+  // library. Only the document's own sample or a later answer can say that.
+  const [kept] = useState(freshOnArrival ? undefined : feed)
   const since = feed === kept ? undefined : feed
   /**
    * The libraries the feed lists and the status did not, each of which has had
@@ -253,8 +263,11 @@ function EmptyView({
     for (const { id } of unlisted) readAgainFor.current.add(id)
     void invalidate(LIBRARY_STATUS)
   }, [since, status])
-  const [answered, setAnswered] = useState(false)
+  const [answered, setAnswered] = useState(freshOnArrival)
   useEffect(() => {
+    // The document has current activity and pre-grid comparison markers
+    // for the subscription's normal poll.
+    if (freshOnArrival) return
     let drawn = true
     // Settles on a failure too, so a feed that cannot be read never holds
     // the view: it then draws the status's state.
@@ -278,7 +291,7 @@ function EmptyView({
       drawn = false
       document.removeEventListener('visibilitychange', onShown)
     }
-  }, [])
+  }, [freshOnArrival])
   const scan = scanLine(since, status, library)
   const kind =
     status === undefined
@@ -313,6 +326,8 @@ export function Library() {
   const { chip, sort } = view
 
   const status = useLibraryStatus()
+  const firstDraw = useContext(FirstLibraryDraw)
+  const prepared = useContext(PreparedLibraryReads)
   /** The library this page is narrowed to, once the status names it. */
   const entry =
     typeof library === 'number'
@@ -326,13 +341,15 @@ export function Library() {
   // rows nor its failure, while a switch to a library kept in this tab draws
   // it at once. Where both reads fail the grid's failure is the one said,
   // since the grid is what the view is for.
+  // The chips wait with the body so Continue cannot appear above them later.
   const {
     ready,
     answers: [gridAnswer, homeAnswer],
     failures: [gridFailure, homeFailure],
     loadingDrawn,
   } = usePage<[Grid, HomeLists]>(
-    library === 'invalid' ? [] : [gridRead(library), homeRead(library)],
+    library === 'invalid' ? [] : libraryReads(library),
+    prepared,
   )
   const gridData = ready ? gridAnswer : undefined
   const home = ready ? homeAnswer : undefined
@@ -392,6 +409,12 @@ export function Library() {
   // ends the wait before the offer, and the failure holds until a read of it
   // answers: the failure is what the page says meanwhile.
   const statusFailed = useStatusFailed()
+  const firstWaiting =
+    firstDraw &&
+    !searching &&
+    library !== 'invalid' &&
+    (!ready || (status === undefined && !statusFailed))
+  const showFirstWait = useDrawnWait(firstWaiting)
   const searchWait =
     (!offered && failure === undefined && !statusFailed) || searchWaiting
   const searchLoadingDrawn = useDrawnWait(searching && searchWait)
@@ -446,11 +469,13 @@ export function Library() {
     coverSize,
     home?.continuing.length ?? 0,
   )
-  const { row: firstRow } = firstScreenCovers(
-    coverSize,
-    window.innerWidth,
-    window.innerHeight,
-  )
+  // A document has no viewport. Use one eager cover in each list until the
+  // hydrated tree can measure the window, without changing the SPA's start.
+  const documentPaint = useDocumentPaint()
+  const initialOrder = useContext(InitialLibraryOrder)
+  const { row: firstRow, grid: firstGrid } = documentPaint
+    ? { row: 1, grid: 1 }
+    : firstScreenCovers(coverSize, window.innerWidth, window.innerHeight)
   // The scroll is put back once the body this address draws is there: the
   // hits where a query is, the grid where none is. After the Continue row's
   // hook, whose layout effect sizes its cards in the same commit: put back
@@ -688,16 +713,19 @@ export function Library() {
   // Each the same array until what it is made from changes, as a new one
   // lays an open panel in the grid again. A search takes no sort, so its
   // hits are in title order.
-  const visible = useMemo(
-    () =>
-      gridData === undefined
-        ? []
-        : sortedTiles(
-            tilesOf(gridData).filter((t) => tileMatchesChip(t, chip)),
-            sort,
-          ),
-    [gridData, chip, sort],
-  )
+  const visible = useMemo(() => {
+    if (gridData === undefined) return []
+    const tiles = tilesOf(gridData).filter((tile) =>
+      tileMatchesChip(tile, chip),
+    )
+    if (sort === 'title' && initialOrder?.grid === gridData) {
+      const keyed = new Map(tiles.map((tile) => [tileKey(tile), tile]))
+      return initialOrder.keys
+        .map((key) => keyed.get(key))
+        .filter((tile) => tile !== undefined)
+    }
+    return sortedTiles(tiles, sort)
+  }, [gridData, chip, sort, initialOrder])
   const hitTiles = useMemo(
     () => (hits === undefined ? [] : sortedTiles(tilesOf(hits), 'title')),
     [hits],
@@ -707,11 +735,12 @@ export function Library() {
     hits !== undefined && (hits.series.length > 0 || hits.unfiled.length > 0)
   const gridEmpty =
     gridData !== undefined && status !== undefined && visible.length === 0
+  const bodyWaiting = !ready || (firstWaiting && visible.length === 0)
   const gridDrawn = searching
     ? hitsDrawn
       ? 'hits'
       : undefined
-    : library !== 'invalid' && ready && !gridEmpty
+    : library !== 'invalid' && !bodyWaiting && !gridEmpty
       ? 'grid'
       : undefined
   // The books' panels are the page's, as the Continue row's is, not the
@@ -732,6 +761,7 @@ export function Library() {
           page is named for its library. */}
       <div
         className="page-head"
+        data-first-wait={firstWaiting && !showFirstWait ? '' : undefined}
         // `library.css` keeps the page's scrollbar gutter while this is set:
         // on the head, drawn searching or not, rather than the Continue row.
         data-panel={panel === 'off' ? undefined : panel}
@@ -765,10 +795,13 @@ export function Library() {
                 tiles={hitTiles}
                 library={narrowed}
                 state={gridPanel}
+                firstScreen={firstGrid}
               />
             </>
           )}
         </div>
+      ) : bodyWaiting ? (
+        <PageLoading drawn={loadingDrawn || showFirstWait} />
       ) : (
         <>
           {stripDrawn && (
@@ -919,8 +952,6 @@ export function Library() {
           </div>
           {library === 'invalid' ? (
             <EmptyState kind="no-library" />
-          ) : !ready ? (
-            <PageLoading drawn={loadingDrawn} />
           ) : gridEmpty ? (
             <EmptyView
               status={status}
@@ -934,6 +965,7 @@ export function Library() {
                 tiles={visible}
                 library={narrowed}
                 state={gridPanel}
+                firstScreen={firstGrid}
               />
             </>
           )}

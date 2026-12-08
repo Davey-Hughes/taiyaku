@@ -1629,6 +1629,7 @@ describe('the library screen', () => {
 
     /**
      * What the view draws below its heading row: the wait line by its words,
+     * whether the filter and sort controls are drawn, and
      * each Continue card and each grid tile by its title and its cover's
      * `src`, `null` where it draws none.
      */
@@ -1637,6 +1638,7 @@ describe('the library screen', () => {
         waiting: [...host.querySelectorAll('[role="status"]')].map(
           (line) => line.textContent,
         ),
+        chips: host.querySelector('.library-chips') !== null,
         continuing: [
           ...host.querySelectorAll('[data-testid="continue"] li'),
         ].map((card) => [
@@ -1649,14 +1651,21 @@ describe('the library screen', () => {
         ]),
       })
 
-    const nothing = JSON.stringify({ waiting: [], continuing: [], grid: [] })
+    const nothing = JSON.stringify({
+      waiting: [],
+      chips: false,
+      continuing: [],
+      grid: [],
+    })
     const waiting = JSON.stringify({
       waiting: ['Loading…'],
+      chips: false,
       continuing: [],
       grid: [],
     })
     const oneDrawn = JSON.stringify({
       waiting: [],
+      chips: true,
       continuing: [
         ['One v01', '/api/works/one-v01/raw/pages/0/thumb?v=c0ffee-0-1&w=256'],
       ],
@@ -1693,7 +1702,7 @@ describe('the library screen', () => {
       read: [],
     }
 
-    it('draws Loading… in the grid’s place from 200 ms on a first visit, and the Continue strip with the grid in one step once both have landed', async () => {
+    it('draws Loading… in the body’s place from 200 ms on a first visit, and the Continue strip, chips and grid in one step once both reads have landed', async () => {
       holdTheClock()
       const grid = deferred<library.Grid>()
       const home = deferred<library.HomeLists>()
@@ -1709,9 +1718,6 @@ describe('the library screen', () => {
       expect(drawn(host)).toBe(nothing)
       pass(1)
       expect(drawn(host)).toBe(waiting)
-      expect(
-        host.querySelector('.library-chips + [role="status"]')?.textContent,
-      ).toBe('Loading…')
 
       const seen = watchDrawn(() => drawn(host))
       await flush(() => grid.resolve(oneGrid))

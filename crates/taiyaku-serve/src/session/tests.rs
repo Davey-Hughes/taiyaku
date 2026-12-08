@@ -1358,6 +1358,114 @@ async fn sessions_are_listed_with_this_one_marked_and_others_revocable() {
     );
 }
 
+#[tokio::test]
+async fn document_revocation_references_resolve_only_for_the_owner() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = crate::test_support::Fixture::new("document-revoke");
+    let (state, alice, bob, _) = two_accounts(&tmp);
+    let other = credential::mint_token();
+    let legacy = credential::mint_token();
+    let expired = credential::mint_token();
+    {
+        let conn = state.library.conn();
+        for token in [&other, &legacy, &expired] {
+            account::open_session(&conn, 1, token, None, None).unwrap();
+        }
+        conn.execute(
+            "UPDATE session SET expires = datetime('now', '-1 day') WHERE token_sha256 = ?1",
+            [credential::token_sha256(&expired)],
+        )
+        .unwrap();
+    }
+    let reference = |token: &str| {
+        let id = credential::token_sha256(token);
+        let digest = Sha256::digest([b"taiyaku:document-session-id:v1\0", id.as_bytes()].concat());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("document-{hex}")
+    };
+    let router = build_router(state.clone());
+    let listed = router
+        .clone()
+        .oneshot(
+            Request::get("/api/sessions")
+                .header("cookie", &alice)
+                .header("host", "test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_str(&body_of(listed).await).unwrap();
+    let stored = credential::token_sha256(&other);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == stored)
+    );
+    let revoke = |id: &str, cookie: Option<&str>| {
+        let mut req = Request::delete(format!("/api/sessions/{id}"))
+            .header("host", "test")
+            .header("origin", "http://test");
+        req = match cookie {
+            Some(cookie) => req.header("cookie", cookie),
+            None => req.header(
+                "authorization",
+                crate::test_support::fixture_authorization(),
+            ),
+        };
+        router.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let other_ref = reference(&other);
+    for (id, cookie, expected) in [
+        (other_ref.clone(), Some(bob.as_str()), StatusCode::NOT_FOUND),
+        (other_ref.clone(), None, StatusCode::FORBIDDEN),
+        (
+            "document-invalid".into(),
+            Some(alice.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            reference(&credential::mint_token()),
+            Some(alice.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            reference(&expired),
+            Some(alice.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            credential::token_sha256(&expired),
+            Some(alice.as_str()),
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            other_ref.clone(),
+            Some(alice.as_str()),
+            StatusCode::NO_CONTENT,
+        ),
+        (other_ref, Some(alice.as_str()), StatusCode::NOT_FOUND),
+        (
+            credential::token_sha256(&legacy),
+            Some(alice.as_str()),
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        assert_eq!(revoke(&id, cookie).await.unwrap().status(), expected);
+    }
+    let current = alice.split_once('=').unwrap().1;
+    let response = revoke(&reference(current), Some(&alice)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    assert!(
+        account::session_owner(&state.library.conn(), current)
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// A session id from another account is not this one's to revoke.
 #[tokio::test]
 async fn a_session_id_from_another_account_is_not_revocable() {

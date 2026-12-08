@@ -9,15 +9,17 @@
 //! Vite names those files by content hash, and a browser may keep whatever such
 //! a name answers for a year.
 //!
-//! **No credential is asked for here.** The sign-in screen is part of the app
-//! and has to load before there is anything to sign in with. Everything the
-//! app then asks for goes through `/api`, behind the guard.
+//! The static app always serves the sign-in screen. For an eligible browser
+//! document the fallback can first try an authorized render.
 //!
 //! `tower-http`'s `ServeDir` does the serving — content types, ranges,
 //! `If-Modified-Since`, and refusing a path that would leave the directory — so
 //! none of that is written here.
 
+use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -26,6 +28,8 @@ use axum::response::{IntoResponse, Response};
 use tower::ServiceExt as _;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::{ServeState, document, web_renderer::WebRenderer};
+
 /// `Cache-Control` for a file under `/assets/`, whose name carries its content
 /// hash and so never changes meaning.
 pub(crate) const HASHED: &str = "public, max-age=31536000, immutable";
@@ -33,6 +37,8 @@ pub(crate) const HASHED: &str = "public, max-age=31536000, immutable";
 /// `Cache-Control` for everything else the app serves, `index.html` above all:
 /// a phone has to ask again to pick up a new deployment.
 pub(crate) const REVALIDATE: &str = "no-cache";
+
+const PRIVATE: &str = "private, no-store";
 
 /// Whether `path` belongs to the API, whose unmatched paths stay 404.
 ///
@@ -51,23 +57,70 @@ pub(crate) struct Web {
     app: ServeDir<ServeFile>,
     /// `/assets/`: the file if there is one, else a 404 — never `index.html`.
     assets: ServeDir,
+    renderer: Option<Arc<WebRenderer>>,
+    document_budget: Duration,
 }
 
 impl Web {
-    pub(crate) fn new(dir: &Path) -> Self {
+    pub(crate) fn discover(dir: &Path) -> Self {
+        let renderer = if std::env::var_os("TAIYAKU_SSR").as_deref() == Some(OsStr::new("0")) {
+            None
+        } else {
+            WebRenderer::discover(dir).map(Arc::new)
+        };
+        Self::new(dir, renderer, document::BUDGET)
+    }
+
+    pub(crate) fn new(
+        dir: &Path,
+        renderer: Option<Arc<WebRenderer>>,
+        document_budget: Duration,
+    ) -> Self {
         Self {
             app: ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))),
             assets: ServeDir::new(dir),
+            renderer,
+            document_budget,
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        if let Some(renderer) = &self.renderer {
+            renderer.shutdown().await;
         }
     }
 
     /// Answer one request that no API route matched.
-    pub(crate) async fn answer(self, request: Request) -> Response {
+    pub(crate) async fn answer(self, state: Arc<ServeState>, request: Request) -> Response {
         let path = request.uri().path();
         if is_api(path) {
             return StatusCode::NOT_FOUND.into_response();
         }
         let hashed = path.starts_with("/assets/");
+        let mut renewal = None;
+        if !hashed && let Some(renderer) = &self.renderer {
+            let (html, cookie) = document::render(
+                renderer,
+                state,
+                request.method(),
+                request.uri(),
+                request.headers(),
+                request.extensions(),
+                self.document_budget,
+            )
+            .await;
+            if let Some(html) = html {
+                let mut response = axum::response::Html(html).into_response();
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static(PRIVATE));
+                if let Some(cookie) = cookie {
+                    response.headers_mut().append(header::SET_COOKIE, cookie);
+                }
+                return response;
+            }
+            renewal = cookie;
+        }
         let served = if hashed {
             self.assets.oneshot(request).await
         } else {
@@ -83,6 +136,12 @@ impl Web {
             response
                 .headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static(policy));
+        }
+        if let Some(cookie) = renewal {
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(PRIVATE));
         }
         response
     }

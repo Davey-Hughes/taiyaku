@@ -16,4 +16,19 @@
       document.documentElement.setAttribute('data-theme', choice)
     }
   } catch (_) {}
+
+  // The document can enter history even if the app module never loads. Look
+  // for the marked root at the history event, after the body has been parsed.
+  function conceal(event) {
+    if (!event.persisted) return false
+    var root = document.querySelector('#root[data-protected-document]')
+    if (!root) return false
+    root.hidden = true
+    return true
+  }
+
+  window.addEventListener('pagehide', conceal)
+  window.addEventListener('pageshow', function (event) {
+    if (conceal(event)) window.location.reload()
+  })
 })()

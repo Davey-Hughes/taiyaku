@@ -50,15 +50,16 @@ import { forgetScroll } from './scrollKeeper'
 import { forgetNotesWrites } from './useBookNotes'
 
 export interface GateProps {
-  children: ReactNode
+  children?: ReactNode
+  initialAccount?: Me
 }
 
-export function Gate({ children }: GateProps) {
+export function Gate({ children, initialAccount }: GateProps) {
   // `undefined` — not asked yet, so nothing is drawn. `null` — asked, and
   // signed out. A `Me` — signed in, and its capabilities are the context value.
   // Three states rather than a boolean beside an account, because two pieces of
   // state can disagree and this cannot.
-  const [who, setWho] = useState<Me | null | undefined>(undefined)
+  const [who, setWho] = useState<Me | null | undefined>(initialAccount)
 
   // Which `me()` answer is still wanted. Bumped by every ask and by teardown,
   // so a slow first answer cannot overwrite the fast answer to a later ask —
@@ -116,11 +117,12 @@ export function Gate({ children }: GateProps) {
   }, [signOut])
 
   useEffect(() => {
+    if (initialAccount !== undefined) return
     ask()
     return () => {
       asked.current += 1
     }
-  }, [ask])
+  }, [ask, initialAccount])
 
   // **Nothing is drawn until sign-in is known.** Rendering the library first
   // and replacing it once `me()` answers would flash a broken grid at every

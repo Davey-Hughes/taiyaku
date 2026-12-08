@@ -22,6 +22,7 @@ import { matchPath } from 'react-router'
 import type { AppProps } from './App'
 import type { BookReader } from './BookReader'
 import { PageNotLoaded, ReaderNotLoaded } from './ChunkFailed'
+import type { DocumentStart } from './documentStart'
 import { BOOK_READER_PATH, COMIC_READER_PATH } from './keptPage'
 
 /** A screen drawn from its chunk, which `load` fetches. */
@@ -142,6 +143,12 @@ export const LazyLicence = chunk(
   () => import('./Licence').then((module) => module.Licence),
   PageNotLoaded,
 )
+
+/** Make the matched screen available before rendering or hydrating its HTML. */
+export function preloadDocumentRoute(page: DocumentStart['page']) {
+  if (page === 'account') return LazyAccount.load()
+  if (page === 'configLibraries') return LazyConfig.load()
+}
 
 /**
  * Fetches the chunk of the reader `path` opens, where it is a reader's: a

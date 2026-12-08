@@ -48,6 +48,8 @@ export type CatalogAddressProps = {
    * where it could not be read.
    */
   catalog: string | null
+  /** The verified browser origin for a full Account document. */
+  origin?: string
   /** The Copy address button's class. */
   className?: string
   /** Whether a row with no Copy address keeps the room one takes. */
@@ -102,12 +104,14 @@ const ADDRESS_UNREAD = 'The catalog’s address could not be read.'
 
 export function CatalogAddress({
   catalog,
+  origin,
   className,
   keepsButtonRoom = false,
 }: CatalogAddressProps) {
   const { canCopy, said, shown, copy } = useCopy()
   const addressId = useId()
-  const address = catalog === null ? undefined : `${location.origin}${catalog}`
+  const address =
+    catalog === null ? undefined : `${origin ?? location.origin}${catalog}`
 
   return (
     <div className="catalog-address">
@@ -125,7 +129,7 @@ export function CatalogAddress({
             className={className}
             aria-describedby={addressId}
             onClick={() => {
-              void copy(address)
+              void copy(`${location.origin}${catalog}`)
             }}
           >
             <CopyWords shown={shown}>Copy address</CopyWords>
