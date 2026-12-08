@@ -656,9 +656,8 @@ the reader's to track.
 `taiyaku_regions`, and a build refuses one newer than it reads, in the words it
 refuses a newer `taiyaku` with. A notes document with no `taiyaku_notes`, as
 every one was before it was named, reads as version 1. `<stem>.progress.json`
-declares `taiyaku_progress`, and a build reads it only at the version it
-writes, refusing any other in words of its own. An older taiyaku neither
-writes over nor removes a hand document a newer one wrote
+declares `taiyaku_progress`; the supported versions are described below.
+An older taiyaku neither writes over nor removes a hand document a newer one wrote
 (`<root>/.taiyaku/<key>.library.json`, the same `taiyaku_library` format): a
 metadata edit still lands in its rows, and the edit's answer says the file was
 left as it is. `library export --in-place` keeps any of its
@@ -668,6 +667,33 @@ for any new field, not only for one that would make an older reader wrong: an
 older taiyaku does not merely read that document, it rewrites it from its own
 rows and drops every field it has no column for, and the bump is what lets it
 see the document is newer than it reads.
+
+**Portable progress.** `<stem>.progress.json` still reads the bare
+`{"edition":"raw","slot":193}` form. Version 1 keeps a `positions` array of
+edition, slot and `updated` time. Both forms restore a resume position only,
+even if that slot is at the end. Export writes version 1 unless at least one
+position carries an end observation, in which case it writes version 2:
+
+```json
+{
+  "taiyaku_progress": 2,
+  "positions": [
+    { "edition": "raw", "slot": 193, "updated": "2026-08-27 09:00:00",
+      "end": { "kind": "comic", "at": { "sha256": "deadbeef", "nth": 0, "page": 192, "half": "left" } } },
+    { "edition": "book", "slot": 11, "updated": "2026-08-27 09:24:41",
+      "end": { "kind": "epub", "revision": "epub-v1:cafe:12" } }
+  ]
+}
+```
+
+`end` is optional on each version 2 position. A comic observation restores
+its original page and half if they match exactly in the imported layout, even
+if the slot number changed. If the match is missing or approximate, import
+uses the recorded slot and drops the observation. An EPUB observation carries
+its original revision alongside the recorded slot. Import preserves the
+recorded time and still gives existing rows precedence over the file. Any
+unsupported progress version is refused; in-place export keeps files that
+declare a newer version.
 
 ## Previously open, now settled
 

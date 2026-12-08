@@ -2,17 +2,20 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { contents } from '../src/book'
 import {
   anchorOf,
+  bookEndView,
   bringIntoSight,
   keepsRead,
   kept,
   matchShows,
   movesAnchor,
   pagesOf,
+  placeBookEnd,
   readingAt,
   readPlaced,
   resumeBlock,
   show,
   shows,
+  showsBookEnd,
   topBlock,
   topOf,
   whole,
@@ -33,10 +36,239 @@ const PAGE = 600
 const TALL = 400
 
 const realRects = Range.prototype.getClientRects
+const realRangeBox = Range.prototype.getBoundingClientRect
 afterEach(() => {
   Range.prototype.getClientRects = realRects
+  if (realRangeBox) Range.prototype.getBoundingClientRect = realRangeBox
+  else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect')
   document.body.replaceChildren()
   vi.unstubAllGlobals()
+})
+
+it('cannot observe or place an ending without rendered geometry', () => {
+  const root = document.createElement('div')
+  root.innerHTML = '<p data-block="0"><span data-text>End.</span></p>'
+  document.body.append(root)
+  expect(showsBookEnd(root, 'en')).toBe(false)
+  expect(placeBookEnd(root, 'en')).toBe(false)
+})
+
+/** A bordered scrollport with fixture boxes in content coordinates. jsdom
+ * supplies the DOM and computed styles, but cannot lay out glyphs or images. */
+function endLayout(html: string) {
+  const root = document.createElement('div')
+  root.innerHTML = html
+  root.style.visibility = 'visible'
+  const reader = document.createElement('div')
+  reader.className = 'book-reader'
+  reader.append(root)
+  document.body.append(reader)
+  Object.defineProperties(root, {
+    clientWidth: { value: 300 },
+    clientHeight: { value: 100 },
+    clientLeft: { value: 4 },
+    clientTop: { value: 6 },
+  })
+  root.getBoundingClientRect = () => new DOMRect(0, 0, 320, 120)
+  root.scrollTo = ((to: ScrollToOptions) => {
+    if (to.left !== undefined) root.scrollLeft = to.left
+    if (to.top !== undefined) root.scrollTop = to.top
+  }) as typeof root.scrollTo
+  const toView = ({ x, y, width, height }: DOMRect) =>
+    new DOMRect(x - root.scrollLeft, y - root.scrollTop, width, height)
+  const glyphs = new Map<Node, Map<number, DOMRect>>()
+  Range.prototype.getClientRects = function (this: Range) {
+    const rect = glyphs.get(this.startContainer)?.get(this.startOffset)
+    return (rect ? [toView(rect)] : []) as unknown as DOMRectList
+  }
+  Range.prototype.getBoundingClientRect = () => new DOMRect()
+  return {
+    root,
+    reader,
+    glyph(selector: string, offset: number, rect: DOMRect) {
+      const node = root.querySelector(selector)?.firstChild as Text
+      const offsets = glyphs.get(node) ?? new Map()
+      offsets.set(offset, rect)
+      glyphs.set(node, offsets)
+    },
+    box(element: Element, rect: DOMRect) {
+      element.getBoundingClientRect = () => toView(rect)
+      element.getClientRects = () => [toView(rect)] as unknown as DOMRectList
+    },
+  }
+}
+
+function imageDimensions(
+  image: HTMLImageElement,
+  complete: boolean,
+  naturalWidth = 0,
+  naturalHeight = 0,
+) {
+  Object.defineProperties(image, {
+    complete: { configurable: true, value: complete },
+    naturalWidth: { configurable: true, value: naturalWidth },
+    naturalHeight: { configurable: true, value: naturalHeight },
+  })
+}
+
+describe('EPUB end geometry', () => {
+  it('places the final glyph before trailing Unicode controls and peeks', () => {
+    const { root, glyph } = endLayout(
+      '<p data-block="0"><span data-text><b>FIN!\u{e007f}\u2063 </b>' +
+        '<i>\u034f</i><span data-aside>Peek<img class="book-inline-image"></span>' +
+        '</span></p><div>Not a book block</div>',
+    )
+    root.dataset.edition = 'en'
+    glyph('b', 0, new DOMRect(12, 32, 8, 16))
+    glyph('b', 3, new DOMRect(52, 240.25, 8, 16))
+    glyph('[data-aside]', 3, new DOMRect(12, 340, 8, 16))
+
+    expect(bookEndView(root, 'en')).toBe('away')
+    expect(bookEndView(root, 'ja')).toBe('unavailable')
+    expect(placeBookEnd(root, 'ja')).toBe(false)
+    expect(root.scrollTop).toBe(0)
+    expect(placeBookEnd(root, 'en')).toBe(true)
+    expect(root.scrollTop).toBe(151)
+    expect(showsBookEnd(root, 'en')).toBe(true)
+
+    root.scrollTop = 149
+    expect(bookEndView(root, 'en')).toBe('away')
+    root.scrollTop = 251
+    expect(bookEndView(root, 'en')).toBe('past')
+    expect(showsBookEnd(root, 'en')).toBe(false)
+  })
+
+  it('ends at the selected comparison column even when its companion continues', () => {
+    const { root, glyph } = endLayout(
+      '<div data-block="0"><div data-column="en"><p data-pick="left:0"><b>End.</b></p>' +
+        '<p>Not edition content</p><p data-pick="left:1"> \u2063</p></div>' +
+        '<div data-column="ja"></div></div>' +
+        '<div data-block="2"><div data-column="ja"><p data-pick="right:2">終</p></div></div>',
+    )
+    root.dataset.compared = ''
+    root.dataset.paged = ''
+    glyph('b', 3, new DOMRect(340, 30, 8, 16))
+    glyph('[data-pick="right:2"]', 0, new DOMRect(675, 30, 8, 16))
+
+    expect(placeBookEnd(root, 'missing')).toBe(false)
+    expect(placeBookEnd(root, 'en')).toBe(true)
+    expect(root.scrollLeft).toBe(300)
+    expect(bookEndView(root, 'en')).toBe('shown')
+    expect(bookEndView(root, 'ja')).toBe('away')
+    expect(placeBookEnd(root, 'ja')).toBe(true)
+    expect(root.scrollLeft).toBe(600)
+    expect(bookEndView(root, 'en')).toBe('past')
+    expect(bookEndView(root, 'ja')).toBe('shown')
+  })
+
+  it('places the leftward end of scrolled vertical text', () => {
+    const { root, glyph } = endLayout('<p><span data-text>終</span></p>')
+    root.dataset.vertical = ''
+    glyph('[data-text]', 0, new DOMRect(-40.5, 35, 14, 12))
+    expect(bookEndView(root, 'ja')).toBe('away')
+    expect(placeBookEnd(root, 'ja')).toBe(true)
+    expect(root.scrollLeft).toBe(-45)
+    expect(bookEndView(root, 'ja')).toBe('shown')
+  })
+
+  it('rejects an end in the border or scrollbar instead of the scrollport', () => {
+    const { root, glyph } = endLayout('<p><span data-text>End.</span></p>')
+    glyph('[data-text]', 3, new DOMRect(304, 30, 10, 16))
+    expect(bookEndView(root, 'en')).toBe('unavailable')
+    glyph('[data-text]', 3, new DOMRect(303, 30, 10, 16))
+    expect(bookEndView(root, 'en')).toBe('shown')
+  })
+
+  it('cannot place or observe a hidden or undrawn terminal glyph', () => {
+    const { root, glyph } = endLayout(
+      '<p><span data-text style="visibility:hidden">End.</span></p>',
+    )
+    glyph('[data-text]', 3, new DOMRect(12, 30, 10, 16))
+    expect(bookEndView(root, 'en')).toBe('unavailable')
+    expect(placeBookEnd(root, 'en')).toBe(false)
+    root.querySelector('span')!.style.visibility = 'visible'
+    expect(bookEndView(root, 'en')).toBe('shown')
+    glyph('[data-text]', 3, new DOMRect(12, 30, 0, 16))
+    expect(bookEndView(root, 'en')).toBe('unavailable')
+    expect(placeBookEnd(root, 'en')).toBe(false)
+  })
+
+  it('counts only chrome that is visible and overlaps the terminal glyph', () => {
+    const { root, reader, glyph } = endLayout(
+      '<p><span data-text>End.</span></p>',
+    )
+    glyph('[data-text]', 3, new DOMRect(140, 90, 10, 12))
+    reader.dataset.panel = ''
+    const bar = document.createElement('div')
+    bar.className = 'reader-bottom-bar'
+    bar.style.cssText = 'visibility: visible; opacity: 0'
+    bar.getBoundingClientRect = () => new DOMRect(4, 90, 300, 16)
+    const panel = document.createElement('div')
+    panel.className = 'docked-panel'
+    panel.style.cssText = 'visibility: visible; opacity: 1'
+    panel.getBoundingClientRect = () => new DOMRect(304, 6, 90, 100)
+    reader.append(bar, panel)
+
+    expect(bookEndView(root, 'en')).toBe('shown')
+    bar.style.opacity = '1'
+    expect(bookEndView(root, 'en')).toBe('covered')
+    expect(showsBookEnd(root, 'en')).toBe(false)
+    bar.style.visibility = 'hidden'
+    expect(bookEndView(root, 'en')).toBe('shown')
+    panel.getBoundingClientRect = () => new DOMRect(135, 6, 90, 100)
+    expect(bookEndView(root, 'en')).toBe('covered')
+    reader.removeAttribute('data-panel')
+    expect(bookEndView(root, 'en')).toBe('shown')
+  })
+
+  it('places a pending plate by its holder and proves only the loaded artwork', () => {
+    const { root, box } = endLayout(
+      '<p><span data-text>End.</span></p><figure data-figure>' +
+        '<img style="object-fit: contain"></figure>',
+    )
+    const figure = root.querySelector('figure')!
+    const image = root.querySelector('img')!
+    box(figure, new DOMRect(4, 140, 300, 200))
+    box(image, new DOMRect(4, 140, 300, 200))
+    imageDimensions(image, false)
+    expect(bookEndView(root, 'en')).toBe('away')
+    expect(placeBookEnd(root, 'en')).toBe(true)
+    expect(root.scrollTop).toBe(234)
+    expect(bookEndView(root, 'en')).toBe('pending')
+    expect(showsBookEnd(root, 'en')).toBe(false)
+    root.scrollTop = 340
+    expect(bookEndView(root, 'en')).toBe('past')
+
+    root.scrollTop = 234
+    imageDimensions(image, true)
+    expect(bookEndView(root, 'en')).toBe('unavailable')
+    imageDimensions(image, true, 300, 60)
+    expect(placeBookEnd(root, 'en')).toBe(true)
+    expect(root.scrollTop).toBe(164)
+    expect(showsBookEnd(root, 'en')).toBe(true)
+    image.style.visibility = 'hidden'
+    expect(bookEndView(root, 'en')).toBe('unavailable')
+  })
+
+  it('uses inline art only when it follows the edition’s last words', () => {
+    const { root, box, glyph } = endLayout(
+      '<p><span data-text><b>End.</b><img class="book-inline-image"></span></p>',
+    )
+    const image = root.querySelector('img')!
+    box(image, new DOMRect(30, 160, 60, 40))
+    imageDimensions(image, true, 60, 40)
+    glyph('b', 3, new DOMRect(12, 20, 10, 16))
+    expect(bookEndView(root, 'en')).toBe('away')
+    expect(placeBookEnd(root, 'en')).toBe(true)
+    expect(root.scrollTop).toBe(94)
+    expect(showsBookEnd(root, 'en')).toBe(true)
+
+    root.querySelector('[data-text]')!.prepend(image)
+    expect(bookEndView(root, 'en')).toBe('past')
+    expect(placeBookEnd(root, 'en')).toBe(true)
+    expect(root.scrollTop).toBe(0)
+    expect(showsBookEnd(root, 'en')).toBe(true)
+  })
 })
 
 /** A window the phone layout's condition holds for, which jsdom has no `matchMedia` to say. */
@@ -605,6 +837,14 @@ describe('the block saved for the page showing', () => {
       expect(resumeBlock(el)).toBe(5)
     })
   })
+})
+
+it('resumes a carried last block at its own slot before and at the ending', () => {
+  const el = text(true, ['a'.repeat(10), 'b'.repeat(45)])
+  el.scrollLeft = PAGE
+  expect(resumeBlock(el)).toBe(1)
+  el.scrollLeft = 2 * PAGE
+  expect(resumeBlock(el)).toBe(1)
 })
 
 describe('a match on the page', () => {

@@ -81,10 +81,12 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension as _, params_from_iter};
 
 use crate::account::Access;
+use crate::finished::Newest;
+use crate::next_volume::Next;
 
 #[cfg(test)]
 thread_local! {
-    /// Every statement this module issues, counted.
+    /// Counts every statement here, [`crate::finished`]'s and [`crate::next_volume`]'s.
     ///
     /// **A thread-local counter rather than `rusqlite`'s `trace` feature**,
     /// the same choice `proposals::tests`' one-sweep check made and for the
@@ -102,18 +104,26 @@ thread_local! {
 
 /// `Connection::prepare`, counted in test builds.
 ///
-/// **Every query in this module goes through this or [`query_row`]**, so the
-/// count is the module's whole SQL cost rather than the part somebody
-/// remembered to instrument. A new query added straight onto `conn` is
-/// invisible to O85's check and silently weakens it.
-fn prepare<'c>(conn: &'c Connection, sql: &str) -> rusqlite::Result<rusqlite::Statement<'c>> {
+/// **Every query in this module, [`crate::finished`] and [`crate::next_volume`]
+/// goes through this or [`query_row`]**, so the count is their whole SQL cost
+/// rather than the part somebody remembered to instrument. A new query added
+/// straight onto `conn` is invisible to O85's check and silently weakens it.
+pub(crate) fn prepare<'c>(
+    conn: &'c Connection,
+    sql: &str,
+) -> rusqlite::Result<rusqlite::Statement<'c>> {
     #[cfg(test)]
     STATEMENTS.with(|c| c.set(c.get() + 1));
     conn.prepare(sql)
 }
 
 /// `Connection::query_row`, counted in test builds. See [`prepare`].
-fn query_row<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> rusqlite::Result<T>
+pub(crate) fn query_row<T, P, F>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    f: F,
+) -> rusqlite::Result<T>
 where
     P: rusqlite::Params,
     F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
@@ -282,11 +292,15 @@ pub struct SearchResults {
     pub unfiled: Vec<WorkCard>,
 }
 
-/// The three lists the library screen opens on.
+/// The three lists the library screen opens on, for one reader ([`home`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Home {
+    /// Works the reader holds a position on and has not finished, and each
+    /// series' next volume after a finished one, newest first.
     pub continuing: Vec<WorkCard>,
     pub added: Vec<WorkCard>,
+    /// Works whose newest position has current evidence of the end visible
+    /// under the account's grant. Newest read first.
     pub read: Vec<WorkCard>,
 }
 
@@ -311,7 +325,7 @@ const LIST_CAP: i64 = 20;
 /// `rm`, not `m`: two callers below already have a `member m` in scope, and an
 /// inner alias that shadows an outer one is legal SQL, correct here, and one
 /// edit away from silently meaning the other thing.
-fn root_clause(access: &Access) -> String {
+pub(crate) fn root_clause(access: &Access) -> String {
     root_clause_for("e", access)
 }
 
@@ -626,8 +640,7 @@ fn cover_edition(access: &Access) -> String {
            JOIN edition e ON e.work_id = w.id
           WHERE cs.id = s.id
             AND EXISTS (SELECT 1 FROM member m WHERE m.edition_id = e.id{joined})
-          ORDER BY (w.id IS cs.cover_work_id) DESC, w.volume, w.volume_end IS NOT NULL,
-                   w.volume_end, w.id, e.key
+          ORDER BY (w.id IS cs.cover_work_id) DESC, {SERIES_ORDER}, e.key
           LIMIT 1)"
     )
 }
@@ -867,6 +880,13 @@ fn editions_by_work(
     Ok(by_work)
 }
 
+/// The scan row for the exact path of member `m` under its source root.
+pub(crate) const MEMBER_SCAN: &str = "
+    LEFT JOIN root r ON r.id = m.root_id
+    LEFT JOIN scan_entry se
+      ON se.root_id  = m.root_id
+     AND se.rel_path = ltrim(substr(m.path, length(r.path) + 1), '/')";
+
 /// The editions among `edition_ids` whose members were walked as reflowable
 /// EPUBs, read back from `scan_entry` as [`missing_by_edition`] reads, since
 /// a member row holds no format (O69).
@@ -881,11 +901,8 @@ pub fn books_among(conn: &Connection, edition_ids: &[i64]) -> Result<HashSet<i64
     let sql = format!(
         "SELECT DISTINCT m.edition_id
            FROM member m
-           JOIN root r ON r.id = m.root_id
-           JOIN scan_entry se
-             ON se.root_id  = m.root_id
-            AND se.rel_path = ltrim(substr(m.path, length(r.path) + 1), '/')
-          WHERE m.edition_id IN ({}) AND se.format = ?",
+           {MEMBER_SCAN}
+           WHERE m.edition_id IN ({}) AND se.format = ?",
         holes(edition_ids.len())
     );
     let mut params: Vec<&dyn rusqlite::ToSql> = edition_ids
@@ -1058,10 +1075,10 @@ type WorkRow = (i64, String, String, Option<f64>, Option<f64>, String, bool);
 /// one row per edition, and rebuilding the nesting from a flat result is where
 /// counts go wrong.
 ///
-/// `predicate` and `order` are SQL fragments over `w`, never caller text: every
-/// call site below passes a literal. Their parameters bind **after** the roots,
-/// in text order. `account` is the caller's grant, which the edition cards'
-/// counts and page 0 are read through when `access` lists one library of it.
+/// `predicate` and `order` are SQL fragments over `w`, made of literals and
+/// never of caller text. Their parameters bind **after** the roots, in text
+/// order. `account` is the caller's grant, which the edition cards' counts and
+/// page 0 are read through when `access` lists one library of it.
 fn works_of(
     conn: &Connection,
     access: &Access,
@@ -1240,12 +1257,20 @@ pub fn one_series(
         user_id,
         "w.series_id = ? AND w.missing_since IS NULL",
         &[&id],
-        // A range after the volume it starts at, then by its end: one written
-        // before that volume holds the smaller id.
-        "w.volume, w.volume_end IS NOT NULL, w.volume_end, w.id",
+        SERIES_ORDER,
     )?;
     Ok(Some((card, works)))
 }
+
+/// The order of a series' works, over `work w`: by volume, a range after the
+/// volume it starts at and then by its end, and `w.id` last, since a range
+/// written before its first volume holds the smaller id.
+///
+/// **The one spelling:** [`one_series`] lists a series in it, [`cover_edition`]
+/// falls back to its first work, and [`crate::next_volume`] takes Continue's
+/// next volume from it. Content matching's 5c and 5d, which place chapters,
+/// change it here, and Track 3's "next in series" reads it here.
+pub(crate) const SERIES_ORDER: &str = "w.volume, w.volume_end IS NOT NULL, w.volume_end, w.id";
 
 /// One work by slug, or `None` if this caller cannot see it.
 ///
@@ -1569,33 +1594,32 @@ fn ids(conn: &Connection, sql: &str, needle: &str, doing: &str) -> Result<Vec<i6
 
 /// The three lists the library screen opens on, for one reader.
 ///
-/// `continuing` is progress that is not finished, `read` is progress that is
-/// **and no sibling edition is still open** (see below), and `added` is the
-/// newest works — each capped at [`LIST_CAP`], each filtered by the same
-/// grant, and each narrowed by `library` as [`series`] is.
+/// `read` is every present work the reader holds a position on and has
+/// finished. `continuing` is the rest of them and each series' next volume
+/// ([`crate::next_volume`]), a work dated by its last read and a next volume
+/// by its `since`. `added` is the newest works. Each is newest first, filtered
+/// by the same grant, narrowed by `library` as [`series`] is, and capped at
+/// [`LIST_CAP`], `continuing` after the merge, so that a next volume newer
+/// than the twentieth work being read is listed in its place.
 ///
-/// **Both orderings are `MAX(…)` over `progress`.** Since migration 009 a
-/// reader holds a position per *edition* of a work, so
-/// `(SELECT updated FROM progress p WHERE p.work_id = w.id AND p.user_id = ?)`
-/// is a subquery over what can be several rows — and a scalar subquery over
-/// several rows returns whichever one SQLite reaches first, with no error and
-/// no warning, so the ordering would be silently arbitrary among a work's
-/// editions. `MAX(updated)` / `MAX(completed_at)` answer "this work's most
-/// recent position", across however many editions it has one in.
+/// **Finished is derived from the newest saved position** ([`opens_by_work`]'s
+/// order) and its current end observation ([`crate::finished`]). A comic
+/// needs an exact terminal anchor; an EPUB needs the visible book's revision.
+/// A position without current evidence can still resume in Continue.
+/// `completed_at` decides nothing (O809).
 ///
-/// **`read`'s predicate also excludes a work still open in any edition.** The
-/// per-edition key can have a work both "finished" and "still reading" at once,
-/// when one edition is finished and a sibling is not. Showing the same volume
-/// under both Continuing and Read on one screen would state a contradiction to
-/// the reader, so a work counts as read only once no edition is still open — a
-/// judgement call rather than a measurement, made here rather than by showing
-/// the volume in both.
+/// **Ends are checked under `access`, the account's grant, never `library`:**
+/// the library filter decides which cards appear. Selection and hydration
+/// share one read snapshot.
 ///
-/// **`continuing` binds `user_id` twice — once for the predicate, once for the
-/// ordering subquery — and `read` binds it three times**, the third being the
-/// `NOT IN` clause above. `works_of` binds `extra` in text order after the
-/// roots, so a miscount here is a hard refusal from `rusqlite` rather than a
-/// wrong answer.
+/// **The ordering is `MAX(datetime(updated))` over `progress`:** without the
+/// `MAX`, a scalar subquery over a work's positions, one per edition, would
+/// return whichever row SQLite reaches first, with no error. `read` keeps this
+/// order; `continuing` merges by the same time, [`Newest::read_at`].
+///
+/// **The listing binds `user_id` twice**, for the predicate and the ordering
+/// subquery, after the roots as `works_of` binds `extra`, so a miscount is a
+/// hard refusal from `rusqlite` rather than a wrong answer.
 ///
 /// # Errors
 ///
@@ -1606,6 +1630,9 @@ pub fn home(
     user_id: i64,
     library: Option<i64>,
 ) -> Result<Home, String> {
+    // Classification and card hydration must see the same progress rows.
+    let _snapshot =
+        crate::one_snapshot(conn).map_err(|e| format!("starting a read of Home: {e}"))?;
     let Some(listed) = narrowed(conn, access, library)? else {
         return Ok(Home {
             continuing: Vec::new(),
@@ -1613,30 +1640,24 @@ pub fn home(
             read: Vec::new(),
         });
     };
-    let continuing = works_of(
+    let newest = crate::finished::newest_positions(conn, user_id)?;
+    let done = crate::finished::finished(conn, access, &newest)?;
+    let nexts = crate::next_volume::next_volumes(conn, access, &newest, &done)?;
+    let positioned = works_of(
         conn,
         &listed,
         access,
         user_id,
-        "w.id IN (SELECT work_id FROM progress
-                   WHERE user_id = ? AND completed_at IS NULL)
+        "w.id IN (SELECT work_id FROM progress WHERE user_id = ?)
          AND w.missing_since IS NULL",
         &[&user_id, &user_id],
-        "(SELECT MAX(updated) FROM progress p WHERE p.work_id = w.id AND p.user_id = ?) DESC",
+        "(SELECT MAX(datetime(updated)) FROM progress p
+           WHERE p.work_id = w.id AND p.user_id = ?) DESC",
     )?;
-    let read = works_of(
-        conn,
-        &listed,
-        access,
-        user_id,
-        "w.id IN (SELECT work_id FROM progress
-                   WHERE user_id = ? AND completed_at IS NOT NULL)
-         AND w.id NOT IN (SELECT work_id FROM progress
-                           WHERE user_id = ? AND completed_at IS NULL)
-         AND w.missing_since IS NULL",
-        &[&user_id, &user_id, &user_id],
-        "(SELECT MAX(completed_at) FROM progress p WHERE p.work_id = w.id AND p.user_id = ?) DESC",
-    )?;
+    let (read, continuing): (Vec<WorkCard>, Vec<WorkCard>) = positioned
+        .into_iter()
+        .partition(|card| done.contains(&card.id));
+    let continuing = with_next_volumes(conn, &listed, access, user_id, &newest, continuing, nexts)?;
     // **`LIMIT` in the SQL, not `.take()` afterwards.** It keeps the rows read
     // proportional to what the route returns rather than to the size of
     // the library.
@@ -1656,6 +1677,59 @@ pub fn home(
         read: read.into_iter().take(cap).collect(),
         added: added.into_iter().take(cap).collect(),
     })
+}
+
+/// `continuing` and the cards of `nexts` in one list, newest first: a
+/// continuing work by its last read, a next volume by its `since`.
+///
+/// The next volumes' cards are read through `listed`, so a page that does not
+/// hold one drops it there. The sort is stable over `continuing` first, so a
+/// tie keeps the work already being read ahead of the one not yet begun.
+fn with_next_volumes(
+    conn: &Connection,
+    listed: &Access,
+    account: &Access,
+    user_id: i64,
+    newest: &HashMap<i64, Newest>,
+    continuing: Vec<WorkCard>,
+    nexts: Vec<Next>,
+) -> Result<Vec<WorkCard>, String> {
+    let ids: Vec<i64> = nexts.iter().map(|next| next.work_id).collect();
+    let cards = if ids.is_empty() {
+        Vec::new()
+    } else {
+        let extra: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        works_of(
+            conn,
+            listed,
+            account,
+            user_id,
+            &format!("w.id IN ({}) AND w.missing_since IS NULL", holes(ids.len())),
+            &extra,
+            "w.id",
+        )?
+    };
+    let since: HashMap<i64, &str> = nexts
+        .iter()
+        .map(|next| (next.work_id, next.since.as_str()))
+        .collect();
+    let mut merged: Vec<(&str, WorkCard)> = continuing
+        .into_iter()
+        .map(|card| {
+            (
+                newest.get(&card.id).map_or("", |at| at.read_at.as_str()),
+                card,
+            )
+        })
+        .chain(
+            cards
+                .into_iter()
+                .map(|card| (since.get(&card.id).copied().unwrap_or_default(), card)),
+        )
+        .collect();
+    merged.sort_by(|a, b| b.0.cmp(a.0));
+    Ok(merged.into_iter().map(|(_, card)| card).collect())
 }
 
 /// The work whose hub cover stands for this series.

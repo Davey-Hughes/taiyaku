@@ -113,9 +113,9 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use taiyaku_core::TruthDoc;
+use taiyaku_core::{SlotOf, TruthDoc};
 
-use crate::{Notes, export, librarydoc, state};
+use crate::{EndObservation, Notes, export, librarydoc, project, state};
 
 /// What happened to one work's `.progress.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -568,7 +568,7 @@ fn apply_progress(
     // `state::progress`'s `ORDER BY updated DESC, edition ASC` alphabetical
     // and hands `getProgress` an arbitrary edition to resume into. The legacy
     // bare form records no time, so it gets the stamp: see
-    // `state::put_progress_at`.
+    // `state::put_progress_at_with_end`.
     //
     // **One transaction around every position, so a failure partway writes
     // none of them (O79).** Without it, a statement refused at the second
@@ -584,14 +584,30 @@ fn apply_progress(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("starting progress transaction: {e}"))?;
-    for position in &recorded {
-        state::put_progress_at(
+    for mut position in recorded {
+        let end = match position.end.as_ref() {
+            Some(end @ EndObservation::Comic { at }) => {
+                // Only the original exact page and half can carry evidence
+                // across renumbering. Otherwise resume at the recorded slot.
+                let slot = project::layout(&tx, work_id, &position.place.edition)?
+                    .and_then(|(edition, reading)| edition.slot_of(at, reading));
+                if let Some(SlotOf::Exact(slot)) = slot {
+                    position.place.slot = slot;
+                    Some(end)
+                } else {
+                    None
+                }
+            }
+            end => end,
+        };
+        state::put_progress_at_with_end(
             &tx,
             work_id,
             user_id,
             &position.place,
             position.updated.as_deref(),
             state::Numbering::Store,
+            end,
         )?;
     }
     tx.commit()

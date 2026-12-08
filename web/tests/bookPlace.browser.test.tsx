@@ -1,4 +1,4 @@
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import {
   afterAll,
   beforeAll,
@@ -20,6 +20,7 @@ import {
   topOf,
   wordNodes,
 } from '../src/bookPages'
+import { clearBookPreload, preloadBook } from '../src/bookPreload'
 import '../src/index.css'
 import { deferred } from './support/async'
 import { typeInto } from './support/input'
@@ -155,6 +156,7 @@ function served(
   sent: object,
   answer: (body: object) => Promise<Response> = async (body) =>
     Response.json(body),
+  end?: { kind: 'epub'; revision: string } | 'empty' | 'error',
 ) {
   return vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/works/w/book') return answer(sent)
@@ -172,8 +174,14 @@ function served(
           : { work: 'w', notes: notesServed }
       return Response.json(doc, { headers: { etag: '"n"' } })
     }
+    if (url === '/api/library/works/w') return Response.json({ series: null })
     if (init?.method === 'PUT') return new Response(null, { status: 204 })
-    return Response.json({ positions: [{ edition, slot, updated: 'now' }] })
+    if (end === 'empty' || end === 'error') {
+      return new Response(null, { status: end === 'empty' ? 204 : 503 })
+    }
+    return Response.json({
+      positions: [{ edition, slot, end, updated: 'now' }],
+    })
   })
 }
 
@@ -185,6 +193,7 @@ async function opened(
   layout: object,
   typeset: object,
   sent: object = book,
+  end?: Parameters<typeof served>[4],
 ): Promise<HTMLElement> {
   await page.viewport(view.width, view.height)
   // Heard before the reader mounts: a test of a resize as the book opens sets
@@ -192,7 +201,7 @@ async function opened(
   await settled()
   localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(layout))
   localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
-  vi.stubGlobal('fetch', served(edition, slot, sent))
+  vi.stubGlobal('fetch', served(edition, slot, sent, undefined, end))
   const host = mount(
     <div style={{ position: 'fixed', inset: 0 }}>
       <BookReader work="w" onLeave={() => {}} />
@@ -2375,9 +2384,7 @@ describe('the saved place, as the book opens', () => {
         'block 12 begins on the screen',
       ).toBe(true)
       if (!layout.paged) expect(topOf(text).block).toBe(12)
-      const saved = await savedSlots(fetched)
-      expect(saved.length, 'the reader saved its place').toBeGreaterThan(0)
-      expect(saved).not.toContain(0)
+      expect(await savedSlots(fetched), 'the opening is read-only').toEqual([])
     })
   }
 })
@@ -3060,16 +3067,16 @@ describe('reopening a paged book returns to the page it was left on', () => {
         1, 2, 3,
       ])
       const held = shownPlace(text)
-      let slot = await leftAt(3)
-      expect(slot, 'the first block to open on the page').toBe(1)
+      await leftAt(3)
+      expect(progressSent()).toEqual([])
       for (let time = 2; time <= OPENS; time++) {
-        const again = textOf(await open(slot))
+        const again = textOf(await open(3))
         expect(shownPlace(again), `reopened ${time} times`).toEqual(held)
         expect(pageShown(again), 'block 3’s first words are on it').toBe(
           pageOfRange(again, openingOf(again, 3)),
         )
-        slot = await leftAt(slot)
-        expect(slot, `saved after ${time} opens`).toBe(1)
+        await leftAt(3)
+        expect(progressSent(), `writes after ${time} opens`).toEqual([])
       }
     })
 
@@ -3452,7 +3459,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
     expect(progressSent().length).toBe(sent)
   })
 
-  it('saves the block of a match gone to at the book’s end, scrolled, where the placing cannot scroll', async () => {
+  it('saves the visible resume block for a clamped search placement', async () => {
     const scrolled = { mode: 'scroll', paged: false }
     const text = textOf(await opened(PHONE, 'en', 38, scrolled, {}, varied))
     await act(async () => text.scrollTo({ top: text.scrollHeight }))
@@ -3462,7 +3469,8 @@ describe('reopening a paged book returns to the page it was left on', () => {
     expect(topOf(text).block, 'the top block is an earlier one').toBeLessThan(
       39,
     )
-    expect(await leftAt(38)).toBe(39)
+    const block = resumeBlock(text)
+    expect(await leftAt(38)).toBe(block)
   })
 
   for (const [name, layout] of [
@@ -3478,6 +3486,501 @@ describe('reopening a paged book returns to the page it was left on', () => {
       }
     })
   }
+
+  describe('a book left at its end', () => {
+    const end = { kind: 'epub', revision: 'end-revision' } as const
+    const LAST = 9
+    /** Links joining the first `count` blocks of two editions one to one. */
+    const oneToOne = (count: number) =>
+      Array.from({ length: count }, (_, i) => [i, i + 1, i, i + 1])
+    /** A block of `text` alone, one sentence. */
+    const said = (text: string) => ({
+      text,
+      heading: false,
+      sentences: [[0, text.length]],
+    })
+    /**
+     * Two editions of `count` blocks, aligned block by block, all but the last
+     * two `long` sentences long.
+     */
+    const endingOf = (count: number, long: number) => {
+      const links = oneToOne(count)
+      return {
+        title: 'Ending',
+        hub: 'en',
+        editions: Object.fromEntries(
+          (
+            [
+              ['en', WORDS],
+              ['ja', SAID],
+            ] as const
+          ).map(([key, words]) => [
+            key,
+            {
+              label: key,
+              language: key,
+              blocks: Array.from({ length: count }, (_, i) => {
+                const text = `Block ${i}. ${words.repeat(i < count - 2 ? long : 1)}`
+                return { text, heading: false, sentences: [[0, text.length]] }
+              }),
+              figures: [],
+            },
+          ]),
+        ),
+        alignments: [{ to: 'ja', links, sentences: links, pins: [] }],
+      }
+    }
+    const ending = endingOf(LAST + 1, 12)
+    /**
+     * `ending` read in en, the hub ja two blocks longer, the first pages
+     * long: compared, its last row holds only those two, named past en's end,
+     * and runs on pages past en's last block.
+     */
+    const runsOnPast = {
+      ...ending,
+      hub: 'ja',
+      editions: {
+        en: { ...ending.editions.en, progress_revision: end.revision },
+        ja: {
+          ...ending.editions.ja,
+          blocks: [
+            ...ending.editions.ja.blocks,
+            said(`Block ${LAST + 1}. ${SAID.repeat(30)}`),
+            said(`Block ${LAST + 2}.`),
+          ],
+        },
+      },
+      alignments: [
+        {
+          to: 'en',
+          links: [
+            ...oneToOne(LAST + 1),
+            [LAST + 1, LAST + 3, LAST + 1, LAST + 1],
+          ],
+          sentences: oneToOne(LAST + 1),
+          pins: [],
+        },
+      ],
+    }
+    const LONG_LAST = 5
+    /** One edition whose last block is pages long, paged, and screens long scrolled. */
+    const longLast = {
+      title: 'Long last',
+      hub: 'en',
+      editions: {
+        en: {
+          label: 'en',
+          language: 'en',
+          progress_revision: end.revision,
+          blocks: Array.from({ length: LONG_LAST + 1 }, (_, i) =>
+            said(`Block ${i}. ${WORDS.repeat(i < LONG_LAST ? 6 : 100)}`),
+          ),
+          figures: [],
+        },
+      },
+      alignments: [],
+    }
+    const oneBlock = (repetitions: number) => ({
+      ...longLast,
+      editions: {
+        en: {
+          ...longLast.editions.en,
+          blocks: [said(`One block. ${WORDS.repeat(repetitions)} END`)],
+        },
+      },
+    })
+
+    const sentBody = () => JSON.parse(String(progressSent().at(-1)?.[1]?.body))
+    const waitForSave = () =>
+      act(() => new Promise((done) => setTimeout(done, 1150)))
+    const endInView = (text: HTMLElement) => {
+      const words = [...text.querySelectorAll('[data-text]')].at(-1) as Element
+      const last = wordNodes(words).at(-1) as Text
+      const range = document.createRange()
+      range.setStart(last, last.length - 1)
+      range.setEnd(last, last.length)
+      const glyph = range.getBoundingClientRect()
+      const port = text.getBoundingClientRect()
+      return (
+        glyph.width > 0 &&
+        glyph.bottom <= port.top + text.clientHeight + 1 &&
+        glyph.top >= port.top &&
+        glyph.right <= port.left + text.clientWidth + 1 &&
+        glyph.left >= port.left
+      )
+    }
+
+    it.each([304, 200])(
+      'restores from the authorized preload revision only (%i), without a progress write',
+      async (status) => {
+        const story = oneBlock(100)
+        const en = story.editions.en
+        const preloaded = {
+          ...story,
+          editions: {
+            en: {
+              ...en,
+              blocks: [said('Before the saved block.'), ...en.blocks],
+            },
+          },
+        }
+        const replacement = {
+          ...story,
+          editions: {
+            en: {
+              ...en,
+              progress_revision: 'replacement-revision',
+              blocks: [
+                said('Before the saved block.'),
+                said(`Replacement opening. ${en.blocks[0].text}`),
+              ],
+            },
+          },
+        }
+        const bookUrl = '/api/works/w/book'
+        const tag = '"preloaded-book"'
+        const authorized = deferred<Response>()
+        const ordinary = served('en', 1, preloaded, undefined, end)
+        const fetched = vi.fn(async (url: string, init?: RequestInit) => {
+          if (url !== bookUrl) return ordinary(url, init)
+          if (new Headers(init?.headers).has('if-none-match'))
+            return authorized.promise
+          return Response.json(preloaded, { headers: { etag: tag } })
+        })
+
+        await page.viewport(PHONE.width, PHONE.height)
+        await settled()
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify(SCROLLED),
+        )
+        localStorage.setItem('taiyaku.prefs.book-text', '{}')
+        onTestFinished(() => clearBookPreload())
+        vi.stubGlobal('fetch', fetched)
+        preloadBook('w')
+        const host = mount(
+          <StrictMode>
+            <div style={{ position: 'fixed', inset: 0 }}>
+              <BookReader work="w" onLeave={() => {}} />
+            </div>
+          </StrictMode>,
+        )
+        await vi.waitFor(() => {
+          expect(
+            fetched.mock.calls.some(
+              ([url, init]) =>
+                url === '/api/works/w/progress' && init?.method !== 'PUT',
+            ),
+          ).toBe(true)
+        })
+        expect(host.querySelector('.book-text')).toBeNull()
+        await act(async () => {
+          authorized.resolve(
+            status === 304
+              ? new Response(null, { status, headers: { etag: tag } })
+              : Response.json(replacement, {
+                  headers: { etag: '"replacement-book"' },
+                }),
+          )
+        })
+        await vi.waitFor(() =>
+          expect(host.querySelector('.book-text')).not.toBeNull(),
+        )
+        await settled()
+        const text = textOf(host)
+        expect(endInView(text)).toBe(status === 304)
+        if (status === 200) {
+          expect(text.textContent).toContain('Replacement opening.')
+          expect(topOf(text).block).toBe(1)
+          expect(matchShows(text, { block: 1, start: 0 })).toBe(true)
+        }
+        await waitForSave()
+        await leftAt(1)
+        expect(progressSent()).toEqual([])
+        expect(fetched.mock.calls.filter(([url]) => url === bookUrl)).toEqual([
+          [bookUrl, { priority: 'low', signal: expect.any(AbortSignal) }],
+          [
+            bookUrl,
+            {
+              cache: 'no-store',
+              headers: { 'If-None-Match': tag },
+              signal: expect.any(AbortSignal),
+            },
+          ],
+        ])
+      },
+    )
+
+    for (const paged of [false, true]) {
+      const layout = { mode: 'scroll', paged }
+      it(`writes and clears end evidence inside one long block, paged=${paged}`, async () => {
+        const text = textOf(
+          await opened(PHONE, 'en', 0, layout, {}, oneBlock(100)),
+        )
+        await pressed('PageDown')
+        expect(endInView(text)).toBe(false)
+        await waitForSave()
+        expect(sentBody()).toEqual({ edition: 'en', slot: 0 })
+        await turnedUntil(text, endInView)
+        expect(endInView(text)).toBe(true)
+        await waitForSave()
+        expect(sentBody()).toEqual({ edition: 'en', slot: 0, end })
+        await pressed('PageUp')
+        expect(endInView(text)).toBe(false)
+        await leftAt(0)
+        expect(sentBody()).toEqual({ edition: 'en', slot: 0 })
+      })
+
+      it(`reopens a valid ending read-only through reflow, paged=${paged}`, async () => {
+        const text = textOf(
+          await opened(PHONE, 'en', 0, layout, {}, oneBlock(100), end),
+        )
+        expect(endInView(text)).toBe(true)
+        await shorterTo(580).make(PHONE)
+        await pressed('=')
+        expect(endInView(text)).toBe(true)
+        await leftAt(0)
+        expect(progressSent()).toEqual([])
+      })
+    }
+
+    it('measures repeated no-motion search inside a long final block', async () => {
+      const text = textOf(await opened(PHONE, 'en', 0, SCROLLED, {}, longLast))
+      const input = await searched(`Block ${LONG_LAST}.`)
+      await entered(input)
+      const top = text.scrollTop
+      await waitForSave()
+      expect(sentBody()).toEqual({ edition: 'en', slot: LONG_LAST })
+      await entered(input)
+      expect(text.scrollTop).toBe(top)
+      await leftAt(0)
+      expect(sentBody()).toEqual({ edition: 'en', slot: LONG_LAST })
+      expect(progressSent()).toHaveLength(2)
+    })
+
+    it('retries a covered ending when the bars are hidden, without another turn', async () => {
+      const host = await opened(PHONE, 'en', 0, SCROLLED, {}, oneBlock(100))
+      const text = textOf(host)
+      await pressed('Tab')
+      const bar = host.querySelector('.reader-bottom-bar') as HTMLElement
+      expect(bar).not.toBeNull()
+      bar.style.paddingTop = '64px'
+      await vi.waitFor(() => expect(getComputedStyle(bar).opacity).toBe('1'))
+      await act(async () => text.scrollTo({ top: text.scrollHeight }))
+      await settled()
+      expect(endInView(text)).toBe(true)
+      const glyph = charBox(text, {
+        block: 0,
+        at: oneBlock(100).editions.en.blocks[0].text.length - 1,
+      })
+      expect(
+        document
+          .elementFromPoint(glyph.x + 1, glyph.y + 1)
+          ?.closest('.reader-bottom-bar'),
+      ).toBe(bar)
+      await waitForSave()
+      expect(sentBody()).toEqual({ edition: 'en', slot: 0 })
+      const top = text.scrollTop
+      await pressed('Escape')
+      expect(text.scrollTop).toBe(top)
+      await leftAt(0)
+      expect(sentBody()).toEqual({ edition: 'en', slot: 0, end })
+    })
+
+    it('does not restore stale evidence but proves a clamped turn on a short legacy position', async () => {
+      const stale = { ...end, revision: 'older-edition' }
+      const text = textOf(
+        await opened(PHONE, 'en', 0, PAGED, {}, oneBlock(100), stale),
+      )
+      expect(endInView(text)).toBe(false)
+      await leftAt(0)
+      expect(progressSent()).toEqual([])
+      const short = textOf(await opened(PHONE, 'en', 0, PAGED, {}, oneBlock(1)))
+      expect(endInView(short)).toBe(true)
+      await pressed('PageDown')
+      expect(short.scrollLeft).toBe(0)
+      await leftAt(0)
+      expect(sentBody()).toEqual({ edition: 'en', slot: 0, end })
+    })
+
+    it('does not clear an observed active ending while paging forward into companion-only text', async () => {
+      const text = textOf(
+        await opened(
+          PHONE,
+          'en',
+          LAST - 1,
+          COMPARED.layout,
+          {},
+          runsOnPast,
+          end,
+        ),
+      )
+      const before = text.scrollLeft
+      await turnedUntil(text, (shown) => topOf(shown).block > LAST)
+      expect(text.scrollLeft).toBeGreaterThan(before)
+      expect(topOf(text).block).toBeGreaterThan(LAST)
+      await leftAt(LAST - 1)
+      expect(progressSent()).toEqual([])
+    })
+
+    it.each(['empty', 'error', undefined] as const)(
+      'only proves a short first view after a confirmed empty GET (%s)',
+      async (result) => {
+        const text = textOf(
+          await opened(PHONE, 'en', 0, SCROLLED, {}, oneBlock(1), result),
+        )
+        expect(endInView(text)).toBe(true)
+        await leftAt(0)
+        expect(
+          progressSent().map(([, init]) => JSON.parse(String(init?.body))),
+        ).toEqual(result === 'empty' ? [{ edition: 'en', slot: 0, end }] : [])
+      },
+    )
+    // Paged, the last two blocks start a page, so both open on the last.
+    const apart = document.createElement('style')
+    apart.textContent = `.book-text[data-paged] > [data-block="${LAST - 1}"] { break-before: column }`
+    beforeAll(() => {
+      document.head.append(apart)
+    })
+    afterAll(() => {
+      apart.remove()
+    })
+
+    for (const view of views) {
+      for (const { name, edition, layout, typeset } of modes) {
+        const open = (slot: number) =>
+          opened(view, edition, slot, layout, typeset, ending)
+
+        it(`resumes at the first opening where two blocks open on the last page, ${name}, ${view.name}`, async () => {
+          const text = textOf(await open(0))
+          await turnedUntil(text, (shown) => openingHere(shown).includes(LAST))
+          expect(openingHere(text), 'the last two blocks open here').toEqual([
+            LAST - 1,
+            LAST,
+          ])
+          const page = pageAlong(text)
+          let slot = await leftAt(0)
+          expect(slot, 'the block saved').toBe(LAST - 1)
+          for (let time = 1; time <= OPENS; time++) {
+            const again = textOf(await open(slot))
+            expect(pageAlong(again), `reopened ${time} times`).toBe(page)
+            slot = await leftAt(slot)
+            expect(slot, `saved after ${time} opens`).toBe(LAST - 1)
+          }
+        })
+      }
+
+      it(`saves the ordinary opening block for a match on the last page, ${view.name}`, async () => {
+        const single = { mode: 'scroll', paged: true }
+        const text = textOf(await opened(view, 'en', 0, single, {}, ending))
+        await turnedUntil(text, (shown) => openingHere(shown).includes(LAST))
+        const page = pageAlong(text)
+        await entered(await searched(`Block ${LAST - 1}.`))
+        await pressed('Escape')
+        expect(pageAlong(text), 'no page turned').toBe(page)
+        expect(await leftAt(0), 'the block saved').toBe(LAST - 1)
+      })
+
+      it(`does not save as a size step lays out again a book all on one page, ${view.name}`, async () => {
+        const single = { mode: 'scroll', paged: true }
+        const text = textOf(
+          await opened(view, 'en', 0, single, {}, endingOf(3, 1)),
+        )
+        expect(openingHere(text), 'every block opens on the page').toEqual([
+          0, 1, 2,
+        ])
+        await pressed('=')
+        expect(pageAlong(text), 'the scroll where it was').toBe(0)
+        await leftAt(0)
+        expect(progressSent()).toEqual([])
+      })
+
+      it(`saves the active column’s opening block where the other column continues, ${view.name}`, async () => {
+        const compared = { mode: 'compare', paged: true }
+        const text = textOf(
+          await opened(view, 'en', 0, compared, {}, runsOnPast),
+        )
+        await turnedUntil(text, (shown) => openingHere(shown).includes(LAST))
+        expect(
+          text.querySelector(`.book-row[data-block="${LAST + 1}"]`),
+          'a last row of the other column alone',
+        ).not.toBeNull()
+        const otherLast = text.querySelector(
+          `[data-pick="right:${LAST + 2}"]`,
+        ) as HTMLElement
+        expect(
+          pageStarting(text, otherLast.getClientRects()[0]),
+          'the other column’s last block on a later page',
+        ).toBeGreaterThan(pageAlong(text))
+        const block = resumeBlock(text)
+        expect(await leftAt(0), 'the block saved').toBe(block)
+      })
+
+      it(`saves the carried last block on its interior and final pages, ${view.name}`, async () => {
+        const single = { mode: 'scroll', paged: true }
+        const open = () => opened(view, 'en', 0, single, {}, longLast)
+        const text = textOf(await open())
+        await turnedUntil(
+          text,
+          (shown) =>
+            firstShown(shown).block === LONG_LAST &&
+            openingHere(shown).length === 0,
+        )
+        expect(
+          text.scrollLeft + text.clientWidth,
+          'a page after this one',
+        ).toBeLessThan(text.scrollWidth - 1)
+        expect(await leftAt(0), 'a page inside the last block').toBe(LONG_LAST)
+        const again = textOf(await open())
+        await turnedUntil(
+          again,
+          (shown) =>
+            shown.scrollLeft + shown.clientWidth >= shown.scrollWidth - 1,
+        )
+        expect(firstShown(again).block, 'the last page').toBe(LONG_LAST)
+        expect(await leftAt(0), 'its last page').toBe(LONG_LAST)
+      })
+
+      it(`saves the last block scrolled inside it and at its end, ${view.name}`, async () => {
+        const scrolled = { mode: 'scroll', paged: false }
+        const open = () => opened(view, 'en', 0, scrolled, {}, longLast)
+        const text = textOf(await open())
+        const block = text.querySelector(
+          `[data-block="${LONG_LAST}"]`,
+        ) as HTMLElement
+        const into =
+          block.getBoundingClientRect().top -
+          text.getBoundingClientRect().top +
+          text.scrollTop
+        await act(async () => text.scrollTo({ top: into + 50 }))
+        await settled()
+        expect(topOf(text).block, 'the last block at the top').toBe(LONG_LAST)
+        expect(
+          text.scrollTop + 2 * text.clientHeight,
+          'more than a screen to its end',
+        ).toBeLessThan(text.scrollHeight)
+        expect(await leftAt(0), 'inside the last block').toBe(LONG_LAST)
+        const again = textOf(await open())
+        await act(async () => again.scrollTo({ top: again.scrollHeight }))
+        await settled()
+        expect(await leftAt(0), 'scrolled to the end').toBe(LONG_LAST)
+      })
+
+      it(`saves the ordinary top block even when scrolled to the end, ${view.name}`, async () => {
+        const scrolled = { mode: 'scroll', paged: false }
+        const open = (slot: number) =>
+          opened(view, 'en', slot, scrolled, {}, ending)
+        const text = textOf(await open(0))
+        await act(async () => text.scrollTo({ top: text.scrollHeight }))
+        await settled()
+        expect(topOf(text).block, 'the top block an earlier one').toBeLessThan(
+          LAST - 1,
+        )
+        const block = topOf(text).block
+        expect(await leftAt(0), 'the block saved').toBe(block)
+      })
+    }
+  })
 })
 
 /** `marked` with a match opening each of its first forty blocks, so a screen holds several. */

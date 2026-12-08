@@ -21,10 +21,12 @@ mod pages;
 mod rar;
 
 pub use book::{
-    Block, BlockId, BlockKind, Book, Figure, ImageLink, LinkTarget, Mark, MarkKind, read_book,
+    Block, BlockId, BlockKind, Book, BookImages, Figure, ImageLink, LinkTarget, Mark, MarkKind,
+    book_with_images, open_book_with_images, read_book,
 };
 pub use chapter_name::{ChapterName, read_chapter_name, same_chapter_number};
 pub use format::{Format, sniff};
+pub use index_cache::FileStamp;
 pub use naming::{
     chapter_number, natural_cmp, part_number, volume_number, volume_number_marked,
     volume_range_marked,
@@ -32,10 +34,10 @@ pub use naming::{
 pub use orientation::{exif_orientation, header_exif_segments, unambiguous_exif_orientation};
 pub use page_height::median_page_height;
 pub use pages::{
-    Page, PageEntry, PageGuard, archive_page, archive_page_bounded, for_each_member_page,
-    is_page_name, member_digest, member_digest_guarded, member_entry, member_page,
-    member_page_entries, member_page_names, member_page_sizes, member_pages, member_unread_entries,
-    read_edition, read_members_in_order, reader_signature,
+    Page, PageEntry, PageGuard, archive_page, archive_page_at, archive_page_bounded,
+    for_each_member_page, is_page_name, member_digest, member_digest_guarded, member_entry,
+    member_page, member_page_entries, member_page_names, member_page_sizes, member_pages,
+    member_unread_entries, read_edition, read_members_in_order, reader_signature,
 };
 
 /// How much a single image decode may allocate.

@@ -6854,7 +6854,7 @@ async fn a_position_on_an_edition_outside_the_grant_is_refused_as_one_the_work_d
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     let found = state.find_blocking(&slug).expect("the work");
-    let held = crate::progress::load(&state.library, &found, 1, &found.sidecar())
+    let held = crate::progress::load(&state.library, &found, 1, &found.sidecar(), None)
         .expect("reads the positions");
     let editions: Vec<&str> = held.iter().map(|p| p.edition.as_str()).collect();
     assert_eq!(editions, ["en"], "the positions the store holds");
@@ -6884,6 +6884,7 @@ async fn a_position_read_leaves_out_an_edition_outside_the_grant() {
             &found.sidecar(),
             taiyaku_library::state::Arrival::next(),
             crate::works::Mint::Bridge,
+            None,
         )
         .expect("stores a position");
     };
@@ -7657,6 +7658,7 @@ async fn a_position_on_an_edition_the_work_no_longer_has_is_sent_only_to_an_acco
             &found.sidecar(),
             taiyaku_library::state::Arrival::next(),
             crate::works::Mint::Bridge,
+            None,
         )
         .expect("stores a position");
     }
@@ -9709,6 +9711,7 @@ mod narrowing {
             &the_sidecar(merged),
             taiyaku_library::state::Arrival::next(),
             crate::works::Mint::Bridge,
+            None,
         )
         .expect("stores a position");
     }
@@ -9797,6 +9800,7 @@ mod narrowing {
             &the_work(&merged),
             merged.user_id(Reader::MangaOnly),
             &the_sidecar(&merged),
+            None,
         )
         .expect("reads the positions");
         let held: Vec<(&str, u32)> = held.iter().map(|p| (p.edition.as_str(), p.slot)).collect();

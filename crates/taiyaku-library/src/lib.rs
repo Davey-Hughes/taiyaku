@@ -19,8 +19,10 @@ pub mod copies;
 pub mod credential;
 pub mod derive;
 pub mod dictionary;
+mod end_observation;
 pub mod export;
 pub mod fingerprints;
+pub mod finished;
 // **Private, and that is the point.** `fold::absorb` deletes a `work` row, and
 // `derive` is the only thing that has any business calling it —
 // `derive::superseded` is what decides the pair. Narrowing the door is a
@@ -35,6 +37,7 @@ pub mod libraries;
 pub mod librarydoc;
 pub mod matches;
 pub mod migrate;
+mod next_volume;
 /// What a proposed rule list would do to the whole library, without doing it.
 /// See `docs/superpowers/specs/2026-09-02-library-configuration-build-design.md`,
 /// §2.
@@ -62,6 +65,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+
+pub use end_observation::EndObservation;
 
 /// Why a library or an account is not given a name [`has_no_address`] answers
 /// true for, in the words the Configuration pages draw.
@@ -138,6 +143,9 @@ pub struct Position {
     /// the slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<taiyaku_core::MemberPage>,
+    /// The original observation, subject to validation against the current reader view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<EndObservation>,
 }
 
 /// A rectangle on one slot, in fractions of that slot's own width and height.

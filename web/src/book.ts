@@ -119,6 +119,8 @@ export interface Edition {
    * revalidated and sends a new one when the file or its numbering changes.
    */
   image_version?: string
+  /** The opaque end-observation revision of this served edition, when verified. */
+  progress_revision?: string
 }
 
 export interface Book {

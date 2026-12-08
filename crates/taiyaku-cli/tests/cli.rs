@@ -1473,6 +1473,102 @@ fn export_reports_wrote_removed_kept_and_the_summary_line_on_real_stdout() {
     );
 }
 
+#[test]
+fn progress_export_and_import_round_trip_an_observed_end() {
+    let dir = TempDir::new("cli-progress-evidence");
+    let sidecar = dir.join("taiyaku.json");
+    let sibling = dir.join("taiyaku.progress.json");
+    std::fs::write(
+        &sidecar,
+        r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
+            "editions":{"raw":{"label":"R","members":[
+              {"path":"raw.cbz","sha256":"ee93","pages":10}]}},
+            "hub":"raw","alignments":[]}"#,
+    )
+    .unwrap();
+    let sidecar = sidecar.to_str().unwrap();
+    let source = TempDir::new("cli-progress-evidence-source");
+    let db = db_path(&source);
+    std::fs::write(
+        &sibling,
+        r#"{"taiyaku_progress":1,"positions":[
+            {"edition":"raw","slot":9,"updated":"2026-08-27 09:00:00"}]}"#,
+    )
+    .unwrap();
+    let imported = taiyaku_output(&["library", "import", sidecar, "--db", &db]);
+    assert!(imported.contains("progress=migrated"), "{imported}");
+    taiyaku_output(&["library", "export", "t", "--in-place", "--db", &db]);
+    let ordinary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sibling).unwrap()).unwrap();
+    assert_eq!(ordinary["taiyaku_progress"], 1);
+    assert!(ordinary["positions"][0].get("end").is_none());
+
+    let observation = r#"{"kind":"comic","at":{"sha256":"ee93","nth":0,"page":9}}"#;
+    {
+        let library = taiyaku_library::Library::open(std::path::Path::new(&db)).unwrap();
+        let conn = library.conn();
+        assert_eq!(
+            conn.execute("UPDATE progress SET end_observation = ?1", [observation])
+                .unwrap(),
+            1
+        );
+    }
+    taiyaku_output(&["library", "export", "t", "--in-place", "--db", &db]);
+    let exported = std::fs::read_to_string(&sibling).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(json["taiyaku_progress"], 2);
+    assert_eq!(
+        json["positions"][0]["end"],
+        serde_json::from_str::<serde_json::Value>(observation).unwrap()
+    );
+
+    let fresh = TempDir::new("cli-progress-evidence-reimport");
+    let fresh_db = db_path(&fresh);
+    let imported = taiyaku_output(&["library", "import", sidecar, "--db", &fresh_db]);
+    assert!(imported.contains("progress=migrated"), "{imported}");
+    {
+        let library = taiyaku_library::Library::open(std::path::Path::new(&fresh_db)).unwrap();
+        let conn = library.conn();
+        let (work_id, user_id, slot, timestamp, end): (i64, i64, u32, String, String) = conn
+            .query_row(
+                "SELECT work_id, user_id, slot, updated, end_observation FROM progress",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (slot, timestamp.as_str(), end.as_str()),
+            (9, "2026-08-27 09:00:00", observation)
+        );
+        taiyaku_library::state::put_progress(
+            &conn,
+            work_id,
+            user_id,
+            &taiyaku_library::Progress {
+                edition: "raw".into(),
+                slot: 3,
+            },
+        )
+        .unwrap();
+    }
+    // This build knows v2, so an ordinary save can replace the absorbed v2 file.
+    taiyaku_output(&["library", "export", "t", "--in-place", "--db", &fresh_db]);
+    let ordinary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sibling).unwrap()).unwrap();
+    assert_eq!(ordinary["taiyaku_progress"], 1);
+    assert_eq!(ordinary["positions"][0]["slot"], 3);
+    assert!(ordinary["positions"][0].get("end").is_none());
+
+    let future = r#"{"taiyaku_progress":3,"positions":[],"extra":"from a newer taiyaku"}"#;
+    std::fs::write(&sibling, future).unwrap();
+    let exported = taiyaku_output(&["library", "export", "t", "--in-place", "--db", &db]);
+    assert!(
+        exported.contains("kept") && exported.contains("taiyaku.progress.json"),
+        "{exported}"
+    );
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), future);
+}
+
 /// **O268: an in-place export keeps a notes and a progress file that this
 /// library absorbed but only another reader now holds state for.** The export
 /// uses the lowest account id (`--in-place --user` is refused), which

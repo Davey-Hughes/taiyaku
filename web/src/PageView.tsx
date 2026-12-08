@@ -59,6 +59,7 @@ const newImage: ImageFactory = () => {
 export interface PageViewProps {
   src: string
   alt: string
+  endCell?: boolean
   /**
    * Whether an incoming `src` decodes off-screen and is swapped into view
    * only once ready, or is shown the plain way — set straight onto the one
@@ -147,6 +148,7 @@ export interface PageViewProps {
 export function PageView({
   src,
   alt,
+  endCell,
   buffered,
   decodeQueue,
   makeImage,
@@ -265,6 +267,7 @@ export function PageView({
       <img
         src={displayed}
         alt={alt}
+        data-comic-end-cell={endCell || undefined}
         loading={buffered ? undefined : 'lazy'}
         fetchPriority={buffered ? 'high' : undefined}
         style={style}

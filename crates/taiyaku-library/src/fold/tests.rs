@@ -344,6 +344,145 @@ fn where_both_works_hold_the_same_edition_the_newer_position_wins() {
     );
 }
 
+#[test]
+fn end_evidence_follows_the_winning_position_in_a_fold() {
+    for (from_time, into_time) in [
+        ("2026-01-02", "2026-01-01"),
+        ("2026-01-01", "2026-01-02"),
+        ("2026-01-01", "2026-01-01"),
+    ] {
+        for observed_on_source in [true, false] {
+            let (conn, from, into) = folded_pair();
+            let evidence = r#"{"kind":"epub","revision":"epub-v1:bbb:1"}"#;
+            for (work, key, time, slot, end) in [
+                (from, "raw", from_time, 1, observed_on_source),
+                (into, "full-color", into_time, 0, !observed_on_source),
+            ] {
+                conn.execute(
+                    "INSERT INTO progress (user_id, work_id, edition, slot, updated, end_observation)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                    params![work, key, slot, time, end.then_some(evidence)],
+                )
+                .expect("seeding a position");
+            }
+
+            folded(&conn, from, into);
+
+            let (slot, updated, end): (u32, String, Option<String>) = conn
+                .query_row(
+                    "SELECT slot, updated, end_observation FROM progress",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("the winning position");
+            let source_wins = from_time > into_time;
+            assert_eq!(slot, u32::from(source_wins));
+            assert_eq!(updated, from_time.max(into_time));
+            assert_eq!(
+                end.as_deref(),
+                (observed_on_source == source_wins).then_some(evidence)
+            );
+        }
+    }
+}
+
+#[test]
+fn end_evidence_survives_a_fold_resequence_only_on_the_same_page_and_half() {
+    for (source_spreads, target_spreads, keeps_end) in
+        [(&[][..], &[2][..], true), (&[7][..], &[2, 7][..], false)]
+    {
+        let conn = open();
+        seed_paged_work(
+            &conn,
+            1,
+            "target",
+            "rtl",
+            &[("raw", "bbb", 8, target_spreads)],
+        );
+        seed_paged_work(
+            &conn,
+            2,
+            "source",
+            "rtl",
+            &[("raw", "bbb", 8, source_spreads)],
+        );
+        place(&conn, 2, 1, "raw", 7);
+        let evidence = r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":7}}"#;
+        conn.execute(
+            "UPDATE progress SET end_observation = ?1, at_half = NULL",
+            [evidence],
+        )
+        .expect("marking the source's whole last page");
+
+        folded(&conn, 2, 1);
+
+        assert_eq!(position_slot(&conn, 1, 1, "raw"), 8);
+        let end: Option<String> = conn
+            .query_row("SELECT end_observation FROM progress", [], |row| row.get(0))
+            .expect("reading the moved observation");
+        assert_eq!(end.as_deref(), keeps_end.then_some(evidence));
+    }
+}
+
+#[test]
+fn equal_slot_sequences_can_hide_a_fold_that_loses_the_observed_member_page() {
+    let conn = open();
+    for (work, name, larger_member) in [(1, "target", "aaa"), (2, "source", "bbb")] {
+        seed_work(&conn, work, name, &[("raw", &["aaa", "bbb"])]);
+        conn.execute(
+            "UPDATE member SET pages = 2
+              WHERE sha256 = ?1 AND edition_id = (SELECT id FROM edition WHERE work_id = ?2)",
+            params![larger_member, work],
+        )
+        .expect("adjusting the member boundary");
+    }
+    place(&conn, 2, 1, "raw", 2);
+    assert_eq!(
+        conn.execute(
+            "UPDATE progress SET end_observation = ?1
+              WHERE at_sha256 = 'bbb' AND at_nth = 0 AND at_page = 1 AND at_half IS NULL",
+            [r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":1}}"#],
+        ),
+        Ok(1)
+    );
+
+    folded(&conn, 2, 1);
+
+    let positions = crate::state::progress_anchored_in(&conn, 1, 1, crate::state::Numbering::Store)
+        .expect("reading the moved position");
+    let [position] = positions.as_slice() else {
+        panic!("expected one moved position: {positions:?}");
+    };
+    assert_eq!(position.slot, 2, "resume falls back to the same slot");
+    let anchor = position.at.as_ref().expect("the original anchor");
+    assert_eq!((anchor.sha256.as_str(), anchor.page), ("bbb", 1));
+    assert_eq!(position.end, None, "the observed page no longer exists");
+}
+
+#[test]
+fn end_evidence_does_not_move_to_a_substitute_copy() {
+    for evidence in [
+        r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":0}}"#,
+        r#"{"kind":"epub","revision":"epub-v1:bbb:1"}"#,
+    ] {
+        let conn = folded_onto_a_spare("name");
+        place(&conn, 2, 1, "raw", 0);
+        conn.execute("UPDATE progress SET end_observation = ?1", [evidence])
+            .expect("marking the source");
+
+        folded(&conn, 2, 1);
+
+        let held: (String, u32, Option<String>) = conn
+            .query_row(
+                "SELECT at_sha256, slot, end_observation FROM progress",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("reading the moved position");
+        assert_eq!(held, ("bbb".to_string(), 0, None));
+    }
+}
+
 /// The edition string is rewritten, and this is the test that proves it.
 ///
 /// Left as `raw`, a note about a colour page lands on the monochrome archive:

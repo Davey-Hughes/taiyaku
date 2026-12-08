@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { page, userEvent } from 'vitest/browser'
+import { cdp, page, userEvent } from 'vitest/browser'
 import { WorkMissing, WorkNotFound } from '../src/api'
 import type { AppProps } from '../src/App'
 import { GateContext, type Gated } from '../src/gate'
@@ -10,6 +10,7 @@ import '../src/index.css'
 import { paintedBox } from '../src/notes'
 import { PHONE_LAYOUT } from '../src/phoneLayout'
 import { deferred } from './support/async'
+import { serveComicArtwork } from './support/comicArtwork'
 import { focused } from './support/focused'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
@@ -257,6 +258,267 @@ async function readerWithChrome(width: number, height: number) {
 
 const box = (selector: string) =>
   (document.querySelector(selector) as HTMLElement).getBoundingClientRect()
+
+describe('comic progress follows the presented end', () => {
+  beforeEach(() => {
+    localStorage.setItem(
+      'taiyaku.prefs.prefetch',
+      JSON.stringify({ enabled: false }),
+    )
+  })
+
+  const image = (index: number) =>
+    document.querySelector<HTMLImageElement>(
+      `.page-area img[src*="/raw/pages/${index}?"]`,
+    )
+  const loaded = (index: number) => (image(index)?.naturalWidth ?? 0) > 0
+  const finalAt = { sha256: 'raw', nth: 0, page: 5 }
+  const finished = {
+    edition: 'raw',
+    slot: 5,
+    at: finalAt,
+    end: { kind: 'comic', at: finalAt },
+  }
+
+  it.each([200, 404])(
+    'does not flush a final pair while only one image has loaded (last response %i)',
+    async (status) => {
+      const last = deferred<number>()
+      await serveComicArtwork((i) => (i === 5 ? last.promise : 200))
+      localStorage.setItem(
+        'taiyaku.prefs.layout',
+        JSON.stringify({ mode: 'two' }),
+      )
+      // Different rungs keep these cases independent of the document's image cache.
+      await reader(status === 200 ? 1000 : 1440, status === 200 ? 700 : 1000)
+      await until(() => loaded(2) && loaded(3))
+      press('ArrowRight')
+      await until(() => loaded(4) && image(5) !== null)
+      expect(image(5)?.complete).toBe(false)
+      act(() => window.dispatchEvent(new Event('pagehide')))
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      last.resolve(status)
+      await until(() => image(5)?.complete === true)
+      if (status === 200) {
+        expect(loaded(5)).toBe(true)
+        await until(() => ports.putProgress.mock.calls.length === 1)
+        expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+      } else {
+        expect(image(5)?.naturalWidth).toBe(0)
+        act(() => window.dispatchEvent(new Event('pagehide')))
+        expect(ports.putProgress).not.toHaveBeenCalled()
+      }
+    },
+  )
+
+  async function wheel(deltaY: number) {
+    await cdp().send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: 420,
+      y: 300,
+      deltaX: 0,
+      deltaY,
+    })
+  }
+
+  it('observes deliberate hand scroll to the end and saves a partial position when scrolling away', async () => {
+    await serveComicArtwork()
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    await reader(800, 600)
+    await until(() => loaded(2))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    await wheel(9000)
+    await until(() => loaded(5))
+    await until(() => ports.putProgress.mock.calls.length === 1)
+    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, finished)
+    await wheel(-9000)
+    await until(() => ports.putProgress.mock.calls.length === 2)
+    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
+      edition: 'raw',
+      slot: 0,
+      at: { sha256: 'raw', nth: 0, page: 0 },
+    })
+    await wheel(900)
+    await until(() => document.querySelector('.page-area')!.scrollTop > 0)
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows a no-motion wheel at a read-only end restore to observe the end', async () => {
+    await serveComicArtwork()
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    await reader(800, 600)
+    const area = document.querySelector<HTMLElement>('.page-area')!
+    await until(() => loaded(5))
+    area.scrollTop = area.scrollHeight
+    const top = area.scrollTop
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    await wheel(250)
+    await until(() => ports.putProgress.mock.calls.length === 1)
+    expect(area.scrollTop).toBe(top)
+    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+  })
+
+  async function scrollReaderAtEnd() {
+    const area = document.querySelector<HTMLElement>('.page-area')!
+    for (const img of area.querySelectorAll('img')) img.loading = 'eager'
+    await until(() => [0, 1, 2, 3, 4, 5].every(loaded))
+    area.scrollTop = area.scrollHeight
+    await scrollFrame()
+    return area
+  }
+
+  const scrollFrame = () =>
+    new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    )
+
+  it('does not observe an end reached by repositioning during a wheel reflow', async () => {
+    await serveComicArtwork()
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    await reader(800, 600)
+    const area = await scrollReaderAtEnd()
+    area.scrollTop = 0
+    await scrollFrame()
+    expect(image(5)!.getBoundingClientRect().top).toBeGreaterThan(
+      area.clientHeight,
+    )
+    area.addEventListener(
+      'wheel',
+      () => {
+        area.style.flex = '0 0 500px'
+        area.scrollTop = area.scrollHeight
+      },
+      { once: true },
+    )
+    await wheel(1)
+    await until(() => area.clientHeight === 500)
+    await scrollFrame()
+    expect(image(5)!.getBoundingClientRect().top).toBeLessThan(
+      area.clientHeight,
+    )
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  it('preserves a saved finish when reflow repositions the reader shortly after a wheel move', async () => {
+    await serveComicArtwork()
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    ports.getProgress.mockResolvedValue(finished)
+    await reader(800, 600)
+    const area = await scrollReaderAtEnd()
+    const bottom = area.scrollTop
+    await wheel(-50)
+    await until(() => area.scrollTop < bottom)
+    expect(image(5)!.getBoundingClientRect().top).toBeLessThan(
+      area.clientHeight,
+    )
+    area.style.flex = '0 0 500px'
+    area.scrollTop = 0
+    await scrollFrame()
+    expect(image(5)!.getBoundingClientRect().top).toBeGreaterThan(
+      area.clientHeight,
+    )
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  async function pendingScrollEnd(width: number) {
+    const last = deferred<number>()
+    await serveComicArtwork((i) => (i === 5 ? last.promise : 200))
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    await reader(width, 600)
+    const area = document.querySelector<HTMLElement>('.page-area')!
+    for (const img of area.querySelectorAll('img')) img.loading = 'eager'
+    await until(() => [0, 1, 2, 3, 4].every(loaded))
+    const end = image(5)!
+    area.scrollTop = 0
+    await scrollFrame()
+    expect(end.complete).toBe(false)
+    return { area, end, last }
+  }
+
+  it('discards a pending end after a backward wheel and reflow, even if the viewport returns', async () => {
+    const { area, end, last } = await pendingScrollEnd(1200)
+    await wheel(20000)
+    await until(() => area.scrollTop + area.clientHeight === area.scrollHeight)
+    await scrollFrame()
+    expect(end.getBoundingClientRect().top).toBeLessThanOrEqual(
+      area.getBoundingClientRect().bottom + 1,
+    )
+    expect(end.naturalWidth).toBe(0)
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+
+    area.addEventListener(
+      'wheel',
+      () => {
+        area.style.flex = '0 0 500px'
+      },
+      { once: true },
+    )
+    await wheel(-20000)
+    await until(() => area.clientHeight === 500 && area.scrollTop === 0)
+    await scrollFrame()
+    expect(end.getBoundingClientRect().top).toBeGreaterThan(
+      area.getBoundingClientRect().bottom,
+    )
+    last.resolve(200)
+    await until(() => loaded(5))
+    expect(end.getBoundingClientRect().top).toBeGreaterThan(
+      area.getBoundingClientRect().bottom,
+    )
+
+    area.style.flex = ''
+    area.scrollTop = area.scrollHeight
+    await scrollFrame()
+    expect(end.getBoundingClientRect().top).toBeLessThan(
+      area.getBoundingClientRect().bottom,
+    )
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    await wheel(250)
+    await until(() => ports.putProgress.mock.calls.length === 1)
+    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+  })
+
+  it('keeps committed navigation eligible until the scroll target comes into view and loads', async () => {
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 4 })
+    const { area, end, last } = await pendingScrollEnd(1650)
+    end.style.minHeight = '350px'
+    expect(end.getBoundingClientRect().top).toBeGreaterThan(
+      area.getBoundingClientRect().bottom,
+    )
+    press('ArrowRight')
+    await until(
+      () =>
+        end.getBoundingClientRect().top < area.getBoundingClientRect().bottom,
+    )
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    last.resolve(200)
+    await until(() => loaded(5))
+    await until(() => ports.putProgress.mock.calls.length === 1)
+    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+  })
+})
 
 // 1440×900 is the browser pass's desktop; 768×1024 a portrait tablet's,
 // below the breakpoint; 390×844 a phone's.

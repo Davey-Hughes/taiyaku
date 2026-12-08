@@ -67,6 +67,28 @@ fn bounded_archive_reads_charge_packed_bytes_and_leave_other_codecs_to_ordinary_
     assert_eq!(page.bytes, b"x");
 }
 
+#[test]
+fn a_versioned_page_read_requires_the_matching_zip_stamp() {
+    let dir = TempDir::new("zip-stamp");
+    let original = crate::test_support::cbz_pages(&dir, "original.cbz", 1, 0);
+    let replacement = crate::test_support::cbz_pages(&dir, "replacement.cbz", 2, 5);
+    let expected = FileStamp::of_path(&original).unwrap();
+    assert_ne!(FileStamp::of_path(&replacement).unwrap(), expected);
+    assert_eq!(
+        archive_page_at(&original, "000.png", expected)
+            .unwrap()
+            .name,
+        "000.png"
+    );
+    let error = archive_page_at(&replacement, "000.png", expected)
+        .expect_err("the replacement is a different archive");
+    assert!(error.contains("archive changed while reading"), "{error}");
+    assert_eq!(
+        archive_page(&replacement, "000.png").unwrap().name,
+        "000.png"
+    );
+}
+
 /// A member that yields no pages is almost always a mistake, and saying
 /// nothing about it is the worst possible response. The error has to name
 /// what it found instead.

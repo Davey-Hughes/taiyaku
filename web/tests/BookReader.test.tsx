@@ -411,6 +411,13 @@ async function saved() {
   await land()
 }
 
+async function savedProgress() {
+  await act(() => new Promise((done) => requestAnimationFrame(done)))
+  await act(async () => vi.advanceTimersByTime(1000))
+  vi.useRealTimers()
+  await land()
+}
+
 /** The peek's text, and the language it is set in. */
 /** `en`'s second block is two sentences, each of which `ko` gives a block. */
 const sentenced = {
@@ -1080,11 +1087,8 @@ describe('BookReader', () => {
       '[aria-label="Contents"] [aria-current="true"]',
     )
     expect(current?.textContent).toBe('CHAPTER TWO · The End')
-    await act(async () => {
-      vi.advanceTimersByTime(1000)
-    })
-    vi.useRealTimers()
-    await land()
+    scrolledPast(3)
+    await savedProgress()
     expect(puts).toEqual([{ edition: 'en', slot: 3 }])
     press('t')
     expect(host.querySelector('[aria-label="Contents"]')).toBeNull()
@@ -1762,7 +1766,29 @@ describe('BookReader', () => {
       'taiyaku.prefs.book-layout',
       JSON.stringify({ mode: 'compare' }),
     )
-    const { host, puts } = await opened({ edition: 'ko', slot: 2 })
+    const [link] = book.alignments
+    const ending = [3, 6, 4, 5]
+    const longer = {
+      ...book,
+      editions: {
+        ...book.editions,
+        ko: {
+          ...book.editions.ko,
+          blocks: [
+            ...book.editions.ko.blocks,
+            { text: '끝.', heading: false, sentences: [[0, 2]] },
+          ],
+        },
+      },
+      alignments: [
+        {
+          ...link,
+          links: [...link.links.slice(0, 3), ending],
+          sentences: [...link.sentences.slice(0, 3), ending],
+        },
+      ],
+    }
+    const { host, puts } = await opened({ edition: 'ko', slot: 2 }, longer)
     expect(
       [...host.querySelectorAll<HTMLElement>('.book-row')].map(
         (row) => row.dataset.block,
@@ -1771,12 +1797,12 @@ describe('BookReader', () => {
     expect(scrolledTo().at(-1)).toBe('1')
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     scrolledPast(3)
-    await act(async () => {
-      host.querySelector('.book-text')?.dispatchEvent(new Event('scroll'))
-      vi.advanceTimersByTime(1000)
+    const text = host.querySelector<HTMLElement>('.book-text') as HTMLElement
+    act(() => {
+      text.scrollTop = 100
+      text.dispatchEvent(new Event('scroll'))
     })
-    vi.useRealTimers()
-    await land()
+    await savedProgress()
     expect(puts).toEqual([{ edition: 'ko', slot: 3 }])
   })
 
@@ -1849,11 +1875,7 @@ describe('BookReader', () => {
     press('PageUp')
     press('PageDown')
     expect(page()).toBe(1)
-    await act(async () => {
-      vi.advanceTimersByTime(1000)
-    })
-    vi.useRealTimers()
-    await land()
+    await savedProgress()
     expect(puts).toEqual([{ edition: 'en', slot: 2 }])
     touch(host, { x: 300 })
     expect(readout(host)).toBe(
@@ -6182,11 +6204,8 @@ describe('BookReader', () => {
     scrolledPast(2)
     press(' ')
     expect(puts).toEqual([])
-    await act(async () => {
-      vi.advanceTimersByTime(1000)
-    })
-    vi.useRealTimers()
-    await land()
+    scrolledPast(3)
+    await savedProgress()
     expect(puts).toEqual([{ edition: 'ko', slot: 3 }])
   })
 
@@ -6195,12 +6214,12 @@ describe('BookReader', () => {
     tap(host)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     scrolledPast(1)
-    await act(async () => {
-      host.querySelector('.book-text')?.dispatchEvent(new Event('scroll'))
-      vi.advanceTimersByTime(1000)
+    const text = host.querySelector<HTMLElement>('.book-text') as HTMLElement
+    act(() => {
+      text.scrollTop = 100
+      text.dispatchEvent(new Event('scroll'))
     })
-    vi.useRealTimers()
-    await land()
+    await savedProgress()
     expect(puts).toEqual([{ edition: 'en', slot: 1 }])
     expect(readout(host)).toBe(
       '19% · <1m read · CHAPTER ONE · 32% of the chapter',

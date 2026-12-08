@@ -4788,6 +4788,632 @@ describe('the page each write names — O240', () => {
   })
 })
 
+// ---- the last pages on screen ----------------------------------------------
+
+/**
+ * Two-page mode, where `raw`'s six pages pair `(0,1), (2,3), (4,5)`. An
+ * arrow stands the reader on a pair's first slot, and the server counts a
+ * volume finished only at its last slot (O809).
+ */
+describe('the last pages on screen write the last slot — O809', () => {
+  beforeEach(() => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'two' }),
+    )
+    localStorage.setItem(
+      'taiyaku.prefs.prefetch',
+      JSON.stringify({ enabled: false }),
+    )
+  })
+
+  /** Each cell's `raw` page, in the order the cells are drawn. */
+  const drawn = (host: HTMLElement) =>
+    pages(host).map((src) => Number(/\/raw\/pages\/(\d+)/.exec(src)?.[1]))
+
+  function settleArtwork(
+    host: HTMLElement,
+    cell = 0,
+    loaded = true,
+    currentSrc?: string,
+  ) {
+    const image =
+      host.querySelectorAll<HTMLImageElement>('.page-area img')[cell]
+    Object.defineProperties(image, {
+      currentSrc: { value: currentSrc ?? image.src, configurable: true },
+      complete: { value: true, configurable: true },
+      naturalWidth: { value: loaded ? 600 : 0, configurable: true },
+      naturalHeight: { value: loaded ? 900 : 0, configurable: true },
+    })
+    vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(100 + 300 * cell, 100, 300, 450),
+    )
+    vi.spyOn(
+      host.querySelector<HTMLElement>('.page-area')!,
+      'getBoundingClientRect',
+    ).mockReturnValue(new DOMRect(0, 0, 900, 700))
+    act(() => image.dispatchEvent(new Event(loaded ? 'load' : 'error')))
+  }
+
+  const finalAt = { sha256: 'raw', nth: 0, page: 5 }
+  const finished = {
+    edition: 'raw',
+    slot: 5,
+    at: finalAt,
+    end: { kind: 'comic', at: finalAt },
+  }
+
+  it('an arrow onto the last pair writes the last slot, named by its own page', async () => {
+    expect(groups(whole(6), 'two', 'rtl').map((g) => g.slots)).toEqual([
+      [0, 1],
+      [2, 3],
+      [4, 5],
+    ])
+    const host = await open()
+    // `rtl`: `ArrowLeft` reads on, from the pair at slots 2 and 3.
+    press('ArrowLeft')
+    expect(drawn(host)).toEqual([5, 4])
+    settleArtwork(host)
+    await advance(400)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    settleArtwork(host, 1)
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+  })
+
+  it('pagehide flushes the earlier ordinary turn while the last solo is delayed', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'single' }),
+    )
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 3 })
+    const host = await open()
+    press('ArrowLeft')
+    press('ArrowLeft')
+    expect(drawn(host)).toEqual([5])
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress.mock.calls).toEqual([
+      [
+        WORK,
+        { edition: 'raw', slot: 4, at: { sha256: 'raw', nth: 0, page: 4 } },
+      ],
+    ])
+    settleArtwork(host)
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledTimes(2)
+    expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, finished)
+  })
+
+  it('does not write the last pair when one of its displayed images fails', async () => {
+    const host = await open()
+    press('ArrowLeft')
+    expect(drawn(host)).toEqual([5, 4])
+    settleArtwork(host, 0)
+    settleArtwork(host, 1, false)
+    await advance(800)
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  it('waits for the current visible artwork before a terminal write can flush', async () => {
+    const host = await open()
+    press('ArrowLeft')
+    settleArtwork(host, 0)
+    const image = pageArea(host).querySelectorAll('img')[1]
+    const flush = () => act(() => window.dispatchEvent(new Event('pagehide')))
+
+    settleArtwork(host, 1, true, `${image.src}?stale`)
+    flush()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+
+    image.style.visibility = 'hidden'
+    settleArtwork(host, 1)
+    flush()
+    expect(ports.putProgress).not.toHaveBeenCalled()
+
+    image.style.visibility = ''
+    act(() => window.dispatchEvent(new Event('resize')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    flush()
+    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+  })
+
+  it('does not observe the last pair after a pure edition swap', async () => {
+    ports.wasmResolver.mockImplementation(async () =>
+      fakeResolver(
+        { raw: whole(6), en: whole(6) },
+        { 'raw|en|4': 4, 'raw|en|5': 5 },
+      ),
+    )
+    const host = await open()
+    press('ArrowLeft')
+    settleArtwork(host)
+    press('2')
+    settleArtwork(host)
+    settleArtwork(host, 1)
+    press('1')
+    expect(drawn(host)).toEqual([5, 4])
+    settleArtwork(host)
+    settleArtwork(host, 1)
+    await advance(800)
+    act(() => window.dispatchEvent(new Event('pagehide')))
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  it('does not flush a pending end when the route replaces the work', async () => {
+    const host = await open()
+    press('ArrowLeft')
+    expect(drawn(host)).toEqual([5, 4])
+    settleArtwork(host)
+    const last = host.querySelectorAll<HTMLImageElement>('.page-area img')[1]
+    await act(async () => {
+      rerender(
+        <GateContext value={administrator}>
+          <App key="other" work="other" onLeave={noop} />
+        </GateContext>,
+      )
+    })
+    await settle()
+    expect(pages(host)[0]).toContain('/other/raw/pages/')
+    expect(last.isConnected).toBe(false)
+    act(() => {
+      last.dispatchEvent(new Event('load'))
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await advance(400)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+  })
+
+  it('an arrow back off the last pair writes the first slot of the pair it lands on', async () => {
+    const host = await open()
+    press('ArrowLeft')
+    expect(drawn(host)).toEqual([5, 4])
+    const late = [
+      ...host.querySelectorAll<HTMLImageElement>('.page-area img'),
+    ].map((image) => image.src)
+    await advance(400)
+    press('ArrowRight')
+    for (const [cell, image] of host
+      .querySelectorAll<HTMLImageElement>('.page-area img')
+      .entries()) {
+      Object.defineProperty(image, 'currentSrc', { value: late[cell] })
+      act(() => image.dispatchEvent(new Event('load')))
+    }
+    await advance(400)
+    expect(drawn(host)).toEqual([3, 2])
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
+      edition: 'raw',
+      slot: 2,
+      at: { sha256: 'raw', nth: 0, page: 2 },
+    })
+  })
+
+  it('a place restored at the last slot draws the last pair as it was left, and writes nothing', async () => {
+    ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 5 })
+    const host = await open()
+    expect(drawn(host)).toEqual([5, 4])
+    settleArtwork(host)
+    settleArtwork(host, 1)
+    await advance(1000)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    // The last half is already selected, so there is no scalar slot change.
+    press('ArrowLeft')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledWith(WORK, finished)
+  })
+
+  it('observes a fresh joined spread after its one image loads, naming its final half', async () => {
+    ports.getProgress.mockResolvedValue(undefined)
+    ports.wasmResolver.mockImplementation(async () =>
+      fakeResolver(
+        {
+          raw: [
+            { page: 0, half: 'R' },
+            { page: 0, half: 'L' },
+          ],
+        },
+        {},
+      ),
+    )
+    const host = await open()
+    expect(drawn(host)).toEqual([0, 0])
+    settleArtwork(host)
+    await advance(400)
+    const at = { sha256: 'raw', nth: 0, page: 0, half: 'left' }
+    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, {
+      edition: 'raw',
+      slot: 1,
+      at,
+      end: { kind: 'comic', at },
+    })
+  })
+
+  /**
+   * `raw`'s last page is a credit and `skip` is on, so the last group drawn
+   * is page 4 alone, one slot short of the end.
+   */
+  it('with the last page a skipped credit, an arrow onto the last group drawn writes the last slot', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.credits',
+      JSON.stringify({ skip: true, panel: true }),
+    )
+    ports.wasmResolver.mockImplementation(async () =>
+      fakeResolver(
+        { raw: [...whole(5), { page: 5, half: 'R' }, { page: 5, half: 'L' }] },
+        {},
+        {},
+        { raw: [5] },
+      ),
+    )
+    const host = await open()
+    press('ArrowLeft')
+    await advance(400)
+    expect(drawn(host)).toEqual([4, 4])
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    settleArtwork(host)
+    await advance(400)
+    const at = { sha256: 'raw', nth: 0, page: 5, half: 'left' }
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    expect(ports.putProgress).toHaveBeenCalledWith(WORK, {
+      edition: 'raw',
+      slot: 6,
+      at,
+      end: { kind: 'comic', at },
+    })
+  })
+
+  describe('in scroll layout', () => {
+    const nativeEvents = new WeakSet<Event>()
+
+    beforeEach(() => {
+      localStorage.setItem(
+        'taiyaku.prefs.layout',
+        JSON.stringify({ mode: 'scroll' }),
+      )
+      ports.getProgress.mockResolvedValue({ edition: 'raw', slot: 4 })
+      vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+        window.setTimeout(() => callback(performance.now()), 16),
+      )
+      vi.stubGlobal('cancelAnimationFrame', (frame: number) =>
+        window.clearTimeout(frame),
+      )
+
+      // jsdom cannot deliver trusted input. Keep real DOM propagation, targets,
+      // and cancellation; substitute only the trust bit at the reader boundary.
+      const add = HTMLElement.prototype.addEventListener
+      const remove = HTMLElement.prototype.removeEventListener
+      const listeners = new WeakMap<EventListener, EventListener>()
+      const addSpy = vi
+        .spyOn(HTMLElement.prototype, 'addEventListener')
+        .mockImplementation(function (
+          this: HTMLElement,
+          type,
+          listener,
+          options,
+        ) {
+          if (
+            this.classList.contains('page-area') &&
+            typeof listener === 'function' &&
+            [
+              'wheel',
+              'keydown',
+              'pointerdown',
+              'touchstart',
+              'touchmove',
+            ].includes(type)
+          ) {
+            const wrapped =
+              listeners.get(listener) ??
+              function (this: HTMLElement, event: Event) {
+                const input = nativeEvents.has(event)
+                  ? new Proxy(event, {
+                      get(target, key) {
+                        if (key === 'isTrusted') return true
+                        const value = Reflect.get(target, key)
+                        return typeof value === 'function'
+                          ? value.bind(target)
+                          : value
+                      },
+                    })
+                  : event
+                listener.call(this, input)
+              }
+            listeners.set(listener, wrapped)
+            add.call(this, type, wrapped, options)
+          } else {
+            add.call(this, type, listener, options)
+          }
+        })
+      const removeSpy = vi
+        .spyOn(HTMLElement.prototype, 'removeEventListener')
+        .mockImplementation(function (
+          this: HTMLElement,
+          type,
+          listener,
+          options,
+        ) {
+          remove.call(
+            this,
+            type,
+            typeof listener === 'function'
+              ? (listeners.get(listener) ?? listener)
+              : listener,
+            options,
+          )
+        })
+      onTestFinished(() => {
+        addSpy.mockRestore()
+        removeSpy.mockRestore()
+      })
+    })
+
+    async function openScroll() {
+      const area = pageArea(await open())
+      const last = area.querySelector<HTMLImageElement>(
+        '[data-comic-end-cell]',
+      )!
+      const step = 600
+      let height = 500
+      let endHeight = 0
+      let endTop = 5 * step
+      Object.defineProperties(area, {
+        offsetWidth: { value: 810 },
+        clientWidth: { value: 800 },
+        clientHeight: { get: () => height },
+        scrollHeight: { get: () => endTop + step },
+      })
+      vi.spyOn(area, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(0, 0, 800, height),
+      )
+      vi.spyOn(last, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(100, endTop - area.scrollTop, 400, endHeight),
+      )
+      for (const [slot, group] of area
+        .querySelectorAll('[data-comic-scroll-slot]')
+        .entries()) {
+        vi.spyOn(group, 'getBoundingClientRect').mockImplementation(
+          () => new DOMRect(100, slot * step - area.scrollTop, 400, step),
+        )
+      }
+      Object.defineProperty(last, 'complete', {
+        value: false,
+        configurable: true,
+      })
+      area.scrollTop = 2450
+      return {
+        area,
+        artwork() {
+          endHeight = step
+          Object.defineProperties(last, {
+            currentSrc: { get: () => last.src },
+            complete: { value: true },
+            naturalWidth: { value: 400 },
+            naturalHeight: { value: step },
+          })
+          act(() => last.dispatchEvent(new Event('load')))
+        },
+        reflow() {
+          height = 550
+          endTop += 50
+        },
+        async scroll(top: number) {
+          area.scrollTop = top
+          act(() => area.dispatchEvent(new Event('scroll')))
+          await advance(16)
+        },
+      }
+    }
+
+    function native(event: Event, target: EventTarget) {
+      nativeEvents.add(event)
+      act(() => target.dispatchEvent(event))
+    }
+
+    function wheel(area: HTMLElement, deltaY: number, ctrlKey = false) {
+      native(
+        new WheelEvent('wheel', {
+          deltaY,
+          ctrlKey,
+          bubbles: true,
+          cancelable: true,
+        }),
+        area,
+      )
+    }
+
+    function scrollbar(area: HTMLElement, clientX = 805) {
+      native(
+        new PointerEvent('pointerdown', {
+          pointerId: 1,
+          pointerType: 'mouse',
+          clientX,
+        }),
+        area,
+      )
+    }
+
+    function touch(area: HTMLElement, type: string, clientY: number) {
+      const event = new TouchEvent(type, { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'touches', { value: [{ clientY }] })
+      native(event, area)
+    }
+
+    const flush = () => act(() => window.dispatchEvent(new Event('pagehide')))
+
+    it('requires reader input and saves one end followed by an ordinary backward position', async () => {
+      const reader = await openScroll()
+      const { area } = reader
+      reader.artwork()
+      act(() => area.dispatchEvent(new WheelEvent('wheel', { deltaY: 80 })))
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+
+      wheel(area, 80, true)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+
+      wheel(area, 80)
+      await reader.scroll(3100)
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      await advance(400)
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+
+      wheel(area, -650)
+      await reader.scroll(2450)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledTimes(2)
+      expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
+        edition: 'raw',
+        slot: 4,
+        at: { sha256: 'raw', nth: 0, page: 4 },
+      })
+    })
+
+    it('discards a wheel through reflow and accepts the next stable reader scroll', async () => {
+      const reader = await openScroll()
+      reader.artwork()
+      wheel(reader.area, 650)
+      reader.reflow()
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      await reader.scroll(2450)
+      wheel(reader.area, 650)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+    })
+
+    it.each([
+      [
+        'scrollend',
+        (area: HTMLElement) =>
+          act(() => area.dispatchEvent(new Event('scrollend'))),
+      ],
+      ['blur', () => act(() => window.dispatchEvent(new Event('blur')))],
+      [
+        'a settings visit',
+        () => {
+          press('s')
+          expect(dialog(document.body, 'Settings')).not.toBeNull()
+          press('Escape')
+          expect(dialog(document.body, 'Settings')).toBeNull()
+        },
+      ],
+    ] as const)(
+      'drops pending wheel intent after %s',
+      async (_cause, interrupt) => {
+        const reader = await openScroll()
+        const { area } = reader
+        reader.artwork()
+        wheel(area, 650)
+        interrupt(area)
+        await reader.scroll(3100)
+        flush()
+        expect(ports.putProgress).not.toHaveBeenCalled()
+
+        native(
+          new KeyboardEvent('keydown', {
+            key: 'End',
+            bubbles: true,
+            cancelable: true,
+          }),
+          area,
+        )
+        await reader.scroll(3100)
+        flush()
+        expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+          WORK,
+          finished,
+        )
+      },
+    )
+
+    it('ignores a prevented touch move and observes the next unclaimed swipe', async () => {
+      const reader = await openScroll()
+      const { area } = reader
+      reader.artwork()
+      area.addEventListener('touchmove', (event) => event.preventDefault(), {
+        once: true,
+      })
+      touch(area, 'touchstart', 400)
+      touch(area, 'touchmove', 100)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+
+      await reader.scroll(2450)
+      touch(area, 'touchstart', 400)
+      touch(area, 'touchmove', 100)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+    })
+
+    it('rebases a native gutter drag through reflow and stops attributing movement after release', async () => {
+      const reader = await openScroll()
+      const { area } = reader
+      reader.artwork()
+      scrollbar(area, 750)
+      await reader.scroll(2600)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      await reader.scroll(2450)
+
+      scrollbar(area)
+      reader.reflow()
+      await reader.scroll(2650)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+
+      act(() =>
+        window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1 })),
+      )
+      await reader.scroll(3100)
+      await reader.scroll(2450)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledTimes(1)
+
+      scrollbar(area)
+      await reader.scroll(3100)
+      await reader.scroll(2450)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledTimes(2)
+      expect(ports.putProgress).toHaveBeenLastCalledWith(WORK, {
+        edition: 'raw',
+        slot: 4,
+        at: { sha256: 'raw', nth: 0, page: 4 },
+      })
+    })
+
+    it('cancels an entered lazy end on departure through reflow, even if the artwork later loads', async () => {
+      const reader = await openScroll()
+      const { area } = reader
+      press('ArrowLeft')
+      await reader.scroll(2500)
+      wheel(area, -100)
+      reader.reflow()
+      await reader.scroll(2400)
+      reader.artwork()
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+
+      wheel(area, 80)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(WORK, finished)
+    })
+  })
+})
+
 // ---- what leaves the tab ----------------------------------------------------
 
 describe('what survives the tab going away', () => {

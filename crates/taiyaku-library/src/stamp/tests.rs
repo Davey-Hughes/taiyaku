@@ -882,13 +882,13 @@ fn a_stamp_beside_a_library_document_a_newer_taiyaku_wrote_is_refused_too() {
 
 #[test]
 fn a_stamp_beside_a_progress_document_a_newer_taiyaku_wrote_is_refused_too() {
-    let newer = r#"{"taiyaku_progress": 2, "from": "newer"}"#;
+    let newer = r#"{"taiyaku_progress": 3, "from": "newer"}"#;
     let (refused, before, after, _) = stamp_beside_a_newer("taiyaku.progress.json", newer);
 
     let refusal = refused.expect_err("a newer progress document refuses the stamp");
     assert!(
         refusal.contains(
-            "taiyaku.progress.json: this document declares taiyaku_progress format version 2"
+            "taiyaku.progress.json: this document declares taiyaku_progress format version 3"
         ),
         "{refusal}"
     );

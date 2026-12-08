@@ -8,6 +8,103 @@ fn library() -> Library {
     taiyaku_library::Library::open_in_memory().expect("in-memory library")
 }
 
+#[test]
+fn comic_end_evidence_requires_the_terminal_slot_in_the_response_view() {
+    let tmp = crate::test_support::Fixture::new("progress-response-end");
+    let doc = crate::test_support::work(&tmp).sidecar();
+    let edition = &doc.editions["raw"];
+    let last = u32::try_from(edition.slots(doc.work.reading).len() - 1).unwrap();
+    let at = edition.member_page(last, doc.work.reading).unwrap();
+    let position = Position {
+        edition: "raw".into(),
+        slot: last,
+        updated: String::new(),
+        at: Some(at.clone()),
+        end: Some(EndObservation::Comic { at: at.clone() }),
+    };
+    let original = View::build(doc.clone(), None).unwrap();
+    assert_eq!(
+        observation_sent(&position, &original, last, Some(&at)),
+        position.end
+    );
+
+    let mut appended = (*doc).clone();
+    let edition = appended.editions.get_mut("raw").unwrap();
+    let extra = edition.members[0].clone();
+    edition.members.push(extra);
+    let view = View::build(std::sync::Arc::new(appended), None).unwrap();
+    assert_eq!(
+        view.sidecar().editions["raw"].slot_of(&at, doc.work.reading),
+        Some(SlotOf::Exact(last))
+    );
+    assert_eq!(observation_sent(&position, &view, last, Some(&at)), None);
+}
+
+#[test]
+fn comic_end_evidence_requires_an_exact_half_instead_of_its_whole_page() {
+    let tmp = crate::test_support::Fixture::new("progress-response-half");
+    let doc = crate::test_support::work(&tmp).sidecar();
+    let reading = doc.work.reading;
+    let last = u32::try_from(doc.editions["raw"].slots(reading).len() - 1).unwrap();
+    let whole = doc.editions["raw"].member_page(last, reading).unwrap();
+    let mut split = (*doc).clone();
+    let edition = split.editions.get_mut("raw").unwrap();
+    edition.spreads.push(last);
+    let half = edition.member_page(last + 1, reading).unwrap();
+    let position = Position {
+        edition: "raw".into(),
+        slot: last + 1,
+        updated: String::new(),
+        at: Some(half.clone()),
+        end: Some(EndObservation::Comic { at: half.clone() }),
+    };
+    let split = View::build(std::sync::Arc::new(split), None).unwrap();
+    assert_eq!(
+        observation_sent(&position, &split, last + 1, Some(&half)),
+        position.end
+    );
+
+    assert_eq!(
+        doc.editions["raw"].slot_of(&half, reading),
+        Some(SlotOf::PageOnly(last))
+    );
+    let view = View::build(doc, None).unwrap();
+    assert_eq!(observation_sent(&position, &view, last, Some(&whole)), None);
+}
+
+#[test]
+fn epub_end_evidence_requires_the_response_members_revision() {
+    let doc = taiyaku_core::Sidecar::from_json(
+        r#"{
+          "taiyaku": 1,
+          "work": { "title": "T", "reading": "ltr" },
+          "editions": {
+            "en": { "label": "English", "members": [
+              { "path": "book.epub", "sha256": "archive", "pages": 2 }
+            ], "spreads": [] }
+          },
+          "hub": "en",
+          "alignments": []
+        }"#,
+    )
+    .unwrap();
+    let view = View::build(std::sync::Arc::new(doc), None).unwrap();
+    let mut position = Position {
+        edition: "en".into(),
+        slot: 0,
+        updated: String::new(),
+        at: None,
+        end: Some(EndObservation::Epub {
+            revision: "epub-v1:archive:2".into(),
+        }),
+    };
+    assert_eq!(observation_sent(&position, &view, 0, None), position.end);
+    position.end = Some(EndObservation::Epub {
+        revision: "epub-v1:different-archive:2".into(),
+    });
+    assert_eq!(observation_sent(&position, &view, 0, None), None);
+}
+
 /// A work with nothing recorded must be distinguishable from one recorded
 /// at slot 0 — "never opened" and "on the first page" are different, and a
 /// reader that conflates them reopens at the cover forever.
@@ -17,7 +114,7 @@ fn absent_progress_is_not_the_same_as_slot_zero() {
     let work = crate::test_support::work(&tmp);
     let library = library();
 
-    let before = load(&library, &work, 1, &work.sidecar()).unwrap();
+    let before = load(&library, &work, 1, &work.sidecar(), None).unwrap();
     store(
         &library,
         &work,
@@ -29,9 +126,10 @@ fn absent_progress_is_not_the_same_as_slot_zero() {
         &work.sidecar(),
         Arrival::next(),
         crate::works::Mint::Bridge,
+        None,
     )
     .unwrap();
-    let after = load(&library, &work, 1, &work.sidecar()).unwrap();
+    let after = load(&library, &work, 1, &work.sidecar(), None).unwrap();
 
     assert_eq!(before, Vec::new(), "nothing recorded yet");
     assert_eq!(
@@ -63,6 +161,7 @@ fn progress_is_written_to_the_library_not_into_the_sidecar() {
         &work.sidecar(),
         Arrival::next(),
         crate::works::Mint::Bridge,
+        None,
     )
     .unwrap();
 
@@ -97,6 +196,7 @@ fn storing_progress_mints_exactly_one_bridge_row_for_a_work_the_library_never_im
         &work.sidecar(),
         Arrival::next(),
         crate::works::Mint::Bridge,
+        None,
     )
     .unwrap();
     let first_id = crate::works::find_row(&library.conn(), &work)
@@ -114,6 +214,7 @@ fn storing_progress_mints_exactly_one_bridge_row_for_a_work_the_library_never_im
         &work.sidecar(),
         Arrival::next(),
         crate::works::Mint::Bridge,
+        None,
     )
     .unwrap();
     let second_id = crate::works::find_row(&library.conn(), &work)
@@ -124,7 +225,7 @@ fn storing_progress_mints_exactly_one_bridge_row_for_a_work_the_library_never_im
         first_id, second_id,
         "the second write reuses the first's row"
     );
-    let loaded = load(&library, &work, 1, &work.sidecar()).unwrap();
+    let loaded = load(&library, &work, 1, &work.sidecar(), None).unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].edition, "raw");
     assert_eq!(loaded[0].slot, 2);
@@ -139,7 +240,7 @@ fn loading_progress_for_an_unregistered_work_creates_no_row() {
     let work = crate::test_support::work(&tmp);
     let library = library();
 
-    let loaded = load(&library, &work, 1, &work.sidecar()).unwrap();
+    let loaded = load(&library, &work, 1, &work.sidecar(), None).unwrap();
 
     let row = crate::works::find_row(&library.conn(), &work).unwrap();
     assert_eq!(loaded, Vec::new());

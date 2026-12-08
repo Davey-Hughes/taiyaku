@@ -208,6 +208,70 @@ pub fn read_book(path: &Path) -> Result<Book, String> {
     read_archive(&mut archive).map_err(named)
 }
 
+/// Read the text and ordered image names from the same opened EPUB. An
+/// unsupported container header leaves its image listing unavailable.
+///
+/// # Errors
+///
+/// Returns an error if the open file cannot be read as an EPUB.
+pub fn book_with_images(path: &Path, file: &File) -> Result<(Book, Option<Vec<String>>), String> {
+    let (book, images) = open_book_with_images(path, file)?;
+    Ok((book, images.map(|images| images.names())))
+}
+
+/// An EPUB's images, held on the same ZIP handle as its parsed text.
+#[derive(Debug)]
+pub struct BookImages<'a> {
+    path: &'a Path,
+    archive: zip::ZipArchive<std::io::BufReader<&'a File>>,
+}
+
+impl BookImages<'_> {
+    /// The ordered image names used for numbering figures and inline images.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        crate::pages::page_names_from(&self.archive)
+    }
+
+    /// Read an image within the limits of [`crate::archive_page_bounded`].
+    pub fn bounded_page(
+        &mut self,
+        name: &str,
+        member_limit: u64,
+        remaining: &mut u64,
+    ) -> Option<crate::Page> {
+        crate::pages::bounded_entry_page(
+            &mut self.archive,
+            self.path,
+            name,
+            member_limit,
+            remaining,
+        )
+        .ok()
+    }
+}
+
+/// Keep the ZIP open for bounded image reads after parsing the text. A header
+/// that cannot supply a ZIP listing leaves the image archive unavailable.
+///
+/// # Errors
+///
+/// Returns an error if the open file cannot be read as an EPUB.
+pub fn open_book_with_images<'a>(
+    path: &'a Path,
+    mut file: &'a File,
+) -> Result<(Book, Option<BookImages<'a>>), String> {
+    let named = |e: String| format!("{}: {e}", path.display());
+    file.rewind().map_err(|e| named(e.to_string()))?;
+    let listable = crate::pages::refuse_unsupported_container(&mut file, path)
+        .is_ok_and(|format| format != crate::Format::Rar);
+    file.rewind().map_err(|e| named(e.to_string()))?;
+    let reader = std::io::BufReader::with_capacity(crate::pages::ARCHIVE_BUFFER, file);
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| named(e.to_string()))?;
+    let book = read_archive(&mut archive).map_err(named)?;
+    Ok((book, listable.then_some(BookImages { path, archive })))
+}
+
 fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book, String> {
     let container = entry_text(archive, "META-INF/container.xml")?;
     let package_path = package_path(&container)?;

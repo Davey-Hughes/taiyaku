@@ -24,6 +24,7 @@ import { mount } from './support/mount'
 const ports = vi.hoisted(() => ({
   getSidecarWithEtag: vi.fn(),
   getProgress: vi.fn(),
+  pageArtwork: false,
   getNotes: vi.fn(),
   putNotes: vi.fn(),
   putProgress: vi.fn(),
@@ -52,19 +53,28 @@ vi.mock('../src/resolver', () => ({
   ensureWasmInit: async () => undefined,
 }))
 
-vi.mock('../src/api', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/api')>()),
-  getSidecarWithEtag: ports.getSidecarWithEtag,
-  getProgress: ports.getProgress,
-  getNotes: ports.getNotes,
-  putNotes: ports.putNotes,
-  putProgress: ports.putProgress,
-  patchAlignment: ports.patchAlignment,
-  me: ports.me,
-  logout: ports.logout,
-  listKeys: ports.listKeys,
-  listSessions: ports.listSessions,
-}))
+vi.mock('../src/api', async (importOriginal) => {
+  const api = await importOriginal<typeof import('../src/api')>()
+  return {
+    ...api,
+    pageUrl(...args: Parameters<typeof api.pageUrl>) {
+      if (!ports.pageArtwork) return api.pageUrl(...args)
+      const [, edition, page] = args
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900"><rect width="600" height="900" fill="hsl(${page * 47},80%,35%)"/><title>${edition} page ${page}</title></svg>`
+      return `data:image/svg+xml,${encodeURIComponent(svg)}`
+    },
+    getSidecarWithEtag: ports.getSidecarWithEtag,
+    getProgress: ports.getProgress,
+    getNotes: ports.getNotes,
+    putNotes: ports.putNotes,
+    putProgress: ports.putProgress,
+    patchAlignment: ports.patchAlignment,
+    me: ports.me,
+    logout: ports.logout,
+    listKeys: ports.listKeys,
+    listSessions: ports.listSessions,
+  }
+})
 
 vi.mock('../src/library', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/library')>()),
@@ -118,6 +128,7 @@ const volume = (english: number) => {
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
+  ports.pageArtwork = false
   localStorage.setItem('taiyaku.prefs.layout', JSON.stringify({ mode: 'two' }))
   ports.getNotes.mockResolvedValue({
     doc: { work: WORK, notes: [] },
@@ -257,6 +268,24 @@ async function until(condition: () => boolean) {
     if (performance.now() > deadline) throw new Error('condition never held')
     await new Promise((r) => setTimeout(r, 10))
   }
+}
+
+async function finalArtwork() {
+  await until(() => {
+    const images = [
+      ...document.querySelectorAll<HTMLImageElement>('[data-reader-page] img'),
+    ]
+    return (
+      images.length === 2 &&
+      images.every(
+        (image) =>
+          image.complete &&
+          image.naturalWidth > 0 &&
+          /(?:page%2010|page%2011)%3C%2Ftitle/.test(image.currentSrc),
+      ) &&
+      images[0].currentSrc !== images[1].currentSrc
+    )
+  })
 }
 
 /** Up to two seconds for the top bar's button whose words are `text`. */
@@ -481,6 +510,41 @@ describe('b realigns two-page pairs from the pair on screen, with real keys (O42
       await new Promise((r) => setTimeout(r, 200))
       expect(localStorage.getItem(REGROUP)).toBe(before)
       expect(onScreen()).toBe('page 12 | (page 12)')
+    })
+  })
+
+  /**
+   * The last pair on screen is the volume read to its end (O809): an arrow
+   * onto it writes the last slot, though the reader stands on its first, and
+   * an arrow off it writes the slot it lands on.
+   */
+  it('left to right: an arrow onto the last pair saves the last slot, and an arrow back saves where it lands', async () => {
+    ports.pageArtwork = true
+    await reader('ltr', 8)
+    await outsideAct(async () => {
+      await reads('page 9 | page 10', 'start')
+      await userEvent.keyboard('{ArrowRight}')
+      await reads('page 11 | page 12', 'the arrow lands on the last pair')
+      await finalArtwork()
+      await saves(0, { edition: 'raw', slot: PAGES - 1 }, '→')
+      await userEvent.keyboard('{ArrowLeft}')
+      await reads('page 9 | page 10', '←')
+      await saves(1, { edition: 'raw', slot: 8 }, '←')
+    })
+  })
+
+  it('right to left, the mirror: an arrow onto the last pair saves the last slot, and an arrow back saves where it lands', async () => {
+    ports.pageArtwork = true
+    await reader('rtl', 8)
+    await outsideAct(async () => {
+      await reads('page 10 | page 9', 'start')
+      await userEvent.keyboard('{ArrowLeft}')
+      await reads('page 12 | page 11', 'the arrow lands on the last pair')
+      await finalArtwork()
+      await saves(0, { edition: 'raw', slot: PAGES - 1 }, '←')
+      await userEvent.keyboard('{ArrowRight}')
+      await reads('page 10 | page 9', '→')
+      await saves(1, { edition: 'raw', slot: 8 }, '→')
     })
   })
 })

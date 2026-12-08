@@ -22,6 +22,20 @@ fn fixture(file: &str) -> RarFixture {
         .unwrap_or_else(|| panic!("no fixture {file}"))
 }
 
+#[test]
+fn a_versioned_page_read_refuses_rar_even_with_the_matching_stamp() {
+    let path = fixture("rar5-stored.rar").path;
+    let name = "p01.png";
+    assert_eq!(archive_page(&path, name).unwrap().name, name);
+    let stamp = crate::FileStamp::of_path(&path).unwrap();
+    refusal(
+        crate::archive_page_at(&path, name, stamp),
+        &path,
+        "expected a ZIP archive",
+        name,
+    );
+}
+
 /// Runs `check` once for each backend, with page reads going through it.
 fn each_backend(check: impl Fn(&str)) {
     for backend in BACKENDS {

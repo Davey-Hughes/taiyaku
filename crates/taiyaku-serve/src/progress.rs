@@ -12,10 +12,11 @@
 //! slug — to the numeric `work_id` those functions need
 //! (`works::find_row`, `works::row_id_for_write`).
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use taiyaku_core::{MemberPage, Sidecar, SlotOf};
+use taiyaku_library::account::Access;
 use taiyaku_library::state::{self, Arrival, Numbering};
-use taiyaku_library::{Library, Position, Progress};
+use taiyaku_library::{EndObservation, Library, Position, Progress};
 
 use crate::view::View;
 use crate::works::{self, Mint, NoRow, Work};
@@ -29,8 +30,8 @@ use crate::works::{self, Mint, NoRow, Work};
 /// A work with no row in `library`'s `work` table answers empty without
 /// touching `progress` at all: `works::find_row` never creates a row.
 ///
-/// Each slot is in `numbered`, the document the reader's view was numbered
-/// from (O244), and each `at` the page its row names, found or not (O240), if it names no spare.
+/// Each slot is in `numbered` (O244), and each `at` names the stored page
+/// unless it is a spare (O240). Evidence is sent only with a matching grant.
 ///
 /// # Errors
 ///
@@ -43,24 +44,33 @@ pub fn load(
     work: &Work,
     user_id: i64,
     numbered: &Sidecar,
+    account: Option<&Access>,
 ) -> Result<Vec<Position>, String> {
     let conn = library.read();
     let Some(work_id) = works::find_row(&conn, work)? else {
         return Ok(Vec::new());
     };
     let spares = state::spare_digests_of(&conn, work_id)?;
-    let mut positions =
-        state::progress_anchored_in(&conn, work_id, user_id, Numbering::Document(numbered))?;
+    let numbering = Numbering::Document(numbered);
+    let mut positions = match account {
+        Some(account) => {
+            state::progress_anchored_for_reader(&conn, work_id, user_id, numbering, account)?
+        }
+        None => state::progress_anchored_in(&conn, work_id, user_id, numbering)?,
+    };
     // A spare's digest is sent to no reader.
     for position in &mut positions {
         crate::view::withhold_spare(&mut position.at, numbered, &spares);
+        if account.is_none() {
+            position.end = None;
+        }
     }
     Ok(positions)
 }
 
 /// Record where the reader got to, unless a save of theirs on this work that
 /// arrived after `arrival` is already written, which answers as a written one
-/// would: the stored position is the newer (`state::put_progress_in_order`).
+/// would: the stored position is the newer (`state::put_progress_in_order_with_end`).
 ///
 /// The library row bridging `work`'s slug to a numeric `work_id` is minted
 /// here if none exists and `mint` allows it — see `works::row_id_for_write`.
@@ -72,6 +82,7 @@ pub fn load(
 ///
 /// [`NoRow::Gone`] if the work's row is gone and `mint` mints none, and
 /// [`NoRow::Failed`] if SQLite fails.
+#[expect(clippy::too_many_arguments)]
 pub fn store(
     library: &Library,
     work: &Work,
@@ -80,10 +91,11 @@ pub fn store(
     numbered: &Sidecar,
     arrival: Arrival,
     mint: Mint,
+    observation: Option<(&Access, EndObservation)>,
 ) -> Result<(), NoRow> {
     let conn = library.saving().map_err(NoRow::Failed)?;
     let work_id = works::row_id_for_write(&conn, work, mint)?;
-    state::put_progress_in_order(
+    state::put_progress_in_order_with_end(
         &conn,
         library.progress_order(),
         arrival,
@@ -91,6 +103,20 @@ pub fn store(
         user_id,
         progress,
         Numbering::Document(numbered),
+        |tx, saved| {
+            let Some((account, end)) = observation else {
+                return Ok(None);
+            };
+            let accepts = taiyaku_library::finished::accepts_observation(
+                tx,
+                account,
+                work_id,
+                &progress.edition,
+                saved,
+                &end,
+            )?;
+            Ok(accepts.then_some(end))
+        },
     )
     .map_err(NoRow::Failed)?;
     Ok(())
@@ -105,6 +131,80 @@ pub(crate) struct Body {
     pub(crate) slot: u32,
     #[serde(default)]
     pub(crate) at: Option<MemberPage>,
+    #[serde(default, deserialize_with = "optional_observation")]
+    pub(crate) end: Option<EndObservation>,
+}
+
+// An unrecognized observation is still an ordinary position save.
+fn optional_observation<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<EndObservation>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
+}
+
+impl Body {
+    /// Translate a comic observation only from the exact page this request
+    /// names. Placement alone may have followed a stamp or a lost half.
+    pub(crate) fn observation(
+        &mut self,
+        view: &View,
+        sent: u32,
+        full: u32,
+    ) -> Option<EndObservation> {
+        match self.end.take()? {
+            EndObservation::Comic { at }
+                if self.at.as_ref().is_none_or(|original| *original == at)
+                    && view.slot_of_anchor(&self.edition, &at) == Some(SlotOf::Exact(sent)) =>
+            {
+                let doc = view.full();
+                let at = doc
+                    .editions
+                    .get(&self.edition)?
+                    .member_page(full, doc.work.reading)?;
+                Some(EndObservation::Comic { at })
+            }
+            EndObservation::Comic { .. } => None,
+            end @ EndObservation::Epub { .. } => Some(end),
+        }
+    }
+}
+
+/// Carry catalog-validated evidence into the exact projection this response
+/// uses. The registry may still be numbered from a different layout.
+pub(crate) fn observation_sent(
+    position: &Position,
+    view: &View,
+    slot: u32,
+    at: Option<&MemberPage>,
+) -> Option<EndObservation> {
+    let doc = view.sidecar();
+    let edition = doc.editions.get(&position.edition)?;
+    match position.end.as_ref()? {
+        EndObservation::Comic { at: original } => {
+            let full = view.full();
+            let exact = full
+                .editions
+                .get(&position.edition)?
+                .slot_of(original, full.work.reading);
+            if exact != Some(SlotOf::Exact(position.slot))
+                || position.at.as_ref() != Some(original)
+                || edition.slots(doc.work.reading).len().checked_sub(1) != Some(slot as usize)
+            {
+                return None;
+            }
+            Some(EndObservation::Comic { at: at?.clone() })
+        }
+        EndObservation::Epub { revision } => {
+            let [member] = edition.members.as_slice() else {
+                return None;
+            };
+            (edition.spreads.is_empty()
+                && *revision == EndObservation::epub_revision(&member.sha256, member.pages))
+            .then(|| EndObservation::Epub {
+                revision: revision.clone(),
+            })
+        }
+    }
 }
 
 /// What a position's `at` decides (settled call 9).

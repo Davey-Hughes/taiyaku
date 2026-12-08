@@ -9,6 +9,18 @@ use zip::write::SimpleFileOptions;
 use super::*;
 use crate::test_support::TempDir;
 
+#[test]
+fn a_stamp_requires_unix_identity_and_a_modification_time() {
+    let dir = TempDir::new("stamp-identity");
+    let stamp = FileStamp {
+        len: 1,
+        modified: Some(SystemTime::UNIX_EPOCH),
+        ..FileStamp::of_path(dir.path()).unwrap()
+    };
+    assert_eq!(stamp.identifies_file(), cfg!(unix));
+    assert!(!stamp.without_modification_time().identifies_file());
+}
+
 fn make_cbz(path: &Path, names: &[&str]) {
     let file = File::create(path).expect("create cbz");
     let mut writer = zip::ZipWriter::new(file);
