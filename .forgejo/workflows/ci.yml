@@ -41,21 +41,21 @@ env:
 # need either a composite action, which reintroduces the node problem, or a
 # script from the repository, which is not on disk until after the clone.
 #
-# Every job but `docker` carries `timeout-minutes: 10` (that one builds an
+# Every job but `docker` carries `timeout-minutes: 20` (that one builds an
 # image, takes 60, and says why where it sets it), and it is the outer half of a bound
 # that has two halves. `.config/nextest.toml` bounds a *test* — precisely, by
 # name, at 90 s. This bounds a *job*, which is the only thing that can catch a
 # hang outside a test: a stalled `curl` in one of the six tool-install steps
 # below, or a `cargo build` that never finishes. Neither subsumes the other.
 #
-# 10 minutes is the owner's ruling (O415); see docs/ci.md, "Build volumes, and
-# what a run keeps". Uniform across the five jobs rather than tuned per job,
-# because a per-job number has to be re-tuned as jobs shift.
+# 20 minutes is the owner's ruling, sized to the NAS runner's Rust jobs; see
+# docs/ci.md, "Bounding a test's runtime". Uniform across the five jobs rather
+# than tuned per job, because a per-job number has to be re-tuned as jobs shift.
 
 jobs:
   lint:
     runs-on: docker
-    timeout-minutes: 10
+    timeout-minutes: 20
     container:
       image: rust:1-trixie
       # The three names must match each runner's `container.valid_volumes`
@@ -170,7 +170,7 @@ jobs:
 
   test:
     runs-on: docker
-    timeout-minutes: 10
+    timeout-minutes: 20
     container:
       image: rust:1-trixie
       # As in `lint`, whose `volumes:` comment gives the reasons.
@@ -420,7 +420,7 @@ jobs:
   # job, and why RAR is a feature".
   default-features:
     runs-on: docker
-    timeout-minutes: 10
+    timeout-minutes: 20
     container:
       image: rust:1-trixie
       # As in `lint`, whose `volumes:` comment gives the reasons.
@@ -493,7 +493,7 @@ jobs:
   # this job only runs, never links against.
   wasm:
     runs-on: docker
-    timeout-minutes: 10
+    timeout-minutes: 20
     container:
       image: rust:1-trixie
       # As in `lint`, whose `volumes:` comment gives the reasons.
@@ -575,7 +575,7 @@ jobs:
   # ungated.
   web:
     runs-on: docker
-    timeout-minutes: 10
+    timeout-minutes: 20
     container:
       image: node:26-trixie
     steps:

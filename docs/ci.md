@@ -295,15 +295,22 @@ which is what makes a `slow-timeout` advisory rather than a kill:
 minutes, and a global kill would destroy that measurement every time
 someone ran one.
 
-`timeout-minutes: 10` on all five jobs bounds a **job** — the only thing that
+`timeout-minutes: 20` on all five jobs bounds a **job** — the only thing that
 can catch a hang outside a test, such as a stalled `curl` in one of the six
 tool-install steps across this file or a `cargo build` that never finishes.
-It is 10 minutes by the owner's ruling of 2026-11-20 (O415), applied
-uniformly rather than tuned per job. The slowest job in the forge's runs that
-"Build volumes, and what a run keeps" times is `test` on the NAS runner: 8 min
-25 s with its build volume empty (run 1026) and 6 min 44 s with it kept (run
-1028). Neither
-bound subsumes the other: the per-test bound cannot see a hang outside a test,
+It is 20 minutes by the owner's ruling of 2026-12-08, applied uniformly
+rather than tuned per job. It was 10 by the ruling of 2026-11-20 (O415), when
+the slowest job in the forge's runs that "Build volumes, and what a run keeps"
+times was `test` on the NAS runner: 8 min 25 s with its build volume empty
+(run 1026) and 6 min 44 s with it kept (run 1028). In fourteen `ci.yml` runs
+between 1471 and 1538, the NAS runner's `test` and `default-features` took 7.6
+to 9.1 minutes where they finished, and in runs 1471, 1497 and 1538 one of
+them reached 10 and was stopped; the desktop runner ran the same jobs in 2.4
+to 4.1 minutes. A job the bound stops ends on
+`context deadline exceeded` from the runner's reads of
+`/var/run/act/workflow/SUMMARY.md` and `pathcmd.txt`, which reads like a
+Docker fault and is not one. Neither bound subsumes the other: the per-test
+bound cannot see a hang outside a test,
 and a job timeout alone produces a red step naming nothing — the same defect
 this file already rejected once in `--fail-under-file-lines`'s own case, see
 "Proving the gate gates" below.
@@ -2228,8 +2235,9 @@ directory has therefore been seen only on a development machine, in the local
 runs below.
 
 **The job bound.** `timeout-minutes: 10` was sized before these figures, from a
-worst job of 134 s. It stays 10 minutes by the owner's ruling (O415), and
-"Bounding a test's runtime" gives that ruling as its reason.
+worst job of 134 s. It stayed 10 minutes by the owner's ruling (O415) and is 20
+by the owner's ruling of 2026-12-08; "Bounding a test's runtime" gives the
+reasons.
 
 **What was checked locally.** The script was run case by case in
 `rust:1-trixie` on scratch volumes:
