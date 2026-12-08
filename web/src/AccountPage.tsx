@@ -781,7 +781,12 @@ function AccountBody({
           (`docs/notes.md`, "Admin follow-ups"). */}
         {/* O154: one named group, as the grants below are one named group. */}
         <div className="settings-group" role="group" aria-label="Permissions">
-          <Row check label="Can download" help="Save whole editions as files.">
+          <Row
+            check
+            checkHitArea="row"
+            label="Can download"
+            help="Save whole editions as files."
+          >
             {(ids) => (
               <input
                 type="checkbox"
@@ -801,6 +806,7 @@ function AccountBody({
           </Row>
           <Row
             check
+            checkHitArea="row"
             label="Can stream"
             help="Read pages, in the browser or an OPDS app."
           >
@@ -820,6 +826,7 @@ function AccountBody({
           </Row>
           <Row
             check
+            checkHitArea="row"
             label="Can stamp"
             help="Write ComicInfo.xml into archives."
           >
@@ -955,6 +962,7 @@ function AccountBody({
                     <li key={library.id}>
                       <Row
                         check
+                        checkHitArea="row"
                         label={library.name}
                         help={
                           <span className="grant-dirs">

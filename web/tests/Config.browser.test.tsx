@@ -103,6 +103,8 @@ vi.mock('../src/libraries', async (importOriginal) => ({
   moveCost: vi.fn(),
   moveDir: vi.fn(),
   removeLibrary: vi.fn(),
+  setEachCopyAnEdition: vi.fn(),
+  setMatchByContent: vi.fn(),
   unlinkCost: vi.fn(),
 }))
 
@@ -6293,19 +6295,293 @@ describe('the way up from a page beneath a table', () => {
   )
 })
 
-/**
- * **A checkbox row's first line is a finger's 44 px tall under a coarse
- * pointer, and all of it is the target** (spec 2026-09-17 §7.1): an
- * account's three permissions, each library it is limited to, and a
- * directory's Keeps documents under .taiyaku/, every check row but New
- * library's Don’t scan yet (schedule Off), whose press writes nothing to count.
- * The label takes the line, the gap and the box's column included, and the
- * box is centred on it. Hit testing along the label's middle row and column
- * (`pressArea`) finds it from its start to the box, and a press a pixel inside
- * the top and the bottom of the 44 px, under the words and above and below
- * the box, one just above the box and one in the gap, each sends one write.
- * Per row, since one row's help can be taller than another's.
- */
+function firstLineCenter(text: Element): [number, number] {
+  const range = document.createRange()
+  range.selectNodeContents(text)
+  const line = range.getClientRects()[0]
+  return [(line.left + line.right) / 2, (line.top + line.bottom) / 2]
+}
+
+function checkboxPoints(row: HTMLElement): Record<string, [number, number]> {
+  const label = row.querySelector('.settings-row-label span')!
+  const help = row.querySelector('.settings-row-help')
+  const checkbox = row.querySelector('input[type="checkbox"]')!
+  const option = row.closest('.grant-list > li') ?? row
+  const box = row.closest('.settings-box')!.getBoundingClientRect()
+  const bounds = option.getBoundingClientRect()
+  const [labelX, labelY] = firstLineCenter(label)
+  const tick = checkbox.getBoundingClientRect()
+  return {
+    checkbox: [(tick.left + tick.right) / 2, (tick.top + tick.bottom) / 2],
+    label: [labelX, labelY],
+    upperPadding: [bounds.left + 4, bounds.top + 2],
+    lowerPadding: [bounds.left + 4, bounds.bottom - 2],
+    leftWhitespace: [box.left + 2, labelY],
+    rightWhitespace: [box.right - 2, labelY],
+    ...(help === null ? {} : { help: firstLineCenter(help) }),
+  }
+}
+
+describe('a checkbox option', () => {
+  it.each([
+    [1280, 'mouse'],
+    [390, 'phone'],
+  ] as const)(
+    'toggles from help and padding once, with one native keyboard stop at %i px',
+    async (width, device) => {
+      onTestFinished(pointerRulesAs(device))
+      await sized(width, 844)
+      vi.mocked(librariesApi.listLibraries).mockResolvedValue(holding(root()))
+      const write = vi.mocked(librariesApi.setMatchByContent)
+      const writeCopies = vi.mocked(librariesApi.setEachCopyAnEdition)
+      writeCopies.mockImplementation(async (id, on) => ({
+        id,
+        name: 'Manga',
+        match_by_content: write.mock.lastCall?.[1] ?? true,
+        each_copy_an_edition: on,
+      }))
+      const held = deferred<librariesApi.Patched>()
+      write
+        .mockImplementation(async (id, on) => ({
+          id,
+          name: 'Manga',
+          match_by_content: on,
+        }))
+        .mockReturnValueOnce(held.promise)
+      const host = await opened(LIBRARY)
+      await document.fonts.ready
+      const name = 'Match editions by page content'
+      const accessible = page.getByRole('checkbox', { name, exact: true })
+      const tick = host.querySelector<HTMLInputElement>(
+        '[name="match-by-content"]',
+      )!
+      const next = host.querySelector<HTMLInputElement>(
+        '[name="each-copy-an-edition"]',
+      )!
+      const row = tick.closest<HTMLElement>('.settings-row-check')!
+      await expect.element(accessible).toHaveAccessibleName(name)
+      await expect
+        .element(accessible)
+        .toHaveAccessibleDescription(
+          "Fingerprints this library's pages in the background, and joins volumes whose pages match as editions of one work.",
+        )
+      row.scrollIntoView({ block: 'center' })
+      const points = checkboxPoints(row)
+      for (const [area, point] of Object.entries(points)) {
+        const hit = document.elementFromPoint(...point)!
+        expect.soft(getComputedStyle(hit).cursor, area).toBe('pointer')
+      }
+      await pressAt(...points.checkbox)
+      expect(write).toHaveBeenCalledExactlyOnceWith(1, false)
+      await expect.element(accessible).toHaveAttribute('aria-disabled', 'true')
+      await pressAt(...points.lowerPadding)
+      await act(async () => tick.focus())
+      await act(async () => userEvent.keyboard(' '))
+      expect(write).toHaveBeenCalledTimes(1)
+      await act(async () =>
+        held.resolve({ id: 1, name: 'Manga', match_by_content: false }),
+      )
+      await expect.element(accessible).not.toBeChecked()
+
+      for (const [where, [x, y]] of Object.entries(points)) {
+        const sent = write.mock.calls.length
+        const on = !tick.checked
+        await pressAt(x, y)
+        expect.soft(write.mock.calls.length - sent, where).toBe(1)
+        expect.soft(tick.checked, where).toBe(on)
+      }
+
+      const copiesRow = next.closest<HTMLElement>('.settings-row-check')!
+      expect(row.getBoundingClientRect().bottom).toBeCloseTo(
+        copiesRow.getBoundingClientRect().top,
+      )
+      const matchingSent = write.mock.calls.length
+      const copiesSent = writeCopies.mock.calls.length
+      const matchOn = !tick.checked
+      await pressAt(...checkboxPoints(row).lowerPadding)
+      expect
+        .soft(
+          write.mock.calls.slice(matchingSent),
+          'above the divider: matching',
+        )
+        .toEqual([[1, matchOn]])
+      expect
+        .soft(
+          writeCopies.mock.calls.slice(copiesSent),
+          'above the divider: copies',
+        )
+        .toEqual([])
+
+      await pressAt(...checkboxPoints(copiesRow).upperPadding)
+      expect
+        .soft(
+          write.mock.calls.slice(matchingSent),
+          'below the divider: matching',
+        )
+        .toEqual([[1, matchOn]])
+      expect
+        .soft(
+          writeCopies.mock.calls.slice(copiesSent),
+          'below the divider: copies',
+        )
+        .toEqual([[1, true]])
+
+      await act(async () => next.focus())
+      await act(async () => userEvent.tab({ shift: true }))
+      await expect.element(accessible).toHaveFocus()
+      await act(async () => userEvent.tab())
+      expect(document.activeElement).toBe(next)
+      await act(async () => userEvent.tab({ shift: true }))
+      const sent = write.mock.calls.length
+      const on = !tick.checked
+      await act(async () => userEvent.keyboard(' '))
+      expect(write.mock.calls.slice(sent)).toEqual([[1, on]])
+    },
+  )
+
+  it('keeps a disabled checkbox off and leaves plain row padding inactive', async () => {
+    await sized(1280, 844)
+    const host = await settled(
+      <div className="config">
+        <Section title="Options">
+          <Row
+            check
+            checkHitArea="row"
+            label="Disabled option"
+            help="Unavailable"
+          >
+            {(ids) => <input type="checkbox" id={ids.control} disabled />}
+          </Row>
+          <Row check label="Plain option" help="Help is outside the label">
+            {(ids) => <input type="checkbox" id={ids.control} />}
+          </Row>
+        </Section>
+      </div>,
+    )
+    const rows = host.querySelectorAll<HTMLElement>('.settings-row-check')
+    const disabledPadding = checkboxPoints(rows[0]).lowerPadding
+    expect(document.elementFromPoint(...disabledPadding)).toBe(
+      rows[0].querySelector('label'),
+    )
+    for (const row of rows) {
+      const tick = row.querySelector('input')!
+      const padding = checkboxPoints(row).lowerPadding
+      expect(
+        getComputedStyle(document.elementFromPoint(...padding)!).cursor,
+      ).not.toBe('pointer')
+      await pressAt(...padding)
+      expect(tick.checked).toBe(false)
+    }
+    await pressAt(...checkboxPoints(rows[1]).label)
+    await expect
+      .element(page.getByRole('checkbox', { name: 'Plain option' }))
+      .toBeChecked()
+  })
+
+  it.each([
+    [NEW_LIBRARY, 'phone', 390],
+    [LIBRARY, 'mouse', 1280],
+    [LIBRARY, 'phone', 390],
+  ] as const)(
+    'asks for Off after pressing the option outside its words on %s with %s rules',
+    async (entry, device, width) => {
+      const making = entry === NEW_LIBRARY
+      onTestFinished(pointerRulesAs(device))
+      await sized(width, 844)
+      const path = '/srv/comics'
+      const library = holding(root()).libraries[0]
+      vi.mocked(librariesApi.listLibraries).mockResolvedValue({
+        libraries: [library],
+      })
+      vi.mocked(librariesApi.createLibrary).mockResolvedValue({
+        library,
+        added: [],
+      })
+      vi.mocked(librariesApi.addDir).mockResolvedValue({
+        root: root({ id: 4, path, scan_interval_secs: null }),
+        watching: null,
+        watch_reason: null,
+        interval_secs: null,
+        also_in: [],
+        schedule_kept: false,
+      })
+      const host = await opened(entry)
+      if (making) {
+        await typeInto(
+          host.querySelector<HTMLInputElement>('[name="library-name"]')!,
+          'Comics',
+        )
+      } else {
+        await press(host.querySelector('[name="add-dir"]')!)
+      }
+      await typeInto(
+        host.querySelector<HTMLInputElement>('[name="path"]')!,
+        path,
+      )
+      const option = host.querySelector<HTMLElement>(
+        making ? '.settings-row-check' : '.add-root > .scan-off',
+      )!
+      option.scrollIntoView({ block: 'center' })
+      let point: [number, number]
+      if (making) {
+        point = firstLineCenter(option.querySelector('.settings-row-help')!)
+      } else {
+        const target = option.getBoundingClientRect()
+        const padding = token('--space-1')
+        expect(parseFloat(getComputedStyle(option).paddingBlockEnd)).toBe(
+          padding,
+        )
+        if (device === 'phone') expect(target.height).toBe(44)
+        point = [target.right - 4, target.bottom - padding / 2]
+      }
+      expect(
+        getComputedStyle(document.elementFromPoint(...point)!).cursor,
+      ).toBe('pointer')
+      await pressAt(...point)
+      expect(librariesApi.createLibrary).not.toHaveBeenCalled()
+      expect(librariesApi.addDir).not.toHaveBeenCalled()
+      const send = making ? 'Make the library' : 'Add directory'
+      await act(async () =>
+        page.getByRole('button', { name: send, exact: true }).click(),
+      )
+      if (making) {
+        expect(librariesApi.createLibrary).toHaveBeenCalledExactlyOnceWith(
+          'Comics',
+          [path],
+          true,
+        )
+      } else {
+        expect(librariesApi.addDir).toHaveBeenCalledExactlyOnceWith(
+          1,
+          path,
+          true,
+        )
+      }
+    },
+  )
+
+  it('does not write when pressing the adjacent control outside a checkbox row', async () => {
+    onTestFinished(coarseRulesOn())
+    await sized(390, 844)
+    vi.mocked(librariesApi.listLibraries).mockResolvedValue(holding(root()))
+    const host = await opened(LIBRARY)
+    const add = host.querySelector('[name="add-dir"]')!
+    add.scrollIntoView({ block: 'center' })
+    await pressOn(add)
+    const path = host.querySelector<HTMLInputElement>(
+      '.add-root [name="path"]',
+    )!
+    path.scrollIntoView({ block: 'center' })
+    await pressOn(path)
+    expect(document.activeElement).toBe(path)
+    expect(
+      host.querySelector<HTMLInputElement>('.scan-off input')!.checked,
+    ).toBe(false)
+    expect(librariesApi.addDir).not.toHaveBeenCalled()
+    expect(librariesApi.setMatchByContent).not.toHaveBeenCalled()
+  })
+})
+
 describe('a checkbox row under a coarse pointer', () => {
   const sam = user({
     id: 2,
@@ -6318,11 +6594,16 @@ describe('a checkbox row under a coarse pointer', () => {
   it.each([
     [
       `${USERS}/sam`,
-      ['Can download', 'Can stream', 'Can stamp', 'Manga'],
+      [
+        ['Can download', [sam.id, { can_download: false }]],
+        ['Can stream', [sam.id, { can_stream: false }]],
+        ['Can stamp', [sam.id, { can_stamp: true }]],
+        ['Manga', [sam.id, { libraries: [] }]],
+      ],
       usersApi.patchUser,
     ],
-    [DIR, ['Keeps documents under .taiyaku/'], config.patchRoot],
-  ] as const)('on %s at 390 px', async (entry, words, write) => {
+    [DIR, [['Keeps documents under .taiyaku/', undefined]], config.patchRoot],
+  ] as const)('on %s at 390 px', async (entry, options, write) => {
     onTestFinished(coarseRulesOn())
     await sized(390, 844)
     vi.mocked(librariesApi.listLibraries).mockResolvedValue(holding(root()))
@@ -6333,81 +6614,39 @@ describe('a checkbox row under a coarse pointer', () => {
     await document.fonts.ready
     const rows = [...host.querySelectorAll<HTMLElement>('.settings-row-check')]
     expect(rows.map((row) => row.querySelector('label')?.textContent)).toEqual(
-      words,
+      options.map(([name]) => name),
     )
-    for (const row of rows) {
+    for (const [index, [name, payload]] of options.entries()) {
+      const row = rows[index]
       row.scrollIntoView({ block: 'center' })
       const label = row.querySelector('label.settings-row-label') as Element
-      const name = label.textContent ?? ''
-      const box = row.closest('.settings-box') as HTMLElement
-      const [at, tick, control, within] = [
-        label,
-        row.querySelector('input[type="checkbox"]') as Element,
-        row.querySelector('.settings-row-control') as Element,
-        box,
-      ].map((el) => el.getBoundingClientRect())
+      const checkbox = row.querySelector('input[type="checkbox"]')!
+      const at = label.getBoundingClientRect()
+      const tick = checkbox.getBoundingClientRect()
       const middle = at.top + at.height / 2
       const tickMiddle = tick.top + tick.height / 2
-      const gap = Number.parseFloat(getComputedStyle(row).columnGap)
-      /** The middle of the words' column, before the gap. */
-      const wordsX = (at.left + control.left - gap) / 2
       expect
         .soft(at.height, `${name}: the label's height`)
         .toBeGreaterThanOrEqual(44)
       expect
         .soft(tickMiddle - middle, `${name}: the box's centre`)
         .toBeCloseTo(0, 0)
-      const area = pressArea(label)
-      expect
-        .soft([area.top, area.bottom, area.left], `${name}: a press lands`)
-        .toEqual([
-          expect.closeTo(at.top, 1),
-          expect.closeTo(at.bottom, 1),
-          expect.closeTo(at.left, 1),
-        ])
-      // And up to the box, and no further: over the box a press lands on the
-      // box, not on the label its column lies over. Hit testing answers for
-      // a pixel, so an edge is found up to a pixel either side.
-      expect
-        .soft(
-          Math.abs(tick.left - area.right),
-          `${name}: a press lands up to the box`,
-        )
-        .toBeLessThan(1)
       expect
         .soft(
           document.elementFromPoint(tick.left + tick.width / 2, tickMiddle),
           `${name}: a press on the box`,
         )
-        .toBe(row.querySelector('input[type="checkbox"]'))
-      // Pressed through the box the row is drawn in, so that a press that
-      // misses the label is a press on what lies around it, and not refused.
-      // A press's position is from the box's padding edge, inside its border.
-      for (const [where, x, y] of [
-        ['at the top, under the words', wordsX, middle - 21],
-        ['at the bottom, under the words', wordsX, middle + 21],
-        ['in the gap', control.left - gap / 2, middle],
-        ['above the box', tick.left + tick.width / 2, tickMiddle - 21],
-        ['below the box', tick.left + tick.width / 2, tickMiddle + 21],
-        // Inside the box's own column, whose element wraps the box closely.
-        ['just above the box', tick.left + tick.width / 2, tick.top - 2],
-      ] as const) {
+        .toBe(checkbox)
+      for (const [where, [x, y]] of Object.entries(checkboxPoints(row))) {
         const sent = vi.mocked(write).mock.calls.length
-        await act(async () => {
-          await userEvent.click(box, {
-            position: {
-              x: x - within.left - box.clientLeft,
-              y: y - within.top - box.clientTop,
-            },
-          })
-          await new Promise((resolve) => setTimeout(resolve, 20))
-        })
-        expect
-          .soft(
-            vi.mocked(write).mock.calls.length - sent,
-            `${name}: a press ${where}`,
-          )
-          .toBe(1)
+        await pressAt(x, y)
+        const calls = vi.mocked(write).mock.calls.slice(sent)
+        const message = `${name}: a press ${where}`
+        if (payload === undefined) {
+          expect.soft(calls, message).toHaveLength(1)
+        } else {
+          expect.soft(calls, message).toEqual([payload])
+        }
       }
     }
   })

@@ -188,6 +188,7 @@ export function NewLibrary({
           </Row>
           <Row
             check
+            checkHitArea="row"
             label={SCAN_OFF_WORDS}
             help="A directory no other library holds is then scheduled Off: the server scans it only when Scan library or Scan directory is pressed, so its edition key and patterns can be set before its first scan. One another library holds keeps its schedule."
           >

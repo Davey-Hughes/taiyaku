@@ -37326,3 +37326,30 @@ no rule is kept.
   `work.volume`, which holds a hand volume, with the group's derived one, so
   once a person can give a standalone book a volume, neither path probe
   finds its row and only its unchanged bytes do.
+
+## O706 and O718: Configuration checkbox targets (2026-12-08)
+
+The owner asked for the whole Configuration checkbox option to take a
+press on 2026-11-23 (O718), and named Match editions by page content and
+Don’t scan yet on 2026-12-02 (O706). The approved scope includes help and
+padding while preserving native keyboard behavior, held saves and the
+separate enable and select controls in Rules.
+
+Opted-in rows extend the native label over the option while keeping help
+as the checkbox’s description. A grant’s list item owns its padding.
+Add directory’s wrapping label uses part of the fine-pointer row gap as
+padding, so it keeps the room the link message is laid out in.
+
+`Config.browser.test.tsx` presses the option at real Chromium coordinates,
+at 1280 px with fine pointer rules and 390 px with coarse pointer rules.
+Before the change, Matching help and padding sent no write and New library
+sent scanning on after a help press. The checks also cover native Tab and
+Space, held and disabled checkboxes, Off on both form submissions and the
+specific permission or grant sent by each account press. Removing Add
+directory’s block padding failed its geometry assertion; redirecting
+account presses to other controls still sent one write but failed the
+payload assertions. `RuleEditor.browser.test.tsx` checks that a press
+outside the drawn checkbox toggles the non-selected rule without selecting
+it. In the live preview, New Library help and Add directory padding both
+toggled their checkboxes and showed the hand cursor. Physical touch remains
+unverified.

@@ -1836,13 +1836,22 @@
 
 /* Don’t scan yet (schedule Off) (O275) on a line of its own beneath the
    picker's, so it reads as how the directory is added and not as a fourth
-   button; its words are a sentence beside the box, as `.checks` draws one. */
+   button; its words are a sentence beside the box, as `.checks` draws one.
+   Its padding takes part of the row gap so the picker keeps the same room
+   for a link's line. */
 .add-root > .scan-off {
   flex-basis: 100%;
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
+  margin-block: calc(-1 * var(--space-1));
+  padding-block: var(--space-1);
   font-size: var(--text-ui);
+}
+
+.add-root > .scan-off:has(> input:enabled),
+.add-root > .scan-off > input:enabled {
+  cursor: pointer;
 }
 
 /* The room the add form took as a link was said, less its directory
@@ -2922,6 +2931,11 @@
   .add-root > .scan-off {
     min-height: 44px;
     align-items: center;
+  }
+
+  .add-root > .scan-off {
+    box-sizing: border-box;
+    margin-block: 0;
   }
 
   /* The floor above makes a one-line directory row 44px and centres its

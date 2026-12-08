@@ -1542,6 +1542,7 @@ export function LibraryPage({
       <Section title="Matching">
         <Row
           check
+          checkHitArea="row"
           label={MATCH_WORDS}
           help="Fingerprints this library's pages in the background, and joins volumes whose pages match as editions of one work."
         >
@@ -1567,6 +1568,7 @@ export function LibraryPage({
         )}
         <Row
           check
+          checkHitArea="row"
           label={COPIES_WORDS}
           help="Where a volume is found more than once, shows every copy as an edition of its own (raw-2, raw-3, …) rather than its best copy with the rest kept as spares. Changing it rebuilds the editions at once."
         >
