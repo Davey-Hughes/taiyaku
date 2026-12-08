@@ -4822,7 +4822,7 @@ describe('Series, its View panel — spec §2', () => {
       ]
     })
 
-  it('holds Layout, Edition selector, Panel, Cover size, Always show aligned and Reset, in sentence case', async () => {
+  it('holds Layout, Edition selector, Panel, Cover size, Show full grid titles, Always show aligned and Reset, in sentence case', async () => {
     let host!: HTMLElement
     await act(async () => {
       host = mount(
@@ -4854,6 +4854,7 @@ describe('Series, its View panel — spec §2', () => {
       ['Edition selector', 'checkbox', []],
       ['Panel', 'SELECT', ['Off', 'Button', 'On-select']],
       ['Cover size', 'range', []],
+      ['Show full grid titles', 'checkbox', []],
       ['Always show aligned', 'checkbox', []],
     ])
     expect(

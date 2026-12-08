@@ -101,6 +101,9 @@ export function VolumeTile({
 }) {
   const { panel } = useBrowsePrefs()
   const mayDownload = useGate()?.who.can_download === true
+  const warning = (
+    <span className="unreadable">files missing — cannot be opened</span>
+  )
   // One download per tile (O283): at the foot of the open panel
   // where the tile has `i`, and otherwise on the cover's corner
   // in `i`'s place, so a reader with the panel off keeps one.
@@ -179,8 +182,13 @@ export function VolumeTile({
               counted={meta === undefined}
             />
             <span className="title">{w.title}</span>
-            {meta !== undefined && <span className="meta">{meta}</span>}{' '}
-            <span className="unreadable">files missing — cannot be opened</span>
+            {meta === undefined ? (
+              <> {warning}</>
+            ) : (
+              <span className="tile-count">
+                <span className="meta">{meta}</span> {warning}
+              </span>
+            )}
           </span>
         ) : (
           <VolumeReaderLink work={w}>

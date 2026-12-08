@@ -28,6 +28,7 @@ const start: DocumentStart = {
     seriesAndBooks: 'together',
     panel: 'button',
     alwaysShowAligned: false,
+    showFullGridTitles: false,
     theme: 'system',
     locale: 'en',
   },

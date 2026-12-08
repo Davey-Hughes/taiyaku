@@ -1387,9 +1387,19 @@ async function phoneAt(
     coverSize,
     anchors,
     panel,
-  }: { upright: boolean; coverSize: number; anchors: boolean; panel?: 'off' },
+    showFullGridTitles,
+  }: {
+    upright: boolean
+    coverSize: number
+    anchors: boolean
+    panel?: 'off'
+    showFullGridTitles?: boolean
+  },
 ) {
-  localStorage.setItem(BROWSE_KEY, JSON.stringify({ coverSize, panel }))
+  localStorage.setItem(
+    BROWSE_KEY,
+    JSON.stringify({ coverSize, panel, showFullGridTitles }),
+  )
   // The screen first, as a phone's faces one way from the start: the
   // keeper counts a turn by it.
   const turn = await screenTurns()
@@ -1697,6 +1707,7 @@ describe.each([
         upright: false,
         coverSize: 96,
         anchors,
+        showFullGridTitles: true,
       })
       // On its side 8 columns: cover 24 leads the fourth row of five, the
       // last holding one cover. Upright, with 3 columns, it stands within

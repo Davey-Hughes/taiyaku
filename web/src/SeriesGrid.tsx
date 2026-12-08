@@ -55,7 +55,6 @@ export function SeriesGrid({
   firstScreen?: number
 }) {
   const prefs = useBrowsePrefs()
-  const { alwaysShowAligned } = prefs
   const grid =
     firstScreen ??
     firstScreenCovers(coverSizeOf(prefs), window.innerWidth, window.innerHeight)
@@ -66,7 +65,6 @@ export function SeriesGrid({
     firstScreen: grid,
     library,
     state,
-    alwaysShowAligned,
   }
   if (!apart) return <TileList tiles={tiles} from={0} {...drawn} />
   const series = tiles.filter((t) => t.kind === 'series')
@@ -109,16 +107,14 @@ function TileList({
   firstScreen,
   library,
   state,
-  alwaysShowAligned,
 }: {
   tiles: readonly Tile[]
   from: number
   firstScreen: number
   library: number | undefined
   state: PanelState
-  /** View's choice, shared with the series page: the marks stay shown. */
-  alwaysShowAligned: boolean
 }) {
+  const { alwaysShowAligned, showFullGridTitles } = useBrowsePrefs()
   const list = useRef<HTMLUListElement>(null)
   useReseat(list, true)
   return (
@@ -126,6 +122,7 @@ function TileList({
       ref={list}
       className="grid"
       data-aligned={alwaysShowAligned ? 'always' : undefined}
+      data-full-titles={showFullGridTitles ? '' : undefined}
     >
       {tiles.map((t, i) => {
         const eager = from + i < firstScreen
