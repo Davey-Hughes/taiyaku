@@ -241,6 +241,9 @@ web/.vitest-attachments/
 
 # Deliberate images, one `!` line each.
 #
+# The outlined wordmark seal is the source for the generated browser ICO.
+!web/public/favicon.svg
+
 # The JPEG XL decoder's pages, references and sources, drawn by
 # crates/taiyaku-serve/fixtures/jxl/make.sh from fixed seeds: no published page.
 !crates/taiyaku-serve/fixtures/jxl/alpha.djxl.png
