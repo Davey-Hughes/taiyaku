@@ -712,7 +712,7 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
     // stores a write as it answers it, and answers the count's late, so
     // writes sent together would store the count over Off.
     await page.viewport(1280, 844)
-    let stored: number | null = 86400
+    let stored: number | null = 21600
     const writes: (number | null | undefined)[] = []
     let answered = 0
     vi.mocked(config.patchRoot).mockImplementation((_, patch) => {
@@ -734,13 +734,12 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       host.querySelector(
         `input[name="scan_schedule-3"][value="${value}"]`,
       ) as HTMLInputElement
-    const box = host.querySelector(
-      'input[name="scan_every"]',
-    ) as HTMLInputElement
-    expect(box.value).toBe('24')
+    const box = () =>
+      host.querySelector<HTMLInputElement>('input[name="scan_every"]')!
+    expect(box().value).toBe('6')
 
-    await userEvent.fill(box, '12')
-    await userEvent.click(radio('off'))
+    await act(() => userEvent.fill(box(), '12'))
+    await act(() => userEvent.click(radio('off')))
     await settleUntil('both writes answered', () => answered === 2, 2000)
     // The page reads the directory after each answer. The count's read brings
     // back this row's own write (`sentSchedules`), which draws nothing over
@@ -753,7 +752,8 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
     expect(writes).toEqual([43200, 0])
     expect(stored).toBe(0)
     expect(radio('off').checked).toBe(true)
-    expect(host.querySelector('input[name="scan_every"]')).toBeNull()
+    expect(box().disabled).toBe(true)
+    expect(box().value).toBe('')
   })
 
   describe('the Scan schedule’s radios, with real keys and a real pointer', () => {
@@ -762,9 +762,15 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       [420, '7m'],
       [0, 'off'],
       [null, 'automatic'],
-      [86400, '24h'],
-      [1440, '24m'],
+      [86400, '1d'],
+      [14400, '4h'],
+      [7200, '2h'],
+      [21600, '6h'],
+      [518400, '6d'],
+      [360, '6m'],
       [300, '5m'],
+      [600000000060, '10000000001m'],
+      [9_223_372_036_854_775_000, '153722867280912930m'],
     ])
     /** The radio a stored interval is drawn as, as `RootRow` reads it. */
     const choiceOf = (stored: number | null) =>
@@ -779,16 +785,21 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       late = 0,
       from = 420 as number | null,
       focus = 'every',
+      width = 1280,
+      scanned = false,
+      nextEvery = '2026-11-11 12:00:00',
+      waitForSave = async () => {},
     } = {}) {
-      await page.viewport(1280, 844)
+      await sized(width, 844)
       const store = {
         stored: from,
         writes: [] as (number | null | undefined)[],
         answered: 0,
       }
-      vi.mocked(config.patchRoot).mockImplementation((_, patch) => {
+      vi.mocked(config.patchRoot).mockImplementation(async (_, patch) => {
         store.writes.push(patch.scan_interval_secs)
         const after = store.writes.length === 1 ? late : 0
+        await waitForSave()
         return new Promise((resolve) => {
           setTimeout(() => {
             store.stored = patch.scan_interval_secs ?? null
@@ -797,20 +808,34 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
           }, after)
         })
       })
+      const storedRoot = () =>
+        root({
+          scan_interval_secs: store.stored,
+          ...(scanned && {
+            last_scan_at: '2026-11-10 12:00:00',
+            last_scan_status: 'ok',
+            next_scan_at:
+              store.stored === 0
+                ? null
+                : store.stored === null
+                  ? '2026-11-10 12:15:00'
+                  : nextEvery,
+          }),
+        })
       vi.mocked(librariesApi.listLibraries).mockImplementation(async () =>
-        holding(root({ scan_interval_secs: store.stored })),
+        holding(storedRoot()),
       )
       vi.mocked(config.listRoots).mockImplementation(async () => ({
-        roots: [root({ scan_interval_secs: store.stored })],
+        roots: [storedRoot()],
       }))
       const host = await opened(DIR)
       const radio = (value: string) =>
         host.querySelector(
           `input[name="scan_schedule-3"][value="${value}"]`,
         ) as HTMLInputElement
-      const fact = () =>
+      const fact = (label = 'scan every') =>
         [...host.querySelectorAll('.regime > div')]
-          .find((one) => one.querySelector('dt')?.textContent === 'scan every')
+          .find((one) => one.querySelector('dt')?.textContent === label)
           ?.querySelector('dd')?.textContent
       /** The radio checked, Every's count and unit, and the facts' word. */
       const drawn = () => [
@@ -844,11 +869,229 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       expect([radio(focus).checked, fact()]).toEqual([true, WORDS.get(from)])
       // A real click on words that take no focus gives the test's frame
       // focus, so that the keys pressed next reach the page.
-      await userEvent.click(host.querySelector('.regime dt') as HTMLElement)
+      await act(async () =>
+        userEvent.click(host.querySelector('.regime dt') as HTMLElement),
+      )
       await act(async () => radio(focus).focus())
       expect(document.activeElement).toBe(radio(focus))
-      return { host, store, radio, drawn, landed }
+      return { host, store, radio, drawn, landed, fact }
     }
+
+    it.each([
+      [454, 600000000060, '10000000001m'],
+      [390, 9_223_372_036_854_775_000, '153722867280912930m'],
+    ] as const)(
+      'keeps the form stationary after a wider authoritative refill at %ipx',
+      async (width, interval, summary) => {
+        onTestFinished(coarseRulesOn())
+        const saved = deferred<undefined>()
+        const { host, store, radio, drawn, landed, fact } = await scheduled({
+          from: null,
+          focus: 'automatic',
+          width,
+          scanned: true,
+          nextEvery: '9999-12-31 23:59:59',
+          waitForSave: () => saved.promise,
+        })
+        await document.fonts.ready
+        const schedule = radio('automatic').closest('.settings-box')!
+        const main = host.querySelector('main')!
+        const measure = () => {
+          const { top, left, width, height } = schedule.getBoundingClientRect()
+          return {
+            top,
+            left,
+            width,
+            height,
+            scroll: [
+              window.scrollX,
+              window.scrollY,
+              main.scrollLeft,
+              main.scrollTop,
+            ],
+          }
+        }
+        const before = measure()
+        vi.mocked(config.listRoots).mockResolvedValueOnce({
+          roots: [root({ scan_interval_secs: interval })],
+        })
+        await act(async () => radio('every').click())
+        await settleUntil(
+          'the wider interval is being saved',
+          () => store.writes.length === 1,
+          2000,
+        )
+        expect(store.writes).toEqual([interval])
+        expect(drawn()).toEqual([
+          'every',
+          summary.slice(0, -1),
+          'minutes',
+          'automatic',
+        ])
+        expect(measure(), 'after authoritative read').toEqual(before)
+        await flush(() => saved.resolve(undefined))
+        await landed('wider interval saved and drawn', 'every')
+        expect(fact()).toBe(summary)
+        expect(fact('next scan')).toBe('9999-12-31 23:59:59 UTC')
+        expect(measure(), 'after saved summary').toEqual(before)
+        const facts = host.querySelector('.regime')!
+        expect(facts.scrollWidth).toBeLessThanOrEqual(facts.clientWidth)
+        assertNoSidewaysScroll(host)
+      },
+    )
+
+    it.each([
+      [1280, 'mouse', false],
+      [390, 'phone', false],
+      [1280, 'mouse', true],
+      [390, 'phone', true],
+    ] as const)(
+      'keeps Every’s controls and the row below stationary across choices and saved facts at %ipx (%s, previously scanned: %s)',
+      async (width, device, scanned) => {
+        onTestFinished(pointerRulesAs(device))
+        let saved = deferred<undefined>()
+        const { host, radio, drawn, landed, fact } = await scheduled({
+          from: null,
+          focus: 'automatic',
+          width,
+          scanned,
+          waitForSave: () => saved.promise,
+        })
+        await document.fonts.ready
+        const count = page.getByRole('spinbutton', { name: 'Scan every' })
+        const unit = page.getByRole('combobox', { name: 'Scan every unit' })
+        await expect.element(count).toBeVisible()
+        await expect.element(unit).toBeVisible()
+        const group = page
+          .getByRole('radiogroup', { name: 'Scan schedule' })
+          .element()
+        const every = radio('every')
+        const next = host.querySelector('textarea[name="exclude_globs"]')!
+        const settings = group.closest('.settings-box')!
+        const main = host.querySelector('main')!
+        const scroll = () => [
+          window.scrollX,
+          window.scrollY,
+          main.scrollLeft,
+          main.scrollTop,
+        ]
+        const beforeScroll = scroll()
+        const elements = () => [
+          radio('automatic'),
+          every,
+          radio('off'),
+          count.element(),
+          unit.element(),
+          next.closest('.settings-row')!,
+        ]
+        const measure = () => {
+          const inside = settings.getBoundingClientRect()
+          const bounds = elements().map((el) => el.getBoundingClientRect())
+          for (const rect of bounds) {
+            expect(rect.width).toBeGreaterThan(0)
+            expect(rect.height).toBeGreaterThan(0)
+            expect(rect.left).toBeGreaterThanOrEqual(inside.left - 0.5)
+            expect(rect.right).toBeLessThanOrEqual(inside.right + 0.5)
+            expect(rect.top).toBeGreaterThanOrEqual(inside.top - 0.5)
+            expect(rect.bottom).toBeLessThanOrEqual(inside.bottom + 0.5)
+          }
+          for (const rect of bounds.slice(3, 5)) {
+            expect(rect.top).toBeLessThan(bounds[1].bottom)
+            expect(rect.bottom).toBeGreaterThan(bounds[1].top)
+          }
+          assertNoSidewaysScroll(host)
+          expect(settings.scrollWidth).toBeLessThanOrEqual(settings.clientWidth)
+          return bounds
+        }
+        const baseline = measure()
+        const expectStationary = (phase: string) => {
+          expect(scroll(), phase).toEqual(beforeScroll)
+          measure().forEach((rect, control) => {
+            for (const edge of ['top', 'left', 'width', 'height'] as const) {
+              expect(
+                Math.abs(rect[edge] - baseline[control][edge]),
+                `${phase}: control or row ${control + 1} ${edge}`,
+              ).toBeLessThanOrEqual(0.5)
+            }
+          })
+        }
+        for (const [choice, summary, nextScan] of [
+          ['every', '1d', '2026-11-11 12:00:00 UTC'],
+          ['off', 'off', 'off'],
+          ['automatic', 'automatic', '2026-11-10 12:15:00 UTC'],
+        ]) {
+          saved = deferred<undefined>()
+          const oldSummary = fact()
+          // The DOM click changes the radio without moving keyboard focus or
+          // scrolling. Tab and arrow behavior have their own test below.
+          await act(async () => radio(choice).click())
+          expect(drawn()[0]).toBe(choice)
+          expect(fact()).toBe(oldSummary)
+          expectStationary(`${choice} selected`)
+          await flush(() => saved.resolve(undefined))
+          await landed(`${choice} answered and read`, choice)
+          expect(fact()).toBe(summary)
+          expect(fact('last scan')).toBe(
+            scanned
+              ? '2026-11-10 12:00:00 UTC\u00a0·\u00a0ok'
+              : choice === 'off'
+                ? 'never\u00a0·\u00a0until Scan is pressed'
+                : 'never',
+          )
+          expect(fact('next scan')).toBe(
+            scanned || choice === 'off' ? nextScan : 'due',
+          )
+          expectStationary(`${choice} saved`)
+        }
+      },
+    )
+
+    it.each([
+      [1280, 'mouse'],
+      [390, 'phone'],
+    ] as const)(
+      'tabs through Every’s fields only when enabled at %ipx (%s)',
+      async (width, device) => {
+        onTestFinished(pointerRulesAs(device))
+        const { host, radio, drawn, landed } = await scheduled({
+          from: null,
+          focus: 'automatic',
+          width,
+        })
+        const count = page.getByRole('spinbutton', { name: 'Scan every' })
+        const unit = page.getByRole('combobox', { name: 'Scan every unit' })
+        const next = host.querySelector('textarea[name="exclude_globs"]')!
+        for (const choice of ['automatic', 'every', 'off']) {
+          if (!radio(choice).checked) {
+            await act(() => userEvent.keyboard('{ArrowDown}'))
+            await landed(`${choice} answered and read`, choice)
+          }
+          await expect.element(count).toBeVisible()
+          await expect.element(unit).toBeVisible()
+          const enabled = choice === 'every'
+          expect(drawn().slice(0, 3)).toEqual(
+            enabled ? ['every', '1', 'days'] : [choice, '', 'minutes'],
+          )
+          expect(document.activeElement).toBe(radio(choice))
+          await act(() => userEvent.keyboard('{Shift>}{Tab}{/Shift}{Tab}'))
+          expect(document.activeElement).toBe(radio(choice))
+          if (enabled) {
+            await expect.element(count).toBeEnabled()
+            await expect.element(unit).toBeEnabled()
+            await act(() => userEvent.keyboard('{Tab}'))
+            expect(document.activeElement).toBe(count.element())
+            await act(() => userEvent.keyboard('{Tab}'))
+            expect(document.activeElement).toBe(unit.element())
+          } else {
+            await expect.element(count).toBeDisabled()
+            await expect.element(unit).toBeDisabled()
+          }
+          await act(() => userEvent.keyboard('{Tab}'))
+          expect(document.activeElement).toBe(next)
+          await act(async () => radio(choice).focus())
+        }
+      },
+    )
 
     it('saves Off at ArrowDown, then Every 7 minutes again at ArrowUp, its count refilled, the facts the store’s after each', async () => {
       const { store, radio, drawn, landed } = await scheduled()
@@ -858,7 +1101,7 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       await landed('Off answered and read', 'off')
       expect(store.writes).toEqual([0])
       expect(store.stored).toBe(0)
-      expect(drawn()).toEqual(['off', undefined, undefined, 'off'])
+      expect(drawn()).toEqual(['off', '', 'minutes', 'off'])
 
       await userEvent.keyboard('{ArrowUp}')
       await landed('Every answered and read', 'every')
@@ -879,7 +1122,7 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       expect(drawn()).toEqual(['every', '7', 'minutes', '7m'])
     })
 
-    it('saves Every 24 hours at ArrowDown from Automatic with no interval kept, and again at ArrowUp back from Off', async () => {
+    it('saves Every one day at ArrowDown from Automatic with no interval kept, and again at ArrowUp back from Off', async () => {
       const { store, radio, drawn, landed } = await scheduled({
         from: null,
         focus: 'automatic',
@@ -889,20 +1132,20 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       await landed('Every answered and read', 'every')
       expect(store.writes).toEqual([86400])
       expect(store.stored).toBe(86400)
-      expect(drawn()).toEqual(['every', '24', 'hours', '24h'])
+      expect(drawn()).toEqual(['every', '1', 'days', '1d'])
 
       await userEvent.keyboard('{ArrowDown}')
       await landed('Off answered and read', 'off')
-      expect(drawn()).toEqual(['off', undefined, undefined, 'off'])
+      expect(drawn()).toEqual(['off', '', 'minutes', 'off'])
       await userEvent.keyboard('{ArrowUp}')
       await landed('Every answered and read again', 'every')
       expect(store.writes).toEqual([86400, 0, 86400])
       expect(store.stored).toBe(86400)
-      expect(drawn()).toEqual(['every', '24', 'hours', '24h'])
+      expect(drawn()).toEqual(['every', '1', 'days', '1d'])
       expect(document.activeElement).toBe(radio('every'))
     })
 
-    it('sends nothing for 12 typed into Every’s box while its 24 hours is out, once that is refused, nor as the page goes, and draws Automatic again', async () => {
+    it('sends nothing for 12 typed into Every’s box while its one day is out, once that is refused, nor as the page goes, and draws Automatic again', async () => {
       await page.viewport(1280, 844)
       let stored: number | null = null
       const writes: (number | null | undefined)[] = []
@@ -927,9 +1170,13 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       const box = () =>
         host.querySelector<HTMLInputElement>('input[name="scan_every"]')
 
-      await userEvent.click(radio('every'))
-      await settleUntil('the box drawn', () => box() !== null, 2000)
-      await userEvent.fill(box() as HTMLInputElement, '12')
+      await act(() => userEvent.click(radio('every')))
+      await settleUntil(
+        'the box enabled',
+        () => box()?.disabled === false,
+        2000,
+      )
+      await act(() => userEvent.fill(box() as HTMLInputElement, '12'))
       expect(document.activeElement).toBe(box())
       await act(async () =>
         day.reject(
@@ -940,12 +1187,15 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       )
       await settleUntil(
         'Automatic drawn again',
-        () => radio('automatic').checked && box() === null,
+        () => radio('automatic').checked && box()?.disabled === true,
         2000,
       )
-      // Chromium blurs the box as React's commit takes it away, and React
-      // hands that blur to no handler; a write sent from it would be out by
-      // now.
+      expect(box()?.value).toBe('')
+      expect(
+        host.querySelector<HTMLSelectElement>('select[name="scan_every_unit"]')
+          ?.disabled,
+      ).toBe(true)
+      // A write sent during the redraw would be out by now.
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 200))
       })
@@ -960,43 +1210,182 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
       expect(stored).toBeNull()
     })
 
-    it('saves Every 24 hours at a click from Automatic, then its count in minutes at a change of unit, refuses 4 minutes in its sentence and sends nothing, and saves 5 minutes as 300', async () => {
-      const { host, store, radio, drawn, landed } = await scheduled({
-        from: null,
-        focus: 'automatic',
+    it.each([
+      [86400, 300, '5', '5m'],
+      [14400, 300, '5', '5m'],
+      [21600, 360, '6', '6m'],
+    ] as const)(
+      'saves %i seconds as a valid minute interval when choosing minutes',
+      async (from, seconds, count, summary) => {
+        const { host, store, drawn, landed } = await scheduled({ from })
+        const unit = host.querySelector<HTMLSelectElement>(
+          'select[name="scan_every_unit"]',
+        )!
+        await userEvent.selectOptions(unit, 'minutes')
+        expect(store.writes).toEqual([seconds])
+        await landed('minutes answered and read', 'every')
+        expect(drawn()).toEqual(['every', count, 'minutes', summary])
+        await expect.element(page.getByRole('alert')).not.toBeInTheDocument()
+      },
+    )
+
+    it.each(['pointer', 'keyboard'])(
+      'saves the typed count in the new unit after moving to the picker by %s',
+      async (method) => {
+        const { store, drawn, landed } = await scheduled({ from: 420 })
+        const count = page.getByRole('spinbutton', { name: 'Scan every' })
+        const unit = page.getByRole('combobox', { name: 'Scan every unit' })
+        await act(() => userEvent.fill(count, '2'))
+        if (method === 'pointer') await act(() => unit.click())
+        else await act(() => userEvent.keyboard('{Tab}'))
+        expect(document.activeElement).toBe(unit.element())
+        expect(drawn()).toEqual(['every', '2', 'minutes', '7m'])
+        expect(store.writes).toEqual([])
+
+        if (method === 'pointer') {
+          await act(() => userEvent.selectOptions(unit, 'hours'))
+        } else {
+          await act(() => userEvent.keyboard('{ArrowDown}'))
+        }
+        expect(store.writes).toEqual([7200])
+        await landed('two hours answered and read', 'every')
+        expect(drawn()).toEqual(['every', '2', 'hours', '2h'])
+        expect(store.writes).toEqual([7200])
+      },
+    )
+
+    it('commits in the old unit when tabbing out of the picker without changing it', async () => {
+      const { store, drawn, landed } = await scheduled({ from: 420 })
+      const count = page.getByRole('spinbutton', { name: 'Scan every' })
+      const unit = page.getByRole('combobox', { name: 'Scan every unit' })
+      await act(() => userEvent.fill(count, '2'))
+      await act(() => userEvent.keyboard('{Tab}{Shift>}{Tab}{/Shift}{Tab}'))
+      expect(document.activeElement).toBe(unit.element())
+      expect(drawn()).toEqual(['every', '2', 'minutes', '7m'])
+      expect(store.writes).toEqual([])
+
+      await act(() => userEvent.keyboard('{Tab}'))
+      await landed('five minutes answered and read', 'every')
+      expect(drawn()).toEqual(['every', '5', 'minutes', '5m'])
+      expect(store.writes).toEqual([300])
+    })
+
+    it('stops the minutes field at the minimum and restores a typed lower count', async () => {
+      const { store } = await scheduled({ from: 300 })
+      const count = page.getByRole('spinbutton', {
+        name: 'Scan every',
+        exact: true,
       })
+      await count.click()
+      await userEvent.keyboard('{ArrowDown}')
+      await expect.element(count).toHaveValue(5)
+      for (const typed of ['4', '4.5']) {
+        await userEvent.fill(count, typed)
+        await userEvent.keyboard('{Tab}{Tab}')
+        await expect.element(count).toHaveValue(5)
+      }
+      await expect.element(page.getByRole('alert')).not.toBeInTheDocument()
+      expect(store.writes).toEqual([])
+    })
+
+    it.each([1280, 390])(
+      'keeps the schedule still through an invalid count at %ipx',
+      async (width) => {
+        const { host, store, drawn } = await scheduled({ from: 300, width })
+        const unit = host.querySelector<HTMLSelectElement>(
+          'select[name="scan_every_unit"]',
+        )!
+        const schedule = unit.closest('.settings-row')!
+        const next = schedule.nextElementSibling!
+        const main = host.querySelector('main')!
+        const positions = () =>
+          [unit, schedule, next].map(
+            (element) =>
+              element.getBoundingClientRect().top + main.scrollTop + scrollY,
+          )
+        await document.fonts.ready
+        const before = positions()
+        expect(Array.from(unit.options, (option) => option.text)).toEqual([
+          'minutes',
+          'hours',
+          'days',
+        ])
+
+        const count = page.getByRole('spinbutton', {
+          name: 'Scan every',
+          exact: true,
+        })
+        await userEvent.fill(count, '5.5')
+        await userEvent.keyboard('{Tab}{Tab}')
+        const alert = page
+          .getByRole('alert')
+          .filter({ hasText: 'at least 5 minutes' })
+        await expect.element(alert).toBeVisible()
+        expect(positions()).toEqual(before)
+        expect(
+          schedule
+            .querySelector('.settings-row-help')
+            ?.contains(alert.element()),
+        ).toBe(true)
+        expect(alert.element().textContent).toBe(
+          'Use a whole number, at least 5 minutes.',
+        )
+        const warningStyle = getComputedStyle(alert.element())
+        expect(Number(warningStyle.fontWeight)).toBeGreaterThanOrEqual(600)
+        const countStyle = getComputedStyle(count.element())
+        expect(warningStyle.color).toBe(tokenColour(schedule, '--danger'))
+        expect(warningStyle.color).toBe(countStyle.borderTopColor)
+        expect(countStyle.boxShadow).toContain('inset')
+        await expect
+          .element(count)
+          .toHaveAccessibleDescription(
+            'Use a whole number, at least 5 minutes. With Off, the server scans it only when Scan directory or Scan library is pressed.',
+          )
+        expect(store.writes).toEqual([])
+
+        await userEvent.fill(count, '5')
+        await userEvent.keyboard('{Tab}{Tab}')
+        await expect.element(alert).not.toBeInTheDocument()
+        expect(positions()).toEqual(before)
+        expect(drawn()).toEqual(['every', '5', 'minutes', '5m'])
+        expect(store.writes).toEqual([])
+      },
+    )
+
+    it('keeps the count when changing units, refuses a fraction and saves the minimum', async () => {
+      const { host, store, drawn, landed } = await scheduled({ from: 21600 })
       const box = () =>
         host.querySelector('input[name="scan_every"]') as HTMLInputElement
+      const unit = host.querySelector(
+        'select[name="scan_every_unit"]',
+      ) as HTMLElement
       const alerts = () =>
         [...host.querySelectorAll('[role="alert"]')].map(
           (one) => one.textContent,
         )
 
-      await userEvent.click(radio('every'))
-      await landed('Every answered and read', 'every')
-      expect(store.writes).toEqual([86400])
-      expect(drawn()).toEqual(['every', '24', 'hours', '24h'])
+      expect(drawn()).toEqual(['every', '6', 'hours', '6h'])
 
-      await userEvent.selectOptions(
-        host.querySelector('select[name="scan_every_unit"]') as HTMLElement,
-        'minutes',
-      )
+      await userEvent.selectOptions(unit, 'days')
+      await landed('days answered and read', 'every')
+      expect(store.writes).toEqual([518400])
+      expect(drawn()).toEqual(['every', '6', 'days', '6d'])
+
+      await userEvent.selectOptions(unit, 'minutes')
       await landed('minutes answered and read', 'every')
-      expect(store.writes).toEqual([86400, 1440])
-      expect(drawn()).toEqual(['every', '24', 'minutes', '24m'])
+      expect(store.writes).toEqual([518400, 360])
+      expect(drawn()).toEqual(['every', '6', 'minutes', '6m'])
 
-      await userEvent.fill(box(), '4')
-      await userEvent.keyboard('{Tab}')
+      await userEvent.fill(box(), '5.5')
+      await userEvent.keyboard('{Tab}{Tab}')
       await settleUntil('the refusal drawn', () => alerts().length > 0, 2000)
-      expect(alerts()).toEqual([
-        'Every has to be a whole number of minutes or hours, at least 5 minutes.',
-      ])
-      expect(store.writes).toEqual([86400, 1440])
+      expect(alerts()).toEqual(['Use a whole number, at least 5 minutes.'])
+      expect(store.writes).toEqual([518400, 360])
 
       await userEvent.fill(box(), '5')
-      await userEvent.keyboard('{Tab}')
+      await userEvent.keyboard('{Tab}{Tab}')
       await landed('5 minutes answered and read', 'every')
-      expect(store.writes).toEqual([86400, 1440, 300])
+      expect(store.writes).toEqual([518400, 360, 300])
       expect(store.stored).toBe(300)
       expect(drawn()).toEqual(['every', '5', 'minutes', '5m'])
       expect(alerts()).toEqual([])
@@ -1166,13 +1555,13 @@ describe('a library’s Directories table, with its Overlaps column', () => {
       [
         [
           LONG,
-          'Scan every: 24h',
+          'Scan every: 1d',
           'Last scan: 2026-10-01 10:00:00 UTC\u00a0·\u00a0failed',
           'Overlaps: Shared, Inside, Around',
         ],
         [
           '/mnt/user/media/Manga/Chapters',
-          'Scan every: 24h',
+          'Scan every: 1d',
           'Last scan: Never',
           'Overlaps: Inside',
         ],
@@ -1319,7 +1708,7 @@ describe('the Libraries pages at a phone’s width', () => {
       LIBRARY,
       '.library-page .dir-table',
       [
-        ['/srv/manga', 'Scan every: 24h', 'Last scan: Never', ''],
+        ['/srv/manga', 'Scan every: 1d', 'Last scan: Never', ''],
         [
           '/srv/chapters',
           'Scan every: automatic',

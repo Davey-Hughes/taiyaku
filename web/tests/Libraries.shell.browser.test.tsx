@@ -3441,55 +3441,68 @@ describe('Move… in its dialog, in the real Shell', () => {
     expect(doc.scrollWidth).toBeLessThanOrEqual(doc.clientWidth)
   })
 
-  it('keeps the Scan schedule’s radios, Every’s count and its unit inside the box at 390, the count and its unit on Every’s line, and nothing scrolling sideways', async () => {
-    // Light novels' directory is scanned daily, so Every is chosen and its
-    // count and unit are drawn.
-    const host = await shell(390, 844, NOVELS_DIR_PAGE)
-    const dirPage = host.querySelector('.dir-page') as HTMLElement
-    const scanned = section(host, 'How it is scanned')
-    const schedule = row(scanned, 'Scan schedule')
-    const choices = [
-      ...schedule.querySelectorAll<HTMLElement>('.settings-choices label'),
-    ]
-    expect(choices.map((label) => label.textContent)).toEqual([
-      'Automatic',
-      'Every',
-      'Off',
-    ])
-    const box = schedule.querySelector(
-      'input[name="scan_every"]',
-    ) as HTMLElement
-    const unit = schedule.querySelector(
-      'select[name="scan_every_unit"]',
-    ) as HTMLElement
-    expect([box, unit].map((el) => el instanceof HTMLElement)).toEqual([
-      true,
-      true,
-    ])
+  it.each([
+    ['Every', 86400],
+    ['Off', 0],
+  ] as const)(
+    'keeps the Scan schedule inside its box without sideways scrolling or wrapping Every’s fields at 390 with %s chosen',
+    async (choice, scan_interval_secs) => {
+      vi.mocked(librariesApi.listLibraries).mockResolvedValue({
+        libraries: [
+          { ...NOVELS, dirs: [{ ...NOVELS.dirs[0], scan_interval_secs }] },
+          MANGA,
+        ],
+      })
+      const host = await shell(390, 844, NOVELS_DIR_PAGE)
+      const dirPage = host.querySelector('.dir-page') as HTMLElement
+      const scanned = section(host, 'How it is scanned')
+      const schedule = row(scanned, 'Scan schedule')
+      const choices = [
+        ...schedule.querySelectorAll<HTMLElement>('.settings-choices label'),
+      ]
+      expect(choices.map((label) => label.textContent)).toEqual([
+        'Automatic',
+        'Every',
+        'Off',
+      ])
+      expect(
+        schedule.querySelector('input:checked')?.closest('label')?.textContent,
+      ).toBe(choice)
+      const box = schedule.querySelector(
+        'input[name="scan_every"]',
+      ) as HTMLElement
+      const unit = schedule.querySelector(
+        'select[name="scan_every_unit"]',
+      ) as HTMLElement
+      expect([box, unit].map((el) => el instanceof HTMLElement)).toEqual([
+        true,
+        true,
+      ])
 
-    const inside = (
-      scanned.querySelector('.settings-box') as HTMLElement
-    ).getBoundingClientRect()
-    for (const el of [...choices, box, unit]) {
-      const at = el.getBoundingClientRect()
-      expect(at.left).toBeGreaterThanOrEqual(inside.left - 0.5)
-      expect(at.right).toBeLessThanOrEqual(inside.right + 0.5)
-    }
-    // On Every's line: each after the one before it, and level with Every's
-    // label, not wrapped beneath it.
-    const every = choices[1].getBoundingClientRect()
-    let before = every
-    for (const el of [box, unit]) {
-      const at = el.getBoundingClientRect()
-      expect(at.left).toBeGreaterThanOrEqual(before.right - 0.5)
-      expect(at.top).toBeLessThan(every.bottom)
-      expect(at.bottom).toBeGreaterThan(every.top)
-      before = at
-    }
-    expect(dirPage.scrollWidth).toBeLessThanOrEqual(dirPage.clientWidth)
-    const doc = document.documentElement
-    expect(doc.scrollWidth).toBeLessThanOrEqual(doc.clientWidth)
-  })
+      const inside = (
+        scanned.querySelector('.settings-box') as HTMLElement
+      ).getBoundingClientRect()
+      for (const el of [...choices, box, unit]) {
+        const at = el.getBoundingClientRect()
+        expect(at.left).toBeGreaterThanOrEqual(inside.left - 0.5)
+        expect(at.right).toBeLessThanOrEqual(inside.right + 0.5)
+      }
+      // On Every's line: each after the one before it, and level with Every's
+      // label, not wrapped beneath it.
+      const every = choices[1].getBoundingClientRect()
+      let before = every
+      for (const el of [box, unit]) {
+        const at = el.getBoundingClientRect()
+        expect(at.left).toBeGreaterThanOrEqual(before.right - 0.5)
+        expect(at.top).toBeLessThan(every.bottom)
+        expect(at.bottom).toBeGreaterThan(every.top)
+        before = at
+      }
+      expect(dirPage.scrollWidth).toBeLessThanOrEqual(dirPage.clientWidth)
+      const doc = document.documentElement
+      expect(doc.scrollWidth).toBeLessThanOrEqual(doc.clientWidth)
+    },
+  )
 
   it('grows Move…’s dialog down to the page’s gutter above the window’s foot at 1280, its top where it opened, and then scrolls inside itself', async () => {
     const host = await shell(1280, 500, NOVELS_DIR_PAGE)

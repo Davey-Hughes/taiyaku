@@ -478,7 +478,11 @@ describe('the name Chromium gives a control under a field label — O175', () =>
       last_scan_status: null,
     })
     const host = await shown(
-      <RootRow root={root} probe={undefined} onChanged={() => {}} />,
+      <RootRow
+        root={{ ...root, scan_interval_secs: null }}
+        probe={undefined}
+        onChanged={() => {}}
+      />,
     )
     // Scan schedule's label names its radio group, which no `for` reaches.
     expect(rowWords(host)).toEqual([
@@ -492,7 +496,7 @@ describe('the name Chromium gives a control under a field label — O175', () =>
       ['radiogroup', 'Scan schedule'],
       ['radio', 'Automatic'],
       ['radio', 'Every'],
-      // Every's count and its unit, each named by its own `aria-label`.
+      // Even disabled, Every's count and unit each have their own `aria-label`.
       ['spinbutton', 'Scan every'],
       ['combobox', 'Scan every unit'],
       ['radio', 'Off'],
