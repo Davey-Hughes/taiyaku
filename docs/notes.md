@@ -37555,3 +37555,54 @@ Chromium canary at `8a630a0c` checked the table against the live API at
 respective directory pages at each width. The owner accepted the displayed
 paths and the table on the live preview. The full gate for this branch
 remains pending.
+
+## O332: a paged book's sized figures load as the reader nears them (2026-12-09)
+
+The owner ruled on 2026-12-09 that a paged book fetch a figure lazily where
+`/book` gives its size, since #377 keeps that figure's box before its bytes
+come, to save bandwidth. The PR narrows O332 and opens O830, O831, O832 and
+O834; `status.md` has each row.
+
+- **The policy.** In a paged book, on one page, two, vertical or compared, a
+  figure `/book` sizes is `loading="lazy"` (`figureLoading`). The cover
+  and every other full-page image, the figures on the page or spread the
+  book opens at, and each figure with no size are fetched as the book opens,
+  and so are `BookRuns`' inline images, which the ruling left out. The
+  scrolled layouts are unchanged.
+- **The mechanism.** As `BookReader` first places a paged book, it reads
+  which figures the opening view shows (`figuresShown`) and hands them to
+  `Figures` (`OpeningFigures`), which keeps those eager. How near a lazy
+  figure must come before it is fetched is each engine's own choice.
+- **A sized figure's load.** The image
+  listener `keep` put the reader back on the anchor taken before an image
+  loaded wherever `movesAnchor` said the image lay behind them. A sized
+  figure's box is set by its attributes and `book.css`'s aspect ratio, so
+  its load moves nothing, and placing the reader again only raced their
+  next turn: with lazy figures, paging back from part way through added a
+  scroll of the text for each figure behind the reader that loaded. `keep`
+  now skips a sized figure's `load`, except in a book reopened at its end
+  until the reader first moves (`restoreEnd`). It still answers its `error`,
+  because WebKit draws a broken sized figure at another size (O834).
+- **Measured** on Bleak House opened at its saved place, a page before
+  plate 41, in headless Chromium on loopback, before the change above: the
+  opening queued 17 image URLs, 370,525 bytes, where main queued 61,
+  4,270,403 bytes. The saved place, the 1,073 pages and the turns forward
+  and back past plate 41 were the same on both, and the plate drew in the
+  same frame as its page's text on every turn analysed. WebKit and Firefox
+  queued 15 or 16 by the opening, main 61.
+- **What it costs.** A jump by the progress line from the opening to plate
+  56 asks for the plate only after the press, and it drew after the landing
+  text, on loopback and on a throttled link, where main, which had fetched
+  it at open, drew it with the text. That was measured likewise, before the
+  change above.
+- **The phone check.** The owner read the book on the branch on an iPhone
+  (Safari 27.0.1) with page turning on. Dragging the progress line far into
+  it left the page blank; Playwright's WebKit at an iPhone's size blanks
+  there too, on main as on the branch (O831). The owner found the line a
+  bit hard to drag beside the buttons under it (O832).
+- **Tests.** `web/tests/bookLazyFigures.browser.test.tsx` holds the policy
+  and the change to `keep` in Chromium, WebKit and Firefox; its three
+  vertical cases skip WebKit (O830). With `keep`'s skip of a sized figure's
+  load removed, its page-back walk failed in all three engines, every layout
+  it runs, on one `scrollTo` per press. CI does not run the browser
+  project.
