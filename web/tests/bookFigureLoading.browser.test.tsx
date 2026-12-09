@@ -42,9 +42,10 @@ vi.mock('../src/book', async (importOriginal) => ({
 
 /**
  * When a book's figures are fetched, against a real layout in Chromium
- * (O332): as the reader nears each where the text scrolls, and every one as
- * the book opens where it is paged, since there a figure loading later moves
- * every page after it.
+ * (O332): as the reader nears each where the text scrolls; where it is paged,
+ * as the book opens for those `/book` sends no size for, since one loading
+ * later moves every page after it. `bookLazyFigures.browser.test.tsx` holds
+ * the paged figures `/book` sizes, in every engine.
  */
 
 const WORDS =
@@ -180,6 +181,8 @@ async function holdTallFigure() {
     patterns: [{ urlPattern: '*/held-book-figure.svg?*' }],
   })
   return {
+    /** Whether the browser has asked for the figure, and been held. */
+    asked: () => requestId !== undefined,
     async load() {
       expect(await until(() => requestId !== undefined)).toBe(true)
       const held = requestId
@@ -240,14 +243,6 @@ async function walk(text: HTMLElement, key: string) {
 }
 
 describe('a paged book’s figures', () => {
-  it('are every one asked for as the book opens, those pages ahead included', async () => {
-    const text = await opened(true, 0)
-    expect(
-      await until(() => figures(text).every((image) => image.complete)),
-      'every figure loaded',
-    ).toBe(true)
-  })
-
   it('leave the opening block’s first words on the page shown once those before it load', async () => {
     const text = await opened(true, 30)
     await until(() => figures(text).every((image) => image.complete))
@@ -311,11 +306,23 @@ describe('a paged book’s figures', () => {
         expect(box(text)).toEqual(fitted)
       }
       expectSavedPage()
+      // Sized and pages behind the place, the figure is asked for only as the
+      // reader pages back towards it, and its bytes come late there too: the
+      // page paged back to stays put as it is drawn, and paging on again
+      // comes back to the saved page.
+      let back = 0
+      for (; back < 30 && !held.asked(); back++) await pressed('PageUp')
+      expect(back, 'pages turned back before it is asked for').toBeGreaterThan(
+        0,
+      )
+      const pagedBackTo = topOf(text)
       await held.load()
       expect(await until(() => figures(text)[0].naturalWidth === 400)).toBe(
         true,
       )
       await settled()
+      expect(topOf(text), 'the page paged back to').toEqual(pagedBackTo)
+      for (let i = 0; i < back; i++) await pressed('PageDown')
       expectSavedPage()
 
       await act(() => userEvent.keyboard('{PageDown}'))

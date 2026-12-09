@@ -7582,11 +7582,14 @@ describe('a book’s images, at their edition’s version', () => {
     ]).toEqual([true, images.map(() => 'eager'), true])
   })
 
-  // Paged, the pages are counted from the images' sizes, so every image is
-  // asked for as the book opens (`bookFigureLoading.browser.test.tsx`).
-  it('asks for a paged book’s figures and its blocks’ images as it opens', async () => {
+  // Paged, the pages are counted from the images' sizes, so an image is asked
+  // for as the book opens unless it is a figure whose box `/book` sizes, off
+  // the opening page (`bookLazyFigures.browser.test.tsx`).
+  it('asks for a paged book’s blocks’ images, its unsized figures and its opening page’s as it opens, and the rest as the reader nears them', async () => {
     paged()
-    Element.prototype.scrollTo = vi.fn()
+    // A sized figure on the opening page, a sized one and block 2's own image
+    // on the next, and a figure without a size on the last.
+    paging([0, 0, 1, 1, 2, 2], 0, [0, 1, 2])
     const { host } = await opened(
       undefined,
       versioned(
@@ -7599,6 +7602,17 @@ describe('a book’s images, at their edition’s version', () => {
               blocks: figured.editions.en.blocks.map((block, i) =>
                 i === 2 ? { ...block, marks: [pictured] } : block,
               ),
+              figures: [
+                { before: 1, image: 7, alt: 'a map', width: 400, height: 300 },
+                {
+                  before: 3,
+                  image: 9,
+                  alt: 'a plate',
+                  width: 400,
+                  height: 300,
+                },
+                { before: 6, image: 8, alt: 'the end' },
+              ],
             },
           },
         },
@@ -7608,10 +7622,17 @@ describe('a book’s images, at their edition’s version', () => {
     const images = [
       ...(host.querySelector('.book-text')?.querySelectorAll('img') ?? []),
     ]
-    expect(images).toHaveLength(3)
-    for (const image of images) {
-      expect(image.getAttribute('loading')).toBe('eager')
-    }
+    expect(
+      images.map((image) => [
+        image.getAttribute('src'),
+        image.getAttribute('loading'),
+      ]),
+    ).toEqual([
+      ['/api/works/w/en/book/images/7?v=en-b1', 'eager'],
+      ['/api/works/w/en/book/images/4?v=en-b1', 'eager'],
+      ['/api/works/w/en/book/images/9?v=en-b1', 'lazy'],
+      ['/api/works/w/en/book/images/8?v=en-b1', 'eager'],
+    ])
   })
 
   it('makes pending figures eager when switching from scrolling to page turning', async () => {
