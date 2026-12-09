@@ -47,6 +47,10 @@
 //! question on its own and reads nothing, so [`resolution`] asks it first and
 //! the dry run's own `Err` is left meaning a failed read.
 //!
+//! An inbox `min_score` that is not finite is **400** too, decided by [`list`]
+//! after the admin gate and before the store is read: no score is at or above
+//! NaN or infinity, so an empty inbox would read as nothing left to review.
+//!
 //! # Lists, not sentences
 //!
 //! `Side::directories` and `FirstVolume::formats` cross the wire as arrays.
@@ -123,15 +127,15 @@ enum NoAnswer {
     /// the offset.
     Failed(String),
     /// The caller's own text: a body this module could not read as a rule, a
-    /// Split or a pick, or a rule the engine could not evaluate.
+    /// Split or a pick, a rule the engine could not evaluate, or an inbox
+    /// `min_score` that is not finite.
     ///
     /// **All are decided before any store call**, which is what makes that
     /// sentence true. [`taiyaku_library::proposals::resolves`] folds a rule it
-    /// cannot evaluate together with a read that failed underneath it into one
-    /// `Err(String)`, and mapping that `Err` here would answer 400 for a broken
-    /// database — see this module's own doc comment. The rule half is asked by
-    /// [`taiyaku_library::proposals::evaluable`], which takes no connection, so
-    /// only it, [`rule_from_json`] and [`edition_from_json`] reach this variant.
+    /// cannot evaluate and a failed read into one `Err`, so mapping that here
+    /// would answer 400 for a broken database (this module's doc comment). Only
+    /// [`rule_from_json`], [`edition_from_json`], [`list`]'s finite check and
+    /// [`taiyaku_library::proposals::evaluable`], which reads nothing, reach it.
     Unusable(String),
     /// A pair, the work and edition a Split or a pick names, the copy a pick
     /// names or the pick an undoing names, that the store does not hold as the
@@ -346,7 +350,9 @@ pub(crate) struct InboxQuery {
     kind: Option<String>,
     /// Absent is `0.0`, which is every proposal: the weak ones stay reachable
     /// at a lower threshold rather than being hidden, per
-    /// [`taiyaku_library::proposals::open`]'s own argument.
+    /// [`taiyaku_library::proposals::open`]'s own argument. One that is not
+    /// finite (serde reads `nan`, `inf`, `-inf` and `1e999`) is a 400, as
+    /// this module's doc says, and `-inf` goes with them by O726's rule.
     #[serde(default)]
     min_score: f64,
 }
@@ -360,6 +366,11 @@ pub(crate) async fn list(
 ) -> Response {
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
+    }
+    // After the gate, which answers a reader first, and before the store, as
+    // `Unusable` asks; O726 refuses the CLI's `--min-score` the same way.
+    if !query.min_score.is_finite() {
+        return NoAnswer::Unusable("min_score needs a finite number".to_string()).into_response();
     }
 
     // Two queries against `state.library`, whose `conn()` is a `MutexGuard` —

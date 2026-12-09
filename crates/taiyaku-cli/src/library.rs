@@ -1322,9 +1322,10 @@ fn rules(args: &[String]) -> Result<(), String> {
 ///
 /// Returns an error, before the library opens, for an unknown flag, a stray argument, a flag
 /// missing its value, more than one of `--accept`/`--dismiss`/`--unaccept`/`--reopen` or any with
-/// `--dismissed`, `--accepted` or `--min-score`, both listings at once, or a `--min-score` that is
-/// not a finite number; then if the database path will not resolve or the database will not open;
-/// and once open, for an id that will not parse or an error from `taiyaku_library::proposals`.
+/// `--dismissed`, `--accepted` or `--min-score`, both listings at once, a `--min-score` that is
+/// not a finite number, or a proposal id that will not parse; then if the database path will not
+/// resolve or the database will not open; and once open, for an error from
+/// `taiyaku_library::proposals`.
 fn proposals(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(
         "library proposals",
@@ -1415,13 +1416,20 @@ fn proposals(args: &[String]) -> Result<(), String> {
         }
         None => 0.0,
     };
+    let db_flag = option_value(args, "--db", "a path")?;
+    // Parsed before `resolve_db_path`, so a bad id leaves a fresh `--db` path
+    // without its directory or a database, and after the refusals above, so
+    // beside a bad id each of them still answers with its own sentence.
+    let accept_id = accept_id.map(parse_proposal_id).transpose()?;
+    let dismiss_id = dismiss_id.map(parse_proposal_id).transpose()?;
+    let unaccept_id = unaccept_id.map(parse_proposal_id).transpose()?;
+    let reopen_id = reopen_id.map(parse_proposal_id).transpose()?;
 
-    let db = resolve_db_path(option_value(args, "--db", "a path")?)?;
+    let db = resolve_db_path(db_flag)?;
     let library = Library::open(&db).map_err(|e| format!("opening the library: {e}"))?;
     let conn = library.conn();
 
     if let Some(id) = accept_id {
-        let id = parse_proposal_id(id)?;
         let rule_id = taiyaku_library::proposals::accept(&conn, id)?;
         println!("accepted proposal {id}: wrote rule {rule_id}");
         return Ok(());
@@ -1432,7 +1440,6 @@ fn proposals(args: &[String]) -> Result<(), String> {
     // command prints either and exits 1, so it folds the two together here, as
     // `proposals::accept` does for `--accept`.
     if let Some(id) = dismiss_id {
-        let id = parse_proposal_id(id)?;
         if let taiyaku_library::proposals::Offer::Refused(why) =
             taiyaku_library::proposals::dismiss(&conn, id)?
         {
@@ -1442,7 +1449,6 @@ fn proposals(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if let Some(id) = unaccept_id {
-        let id = parse_proposal_id(id)?;
         if let taiyaku_library::proposals::Offer::Refused(why) =
             taiyaku_library::proposals::unaccept(&conn, id)?
         {
@@ -1454,7 +1460,6 @@ fn proposals(args: &[String]) -> Result<(), String> {
     // The undo of `--dismiss` (O72), folded back into this command's error the
     // same way when the library refuses it.
     if let Some(id) = reopen_id {
-        let id = parse_proposal_id(id)?;
         if let taiyaku_library::proposals::Offer::Refused(why) =
             taiyaku_library::proposals::reopen(&conn, id)?
         {
