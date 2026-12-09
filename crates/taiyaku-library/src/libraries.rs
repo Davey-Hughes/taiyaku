@@ -447,8 +447,8 @@ pub struct SplitLibrary {
     pub pages: i64,
 }
 
-/// Every edition some library holds part of and not all of, by work title as
-/// the rest of the UI sorts one (`COLLATE NOCASE`), then edition key.
+/// Every edition some library holds part of and not all of, by work title
+/// (`COLLATE NOCASE`, so `v10` before `v2`, unlike the grid: O724), then edition key.
 ///
 /// **Members, not bytes.** A byte-identical copy is one member held under a
 /// directory of each library, so it splits nothing. A member under no

@@ -28,7 +28,7 @@ pub use chapter_name::{ChapterName, read_chapter_name, same_chapter_number};
 pub use format::{Format, sniff};
 pub use index_cache::FileStamp;
 pub use naming::{
-    chapter_number, natural_cmp, part_number, volume_number, volume_number_marked,
+    chapter_number, digit_run_cmp, natural_cmp, part_number, volume_number, volume_number_marked,
     volume_range_marked,
 };
 pub use orientation::{exif_orientation, header_exif_segments, unambiguous_exif_orientation};

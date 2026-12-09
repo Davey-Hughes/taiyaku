@@ -478,19 +478,28 @@ const addedOf = (tile: Tile) =>
   tile.kind === 'series' ? tile.series.added : tile.work.id
 
 /**
- * A sorted copy, never the caller's array reordered under it. `added` is
- * newest first, by a series' newest work id or a book's own; ties keep order.
+ * Titles in the locale's order, with a digit run compared by its value, so
+ * `v2` comes before `v10` (O724). Reuse the default collator for client sorts.
+ */
+const titleOrder = new Intl.Collator(undefined, { numeric: true })
+
+/**
+ * A sorted copy, never the caller's array reordered under it. The first
+ * paint supplies the browser's locale for `title`. `added` is newest first,
+ * by a series' newest work id or a book's own. Ties keep order.
  */
 export function sortedTiles(
   tiles: readonly Tile[],
   sort: Sort,
   locale?: string,
 ): Tile[] {
-  return [...tiles].sort((a, b) =>
-    sort === 'added'
-      ? addedOf(b) - addedOf(a)
-      : titleOf(a).localeCompare(titleOf(b), locale),
-  )
+  if (sort === 'added')
+    return [...tiles].sort((a, b) => addedOf(b) - addedOf(a))
+  const collator =
+    locale === undefined
+      ? titleOrder
+      : new Intl.Collator(locale, { numeric: true })
+  return [...tiles].sort((a, b) => collator.compare(titleOf(a), titleOf(b)))
 }
 
 /**

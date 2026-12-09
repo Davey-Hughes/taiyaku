@@ -291,6 +291,28 @@ describe('the browse client', () => {
     expect(idsOf(sortedTiles(tiles, 'title'))).toEqual(['series 2', 'series 1'])
   })
 
+  it('sorts by title with a digit run read as its number, so v2 comes before v10', () => {
+    // As text `Vol 10` sorts before `Vol 2`, because `1` comes before `2`.
+    // Series and books are mixed so that neither kind's own order, nor the
+    // order they are given in, is the answer.
+    const tiles = [
+      seriesTile({ id: 1, title: 'Vol 10' }),
+      bookTile({ id: 2, title: 'Vol 11' }),
+      seriesTile({ id: 3, title: 'Vol 2' }),
+      bookTile({ id: 4, title: 'Vol 1' }),
+      seriesTile({ id: 5, title: 'Vol 1.10' }),
+      bookTile({ id: 6, title: 'Vol 1.5' }),
+    ]
+    expect(titlesOf(sortedTiles(tiles, 'title'))).toEqual([
+      'book Vol 1',
+      'book Vol 1.5',
+      'series Vol 1.10',
+      'series Vol 2',
+      'series Vol 10',
+      'book Vol 11',
+    ])
+  })
+
   describe('readerPath', () => {
     it('opens a work with a book edition in the book reader, and any other in the page reader', () => {
       const book = workCard({
