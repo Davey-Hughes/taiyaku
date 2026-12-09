@@ -3704,7 +3704,7 @@ describe('LibraryPage, the match pass', () => {
     await clock(0)
     expect(passLines(host)).toEqual([
       'Fingerprinting pages · 120 of 2,097 files',
-      'Matching volumes · 3 of 12',
+      'Matching editions · 3 of 12',
     ])
     const cancels = () =>
       [

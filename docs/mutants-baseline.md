@@ -771,6 +771,15 @@ it mutates only changed code and takes minutes.
   member contributed at least one page. The zero-block and one-block
   catalog probes produced the same results with either comparison.
 
+### `crates/taiyaku-library/src/fold.rs`
+
+- `crates/taiyaku-library/src/fold.rs:454:38: replace < with <= in renumbered`
+  Equivalent. `absorb` maps and projects within one transaction, and `plan_slots`
+  calls `renumbered` only on a superset accepted by `holds_every`. The map and
+  projection read the same members in ordinal order, so the matching digest
+  occurrence has the same page count on both sides. `Edition::locate` returns a
+  zero-based page strictly below the source count, hence below the target count.
+
 ### `crates/taiyaku-library/src/import.rs`
 
 - `crates/taiyaku-library/src/import.rs:445:36: replace && with || in drop_stale_spoke`
@@ -1040,33 +1049,6 @@ it mutates only changed code and takes minutes.
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
 - `crates/taiyaku-library/src/proposals.rs:2830:20: replace += with *= in raise_same_series`
-  UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
-  examined. Nothing is known about this mutant beyond the fact that it survived.
-
-  It is here so a dispatched run's diff stays readable, **not** because anybody has
-  judged it acceptable — `scripts/mutants-baseline.mjs` counts these separately
-  and prints the total on every run for exactly that reason. Triaging one means
-  deciding which of three it is: an equivalent mutant, a decision inside output
-  nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-library/src/proposals.rs:2864:67: replace += with *= in raise_attach_chapters`
-  UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
-  examined. Nothing is known about this mutant beyond the fact that it survived.
-
-  It is here so a dispatched run's diff stays readable, **not** because anybody has
-  judged it acceptable — `scripts/mutants-baseline.mjs` counts these separately
-  and prints the total on every run for exactly that reason. Triaging one means
-  deciding which of three it is: an equivalent mutant, a decision inside output
-  nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-library/src/proposals.rs:2878:31: replace == with != in raise_attach_chapters`
-  UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
-  examined. Nothing is known about this mutant beyond the fact that it survived.
-
-  It is here so a dispatched run's diff stays readable, **not** because anybody has
-  judged it acceptable — `scripts/mutants-baseline.mjs` counts these separately
-  and prints the total on every run for exactly that reason. Triaging one means
-  deciding which of three it is: an equivalent mutant, a decision inside output
-  nobody asserts on, or a missing assertion. Only the third is work on the tests.
-- `crates/taiyaku-library/src/proposals.rs:2891:20: replace += with *= in raise_attach_chapters`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.
 

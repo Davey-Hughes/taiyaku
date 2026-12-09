@@ -1109,12 +1109,12 @@ fn a_newest_position_the_grant_hides_keeps_the_work_continuing() {
     );
 }
 
-/// Two roots of one library, each holding a chapter of `Series` volume 1
-/// (`c001`, `c002`), added with no `edition_key` on either.
+/// Two roots of one library, each holding a part of `Series` volume 1
+/// (`part1`, `part2`), added with no `edition_key` on either.
 ///
 /// Both fall back to `DEFAULT_EDITION_KEY`, so derivation merges their members
 /// into **one** edition. `two_root_library` renames the keys to avoid exactly
-/// this, so it cannot show a merged edition. Chapters, as one volume file under
+/// this, so it cannot show a merged edition. Parts, as one volume file under
 /// each would be two copies of it rather than one page sequence.
 fn merged_edition_library() -> (
     Library,
@@ -1124,9 +1124,9 @@ fn merged_edition_library() -> (
     crate::tests::TempDir,
 ) {
     let a = crate::tests::tempdir("browse-merge-a");
-    write_pages(&a.path().join("Series").join("Series - v01 - c001"), 2);
+    write_pages(&a.path().join("Series").join("Series - v01 - part1"), 2);
     let b = crate::tests::tempdir("browse-merge-b");
-    write_pages(&b.path().join("Series").join("Series - v01 - c002"), 3);
+    write_pages(&b.path().join("Series").join("Series - v01 - part2"), 3);
 
     let library = Library::open_in_memory().expect("in-memory");
     let (a_id, b_id) = {
@@ -1144,7 +1144,7 @@ fn merged_edition_library() -> (
 }
 
 /// **A merged edition's counts cover only the members the grant allows.** When
-/// two roots merge their chapter files of a volume into one edition, a reader
+/// two roots merge their part files of a volume into one edition, a reader
 /// granted only one of them must not see member and page counts covering both.
 #[test]
 fn a_merged_edition_counts_only_the_members_the_grant_allows() {
@@ -1155,7 +1155,7 @@ fn a_merged_edition_counts_only_the_members_the_grant_allows() {
     assert_eq!(all.len(), 1);
     assert_eq!(
         all[0].editions, 1,
-        "two roots with no edition_key merge their chapter files of a volume into one \
+        "two roots with no edition_key merge their part files of a volume into one \
          edition — the shape that made this leak reachable by default"
     );
 
@@ -4980,4 +4980,162 @@ fn home_costs_the_same_number_of_statements_however_many_works_it_lists() {
          {large_cost} over {large_lists:?}: its cost must not grow with the \
          positions, finished works or next volumes it reads",
     );
+}
+
+/// One series whose two loose chapters were scanned and derived before its
+/// volumes 1 to 3 were written, so its chapter entry holds the lowest
+/// `work.id`, as it carries no `volume`: either alone would put it first.
+fn an_entry_written_before_three_volumes() -> (Library, crate::tests::TempDir) {
+    let dir = crate::tests::tempdir("browse-entry-first");
+    let series = dir.path().join("Series");
+    write_archive(&series.join("Series - c001.cbz"), 2);
+    write_archive(&series.join("Series - c002.cbz"), 2);
+    let library = Library::open_in_memory().expect("in-memory");
+    {
+        let conn = library.conn();
+        let root = scan::add_root(&conn, dir.path()).expect("adds the root");
+        scan::scan_root(&conn, &root).expect("scans the chapters");
+        derive::derive(&conn).expect("derives the entry");
+        for volume in 1..=3 {
+            write_archive(&series.join(format!("Series - v{volume:02}.cbz")), 2);
+        }
+        scan::scan_root(&conn, &root).expect("scans the volumes");
+        derive::derive(&conn).expect("derives the volumes");
+    }
+    (library, dir)
+}
+
+/// The one chapter entry a fixture holds: the index on `chapter_entry` is
+/// partial, not unique, so a second entry row would otherwise go unseen.
+fn the_entry(conn: &Connection) -> i64 {
+    let entries: Vec<i64> = conn
+        .prepare("SELECT id FROM work WHERE chapter_entry = 1 ORDER BY id")
+        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+        .expect("reads the chapter entries");
+    let [entry] = entries.as_slice() else {
+        panic!("the fixture holds one chapter entry: {entries:?}");
+    };
+    *entry
+}
+
+/// The fixture's volumes 1 to 3, each checked to hold a higher id than the
+/// entry, which is what makes the id no reason for the entry to list last.
+fn volumes_after(conn: &Connection, entry: i64) -> [i64; 3] {
+    let volumes = [1.0, 2.0, 3.0].map(|volume| work_of_volume(conn, volume));
+    assert!(
+        volumes.iter().all(|&volume| entry < volume),
+        "the fixture: the entry {entry} written before the volumes {volumes:?}"
+    );
+    volumes
+}
+
+/// The chapter entry lists after the last volume.
+#[test]
+fn the_entry_lists_after_the_last_volume() {
+    let (library, _dir) = an_entry_written_before_three_volumes();
+    let conn = library.conn();
+    let entry = the_entry(&conn);
+    let [v1, v2, v3] = volumes_after(&conn, entry);
+
+    let (_card, works) = one_series(&conn, &Access::Every, 1, the_series(&conn), None)
+        .expect("reads the series")
+        .expect("the series is listed");
+
+    assert_eq!(
+        card_ids(&works),
+        [v1, v2, v3, entry],
+        "volumes 1 to 3, then the entry"
+    );
+}
+
+/// A volume-less work that is no entry, a one-shot, still lists before
+/// volume 1, where its missing `volume` sorts it; only the entry moves to the
+/// end.
+#[test]
+fn a_one_shot_still_lists_before_volume_1() {
+    let dir = crate::tests::tempdir("browse-one-shot-and-entry");
+    let series = dir.path().join("Series");
+    for name in [
+        "Series - c001.cbz",
+        "Series - c002.cbz",
+        "Series (Oneshot).cbz",
+        "Series - v01.cbz",
+        "Series - v02.cbz",
+    ] {
+        write_archive(&series.join(name), 2);
+    }
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("adds the root");
+    scan::scan_root(&conn, &root).expect("scans");
+    derive::derive(&conn).expect("derives");
+    let entry = the_entry(&conn);
+    let one_shot: i64 = conn
+        .query_row(
+            "SELECT id FROM work WHERE volume IS NULL AND chapter_entry = 0",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the one-shot");
+    let (v1, v2) = (work_of_volume(&conn, 1.0), work_of_volume(&conn, 2.0));
+
+    let (_card, works) = one_series(&conn, &Access::Every, 1, the_series(&conn), None)
+        .expect("reads the series")
+        .expect("the series is listed");
+
+    assert_eq!(
+        card_ids(&works),
+        [one_shot, v1, v2, entry],
+        "the one-shot, volumes 1 and 2, then the entry"
+    );
+}
+
+/// Volume 1 is the cover in the grid as in the `307`, though the entry holds
+/// the lowest id and carries no `volume`.
+#[test]
+fn the_entry_is_no_cover_while_a_volume_can_be() {
+    let (library, _dir) = an_entry_written_before_three_volumes();
+    let conn = library.conn();
+    let [v1, _, _] = volumes_after(&conn, the_entry(&conn));
+
+    assert_grid_covers(
+        &conn,
+        &Access::Every,
+        &[(the_series(&conn), Some((v1, "raw")))],
+    );
+}
+
+/// A series of loose chapters and nothing else is on the grid, its entry the
+/// cover in the grid as in the `307`: the entry gives way to another work,
+/// and is still a candidate where there is none.
+#[test]
+fn a_series_of_chapters_alone_is_on_the_grid_with_its_entry_as_cover() {
+    let dir = crate::tests::tempdir("browse-chapters-alone");
+    let series = dir.path().join("Solo");
+    write_archive(&series.join("Solo - c001.cbz"), 2);
+    write_archive(&series.join("Solo - c002.cbz"), 2);
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("adds the root");
+    scan::scan_root(&conn, &root).expect("scans");
+    derive::derive(&conn).expect("derives");
+
+    assert_grid_covers(
+        &conn,
+        &Access::Every,
+        &[(the_series(&conn), Some((the_entry(&conn), "raw")))],
+    );
+}
+
+/// A cover hand-set on the entry stands over volume 1: the hand-set work
+/// ranks before the entry gives way.
+#[test]
+fn a_hand_set_cover_on_the_entry_stands() {
+    let (library, _dir) = an_entry_written_before_three_volumes();
+    let conn = library.conn();
+    let series_id = the_series(&conn);
+    let entry = the_entry(&conn);
+    hand_set_cover(&conn, series_id, entry);
+
+    assert_grid_covers(&conn, &Access::Every, &[(series_id, Some((entry, "raw")))]);
 }

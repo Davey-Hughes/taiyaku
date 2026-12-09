@@ -72,13 +72,12 @@ describe('strength', () => {
 })
 
 describe('kindLabel', () => {
-  it('names every kind this store raises, each with its own words', () => {
+  it('names the known kinds, each with its own words', () => {
     // Asserted one by one rather than as a spot check: a map whose entries
     // all pointed at one label, or a lookup that returned the same value for
     // every key, would satisfy any single assertion here.
     expect(kindLabel('edition-of')).toBe('Edition Of')
     expect(kindLabel('same-series')).toBe('Same Series')
-    expect(kindLabel('attach-chapters')).toBe('Attach Chapters')
     expect(kindLabel('align')).toBe('Align')
   })
 

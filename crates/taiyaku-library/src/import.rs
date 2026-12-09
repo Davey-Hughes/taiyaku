@@ -623,31 +623,52 @@ fn unique_slug(conn: &Connection, title: &str) -> Result<String, String> {
 /// set by hand are there, and nowhere else. The row's own slug is not counted
 /// as taken, since it is the one being replaced.
 pub(crate) fn mint_slug(conn: &Connection, work_id: i64) -> Result<String, String> {
-    mint_slug_with_end(conn, work_id, "volume_end")
+    mint_slug_with_end(conn, work_id, "volume_end", "chapter_entry")
 }
 
 /// [`mint_slug`] for migration 23's re-make, which runs before migration 34
-/// adds `work.volume_end`: reading the column there fails the migration, and
-/// no work has a range yet.
+/// adds `work.volume_end` and migration 40 `work.chapter_entry`: reading
+/// either column there fails the migration, and no work has a range or is an
+/// entry yet.
 pub(crate) fn mint_slug_before_ranges(conn: &Connection, work_id: i64) -> Result<String, String> {
-    mint_slug_with_end(conn, work_id, "NULL")
+    mint_slug_with_end(conn, work_id, "NULL", "0")
 }
 
-/// [`mint_slug`], the range's end read as `end`: a column or `NULL`, always
-/// one of the two literals above, never caller text.
-fn mint_slug_with_end(conn: &Connection, work_id: i64, end: &str) -> Result<String, String> {
-    let (series_id, volume, through, title): (Option<i64>, Option<f64>, Option<f64>, String) = conn
+/// [`mint_slug`], the range's end read as `end` and whether the work is its
+/// series' chapter entry as `entry`: each a column or a literal, always one
+/// of the pairs above, never caller text.
+fn mint_slug_with_end(
+    conn: &Connection,
+    work_id: i64,
+    end: &str,
+    entry: &str,
+) -> Result<String, String> {
+    let (series_id, volume, through, entry, title): (
+        Option<i64>,
+        Option<f64>,
+        Option<f64>,
+        bool,
+        String,
+    ) = conn
         .query_row(
-            &format!("SELECT series_id, volume, {end}, title FROM work WHERE id = ?1"),
+            &format!("SELECT series_id, volume, {end}, {entry}, title FROM work WHERE id = ?1"),
             [work_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .map_err(|e| format!("reading work {work_id} to mint its slug: {e}"))?;
     let series = match series_id {
         Some(id) => series_name(conn, id)?,
         None => None,
     };
-    let base = slug_base(series.as_deref(), volume, through, &title);
+    let base = slug_base(series.as_deref(), volume, through, entry, &title);
     let slug = first_free(conn, &base, Some(work_id))?;
     conn.execute(
         "UPDATE work SET slug = ?1 WHERE id = ?2",
@@ -704,20 +725,24 @@ pub(crate) fn archive_stem(name: &str) -> Option<&str> {
 }
 
 /// A new work's slug before [`first_free`]'s `-2`, `-3` (O282): the series'
-/// name and the volume, `berserk-v01`, when the book has both. The volume is
-/// [`volume_text`]'s, through the same [`slug_token`] (`10.5` is `v10-5`).
-///
-/// **Otherwise the title rule, [`slugify`].** A series whose name has no
-/// letter or digit would leave the volume alone (`v01`), and a non-finite
-/// volume or end has no rendering (`vinf`); each, like no series or no
-/// volume, falls back to the title.
+/// name and the volume, `berserk-v01`, when the book has both, the volume
+/// through [`volume_text`] and [`slug_token`] (`10.5` is `v10-5`). A series'
+/// chapter entry is `ruridragon-chapters`, since its title names chapter
+/// numbers that change as chapters arrive while the slug is made once.
+/// Otherwise, as with no series or no volume, the title rule, [`slugify`]: a
+/// series name with no letter or digit would leave the volume alone (`v01`),
+/// and a non-finite volume or end has no rendering (`vinf`).
 pub(crate) fn slug_base(
     series: Option<&str>,
     volume: Option<f64>,
     through: Option<f64>,
+    entry: bool,
     title: &str,
 ) -> String {
     match (series, volume) {
+        (Some(series), None) if entry && !slug_token(series).is_empty() => {
+            slug_token(&format!("{series} chapters"))
+        }
         (Some(series), Some(volume))
             if volume.is_finite()
                 && through.is_none_or(f64::is_finite)

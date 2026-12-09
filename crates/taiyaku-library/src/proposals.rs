@@ -32,13 +32,12 @@
 //! # Across libraries
 //!
 //! §3.3 of `docs/superpowers/specs/2026-11-02-overlapping-libraries-design.md`.
-//! [`raise`] pairs series wherever their files are, reading no library, and
-//! offers a chapter-organised directory the oldest series of its name in the
-//! store. An accepted rule is still scoped to one directory or to every
+//! [`raise`] pairs series wherever their files are, reading no library.
+//! An accepted rule is still scoped to one directory or to every
 //! directory, and `common_directory_pattern` refuses a subject whose entries
 //! sit under more than one.
 //!
-//! # The four kinds, and where each comes from
+//! # Proposal kinds
 //!
 //! - `edition-of` — [`raise_edition_of`], scored from §6's two signals: a
 //!   vocabulary hit in the suffix, and an equal volume count between the
@@ -47,23 +46,8 @@
 //!   `series_title`: a directory whose name matches any known title of a
 //!   series joins that series, which is what relates 「五等分の花嫁」 to
 //!   `Go-Toubun no Hanayome` since no pattern can.
-//! - `attach-chapters` — [`raise_attach_chapters`], from
-//!   [`crate::derive::unattached_chapter_dirs`]: a directory the rules gave a
-//!   chapter and no volume, which `derive` already leaves visibly unattached
-//!   rather than folding into a work (§7).
 //! - `align` — named in the schema's `kind` column comment, for a later spec.
 //!   Nothing in this module raises it.
-//!
-//! # `attach-chapters` cannot be accepted yet
-//!
-//! §6.1 says accepting writes a narrow `prefix` rule, and a `prefix` rule sets
-//! only `edition_key`, `kind`, `language` and `series` — none of them a volume,
-//! and `derive` needs one to make a work. Accepting one of these today would
-//! flip the proposal to `accepted`, write a rule, and produce nothing a person
-//! can see, which is worse than refusing outright. So [`accept`] refuses this
-//! one kind by name, naming the command that can actually answer the question —
-//! `taiyaku align`, the README's own example — rather than silently
-//! doing nothing.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -119,7 +103,6 @@ fn implied_edition_kind(word: &str) -> &'static str {
 
 const KIND_EDITION_OF: &str = "edition-of";
 const KIND_SAME_SERIES: &str = "same-series";
-const KIND_ATTACH_CHAPTERS: &str = "attach-chapters";
 
 const STATE_OPEN: &str = "open";
 const STATE_ACCEPTED: &str = "accepted";
@@ -154,46 +137,31 @@ const CANDIDATE_RULE_ID: i64 = -1;
 /// vocabulary was built to rank rather than resolve.
 const SIGNAL: f64 = 1.0;
 
-/// What [`raise_same_series`] and [`raise_attach_chapters`] score.
+/// What [`raise_same_series`] scores.
 ///
-/// Neither is a suffix-stripping guess. A `same-series` match is a known
-/// title — recorded by a person or an earlier import into `series_title` —
-/// matching a directory's own name exactly; an `attach-chapters` proposal
-/// reports a fact `derive` already found (a chapter, no volume), not a guess
-/// about what a suffix means. §6's score threshold exists to separate a real
-/// `edition-of` match from an unrelated proper noun, and neither of these two
-/// kinds asks that question, so both are scored above the strongest possible
-/// `edition-of` match (two signals) rather than competing on the same scale.
+/// A `same-series` match is a known title — recorded by a person or an
+/// earlier import into `series_title` —
+/// matching a directory's own name exactly. It scores above the strongest
+/// possible `edition-of` match (two signals), since §6's threshold exists to
+/// separate suffix-stripping guesses from unrelated proper nouns.
 ///
 /// **This is a judgement, not a measurement, and says so here rather than
 /// leaving it to look like one.** §1 measured `edition-of`'s signal —
 /// suffix-stripping, hand-classified against the real library — and nothing
-/// else. `same-series` and `attach-chapters` have no survey behind them; the
-/// number is a reasonable placement on the scale [`open`]'s threshold reads,
-/// not a finding.
+/// else. The number is a placement on the scale [`open`]'s threshold reads.
 const CERTAIN: f64 = 2.0 * SIGNAL + 1.0;
-
-/// The message [`accept`] refuses an `attach-chapters` proposal with.
-///
-/// Names the command that can actually answer the question — the README's
-/// own example — rather than leaving a person to guess why nothing changed.
-const ATTACH_CHAPTERS_REFUSAL: &str = "this proposal names a chapter-organised directory, and \
-     accepting it would write a rule that sets no volume — derive needs one to make a work. \
-     Which files are which volume is a question only alignment answers: run it by hand, e.g. \
-     `taiyaku align raw-v01.cbz -- en-c001.cbz en-c002.cbz …`, the README's own example.";
 
 /// One judgement raised for a person to accept or dismiss — never applied on
 /// its own. A projection of one `proposal` row (`schema/003_scanner.sql`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proposal {
     pub id: i64,
-    /// `edition-of` | `same-series` | `attach-chapters` | `align`.
+    /// `edition-of` | `same-series` | `align`.
     pub kind: String,
     /// The series row this proposal is about, and what a dismissal stays
     /// keyed on across a rescan.
     pub subject_id: i64,
-    /// The other series this proposal relates `subject_id` to. `None` for
-    /// `attach-chapters`, which has no second series to point at.
+    /// The other series this proposal relates `subject_id` to, if it names one.
     pub target_id: Option<i64>,
     pub score: f64,
     /// Shown to the person, because a proposal whose basis is invisible is a
@@ -233,15 +201,12 @@ pub struct Proposal {
 /// # Errors
 ///
 /// Returns an error if `series`, `series_title`, `work` or `rule` cannot be
-/// read, if [`crate::derive::unattached_chapter_dirs`] fails for the same
-/// reasons [`crate::derive::derive`] can, or if a write to `proposal` is
-/// refused.
+/// read, or if a write to `proposal` is refused.
 pub fn raise(conn: &Connection) -> Result<usize, String> {
     let series = all_series(conn)?;
     let mut newly_open = 0;
     newly_open += raise_edition_of(conn, &series)?;
     newly_open += raise_same_series(conn, &series)?;
-    newly_open += raise_attach_chapters(conn)?;
     newly_open += reopen_orphaned_accepts(conn)?.len();
     Ok(newly_open)
 }
@@ -251,8 +216,7 @@ pub fn raise(conn: &Connection) -> Result<usize, String> {
 pub struct Filter {
     /// `open` | `accepted` | `dismissed`; `None` is every state.
     pub state: Option<String>,
-    /// `edition-of` | `same-series` | `attach-chapters` | `align`; `None` is
-    /// every kind.
+    /// `edition-of` | `same-series` | `align`; `None` is every kind.
     pub kind: Option<String>,
     /// §6.1's score threshold — the scale it reads is `{0, 1, 2, 3}`, see
     /// [`SIGNAL`] and [`CERTAIN`], so this is a choice among four values, not
@@ -316,7 +280,7 @@ pub struct ListedProposal {
     /// and the inner join below cannot silently drop a row.
     pub subject_title: String,
     /// `series.sort_title` for [`Proposal::target_id`], and `None` exactly
-    /// where that is — an `attach-chapters` proposal names one series only.
+    /// where that is.
     pub target_title: Option<String>,
 }
 
@@ -615,8 +579,8 @@ fn acceptable_proposal(conn: &Connection, id: i64) -> Result<Offer<AcceptablePro
     Ok(acceptable(&one(conn, id)?))
 }
 
-/// Refuse `proposal` if an accept must not proceed: not `open`,
-/// `attach-chapters`, or no `target_id` to write a rule against.
+/// Refuse `proposal` if it is not `open` or has no `target_id` to write a
+/// rule against.
 ///
 /// **One helper, three callers, deliberately.** [`accept_with`] is a `pub fn`
 /// that C3's `POST /api/library/proposals/{id}/accept` calls with an
@@ -625,7 +589,7 @@ fn acceptable_proposal(conn: &Connection, id: i64) -> Result<Offer<AcceptablePro
 /// this is the one place they are expressed, and every caller asks it.
 ///
 /// **Over a `Proposal` already read, rather than reading its own row.** That
-/// is what lets [`evidence`] — which has one in hand — tell these three
+/// is what lets [`evidence`] — which has one in hand — tell these
 /// refusals apart from a read that failed without expressing them a second
 /// time: no read happens here, so it has no failure to report, and its
 /// answer is an [`Offer`] with no `Result` around it.
@@ -650,9 +614,6 @@ fn acceptable(proposal: &Proposal) -> Offer<AcceptableProposal> {
             "proposal {id} is `{state}`, not open — accept only applies to an open proposal"
         ));
     }
-    if kind == KIND_ATTACH_CHAPTERS {
-        return Offer::Refused(format!("proposal {id}: {ATTACH_CHAPTERS_REFUSAL}"));
-    }
     let Some(target_id) = *target_id else {
         return Offer::Refused(format!(
             "proposal {id} (kind `{kind}`) has no target series to write a rule against"
@@ -666,12 +627,12 @@ fn acceptable(proposal: &Proposal) -> Offer<AcceptableProposal> {
 ///
 /// Every refusal [`accept`] makes before its transaction opens is made here
 /// instead, so a client is never shown a rule the write will reject: the
-/// state guard, the `attach-chapters` refusal by name, a missing `target_id`,
-/// a subject whose entries share no single directory, a target renamed since
+/// state guard, a missing `target_id`, a subject whose entries share no
+/// single directory, a target renamed since
 /// the proposal was raised, and a suffix with no letters or digits to make an
 /// edition key from.
 ///
-/// The first three of those are [`acceptable`]'s rather than this
+/// The first two of those are [`acceptable`]'s rather than this
 /// function's: [`accept_with`] is a `pub fn` that cannot assume its caller
 /// came through here, so they are written once and called three times.
 ///
@@ -793,8 +754,8 @@ fn offered_rule(
 ///
 /// Answers [`Offer::Made`] with the written rule's id. Answers
 /// [`Offer::Refused`], with nothing written, if the proposal is not `open`,
-/// if it is `attach-chapters`, if it has no target series — what
-/// [`acceptable_proposal`] refuses on — if `rule`'s `kind` or `match_on` is
+/// if it has no target series — what [`acceptable_proposal`] refuses on —
+/// if `rule`'s `kind` or `match_on` is
 /// not one `rules.rs` knows or its pattern will not compile, if `rule`
 /// reaches a series no proposal it answers named — naming it — if it reaches
 /// the target it is being accepted into, if `rule` matches no `scan_entry` at
@@ -1214,10 +1175,8 @@ pub struct Resolution {
 /// reach a series and move it somewhere nobody asked for, and counting that
 /// as an answer would put the series into the allowed set and take it back
 /// out of [`Resolution::collateral`] — the guard disarming itself on the
-/// strength of a proposal it is not actually answering. It also keeps
-/// `attach-chapters` out of the group, which carries no target and which
-/// [`accept_with`] refuses by name; sweeping one into an accept would mark it
-/// answered by a rule that cannot answer it.
+/// strength of a proposal it is not actually answering. A proposal with no
+/// target is also excluded, since there is no target title to match.
 ///
 /// **One `Err` for two different things**, and [`evaluable`] is how a caller
 /// separates them: a rule this cannot evaluate and a read that failed both
@@ -1559,7 +1518,7 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
         // Every row, as `derive` reads a live root's; a paused root's as its
         // derive reads it, so a book waiting for Scan moves no lone book.
         let shape = if paused.contains(&root.id) {
-            crate::derive::frozen_shape(conn, &live, &roots, root)?
+            crate::derive::frozen_shape(conn, &roots, root)?
         } else {
             crate::rules::shape::Shape::of(
                 rows.iter().map(|(rel_path, format, pages)| {
@@ -1970,13 +1929,13 @@ pub struct Side {
     ///
     /// Taken from the same [`crate::derive::rel_paths_for_series`] rows
     /// [`Self::directories`] is built from rather than from `member.root_id`, so
-    /// the two can never name different roots — and so a side whose material
-    /// produced no `member` rows at all, a chapter-organised directory being
-    /// exactly that, still says where it is.
+    /// the two can never name different roots, even if the side's material
+    /// has yet to produce any `member` rows.
     pub root_name: Option<String>,
-    /// The lowest-numbered volume's hub edition, or `None` for a side with
-    /// no `work` rows — a series holding only chapter-organised directories
-    /// has none, and C3 §8 asks for that to degrade rather than break.
+    /// The hub edition of the side's lowest-numbered volume, of its
+    /// unnumbered work with the lowest id where it holds no numbered one, or
+    /// of its chapter entry where it holds no other work; `None` for a side
+    /// with no `work` rows, which C3 §8 asks to degrade rather than break.
     pub first_volume: Option<FirstVolume>,
 }
 
@@ -1992,17 +1951,13 @@ pub struct Reason {
     pub text: String,
     /// `+` a signal for, `-` a signal against, `?` a fact with no direction:
     /// "neither side has any known volumes yet", a target renamed out from
-    /// under the proposal, and the single sentence an `attach-chapters`
-    /// proposal carries — which argues neither way, there being no accept
-    /// for it to argue about.
+    /// under the proposal, or a proposal with no target to compare against.
     ///
     /// **`?` is also what everything unlisted gets**, because
     /// [`scored_reasons`] reaches it through an `else` rather than through a
     /// case per kind: `align`, which nothing in this module raises, and an
     /// `edition-of` row whose `target_id` is NULL both land here. Neither has
-    /// a second series to compare against, so there is nothing for a sign to
-    /// be about — which is the same answer the three named cases get, for the
-    /// same reason.
+    /// a pair of edition signals to compare.
     pub sign: char,
 }
 
@@ -2016,9 +1971,8 @@ pub struct Evidence {
     /// The signals behind the score, each with its sign. C3 §2.
     pub reasons: Vec<Reason>,
     /// The rule an accept would write, or `None` when this proposal cannot
-    /// be accepted — every refusal [`preview`] makes, `attach-chapters` and
-    /// a renamed target among them. The row still expands; only the accept
-    /// control is absent.
+    /// be accepted — for example, if [`preview`] refuses a renamed target.
+    /// The row still expands; only the accept control is absent.
     ///
     /// **Only a refusal, never a read that failed.** [`Offer`] is what tells
     /// the two apart: a refusal lands here as `None`, a failed read fails the
@@ -2229,11 +2183,14 @@ fn material_of(
 
 /// The volume numbers this series' works carry, ascending — the works
 /// carrying none are left out, which is why this is not
-/// [`volume_count`]'s list.
+/// [`volume_count`]'s list. Its chapter entry is left out too: a hand number
+/// only places the entry in its series.
 fn volumes_of(conn: &Connection, series_id: i64) -> Result<Vec<f64>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT volume FROM work WHERE series_id = ?1 AND volume IS NOT NULL ORDER BY volume",
+            "SELECT volume FROM work
+              WHERE series_id = ?1 AND volume IS NOT NULL AND chapter_entry = 0
+              ORDER BY volume",
         )
         .map_err(|e| format!("listing the volumes of series {series_id}: {e}"))?;
     let rows = stmt
@@ -2243,28 +2200,29 @@ fn volumes_of(conn: &Connection, series_id: i64) -> Result<Vec<f64>, String> {
         .map_err(|e| format!("listing the volumes of series {series_id}: {e}"))
 }
 
-/// The lowest-numbered volume of `series_id` and its hub edition, or `None`
-/// where the series has no `work` row, or where the work's `hub` names no
-/// `edition` row.
+/// The work heading `series_id` and its hub edition: its lowest-numbered
+/// volume, else its unnumbered work with the lowest id, else its chapter
+/// entry. `None` where the series has no `work` row, or where the work's
+/// `hub` names no `edition` row.
 ///
 /// **`volume IS NULL` sorts last, rather than SQLite's own order.** A plain
-/// `ORDER BY volume` puts NULLs first, so a single one-shot beside eleven
-/// numbered volumes would be shown as this side's "volume 1" while
-/// [`Side::volumes`] beside it started at 1 — the panel's heading and its
-/// list disagreeing about which volume the pages came from. A series whose
-/// works *all* carry no number still answers, with the lowest work id among
-/// them.
+/// `ORDER BY volume` puts NULLs first, so a one-shot beside eleven numbered
+/// volumes would show as this side's "volume 1" while [`Side::volumes`] beside
+/// it started at 1. **The chapter entry sorts after every other work**: the
+/// derive that first meets a loose chapter can give it the lowest id, but it
+/// is the series' chapters, not a book, so it answers only for a series that
+/// holds nothing else.
 ///
-/// **A missing hub edition is `None`, not a substitute.** Falling back to
-/// whichever edition the work does have would put a different edition's
-/// pages under a key that says `hub`, and the whole reason to compare the
-/// hub is that `content_key` is computed over it.
+/// **A missing hub edition is `None`, not a substitute**: another edition's
+/// pages under a key that says `hub` would defeat comparing the hub, which
+/// `content_key` is computed over.
 fn first_volume(conn: &Connection, series_id: i64) -> Result<Option<FirstVolume>, String> {
     // A range book starting at 1 is not volume 1, so it sorts after one.
     let work: Option<(i64, String, String)> = conn
         .query_row(
             "SELECT id, slug, hub FROM work WHERE series_id = ?1 \
-             ORDER BY volume IS NULL, volume, volume_end IS NOT NULL, id LIMIT 1",
+             ORDER BY chapter_entry, volume IS NULL, volume, volume_end IS NOT NULL, id \
+             LIMIT 1",
             [series_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -2420,8 +2378,7 @@ fn scored_reasons(conn: &Connection, proposal: &Proposal) -> Result<Vec<Reason>,
         // the scale rather than a measurement, so there is no second signal
         // to list beside the first: `same-series` states one fact — a
         // directory's name is a known title of another series — which is
-        // evidence *for*, and `attach-chapters` states one that argues
-        // neither way, there being no accept for it to argue about.
+        // evidence *for*.
         //
         // Every other kind — `align`, which nothing here raises — and an
         // `edition-of` row with no target to compare against take the same
@@ -2502,12 +2459,9 @@ fn series_title(conn: &Connection, series_id: i64) -> Result<String, String> {
 /// carries the name. Where several carry it, the oldest answers, which is
 /// stable across a rescan as a proposal's identity needs.
 ///
-/// **`None` is an answer, not a failure**, for both callers.
-/// [`raise_attach_chapters`] can be called before any derive has reconciled
-/// the names it found, and [`series_reached_by`] resolves container
-/// directories to names — a publisher's, under the seeded first-component
-/// rule — that no series was ever derived from. Neither has anything to
-/// attach to, which is the honest outcome rather than an error.
+/// [`series_reached_by`] can resolve a container directory to a name — a
+/// publisher's, under the seeded first-component rule — with no series of
+/// its own. Such a directory contributes nothing to the rule's reach.
 fn series_id_by_sort_title(conn: &Connection, sort_title: &str) -> Result<Option<i64>, String> {
     conn.query_row(
         "SELECT id FROM series WHERE sort_title = ?1 ORDER BY id LIMIT 1",
@@ -2520,10 +2474,12 @@ fn series_id_by_sort_title(conn: &Connection, sort_title: &str) -> Result<Option
 
 /// Every `work` row against `series_id`, whether or not it carries a volume
 /// number — a series of one-shots all sharing `volume IS NULL` is as much
-/// "equal" between two series as a series of ten matching volumes is.
+/// "equal" between two series as a series of ten matching volumes is — but
+/// its chapter entry: the entry holds the loose chapters no volume holds, so
+/// counted, two series of chapters alone would agree on one volume.
 fn volume_count(conn: &Connection, series_id: i64) -> Result<i64, String> {
     conn.query_row(
-        "SELECT COUNT(*) FROM work WHERE series_id = ?1",
+        "SELECT COUNT(*) FROM work WHERE series_id = ?1 AND chapter_entry = 0",
         [series_id],
         |r| r.get(0),
     )
@@ -2782,61 +2738,6 @@ fn raise_same_series(conn: &Connection, series: &[SeriesRow]) -> Result<usize, S
             KIND_SAME_SERIES,
             candidate.id,
             Some(target_id),
-            CERTAIN,
-            &reason,
-        )?;
-    }
-    Ok(newly_open)
-}
-
-/// §7, through [`crate::derive::unattached_chapter_dirs`]: one proposal per
-/// series holding at least one chapter-organised directory the rules gave no
-/// volume. `target_id` is `NULL` — there is no second series involved — which
-/// `proposal_identity`'s `ifnull(target_id, -1)` is what makes idempotent
-/// across however many such directories one series accumulates.
-///
-/// **The series is the oldest of that name in the store**, whichever library
-/// holds the directory: the directories are counted per name across every
-/// directory, and the name is looked up by [`series_id_by_sort_title`].
-fn raise_attach_chapters(conn: &Connection) -> Result<usize, String> {
-    let mut per_series: BTreeMap<String, usize> = BTreeMap::new();
-    // A directory of chapters in no series has no series row to name, so it
-    // is counted by the derive and asked about here by nothing.
-    for (_directory, series_name) in crate::derive::unattached_chapter_dirs(conn)? {
-        if let Some(series_name) = series_name {
-            *per_series.entry(series_name).or_insert(0) += 1;
-        }
-    }
-
-    let mut newly_open = 0;
-    for (series_name, count) in per_series {
-        let Some(series_id) = series_id_by_sort_title(conn, &series_name)? else {
-            // No series row exists for this name yet — `raise` is meant to
-            // run at the end of `derive::derive`, after every named series is
-            // reconciled, so this is unreached in that path. A standalone
-            // call before any derive has run finds nothing to attach a
-            // proposal to, which is the honest outcome rather than a
-            // dangling `subject_id`.
-            continue;
-        };
-        let reason = if count == 1 {
-            format!(
-                "\"{series_name}\" holds one directory organised by chapter, not volume — only \
-                 alignment can say which volume it belongs to, e.g. `taiyaku align raw-v01.cbz \
-                 -- en-c001.cbz en-c002.cbz …`"
-            )
-        } else {
-            format!(
-                "\"{series_name}\" holds {count} directories organised by chapter, not volume — \
-                 only alignment can say which volume each belongs to, e.g. `taiyaku align \
-                 raw-v01.cbz -- en-c001.cbz en-c002.cbz …`"
-            )
-        };
-        newly_open += insert_proposal(
-            conn,
-            KIND_ATTACH_CHAPTERS,
-            series_id,
-            None,
             CERTAIN,
             &reason,
         )?;

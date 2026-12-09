@@ -641,7 +641,10 @@ function MatchMarks({
                 facts: factsOf(c),
                 how: foundBy(c),
                 shown: c.shown,
-                choice: first ? { key: e.key, picked: c.picked } : undefined,
+                choice:
+                  first && !c.chapter
+                    ? { key: e.key, picked: c.picked }
+                    : undefined,
               }
             })}
             automatic={picked ? e.automatic : shown}
@@ -679,7 +682,9 @@ function MatchMarks({
               ),
               how: foundBy(e.set),
               shown: e.key === s.key,
-              choice: { key: e.key, picked: e.set.picked },
+              choice: e.set.chapter
+                ? undefined
+                : { key: e.key, picked: e.set.picked },
             }))}
             automatic={picked ? plain?.automatic : plain?.set.sha256}
             stored={copyGroupOf(editions, `set:${s.key}`)?.stored ?? AUTOMATIC}

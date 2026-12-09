@@ -3983,9 +3983,9 @@ fn hold(conn: &Connection, work_id: i64, notes: Vec<crate::Note>) {
 }
 
 /// The volume across two directories, read by user 1 on both: a position on
-/// c002's first page (slot 3), notes on c002's second and last pages (slots 4
-/// and 6), one on c001's second page (slot 1), and one whose page was gone
-/// before any removal. c002 holds one position and two notes, so a count that
+/// part2's first page (slot 3), notes on part2's second and last pages (slots 4
+/// and 6), one on part1's second page (slot 1), and one whose page was gone
+/// before any removal. part2 holds one position and two notes, so a count that
 /// swaps the two shows.
 fn a_volume_read_on_both_directories() -> crate::tests::VolumeAcrossTwoDirectories {
     let volume = crate::tests::a_volume_across_two_directories();
@@ -4005,9 +4005,9 @@ fn a_volume_read_on_both_directories() -> crate::tests::VolumeAcrossTwoDirectori
             &conn,
             volume.work_id,
             vec![
-                a_raw_note("on-c002", 4),
-                a_raw_note("also-on-c002", 6),
-                a_raw_note("on-c001", 1),
+                a_raw_note("on-part2", 4),
+                a_raw_note("also-on-part2", 6),
+                a_raw_note("on-part1", 1),
                 a_raw_note("already-stale", 5),
             ],
         );
@@ -4035,9 +4035,9 @@ fn a_volume_read_on_both_directories() -> crate::tests::VolumeAcrossTwoDirectori
             read,
             vec![
                 ("already-stale".to_string(), 5, true),
-                ("also-on-c002".to_string(), 6, false),
-                ("on-c001".to_string(), 1, false),
-                ("on-c002".to_string(), 4, false),
+                ("also-on-part2".to_string(), 6, false),
+                ("on-part1".to_string(), 1, false),
+                ("on-part2".to_string(), 4, false),
             ],
             "the fixture: only the one note is stale before any removal"
         );
@@ -4046,8 +4046,8 @@ fn a_volume_read_on_both_directories() -> crate::tests::VolumeAcrossTwoDirectori
 }
 
 /// O244: a removal counts the positions and notes on a work it keeps whose
-/// page it takes, and no other. Removing b takes c002's pages. Removing a
-/// takes c001's and moves c002's down three slots, where they still resolve.
+/// page it takes, and no other. Removing b takes part2's pages. Removing a
+/// takes part1's and moves part2's down three slots, where they still resolve.
 /// The note whose page was gone already is counted by neither.
 #[test]
 fn a_removal_counts_the_rows_on_a_kept_work_whose_page_it_takes() {
@@ -4058,13 +4058,13 @@ fn a_removal_counts_the_rows_on_a_kept_work_whose_page_it_takes() {
     assert_eq!(
         (b.works, b.positions_page_gone, b.notes_page_gone),
         (0, 1, 2),
-        "b: c002's position and two notes"
+        "b: part2's position and two notes"
     );
     let (a, _) = removal_cost(&conn, volume.a.id).expect("costs a");
     assert_eq!(
         (a.works, a.positions_page_gone, a.notes_page_gone),
         (0, 0, 1),
-        "a: c001's note"
+        "a: part1's note"
     );
     let (removed, _) = remove_root(&conn, volume.b.id).expect("removes b");
     assert_eq!(removed, b, "the removal answers what its rehearsal said");
@@ -4121,7 +4121,7 @@ fn a_removal_counts_no_page_taken_on_a_work_it_removes() {
 }
 
 /// A library's removal counts the same as a directory's: b, moved into a
-/// library of its own, goes with that library and takes c002's pages.
+/// library of its own, goes with that library and takes part2's pages.
 #[test]
 fn a_librarys_removal_counts_the_rows_on_a_kept_work_whose_page_it_takes() {
     let volume = a_volume_read_on_both_directories();
@@ -4153,16 +4153,16 @@ fn a_librarys_removal_counts_the_rows_on_a_kept_work_whose_page_it_takes() {
     assert_eq!(
         (cost.works, cost.positions_page_gone, cost.notes_page_gone),
         (0, 1, 2),
-        "c002's position and two notes"
+        "part2's position and two notes"
     );
     assert_eq!(removed, cost, "the removal answers what its rehearsal said");
 }
 
 /// A position on a half the layout no longer holds still finds its page, and
 /// a note there does not (`resolve_position`, `resolve_note`), so a removal
-/// that leaves the page whole counts the note and not the position. c002's
+/// that leaves the page whole counts the note and not the position. part2's
 /// second page is a spread, flagged as edition page 4, and the flag stays on
-/// page 4 when removing a moves c002's pages down three.
+/// page 4 when removing a moves part2's pages down three.
 #[test]
 fn a_removal_that_leaves_a_half_whole_counts_its_note_and_not_its_position() {
     let volume = crate::tests::a_volume_across_two_directories();
@@ -4172,7 +4172,7 @@ fn a_removal_that_leaves_a_half_whole_counts_its_note_and_not_its_position() {
          SELECT id, 'spread', 4 FROM edition WHERE work_id = ?1 AND key = 'raw'",
         [volume.work_id],
     )
-    .expect("makes c002's second page a spread");
+    .expect("makes part2's second page a spread");
     crate::state::put_progress(
         &conn,
         volume.work_id,
@@ -4196,7 +4196,7 @@ fn a_removal_that_leaves_a_half_whole_counts_its_note_and_not_its_position() {
     assert_eq!(
         halves,
         vec![(1, Some("left".to_string())), (1, Some("left".to_string()))],
-        "the fixture: both on the left half of c002's second page"
+        "the fixture: both on the left half of part2's second page"
     );
 
     let (cost, _) = removal_cost(&conn, volume.a.id).expect("costs a");
@@ -4214,15 +4214,15 @@ fn a_removal_that_leaves_a_half_whole_counts_its_note_and_not_its_position() {
 fn a_removal_counts_the_pages_it_takes_from_two_works_with_one_edition_key() {
     let volume = crate::tests::a_volume_across_two_directories();
     let conn = volume.conn();
-    write_archive(&volume.a.path.join("Bar").join("Bar - v01 - c001.cbz"), 2);
-    write_archive(&volume.b.path.join("Bar").join("Bar - v01 - c002.cbz"), 2);
+    write_archive(&volume.a.path.join("Bar").join("Bar - v01 - part1.cbz"), 2);
+    write_archive(&volume.b.path.join("Bar").join("Bar - v01 - part2.cbz"), 2);
     scan_root(&conn, &volume.a).expect("scans a again");
     scan_root(&conn, &volume.b).expect("scans b again");
     crate::derive::derive(&conn).expect("derives Bar beside Foo");
     let bar: i64 = conn
         .query_row(
             "SELECT DISTINCT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
-              WHERE m.path LIKE '%Bar - v01 - c002.cbz'",
+              WHERE m.path LIKE '%Bar - v01 - part2.cbz'",
             [],
             |r| r.get(0),
         )
@@ -4245,7 +4245,7 @@ fn a_removal_counts_the_pages_it_takes_from_two_works_with_one_edition_key() {
     wanted.sort_unstable();
     assert_eq!(
         shape, wanted,
-        "the fixture: Foo and Bar, each a `raw` edition of two chapters"
+        "the fixture: Foo and Bar, each a `raw` edition of two parts"
     );
     for (work, position, note) in [(volume.work_id, 3, 4), (bar, 2, 3)] {
         crate::state::put_progress(
@@ -4257,7 +4257,7 @@ fn a_removal_counts_the_pages_it_takes_from_two_works_with_one_edition_key() {
                 slot: position,
             },
         )
-        .expect("writes a position on c002");
+        .expect("writes a position on part2");
         hold(&conn, work, vec![a_raw_note(&format!("on-{work}"), note)]);
     }
 
@@ -4266,7 +4266,7 @@ fn a_removal_counts_the_pages_it_takes_from_two_works_with_one_edition_key() {
     assert_eq!(
         (cost.works, cost.positions_page_gone, cost.notes_page_gone),
         (0, 2, 2),
-        "each work's c002 position and note"
+        "each work's part2 position and note"
     );
 }
 
@@ -4741,11 +4741,11 @@ fn removing_another_directory_hashes_none_of_a_paused_one() {
     scan_root(&conn, &t).expect("scans T");
     crate::derive::derive(&conn).expect("derives T");
     write_archive(
-        &r_dir.path().join("Alpha").join("Alpha - v01 - c001.cbz"),
+        &r_dir.path().join("Alpha").join("Alpha - v01 - part1.cbz"),
         2,
     );
     write_archive(
-        &r_dir.path().join("Alpha").join("Alpha - v01 - c002.cbz"),
+        &r_dir.path().join("Alpha").join("Alpha - v01 - part2.cbz"),
         3,
     );
     let r = add_root(&conn, r_dir.path()).expect("adds R");
@@ -5694,7 +5694,7 @@ fn removing_a_library_sums_works_positions_and_notes_across_its_dirs() {
 /// A library `Manga` of two directories, `hub` and `other`, made in `order` so
 /// that the one with the lower directory id differs between the two orders.
 ///
-/// Each holds a chapter of `Series` volume 1: one work across the two directories.
+/// Each holds a part of `Series` volume 1: one work across the two directories.
 /// With `an_edition_per_dir` the first directory made is given the edition
 /// key `en`, and the work has two editions, one under each directory; without,
 /// it has one edition holding a member under each directory. `hub` also holds
@@ -5709,11 +5709,11 @@ fn a_library_removed_across_two_dirs(order: [usize; 2], an_edition_per_dir: bool
     let dirs = [parent.path().join("hub"), parent.path().join("other")];
     let pages = if an_edition_per_dir { [2, 3] } else { [2, 2] };
     for (at, (dir, pages)) in dirs.iter().zip(pages).enumerate() {
-        // c001 in the directory made first, which the walk reaches first.
-        let chapter = 1 + order.iter().position(|&i| i == at).expect("in `order`");
+        // part1 in the directory made first, which the walk reaches first.
+        let part = 1 + order.iter().position(|&i| i == at).expect("in `order`");
         write_archive(
             &dir.join("Series")
-                .join(format!("Series - v01 - c{chapter:03}.cbz")),
+                .join(format!("Series - v01 - part{part}.cbz")),
             pages,
         );
     }
@@ -7719,7 +7719,7 @@ fn a_removal_carries_the_document_of_a_work_it_re_points_at_another_copy() {
 
 /// A removal that deletes a work's member under the removed directory, while
 /// another directory keeps the rest of the work, moves the work's address
-/// there. Bleach v01's c001 is in `x` and c002 in `y`, one work addressed in
+/// there. Bleach v01's part1 is in `x` and part2 in `y`, one work addressed in
 /// `x`, and `x` has a library of its own. The document is carried where `y`
 /// keeps documents; where it keeps none, it stays in `x/.taiyaku` and the
 /// removal lists it. Each case runs twice: removing `x`, and its library.
@@ -7733,7 +7733,7 @@ fn a_removal_carries_the_document_of_a_work_whose_member_under_the_removed_direc
                 u8::from(y_keeps),
                 u8::from(whole_library)
             ));
-            for rel in ["x/Bleach v01 - c001.cbz", "y/Bleach v01 - c002.cbz"] {
+            for rel in ["x/Bleach v01 - part1.cbz", "y/Bleach v01 - part2.cbz"] {
                 write_archive_labelled(&top.path().join(rel), 3, "jpg", rel);
             }
             let library = Library::open_in_memory().expect("open");
@@ -7746,9 +7746,9 @@ fn a_removal_carries_the_document_of_a_work_whose_member_under_the_removed_direc
             scan_root(&conn, &x).expect("scans x");
             scan_root(&conn, &y).expect("scans y");
             crate::derive::derive(&conn).expect("derives");
-            let work = work_of(&conn, &x.path.join("Bleach v01 - c001.cbz"));
+            let work = work_of(&conn, &x.path.join("Bleach v01 - part1.cbz"));
             assert_eq!(
-                work_of(&conn, &y.path.join("Bleach v01 - c002.cbz")),
+                work_of(&conn, &y.path.join("Bleach v01 - part2.cbz")),
                 work,
                 "the fixture: one work"
             );
@@ -8767,15 +8767,14 @@ fn a_file_the_nested_directory_excludes_keeps_the_outers_entry_and_its_work_pres
 }
 
 /// O91: Inner, a directory at Manga's series directory `S`, reads `S 01.cbz` as
-/// a chapter with no volume (read in no series, a file is a work of its own),
-/// so its derive makes no member of the file and never hashes Inner's entry
-/// for it. The work Manga's rules made of it, handed to Inner with its member,
-/// still reads present, whichever directory scans first, with Manga excluding
-/// `S/` as the drive had it: the derive hashes the entry a member names.
-/// `S 03.cbz`, which no work holds, stays unhashed, and `S - v02.cbz`, whose
-/// name gives Inner a series, is unchanged.
+/// a chapter in no series, so its derive makes the file a work of its own, as
+/// any book in none is. The work Manga's rules made of it, handed to Inner with
+/// its member, still reads present, whichever directory scans first, with
+/// Manga excluding `S/`, and Inner's entry for it is hashed. `S 03.cbz`, which
+/// Manga never derived, is hashed as a work of its own too, and `S - v02.cbz`,
+/// whose name gives Inner a series, is unchanged.
 #[test]
-fn a_file_the_nested_directorys_rules_make_no_member_of_keeps_its_work_present() {
+fn a_file_the_nested_directorys_rules_make_a_chapter_of_keeps_its_work_present() {
     let digested = |conn: &Connection, root: i64, rel: &str| -> bool {
         conn.query_row(
             "SELECT sha256 IS NOT NULL FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
@@ -8825,17 +8824,86 @@ fn a_file_the_nested_directorys_rules_make_no_member_of_keeps_its_work_present()
 
     assert_eq!(
         [after(false), after(true)],
-        [(false, false, true, false); 2],
-        "Manga scanned first, then Inner first: both works read present, the entry \
-         of S 01.cbz is hashed and that of S 03.cbz, which no work holds, is not"
+        [(false, false, true, true); 2],
+        "Manga scanned first, then Inner first: both works read present, and the \
+         entries of S 01.cbz and S 03.cbz, each a work of its own in no series, are hashed"
     );
 }
 
-/// In the layout above, `S 01.cbz` is replaced in place by five pages of other
-/// bytes. Inner's rules read the file in no series, and its work, in none
-/// since Inner took the file over, is found at the file's path: the member
-/// takes the new bytes and their five pages, and the work reads present
-/// through both rescans.
+/// O91 for a directory the nested directory's rules make no member of. Manga
+/// made a book of `S Sketches`, a directory of pages; Inner, at Manga's series
+/// directory, finds a volume dropped inside it, so to Inner the sketches hold
+/// a member and are none (`Produces::Deferred`), and no derive stages Inner's
+/// entry for them. The book, handed to Inner, still reads present whichever
+/// directory scans first, as the derive's tail hashes the entry its member
+/// names for `scan::reads_as_one_volume`. `S Drafts`, made none the same way
+/// and held by no work, stays unhashed, and `S - v02.cbz` is unchanged.
+#[test]
+fn a_directory_the_nested_directorys_rules_make_no_member_of_keeps_its_work_present() {
+    let digested = |conn: &Connection, root: i64, rel: &str| -> bool {
+        conn.query_row(
+            "SELECT sha256 IS NOT NULL FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![root, rel],
+            |r| r.get(0),
+        )
+        .expect("Inner holds an entry for it")
+    };
+    let after = |inner_first: bool| {
+        let (top, library, manga) = manga_holding(
+            &format!("nest-deferred-{inner_first}"),
+            &[("S/S - v02.cbz", 4)],
+        );
+        let conn = library.conn();
+        write_pages(&top.path().join("m/S/S Sketches"), 3);
+        scan_root(&conn, &manga).expect("Manga walks the sketches");
+        crate::derive::derive(&conn).expect("Manga makes a book of them");
+        let book = work_of(&conn, &manga.path.join("S/S Sketches"));
+        let named = work_of(&conn, &manga.path.join("S/S - v02.cbz"));
+        write_pages(&top.path().join("m/S/S Drafts"), 2);
+        write_archive(&top.path().join("m/S/S Sketches/S - v07.cbz"), 1);
+        write_archive(&top.path().join("m/S/S Drafts/S - v08.cbz"), 1);
+        conn.execute(
+            "UPDATE root SET exclude_globs = 'S/' WHERE id = ?1",
+            [manga.id],
+        )
+        .expect("Manga excludes S/");
+        let manga = Root {
+            exclude_globs: Some("S/".to_string()),
+            ..manga
+        };
+        let inner = add_root_checked_in(&conn, &manga.path.join("S"), InLibrary::Named("Inner"))
+            .expect("adds Inner")
+            .root;
+        let order = if inner_first {
+            [&inner, &manga]
+        } else {
+            [&manga, &inner]
+        };
+        for root in order {
+            scan_root(&conn, root).expect("scans");
+            crate::derive::derive(&conn).expect("derives");
+        }
+        (
+            marked_missing(&conn, book),
+            marked_missing(&conn, named),
+            digested(&conn, inner.id, "S Sketches"),
+            digested(&conn, inner.id, "S Drafts"),
+        )
+    };
+
+    assert_eq!(
+        [after(false), after(true)],
+        [(false, false, true, false); 2],
+        "Manga scanned first, then Inner first: both works read present, the entry of \
+         S Sketches is hashed and that of S Drafts, which no work holds, is not"
+    );
+}
+
+/// Inner, a directory at Manga's series directory `S`, which Manga excludes,
+/// reads `S 01.cbz` in no series. Replaced in place by five pages of other
+/// bytes, the file's work, in none since Inner took it over, is found at the
+/// file's path: the member takes the new bytes and their five pages, and the
+/// work reads present through both rescans.
 #[test]
 fn a_file_replaced_in_place_under_a_directory_reading_no_series_keeps_its_work_present() {
     let (top, library, manga) = manga_holding("nest-replaced-in-place", &[("S/S 01.cbz", 3)]);
@@ -12700,20 +12768,21 @@ fn removing_the_outer_reports_the_document_a_nested_directory_that_keeps_none_di
     }
 }
 
-/// The straddle: Bleach v01's c001 under `m/kids` and c002 under `m`, one work.
-/// Kids names its editions `en`, so its scan takes c001 out of the hub edition
-/// and the derive rekeys the work under Manga; removing Kids, or its library,
-/// hands c001 back, and its derive rekeys it again. The document ends at each
-/// new key's address under Manga, none is left in `m/kids/.taiyaku`, and no
-/// derive finds an orphan or writes one afresh. Run with c002 at `m`'s top,
-/// where the hub edition starts, and in `m/other`, where it starts at c001.
+/// The straddle: Bleach v01's part1 under `m/kids` and part2 under `m`, one
+/// work. Kids names its editions `en`, so its scan takes part1 out of the hub
+/// edition and the derive rekeys the work under Manga; removing Kids, or its
+/// library, hands part1 back, and its derive rekeys it again. The document
+/// ends at each new key's address under Manga, none is left in
+/// `m/kids/.taiyaku`, and no derive finds an orphan or writes one afresh. Run
+/// with part2 at `m`'s top, where the hub edition starts, and in `m/other`,
+/// where it starts at part1.
 #[test]
 fn a_hand_back_that_rekeys_its_work_carries_the_document_to_the_new_key() {
     straddle("documents-straddle", false);
 }
 
 /// The straddle with Kids keeping documents. Where the hub edition starts at
-/// c001, Kids' scan carries the document into `m/kids/.taiyaku`, and the
+/// part1, Kids' scan carries the document into `m/kids/.taiyaku`, and the
 /// derive's rekey, readdressing the work under Manga, carries it back out from
 /// there in one rename.
 #[test]
@@ -12724,8 +12793,8 @@ fn a_straddle_into_a_nested_directory_that_keeps_documents_carries_the_document_
 fn straddle(label: &str, kids_keeps: bool) {
     // `other/` sorts after `kids/`, and a file at `m`'s top before it.
     for (outer, nested_first) in [
-        ("Bleach v01 - c002.cbz", false),
-        ("other/Bleach v01 - c002.cbz", true),
+        ("Bleach v01 - part2.cbz", false),
+        ("other/Bleach v01 - part2.cbz", true),
     ] {
         for whole_library in [false, true] {
             straddle_once(label, kids_keeps, outer, nested_first, whole_library);
@@ -12746,11 +12815,11 @@ fn straddle_once(
             u8::from(nested_first),
             u8::from(whole_library)
         ),
-        &[("kids/Bleach v01 - c001.cbz", 3), (outer, 4)],
+        &[("kids/Bleach v01 - part1.cbz", 3), (outer, 4)],
     );
     let conn = library.conn();
     keep_documents(&conn, &manga);
-    let work = work_of(&conn, &manga.path.join("kids/Bleach v01 - c001.cbz"));
+    let work = work_of(&conn, &manga.path.join("kids/Bleach v01 - part1.cbz"));
     assert_eq!(
         work_of(&conn, &manga.path.join(outer)),
         work,
@@ -12837,7 +12906,7 @@ fn straddle_once(
 }
 
 /// Spec §4 end to end, for `note_addresses`' first-read rule: Kids holds
-/// Bleach v01 in two directories, c001 in `m/ka` and c002 in `m/kb`, both
+/// Bleach v01 in two directories, part1 in `m/ka` and part2 in `m/kb`, both
 /// inside Manga's `m`, and keeps documents, so its scans carry the document
 /// into `m/ka/.taiyaku`. Removing Kids' library hands `ka` back, then `kb`.
 /// The document is carried from `m/ka`, where it is, not from the address the
@@ -12847,15 +12916,15 @@ fn a_library_removal_handing_one_work_back_from_two_directories_carries_its_docu
     let (_top, library, manga) = manga_holding(
         "documents-two-dirs",
         &[
-            ("ka/Bleach v01 - c001.cbz", 3),
-            ("kb/Bleach v01 - c002.cbz", 4),
+            ("ka/Bleach v01 - part1.cbz", 3),
+            ("kb/Bleach v01 - part2.cbz", 4),
         ],
     );
     let conn = library.conn();
     keep_documents(&conn, &manga);
-    let work = work_of(&conn, &manga.path.join("ka/Bleach v01 - c001.cbz"));
+    let work = work_of(&conn, &manga.path.join("ka/Bleach v01 - part1.cbz"));
     assert_eq!(
-        work_of(&conn, &manga.path.join("kb/Bleach v01 - c002.cbz")),
+        work_of(&conn, &manga.path.join("kb/Bleach v01 - part2.cbz")),
         work,
         "the fixture: one work"
     );
@@ -12879,8 +12948,8 @@ fn a_library_removal_handing_one_work_back_from_two_directories_carries_its_docu
     crate::derive::derive(&conn).expect("derives");
     assert_eq!(
         (
-            work_of(&conn, &manga.path.join("ka/Bleach v01 - c001.cbz")),
-            work_of(&conn, &manga.path.join("kb/Bleach v01 - c002.cbz")),
+            work_of(&conn, &manga.path.join("ka/Bleach v01 - part1.cbz")),
+            work_of(&conn, &manga.path.join("kb/Bleach v01 - part2.cbz")),
         ),
         (work, work),
         "the fixture: still one work, under Kids"
@@ -12940,8 +13009,8 @@ fn a_work_noted_again_keeps_the_address_first_read() {
 }
 
 /// One rename carries a hand document out of a nested directory and onto a
-/// new key: Bleach v01's c001 and c002 are both under `m/kids`, and Kids,
-/// keeping documents, has a rule naming c002's edition `en`. Its scan carries
+/// new key: Bleach v01's part1 and part2 are both under `m/kids`, and Kids,
+/// keeping documents, has a rule naming part2's edition `en`. Its scan carries
 /// the document into `m/kids/.taiyaku`, and the derive rekeys the work there.
 /// Removing Kids, or its library, hands both back, and the removal's own
 /// derive rekeys the work again, so the document goes from `m/kids/.taiyaku`
@@ -12952,15 +13021,15 @@ fn a_hand_back_that_rekeys_a_work_wholly_inside_carries_its_directory_and_key_in
         let (_top, library, manga) = manga_holding(
             &format!("documents-inside-{}", u8::from(whole_library)),
             &[
-                ("kids/Bleach v01 - c001.cbz", 3),
-                ("kids/Bleach v01 - c002.cbz", 4),
+                ("kids/Bleach v01 - part1.cbz", 3),
+                ("kids/Bleach v01 - part2.cbz", 4),
             ],
         );
         let conn = library.conn();
         keep_documents(&conn, &manga);
-        let work = work_of(&conn, &manga.path.join("kids/Bleach v01 - c001.cbz"));
+        let work = work_of(&conn, &manga.path.join("kids/Bleach v01 - part1.cbz"));
         assert_eq!(
-            work_of(&conn, &manga.path.join("kids/Bleach v01 - c002.cbz")),
+            work_of(&conn, &manga.path.join("kids/Bleach v01 - part2.cbz")),
             work,
             "the fixture: one work"
         );
@@ -12979,7 +13048,7 @@ fn a_hand_back_that_rekeys_a_work_wholly_inside_carries_its_directory_and_key_in
                 enabled: true,
                 root_id: Some(kids.id),
                 kind: crate::rules::RuleKind::Prefix,
-                pattern: "Bleach v01 - c002".to_string(),
+                pattern: "Bleach v01 - part2".to_string(),
                 match_on: crate::rules::MatchOn::Path,
                 set_edition_key: Some("en".to_string()),
                 set_kind: None,
@@ -12988,7 +13057,7 @@ fn a_hand_back_that_rekeys_a_work_wholly_inside_carries_its_directory_and_key_in
                 note: None,
             },
         )
-        .expect("Kids names c002's edition en");
+        .expect("Kids names part2's edition en");
         scan_root(&conn, &kids).expect("scans Kids");
         let derived = crate::derive::derive(&conn).expect("derives");
         assert_eq!(derived.rekeyed, 1, "the fixture: the hand-over rekeys");

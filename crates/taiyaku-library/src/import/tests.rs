@@ -1431,7 +1431,10 @@ fn a_slug_base_is_the_series_and_the_volume() {
     let got: Vec<(&str, String)> = cases
         .iter()
         .map(|&(series, volume, title, _)| {
-            (series, slug_base(Some(series), Some(volume), None, title))
+            (
+                series,
+                slug_base(Some(series), Some(volume), None, false, title),
+            )
         })
         .collect();
     let expected: Vec<(&str, String)> = cases
@@ -1470,7 +1473,7 @@ fn a_ranges_slug_base_is_the_series_and_both_ends() {
         .map(|&(volume, end, title, _)| {
             (
                 title,
-                slug_base(Some("Oshinoko"), Some(volume), Some(end), title),
+                slug_base(Some("Oshinoko"), Some(volume), Some(end), false, title),
             )
         })
         .collect();
@@ -1504,7 +1507,7 @@ fn a_book_without_a_usable_series_or_volume_keeps_the_title_rule() {
     ];
     let got: Vec<(&str, String)> = cases
         .iter()
-        .map(|&(series, volume, title, _)| (title, slug_base(series, volume, None, title)))
+        .map(|&(series, volume, title, _)| (title, slug_base(series, volume, None, false, title)))
         .collect();
     let expected: Vec<(&str, String)> = cases
         .iter()

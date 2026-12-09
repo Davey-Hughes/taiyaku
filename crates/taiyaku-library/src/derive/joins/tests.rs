@@ -13,7 +13,6 @@ use crate::derive::tests::commits_during;
 use crate::derive::{self, DeriveReport, Group, GroupKey};
 use crate::matches::{self, NewPair, State};
 use crate::progress::{Outcome, Step, Unwatched};
-use crate::rules::Engine;
 use crate::scan::tests::{write_archive, write_archive_labelled, write_pages};
 use crate::scan::{self, InLibrary, Root};
 use crate::test_support::{Recording, library_of_root};
@@ -75,25 +74,17 @@ impl Shelf {
 /// Each group this derive's files and rules make, as derive makes them: its
 /// copies picked, as they reach the joins.
 pub(in crate::derive) fn groups(conn: &Connection) -> BTreeMap<GroupKey, Group> {
-    let (engine, _complaints) = Engine::load(conn).expect("loads the rules");
-    let roots = scan::roots(conn).expect("lists the directories");
-    let frozen = scan::paused(conn).expect("reads the pauses");
+    let setup = derive::setup(conn, &[]).expect("reads the setup");
     let mut report = DeriveReport::default();
-    let Ok(Outcome::Done(grouped)) = derive::grouped(
-        conn,
-        &engine,
-        &roots,
-        &frozen,
-        &Unwatched,
-        derive::Mode::Full,
-        &mut report,
-    ) else {
+    let Ok(Outcome::Done(grouped)) =
+        derive::grouped(conn, &setup, &Unwatched, derive::Mode::Full, &mut report)
+    else {
         panic!("groups the files");
     };
     derive::copy_sets::pick(
         conn,
         grouped.groups,
-        &frozen,
+        &setup.frozen,
         &Unwatched,
         derive::Mode::Full,
         &mut report,
@@ -755,8 +746,8 @@ fn a_pair_no_library_reaches_on_both_sides_applies_nothing() {
     );
 }
 
-/// Volume 1's raw shares its edition with another file (its chapters c001 and
-/// c002) and volume 2's was read in part; volume 3's pair applies.
+/// Volume 1's raw shares its edition with another file (its parts part1 and
+/// part2) and volume 2's was read in part; volume 3's pair applies.
 #[test]
 fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
     let shelf = Shelf::new("joins-no-part");
@@ -779,8 +770,8 @@ fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
         "Manga",
         RAW,
         &[
-            "Oshinoko/v01/Oshinoko v01 c001.cbz",
-            "Oshinoko/v01/Oshinoko v01 c002.cbz",
+            "Oshinoko/v01/Oshinoko v01 part1.cbz",
+            "Oshinoko/v01/Oshinoko v01 part2.cbz",
             "Oshinoko/v02/Oshinoko v02.cbz",
             "Oshinoko/v03/Oshinoko v03.cbz",
         ],
@@ -794,7 +785,7 @@ fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
     .iter()
     .map(|file| digest(&conn, &volumes, file))
     .collect();
-    let shared = digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 c001.cbz");
+    let shared = digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 part1.cbz");
     let partial = digest(&conn, &raw, "Oshinoko/v02/Oshinoko v02.cbz");
     let whole = digest(&conn, &raw, "Oshinoko/v03/Oshinoko v03.cbz");
     for file in en.iter().chain([&shared, &whole]) {
@@ -802,7 +793,7 @@ fn a_file_sharing_its_edition_or_read_partially_takes_no_part() {
     }
     read(
         &conn,
-        &digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 c002.cbz"),
+        &digest(&conn, &raw, "Oshinoko/v01/Oshinoko v01 part2.cbz"),
         "whole",
     );
     read(&conn, &partial, "partial");
@@ -7009,6 +7000,7 @@ fn bytes_again(candidate: &derive::Candidate, rel_path: &str) -> derive::Candida
         pages: candidate.pages,
         format: candidate.format,
         chapter: None,
+        place: None,
         part: None,
         title: None,
         kind: candidate.kind.clone(),
@@ -7048,6 +7040,7 @@ fn bytes_two_groups_hold_take_no_part() {
             series: Some("Twice".to_owned()),
             volume: Some(5.0),
             through: None,
+            entry: false,
             editions: BTreeMap::from([("ja".to_owned(), vec![twin])]),
             shown_by: BTreeMap::new(),
             copy_of: BTreeMap::new(),
@@ -7656,47 +7649,41 @@ fn a_hand_value_holds_a_set_whichever_copy_it_shows() {
     );
 }
 
-/// The raw's volume 1 as one file and as two chapter files, the chapters
+/// The raw's volume 1 as one file and as two part files, the parts
 /// showing by their pages and the file their spare; the file paired with
-/// English volume 1, as from a scan before the chapters came. The set joins
-/// the English work through its spare, its two chapter files shown there,
+/// English volume 1, as from a scan before the parts came. The set joins
+/// the English work through its spare, its two part files shown there,
 /// though an edition of two files takes part through none of them.
 #[test]
-fn a_set_showing_its_chapters_joins_through_its_volume_file() {
-    let shelf = Shelf::new("joins-chapters-through-a-spare");
+fn a_set_showing_its_parts_joins_through_its_volume_file() {
+    let shelf = Shelf::new("joins-parts-through-a-spare");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let english_file = "Oshi/v01/Oshi v01.cbz";
-    let chapters = [
-        "Oshinoko/v01/Oshinoko v01 c001.cbz",
-        "Oshinoko/v01/Oshinoko v01 c002.cbz",
+    let parts = [
+        "Oshinoko/v01/Oshinoko v01 part1.cbz",
+        "Oshinoko/v01/Oshinoko v01 part2.cbz",
     ];
     let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english_file]);
-    let raw = shelf.directory(
-        &conn,
-        "Raw",
-        "Manga",
-        RAW,
-        &[RAW_V01, chapters[0], chapters[1]],
-    );
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &[RAW_V01, parts[0], parts[1]]);
     derive::derive(&conn).expect("derives");
     let en = digest(&conn, &volumes, english_file);
     let v01 = digest(&conn, &raw, RAW_V01);
-    let [c1, c2] = chapters.map(|chapter| digest(&conn, &raw, chapter));
-    for file in [&en, &v01, &c1, &c2] {
+    let [part1, part2] = parts.map(|part| digest(&conn, &raw, part));
+    for file in [&en, &v01, &part1, &part2] {
         read(&conn, file, "whole");
     }
-    let own = holder(&conn, &c1);
+    let own = holder(&conn, &part1);
     assert_eq!(
         sets_on(&conn, own),
         [set_row(
             "ja",
-            &[&c1, &c2],
+            &[&part1, &part2],
             None,
             Some("pages"),
             &[(&v01, "name", None)]
         )],
-        "the fixture: the chapters shown by their pages, the file their spare"
+        "the fixture: the parts shown by their pages, the file their spare"
     );
     let id = pair(&conn, &en, &v01, 0.95);
 
@@ -7709,13 +7696,13 @@ fn a_set_showing_its_chapters_joins_through_its_volume_file() {
             set_row("en", &[&en], None, None, &[]),
             set_row(
                 "ja",
-                &[&c1, &c2],
+                &[&part1, &part2],
                 Some(id),
                 Some("pages"),
                 &[(&v01, "content", Some(id))]
             ),
         ],
-        "the set on the English work, the chapters shown, the file its spare by the pair"
+        "the set on the English work, the parts shown, the file its spare by the pair"
     );
 }
 
@@ -8106,29 +8093,29 @@ fn with_each_copy_an_edition_each_alignment_follows_its_copy_through_a_pick() {
     );
 }
 
-/// The raw's volume 1 as one file of seven pages and as two chapter files
-/// of three, the file showing by its pages and the chapters, one copy, its
-/// spare; the first chapter file paired with English volume 1. A file of a
+/// The raw's volume 1 as one file of seven pages and as two part files
+/// of three, the file showing by its pages and the parts, one copy, its
+/// spare; the first part file paired with English volume 1. A file of a
 /// copy of several files takes no part, as in the content step, so the pair
 /// links nothing and the raw stays on its own work.
 #[test]
 fn a_file_of_a_spare_copy_of_several_files_links_nothing() {
-    let shelf = Shelf::new("joins-chapter-spare-links-nothing");
+    let shelf = Shelf::new("joins-part-spare-links-nothing");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let english_file = "Oshi/v01/Oshi v01.cbz";
-    let chapters = [
-        "Oshinoko/v01/Oshinoko v01 c001.cbz",
-        "Oshinoko/v01/Oshinoko v01 c002.cbz",
+    let parts = [
+        "Oshinoko/v01/Oshinoko v01 part1.cbz",
+        "Oshinoko/v01/Oshinoko v01 part2.cbz",
     ];
     write_archive(&shelf.path("Raw", RAW_V01), 7);
     let volumes = shelf.directory(&conn, "Volumes", "Manga", VOLUMES, &[english_file]);
-    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &chapters);
+    let raw = shelf.directory(&conn, "Raw", "Manga", RAW, &parts);
     derive::derive(&conn).expect("derives");
     let en = digest(&conn, &volumes, english_file);
     let v01 = digest(&conn, &raw, RAW_V01);
-    let [c1, c2] = chapters.map(|chapter| digest(&conn, &raw, chapter));
-    for file in [&en, &v01, &c1, &c2] {
+    let [part1, part2] = parts.map(|part| digest(&conn, &raw, part));
+    for file in [&en, &v01, &part1, &part2] {
         read(&conn, file, "whole");
     }
     let own = holder(&conn, &v01);
@@ -8137,14 +8124,14 @@ fn a_file_of_a_spare_copy_of_several_files_links_nothing() {
         &[&v01],
         None,
         Some("pages"),
-        &[(&c1, "name", None), (&c2, "name", None)],
+        &[(&part1, "name", None), (&part2, "name", None)],
     )];
     assert_eq!(
         sets_on(&conn, own),
         alone,
-        "the fixture: the file shown by its pages, the chapters its spare"
+        "the fixture: the file shown by its pages, the parts its spare"
     );
-    let id = pair(&conn, &en, &c1, 0.95);
+    let id = pair(&conn, &en, &part1, 0.95);
 
     derive::derive(&conn).expect("derives");
 
@@ -8155,27 +8142,28 @@ fn a_file_of_a_spare_copy_of_several_files_links_nothing() {
     );
 }
 
-/// Volume 1's raw file with one chapter file beside it, volume 2's with three
-/// and volume 3's with a second whole file and two chapter files, each raw
+/// Volume 1's raw file with one part file beside it, volume 2's with three
+/// and volume 3's with a second whole file and two part files, each raw
 /// file shown by its pages and the rest its spares; a spare of each paired
-/// with its English volume. A copy of one chapter file is one file and links
-/// its set, a copy's chapter files take no part however many, and a whole
-/// file beside a copy of several links its set as a lone spare does.
+/// with its English volume. A copy of one part file is one file and links
+/// its set, the part files of a copy of several take no part however many,
+/// and a whole file beside a copy of several links its set as a lone spare
+/// does.
 #[test]
 fn a_spare_takes_part_unless_it_is_a_piece_of_a_copy_of_several_files() {
     let shelf = Shelf::new("joins-pieces-of-a-spare-copy");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    let lone = "Oshinoko/v01/Oshinoko v01 c001.cbz";
+    let lone = "Oshinoko/v01/Oshinoko v01 part1.cbz";
     let three = [
-        "Oshinoko/v02/Oshinoko v02 c007.cbz",
-        "Oshinoko/v02/Oshinoko v02 c008.cbz",
-        "Oshinoko/v02/Oshinoko v02 c009.cbz",
+        "Oshinoko/v02/Oshinoko v02 part1.cbz",
+        "Oshinoko/v02/Oshinoko v02 part2.cbz",
+        "Oshinoko/v02/Oshinoko v02 part3.cbz",
     ];
     let second = "Oshinoko/v03/Oshinoko v03b.cbz";
     let two = [
-        "Oshinoko/v03/Oshinoko v03 c013.cbz",
-        "Oshinoko/v03/Oshinoko v03 c014.cbz",
+        "Oshinoko/v03/Oshinoko v03 part1.cbz",
+        "Oshinoko/v03/Oshinoko v03 part2.cbz",
     ];
     for n in 1..=3 {
         write_archive(
@@ -8200,15 +8188,17 @@ fn a_spare_takes_part_unless_it_is_a_piece_of_a_copy_of_several_files() {
     );
     derive::derive(&conn).expect("derives");
     let en = english.each_ref().map(|file| digest(&conn, &volumes, file));
-    let c1 = digest(&conn, &raw, lone);
-    let [c7, c8, c9] = three.map(|file| digest(&conn, &raw, file));
+    let v01_part1 = digest(&conn, &raw, lone);
+    let [v02_part1, v02_part2, v02_part3] = three.map(|file| digest(&conn, &raw, file));
     let v03b = digest(&conn, &raw, second);
-    let [c13, c14] = two.map(|file| digest(&conn, &raw, file));
-    for file in en.iter().chain([&c1, &c7, &c8, &c9, &v03b, &c13, &c14]) {
+    let [v03_part1, v03_part2] = two.map(|file| digest(&conn, &raw, file));
+    for file in en.iter().chain([
+        &v01_part1, &v02_part1, &v02_part2, &v02_part3, &v03b, &v03_part1, &v03_part2,
+    ]) {
         read(&conn, file, "whole");
     }
-    let one_file = pair(&conn, &en[0], &c1, 0.95);
-    let piece = pair(&conn, &en[1], &c7, 0.95);
+    let one_file = pair(&conn, &en[0], &v01_part1, 0.95);
+    let piece = pair(&conn, &en[1], &v02_part1, 0.95);
     let beside = pair(&conn, &en[2], &v03b, 0.95);
     let made = groups(&conn);
     let held_by = |n: f64| {
@@ -8218,9 +8208,9 @@ fn a_spare_takes_part_unless_it_is_a_piece_of_a_copy_of_several_files() {
     assert_eq!(
         [held_by(1.0), held_by(2.0), held_by(3.0)],
         [
-            (1, vec![c1.clone()]),
-            (1, vec![c7.clone(), c8, c9]),
-            (1, vec![c13, c14, v03b.clone()]),
+            (1, vec![v01_part1.clone()]),
+            (1, vec![v02_part1.clone(), v02_part2, v02_part3]),
+            (1, vec![v03_part1, v03_part2, v03b.clone()]),
         ],
         "the fixture: each volume's raw file shown, its other copies its spares"
     );
@@ -8239,7 +8229,7 @@ fn a_spare_takes_part_unless_it_is_a_piece_of_a_copy_of_several_files() {
                     one_file,
                     0.95,
                     (&en[0], volume("Oshi", 1.0), "en"),
-                    (&c1, volume("Oshinoko", 1.0), "ja"),
+                    (&v01_part1, volume("Oshinoko", 1.0), "ja"),
                 ),
                 edge(
                     beside,
@@ -8250,11 +8240,11 @@ fn a_spare_takes_part_unless_it_is_a_piece_of_a_copy_of_several_files() {
             ],
             vec![],
             BTreeMap::from([
-                (one_file, BTreeSet::from([c1])),
+                (one_file, BTreeSet::from([v01_part1])),
                 (beside, BTreeSet::from([v03b]))
             ]),
         ),
-        "volume 1's chapter file and volume 3's second file link, volume 2's chapter file (pair {piece}) nothing"
+        "volume 1's part file and volume 3's second file link, volume 2's part file (pair {piece}) nothing"
     );
 }
 
@@ -9972,4 +9962,40 @@ fn a_rule_renaming_a_joined_raws_key_retires_its_old_copy_edition_whichever_come
         (1, 1, 1, 0, 1, 3, 3),
         "ja-2 retired and ja kept: {report:?}"
     );
+}
+
+/// A copy of several chapters, joined to volume 3 by their names where their
+/// library does not match by content and kept as the volume file's spares, is
+/// one copy, as a copy of several parts is: none of its files takes a seat, as
+/// a pair names one file and could not say which of the copy would move.
+#[test]
+fn a_spare_copy_of_several_chapters_takes_no_seat() {
+    let tree = crate::tests::tempdir("joins-chapter-pieces");
+    let files = [
+        "Foo/Foo v03.cbz",
+        "Foo/Foo v03 c09.cbz",
+        "Foo/Foo v03 c10.cbz",
+    ];
+    for (file, pages) in files.iter().zip([4, 3, 3]) {
+        write_archive(&tree.path().join(file), pages);
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root_in(&conn, tree.path(), InLibrary::Named("Manga")).expect("adds Foo");
+    scan::scan_root(&conn, &root).expect("walks Foo");
+    libraries::set_match_by_content(&conn, library_of_root(&conn, root.id), false)
+        .expect("switches Manga off");
+    derive::derive(&conn).expect("derives");
+    let made = groups(&conn);
+    let digests = files.map(|file| digest(&conn, &root, file));
+    let whole: std::collections::HashSet<String> = digests.iter().cloned().collect();
+    // As though a library matching by content reached them: whether it does is
+    // the pair's to ask, and the copy's pieces are the seats' to refuse.
+    let reach = std::collections::HashMap::from([(root.id, BTreeSet::from([1]))]);
+
+    let seats = super::seats(&made, &reach, &whole);
+
+    let mut seated: Vec<&str> = seats.keys().copied().collect();
+    seated.sort_unstable();
+    assert_eq!(seated, [digests[0].as_str()], "the volume's file alone");
 }

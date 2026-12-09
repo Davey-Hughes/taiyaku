@@ -20,10 +20,10 @@ import { getJson, sendJson } from './api'
  */
 export interface Proposal {
   id: number
-  /** `edition-of` | `same-series` | `attach-chapters` | `align`. */
+  /** `edition-of` | `same-series` | `align`. */
   kind: string
   subject_id: number
-  /** `null` for `attach-chapters`, which has no second series to name. */
+  /** `null` when the proposal names no second series. */
   target_id: number | null
   score: number
   reason: string
@@ -324,7 +324,6 @@ export const strength = (score: number): 'strong' | 'maybe' | 'weak' =>
 const KIND_LABELS: Record<string, string> = {
   'edition-of': 'Edition Of',
   'same-series': 'Same Series',
-  'attach-chapters': 'Attach Chapters',
   align: 'Align',
 }
 

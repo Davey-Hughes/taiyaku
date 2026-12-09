@@ -6,7 +6,8 @@
 //! A pick and a height are known by digest, so each holds wherever derive
 //! files the bytes. A spare is known by its edition and path, as a member is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use rusqlite::Connection;
 
@@ -230,6 +231,8 @@ pub struct CopyCard {
     pub height: Option<u32>,
     /// A file of the shown copy rather than a spare.
     pub shown: bool,
+    /// Whether any file of this copy reads a chapter.
+    pub chapter: bool,
     /// On a shown file, the step that showed it; `None` on a spare, and on
     /// an edition no derive has written one for.
     pub shown_by: Option<ShownBy>,
@@ -261,8 +264,8 @@ pub fn copies_of(
     work_id: i64,
 ) -> Result<BTreeMap<String, Vec<CopyCard>>, String> {
     let failed = |e: rusqlite::Error| format!("reading the copies of work {work_id}: {e}");
-    // One statement, so the members and the spares are read from one state
-    // of the store. A pair is joined only where it names the file's digest.
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    // A pair is joined only where it names the file's digest.
     let mut stmt = conn
         .prepare(
             "SELECT e.key, 0 AS spare, m.ordinal, m.path, m.sha256, m.pages,
@@ -301,6 +304,7 @@ pub fn copies_of(
             pages: row.get(5).map_err(failed)?,
             height: row.get(10).map_err(failed)?,
             shown: !row.get::<_, bool>(1).map_err(failed)?,
+            chapter: false,
             shown_by: shown_by
                 .map(|by| {
                     ShownBy::parse(&by)
@@ -321,7 +325,137 @@ pub fn copies_of(
             .or_default()
             .push(card);
     }
+    if !copies.is_empty() {
+        let chapters = chapters_of(conn, work_id, None)?;
+        for (key, listed) in &mut copies {
+            if let Some(chapters) = chapters.get(key) {
+                for card in listed {
+                    card.chapter = chapters.contains(&card.sha256);
+                }
+            }
+        }
+    }
     Ok(copies)
+}
+
+/// Whether a digest held by this edition belongs to a copy holding a chapter.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub fn holds_chapter(
+    conn: &Connection,
+    work_id: i64,
+    key: &str,
+    sha256: &str,
+) -> Result<bool, String> {
+    Ok(chapters_of(conn, work_id, Some(key))?
+        .get(key)
+        .is_some_and(|digests| digests.contains(sha256)))
+}
+
+/// Chapter-copy digests, by edition. The derive's recorded answer outlives
+/// both its rules and individual paths. An older row has only the held
+/// declaration (for a member) and what the current rules read from its path;
+/// a deleted rule without either evidence cannot be recovered.
+fn chapters_of(
+    conn: &Connection,
+    work_id: i64,
+    key: Option<&str>,
+) -> Result<BTreeMap<String, HashSet<String>>, String> {
+    let failed = |e: rusqlite::Error| format!("reading the chapter copies of work {work_id}: {e}");
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    let mut stmt = conn
+        .prepare(
+            "WITH editions AS (
+                SELECT e.id, e.key, w.chapter_entry FROM edition e JOIN work w ON w.id = e.work_id
+                 WHERE e.work_id = ?1 AND (?2 IS NULL OR e.key = ?2)
+             )
+             SELECT e.key, m.sha256, m.path, m.root_id, r.path,
+                    e.chapter_entry OR m.chapter_declared IS NOT NULL,
+                    m.copy_chapter, NULL, 0, m.ordinal, m.id
+               FROM editions e JOIN member m ON m.edition_id = e.id
+               LEFT JOIN root r ON r.id = m.root_id
+             UNION ALL
+             SELECT e.key, s.sha256, s.path, s.root_id, r.path, 0,
+                    s.copy_chapter, s.pages_before, 1, s.ordinal, s.id
+               FROM editions e JOIN spare s ON s.edition_id = e.id
+               LEFT JOIN root r ON r.id = s.root_id
+              ORDER BY 1, 9, 10, 11",
+        )
+        .map_err(failed)?;
+    let mut rows = stmt
+        .query(rusqlite::params![work_id, key])
+        .map_err(failed)?;
+    let mut rules = None;
+    let mut files: BTreeMap<String, Vec<CopyFile>> = BTreeMap::new();
+    while let Some(row) = rows.next().map_err(failed)? {
+        let recorded: Option<bool> = row.get(6).map_err(failed)?;
+        let declared: bool = row.get(5).map_err(failed)?;
+        let chapter = match recorded {
+            Some(chapter) => chapter,
+            None if declared => true,
+            None => {
+                let rules = match rules {
+                    Some(ref engine) => engine,
+                    None => rules.insert(crate::rules::Engine::load(conn)?.0),
+                };
+                let path: String = row.get(2).map_err(failed)?;
+                let root_id = row.get(3).map_err(failed)?;
+                let directory: Option<String> = row.get(4).map_err(failed)?;
+                let rel = directory
+                    .as_ref()
+                    .and_then(|directory| Path::new(&path).strip_prefix(directory).ok())
+                    .and_then(Path::to_str)
+                    .unwrap_or(&path);
+                rules.reads_chapter(root_id, rel)
+            }
+        };
+        files
+            .entry(row.get(0).map_err(failed)?)
+            .or_default()
+            .push(CopyFile {
+                sha256: row.get(1).map_err(failed)?,
+                chapter,
+                recorded: recorded.is_some(),
+                before: row.get(7).map_err(failed)?,
+            });
+    }
+    Ok(files
+        .into_iter()
+        .map(|(key, files)| (key, chapter_digests(files)))
+        .collect())
+}
+
+struct CopyFile {
+    sha256: String,
+    chapter: bool,
+    recorded: bool,
+    before: Option<u32>,
+}
+
+fn chapter_digests(mut files: Vec<CopyFile>) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    // Members come first, and a spare's primary path comes before its aliases.
+    files.retain(|file| seen.insert(file.sha256.clone()));
+    files
+        .chunk_by(|previous, file| {
+            // Only legacy rows need grouping. Members are one shown copy.
+            // A surviving spare can skip pages after cleanup; a reset still
+            // marks another copy. If a copy's first row is gone too and the
+            // surviving offsets increase, an old store cannot tell them apart.
+            !previous.recorded
+                && !file.recorded
+                && match (previous.before, file.before) {
+                    (None, None) => true,
+                    (Some(previous), Some(next)) => previous < next,
+                    _ => false,
+                }
+        })
+        .filter(|copy| copy.iter().any(|file| file.chapter))
+        .flatten()
+        .map(|file| file.sha256.clone())
+        .collect()
 }
 
 /// An edition of a set whose copies are each an edition of their own
@@ -337,6 +471,8 @@ pub struct SetCard {
     pub sha256: String,
     /// Whether an admin's pick names one of its members.
     pub picked: bool,
+    /// Whether any member of the edition's shown copy reads a chapter.
+    pub chapter: bool,
     /// The first member's path.
     pub path: String,
     /// The page height §3 reads for the copy: its largest member's, `None`
@@ -360,6 +496,7 @@ pub struct SetCard {
 /// know.
 pub fn sets_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<String, SetCard>, String> {
     let failed = |e: rusqlite::Error| format!("reading the copy editions of work {work_id}: {e}");
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
     // An edition with no member shows no copy to pick, so the join to its
     // first member leaves it out.
     let mut stmt = conn
@@ -398,6 +535,7 @@ pub fn sets_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<String, SetCa
             key: row.get(1).map_err(failed)?,
             sha256: row.get(2).map_err(failed)?,
             picked: row.get(8).map_err(failed)?,
+            chapter: false,
             height: row.get(4).map_err(failed)?,
             how: How::parse(&how)
                 .ok_or_else(|| format!("the copy edition {path} has an unknown how {how}"))?,
@@ -408,6 +546,14 @@ pub fn sets_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<String, SetCa
             path,
         };
         sets.insert(key, card);
+    }
+    if !sets.is_empty() {
+        let chapters = chapters_of(conn, work_id, None)?;
+        for (key, card) in &mut sets {
+            card.chapter = chapters
+                .get(key)
+                .is_some_and(|chapters| chapters.contains(&card.sha256));
+        }
     }
     Ok(sets)
 }

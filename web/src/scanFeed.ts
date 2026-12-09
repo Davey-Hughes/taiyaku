@@ -526,7 +526,7 @@ const STEP_WORDS: Record<ScanStep, string> = {
   writing: 'Writing works',
   finishing: 'Finishing',
   fingerprinting: 'Fingerprinting pages',
-  matching: 'Matching volumes',
+  matching: 'Matching editions',
 }
 
 /** A step by its word alone, as a reader is shown it and `stepLine` opens. */

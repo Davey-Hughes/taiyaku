@@ -1522,9 +1522,9 @@ fn a_stamp_rekeys_a_hand_document_a_declining_root_still_holds_and_a_rebuild_kee
     );
 }
 
-/// One scanned work of two chaptered archives in a root that keeps documents,
-/// with a hand title saved, so its document names both members by the
-/// chapters the rules read from their names.
+/// One scanned work of two chaptered archives, its series' chapter entry, in a
+/// root that keeps documents, with a hand title saved, so its document names
+/// both members by the chapters their names read.
 fn two_chapters() -> Fixture {
     let dir = crate::tests::tempdir("stamp-chapters");
     for name in ["Series - v01 - c1.cbz", "Series - v01 - c2.cbz"] {
@@ -1547,9 +1547,18 @@ fn two_chapters() -> Fixture {
             .expect("counts");
         assert_eq!((works, members), (1, 2), "one work of two members");
         let work_id: i64 = conn
-            .query_row("SELECT id FROM work", [], |r| r.get(0))
-            .expect("the work");
+            .query_row("SELECT id FROM work WHERE chapter_entry = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("the chapter entry");
         let mut doc = crate::librarydoc::of(&conn, work_id).expect("projects");
+        let mut chapters: Vec<_> = doc
+            .members
+            .iter()
+            .filter_map(|member| member.chapter)
+            .collect();
+        chapters.sort_by(f64::total_cmp);
+        assert_eq!(chapters, [1.0, 2.0], "the document names both chapters");
         doc.title = Some("Hand-Set Title".to_string());
         crate::librarydoc::apply(&conn, work_id, &doc).expect("applies the hand edit");
         let saved = crate::hand::save(&conn, work_id).expect("saves the hand document");
@@ -2411,33 +2420,33 @@ fn member_digests(conn: &Connection, work_id: i64) -> Vec<(String, String)> {
 }
 
 /// One edition listing one archive twice, as a document may:
-/// `Series - v01 - c001.cbz` and a byte-identical `c002`, three pages each,
-/// imported as the `raw` members of one work. Account 1 holds n1 on c001's
-/// second page (slot 1), n2 on c002's third (slot 5) and its position on
-/// c002's second (slot 4), so each copy has rows of its own.
+/// `Series - v01 - part1.cbz` and a byte-identical `part2`, three pages each,
+/// imported as the `raw` members of one work. Account 1 holds n1 on part1's
+/// second page (slot 1), n2 on part2's third (slot 5) and its position on
+/// part2's second (slot 4), so each copy has rows of its own.
 struct ListedTwice {
     fixture: Fixture,
-    c001: i64,
-    c002: i64,
+    part1: i64,
+    part2: i64,
 }
 
 fn listed_twice() -> ListedTwice {
     let dir = crate::tests::tempdir("stamp-listed-twice");
-    let c001 = dir.path().join("Series").join("Series - v01 - c001.cbz");
-    crate::scan::tests::write_archive(&c001, 3);
-    let c002 = dir.path().join("Series").join("Series - v01 - c002.cbz");
-    std::fs::copy(&c001, &c002).expect("copies c001");
+    let part1 = dir.path().join("Series").join("Series - v01 - part1.cbz");
+    crate::scan::tests::write_archive(&part1, 3);
+    let part2 = dir.path().join("Series").join("Series - v01 - part2.cbz");
+    std::fs::copy(&part1, &part2).expect("copies part1");
 
     let library = crate::Library::open_in_memory().expect("an in-memory library opens");
     let (work_id, members) = {
         let conn = library.conn();
-        let work_id = imported_with(&conn, dir.path(), "Series", &[&c001, &c002]);
+        let work_id = imported_with(&conn, dir.path(), "Series", &[&part1, &part2]);
         let members = member_digests(&conn, work_id);
         assert_eq!(
             members,
             vec![
-                ("raw".to_string(), digest_of(&c001)),
-                ("raw".to_string(), digest_of(&c001))
+                ("raw".to_string(), digest_of(&part1)),
+                ("raw".to_string(), digest_of(&part1))
             ],
             "the fixture: one raw edition listing one digest twice"
         );
@@ -2463,33 +2472,33 @@ fn listed_twice() -> ListedTwice {
             dir,
             work_id,
         },
-        c001: members[0],
-        c002: members[1],
+        part1: members[0],
+        part2: members[1],
     }
 }
 
 /// [`ListedTwice`]'s two files scanned rather than imported, with the same
 /// rows. Its tests read the files' directory rows, which an imported work has
 /// none of: [`record_rows`] finds a member's row through its `root_id`.
-/// `identical`: c002 holds c001's bytes, so the derive keeps it as c001's
-/// spare, its row on c001's digest; else c002 is a chapter of its own bytes,
+/// `identical`: part2 holds part1's bytes, so the derive keeps it as part1's
+/// spare, its row on part1's digest; else part2 holds bytes of its own,
 /// the second member of the one `raw` edition.
 struct TwoFiles {
     fixture: Fixture,
     root: crate::scan::Root,
-    c001: i64,
-    c002: Option<i64>,
+    part1: i64,
+    part2: Option<i64>,
 }
 
 fn two_files(identical: bool) -> TwoFiles {
     let dir = crate::tests::tempdir("stamp-copies");
-    let c001 = dir.path().join("Series").join("Series - v01 - c001.cbz");
-    let c002 = dir.path().join("Series").join("Series - v01 - c002.cbz");
-    crate::scan::tests::write_archive(&c001, 3);
+    let part1 = dir.path().join("Series").join("Series - v01 - part1.cbz");
+    let part2 = dir.path().join("Series").join("Series - v01 - part2.cbz");
+    crate::scan::tests::write_archive(&part1, 3);
     if identical {
-        std::fs::copy(&c001, &c002).expect("copies c001");
+        std::fs::copy(&part1, &part2).expect("copies part1");
     } else {
-        crate::scan::tests::write_archive(&c002, 3);
+        crate::scan::tests::write_archive(&part2, 3);
     }
 
     let library = crate::Library::open_in_memory().expect("an in-memory library opens");
@@ -2535,8 +2544,8 @@ fn two_files(identical: bool) -> TwoFiles {
             work_id,
         },
         root,
-        c001: members[0].0,
-        c002: members.get(1).map(|m| m.0),
+        part1: members[0].0,
+        part2: members.get(1).map(|m| m.0),
     }
 }
 
@@ -2553,18 +2562,18 @@ fn record_digests(conn: &Connection, work_id: i64, written: &[(i64, String)]) {
     record_rows(conn, work_id, &key, written).expect("records the stamp");
 }
 
-/// c001 out of the edition, as a removal would take it: c002's pages become
-/// slots 0 to 2, so a row on c002 moves there and a row on c001 has no page.
-fn without_c001(conn: &Connection, copies: &ListedTwice) {
-    conn.execute("DELETE FROM member WHERE id = ?1", [copies.c001])
-        .expect("deletes c001's member");
+/// part1 out of the edition, as a removal would take it: part2's pages become
+/// slots 0 to 2, so a row on part2 moves there and a row on part1 has no page.
+fn without_part1(conn: &Connection, copies: &ListedTwice) {
+    conn.execute("DELETE FROM member WHERE id = ?1", [copies.part1])
+        .expect("deletes part1's member");
 }
 
-/// The notes and the positions `state::` answers once c001 is gone.
+/// The notes and the positions `state::` answers once part1 is gone.
 type Answers = (Vec<(String, String, u32, bool)>, Vec<(String, u32)>);
 
-fn once_c001_is_gone(conn: &Connection, copies: &ListedTwice) -> Answers {
-    without_c001(conn, copies);
+fn once_part1_is_gone(conn: &Connection, copies: &ListedTwice) -> Answers {
+    without_part1(conn, copies);
     let work_id = copies.fixture.work_id;
     (notes_on(conn, work_id), positions_on(conn, work_id))
 }
@@ -2580,7 +2589,10 @@ fn a_stamp_moves_each_copys_rows_to_that_copys_new_digest() {
     record_digests(
         &conn,
         work_id,
-        &[(copies.c001, "1".repeat(64)), (copies.c002, "2".repeat(64))],
+        &[
+            (copies.part1, "1".repeat(64)),
+            (copies.part2, "2".repeat(64)),
+        ],
     );
 
     assert_eq!(
@@ -2589,24 +2601,24 @@ fn a_stamp_moves_each_copys_rows_to_that_copys_new_digest() {
         "each note on its own copy's page"
     );
     assert_eq!(
-        once_c001_is_gone(&conn, &copies),
+        once_part1_is_gone(&conn, &copies),
         (
             vec![on("n1", "raw", 1, true), on("n2", "raw", 2, false)],
             vec![("raw".to_string(), 1)]
         ),
-        "c002's rows on its pages, now slots 0 to 2, and c001's note stale"
+        "part2's rows on its pages, now slots 0 to 2, and part1's note stale"
     );
 }
 
-/// A stamp that rewrites c001 and not c002 leaves c002 the only copy with the
-/// old digest, so c002 is now that digest's first copy; its rows go with it,
-/// and none go to c001.
+/// A stamp that rewrites part1 and not part2 leaves part2 the only copy with
+/// the old digest, so part2 is now that digest's first copy; its rows go with
+/// it, and none go to part1.
 #[test]
 fn a_copy_the_stamp_does_not_rewrite_keeps_its_rows() {
     let copies = listed_twice();
     let conn = copies.fixture.conn();
     let work_id = copies.fixture.work_id;
-    record_digests(&conn, work_id, &[(copies.c001, "1".repeat(64))]);
+    record_digests(&conn, work_id, &[(copies.part1, "1".repeat(64))]);
 
     assert_eq!(
         notes_on(&conn, work_id),
@@ -2614,30 +2626,30 @@ fn a_copy_the_stamp_does_not_rewrite_keeps_its_rows() {
         "each note on its own copy's page"
     );
     assert_eq!(
-        once_c001_is_gone(&conn, &copies),
+        once_part1_is_gone(&conn, &copies),
         (
             vec![on("n1", "raw", 1, true), on("n2", "raw", 2, false)],
             vec![("raw".to_string(), 1)]
         ),
-        "c002's rows on its pages, now slots 0 to 2, and c001's note stale"
+        "part2's rows on its pages, now slots 0 to 2, and part1's note stale"
     );
 }
 
-/// c001's file is gone at the stamp, so the plan leaves it out and the stamp
-/// rewrites c002 alone. c001's note stays on c001 while it is listed, and
-/// c002's rows stay on c002 once c001 leaves the edition.
+/// part1's file is gone at the stamp, so the plan leaves it out and the stamp
+/// rewrites part2 alone. part1's note stays on part1 while it is listed, and
+/// part2's rows stay on part2 once part1 leaves the edition.
 #[test]
 fn a_copy_the_plan_leaves_out_keeps_its_rows_until_it_leaves_the_edition() {
     let copies = listed_twice();
-    std::fs::remove_file(copies.fixture.archive("Series - v01 - c001.cbz"))
-        .expect("removes c001's file");
+    std::fs::remove_file(copies.fixture.archive("Series - v01 - part1.cbz"))
+        .expect("removes part1's file");
     let conn = copies.fixture.conn();
     let work_id = copies.fixture.work_id;
     let planned = plan(&conn, work_id).expect("plans");
     assert_eq!(
         planned.iter().map(|p| p.member_id).collect::<Vec<_>>(),
-        vec![copies.c002],
-        "the fixture: the stamp rewrites c002 alone"
+        vec![copies.part2],
+        "the fixture: the stamp rewrites part2 alone"
     );
     apply(&conn, work_id, 1, &planned).expect("stamps");
 
@@ -2648,18 +2660,18 @@ fn a_copy_the_plan_leaves_out_keeps_its_rows_until_it_leaves_the_edition() {
     );
 
     assert_eq!(
-        once_c001_is_gone(&conn, &copies),
+        once_part1_is_gone(&conn, &copies),
         (
             vec![on("n1", "raw", 1, true), on("n2", "raw", 2, false)],
             vec![("raw".to_string(), 1)]
         ),
-        "c002's rows on its pages, now slots 0 to 2, and c001's note stale"
+        "part2's rows on its pages, now slots 0 to 2, and part1's note stale"
     );
 }
 
 /// A stamp whose two documents start in one two-second window gives both
-/// copies one new digest, so c002 is still that digest's second copy and its
-/// rows stay with it rather than going to c001's pages. The position's page is
+/// copies one new digest, so part2 is still that digest's second copy and its
+/// rows stay with it rather than going to part1's pages. The position's page is
 /// also its stored slot, which a lost anchor falls back to, so its digest is
 /// read as well.
 #[test]
@@ -2670,7 +2682,10 @@ fn a_stamp_giving_both_copies_one_digest_keeps_each_copys_rows() {
     record_digests(
         &conn,
         work_id,
-        &[(copies.c001, "1".repeat(64)), (copies.c002, "1".repeat(64))],
+        &[
+            (copies.part1, "1".repeat(64)),
+            (copies.part2, "1".repeat(64)),
+        ],
     );
 
     assert_eq!(
@@ -2807,9 +2822,9 @@ fn entry_digests(conn: &Connection) -> Vec<(String, Option<String>)> {
     .expect("reads the directory rows")
 }
 
-/// O270: c001 and c002 lie under one directory with one digest, c002 c001's
-/// spare, so the stamp finds c001's row by its path; by its digest it would
-/// move c002's too.
+/// O270: part1 and part2 lie under one directory with one digest, part2 part1's
+/// spare, so the stamp finds part1's row by its path; by its digest it would
+/// move part2's too.
 #[test]
 fn a_stamp_writes_its_digest_to_the_row_at_the_stamped_path_alone() {
     let copies = two_files(true);
@@ -2820,28 +2835,28 @@ fn a_stamp_writes_its_digest_to_the_row_at_the_stamped_path_alone() {
         entry_digests(&conn),
         vec![
             (
-                "Series/Series - v01 - c001.cbz".to_string(),
+                "Series/Series - v01 - part1.cbz".to_string(),
                 Some(old.clone())
             ),
             (
-                "Series/Series - v01 - c002.cbz".to_string(),
+                "Series/Series - v01 - part2.cbz".to_string(),
                 Some(old.clone())
             ),
         ],
         "the fixture: both rows on the one digest"
     );
-    record_digests(&conn, work_id, &[(copies.c001, "1".repeat(64))]);
+    record_digests(&conn, work_id, &[(copies.part1, "1".repeat(64))]);
 
     assert_eq!(
         entry_digests(&conn),
         vec![
             (
-                "Series/Series - v01 - c001.cbz".to_string(),
+                "Series/Series - v01 - part1.cbz".to_string(),
                 Some("1".repeat(64))
             ),
-            ("Series/Series - v01 - c002.cbz".to_string(), Some(old)),
+            ("Series/Series - v01 - part2.cbz".to_string(), Some(old)),
         ],
-        "c001's row takes the new digest; c002's keeps the old"
+        "part1's row takes the new digest; part2's keeps the old"
     );
 }
 
@@ -2921,21 +2936,21 @@ fn a_stamp_writes_no_row_of_another_directory_at_the_same_path() {
 /// A held reading is the one the works were written from. Where it is the
 /// digest the stamp replaced, the works now hold the new digest, so it moves;
 /// a held reading of other bytes is not the stamp's to move. Each row holds a
-/// whole reading beside the digest a walk leaves: c001's taken since by a
-/// derive that wrote no work, and c002's cleared, so the row's own digest
+/// whole reading beside the digest a walk leaves: part1's taken since by a
+/// derive that wrote no work, and part2's cleared, so the row's own digest
 /// decides nothing. Both are members, each of its own bytes.
 #[test]
 fn a_stamp_moves_a_held_reading_only_where_it_is_the_digest_replaced() {
     let copies = two_files(false);
-    let c002_member = copies.c002.expect("the fixture: c002 a member");
+    let part2_member = copies.part2.expect("the fixture: part2 a member");
     let conn = copies.fixture.conn();
     let work_id = copies.fixture.work_id;
     let old = member_digests(&conn, work_id).remove(0).1;
-    let c001 = "Series/Series - v01 - c001.cbz";
-    let c002 = "Series/Series - v01 - c002.cbz";
+    let part1 = "Series/Series - v01 - part1.cbz";
+    let part2 = "Series/Series - v01 - part2.cbz";
     for (rel_path, digest, held) in [
-        (c001, Some("e".repeat(64)), old),
-        (c002, None, "7".repeat(64)),
+        (part1, Some("e".repeat(64)), old),
+        (part2, None, "7".repeat(64)),
     ] {
         let set = conn
             .execute(
@@ -2950,20 +2965,23 @@ fn a_stamp_moves_a_held_reading_only_where_it_is_the_digest_replaced() {
     record_digests(
         &conn,
         work_id,
-        &[(copies.c001, "1".repeat(64)), (c002_member, "2".repeat(64))],
+        &[
+            (copies.part1, "1".repeat(64)),
+            (part2_member, "2".repeat(64)),
+        ],
     );
 
     let held = |rel_path| crate::scan::tests::held_reading(&conn, copies.root.id, rel_path);
     let reading = |sha256: String| (Some(sha256), Some("zip".to_string()), Some(3), None);
     assert_eq!(
-        (held(c001), held(c002)),
+        (held(part1), held(part2)),
         (reading("1".repeat(64)), reading("7".repeat(64))),
-        "c001's held reading moves to its new digest, the rest kept; c002's, of other bytes, stays"
+        "part1's held reading moves to its new digest, the rest kept; part2's, of other bytes, stays"
     );
 }
 
 /// Two accounts can hold a note with one id on one work (migration 005): here
-/// account 2's n1 is on c002's second page and account 1's on c001's. Each
+/// account 2's n1 is on part2's second page and account 1's on part1's. Each
 /// account's note moves by its own anchor, not by the other's.
 #[test]
 fn a_stamp_moves_each_accounts_note_by_its_own_anchor() {
@@ -2979,7 +2997,10 @@ fn a_stamp_moves_each_accounts_note_by_its_own_anchor() {
     record_digests(
         &conn,
         work_id,
-        &[(copies.c001, "1".repeat(64)), (copies.c002, "2".repeat(64))],
+        &[
+            (copies.part1, "1".repeat(64)),
+            (copies.part2, "2".repeat(64)),
+        ],
     );
 
     assert_eq!(

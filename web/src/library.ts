@@ -68,6 +68,8 @@ export interface CopySet {
   sha256: string
   /** Whether an admin's pick names this edition's copy. */
   picked: boolean
+  /** Whether any member of this edition reads a chapter. */
+  chapter: boolean
   /** Its first file's path. */
   path: string
   /** The page height the pick reads for its copy; `null` where none is measured. */
@@ -96,6 +98,8 @@ export interface CopyCard {
   height: number | null
   /** A file of the copy the edition shows, rather than a spare. */
   shown: boolean
+  /** Whether any file of this copy reads a chapter. */
+  chapter: boolean
   /** On a shown file alone: the step that showed it, `null` until a derive writes one. */
   shown_by?: ShownBy | null
   /**

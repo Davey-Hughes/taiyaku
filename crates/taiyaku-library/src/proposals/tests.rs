@@ -450,60 +450,6 @@ fn accept_with_refuses_a_proposal_preview_would_never_have_offered() {
 }
 
 #[test]
-fn accept_with_refuses_an_attach_chapters_proposal_handed_a_rule_directly() {
-    // Handed a rule it did not derive, `accept_with` must not accept an
-    // `attach-chapters` proposal and write a `prefix` rule that sets no volume
-    // — the outcome the module doc calls worse than refusing, since `derive`
-    // needs a volume to make a work and the person sees nothing change.
-    let tree = fixture();
-    let library = Library::open_in_memory().expect("open");
-    let conn = library.conn();
-    let root = scan::add_root(&conn, tree.path()).expect("add root");
-    scan::scan_root(&conn, &root).expect("scan");
-    derive::derive(&conn).expect("derive");
-    let proposal = proposals::open(&conn, 0.0).expect("open").remove(0);
-    assert_eq!(proposal.kind, "attach-chapters");
-
-    // A rule every *other* guard passes: the real directory holding the real
-    // chapter-organised material, scoped to the real root, naming the
-    // subject's own series so nothing reads as collateral. Only the kind
-    // refusal stands between it and the `rule` table, which is what makes the
-    // assertion below about that refusal and not some other one.
-    let subject_title: String = conn
-        .query_row(
-            "SELECT sort_title FROM series WHERE id = ?1",
-            [proposal.subject_id],
-            |r| r.get(0),
-        )
-        .expect("the subject's title");
-    let rule = proposals::ProposedRule {
-        root_id: Some(root.id),
-        kind: "prefix".to_string(),
-        pattern: "Kaguya-sama - Fan Translated/".to_string(),
-        match_on: "path".to_string(),
-        set_series: Some(subject_title),
-        set_edition_key: Some("fan-translated".to_string()),
-        set_kind: Some("fan".to_string()),
-        set_language: None,
-        note: "hand-written, as an admin's request body would be".to_string(),
-    };
-
-    let refused = refusal_of(proposals::accept_with(&conn, proposal.id, &rule));
-
-    assert!(
-        refused.contains("taiyaku align raw-v01.cbz"),
-        "the refusal names the command that can answer the question",
-    );
-    let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
-            r.get(0)
-        })
-        .expect("count");
-    assert_eq!(rules, 0, "no rule that sets no volume was written");
-    assert_eq!(proposals::open(&conn, 0.0).expect("open")[0].state, "open");
-}
-
-#[test]
 fn accept_with_names_a_regex_rules_collateral_rather_than_refusing_to_look() {
     // `^Publisher/` reaches "Kaguya-sama wa Kokurasetai" as surely as the
     // literal `Publisher/` does, and `resolves` evaluates it through the engine
@@ -778,46 +724,20 @@ fn same_series_relates_a_known_alt_title_to_its_series() {
 }
 
 #[test]
-fn attach_chapters_is_raised_by_a_derive_and_the_accept_is_refused() {
-    // Two things land here. First: a chapter-organised directory produces no
-    // work and stays visibly unattached, which is what `proposals::raise` —
-    // called from the end of `derive::derive` — turns into the inbox entry.
-    // Second: accepting it cannot produce a work either (a `prefix` rule sets
-    // no volume), so accept refuses this kind by name rather than silently
-    // doing nothing. `scan::tests::fixture()` holds exactly one such
-    // directory, "Kaguya-sama - Fan Translated".
-    let tree = fixture();
+fn raise_opens_no_proposal_for_loose_chapters() {
+    let tree = crate::tests::tempdir("proposals-loose-chapters");
+    for chapter in ["Series - c001", "Series - c002"] {
+        write_pages(&tree.path().join("Series").join(chapter), 2);
+    }
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = scan::add_root(&conn, tree.path()).expect("add root");
     scan::scan_root(&conn, &root).expect("scan");
-    // No separate call to `proposals::raise`: derive is what is supposed to
-    // call it, and this is the test that would fail if that wiring were
-    // missing.
     let report = derive::derive(&conn).expect("derive");
-    assert_eq!(report.unattached_chapter_dirs, 1);
+    assert_eq!(report.chapters_in_entries, 2, "the chapters were placed");
 
     let open = proposals::open(&conn, 0.0).expect("open");
-    assert_eq!(open.len(), 1, "{open:?}");
-    let proposal = &open[0];
-    assert_eq!(proposal.kind, "attach-chapters");
-    assert!(proposal.target_id.is_none());
-    assert!(
-        proposal.reason.contains("taiyaku align"),
-        "{}",
-        proposal.reason
-    );
-
-    let err = proposals::accept(&conn, proposal.id).expect_err("refused");
-    assert!(
-        err.contains("taiyaku align raw-v01.cbz -- en-c001.cbz en-c002.cbz"),
-        "{err}"
-    );
-
-    // Refusing an accept must not change the proposal's state.
-    let still_open = proposals::open(&conn, 0.0).expect("open");
-    assert_eq!(still_open.len(), 1);
-    assert_eq!(still_open[0].state, "open");
+    assert!(open.is_empty(), "loose chapters need no proposal: {open:?}");
 }
 
 #[test]
@@ -2048,10 +1968,10 @@ fn two_series_claiming_one_title_resolve_to_the_lowest_id() {
     );
 }
 
-/// `same-series` and `attach-chapters` score above the strongest possible
+/// `same-series` scores above the strongest possible
 /// `edition-of` match, and most tests that read a proposal back ask
 /// `open(&conn, 0.0)` — which is every score at once, and so no score at all.
-/// Zeroing `CERTAIN` would hide both kinds below any threshold a person would
+/// Zeroing `CERTAIN` would hide it below any threshold a person would
 /// actually type.
 #[test]
 fn a_certain_proposal_is_visible_above_the_strongest_edition_of_score() {
@@ -3053,19 +2973,19 @@ fn works_moved_counts_moving_members_not_work_rows_that_change_series() {
     // `derive` regroups after the rule lands, and a work whose two members sit
     // in two different roots can shed one of them and keep its own `series_id`.
     //
-    // Both roots below hold a chapter of the same colour volume, c001 under A
-    // and c002 under B, so they become two members of one work. The rule is
+    // Both roots below hold a part of the same colour volume, part1 under A
+    // and part2 under B, so they become two members of one work. The rule is
     // scoped to root A, the shape `preview` writes, so it moves exactly one of
     // the two.
     let a = crate::tests::tempdir("proposals-moved-members-a");
     let b = crate::tests::tempdir("proposals-moved-members-b");
-    for (base, chapter) in [(&a, "c001"), (&b, "c002")] {
+    for (base, part) in [(&a, "part1"), (&b, "part2")] {
         write_pages(
             &base
                 .path()
                 .join("Go-Toubun no Hanayome - Full Color Edition")
                 .join(format!(
-                    "Go-Toubun no Hanayome - Full Color Edition - v01 - {chapter}"
+                    "Go-Toubun no Hanayome - Full Color Edition - v01 - {part}"
                 )),
             2,
         );
@@ -3363,7 +3283,7 @@ fn list_filters_by_kind_when_open_holds_more_than_one_kind() {
 /// Both fixtures in one test on purpose: the `edition-of` half fails a join
 /// that reads the subject's title for both ends (the two titles differ, and
 /// one is a prefix of the other, so a swap is visible), and the
-/// `attach-chapters` half fails an *inner* join onto the target — which would
+/// targetless half fails an *inner* join onto the target — which would
 /// not return a wrong title, it would drop the row out of the inbox entirely.
 #[test]
 fn list_names_both_series_a_proposal_is_about() {
@@ -3392,15 +3312,13 @@ fn list_names_both_series_a_proposal_is_about() {
         "and the base series is what the row says it may be an edition of",
     );
     // The other kind: one series, no second one to name.
-    let chapters = library_with_unattached_chapters();
-    let conn = chapters.conn();
-    proposals::raise(&conn).expect("raise");
+    insert_targetless_align(&conn, listed[0].proposal.subject_id);
 
     let listed = proposals::list(
         &conn,
         &proposals::Filter {
             state: None,
-            kind: Some("attach-chapters".to_string()),
+            kind: Some("align".to_string()),
             min_score: 0.0,
         },
     )
@@ -3409,10 +3327,13 @@ fn list_names_both_series_a_proposal_is_about() {
     assert_eq!(
         listed.len(),
         1,
-        "an attach-chapters proposal has a NULL target and must still be \
+        "a proposal with a NULL target must still be \
          listed — an inner join onto `series` for the target drops it: {listed:?}",
     );
-    assert_eq!(listed[0].subject_title, "Kaguya-sama - Fan Translated");
+    assert_eq!(
+        listed[0].subject_title,
+        "Go-Toubun no Hanayome - Full Color Edition"
+    );
     assert_eq!(
         listed[0].target_title, None,
         "and there is no second series for the row to point at",
@@ -3664,28 +3585,15 @@ fn lookup_separates_a_missing_proposal_from_a_failed_read() {
     assert!(why.contains("proposal"), "{why}");
 }
 
-/// A library holding one chapter-organised directory and no volume anyone
-/// could make out of it — `scan::tests::fixture`'s "Kaguya-sama - Fan
-/// Translated", which `derive` leaves visibly unattached and
-/// `raise_attach_chapters` turns into the one proposal of that kind.
-///
-/// **A side with no `work` row behind it at all**, which is what makes it the
-/// fixture for `first_volume`'s absent case: a series row exists (`derive`
-/// reconciles one for every series that produced *anything*, so
-/// `proposal.subject_id` has something to point at) and no work does.
-///
-/// The tree is dropped before returning, as `library_with_series` does and
-/// for the same reason: every fact these tests read is in the database by
-/// then, and nothing in `proposals` reopens a file.
-fn library_with_unattached_chapters() -> Library {
-    let tree = fixture();
-    let library = Library::open_in_memory().expect("open");
-    let conn = library.conn();
-    let root = scan::add_root(&conn, tree.path()).expect("add root");
-    scan::scan_root(&conn, &root).expect("scan");
-    derive::derive(&conn).expect("derive");
-    drop(conn);
-    library
+/// Exercise targetless rows directly; `raise` does not emit them.
+fn insert_targetless_align(conn: &rusqlite::Connection, subject: i64) -> i64 {
+    conn.execute(
+        "INSERT INTO proposal (kind, subject_id, score, reason, state)
+         VALUES ('align', ?1, 2.0, 'alignment needs review', 'open')",
+        [subject],
+    )
+    .expect("plant a targetless proposal");
+    conn.last_insert_rowid()
 }
 
 #[test]
@@ -3757,36 +3665,38 @@ fn evidence_carries_both_sides_and_degrades_rather_than_breaking() {
 }
 
 #[test]
-fn evidence_for_an_attach_chapters_proposal_carries_no_rule() {
-    // `preview` refuses that kind by name. The evidence route must still
-    // answer — the row is listed and expandable, just not acceptable — so the
-    // refusal becomes an absent rule rather than a failed request.
-    //
-    // And the same side is the one C3 §8's "degrades when absent" is about:
-    // a chapter-organised directory produces no `work`, so there is no volume
-    // 1 to draw a cover or an interior page from, and saying so is the
-    // answer rather than an error.
-    let library = library_with_unattached_chapters();
+fn evidence_for_a_targetless_proposal_can_show_a_chapter_entry() {
+    // With no target, the preview cannot offer a rule. Evidence still
+    // shows the subject and gets its pages from the only available work.
+    let tree = fixture();
+    let (library, _) = derived_from(&[(&tree, APART)]);
     let conn = library.conn();
-    proposals::raise(&conn).expect("raise");
-    let proposal = proposals::open(&conn, 0.0)
-        .expect("open")
-        .into_iter()
-        .find(|p| p.kind == "attach-chapters")
-        .expect("an attach-chapters proposal");
+    let subject = series_in(&conn, "Kaguya-sama - Fan Translated");
+    let id = insert_targetless_align(&conn, subject);
 
-    let ev = proposals::evidence(&conn, proposal.id).expect("evidence");
+    let ev = proposals::evidence(&conn, id).expect("evidence");
 
     assert!(ev.rule.is_none());
-    assert!(ev.target.is_none(), "the kind names only a subject");
+    assert!(ev.target.is_none(), "the row names only a subject");
     assert_eq!(
         ev.subject.volume_count, 0,
-        "no chapter directory became a work",
+        "no chapter directory became a volume",
     );
     assert!(ev.subject.volumes.is_empty());
-    assert!(
-        ev.subject.first_volume.is_none(),
-        "so there is no volume 1 to draw pages from",
+    let entry: String = conn
+        .query_row(
+            "SELECT slug FROM work WHERE chapter_entry = 1 AND series_id = ?1",
+            [ev.subject.series_id],
+            |r| r.get(0),
+        )
+        .expect("the side's chapter entry");
+    assert_eq!(
+        ev.subject
+            .first_volume
+            .as_ref()
+            .map(|first| &first.work_slug),
+        Some(&entry),
+        "so the pages are drawn from the chapter entry, the side's one work",
     );
     assert!(
         !ev.subject.directories.is_empty(),
@@ -3794,7 +3704,7 @@ fn evidence_for_an_attach_chapters_proposal_carries_no_rule() {
     );
     assert!(
         ev.subject.root_name.is_some(),
-        "read from the entries rather than from `member.root_id`, of which          this side has none",
+        "the subject's scanned entries identify its root",
     );
     assert_eq!(
         ev.reasons.iter().map(|r| r.sign).collect::<Vec<_>>(),
@@ -3802,19 +3712,7 @@ fn evidence_for_an_attach_chapters_proposal_carries_no_rule() {
         "the one fact this kind states argues for nothing: {:?}",
         ev.reasons,
     );
-    // The sentence beside the sign is asserted too: with `text` blank, the
-    // expanded row would draw a sign with nothing beside it. The sentence
-    // `raise` recorded is carried whole rather than split, which is what
-    // `Reason`'s own doc refuses to make a client undo.
-    assert_eq!(
-        ev.reasons[0].text, proposal.reason,
-        "and it is the sentence the proposal already carries, not a second wording",
-    );
-    assert!(
-        ev.reasons[0].text.contains("organised by chapter"),
-        "which is a sentence rather than an empty line: {:?}",
-        ev.reasons,
-    );
+    assert_eq!(ev.reasons[0].text, "alignment needs review");
 }
 
 #[test]
@@ -3921,8 +3819,8 @@ fn evidence_answers_for_a_target_whose_volumes_span_two_directories() {
     );
 }
 
-/// A library whose volume 1 is **two chapters** — `c001` a directory of page
-/// images and `c002` a `.cbz` — which `derive` groups into one edition with
+/// A library whose volume 1 is **two parts** — `part1` a directory of page
+/// images and `part2` a `.cbz` — which `derive` groups into one edition with
 /// two members, and a colour sibling for the proposal to be about.
 ///
 /// **Two members and two formats is the point.** Against a fixture giving every
@@ -3934,8 +3832,8 @@ fn evidence_answers_for_a_target_whose_volumes_span_two_directories() {
 fn library_whose_volume_one_is_a_directory_and_an_archive() -> (crate::tests::TempDir, Library) {
     let dir = crate::tests::tempdir("proposals-evidence-two-members");
     let series = dir.path().join("Go-Toubun no Hanayome");
-    write_pages(&series.join("Go-Toubun no Hanayome - v01 - c001"), 2);
-    crate::scan::tests::write_archive(&series.join("Go-Toubun no Hanayome - v01 - c002.cbz"), 3);
+    write_pages(&series.join("Go-Toubun no Hanayome - v01 - part1"), 2);
+    crate::scan::tests::write_archive(&series.join("Go-Toubun no Hanayome - v01 - part2.cbz"), 3);
     write_pages(
         &dir.path()
             .join("Go-Toubun no Hanayome - Full Color Edition")
@@ -4218,6 +4116,53 @@ fn evidence_shows_a_single_volume_one_rather_than_a_range_starting_at_one() {
     );
 }
 
+/// A series of one one-shot and the chapter entry derived before it, which
+/// holds the lower id: neither carries a number, and the one-shot answers,
+/// a book of the series' own rather than its reading sequence of chapters.
+#[test]
+fn first_volume_is_a_one_shot_rather_than_a_chapter_entry_written_first() {
+    let dir = crate::tests::tempdir("proposals-first-volume-entry");
+    let series = dir.path().join("Series");
+    write_pages(&series.join("Series - c001"), 2);
+    write_pages(&series.join("Series - c002"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("add root");
+    scan::scan_root(&conn, &root).expect("scans the chapters");
+    derive::derive(&conn).expect("derives the entry");
+    write_pages(&series.join("Series (Oneshot)"), 5);
+    scan::scan_root(&conn, &root).expect("scans the one-shot");
+    derive::derive(&conn).expect("derives the one-shot");
+    let (series_id, entry): (i64, i64) = conn
+        .query_row(
+            "SELECT series_id, id FROM work WHERE chapter_entry = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("the chapter entry");
+    let (one_shot, slug): (i64, String) = conn
+        .query_row(
+            "SELECT id, slug FROM work WHERE series_id = ?1 AND chapter_entry = 0",
+            [series_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("the one-shot, in the entry's series");
+    assert!(
+        entry < one_shot,
+        "the fixture: the entry holds the lower id"
+    );
+
+    let first = proposals::first_volume(&conn, series_id)
+        .expect("reads")
+        .expect("the series holds a work");
+
+    assert_eq!(
+        (first.work_slug, first.page_count),
+        (slug, 5),
+        "the five-page one-shot, not the entry written before it"
+    );
+}
+
 #[test]
 fn evidence_lists_a_directory_per_root_for_a_side_spanning_two_roots() {
     // Two roots each holding their own `Publisher/`: one directory name,
@@ -4419,8 +4364,8 @@ fn evidence_says_so_when_neither_side_has_a_volume_to_compare() {
     // honest answer is that nobody has asked the question yet. §6 says absence
     // of evidence is not disagreement any more than it is agreement.
     //
-    // Two chapter-organised series produce that: `derive` reconciles a
-    // `series` row for each and no `work` at all, and the titles are still in
+    // Two chapter-organised series produce that: each `series` row's only work
+    // is its chapter entry, which holds no volume, and the titles are still in
     // the `"{target} - "` relation that raises an `edition-of` proposal.
     let dir = crate::tests::tempdir("proposals-evidence-no-volumes");
     write_pages(
@@ -4449,7 +4394,7 @@ fn evidence_says_so_when_neither_side_has_a_volume_to_compare() {
 
     assert_eq!(
         ev.subject.volume_count, 0,
-        "a chapter-organised directory becomes no work",
+        "a chapter-organised directory's entry is no volume",
     );
     assert_eq!(
         ev.target.as_ref().expect("two sides").volume_count,
@@ -4534,12 +4479,170 @@ fn interior_indices_land_inside_every_length_they_are_asked_for() {
     }
 }
 
+/// Two series of loose chapters alone, each read in its chapter entry, have
+/// no volume to compare: the entry holds no volume, so `volume_count` leaves
+/// it out and edition-of's volume signal is the `?` case, the vocabulary
+/// scoring alone. Counted, the two entries would agree on one volume.
+#[test]
+fn two_series_of_loose_chapters_alone_have_no_volumes_to_compare() {
+    let dir = crate::tests::tempdir("proposals-chapters-alone");
+    write_pages(
+        &dir.path().join("Kaguya-sama").join("Kaguya-sama - c001"),
+        2,
+    );
+    write_pages(
+        &dir.path()
+            .join("Kaguya-sama - Fan Translated")
+            .join("Kaguya-sama - Fan Translated - c001"),
+        3,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("add root");
+    scan::scan_root(&conn, &root).expect("scan");
+    derive::derive(&conn).expect("derive");
+    let entries: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM work WHERE chapter_entry = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(entries, 2, "the fixture: each series' chapter entry");
+
+    proposals::raise(&conn).expect("raise");
+
+    let proposal = proposals::open(&conn, 0.0)
+        .expect("open")
+        .into_iter()
+        .find(|p| p.kind == "edition-of")
+        .expect("an edition-of proposal");
+    assert!(
+        proposal
+            .reason
+            .contains("neither side has any known volumes yet"),
+        "the volume signal's `?` case: {}",
+        proposal.reason
+    );
+    assert_eq!(
+        proposal.score, 1.0,
+        "the vocabulary alone scores: {}",
+        proposal.reason
+    );
+}
+
+/// A series' volume count is its works but its chapter entry: volumes 1 and
+/// 2 beside a loose chapter count 2, so a colour edition holding the same two
+/// volumes agrees with it.
+#[test]
+fn a_series_volume_count_leaves_out_its_chapter_entry() {
+    let dir = crate::tests::tempdir("proposals-count-beside-entry");
+    let base = dir.path().join("Go-Toubun no Hanayome");
+    write_pages(&base.join("Go-Toubun no Hanayome - v01"), 2);
+    write_pages(&base.join("Go-Toubun no Hanayome - v02"), 3);
+    write_pages(&base.join("Go-Toubun no Hanayome - c120"), 4);
+    let colour = dir
+        .path()
+        .join("Go-Toubun no Hanayome - Full Color Edition");
+    write_pages(
+        &colour.join("Go-Toubun no Hanayome - Full Color Edition - v01"),
+        5,
+    );
+    write_pages(
+        &colour.join("Go-Toubun no Hanayome - Full Color Edition - v02"),
+        6,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("add root");
+    scan::scan_root(&conn, &root).expect("scan");
+    derive::derive(&conn).expect("derive");
+    proposals::raise(&conn).expect("raise");
+    let proposal = proposals::open(&conn, 0.0)
+        .expect("open")
+        .into_iter()
+        .find(|p| p.kind == "edition-of")
+        .expect("an edition-of proposal");
+
+    let ev = proposals::evidence(&conn, proposal.id).expect("evidence");
+
+    let target = ev.target.expect("the base series is the target");
+    let entries: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM work WHERE chapter_entry = 1 AND series_id = ?1",
+            [target.series_id],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        entries, 1,
+        "the fixture: the base series holds a chapter entry"
+    );
+    assert_eq!(
+        (target.volume_count, target.volumes.clone()),
+        (2, vec![1.0, 2.0]),
+        "volumes 1 and 2, and not the chapter entry",
+    );
+    assert_eq!(
+        (ev.reasons[1].sign, ev.reasons[1].text.as_str()),
+        ('+', "both hold 2 volume(s)"),
+        "the two series agree on their volumes: {:?}",
+        ev.reasons,
+    );
+}
+
+/// A hand volume number on the chapter entry only places it in its series:
+/// the series' volumes are its books', each once, the entry's number apart.
+#[test]
+fn a_hand_numbered_chapter_entry_is_no_volume_of_its_series() {
+    let dir = crate::tests::tempdir("proposals-volumes-hand-entry");
+    let base = dir.path().join("Series");
+    write_pages(&base.join("Series - v01"), 2);
+    write_pages(&base.join("Series - c120"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("add root");
+    scan::scan_root(&conn, &root).expect("scan");
+    derive::derive(&conn).expect("derive");
+    let (entry, series_id): (i64, i64) = conn
+        .query_row(
+            "SELECT id, series_id FROM work WHERE chapter_entry = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("the fixture: one entry");
+    let mut doc = crate::librarydoc::of(&conn, entry).expect("projects");
+    doc.volume = Some(2.0);
+    crate::librarydoc::apply(&conn, entry, &doc).expect("applies the hand number");
+    write_pages(&base.join("Series - v02"), 3);
+    scan::scan_root(&conn, &root).expect("rescans");
+    derive::derive(&conn).expect("derives volume 2");
+    let entry_volume: Option<f64> = conn
+        .query_row(
+            "SELECT volume FROM work WHERE id = ?1 AND chapter_entry = 1",
+            [entry],
+            |r| r.get(0),
+        )
+        .expect("the fixture: the entry stands");
+    assert_eq!(
+        entry_volume,
+        Some(2.0),
+        "the fixture: the entry is numbered 2"
+    );
+
+    assert_eq!(
+        proposals::volumes_of(&conn, series_id).expect("reads"),
+        [1.0, 2.0],
+        "volumes 1 and 2, and not the entry's number"
+    );
+}
+
 /// Two roots, both holding the base series' only volume as a plain
 /// directory, plus a colour edition under the first root so an `edition-of`
 /// proposal exists to expand.
 ///
-/// The base's volume 1 is walked from *two* roots — root A's chapter 1 and
-/// root B's chapter 2 each become their own `member` row on the same edition,
+/// The base's volume 1 is walked from *two* roots — root A's part 1 and
+/// root B's part 2 each become their own `member` row on the same edition,
 /// both `dir`. That is the shape `edition_formats` answers a set for: as a list
 /// of each member's format, this edition's `formats` would be `["dir", "dir"]`.
 ///
@@ -4551,7 +4654,7 @@ fn library_whose_only_volume_is_walked_as_a_directory_from_two_roots()
     write_pages(
         &a.path()
             .join("Go-Toubun no Hanayome")
-            .join("Go-Toubun no Hanayome - v01 - c001"),
+            .join("Go-Toubun no Hanayome - v01 - part1"),
         2,
     );
     write_pages(
@@ -4563,7 +4666,7 @@ fn library_whose_only_volume_is_walked_as_a_directory_from_two_roots()
     write_pages(
         &b.path()
             .join("Go-Toubun no Hanayome")
-            .join("Go-Toubun no Hanayome - v01 - c002"),
+            .join("Go-Toubun no Hanayome - v01 - part2"),
         4,
     );
     let library = Library::open_in_memory().expect("open");
@@ -5000,22 +5103,26 @@ fn edition_formats_are_ascending_whichever_member_holds_which_format() {
     let conn = library.conn();
     let edition: i64 = conn
         .query_row(
-            "SELECT edition_id FROM member WHERE path LIKE '%c002.cbz'",
+            "SELECT edition_id FROM member WHERE path LIKE '%part2.cbz'",
             [],
             |r| r.get(0),
         )
         .expect("the archive's edition");
     let formats = || proposals::edition_formats(&conn, edition).expect("formats");
-    assert_eq!(formats(), ["dir", "zip"], "the fixture: a folder and a zip");
+    assert_eq!(
+        formats(),
+        ["dir", "zip"],
+        "the fixture: a directory and a zip"
+    );
 
     store_format(
         &conn,
-        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 - c001",
+        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 - part1",
         "zip",
     );
     store_format(
         &conn,
-        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 - c002.cbz",
+        "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 - part2.cbz",
         "dir",
     );
 
@@ -5127,34 +5234,42 @@ fn reopened_ids_names_every_proposal_a_derivation_put_back() {
     );
 }
 
-/// **O114, through a proposal.** `proposals` finds a series by `sort_title`
-/// wherever it starts from a name the rules resolved — `raise_attach_chapters`,
-/// the evidence sweep, a candidate rule's reach. A correction to a series'
-/// title leaves a proposal about the same series: its evidence names the
-/// same directory, and the next scan does not ask the same question about a
-/// second series.
+/// **O114, through a proposal.** The scan key still connects the subject's
+/// directory to its evidence after a display title correction. A rescan
+/// should find the same pair and keep the existing proposal.
 #[test]
-fn a_title_correction_leaves_an_attach_chapters_proposal_about_the_same_series() {
-    let tree = fixture();
-    let library = Library::open_in_memory().expect("open");
+fn a_title_correction_leaves_a_same_series_proposal_about_the_same_pair() {
+    let tree = dir_of("proposals-title-correction", &["Established", "Scanned"]);
+    let (library, roots) = derived_from(&[(&tree, APART)]);
     let conn = library.conn();
-    let root = scan::add_root(&conn, tree.path()).expect("add root");
-    scan::scan_root(&conn, &root).expect("scan");
-    derive::derive(&conn).expect("derive");
+    let subject = series_in(&conn, "Scanned");
+    let target = series_in(&conn, "Established");
+    conn.execute(
+        "INSERT INTO series_title (series_id, title) VALUES (?1, 'Scanned')",
+        [target],
+    )
+    .expect("the established series knows the scanned name");
+    proposals::raise(&conn).expect("raise");
+
     let open = proposals::open(&conn, 0.0).expect("open");
     assert_eq!(open.len(), 1, "{open:?}");
-    let (id, subject) = (open[0].id, open[0].subject_id);
+    let id = open[0].id;
+    assert_eq!(open[0].kind, "same-series");
+    assert_eq!(
+        (open[0].subject_id, open[0].target_id),
+        (subject, Some(target))
+    );
     let before = proposals::evidence(&conn, id).expect("evidence").subject;
     assert!(
         !before.directories.is_empty(),
-        "the fixture's chapters directory is where the subject's material sits: {before:?}"
+        "the fixture has scanned evidence for the subject: {before:?}"
     );
 
     crate::librarydoc::set_series_titles(
         &conn,
         subject,
         &[crate::librarydoc::SeriesTitle {
-            title: "かぐや様は告らせたい".to_string(),
+            title: "Corrected".to_string(),
             kind: crate::librarydoc::TitleKind::Native,
             primary: true,
         }],
@@ -5168,17 +5283,17 @@ fn a_title_correction_leaves_an_attach_chapters_proposal_about_the_same_series()
          where it did: {after:?}"
     );
 
-    scan::scan_root(&conn, &root).expect("rescan");
+    scan::scan_root(&conn, &roots[0]).expect("rescan");
     derive::derive(&conn).expect("re-derive");
-    let open: Vec<(i64, String, i64)> = proposals::open(&conn, 0.0)
+    let open: Vec<_> = proposals::open(&conn, 0.0)
         .expect("open")
         .into_iter()
-        .map(|p| (p.id, p.kind, p.subject_id))
+        .map(|p| (p.id, p.kind, p.subject_id, p.target_id))
         .collect();
     assert_eq!(
         open,
-        vec![(id, "attach-chapters".to_string(), subject)],
-        "one proposal, the same one, still about series {subject}"
+        vec![(id, "same-series".to_string(), subject, Some(target))],
+        "one proposal, the same one, still about the same pair"
     );
 }
 
@@ -5200,16 +5315,16 @@ fn dir_of(label: &str, titles: &[&str]) -> crate::tests::TempDir {
 }
 
 /// `title`'s volume 1 in `dir`, as [`dir_of`] wrote it, renamed to its
-/// chapter `chapter`: two directories each holding a chapter of one volume make
+/// part `part`: two directories each holding a part of one volume make
 /// one edition of two members, where two holding the volume itself would make
 /// two copies of it.
-fn as_chapter(dir: &crate::tests::TempDir, title: &str, chapter: u32) {
+fn as_part(dir: &crate::tests::TempDir, title: &str, part: u32) {
     let series = dir.path().join(title);
     std::fs::rename(
         series.join(format!("{title} - v01")),
-        series.join(format!("{title} - v01 - c{chapter:03}")),
+        series.join(format!("{title} - v01 - part{part}")),
     )
-    .expect("renames the volume to a chapter of it");
+    .expect("renames the volume to a part of it");
 }
 
 /// A store holding `dirs`, each filed as it says and scanned in the order
@@ -5405,8 +5520,8 @@ fn a_subject_in_directories_of_two_libraries_is_refused_in_common_directory_patt
     let colour = "Foo - Color";
     let one = dir_of("proposals-lib-spread-one", &["Foo", colour]);
     let other = dir_of("proposals-lib-spread-other", &[colour]);
-    as_chapter(&one, colour, 1);
-    as_chapter(&other, colour, 2);
+    as_part(&one, colour, 1);
+    as_part(&other, colour, 2);
     let (library, dirs) = derived_from(&[(&one, APART), (&other, APART)]);
     let conn = library.conn();
     let asked = open_of_kind(&conn, "edition-of");
@@ -5453,94 +5568,12 @@ fn a_subject_in_directories_of_two_libraries_is_refused_in_common_directory_patt
 }
 
 #[test]
-fn attach_chapters_names_the_series_of_that_title_wherever_its_volumes_are() {
-    let volumes = dir_of("proposals-lib-chapters-volumes", &["Kaguya-sama"]);
-    let chapters = crate::tests::tempdir("proposals-lib-chapters-chapters");
-    for chapter in ["Kaguya-sama - c001", "Kaguya-sama - c002"] {
-        write_pages(&chapters.path().join("Kaguya-sama").join(chapter), 2);
-    }
-    let (library, _) = derived_from(&[(&volumes, APART), (&chapters, APART)]);
-    let conn = library.conn();
-    let with_volumes = series_in(&conn, "Kaguya-sama");
-    assert_eq!(
-        conn.query_row(
-            "SELECT count(*) FROM series WHERE sort_title = 'Kaguya-sama'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .expect("counts"),
-        1,
-        "the fixture: one series of that title across both libraries",
-    );
-
-    assert_eq!(
-        open_of_kind(&conn, "attach-chapters"),
-        vec![(with_volumes, None)],
-        "the chapters in one library are a question about the series of that title whose \
-         volumes are in the other",
-    );
-}
-
-#[test]
-fn chapter_directories_are_counted_within_a_library_and_across_two() {
-    let dir = |label: &str| {
-        let top = crate::tests::tempdir(label);
-        write_pages(
-            &top.path().join("Kaguya-sama").join("Kaguya-sama - c001"),
-            2,
-        );
-        top
-    };
-    let (one, other) = (
-        dir("proposals-lib-chapter-count-one"),
-        dir("proposals-lib-chapter-count-other"),
-    );
-    // Each open `attach-chapters` proposal's subject, and whether it counts
-    // one directory or two.
-    let counted = |conn: &rusqlite::Connection| -> Vec<(i64, bool, bool)> {
-        let mut counted: Vec<_> = proposals::open(conn, 0.0)
-            .expect("open")
-            .into_iter()
-            .filter(|p| p.kind == "attach-chapters")
-            .map(|p| {
-                (
-                    p.subject_id,
-                    p.reason.contains("holds one directory"),
-                    p.reason.contains("holds 2 directories"),
-                )
-            })
-            .collect();
-        counted.sort_unstable();
-        counted
-    };
-
-    let (together, _) = derived_from(&[(&one, TOGETHER), (&other, TOGETHER)]);
-    {
-        let conn = together.conn();
-        assert_eq!(
-            counted(&conn),
-            vec![(series_in(&conn, "Kaguya-sama"), false, true)],
-            "two directories of one library: one series, asked about both directories",
-        );
-    }
-
-    let (apart, _) = derived_from(&[(&one, APART), (&other, APART)]);
-    let conn = apart.conn();
-    assert_eq!(
-        counted(&conn),
-        vec![(series_in(&conn, "Kaguya-sama"), false, true)],
-        "the same two directories as two libraries: one series, the older of that title, asked \
-         about both directories",
-    );
-}
-
-#[test]
 fn accepting_reads_the_subjects_directories_wherever_they_are() {
     let colour = "Base - Full Color";
     let other = dir_of("proposals-lib-accept-other", &[colour]);
     let own = dir_of("proposals-lib-accept-own", &["Base", colour]);
-    as_chapter(&other, colour, 1);
-    as_chapter(&own, colour, 2);
+    as_part(&other, colour, 1);
+    as_part(&own, colour, 2);
     let (library, dirs) = derived_from(&[(&other, APART), (&own, APART)]);
     let conn = library.conn();
     let subject = series_in(&conn, colour);
@@ -5582,8 +5615,8 @@ fn accepting_reads_the_subjects_directories_wherever_they_are() {
 fn a_dry_run_counts_a_title_two_series_hold_as_its_oldest_series() {
     let one = dir_of("proposals-lib-reach-one", &["Series"]);
     let other = dir_of("proposals-lib-reach-other", &["Series"]);
-    as_chapter(&one, "Series", 1);
-    as_chapter(&other, "Series", 2);
+    as_part(&one, "Series", 1);
+    as_part(&other, "Series", 2);
     let (library, _) = derived_from(&[(&one, APART), (&other, APART)]);
     let conn = library.conn();
     let older = series_in(&conn, "Series");
@@ -5668,79 +5701,6 @@ fn a_widened_rule_answers_another_proposal_within_a_library_and_across_two() {
         (state_of(&conn, across), rule_of(&conn, across)),
         ("accepted".to_string(), Some(rule_id)),
         "and accepting it accepts the pair across the two with the same rule",
-    );
-}
-
-#[test]
-fn chapters_are_a_question_about_the_older_of_two_series_of_one_name_in_the_store() {
-    let dir = crate::tests::tempdir("proposals-lib-oldest");
-    write_pages(
-        &dir.path().join("Kaguya-sama").join("Kaguya-sama - c001"),
-        2,
-    );
-    write_pages(&dir.path().join("Other").join("Other - v01"), 3);
-    let (library, _) = derived_from(&[(&dir, APART)]);
-    let conn = library.conn();
-    let scanned = series_in(&conn, "Kaguya-sama");
-    // The subject of each open `attach-chapters` proposal, in id order.
-    let asked_about = |conn: &rusqlite::Connection| -> Vec<i64> {
-        let mut asked: Vec<_> = proposals::open(conn, 0.0)
-            .expect("open")
-            .into_iter()
-            .filter(|p| p.kind == "attach-chapters")
-            .map(|p| (p.id, p.subject_id))
-            .collect();
-        asked.sort_unstable();
-        asked.into_iter().map(|(_id, subject)| subject).collect()
-    };
-    assert_eq!(asked_about(&conn), vec![scanned]);
-
-    // The scanned series is given another title, and a volume is then filed
-    // by hand under a series of the scanned name: a second series of that
-    // `sort_title` in the store.
-    crate::librarydoc::set_series_titles(
-        &conn,
-        scanned,
-        &[crate::librarydoc::SeriesTitle {
-            title: "かぐや様は告らせたい".to_string(),
-            kind: crate::librarydoc::TitleKind::Native,
-            primary: true,
-        }],
-    )
-    .expect("corrects the scanned series' title");
-    let volume: i64 = conn
-        .query_row("SELECT id FROM work", [], |r| r.get(0))
-        .expect("the one volume");
-    let doc = crate::librarydoc::LibraryDoc::from_json(
-        r#"{"taiyaku_library":1,"updated":"2026-10-06T00:00:00Z",
-            "series":{"chosen":true,"titles":[{"title":"Kaguya-sama","kind":"romaji","primary":true}]}}"#,
-    )
-    .expect("parses");
-    crate::librarydoc::apply(&conn, volume, &doc).expect("files the volume by hand");
-    let by_hand: i64 = conn
-        .query_row("SELECT series_id FROM work WHERE id = ?1", [volume], |r| {
-            r.get(0)
-        })
-        .expect("the series the volume was filed under");
-    let named: Vec<i64> = conn
-        .prepare("SELECT id FROM series WHERE sort_title = 'Kaguya-sama' ORDER BY id")
-        .expect("prepare")
-        .query_map([], |r| r.get(0))
-        .expect("query")
-        .collect::<Result<_, _>>()
-        .expect("collect");
-    assert_eq!(
-        named,
-        vec![scanned, by_hand],
-        "two series of the scanned name in the store, the scanned one the older",
-    );
-
-    derive::derive(&conn).expect("derive");
-
-    assert_eq!(
-        asked_about(&conn),
-        vec![scanned],
-        "still one question about the chapters, and about the older series",
     );
 }
 

@@ -162,7 +162,7 @@ pub struct Moved {
     pub discarded: usize,
     /// Alignments of `from_work` this fold did not carry onto `into_work`
     /// and that nothing on `into_work` stands in for — see
-    /// [`plan_alignments`] for the four ways that happens.
+    /// [`plan_alignments`] for the five ways that happens.
     ///
     /// **Not every alignment left behind.** One whose pair the target already
     /// aligns, and which holds no hand-corrected run, is not counted: the
@@ -199,6 +199,10 @@ pub enum Outcome {
     Folded(Moved),
     /// Nothing moved, nothing was deleted, and this is why.
     Refused(String),
+    /// The entry's editions can retire, but the work must keep its positions:
+    /// an entry emptying into a volume refuses this way where mapped positions
+    /// would collide, keeping its progress after its editions retire.
+    EntryProgressConflict(String),
 }
 
 /// Every class of row that hangs off a superseded work, that [`absorb`] does
@@ -318,16 +322,22 @@ const DISCARDED: [(&str, &str); 6] = [
 /// A `BTreeMap` rather than a `HashMap` so [`absorb`]'s loop runs the same
 /// statements in the same order on every run, for `derive::superseded`'s own
 /// stated reason.
-fn edition_map(
-    conn: &Connection,
-    from_work: i64,
-    into_work: i64,
-) -> Result<(BTreeMap<String, String>, BTreeSet<String>), String> {
+fn edition_map(conn: &Connection, from_work: i64, into_work: i64) -> Result<Mapped, String> {
     let source = digests_by_edition(conn, from_work)?;
     let target = digests_by_edition(conn, into_work)?;
     let spared = spares_by_edition(conn, into_work)?;
+    let entries = is_entry(conn, from_work)? && is_entry(conn, into_work)?;
+    let (from_members, into_members) = if entries {
+        (
+            members_by_edition(conn, from_work)?,
+            members_by_edition(conn, into_work)?,
+        )
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
     let mut map = BTreeMap::new();
     let mut onto_spares = BTreeSet::new();
+    let mut renumbered = BTreeSet::new();
     for (key, digests) in source {
         if let Some((their_key, _)) = target.iter().find(|(_, theirs)| *theirs == digests) {
             map.insert(key, their_key.clone());
@@ -341,9 +351,126 @@ fn edition_map(
             // did, so [`plan_slots`] carries none of them onto the twin's.
             map.insert(key.clone(), their_key.clone());
             onto_spares.insert(key);
+        } else if let Some(members) = from_members.get(&key) {
+            let superset = into_members
+                .get_key_value(&key)
+                .into_iter()
+                .chain(&into_members)
+                .find(|(_, theirs)| holds_every(theirs, members));
+            if let Some((their_key, _)) = superset {
+                map.insert(key.clone(), their_key.clone());
+                renumbered.insert(key);
+            }
         }
     }
-    Ok((map, onto_spares))
+    Ok(Mapped {
+        map,
+        onto_spares,
+        renumbered,
+    })
+}
+
+/// What [`edition_map`] answers: each edition of `from_work` mapped onto one
+/// of `into_work`, with the keys mapped onto an edition holding its files as
+/// spares, and those mapped onto an entry's superset. Only a chapter entry
+/// maps onto a superset, where no twin stands: a rule giving every chapter of
+/// one series to another puts them beside that series' own chapters, and the
+/// entry keeps its readers however its chapters change, so its rows are placed
+/// member by member ([`renumbered`]). A volume's fold keeps to twins: a volume
+/// that gained a file is another rendition, not the same one.
+struct Mapped {
+    map: BTreeMap<String, String>,
+    onto_spares: BTreeSet<String>,
+    renumbered: BTreeSet<String>,
+}
+
+/// Whether `work_id` is a series' chapter entry.
+fn is_entry(conn: &Connection, work_id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT chapter_entry FROM work WHERE id = ?1",
+        [work_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("reading whether work {work_id} is a chapter entry: {e}"))
+}
+
+/// One work's editions as `(digest, pages)` per member in `ordinal` order,
+/// by key.
+fn members_by_edition(
+    conn: &Connection,
+    work_id: i64,
+) -> Result<BTreeMap<String, Vec<(String, u32)>>, String> {
+    let rows: Vec<(String, String, u32)> = conn
+        .prepare(
+            "SELECT edition.key, member.sha256, member.pages
+               FROM edition JOIN member ON member.edition_id = edition.id
+              WHERE edition.work_id = ?1
+              ORDER BY edition.key, member.ordinal",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([work_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .map_err(|e| format!("reading the members of work {work_id}: {e}"))?;
+    let mut by_key: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+    for (key, sha256, pages) in rows {
+        by_key.entry(key).or_default().push((sha256, pages));
+    }
+    Ok(by_key)
+}
+
+/// Whether `theirs` holds each of `ours`: the nth copy of a digest in
+/// `ours` as the nth in `theirs`, at the same page count, so every page of
+/// it has one page to stand on there ([`renumbered`]).
+fn holds_every(theirs: &[(String, u32)], ours: &[(String, u32)]) -> bool {
+    ours.iter().enumerate().all(|(at, (sha256, pages))| {
+        let nth = ours[..at]
+            .iter()
+            .filter(|(other, _)| other == sha256)
+            .count();
+        theirs
+            .iter()
+            .filter(|(other, _)| other == sha256)
+            .nth(nth)
+            .is_some_and(|(_, theirs)| theirs == pages)
+    })
+}
+
+/// `edition`'s slots numbered in `twin`'s pages, member by member: each
+/// names the page of the member it shows, by the member's digest, its copy
+/// and the page within it, as a reader's row does (`state`'s O244), so the
+/// slot finds that page in `twin` whatever stands around it there. `None`
+/// for a page `twin` does not hold, which [`edition_map`] maps nothing
+/// onto.
+fn renumbered(edition: &Edition, twin: &Edition, reading: Direction) -> Vec<Option<Slot>> {
+    edition
+        .slots(reading)
+        .into_iter()
+        .map(|slot| {
+            let (position, page) = edition.locate(slot.page)?;
+            let member = &edition.members[position];
+            let nth = edition.members[..position]
+                .iter()
+                .filter(|other| other.sha256 == member.sha256)
+                .count();
+            let mut first = 0u32;
+            let mut seen = 0usize;
+            for theirs in &twin.members {
+                if theirs.sha256 == member.sha256 {
+                    if seen == nth {
+                        return (page < theirs.pages).then_some(Slot {
+                            page: first + page,
+                            half: slot.half,
+                        });
+                    }
+                    seen += 1;
+                }
+                first += theirs.pages;
+            }
+            None
+        })
+        .collect()
 }
 
 /// One work's editions with the digests each holds as spares found by name or
@@ -894,33 +1021,39 @@ fn truth_provenance_clashes(
 /// named, never as the number.
 #[derive(Debug)]
 struct Resequenced {
-    before: Vec<Slot>,
+    /// Numbered in the surviving edition's pages: an entry's superset holds
+    /// other members around the source's ([`renumbered`]). `None` names a
+    /// page with nowhere to stand.
+    before: Vec<Option<Slot>>,
     after: Vec<Slot>,
+    /// Whether `before` is renumbered onto a superset: past its end the
+    /// surviving edition still holds pages.
+    renumbered: bool,
 }
 
 impl Resequenced {
     /// Where the page and half that `slot` named stands afterwards: `None`
-    /// where that page and half does not exist there — a whole page the fold
-    /// makes a spread, or a half of a page it does not — and `slot` itself
-    /// where it named no page before the fold.
+    /// where it does not exist there — a whole page the fold makes a spread,
+    /// or a half of a page it does not.
     ///
-    /// **A slot that names no page is carried as it is, not refused.** Past the
-    /// end of its edition, it names no page on either work, so carrying it gets
-    /// no page wrong; and `taiyaku-serve`'s `notes::validate` keeps a note
-    /// stored that way on purpose, so a re-solve that shortened an edition
-    /// leaves it readable and deletable.
+    /// **A slot past its edition's end is carried as it is onto a twin**: it
+    /// names no page on either work, so carrying it gets no page wrong, and
+    /// `taiyaku-serve`'s `notes::validate` keeps such a note on purpose, so a
+    /// re-solve that shortened an edition leaves it readable and deletable.
+    /// **Onto a superset it is `None`**: the same number names one of the
+    /// superset's own pages there, and no page it named before can say which.
     ///
-    /// **By the page and the half, not by the position in reading order.** A
-    /// half is a physical side of the scan, so the right half of page 4 is the
-    /// right half of page 4 whichever direction either work reads in, and a
-    /// note's region — fractions of its slot — still lies on the same artwork.
+    /// **By the page and the half, not by the position in reading order**: a
+    /// half is a physical side of the scan, so a note's region — fractions of
+    /// its slot — lies on the same artwork whichever way either work reads.
     fn place(&self, slot: i64) -> Option<i64> {
         let Some(named) = usize::try_from(slot)
             .ok()
             .and_then(|at| self.before.get(at))
         else {
-            return Some(slot);
+            return (!self.renumbered).then_some(slot);
         };
+        let named = named.as_ref()?;
         let at = self.after.iter().position(|standing| standing == named)?;
         i64::try_from(at).ok()
     }
@@ -946,6 +1079,9 @@ struct SlotPlan {
     replaced: Vec<i64>,
     /// [`Moved::uncarried_alignments`].
     uncarried: usize,
+    /// Editions of `from_work`, by key, mapped onto an entry's superset
+    /// ([`edition_map`]), whose slots are placed member by member.
+    renumbered: BTreeSet<String>,
     /// Alignments of `into_work`, counted under a key [`Self::target`]
     /// resequences, whose spans would name other slots once it has.
     broken: BTreeMap<String, usize>,
@@ -1137,13 +1273,17 @@ fn plan_slots(
     into_work: i64,
     map: &BTreeMap<String, String>,
     onto_spares: &BTreeSet<String>,
+    renumbered_keys: &BTreeSet<String>,
 ) -> Result<SlotPlan, String> {
     // Through the projection, so the sequences compared here are the ones the
     // reader draws: `Edition::slots` over the same rows, not a second
     // reconstruction of spreads and halves that could drift from it.
     let source = crate::project::sidecar(conn, from_work)?;
     let target = crate::project::sidecar(conn, into_work)?;
-    let mut plan = SlotPlan::default();
+    let mut plan = SlotPlan {
+        renumbered: renumbered_keys.clone(),
+        ..SlotPlan::default()
+    };
 
     let mut meeting: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (from_key, into_key) in map {
@@ -1160,7 +1300,9 @@ fn plan_slots(
                 .iter()
                 // One mapped onto a twin holding its file as a spare offers
                 // none: its flags measured the spare's pages, not the twin's.
-                .filter(|key| !onto_spares.contains(**key))
+                // Nor one mapped onto a superset: its flags number its own
+                // pages, which stand at other indices there.
+                .filter(|key| !onto_spares.contains(**key) && !renumbered_keys.contains(**key))
                 .filter_map(|key| source.editions.get(*key))
                 .map(|edition| &edition.spreads)
                 .filter(|spreads| !spreads.is_empty())
@@ -1178,8 +1320,9 @@ fn plan_slots(
             plan.target.insert(
                 into_key.to_string(),
                 Resequenced {
-                    before,
+                    before: before.into_iter().map(Some).collect(),
                     after: after.clone(),
+                    renumbered: false,
                 },
             );
         }
@@ -1190,13 +1333,23 @@ fn plan_slots(
         else {
             continue;
         };
-        let before = edition.slots(source.work.reading);
-        if before != *after {
+        let before: Vec<Option<Slot>> = match target.editions.get(into_key) {
+            Some(twin) if renumbered_keys.contains(from_key) => {
+                renumbered(edition, twin, source.work.reading)
+            }
+            _ => edition
+                .slots(source.work.reading)
+                .into_iter()
+                .map(Some)
+                .collect(),
+        };
+        if !before.iter().copied().eq(after.iter().copied().map(Some)) {
             plan.source.insert(
                 from_key.clone(),
                 Resequenced {
                     before,
                     after: after.clone(),
+                    renumbered: renumbered_keys.contains(from_key),
                 },
             );
         }
@@ -1243,14 +1396,12 @@ enum Answer {
 ///
 /// **An alignment is carried when every one of its spans covers the same
 /// slots on the twins as it did on the folded work.** Runs are stored as a
-/// page and a half per endpoint, not as indices, so carrying one is
-/// rewriting its work and its two keys; what can change underneath it is the
-/// sequence each span is read against. A span that covers the same run of
-/// pages and halves before and after means the same thing, so the run needs
-/// no rewrite at all, and one that does not cannot be rewritten without
-/// changing how many slots it pairs. That comparison holds whichever way the
-/// two works read, and it is what counts a span straddling a page one side
-/// joins and the other does not.
+/// page and a half per endpoint, not as indices, so carrying one rewrites
+/// only its work and its two keys; the sequence each span is read against is
+/// what can change. A span covering the same pages and halves before and after
+/// means the same thing, and one that does not cannot be rewritten without
+/// changing how many slots it pairs. That holds whichever way either work
+/// reads, and counts a span over a page one side joins and the other does not.
 ///
 /// **Left behind, and counted in [`Moved::uncarried_alignments`]:**
 ///
@@ -1260,7 +1411,9 @@ enum Answer {
 /// 3. one holding a hand-corrected run whose pair `into_work` already answers
 ///    with an alignment that also holds one — the target keeps its own;
 /// 4. one holding a hand-corrected run between two editions the fold makes
-///    one, which would be an edge from an edition to itself.
+///    one, which would be an edge from an edition to itself;
+/// 5. one naming an edition mapped onto an entry's superset, whose runs number
+///    pages that stand at other indices there.
 ///
 /// **Left behind and not counted:** a solver's alignment whose pair the target
 /// already answers, and one between two editions the fold makes one (the map
@@ -1311,6 +1464,12 @@ fn plan_alignments(
             plan.uncarried += 1;
             continue;
         };
+        // Its runs number the source's pages, which stand at other indices
+        // on a superset, so its spans cannot be read there as they are.
+        if plan.renumbered.contains(&alignment.from) || plan.renumbered.contains(&alignment.to) {
+            plan.uncarried += 1;
+            continue;
+        }
         if from == to {
             plan.uncarried += usize::from(hand);
             continue;
@@ -1420,10 +1579,11 @@ fn covered(slots: &[Slot], span: SlotSpan) -> Option<&[Slot]> {
 }
 
 /// Rows the fold would leave naming another page, as `(work, edition key) ->
-/// [(what, rows)]`: `progress` and `note` rows that named a page and that
-/// [`SlotPlan`] cannot place from the slot each answers, on either work, and
-/// `into_work` alignments its new spread flags would break. A row that named
-/// no page is not one of them.
+/// [(what, rows)]`: `progress` and `note` rows that [`SlotPlan`] cannot place
+/// from the slot each answers, on either work, and `into_work` alignments its
+/// new spread flags would break. A row that named no page is one of them only
+/// past the end of an edition mapped onto an entry's superset, where its number
+/// would name one of the superset's own pages ([`Resequenced::place`]).
 type Unplaceable = BTreeMap<(i64, String), BTreeMap<&'static str, usize>>;
 
 fn unplaceable(
@@ -1745,7 +1905,7 @@ fn carry_hand_values(
 ///    one edition, against a target holding `[X]` and `[Y]` as two, satisfies
 ///    that rule and is mappable by nothing. Half a fold would be worse than
 ///    none, and a scan that died of one unfoldable work would be worse than
-///    both.
+///    both. A chapter entry maps onto a superset too, unless it holds truth.
 /// 3. **A reader row on an edition key `from_work` does not hold** — see
 ///    [`stranded`], which is where the reasoning for refusing rather than
 ///    counting it lives. This is the one arm that is about a *row* rather
@@ -1817,7 +1977,11 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     let tx = crate::Nested::open(conn, "fold_absorb")
         .map_err(|e| format!("starting the fold transaction for work {from_work}: {e}"))?;
 
-    let (map, onto_spares) = edition_map(&tx, from_work, into_work)?;
+    let Mapped {
+        map,
+        onto_spares,
+        renumbered,
+    } = edition_map(&tx, from_work, into_work)?;
     let unmapped: Vec<String> = edition_keys(&tx, from_work)?
         .into_iter()
         .filter(|key| !map.contains_key(key))
@@ -1859,11 +2023,27 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         )));
     }
 
+    if is_entry(&tx, from_work)?
+        && tx
+            .query_row(
+                "SELECT volume IS NOT NULL AND chapter_entry = 0 FROM work WHERE id = ?1",
+                [into_work],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| format!("reading whether work {into_work} is a volume: {e}"))?
+        && competing_positions(&tx, from_work, into_work, &map)?
+    {
+        return Ok(Outcome::EntryProgressConflict(format!(
+            "folding chapter entry {from_work} into volume work {into_work} would leave two \
+             reading positions on one reader's edition; nothing was moved and nothing was deleted",
+        )));
+    }
+
     // **Every slot placed before anything is compared or written.** After
     // `stranded`, so every reader row still on `from_work` is on a key the map
     // holds; before the shared-note read, which compares two copies where
     // each will stand rather than as stored. See `plan_slots`.
-    let plan = plan_slots(&tx, from_work, into_work, &map, &onto_spares)?;
+    let plan = plan_slots(&tx, from_work, into_work, &map, &onto_spares, &renumbered)?;
     let unplaced = unplaceable(&tx, from_work, into_work, &plan)?;
     if !unplaced.is_empty() {
         let rows: usize = unplaced.values().flat_map(BTreeMap::values).sum();
@@ -1877,11 +2057,19 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
                 format!("work {work_id}'s `{key}` ({})", kinds.join(", "))
             })
             .collect();
+        // Only an entry's edition renumbered onto a superset has a slot past
+        // its end that names another page.
+        let past_end = if plan.renumbered.is_empty() {
+            ""
+        } else {
+            ", or a row past the end of an entry's edition would name a page of the \
+             superset it maps onto"
+        };
         return Ok(Outcome::Refused(format!(
             "folding work {from_work} into work {into_work} would leave {rows} row(s) naming \
              another page — {}; the two works' editions do not present those pages as the same \
-             slots, and no slot on the surviving edition names the same page and half; nothing \
-             was moved and nothing was deleted",
+             slots, and no slot on the surviving edition names the same page and \
+             half{past_end}; nothing was moved and nothing was deleted",
             named.join(", "),
         )));
     }
@@ -1940,6 +2128,19 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
              archives they never saw; nothing was moved and nothing was deleted",
             named.join(", "),
         )));
+    }
+    // Truth names its pages by index and its archives by list, and a superset
+    // holds other members around the source's: neither stands as it is there.
+    for key in &renumbered {
+        if has_truth_pages(&tx, from_work, key)?
+            || !truth_provenance(&tx, from_work, key)?.is_empty()
+        {
+            return Ok(Outcome::Refused(format!(
+                "work {from_work}'s edition `{key}` holds ground truth numbered by its own \
+                 pages, which stand at other pages of work {into_work}'s; nothing was moved \
+                 and nothing was deleted",
+            )));
+        }
     }
 
     // **Read with the other refusals, written just before the delete.** Both
@@ -2016,7 +2217,7 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     // can be counted at all. A spread flag of an edition mapped onto a spare
     // is one too: [`plan_slots`] does not carry it.
     moved.discarded = discarded(&tx, from_work, None)?;
-    for key in &onto_spares {
+    for key in onto_spares.iter().chain(&renumbered) {
         let spreads: i64 = tx
             .query_row(
                 "SELECT count(*) FROM page_flag JOIN edition ON edition.id = page_flag.edition_id
@@ -2110,7 +2311,14 @@ pub(crate) fn move_edition(
     // The plan only places the note copies `shared_note_ids` compares: with no
     // spread flag on the source, nothing it plans is written.
     let map = BTreeMap::from([(key.to_string(), key.to_string())]);
-    let plan = plan_slots(&tx, from_work, into_work, &map, &BTreeSet::new())?;
+    let plan = plan_slots(
+        &tx,
+        from_work,
+        into_work,
+        &map,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )?;
     let shared = shared_note_ids(&tx, from_work, into_work, &map, &plan)?;
     if let Some(id) = shared.conflicting.first() {
         return Ok(Outcome::Refused(format!(
@@ -2247,7 +2455,8 @@ fn move_positions(
     // The `at_` columns are named in both lists: one the insert leaves out is
     // NULL on the row it writes, and the moved place loses its page (O244).
     // They are copied as they stand, since `edition_map` pairs editions of
-    // the same digests in the same order.
+    // the same digests in the same order, or an entry's onto one holding each
+    // copy of its digests as the same copy.
     conn.execute(
         "INSERT INTO progress
            (user_id, work_id, edition, slot, updated, completed_at, read_count,
@@ -2321,6 +2530,39 @@ fn keep_position_end_identity(conn: &Connection, work: i64, key: &str) -> Result
         }
     }
     Ok(())
+}
+
+/// Compare the keys the positions would have after the fold, including two
+/// source editions that both map onto the same target edition.
+fn competing_positions(
+    conn: &Connection,
+    from_work: i64,
+    into_work: i64,
+    map: &BTreeMap<String, String>,
+) -> Result<bool, String> {
+    let failed =
+        |e| format!("reading competing positions on works {from_work} and {into_work}: {e}");
+    let mut stmt = conn
+        .prepare("SELECT work_id, user_id, edition FROM progress WHERE work_id IN (?1, ?2)")
+        .map_err(failed)?;
+    let mut rows = stmt.query([from_work, into_work]).map_err(failed)?;
+    let mut landed = BTreeSet::new();
+    while let Some(row) = rows.next().map_err(failed)? {
+        let work: i64 = row.get(0).map_err(failed)?;
+        let user: i64 = row.get(1).map_err(failed)?;
+        let edition: String = row.get(2).map_err(failed)?;
+        if work == from_work {
+            // `stranded` already refused a source position without a map.
+            if let Some(key) = map.get(&edition)
+                && !landed.insert((user, key.clone()))
+            {
+                return Ok(true);
+            }
+        } else if !landed.insert((user, edition)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How many reading positions one work carries, over every edition key.

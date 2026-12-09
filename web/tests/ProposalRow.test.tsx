@@ -426,9 +426,8 @@ describe('ProposalRow', () => {
   })
 
   it('draws one side only for a kind that names no target', async () => {
-    // `attach-chapters` has no second series, and `Detail.target` is null
-    // for it. A panel that assumed two sides would throw on the field it
-    // read off `null`.
+    // This proposal has no second series. A panel that assumed two sides
+    // would try to read a field off a null `Detail.target`.
     //
     // The collapsed line is the same question one payload earlier: the row's
     // own `target_title` is null there, and an arrow line drawn regardless
@@ -436,11 +435,11 @@ describe('ProposalRow', () => {
     // element's absence rather than for its text.
     const host = await open(
       {
-        proposal: proposal({ kind: 'attach-chapters', target_id: null }),
+        proposal: proposal({ kind: 'align', target_id: null }),
         target: null,
       },
       proposal({
-        kind: 'attach-chapters',
+        kind: 'align',
         target_id: null,
         subject_title: 'Kaguya-sama - Fan Translated',
         target_title: null,

@@ -849,7 +849,8 @@ pub(super) fn move_left_behind(
                 report.kept_editions = report.kept_editions.saturating_sub(1);
                 report.count_moved(&moved);
             }
-            crate::fold::Outcome::Refused(why) => {
+            crate::fold::Outcome::Refused(why)
+            | crate::fold::Outcome::EntryProgressConflict(why) => {
                 report.unmoved_editions += 1;
                 refused.insert((from, key.to_owned()), report.unfoldable.len());
                 report.unfoldable.push(why);
@@ -905,7 +906,8 @@ pub(super) fn move_left_behind(
                     report.moved_editions += 1;
                     report.count_moved(&moved);
                 }
-                crate::fold::Outcome::Refused(why) => {
+                crate::fold::Outcome::Refused(why)
+                | crate::fold::Outcome::EntryProgressConflict(why) => {
                     report.unmoved_editions += 1;
                     refused.insert((from, key.to_owned()), report.unfoldable.len());
                     report.unfoldable.push(why);
@@ -1541,9 +1543,9 @@ fn shape(group: &Group, numbered: &HashSet<String>) -> Option<(Option<u64>, u64)
 }
 
 /// Each digest the groups hold, seated where it sits if it takes part (spec
-/// §1): in a group with a series and a volume, read whole, and the only file
-/// of its edition or one of its spares, as a pair naming any copy of a set
-/// links the whole set (copies spec §4). The third condition, a library with
+/// §1): chapter-free, in a group with a series and a volume, read whole, and
+/// the only file of its edition or one of its spares, as a pair naming a copy
+/// of a set links the whole set (copies spec §4). A library with
 /// matching on that reaches its directory or a copy's, is the pair's to ask,
 /// since a pair needs one library reaching both files. Bytes held in two
 /// places take no part: a pair names a file by its digest, so it cannot say
@@ -1556,9 +1558,9 @@ fn seats<'g>(
     let mut seats: HashMap<&str, Option<Seat<'_>>> = HashMap::new();
     for (group_key, group) in groups {
         for (key, candidates) in &group.editions {
-            // The edition's chapter and part files kept as spares are one
-            // copy, as the content step reads them, and a copy of several
-            // files takes no part there or here.
+            // A pair naming one spare cannot identify a copy of several
+            // files. Without copy boundaries on the spare rows, keep the
+            // pieces out when more than one is present.
             let pieces: HashSet<&str> = candidates
                 .iter()
                 .flat_map(|candidate| &candidate.spares)
@@ -1590,6 +1592,7 @@ fn seats<'g>(
                 // series leads a group to `follow`.
                 let takes_part = group.series.is_some()
                     && group.volume.is_some()
+                    && !file.is_chapter()
                     && (spare || candidates.len() == 1)
                     && whole.contains(&file.sha256);
                 let seat = takes_part.then(|| Seat {

@@ -28,8 +28,15 @@ fn scanned(conn: &Connection, dir: &Path) -> scan::Root {
 }
 
 /// Record `digest` on the entry at `rel_path` as the fingerprint pass does,
-/// since no derive hashes a chapter, and answer the unit it was recorded on.
+/// and answer the unit it was recorded on. The derive took the chapter's own
+/// digest as it wrote it into its entry; it is cleared first, so a test picks
+/// digests that sort and collide as it needs.
 fn read_as(conn: &Connection, rel_path: &str, digest: &str) -> Unit {
+    conn.execute(
+        "UPDATE scan_entry SET sha256 = NULL WHERE rel_path = ?1",
+        [rel_path],
+    )
+    .unwrap_or_else(|e| panic!("clears {rel_path}'s digest: {e}"));
     let unit = fingerprints::due(conn, VERSION, None)
         .expect("lists what is due")
         .into_iter()
@@ -274,35 +281,54 @@ fn a_chapter_directory_of_images_takes_part() {
     );
 }
 
-/// Review Focus 5: the rules give `S - v03 c012.cbz` a volume as well as a
-/// chapter, so v03's work holds it, as a spare beside `S - v03.cbz`, until 5c
-/// reads it as a chapter, and it is no loose chapter now.
-#[test]
-fn a_file_naming_a_volume_and_a_chapter_is_no_loose_chapter() {
-    let dir = crate::tests::tempdir("chapters-volume-and-chapter");
+/// A file a work holds, as (path, `member` or `spare`, its work's volume,
+/// its digest).
+type HeldFile = (String, String, Option<f64>, String);
+
+/// `S - v03.cbz` and `S - v03 c012.cbz`, which the rules give a volume as
+/// well as a chapter, in a library of their own, matching by content or not,
+/// derived, every digest read whole: with each file a work holds, by path.
+fn volume_and_chapter(
+    label: &str,
+    matching: bool,
+) -> (crate::tests::TempDir, Library, Vec<HeldFile>) {
+    let dir = crate::tests::tempdir(label);
     let s = dir.path().join("S");
     write_archive(&s.join("S - v03.cbz"), 4);
     write_archive(&s.join("S - v03 c012.cbz"), 3);
     let library = Library::open_in_memory().expect("open");
-    let conn = library.conn();
-    scanned(&conn, dir.path());
-    derive::derive(&conn).expect("derives");
-    let held: Vec<(String, String, Option<f64>, String)> = conn
-        .prepare(
-            "SELECT m.path, 'member', w.volume, m.sha256 FROM member m
-               JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
-             UNION ALL
-             SELECT s.path, 'spare', w.volume, s.sha256 FROM spare s
-               JOIN edition e ON e.id = s.edition_id JOIN work w ON w.id = e.work_id
-             ORDER BY 1",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect()
-        })
-        .expect("reads the files the works hold");
-    let named: Vec<(&str, &str, Option<f64>)> = held
-        .iter()
+    let held = {
+        let conn = library.conn();
+        let root = scanned(&conn, dir.path());
+        libraries::set_match_by_content(&conn, library_of_root(&conn, root.id), matching)
+            .expect("switches matching");
+        derive::derive(&conn).expect("derives");
+        let held: Vec<HeldFile> = conn
+            .prepare(
+                "SELECT m.path, 'member', w.volume, m.sha256 FROM member m
+                   JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
+                 UNION ALL
+                 SELECT s.path, 'spare', w.volume, s.sha256 FROM spare s
+                   JOIN edition e ON e.id = s.edition_id JOIN work w ON w.id = e.work_id
+                 ORDER BY 1",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+            })
+            .expect("reads the files the works hold");
+        for (_, _, _, digest) in &held {
+            plant_prints(&conn, digest, VERSION, Outcome::Whole);
+        }
+        held
+    };
+    (dir, library, held)
+}
+
+/// Each file of `held` as (file name, `member` or `spare`, its work's
+/// volume).
+fn named(held: &[HeldFile]) -> Vec<(&str, &str, Option<f64>)> {
+    held.iter()
         .map(|(path, how, volume, _)| {
             (
                 path.rsplit('/').next().unwrap_or_default(),
@@ -310,18 +336,57 @@ fn a_file_naming_a_volume_and_a_chapter_is_no_loose_chapter() {
                 *volume,
             )
         })
-        .collect();
+        .collect()
+}
+
+/// The rules give `S - v03 c012.cbz` a volume as well as a
+/// chapter. Its library matches by content, so it is a chapter, in S's entry
+/// beside volume 3, its volume only a hint: a loose chapter, taking part as any
+/// does.
+#[test]
+fn a_file_naming_a_volume_and_a_chapter_is_a_loose_chapter_where_matching_is_on() {
+    let (_dir, library, held) = volume_and_chapter("chapters-volume-and-chapter-on", true);
+    let conn = library.conn();
     assert_eq!(
-        named,
+        named(&held),
+        [
+            ("S - v03 c012.cbz", "member", None),
+            ("S - v03.cbz", "member", Some(3.0))
+        ],
+        "the fixture: the chapter in the entry, volume 3 holding its own file"
+    );
+    let digest = held[0].3.clone();
+
+    assert_eq!(
+        derive::loose_chapters(&conn)
+            .expect("lists the loose chapters")
+            .into_iter()
+            .map(|loose| loose.rel_path)
+            .collect::<Vec<_>>(),
+        ["S/S - v03 c012.cbz"],
+        "the chapter is loose"
+    );
+    assert_eq!(
+        found(&conn),
+        [(digest, "S/S - v03 c012.cbz".to_owned(), Some(12.0))],
+        "the chapter takes part"
+    );
+}
+
+/// With its library's matching off, `S - v03 c012.cbz` joins volume 3 by its
+/// name, a spare beside `S - v03.cbz`: no loose chapter, and none takes part.
+#[test]
+fn a_file_naming_a_volume_and_a_chapter_is_no_loose_chapter_where_matching_is_off() {
+    let (_dir, library, held) = volume_and_chapter("chapters-volume-and-chapter-off", false);
+    let conn = library.conn();
+    assert_eq!(
+        named(&held),
         [
             ("S - v03 c012.cbz", "spare", Some(3.0)),
             ("S - v03.cbz", "member", Some(3.0))
         ],
         "the fixture: volume 3's work holds both"
     );
-    for (_, _, _, digest) in &held {
-        plant_prints(&conn, digest, VERSION, Outcome::Whole);
-    }
 
     assert_eq!(
         derive::loose_chapters(&conn).expect("lists the loose chapters"),
@@ -363,6 +428,45 @@ fn a_chapter_holding_a_volumes_bytes_takes_no_part() {
         found(&conn),
         [("d-own".to_owned(), "S/S c013.cbz".to_owned(), Some(13.0))],
         "the chapter of its own bytes alone"
+    );
+}
+
+/// A hand volume number on the chapter entry only places it in its series:
+/// its chapter is no volume's bytes, and takes part.
+#[test]
+fn a_hand_numbered_entrys_chapter_takes_part() {
+    let dir = crate::tests::tempdir("chapters-hand-numbered-entry");
+    let s = dir.path().join("S");
+    write_archive(&s.join("S - v01.cbz"), 4);
+    write_archive(&s.join("S c012.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+    derive::derive(&conn).expect("derives");
+    let entry: i64 = conn
+        .query_row("SELECT id FROM work WHERE chapter_entry = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("the fixture: one entry");
+    let mut doc = crate::librarydoc::of(&conn, entry).expect("projects");
+    doc.volume = Some(2.0);
+    crate::librarydoc::apply(&conn, entry, &doc).expect("applies the hand number");
+    derive::derive(&conn).expect("derives again");
+    let chapter: String = conn
+        .query_row(
+            "SELECT m.sha256 FROM member m
+               JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
+              WHERE w.chapter_entry = 1 AND w.volume = 2",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the fixture: the entry, numbered 2, holds c012");
+    plant_prints(&conn, &chapter, VERSION, Outcome::Whole);
+
+    assert_eq!(
+        found(&conn),
+        [(chapter, "S/S c012.cbz".to_owned(), Some(12.0))],
+        "the entry's chapter takes part"
     );
 }
 

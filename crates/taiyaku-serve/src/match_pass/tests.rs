@@ -992,9 +992,9 @@ pub(super) fn scanned_with_prints(
 }
 
 /// [`scanned_with_prints`], each directory `libraries` names filed under the
-/// library it gives, created with matching on, rather than under `Manga`. A
-/// file derive leaves without a digest, a loose chapter, is given the one the
-/// fingerprint pass would record, since no derive hashes a chapter.
+/// library it gives, created with matching on, rather than under `Manga`.
+/// Each file's digest is the one the derive took; a file it left without one
+/// is given the one the fingerprint pass would record.
 pub(super) fn scanned_with_prints_in(
     fixture: &Fixture,
     files: &[Shelved<'_>],

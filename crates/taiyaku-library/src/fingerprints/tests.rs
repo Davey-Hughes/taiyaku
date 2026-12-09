@@ -78,10 +78,10 @@ fn switch(conn: &Connection, library: i64, on: bool) {
     libraries::set_match_by_content(conn, library, on).expect("switches the library");
 }
 
-/// The EPUB and the empty chapter folder are claimed, so only the due rule's
-/// own filters keep them out: the EPUB by its format, the folder by its page
-/// count. A RAR is due in a build that reads RAR, and refused by its format
-/// in one that does not.
+/// The EPUB is claimed, so only the due rule's own filter keeps it out, by its
+/// format; the empty chapter directory makes no member, so no claim lists it. A
+/// RAR is due in a build that reads RAR, and refused by its format in one that
+/// does not.
 #[test]
 fn due_takes_paged_units_of_covered_roots() {
     let tree = crate::tests::tempdir("fingerprints-due");
@@ -107,12 +107,14 @@ fn due_takes_paged_units_of_covered_roots() {
         .into_iter()
         .map(|unit| unit.rel_path)
         .collect();
-    for rel_path in ["Story/Story v01.epub", "Gamma/Gamma - c001"] {
-        assert!(
-            claimed.iter().any(|claim| claim == rel_path),
-            "the fixture: the derive claims {rel_path}"
-        );
-    }
+    assert!(
+        claimed.iter().any(|claim| claim == "Story/Story v01.epub"),
+        "the fixture: the derive claims the EPUB"
+    );
+    assert!(
+        !claimed.iter().any(|claim| claim == "Gamma/Gamma - c001"),
+        "the fixture: a directory of no page is no member, so the derive claims none"
+    );
 
     let due = due_by_path(&conn, Some("a"));
 
@@ -131,9 +133,13 @@ fn due_takes_paged_units_of_covered_roots() {
     let chapter = due
         .get("Kaguya/Kaguya - c001.cbz")
         .expect("a chapter archive is due");
+    assert!(
+        chapter.sha256.is_some(),
+        "with the digest the derive took as it wrote the chapter into its entry"
+    );
     assert_eq!(
-        chapter.sha256, None,
-        "with no digest: no derive hashes a chapter"
+        chapter.sha256,
+        digest_at(&conn, root.id, "Kaguya/Kaguya - c001.cbz")
     );
     let folder = due.get("Beta/Beta v01").expect("a folder volume is due");
     assert!(folder.folder, "as a folder");
@@ -390,7 +396,7 @@ fn still_due_sees_a_switch_and_a_stored_twin() {
     assert!(!still(), "a row its twin stored stands for it");
 }
 
-/// Four chapter archives, which no derive hashes.
+/// Four chapter archives, walked and not yet derived, so none holds a digest.
 #[test]
 fn a_digest_is_written_back_only_where_empty_and_unchanged() {
     let tree = crate::tests::tempdir("fingerprints-record");
@@ -406,7 +412,6 @@ fn a_digest_is_written_back_only_where_empty_and_unchanged() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = scanned(&conn, tree.path());
-    derive::derive(&conn).expect("derives");
     let due = due_by_path(&conn, None);
     let units: Vec<&Unit> = (1..=4)
         .map(|n| {
@@ -460,8 +465,8 @@ fn a_digest_is_written_back_only_where_empty_and_unchanged() {
     }
 }
 
-/// Four chapter archives, which no derive hashes, so each digest is set by
-/// hand. An entry moved since holds a digest too, or a test that ignored the
+/// Four chapter archives, walked and not yet derived, so each digest is set
+/// by hand. An entry moved since holds a digest too, or a test that ignored the
 /// stamp would still find none there; and one entry is given a stamp no other
 /// has, so a lookup that ignored the path or the directory would find it.
 #[test]
@@ -479,7 +484,6 @@ fn a_recorded_digest_is_answered_only_while_the_entry_is_unchanged() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = scanned(&conn, tree.path());
-    derive::derive(&conn).expect("derives");
     let due = due_by_path(&conn, None);
     let units: Vec<&Unit> = (1..=4)
         .map(|n| {
@@ -568,7 +572,8 @@ fn a_recorded_digest_is_answered_only_while_the_entry_is_unchanged() {
 }
 
 /// A paused directory's derive passes an entry whose digest its works hold,
-/// so a digest written there could add a copy the pause holds back.
+/// so a digest written there could add a copy the pause holds back. The
+/// chapter is walked and not yet derived, so it holds no digest.
 #[test]
 fn a_digest_is_not_written_back_in_a_paused_directory() {
     let tree = crate::tests::tempdir("fingerprints-record-paused");
@@ -576,7 +581,6 @@ fn a_digest_is_not_written_back_in_a_paused_directory() {
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = scanned(&conn, tree.path());
-    derive::derive(&conn).expect("derives");
     let unit = due(&conn, VERSION, None)
         .expect("lists")
         .into_iter()

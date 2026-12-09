@@ -207,6 +207,26 @@ fn spares_read_back_by_edition_in_pick_order() {
     );
 }
 
+#[test]
+fn a_legacy_hand_declaration_marks_only_the_chapter_copy() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub, volume)
+         VALUES (7, 'k7', 'foo-1', 'Foo 1', 'rtl', 'raw', 1);
+         INSERT INTO edition (id, work_id, key, label) VALUES (70, 7, 'raw', 'Raw');
+         INSERT INTO member
+           (edition_id, ordinal, path, sha256, pages, chapter_declared, chapter_source, copy_chapter)
+         VALUES (70, 0, '/old/plain.cbz', 'chapter', 2, 7, 'hand', NULL);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, copy_chapter)
+         VALUES (70, 'volume', '/old/volume.cbz', 30, 'name', 0, 0);",
+    )
+    .expect("a legacy chapter member and an ordinary spare");
+
+    assert_eq!(holds_chapter(&conn, 7, "raw", "chapter"), Ok(true));
+    assert_eq!(holds_chapter(&conn, 7, "raw", "volume"), Ok(false));
+}
+
 /// Each edition of a set whose copies are each an edition of their own, as a
 /// copy's row tells of it. `ja` keeps the key, picked; `ja-2`, a copy of two
 /// files, was joined by pair 5, which names its second file, and is read at
@@ -231,7 +251,7 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
                 (73, 7, 'en', 'English', NULL, NULL);
          INSERT INTO member (edition_id, ordinal, path, sha256, pages) VALUES
            (70, 0, '/srv/raw/Foo v01.cbz', 'd-a', 200),
-           (71, 0, '/srv/raw/Foo v01b c001.cbz', 'd-b1', 40),
+           (71, 0, '/srv/raw/Foo v01b part1.cbz', 'd-b1', 40),
            (71, 1, '/srv/raw/Foo v01b c002.cbz', 'd-b2', 150),
            (72, 0, '/srv/raw/Foo v01c.cbz', 'd-c', 190),
            (73, 0, '/srv/en/Foo v01.cbz', 'd-en', 200);",
@@ -249,6 +269,7 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
         key: "ja".to_owned(),
         sha256: sha256.to_owned(),
         picked,
+        chapter: false,
         path: path.to_owned(),
         height,
         how,
@@ -270,14 +291,17 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
             ),
             (
                 "ja-2".to_owned(),
-                card(
-                    "d-b1",
-                    "/srv/raw/Foo v01b c001.cbz",
-                    Some(1500),
-                    How::Content,
-                    Some((5, 0.93)),
-                    false
-                )
+                SetCard {
+                    chapter: true,
+                    ..card(
+                        "d-b1",
+                        "/srv/raw/Foo v01b part1.cbz",
+                        Some(1500),
+                        How::Content,
+                        Some((5, 0.93)),
+                        false
+                    )
+                }
             ),
             (
                 "ja-3".to_owned(),
@@ -298,8 +322,9 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
 /// order, then its spares in pick order, each with its height, how, pair and
 /// pick. `fr` holds no spare and work 8 is another work's, so neither has an
 /// entry; `raw`'s spares are seeded out of pick order, its `bytes` spare
-/// holds `d-a`, so it reads `d-a`'s height and pick, and `en`'s pair 5
-/// names `d-en` and `d-c` but not `d-en2`, shown by content with no pair.
+/// holds `d-a`, so it reads `d-a`'s height and pick. An older derive could
+/// stitch a chapter (`d-b2`) after a part (`d-b`); both are a chapter copy.
+/// `en`'s pair 5 names `d-en` and `d-c` but not `d-en2`.
 #[test]
 fn copies_read_back_each_shown_file_then_each_spare() {
     let library = Library::open_in_memory().expect("open");
@@ -322,11 +347,13 @@ fn copies_read_back_each_shown_file_then_each_spare() {
            (71, 0, '/srv/en/Foo v01 c001.cbz', 'd-en', 150),
            (72, 0, '/srv/fr/Foo v01.cbz', 'd-fr', 180),
            (80, 0, '/srv/raw/Foo v02.cbz', 'd-g', 190);
-         INSERT INTO spare (edition_id, sha256, path, pages, how, pair_id, ordinal) VALUES
-           (70, 'd-a', '/srv/raw/Foo v01 (2).cbz', 200, 'bytes', NULL, 1),
-           (70, 'd-b', '/srv/raw/Foo v01b.cbz', 213, 'name', NULL, 0),
-           (71, 'd-c', '/srv/scans/Foo v01.cbz', 190, 'content', 5, 0),
-           (80, 'd-h', '/srv/raw/Foo v02b.cbz', 180, 'name', NULL, 0);",
+         INSERT INTO spare
+           (edition_id, sha256, path, pages, how, pair_id, ordinal, pages_before) VALUES
+           (70, 'd-a', '/srv/raw/Foo v01 c001.cbz', 200, 'bytes', NULL, 2, 0),
+           (70, 'd-b', '/srv/raw/Foo v01b part1.cbz', 150, 'name', NULL, 0, 0),
+           (70, 'd-b2', '/srv/raw/Foo v01b c002.cbz', 63, 'name', NULL, 1, 150),
+           (71, 'd-c', '/srv/scans/Foo v01.cbz', 190, 'content', 5, 0, 0),
+           (80, 'd-h', '/srv/raw/Foo v02b.cbz', 180, 'name', NULL, 0, 0);",
     )
     .expect("seeds two works, their editions and their spares");
     put_height(&conn, "d-a", Some(1600)).expect("d-a's height");
@@ -349,6 +376,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 pages: 150,
                 height: None,
                 shown: true,
+                chapter: true,
                 shown_by: Some(ShownBy::Pages),
                 how: How::Content,
                 pair: Some((5, 0.97)),
@@ -360,6 +388,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 pages: 40,
                 height: None,
                 shown: true,
+                chapter: true,
                 shown_by: Some(ShownBy::Pages),
                 how: How::Content,
                 pair: None,
@@ -371,6 +400,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 pages: 190,
                 height: None,
                 shown: false,
+                chapter: false,
                 shown_by: None,
                 how: How::Content,
                 pair: Some((5, 0.97)),
@@ -388,6 +418,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 pages: 200,
                 height: Some(1600),
                 shown: true,
+                chapter: false,
                 shown_by: Some(ShownBy::Pick),
                 how: How::Name,
                 pair: None,
@@ -395,10 +426,23 @@ fn copies_read_back_each_shown_file_then_each_spare() {
             },
             CopyCard {
                 sha256: "d-b".to_owned(),
-                path: "/srv/raw/Foo v01b.cbz".to_owned(),
-                pages: 213,
+                path: "/srv/raw/Foo v01b part1.cbz".to_owned(),
+                pages: 150,
                 height: None,
                 shown: false,
+                chapter: true,
+                shown_by: None,
+                how: How::Name,
+                pair: None,
+                picked: false,
+            },
+            CopyCard {
+                sha256: "d-b2".to_owned(),
+                path: "/srv/raw/Foo v01b c002.cbz".to_owned(),
+                pages: 63,
+                height: None,
+                shown: false,
+                chapter: true,
                 shown_by: None,
                 how: How::Name,
                 pair: None,
@@ -406,10 +450,11 @@ fn copies_read_back_each_shown_file_then_each_spare() {
             },
             CopyCard {
                 sha256: "d-a".to_owned(),
-                path: "/srv/raw/Foo v01 (2).cbz".to_owned(),
+                path: "/srv/raw/Foo v01 c001.cbz".to_owned(),
                 pages: 200,
                 height: Some(1600),
                 shown: false,
+                chapter: false,
                 shown_by: None,
                 how: How::Bytes,
                 pair: None,
