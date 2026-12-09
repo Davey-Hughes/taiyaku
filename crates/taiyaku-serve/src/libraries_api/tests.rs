@@ -4620,9 +4620,9 @@ async fn an_edition_merged_from_two_libraries_is_listed_with_each_librarys_share
             "edition": "raw",
             "pages": 9,
             "members": [
-                { "path": members[0].0, "pages": 2, "directories": under(m, 70) },
-                { "path": members[1].0, "pages": 3, "directories": under(k, 80) },
-                { "path": members[2].0, "pages": 4, "directories": under(m, 70) },
+                { "path": members[0].0, "pages": 2, "root": m.0, "directories": under(m, 70) },
+                { "path": members[1].0, "pages": 3, "root": k.0, "directories": under(k, 80) },
+                { "path": members[2].0, "pages": 4, "root": m.0, "directories": under(m, 70) },
             ],
             "libraries": [
                 { "id": 80, "name": "Kids", "members": 1, "pages": 3 },

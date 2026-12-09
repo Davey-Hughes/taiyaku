@@ -21,11 +21,13 @@ describe('the split-editions client', () => {
       members: [
         {
           path: 'Blame! v01.cbz',
+          root: 3,
           pages: 200,
           directories: [{ root: 3, path: '/media/a', libraries: [1] }],
         },
         {
           path: 'Blame! v02.cbz',
+          root: 4,
           pages: 200,
           directories: [{ root: 4, path: '/media/b', libraries: [2] }],
         },
