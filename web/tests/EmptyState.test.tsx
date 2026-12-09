@@ -94,11 +94,9 @@ describe('the empty states', () => {
   })
 
   it('names the kind whose tab has just been answered out, and the control that undoes it', () => {
-    const host = mount(
-      <EmptyState kind="kind-answered" label="Attach Chapters" />,
-    )
+    const host = mount(<EmptyState kind="kind-answered" label="Same Series" />)
     expect(host.textContent).toContain(
-      'No Attach Chapters proposal is waiting on a decision.',
+      'No Same Series proposal is waiting on a decision.',
     )
     expect(host.textContent).toContain('All shows the ones that are.')
   })
@@ -142,7 +140,7 @@ describe('the empty states', () => {
       const kind = mount(
         <EmptyState
           kind="decided-kind-none"
-          label="Attach Chapters"
+          label="Same Series"
           decided={decided}
         />,
       )
@@ -155,7 +153,7 @@ describe('the empty states', () => {
       )
       expect(hidden.textContent).toContain('Show weak proposals')
       expect(kind.textContent).toContain(
-        `No Attach Chapters proposal has been ${decided}.`,
+        `No Same Series proposal has been ${decided}.`,
       )
       expect(kind.textContent).toContain('All shows every one that has.')
       for (const host of [none, hidden, kind]) {

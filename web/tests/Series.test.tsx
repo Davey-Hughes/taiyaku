@@ -2810,6 +2810,7 @@ describe('Series, a volume’s copies', () => {
     pages: 180,
     height: 1600,
     shown: false,
+    chapter: false,
     how: 'name',
     pair: null,
     picked: false,
@@ -3094,6 +3095,23 @@ describe('Series, a volume’s copies', () => {
     )
   })
 
+  it('offers a pick on the volume file and none on its chapter copy', async () => {
+    const volume = rawCopies()[0]
+    const chapter = {
+      ...copy({
+        sha256: BY_NAME,
+        path: '/srv/manga/Raw/Gotoubun/Gotoubun v01 c09.cbz',
+      }),
+      chapter: true,
+    }
+    serveDetail(detail([volume, chapter]))
+
+    const tile = await openTile(await admin())
+
+    expect(stateOf(rowOf(tile, 0))).toBe('free')
+    expect(stateOf(rowOf(tile, 1))).toBe('none')
+  })
+
   it('sends the pick of a copy clicked at once, its own digest with the work and its edition, busy while out, draws no button, and keeps focus on its radio through the answer', async () => {
     const picked = deferred<copies.PickAnswer>()
     vi.mocked(copies.pickCopy).mockReturnValue(picked.promise)
@@ -3165,6 +3183,30 @@ describe('Series, a volume’s copies', () => {
     expect(checkedIn(tile)).toBe('automatic')
     expect(document.activeElement).toBe(automaticOf(tile).radio)
     expect(sentPicks()).toHaveLength(1)
+  })
+
+  it('clears an old chapter pick through Automatic even though the chapter has no radio', async () => {
+    const unpicked = deferred<copies.PickAnswer>()
+    vi.mocked(copies.unpickCopy).mockReturnValue(unpicked.promise)
+    serveDetail(
+      detail(
+        rawCopies().map((c) =>
+          c.sha256 === BY_NAME ? { ...c, chapter: true, picked: true } : c,
+        ),
+      ),
+    )
+    const tile = await openTile(await admin())
+    expect(stateOf(rowOf(tile, 1))).toBe('none')
+    expect(automaticOf(tile).radio.checked).toBe(false)
+
+    await press(automaticOf(tile).radio)
+    expect(sentPicks()).toEqual([['unpick', BY_NAME]])
+
+    serveDetail(detail())
+    unpicked.resolve({ derive: emptyDerive })
+    await land()
+    expect(automaticOf(tile).radio.checked).toBe(true)
+    expect(sentPicks()).toEqual([['unpick', BY_NAME]])
   })
 
   it('sends one pick at a time, and of the choices made while one is out only the latest, once it has answered, so the stored state ends at the last choice', async () => {
@@ -4300,6 +4342,33 @@ describe('Series, a volume’s copies', () => {
     expect(checkedIn(tile)).toBe('automatic')
   })
 
+  it('drops a queued pick if the refreshed detail marks its copy as a chapter', async () => {
+    const split = deferred<matches.SplitAnswer>()
+    vi.mocked(matches.splitMatch).mockReturnValue(split.promise)
+    vi.mocked(copies.pickCopy).mockResolvedValue({ derive: emptyDerive })
+    serveDetail(linked())
+    const tile = await openTile(await admin())
+    await splitOut(tile)
+    await press(radioOf(tile, 1))
+    expect(checkedIn(tile)).toBe(BY_NAME)
+    expect(sentPicks()).toEqual([])
+
+    serveDetail(
+      detail(
+        rawCopies().map((c) =>
+          c.sha256 === BY_NAME ? { ...c, chapter: true } : c,
+        ),
+      ),
+    )
+    split.resolve({ split: [12], derive: emptyDerive })
+    await land()
+
+    expect(sentPicks()).toEqual([])
+    expect(stateOf(rowOf(tile, 1))).toBe('none')
+    expect(checkedIn(tile)).toBe('automatic')
+    expect(listOf(tile)?.getAttribute('aria-busy')).toBe('false')
+  })
+
   /**
    * The switch on: the three copies are each an edition, `ja` keeping the
    * key, `ja-2` the one a pair joined; each names the digest it shows, its
@@ -4316,6 +4385,7 @@ describe('Series, a volume’s copies', () => {
           matched: key === 'ja-2' ? { id: 5, score: 0.95 } : null,
           set: {
             key: 'ja',
+            chapter: false,
             sha256: [SHOWN, BY_NAME, BY_CONTENT][i],
             picked: picked && i === 0,
             path: [
@@ -4399,6 +4469,22 @@ describe('Series, a volume’s copies', () => {
     expect(tile.querySelector('.copy-editions')).toBeNull()
     expect(tile.textContent).not.toContain('a copy of ja')
     expect(tile.querySelectorAll('fieldset.copies')).toHaveLength(1)
+  })
+
+  it('offers no pick on a chapter copy shown in its own edition', async () => {
+    const answer = apart(['ja', 'ja-2'])
+    serveDetail({
+      ...answer,
+      editions: answer.editions.map((e) =>
+        e.key === 'ja-2' && e.set
+          ? { ...e, set: { ...e.set, chapter: true } }
+          : e,
+      ),
+    })
+
+    const tile = await openTile(await admin())
+
+    expect(setRows(tile).map((row) => row[3])).toEqual(['free', 'none'])
   })
 
   it('gives a copy edition the plain key at once when its radio is clicked, by picking its own copy’s digest with the work and that edition, then draws the group from the answer, the picked copy checked and focused', async () => {

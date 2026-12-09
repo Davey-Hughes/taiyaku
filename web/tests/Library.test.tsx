@@ -4421,6 +4421,7 @@ describe('the Continue row’s panel — O417', () => {
               how: 'name',
               pair: null,
               picked: false,
+              chapter: false,
             },
             {
               sha256: SPARE,
@@ -4431,6 +4432,7 @@ describe('the Continue row’s panel — O417', () => {
               how: 'name',
               pair: null,
               picked: false,
+              chapter: false,
             },
           ],
         },
@@ -4845,6 +4847,7 @@ describe('the Continue row’s panel — O417', () => {
       how: 'name',
       pair: null,
       picked: false,
+      chapter: false,
       ...over,
     })
     /**
@@ -5148,6 +5151,7 @@ describe('the Continue row’s panel — O417', () => {
           key: 'ja',
           sha256: [SET_JA, SET_JA2][at],
           picked: picked && at === 1,
+          chapter: false,
           path: [
             '/srv/books/Lamp Twice ja.cbz',
             '/srv/books/Lamp Twice ja (2).cbz',
@@ -5173,6 +5177,7 @@ describe('the Continue row’s panel — O417', () => {
                 how: 'name',
                 pair: null,
                 picked: false,
+                chapter: false,
               },
               {
                 sha256: SPARE,
@@ -5183,6 +5188,7 @@ describe('the Continue row’s panel — O417', () => {
                 how: 'name',
                 pair: null,
                 picked: false,
+                chapter: false,
               },
             ],
           },

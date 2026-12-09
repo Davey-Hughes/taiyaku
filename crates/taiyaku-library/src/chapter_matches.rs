@@ -60,11 +60,11 @@ pub struct Chapter {
 /// Every loose chapter that takes part, by digest: an entry derive leaves loose
 /// (`derive::loose_chapters`) with a digest, a `whole` fingerprint of
 /// `fingerprint_version`, and a library with matching on reaching its directory
-/// ([`matches::reach`]). One per digest, from the first such entry by directory
-/// id and then path, in every library reaching a loose path of it: the lookup
-/// and the store know a chapter by its digest. Bytes a member of a work with a
-/// volume holds take no part as a chapter: they are that volume, and a chapter
-/// of them would find itself among the volumes its lookup asks.
+/// ([`matches::reach`]), where a name's volume number is only a hint. One per
+/// digest, from the first such entry by directory id and then path, in every
+/// library reaching a loose path of it: the lookup and the store know a chapter
+/// by its digest. Bytes a volume's member holds take no part as a chapter: they
+/// are that volume, and would find themselves among the volumes they ask.
 ///
 /// # Errors
 ///
@@ -73,12 +73,15 @@ pub fn chapters(conn: &Connection, fingerprint_version: u32) -> Result<Vec<Chapt
     let failed = |e: rusqlite::Error| format!("listing the chapters matched by content: {e}");
     let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
     let reach = matches::reach(conn)?;
+    // An entry's hand number only places it in its series: its chapters are
+    // no volume's bytes.
     let volumes: HashSet<String> = conn
         .prepare(
             "SELECT m.sha256 FROM member m
                JOIN edition e ON e.id = m.edition_id
                JOIN work w ON w.id = e.work_id
-              WHERE w.volume IS NOT NULL AND m.sha256 IS NOT NULL",
+              WHERE w.volume IS NOT NULL AND w.chapter_entry = 0
+                AND m.sha256 IS NOT NULL",
         )
         .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
         .map_err(failed)?;

@@ -189,7 +189,7 @@ describe('headings — §4.2', () => {
   it('names the inbox’s h1 with the screen it heads — O163', async () => {
     vi.mocked(curation.listProposals).mockResolvedValue({
       proposals: [],
-      counts: { 'edition-of': 16, 'attach-chapters': 1 },
+      counts: { 'edition-of': 16, 'same-series': 1 },
     })
     await act(async () => {
       mount(<Proposals />)

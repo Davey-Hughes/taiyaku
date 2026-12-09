@@ -929,8 +929,8 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 ///
 /// `series`/`works`/`editions`/`members` print unconditionally — a library that genuinely
 /// derived nothing is exactly as informative a zero as any other.
-/// `unattached_chapter_dirs` and `unreadable` print only when non-zero (`unreadable` with
-/// its causes — see [`unreadable_causes`]), and so do `suppressed`, `rekeyed`,
+/// `chapters_in_entries` and `chapters_by_name` print only when non-zero, and
+/// so do `unreadable` (with [`unreadable_causes`]), `suppressed`, `rekeyed`,
 /// `kept_editions`, `merged`, `spares`, `retired_editions`, `unretired_editions`,
 /// `dropped_page_flags`, `dropped_alignments`, `unrecognised_kinds`, `emptied_works` and
 /// `moved_editions` (with what their folds and moves wrote, what stopped existing, what
@@ -965,11 +965,8 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 /// them nothing to look at.
 ///
 /// **`series_holding_no_work` says "holding no work" and not "left empty".**
-/// The field is a whole-library census taken after the folds — `derive` mints
-/// a series row for every named series, a series holding only unattached
-/// chapter directories among them — so on a first scan of an ordinary chapter
-/// tree "left empty" would sit on the line reporting what a fold did and read
-/// as a claim about this run, with nothing having been emptied by anything.
+/// The field is a whole-library census taken after the folds. "Left empty"
+/// would read as a claim that this run emptied those series.
 /// The present participle also agrees with one series and with six alike — no
 /// singular/plural branch, for the reason `fold::absorb`'s `edition(s)` gives.
 /// The count is a census, deliberately so — see
@@ -981,11 +978,18 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
         "derived {} series, {} works, {} editions, {} members",
         report.series, report.works, report.editions, report.members
     );
-    if report.unattached_chapter_dirs > 0 {
+    if report.chapters_in_entries > 0 {
         let _ = write!(
             line,
-            ", {} unattached chapter directories",
-            report.unattached_chapter_dirs
+            ", {} chapters in their series' chapter entry",
+            report.chapters_in_entries
+        );
+    }
+    if report.chapters_by_name > 0 {
+        let _ = write!(
+            line,
+            ", {} chapters joined to their volume by name",
+            report.chapters_by_name
         );
     }
     if report.unreadable.total() > 0 {
@@ -1310,11 +1314,9 @@ fn rules(args: &[String]) -> Result<(), String> {
 /// the moment two flags named different proposals.
 ///
 /// **Refusals are never reworded here.** `taiyaku_library::proposals::accept`
-/// already says why it refuses in full — naming `taiyaku align` for an
-/// `attach-chapters` proposal, or naming exactly what a swallowed directory
-/// would have taken — and this command propagates that message rather than
-/// summarising it, the same discipline every other subcommand in this module
-/// already keeps for the library crate's own errors.
+/// already says why it refuses in full — for example, naming exactly what a
+/// swallowed directory would have taken. This command propagates that message
+/// verbatim, as the other subcommands do for the library crate's errors.
 ///
 /// # Errors
 ///

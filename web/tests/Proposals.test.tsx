@@ -145,7 +145,7 @@ describe('Proposals', () => {
     //
     // **The titles are what a collapsed row says it is**, and the three rows
     // carry three different pairs of them. The third row has no target at
-    // all, which is the `attach-chapters` shape: its arrow line must be
+    // all, so its arrow line must be
     // absent rather than reading `↳ an edition of null`.
     vi.mocked(curation.listProposals).mockResolvedValue({
       proposals: [
@@ -233,7 +233,7 @@ describe('Proposals', () => {
     // checking both labels below rather than only the one that gets clicked.
     vi.mocked(curation.listProposals).mockResolvedValue({
       proposals: [proposal({ id: 1 })],
-      counts: { 'edition-of': 29, 'attach-chapters': 6 },
+      counts: { 'edition-of': 29, 'same-series': 6 },
     })
     const host = await settle()
 
@@ -263,10 +263,12 @@ describe('Proposals', () => {
     const editionTab = tabs.find((b) =>
       /Edition Of 29/.test(b.textContent ?? ''),
     )
-    const chaptersTab = tabs.find((b) => /Chapters 6/.test(b.textContent ?? ''))
+    const sameSeriesTab = tabs.find((b) =>
+      /Same Series 6/.test(b.textContent ?? ''),
+    )
     const allTab = tabs.find((b) => /^All/.test(b.textContent ?? ''))
     if (!editionTab) throw new Error('no "Edition Of 29" tab rendered')
-    if (!chaptersTab) throw new Error('no "Chapters 6" tab rendered')
+    if (!sameSeriesTab) throw new Error('no "Same Series 6" tab rendered')
     if (!allTab) throw new Error('no "All" tab rendered')
     // The exact text, not just a substring match: catches the total being
     // computed some way other than a sum over every kind's own count (a
@@ -277,13 +279,13 @@ describe('Proposals', () => {
     // The whole filter object rather than `.kind` alone: a tab that also
     // dropped the threshold to 0 on its way past is exactly the kind of
     // coupling a one-field assertion cannot see.
-    await click(chaptersTab)
+    await click(sameSeriesTab)
     expect(lastCall()).toEqual({
       state: 'open',
-      kind: 'attach-chapters',
+      kind: 'same-series',
       min_score: 1,
     })
-    expect(chaptersTab.getAttribute('aria-pressed')).toBe('true')
+    expect(sameSeriesTab.getAttribute('aria-pressed')).toBe('true')
     expect(editionTab.getAttribute('aria-pressed')).toBe('false')
     expect(allTab.getAttribute('aria-pressed')).toBe('false')
 
@@ -298,7 +300,7 @@ describe('Proposals', () => {
       min_score: 1,
     })
     expect(editionTab.getAttribute('aria-pressed')).toBe('true')
-    expect(chaptersTab.getAttribute('aria-pressed')).toBe('false')
+    expect(sameSeriesTab.getAttribute('aria-pressed')).toBe('false')
     expect(allTab.getAttribute('aria-pressed')).toBe('false')
 
     // "All" clears the filter rather than sticking to the last kind clicked.
@@ -324,7 +326,7 @@ describe('Proposals', () => {
     // for exactly that reason.
     vi.mocked(curation.listProposals).mockResolvedValue({
       proposals: [],
-      counts: { 'edition-of': 29, 'attach-chapters': 6 },
+      counts: { 'edition-of': 29, 'same-series': 6 },
     })
     const host = await settle()
 
@@ -551,7 +553,7 @@ describe('Proposals', () => {
     vi.mocked(curation.listProposals)
       .mockResolvedValueOnce({
         proposals: [],
-        counts: { 'edition-of': 2, 'attach-chapters': 1 },
+        counts: { 'edition-of': 2, 'same-series': 1 },
       })
       .mockResolvedValue({ proposals: [], counts: { 'edition-of': 2 } })
 
@@ -560,7 +562,7 @@ describe('Proposals', () => {
       [...host.querySelectorAll('.proposal-tabs button.tab')].map(
         (b) => b.textContent,
       )
-    expect(labels()).toEqual(['All 3', 'Edition Of 2', 'Attach Chapters 1'])
+    expect(labels()).toEqual(['All 3', 'Edition Of 2', 'Same Series 1'])
 
     // Any filter change re-asks; the threshold toggle is always on screen.
     await click(weakBox(host))
@@ -786,7 +788,7 @@ describe('Proposals', () => {
     // **The filter can empty its own list, and the tab it was set from is
     // absent from the next response.** `counts` comes from a SQL `GROUP BY`,
     // so a kind with nothing open is missing rather than zero: answering the
-    // last `attach-chapters` proposal would take that tab out of the row
+    // last `same-series` proposal would take that tab out of the row
     // *underneath the person's own selection*, leaving the list blank, no tab
     // pressed, the header still saying "2 open", and nothing saying what had
     // happened or how to get back.
@@ -795,23 +797,21 @@ describe('Proposals', () => {
     // recovery is half of the defect: a fixture answering the same empty
     // list to *every* filter cannot tell "All brings the others back" from
     // "nothing comes back at all".
-    let chapters = 1
+    let sameSeries = 1
     vi.mocked(curation.listProposals).mockImplementation(
       async (filter = {}) => {
         const rows = [
-          ...(chapters > 0
-            ? [proposal({ id: 1, kind: 'attach-chapters' })]
-            : []),
+          ...(sameSeries > 0 ? [proposal({ id: 1, kind: 'same-series' })] : []),
           proposal({ id: 2, kind: 'edition-of' }),
           proposal({ id: 3, kind: 'edition-of' }),
         ].filter((p) => filter.kind === undefined || p.kind === filter.kind)
         const counts: Record<string, number> = { 'edition-of': 2 }
-        if (chapters > 0) counts['attach-chapters'] = chapters
+        if (sameSeries > 0) counts['same-series'] = sameSeries
         return { proposals: rows, counts }
       },
     )
     vi.mocked(curation.dismissProposal).mockImplementation(async () => {
-      chapters = 0
+      sameSeries = 0
     })
 
     const host = await settle()
@@ -829,15 +829,15 @@ describe('Proposals', () => {
       return found
     }
 
-    expect(labels()).toEqual(['All 3', 'Edition Of 2', 'Attach Chapters 1'])
+    expect(labels()).toEqual(['All 3', 'Edition Of 2', 'Same Series 1'])
 
-    await click(tab(/^Attach Chapters/))
+    await click(tab(/^Same Series/))
     expect(host.querySelectorAll('li')).toHaveLength(1)
     // Selecting a kind the server *is* still reporting adds nothing to the
     // row: the tab kept below is the one `counts` has stopped carrying, and
     // a version that appended unconditionally would draw this kind twice,
     // once at its real count and once at zero.
-    expect(labels()).toEqual(['All 3', 'Edition Of 2', 'Attach Chapters 1'])
+    expect(labels()).toEqual(['All 3', 'Edition Of 2', 'Same Series 1'])
 
     const dismiss = host.querySelector('li button.dismiss')
     if (!dismiss) throw new Error('no dismiss control rendered')
@@ -846,8 +846,8 @@ describe('Proposals', () => {
     // The tab stays, reading zero, and is still the one that reads pressed:
     // a filter in force with no control holding `aria-pressed` is a screen
     // keeping its own state somewhere nobody can see it.
-    expect(labels()).toEqual(['All 2', 'Edition Of 2', 'Attach Chapters 0'])
-    expect(pressed()).toEqual(['Attach Chapters 0'])
+    expect(labels()).toEqual(['All 2', 'Edition Of 2', 'Same Series 0'])
+    expect(pressed()).toEqual(['Same Series 0'])
     expect(host.querySelectorAll('li')).toHaveLength(0)
 
     // And the list says what happened — naming the kind, and naming the
@@ -855,7 +855,7 @@ describe('Proposals', () => {
     // over nothing at all.
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 2 open')
     expect(host.querySelector('section.empty')?.textContent).toContain(
-      'No Attach Chapters proposal is waiting on a decision.',
+      'No Same Series proposal is waiting on a decision.',
     )
     expect(host.querySelector('section.empty')?.textContent).toContain(
       'All shows the ones that are.',
@@ -984,7 +984,7 @@ describe('Proposals', () => {
             ? [proposal({ id: 4, kind: 'edition-of', state: 'dismissed' })]
             : [
                 proposal({ id: 1, kind: 'edition-of' }),
-                proposal({ id: 2, kind: 'attach-chapters' }),
+                proposal({ id: 2, kind: 'same-series' }),
               ]
         const counts: Record<string, number> = {}
         for (const r of rows) counts[r.kind] = (counts[r.kind] ?? 0) + 1
@@ -997,16 +997,16 @@ describe('Proposals', () => {
       },
     )
     const host = await settle()
-    const chapters = [
+    const sameSeries = [
       ...host.querySelectorAll<HTMLElement>('.proposal-tabs button.tab'),
-    ].find((b) => b.textContent?.startsWith('Attach Chapters'))
-    if (!chapters) throw new Error('no Attach Chapters tab')
-    await click(chapters)
+    ].find((b) => b.textContent?.startsWith('Same Series'))
+    if (!sameSeries) throw new Error('no Same Series tab')
+    await click(sameSeries)
     await click(stateButton(host, 'Dismissed'))
 
     const empty = host.querySelector('section.empty')
     expect(empty?.textContent).toContain(
-      'No Attach Chapters proposal has been dismissed.',
+      'No Same Series proposal has been dismissed.',
     )
     expect(empty?.textContent).not.toContain('waiting on a decision')
   })
@@ -1129,7 +1129,7 @@ describe('Proposals', () => {
   it('names its two filter rows as two groups — O156', async () => {
     vi.mocked(curation.listProposals).mockResolvedValue({
       proposals: [proposal({ id: 1 })],
-      counts: { 'edition-of': 29, 'attach-chapters': 6 },
+      counts: { 'edition-of': 29, 'same-series': 6 },
     })
     const host = await settle()
     const buttons = (name: string) => [

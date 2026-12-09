@@ -430,9 +430,14 @@ export function DeriveSection({
           n={derive.unrecognised_kinds}
         />
         <Count
-          field="unattached_chapter_dirs"
-          label="Unattached chapter directories"
-          n={derive.unattached_chapter_dirs}
+          field="chapters_in_entries"
+          label="Chapters in their series' chapter entry"
+          n={derive.chapters_in_entries}
+        />
+        <Count
+          field="chapters_by_name"
+          label="Chapters joined to their volume by name"
+          n={derive.chapters_by_name}
         />
         <Count
           field="lost_positions"

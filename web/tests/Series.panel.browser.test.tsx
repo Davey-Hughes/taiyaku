@@ -1692,11 +1692,13 @@ describe('a volume’s copies, chosen with real keys and a real mouse', () => {
     how: 'name',
     pair: null,
     picked: false,
+    chapter: false,
   })
   const setOf = (sha256: string, path: string): library.CopySet => ({
     key: 'raw',
     sha256,
     picked: false,
+    chapter: false,
     path,
     height: 1600,
     how: 'name',

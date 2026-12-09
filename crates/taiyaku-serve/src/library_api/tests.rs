@@ -3452,8 +3452,9 @@ mod copies {
     use crate::test_support::get_json;
 
     /// Every field a copy is sent with.
-    const FIELDS: [&str; 9] = [
-        "sha256", "path", "pages", "height", "shown", "shown_by", "how", "pair", "picked",
+    const FIELDS: [&str; 10] = [
+        "sha256", "path", "pages", "height", "shown", "chapter", "shown_by", "how", "pair",
+        "picked",
     ];
 
     /// One copy as the route sends it, each field read on its own:
@@ -3466,6 +3467,7 @@ mod copies {
         pages: u64,
         height: Option<u64>,
         shown: bool,
+        chapter: bool,
         shown_by: Option<Option<String>>,
         how: String,
         pair: Option<(i64, f64)>,
@@ -3509,6 +3511,7 @@ mod copies {
                 height => Some(height.as_u64().unwrap_or_else(|| panic!("height: {value}"))),
             },
             shown: flag("shown"),
+            chapter: flag("chapter"),
             shown_by: fields.get("shown_by").map(|by| match by {
                 serde_json::Value::Null => None,
                 by => Some(
@@ -3565,6 +3568,7 @@ mod copies {
             pages,
             height,
             shown: false,
+            chapter: false,
             shown_by: None,
             how: "name".to_owned(),
             pair: None,
@@ -3633,6 +3637,56 @@ mod copies {
         assert_eq!(read.get("copies"), None, "nor on the work: {read}");
     }
 
+    #[tokio::test]
+    async fn the_work_route_marks_each_file_of_a_chapter_copy() {
+        const VOLUME: &str = "Foo/Foo v01.cbz";
+        const CHAPTERS: [&str; 2] = ["Foo/Foo v01 c09.cbz", "Foo/Foo v01 c10.cbz"];
+        let shelf = Shelf::new("copies-chapter");
+        let raw = shelf.directory("Raw", RAW, &[VOLUME, CHAPTERS[0], CHAPTERS[1]]);
+        taiyaku_library::libraries::set_match_by_content(
+            &shelf.library.conn(),
+            raw.libraries[0],
+            false,
+        )
+        .expect("turns matching off");
+        shelf.derive();
+        let volume = shelf.digest(&raw, VOLUME);
+        let url = format!("/api/library/works/{}", shelf.slug(&volume));
+        let work = get_json(&shelf.serve(), &url).await;
+
+        let cards = work["editions"][0]["copies"].as_array().expect("copies");
+        let flags: Vec<_> = cards
+            .iter()
+            .map(|card| {
+                (
+                    card["sha256"].as_str().expect("a digest"),
+                    card["chapter"].as_bool(),
+                )
+            })
+            .collect();
+        let chapters = CHAPTERS.map(|path| shelf.digest(&raw, path));
+        assert_eq!(
+            flags,
+            [
+                (volume.as_str(), Some(false)),
+                (chapters[0].as_str(), Some(true)),
+                (chapters[1].as_str(), Some(true)),
+            ],
+            "{work}"
+        );
+
+        taiyaku_library::libraries::set_each_copy_an_edition(
+            &shelf.library.conn(),
+            raw.libraries[0],
+            true,
+        )
+        .expect("shows each copy in its own edition");
+        shelf.derive();
+        let work = get_json(&shelf.serve(), &url).await;
+        assert_eq!(work["editions"][0]["set"]["chapter"], false, "{work}");
+        assert_eq!(work["editions"][1]["set"]["chapter"], true, "{work}");
+    }
+
     /// With the copies switch on, Foo v01b (5 pages) keeps `ja` and v01c (4)
     /// and v01 (3) are editions of their own. Each of the three names the key
     /// its set keeps, the digest of the file it shows and whether a pick names
@@ -3688,6 +3742,7 @@ mod copies {
                 "key": "ja",
                 "sha256": sha256,
                 "picked": picked,
+                "chapter": false,
                 "path": at(rel),
                 "height": 1600,
                 "how": "name",

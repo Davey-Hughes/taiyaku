@@ -224,8 +224,9 @@ pub enum Decided {
 /// **`before`/`after` are keyed on [`Grouping`]'s own key** — the member's
 /// absolute path, built the same way [`crate::derive::derive_with`] itself
 /// builds it (`root.path.join(rel_path)`). Not every row has one: a container
-/// directory or a chapter directory never becomes a member, and carries
-/// `None` on both sides rather than a placement nothing ever wrote.
+/// directory, a directory of chapter archives among them, never becomes a
+/// member, and carries `None` on both sides rather than a placement nothing
+/// ever wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub rel_path: String,
@@ -280,14 +281,13 @@ fn decided(rule_id: i64, id_to_index: &std::collections::BTreeMap<i64, usize>) -
 
 /// Every `scan_entry.rel_path` under one root, in path order, with the
 /// root's [`Shape`] read from the same rows, or for a root `paused` names
-/// from what `engine`'s derive passes ([`crate::derive::frozen_shape`]):
+/// from what its derive passes ([`crate::derive::frozen_shape`]):
 /// what [`crate::rules::Engine::resolve`] needs. [`rows_for`] does not care
 /// about a `scan_entry`'s format or page count the way
 /// [`crate::derive::derive_with`] does — only about what the rules decide for
 /// its path, which the shape is part of.
 fn rel_paths(
     conn: &Connection,
-    engine: &crate::rules::Engine,
     roots: &[crate::scan::Root],
     root: &crate::scan::Root,
     paused: &std::collections::HashSet<i64>,
@@ -304,7 +304,7 @@ fn rel_paths(
         })
         .map_err(failed)?;
     let shape = if paused.contains(&root_id) {
-        crate::derive::frozen_shape(conn, engine, roots, root)?
+        crate::derive::frozen_shape(conn, roots, root)?
     } else {
         Shape::of(
             rows.iter()
@@ -398,7 +398,7 @@ fn rows_for(
         if rule.root_id.is_some_and(|scoped| scoped != root.id) {
             continue;
         }
-        let (rel_paths, shape) = rel_paths(conn, &engine, &roots, root, &paused)?;
+        let (rel_paths, shape) = rel_paths(conn, &roots, root, &paused)?;
         for rel_path in rel_paths {
             let resolved = engine.resolve(root, &shape, &rel_path);
             let decided_here = resolved.provenance.values().any(|&id| id == rule_id);
@@ -1030,12 +1030,11 @@ pub fn overrides(
         PartialOverride,
     > = std::collections::BTreeMap::new();
 
-    // Every rule's engine reads one shape, the one the whole proposed set
-    // derives over, so a step changes only what its rule decides.
-    let every_rule = &engines[order.len()];
+    // Every rule's engine reads the root's one shape, so a step changes only
+    // what its rule decides.
     let paused = crate::scan::paused(conn)?;
     for root in &roots {
-        let (rel_paths, shape) = rel_paths(conn, every_rule, &roots, root, &paused)?;
+        let (rel_paths, shape) = rel_paths(conn, &roots, root, &paused)?;
         for rel_path in rel_paths {
             let mut prev = engines[0].resolve(root, &shape, &rel_path);
             // Per field, every rule that changed it for this entry, in

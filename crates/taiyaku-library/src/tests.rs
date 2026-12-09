@@ -389,15 +389,15 @@ pub(crate) fn library_with_two_roots_and_a_reading_position() -> FixtureLibrary 
     FixtureLibrary { library, dir }
 }
 
-/// One volume whose two chapters stand in two directories of one library, so
-/// removing the first directory moves the second chapter's pages down three
+/// One volume whose two parts stand in two directories of one library, so
+/// removing the first directory moves the second part's pages down three
 /// slots, and removing the second takes its pages out of the edition (O244).
 /// See [`a_volume_across_two_directories`].
 pub(crate) struct VolumeAcrossTwoDirectories {
     pub(crate) library: Library,
-    /// `Foo/Foo - v01 - c001.cbz`, 3 pages.
+    /// `Foo/Foo - v01 - part1.cbz`, 3 pages.
     pub(crate) a: crate::scan::Root,
-    /// `Foo/Foo - v01 - c002.cbz`, 4 pages.
+    /// `Foo/Foo - v01 - part2.cbz`, 4 pages.
     pub(crate) b: crate::scan::Root,
     pub(crate) work_id: i64,
     _dir: TempDir,
@@ -427,16 +427,17 @@ impl VolumeAcrossTwoDirectories {
 
 const VOLUME_LIBRARY: &str = "Manga";
 
-/// Directory A holds `Foo/Foo - v01 - c001.cbz` (3 pages) and directory B
-/// `Foo/Foo - v01 - c002.cbz` (4 pages), both in one library, scanned and
-/// derived into one work whose `raw` edition is c001 then c002: slots 0-2 are
-/// c001's and 3-6 c002's. Neither archive has a spread flag, so a slot is a page.
+/// Directory A holds `Foo/Foo - v01 - part1.cbz` (3 pages) and directory B
+/// `Foo/Foo - v01 - part2.cbz` (4 pages), both in one library, scanned and
+/// derived into one work whose `raw` edition is part1 then part2: slots 0-2
+/// are part1's and 3-6 part2's. Neither archive has a spread flag, so a slot
+/// is a page.
 pub(crate) fn a_volume_across_two_directories() -> VolumeAcrossTwoDirectories {
     let dir = tempdir("volume-across-two-directories");
     let a_dir = dir.path().join("a");
     let b_dir = dir.path().join("b");
-    crate::scan::tests::write_archive(&a_dir.join("Foo").join("Foo - v01 - c001.cbz"), 3);
-    crate::scan::tests::write_archive(&b_dir.join("Foo").join("Foo - v01 - c002.cbz"), 4);
+    crate::scan::tests::write_archive(&a_dir.join("Foo").join("Foo - v01 - part1.cbz"), 3);
+    crate::scan::tests::write_archive(&b_dir.join("Foo").join("Foo - v01 - part2.cbz"), 4);
 
     let library = Library::open_in_memory().expect("an in-memory library opens");
     let (a, b, work_id) = {
@@ -473,10 +474,10 @@ pub(crate) fn a_volume_across_two_directories() -> VolumeAcrossTwoDirectories {
         assert_eq!(
             shape,
             vec![
-                (work_id, "raw", "Foo - v01 - c001.cbz".to_string(), 3),
-                (work_id, "raw", "Foo - v01 - c002.cbz".to_string(), 4),
+                (work_id, "raw", "Foo - v01 - part1.cbz".to_string(), 3),
+                (work_id, "raw", "Foo - v01 - part2.cbz".to_string(), 4),
             ],
-            "the fixture: one work, its `raw` edition c001 then c002"
+            "the fixture: one work, its `raw` edition part1 then part2"
         );
         (a, b, work_id)
     };

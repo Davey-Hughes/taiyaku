@@ -815,7 +815,8 @@ describe('RootRow', () => {
           works: 5,
           editions: 5,
           members: 5,
-          unattached_chapter_dirs: 0,
+          chapters_in_entries: 0,
+          chapters_by_name: 0,
           unreadable: {
             total: 0,
             refused_format: 0,

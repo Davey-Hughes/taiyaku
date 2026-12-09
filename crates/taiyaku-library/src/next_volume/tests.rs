@@ -361,3 +361,47 @@ fn a_work_with_no_volume_is_never_furthest_or_next() {
         "X finished, 1 and 2 unopened"
     );
 }
+
+fn hand_numbered_entry(conn: &Connection, work: i64, volume: f64) {
+    conn.execute(
+        "UPDATE work SET chapter_entry = 1, volume = NULL WHERE id = ?1",
+        [work],
+    )
+    .expect("a chapter entry");
+    let mut doc = crate::librarydoc::of(conn, work).expect("projects the entry's metadata");
+    doc.volume = Some(volume);
+    crate::librarydoc::apply(conn, work, &doc).expect("applies the hand number");
+    assert_eq!(
+        conn.query_row(
+            "SELECT chapter_entry, volume_hand, volume FROM work WHERE id = ?1",
+            [work],
+            |row| Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?
+            )),
+        ),
+        Ok((true, volume, volume))
+    );
+}
+
+#[test]
+fn an_unread_hand_numbered_chapter_entry_is_not_a_next_volume() {
+    let s = shelf(&[&[1, 3]]);
+    let conn = s.library.conn();
+    hand_numbered_entry(&conn, s.v(3), 2.0);
+    position(&conn, s.v(1), true, T1);
+
+    assert!(nexts(&conn, &Access::Every).is_empty());
+}
+
+#[test]
+fn a_hand_numbered_chapter_entry_dates_the_series_without_becoming_furthest_read() {
+    let s = shelf(&[&[1, 2, 3]]);
+    let conn = s.library.conn();
+    hand_numbered_entry(&conn, s.v(3), 3.0);
+    position(&conn, s.v(1), true, T1);
+    position(&conn, s.v(3), false, T2);
+
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(2), T2)]);
+}
