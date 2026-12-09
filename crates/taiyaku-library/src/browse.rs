@@ -675,7 +675,7 @@ const SERIES_TITLE: &str = "COALESCE(MAX(CASE WHEN st.is_primary = 1 THEN st.tit
                                       ORDER BY rowid LIMIT 1),
                                     s.sort_title)";
 
-/// Every series this caller may see, with its counts, ordered by title.
+/// Every series this caller may see, with its counts, in numeric title order.
 ///
 /// `is_primary` picks the display title; `series_title` holds several names per
 /// series so the romaji, the native title and the English one all find the same
@@ -707,6 +707,10 @@ pub fn series(
 
 /// [`series`] over the directories `access` lists, each cover versioned as
 /// `account` is served it (see [`page_zero_hash`]).
+///
+/// [`taiyaku_read::digit_run_cmp`] reads each digit run independently so
+/// `Vol 1.5` comes before `Vol 1.10` in the grid and at search's [`LIST_CAP`].
+/// Stable sorting lets the query decide ties (`Cover` and `cover`, `v02` and `v2`).
 fn series_cards(
     conn: &Connection,
     access: &Access,
@@ -785,8 +789,11 @@ fn series_cards(
             })
         })
         .map_err(|e| format!("listing series: {e}"))?;
-    rows.collect::<rusqlite::Result<Vec<SeriesCard>>>()
-        .map_err(|e| format!("reading series: {e}"))
+    let mut cards = rows
+        .collect::<rusqlite::Result<Vec<SeriesCard>>>()
+        .map_err(|e| format!("reading series: {e}"))?;
+    cards.sort_by(|a, b| taiyaku_read::digit_run_cmp(&a.title, &b.title));
+    Ok(cards)
 }
 
 /// Every edition of every work in `work_ids`, keyed by work id, in key order.
@@ -1362,14 +1369,15 @@ pub fn unfiled(
 }
 
 /// [`unfiled`] over the directories `access` lists, as [`series_cards`] is
-/// [`series`].
+/// [`series`], and in its title order: a digit run by its number, and the
+/// query's `NOCASE` title and then id for titles that order calls equal.
 fn unfiled_cards(
     conn: &Connection,
     access: &Access,
     account: &Access,
     user_id: i64,
 ) -> Result<Vec<WorkCard>, String> {
-    works_of(
+    let mut cards = works_of(
         conn,
         access,
         account,
@@ -1377,7 +1385,9 @@ fn unfiled_cards(
         "w.series_id IS NULL AND w.missing_since IS NULL",
         &[],
         "w.title COLLATE NOCASE, w.id",
-    )
+    )?;
+    cards.sort_by(|a, b| taiyaku_read::digit_run_cmp(&a.title, &b.title));
+    Ok(cards)
 }
 
 /// The shortest query FTS5's `trigram` tokeniser can answer.
