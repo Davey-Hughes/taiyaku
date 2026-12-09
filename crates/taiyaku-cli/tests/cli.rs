@@ -2217,87 +2217,130 @@ fn library_proposals_accepted_lists_the_ids_unaccept_takes() {
     );
 }
 
-/// O726: `--min-score` is judged with the checks made before the library opens.
-/// A value that will not parse or is not finite is refused, and so is the flag
-/// beside an action, where it would read as a condition the action never checks.
-/// Each refusal leaves no database at a fresh `--db` path, nor its directory,
-/// and changes no proposal: one accepted, one dismissed and one left open. Each
-/// page names its volume and no score the scan computes is asserted.
-#[test]
-fn library_proposals_judges_min_score_before_the_library_opens() {
-    let dir = TempDir::new("cli-proposals-min-score");
-    for series in ["Dandadan", "Go-Toubun no Hanayome", "Spy x Family"] {
-        for edition in [series.to_string(), format!("{series} - Full Color Edition")] {
-            let name = format!("{edition} - v01");
-            let volume = dir.join(&edition).join(&name);
-            std::fs::create_dir_all(&volume).expect("mkdir volume");
-            std::fs::write(volume.join("000.jpg"), name).expect("write page");
+/// O726's and O784's library: six series, three of them named as another's
+/// Full Color Edition and each page naming its volume, whose scan raises three
+/// edition-of proposals. One is accepted, one dismissed and one left open, their
+/// ids read off the listings and no score the scan computes asserted. Beside it,
+/// a fresh `--db` path in a directory that does not exist yet.
+struct ProposalsLibrary {
+    _dir: TempDir,
+    _db_dir: TempDir,
+    _fresh_dir: TempDir,
+    db: String,
+    fresh_parent: std::path::PathBuf,
+    fresh_db: String,
+    /// The open listing before the accept and the dismiss: all three lines.
+    open_listing: String,
+    accepted: String,
+    dismissed: String,
+    left_open: String,
+    accepted_id: String,
+    dismissed_id: String,
+    open_id: String,
+}
+
+impl ProposalsLibrary {
+    fn new(name: &str) -> Self {
+        let dir = TempDir::new(name);
+        for series in ["Dandadan", "Go-Toubun no Hanayome", "Spy x Family"] {
+            for edition in [series.to_string(), format!("{series} - Full Color Edition")] {
+                let name = format!("{edition} - v01");
+                let volume = dir.join(&edition).join(&name);
+                std::fs::create_dir_all(&volume).expect("mkdir volume");
+                std::fs::write(volume.join("000.jpg"), name).expect("write page");
+            }
         }
+        let db_dir = TempDir::new(&format!("{name}-db"));
+        let db = db_path(&db_dir);
+        taiyaku_stdout(&[
+            "library",
+            "scan",
+            "--add",
+            dir.to_str().unwrap(),
+            "--db",
+            &db,
+        ]);
+        // `resolve_db_path` makes a missing directory before `Library::open`
+        // makes the file, so a refusal after either leaves something here.
+        let fresh_dir = TempDir::new(&format!("{name}-fresh"));
+        let fresh_parent = fresh_dir.join("absent");
+        let fresh_db = db_path(&fresh_parent);
+        let mut library = Self {
+            _dir: dir,
+            _db_dir: db_dir,
+            _fresh_dir: fresh_dir,
+            db,
+            fresh_parent,
+            fresh_db,
+            open_listing: String::new(),
+            accepted: String::new(),
+            dismissed: String::new(),
+            left_open: String::new(),
+            accepted_id: String::new(),
+            dismissed_id: String::new(),
+            open_id: String::new(),
+        };
+
+        let open_listing = library.proposals(&[]);
+        assert_eq!(open_listing.lines().count(), 3, "{open_listing}");
+        let line_naming = |title: &str| {
+            let mut lines = open_listing.lines().filter(|line| line.contains(title));
+            let line = lines.next().expect("a proposal names each series");
+            assert!(lines.next().is_none(), "{open_listing}");
+            line.to_string()
+        };
+        let id_of = |line: &str| {
+            line.split_whitespace()
+                .next()
+                .expect("the listing's first token is the proposal id")
+                .to_string()
+        };
+        library.accepted = line_naming("Spy x Family");
+        library.dismissed = line_naming("Go-Toubun");
+        library.left_open = line_naming("Dandadan");
+        library.accepted_id = id_of(&library.accepted);
+        library.dismissed_id = id_of(&library.dismissed);
+        library.open_id = id_of(&library.left_open);
+        library.open_listing = open_listing;
+        let out = library.proposals(&["--accept", &library.accepted_id]);
+        assert!(
+            out.starts_with(&format!("accepted proposal {}: ", library.accepted_id)),
+            "{out}"
+        );
+        assert_eq!(
+            library.proposals(&["--dismiss", &library.dismissed_id]),
+            format!("dismissed proposal {}\n", library.dismissed_id)
+        );
+        library.unchanged("one accepted, one dismissed, one open");
+        library
     }
-    let db_dir = TempDir::new("cli-proposals-min-score-db");
-    let db = db_path(&db_dir);
-    let proposals = |extra: &[&str]| {
+
+    /// `taiyaku library proposals` with `extra` against the scanned database,
+    /// which must succeed; its stdout.
+    fn proposals(&self, extra: &[&str]) -> String {
         let mut args = vec!["library", "proposals"];
         args.extend_from_slice(extra);
-        args.extend_from_slice(&["--db", db.as_str()]);
+        args.extend_from_slice(&["--db", self.db.as_str()]);
         taiyaku_stdout(&args)
-    };
+    }
 
-    taiyaku_stdout(&[
-        "library",
-        "scan",
-        "--add",
-        dir.to_str().unwrap(),
-        "--db",
-        &db,
-    ]);
-    let open_listing = proposals(&[]);
-    assert_eq!(open_listing.lines().count(), 3, "{open_listing}");
-    let line_naming = |title: &str| {
-        let mut lines = open_listing.lines().filter(|line| line.contains(title));
-        let line = lines.next().expect("a proposal names each series");
-        assert!(lines.next().is_none(), "{open_listing}");
-        line.to_string()
-    };
-    let id_of = |line: &str| {
-        line.split_whitespace()
-            .next()
-            .expect("the listing's first token is the proposal id")
-            .to_string()
-    };
-    let accepted = line_naming("Spy x Family");
-    let dismissed = line_naming("Go-Toubun");
-    let left_open = line_naming("Dandadan");
-    let (accepted_id, dismissed_id, open_id) =
-        (id_of(&accepted), id_of(&dismissed), id_of(&left_open));
-    let out = proposals(&["--accept", &accepted_id]);
-    assert!(
-        out.starts_with(&format!("accepted proposal {accepted_id}: ")),
-        "{out}"
-    );
-    assert_eq!(
-        proposals(&["--dismiss", &dismissed_id]),
-        format!("dismissed proposal {dismissed_id}\n")
-    );
-    let listings: [(&[&str], String); 3] = [
-        (&["--accepted"], format!("{accepted}\n")),
-        (&[], format!("{left_open}\n")),
-        (&["--dismissed"], format!("{dismissed}\n")),
-    ];
-    let unchanged = |why: &str| {
+    /// All three listings still show what the setup left.
+    fn unchanged(&self, why: &str) {
+        let listings: [(&[&str], String); 3] = [
+            (&["--accepted"], format!("{}\n", self.accepted)),
+            (&[], format!("{}\n", self.left_open)),
+            (&["--dismissed"], format!("{}\n", self.dismissed)),
+        ];
         for (listing, rows) in &listings {
-            assert_eq!(&proposals(listing), rows, "{why}");
+            assert_eq!(&self.proposals(listing), rows, "{why}");
         }
-    };
-    unchanged("one accepted, one dismissed, one open");
+    }
 
-    // `resolve_db_path` makes a missing directory before `Library::open` makes
-    // the file, so a refusal after either leaves something here.
-    let fresh_dir = TempDir::new("cli-proposals-min-score-fresh");
-    let fresh_parent = fresh_dir.join("absent");
-    let fresh_db = db_path(&fresh_parent);
-    let refused = |flags: &[&str], expected: &str| {
-        for path in [fresh_db.as_str(), db.as_str()] {
+    /// `flags` exits 1 with `expected` as the whole of stderr and nothing on
+    /// stdout, at the fresh path and at the scanned database, leaving no
+    /// directory at the fresh path and every proposal as it was.
+    fn refused(&self, flags: &[&str], expected: &str) {
+        for path in [self.fresh_db.as_str(), self.db.as_str()] {
             let run = taiyaku()
                 .args(["library", "proposals"])
                 .args(flags)
@@ -2312,42 +2355,56 @@ fn library_proposals_judges_min_score_before_the_library_opens() {
                 "{flags:?} at {path}: {stdout}{stderr}"
             );
             assert!(
-                !fresh_parent.exists(),
+                !self.fresh_parent.exists(),
                 "the refused {flags:?} left the directory {} behind",
-                fresh_parent.display()
+                self.fresh_parent.display()
             );
             assert!(stdout.is_empty(), "{flags:?} at {path}: {stdout}");
             assert_eq!(stderr, format!("{expected}\n"), "{flags:?} at {path}");
         }
-        unchanged(&format!("the refused {flags:?} changed no proposal"));
-    };
+        self.unchanged(&format!("the refused {flags:?} changed no proposal"));
+    }
+}
 
-    refused(
+/// O726: `--min-score` is judged with the checks made before the library opens.
+/// A value that will not parse or is not finite is refused, and so is the flag
+/// beside an action, where it would read as a condition the action never checks.
+/// Each refusal leaves no database at a fresh `--db` path, nor its directory,
+/// and changes no proposal: one accepted, one dismissed and one left open. Each
+/// page names its volume and no score the scan computes is asserted.
+#[test]
+fn library_proposals_judges_min_score_before_the_library_opens() {
+    let f = ProposalsLibrary::new("cli-proposals-min-score");
+
+    f.refused(
         &["--min-score", "abc"],
         "taiyaku: --min-score needs a number, and `abc` is not one",
     );
     for value in ["nan", "inf", "-inf"] {
-        refused(
+        f.refused(
             &["--min-score", value],
             &format!("taiyaku: --min-score needs a finite number, and `{value}` is not one"),
         );
     }
     for listing in ["--dismissed", "--accepted"] {
-        refused(
+        f.refused(
             &[listing, "--min-score", "nan"],
             "taiyaku: --min-score needs a finite number, and `nan` is not one",
         );
     }
-    assert_eq!(proposals(&["--min-score", "0"]), format!("{left_open}\n"));
+    assert_eq!(
+        f.proposals(&["--min-score", "0"]),
+        format!("{}\n", f.left_open)
+    );
     // No proposal the scan raises scores 1000, so the open one shows here
     // only if the open listing drops the score it was given.
     assert_eq!(
-        proposals(&["--min-score", "1000"]),
+        f.proposals(&["--min-score", "1000"]),
         "no open proposals at or above score 1000\n"
     );
     assert_eq!(
-        proposals(&["--min-score", "-1"]),
-        format!("{left_open}\n"),
+        f.proposals(&["--min-score", "-1"]),
+        format!("{}\n", f.left_open),
         "a negative score is a number like any other"
     );
 
@@ -2356,13 +2413,13 @@ fn library_proposals_judges_min_score_before_the_library_opens() {
     let beside_an_action = "taiyaku: library proposals --min-score only narrows a listing, so \
                             it cannot be given with --accept, --dismiss, --unaccept or --reopen";
     for (action, id) in [
-        ("--accept", &open_id),
-        ("--dismiss", &open_id),
-        ("--unaccept", &accepted_id),
-        ("--reopen", &dismissed_id),
+        ("--accept", &f.open_id),
+        ("--dismiss", &f.open_id),
+        ("--unaccept", &f.accepted_id),
+        ("--reopen", &f.dismissed_id),
     ] {
         for score in ["1", "abc"] {
-            refused(&[action, id, "--min-score", score], beside_an_action);
+            f.refused(&[action, id, "--min-score", score], beside_an_action);
         }
     }
     // The refusals made before it keep their own sentences, so the score is
@@ -2371,9 +2428,9 @@ fn library_proposals_judges_min_score_before_the_library_opens() {
         (
             &[
                 "--accept",
-                &open_id,
+                &f.open_id,
                 "--dismiss",
-                &dismissed_id,
+                &f.dismissed_id,
                 "--min-score",
                 "abc",
             ][..],
@@ -2385,21 +2442,112 @@ fn library_proposals_judges_min_score_before_the_library_opens() {
             "taiyaku: library proposals takes at most one of --dismissed or --accepted at a time",
         ),
         (
-            &["--accepted", "--accept", &open_id, "--min-score", "1"][..],
+            &["--accepted", "--accept", &f.open_id, "--min-score", "1"][..],
             "taiyaku: library proposals --accepted only lists, so it cannot be given with \
              --accept, --dismiss, --unaccept or --reopen",
         ),
     ] {
-        refused(flags, expected);
+        f.refused(flags, expected);
     }
 
     assert_eq!(
-        proposals(&["--dismissed", "--min-score", "0"]),
-        format!("{dismissed}\n")
+        f.proposals(&["--dismissed", "--min-score", "0"]),
+        format!("{}\n", f.dismissed)
     );
     assert_eq!(
-        proposals(&["--accepted", "--min-score", "0"]),
-        format!("{accepted}\n")
+        f.proposals(&["--accepted", "--min-score", "0"]),
+        format!("{}\n", f.accepted)
+    );
+}
+
+/// O784: a proposal id is parsed with the checks made before the library opens.
+/// An id that is not a whole number is refused for each of the four actions,
+/// leaving no database at a fresh `--db` path, nor its directory, and changing
+/// no proposal; the refusals made before it keep their own sentences beside a
+/// bad id; and an id that parses still reaches the library.
+#[test]
+fn library_proposals_judges_a_proposal_id_before_the_library_opens() {
+    let f = ProposalsLibrary::new("cli-proposals-bad-id");
+
+    for (action, value) in [
+        ("--accept", "abc"),
+        ("--dismiss", "abc"),
+        ("--unaccept", "abc"),
+        ("--reopen", "abc"),
+        ("--accept", "1.5"),
+    ] {
+        f.refused(
+            &[action, value],
+            &format!("taiyaku: `{value}` is not a proposal id (a whole number)"),
+        );
+    }
+
+    // With the id parsed before these, each would show only as the id's sentence.
+    for (flags, expected) in [
+        (
+            &["--accept", "abc", "--dismiss", &f.dismissed_id][..],
+            "taiyaku: library proposals takes at most one of --accept, --dismiss, --unaccept or \
+             --reopen at a time",
+        ),
+        (
+            &["--accepted", "--unaccept", "abc"][..],
+            "taiyaku: library proposals --accepted only lists, so it cannot be given with \
+             --accept, --dismiss, --unaccept or --reopen",
+        ),
+        (
+            &["--dismissed", "--reopen", "abc"][..],
+            "taiyaku: library proposals --dismissed only lists, so it cannot be given with \
+             --accept, --dismiss, --unaccept or --reopen",
+        ),
+        (
+            &["--accept", "abc", "--min-score", "1"][..],
+            "taiyaku: library proposals --min-score only narrows a listing, so it cannot be \
+             given with --accept, --dismiss, --unaccept or --reopen",
+        ),
+    ] {
+        f.refused(flags, expected);
+    }
+    // `refused` names a `--db` path, so a `--db` with none is run by hand.
+    let run = taiyaku()
+        .args(["library", "proposals", "--accept", "abc", "--db"])
+        .output()
+        .expect("the binary runs");
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "",
+        "a refusal prints nothing on stdout"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr),
+        "taiyaku: --db needs a path, and nothing followed it\n"
+    );
+
+    // The id parsed early is the one each branch acts on: the setup's
+    // `--accept` and `--dismiss` reach theirs, and these reach the other two.
+    assert_eq!(
+        f.proposals(&["--unaccept", &f.accepted_id]),
+        format!(
+            "un-accepted proposal {}, and removed the rule it had written\n",
+            f.accepted_id
+        )
+    );
+    assert_eq!(
+        f.proposals(&["--reopen", &f.dismissed_id]),
+        format!("reopened proposal {}\n", f.dismissed_id)
+    );
+    assert_eq!(
+        f.proposals(&["--accepted"]),
+        "no accepted proposals at or above score 0\n"
+    );
+    assert_eq!(
+        f.proposals(&["--dismissed"]),
+        "no dismissed proposals at or above score 0\n"
+    );
+    assert_eq!(
+        f.proposals(&[]),
+        f.open_listing,
+        "the un-accepted and the reopened proposal list as the scan first listed them"
     );
 }
 

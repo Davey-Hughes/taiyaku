@@ -3575,15 +3575,26 @@ fn proposals_refuses_more_than_one_action_at_once() {
 #[test]
 fn proposals_refuses_an_id_that_will_not_parse() {
     let dir = scratch("proposals-bad-id");
-    let db = dir.join("library.db");
-    let err = proposals(&[
-        "--accept".to_string(),
-        "not-a-number".to_string(),
-        "--db".to_string(),
-        db.to_str().unwrap().to_string(),
-    ])
-    .unwrap_err();
-    assert!(err.contains("not-a-number"), "{err}");
+    let db = dir.join("absent").join("library.db");
+    for action in ["--accept", "--dismiss", "--unaccept", "--reopen"] {
+        let err = proposals(&[
+            action.to_string(),
+            "not-a-number".to_string(),
+            "--db".to_string(),
+            db.to_str().unwrap().to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            err, "`not-a-number` is not a proposal id (a whole number)",
+            "{action}"
+        );
+        assert!(!db.exists(), "{action}: a database was made");
+        assert!(
+            !db.parent().unwrap().exists(),
+            "{action}: the refusal must come before a database is ever opened, or its \
+             directory made"
+        );
+    }
 }
 
 #[test]

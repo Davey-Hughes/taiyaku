@@ -271,6 +271,86 @@ async fn the_threshold_narrows_the_counts_and_the_list_together() {
     );
 }
 
+/// A `min_score` that is not finite is refused 400 in one sentence, and a
+/// finite one, negative included, lists the open proposal as `0` does (O786).
+///
+/// **Every refused value's answer is gathered and compared at once**, so a
+/// failure names each value's status and body rather than the first alone.
+/// `1e999` is here because serde reads it as infinity. `abc` is the control:
+/// axum refuses it before the handler runs, so it stays a 400 in axum's own
+/// words.
+#[tokio::test]
+async fn a_min_score_that_is_not_finite_is_refused_and_a_finite_one_lists() {
+    let (router, state, _fixture) = test_support::router_over_two_suffixed_series();
+    let id = the_one_open_proposal(&state);
+    let inbox =
+        |min_score: &str| format!("/api/library/proposals?state=open&min_score={min_score}");
+
+    let not_finite = ["nan", "NaN", "inf", "-inf", "1e999"];
+    let mut answers = Vec::new();
+    for value in not_finite {
+        let response = get(&router, &inbox(value)).await;
+        let status = response.status();
+        answers.push((value, status, test_support::body_string(response).await));
+    }
+    let refused: Vec<_> = not_finite
+        .iter()
+        .map(|&value| {
+            (
+                value,
+                StatusCode::BAD_REQUEST,
+                "min_score needs a finite number".to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(answers, refused);
+
+    for value in ["0", "-1"] {
+        let body = get_json(&router, &inbox(value)).await;
+        let listed = body["proposals"].as_array().expect("proposals");
+        assert_eq!(listed.len(), 1, "{value}: {body}");
+        assert_eq!(listed[0]["id"], id, "{value}: {body}");
+        assert_eq!(body["counts"]["edition-of"], 1, "{value}: {body}");
+    }
+
+    let response = get(&router, &inbox("abc")).await;
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.starts_with("Failed to deserialize query string"),
+        "text that is no number is axum's refusal: {body}"
+    );
+}
+
+/// A `min_score` that is not finite is judged before the store is read, which
+/// `Unusable`'s doc requires: over a store whose `proposal` table is gone, a
+/// finite one answers that store's 500 and `nan` still answers the 400 (O786).
+#[tokio::test]
+async fn a_min_score_that_is_not_finite_is_refused_before_the_store_is_read() {
+    let (router, state, _fixture) = test_support::router_over_two_suffixed_series();
+    {
+        let conn = state.library.conn();
+        conn.execute_batch("PRAGMA writable_schema = ON; DROP TABLE proposal;")
+            .expect("drops the table the inbox reads");
+    }
+
+    let response = get(&router, "/api/library/proposals?state=open&min_score=0").await;
+    assert_eq!(
+        response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the store the inbox reads is broken"
+    );
+
+    let response = get(&router, "/api/library/proposals?state=open&min_score=nan").await;
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::BAD_REQUEST, "min_score needs a finite number")
+    );
+}
+
 /// The inbox's **first** load names no state, and counts the open tabs.
 ///
 /// `proposals::list` reads an absent `state` as every state and
@@ -332,6 +412,21 @@ async fn a_reader_is_refused_the_inbox() {
     let response = get(&router, "/api/library/proposals").await;
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// The admin gate answers before `min_score` is judged, so a reader sending
+/// `nan` is refused for who they are, 403 in the gate's words, as `curation`'s
+/// doc comment has every route there refuse a non-admin (O786).
+#[tokio::test]
+async fn a_reader_is_refused_the_inbox_before_its_min_score_is_judged() {
+    let (router, _state, _fixture) = test_support::router_over_a_scanned_work_as_a_reader();
+
+    let response = get(&router, "/api/library/proposals?state=open&min_score=nan").await;
+    let status = response.status();
+    let body = test_support::body_string(response).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "this route is an administrator's");
 }
 
 /// The gate is on every route here, not only on the one the test above drives.
