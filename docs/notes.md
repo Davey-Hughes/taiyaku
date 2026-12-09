@@ -34039,6 +34039,10 @@ it.
   a rules save under a pause makes Foo's twin a chapter beside Foo's
   member, and Bar's member a chapter beside Bar's twin; Foo's chapter is
   counted, and Bar's twin holds its bytes.
+  *Since PR 5c-1 this fixture is
+  `a_rules_save_under_a_pause_reads_the_chapters_it_makes_as_any_member`:
+  Bar's held member goes to its chapter entry, Foo's held member stays, and
+  neither new twin passes until Scan (O320 and O336).*
 
 With the frozen read in, Raw2 paused and holding a byte copy at raw 5's path
 and a second file of its bytes, a member of its own, the second file became
@@ -36748,6 +36752,130 @@ does now, and found O778 and O779. The whole-branch review found the
 pass's derive waiting on the chapter phase and a chapter read the store
 refused stopping every volume's lookup, both fixed as described above, and
 opened O780.
+
+## Content matching PR 5c-1: the chapter entry (2026-12-09)
+
+A chapter for derive is an admitted entry the rules give a chapter, which
+no ancestor claims. An archive or a chapter directory of images is a
+member. A chapter-marked directory holding image directories can claim
+them as one member; a page-less directory of chapter archives leaves the
+archives to speak for themselves. A chapter in no series takes the
+standalone-book path. Books with no series PR 2 instead counted a
+chapter-only directory in no series as unattached. Following #386, an
+untitled standalone candidate is keyed by its root and relative path,
+even when the path is empty or a volume number was read. A rule-supplied
+title retains the existing scoped-title grouping, and ordinary byte-alias
+handling still applies.
+
+Each series has one chapter entry apart from its volumes and other books,
+with one reading sequence per edition key. Derive finds its work again by
+series and `work.chapter_entry`, even if every member changes. The slug is
+minted from the series and kept. The entry comes last on the series page
+and is the default cover only if no other work can be used; a hand-picked
+cover still wins. A hand-assigned volume number does not make the entry a
+volume for Continue's next-volume choice or furthest-read comparison. Its
+progress still contributes to when the series was last read.
+
+A hand chapter number wins over ComicInfo, and either wins over the
+filename reading. Members sort by number, with a plain chapter before an
+extra and then a range starting at that number; numberless chapters come
+last, and ties go by natural path order. A range sorts at its lower end
+without recording a single chapter number. Derive updates the title from
+the numbers the entry holds: **Chapters**, **Chapter N**, or **Chapters
+N–M**; a hand title is kept.
+
+If any library reaching the directory matches by content, `vN cM` goes to
+the entry and N is a hint. Otherwise a plain `vN cM` can join held volume N
+by name on the next derive, provided the group has a chapter-free volume
+file. Extras and ranges stay in the entry. The volume's own file always
+shows; under its key a joined chapter is a spare, and under a separate key
+it has its own edition. The panel offers no pick on a chapter copy and the
+pick route refuses it: a pick must not replace a volume with one chapter.
+Migration `040_chapter_entry.sql` adds the entry marker and nullable copy
+flags and removes the retired `attach-chapters` proposals. Derive records
+each copy's classification as it writes it; old rows fall back to available
+evidence (O823).
+
+The owner split 5c here: 5c-2 adds Tachidesk's layout as a rule kind of its
+own and checks it on the Tachidesk material (ruling 1). Chapter-copy matching
+waits for 5e (ruling 2). No stored chapter pair is applied in 5c-1 and every
+chapter copy shows in the entry, subject to ordinary identical-byte alias
+handling. Fixtures that needed a multi-file volume moved from `cN` to
+`partN`; the genuine chapter cases still exercise chapter names. The
+loose-chapter regression now checks placement and both new report fields
+in place of the old unattached-directory count.
+
+The owner saw the grouped entry on a scratch copy and kept it. On the
+title, “the dash wording is fine”; on the report, “demo wording is good”.
+The scan report says **Chapters in their series' chapter entry** and
+**Chapters joined to their volume by name**. For the job that counts volumes
+and chapters, “we can change it to just "matching editions"”; it now says
+**Matching editions**.
+
+**Real material, 2026-12-07, on the branch as stacked on `fb640a8e` (#373).**
+On a scratch Manga library made from the prototype's selected directories and
+its two-file Kokurasetai control, the CLI scans and HTTP reports agreed with
+the prediction sealed before the release build: matching on placed 469
+chapters in entries; matching off placed 468 in entries and joined just the
+control chapter by name. The control still showed its volume file, with the
+chapter as a spare. The series responses and ordered store snapshots agreed
+with the predicted titles, member order and Cover Stories ranges. Kataritai
+stayed in its entry in both runs: the copy held no volume for it to join. This
+was a selected material check, not the standing corpus or the Tachidesk test.
+
+**The deploy inventory.** The consistent NAS DB and WAL copy was at schema
+038. Manga and Light Novels both had matching on; the copy held no
+filename-chapter members, `attach-chapters` proposals, paused directories
+or `chapter_lookup` rows. A no-walk derive with the pre-feature build
+(`fb640a8e`), isolated from every recorded root, found no unattached chapter
+directories. That is the scope of the deploy evidence. 5c-1's derive was
+skipped on that copy because it can consult hand documents at stored root
+paths; its writes, rekeys and folds were not measured there. The first
+derive after migration 040 writes each work once, to fill the new, empty
+chapter-classification columns.
+
+The task reviews caught places a rule move could strand or overwrite,
+chapter copies that became pickable after cleanup or a rule deletion, and
+a chapter name seating a stored volume pair. The fixes translate a whole
+entry's places by member where safe, refuse to collapse competing progress
+into a true volume, keep held copy classifications, and keep chapter files
+out of stored volume joins. O801 records the reader rows still waiting for
+relocation.
+
+The whole-branch review and the re-review of its fixes found more. A volume
+arriving at a hand-numbered entry's number took the entry's row, with its
+readers' places; no group but the entry now takes an entry's row in any of
+the four address probes
+(`a_volume_arriving_at_a_hand_numbered_entrys_number_takes_a_row_of_its_own`
+and its neighbours in `derive/chapter_tests.rs`). Volume matching, the
+chapter match pass and a proposal's volume list read such an entry as a
+volume too; they now leave it out. With matching off, a chapter joined to
+its volume by name could become the volume's hub, title and cover; a new
+work's hub, a hub chosen again once its directory is removed, and the
+series cover now prefer an edition holding no chapter
+(`with_matching_off_it_joins_its_held_volume_by_name`,
+`with_matching_off_a_hub_chosen_again_is_the_volumes_own_file`,
+`with_matching_off_the_cover_is_the_volumes_own_file`), though a reader
+whose grant hides a work's hub still opens its first visible edition by
+key. Switching matching back on leaves the chapters' edition on the volume
+beside the entry, as
+`switching_matching_back_on_leaves_the_chapters_edition_on_its_volume_o243`
+pins; O243 records it. A declared chapter number does not decide whether a
+`vN cM` file joins its volume by name; O799 records that limit.
+
+The archived branch-diff mutation sweep, on the branch as stacked on
+`4adaddff` (#380), completed 403 candidates: 332 caught, 70 rejected by the
+compiler because of their edits, and one equivalent fold comparison left in
+the baseline. Restacked on `0b873488` (#386), the targeted rerun covered 16
+derive candidates: tests caught 14 and the compiler rejected two. A separate
+bounded copy-selection test passed unchanged and failed its assertion under
+each of the two exact edits whose archived runs aborted on allocation. The
+other outcomes were compared with and carried from the earlier pin. Restacked
+on `2a8b23f9` (#390), the branch-diff inventory was identical to #386's.
+Review of the changed code and the failing assertions found that every
+historical catch still had a valid witness, so no mutant needed rerunning
+there. The strict full gate passed on the branch as stacked on `4adaddff`,
+with the standing corpus unmeasured.
 
 ## The reader hot path: O42, O122, O298 and O332 (2026-12-05)
 

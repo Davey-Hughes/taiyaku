@@ -695,6 +695,53 @@ fn participants_are_sole_members_of_volumed_works_with_whole_prints_a_matching_l
     assert_eq!(order, ["d-alone", "d-copy", "d-range"], "by digest");
 }
 
+/// A hand volume number on a chapter entry only places it in its series: its
+/// one chapter takes no part in volume matching, while the volume beside it
+/// does.
+#[test]
+fn a_hand_numbered_chapter_entrys_chapter_takes_no_part() {
+    let dir = crate::tests::tempdir("participants-hand-numbered-entry");
+    let s = dir.path().join("S");
+    crate::scan::tests::write_archive(&s.join("S - v01.cbz"), 3);
+    crate::scan::tests::write_archive(&s.join("S - c010.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, dir.path()).expect("adds the directory");
+    crate::scan::scan_root(&conn, &root).expect("walks it");
+    crate::derive::derive(&conn).expect("derives");
+    let entry: i64 = conn
+        .query_row("SELECT id FROM work WHERE chapter_entry = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("the fixture: one entry");
+    let mut doc = crate::librarydoc::of(&conn, entry).expect("projects");
+    doc.volume = Some(2.0);
+    crate::librarydoc::apply(&conn, entry, &doc).expect("applies the hand number");
+    crate::derive::derive(&conn).expect("derives again");
+    let digest_of = |volume: f64, entry: bool| -> String {
+        conn.query_row(
+            "SELECT m.sha256 FROM member m
+               JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
+              WHERE w.volume = ?1 AND w.chapter_entry = ?2",
+            rusqlite::params![volume, entry],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|e| panic!("the fixture: volume {volume}'s one file: {e}"))
+    };
+    let (volume, chapter) = (digest_of(1.0, false), digest_of(2.0, true));
+    for digest in [&volume, &chapter] {
+        plant_prints(&conn, digest, VERSION, "whole");
+    }
+
+    let taking_part: Vec<String> = participants(&conn, VERSION)
+        .expect("lists the participants")
+        .into_iter()
+        .map(|p| p.sha256)
+        .collect();
+
+    assert_eq!(taking_part, [volume], "volume 1 alone, not the entry");
+}
+
 /// The lookup and the pair store know a file by its digest, so bytes two
 /// members hold take part once, as the first member's.
 #[test]

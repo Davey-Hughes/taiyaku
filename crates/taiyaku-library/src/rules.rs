@@ -486,7 +486,8 @@ impl Engine {
     pub fn resolve(&self, root: &Root, shape: &Shape, rel_path: &str) -> Resolved {
         let mut skipped = Vec::new();
         loop {
-            let resolved = self.resolve_without(root, shape, rel_path, &skipped);
+            let mut resolved = self.resolve_without(Some(root.id), shape, rel_path, &skipped);
+            apply_root_fallback(root, &mut resolved);
             // Against the final volume, so a volume any rule read keeps the
             // series rule 4 gave: `Alone - v01.cbz` is a one-volume series.
             let lone_and_unnumbered =
@@ -506,11 +507,20 @@ impl Engine {
         }
     }
 
+    /// The chapter reading needs only the path and the rule's directory scope.
+    /// Shape and the lone-book exception affect series, and neither gives a
+    /// chapter.
+    pub(crate) fn reads_chapter(&self, root_id: Option<i64>, rel_path: &str) -> bool {
+        self.resolve_without(root_id, &Shape::default(), rel_path, &[])
+            .chapter
+            .is_some()
+    }
+
     /// [`Engine::resolve`]'s one pass, every rule whose id `skipped` holds
     /// left out.
     fn resolve_without(
         &self,
-        root: &Root,
+        root_id: Option<i64>,
         shape: &Shape,
         rel_path: &str,
         skipped: &[i64],
@@ -528,7 +538,7 @@ impl Engine {
             if !rule.enabled || skipped.contains(&rule.id) {
                 continue;
             }
-            if rule.root_id.is_some_and(|scoped_to| scoped_to != root.id) {
+            if rule.root_id.is_some() && rule.root_id != root_id {
                 continue;
             }
             let target = match_target(rule.match_on, rel_path);
@@ -626,7 +636,6 @@ impl Engine {
             resolved.set(Field::Series, directory_rule, directory);
         }
         resolved.series_was_captured = series_was_captured;
-        apply_root_fallback(root, &mut resolved);
         resolved
     }
 }

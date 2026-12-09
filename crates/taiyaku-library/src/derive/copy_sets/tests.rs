@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 
@@ -26,15 +26,11 @@ fn scanned_in(conn: &Connection, dir: &std::path::Path, name: &str) -> scan::Roo
 /// The groups a derive would write, with its report so far: every directory
 /// grouped as `derive_watched` groups it, then the pick.
 fn picked(conn: &Connection) -> (BTreeMap<GroupKey, Group>, DeriveReport) {
-    let (engine, _) = crate::rules::Engine::load(conn).expect("the rules");
-    let roots = scan::roots(conn).expect("the directories");
-    let frozen: HashSet<i64> = scan::paused(conn).expect("the paused directories");
+    let setup = super::super::setup(conn, &[]).expect("reads the setup");
     let mut report = DeriveReport::default();
     let Outcome::Done(grouped) = super::super::grouped(
         conn,
-        &engine,
-        &roots,
-        &frozen,
+        &setup,
         &Unwatched,
         super::super::Mode::Full,
         &mut report,
@@ -45,7 +41,7 @@ fn picked(conn: &Connection) -> (BTreeMap<GroupKey, Group>, DeriveReport) {
     let groups = super::pick(
         conn,
         grouped.groups,
-        &frozen,
+        &setup.frozen,
         &Unwatched,
         super::super::Mode::Full,
         &mut report,
@@ -286,11 +282,10 @@ fn equal_copies_go_by_natural_name_order() {
     assert_eq!(bar.shown_by.get("raw"), Some(&ShownBy::Name));
 }
 
-/// The volume file and its chapters, one volume and key, are two copies: the
-/// chapters together hold six pages to the file's five, so they show as one
-/// page sequence and the file is their spare. Stitched, all three would show;
-/// read by its first chapter alone, the chapter copy would lose. The file's
-/// name sorts first, so the name step alone would show it.
+/// With matching off, the volume file and the chapters joined to it by their
+/// names, one volume and key, are two copies, and the volume file shows: the
+/// chapters together hold six pages to the file's five, yet are its spares.
+/// Stitched, all three would show.
 #[test]
 fn a_volume_file_and_its_chapters_are_two_copies() {
     let dir = crate::tests::tempdir("copies-volume-and-chapters");
@@ -299,24 +294,136 @@ fn a_volume_file_and_its_chapters_are_two_copies() {
     write_archive(&dir.path().join("Foo").join("Foo v03 c10.cbz"), 3);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    scanned(&conn, dir.path());
+    let root = scanned(&conn, dir.path());
+    crate::libraries::set_match_by_content(&conn, library_of(&root), false)
+        .expect("switches Manga off");
 
     let (groups, report) = picked(&conn);
 
     let group = only(&groups);
     let raw = &group.editions["raw"];
-    assert_eq!(names(raw), ["Foo/Foo v03 c09.cbz", "Foo/Foo v03 c10.cbz"]);
-    assert_eq!(spares(&raw[0]), [("Foo/Foo v03 (Digital).cbz", How::Name)]);
-    assert!(
-        raw[1].spares.is_empty(),
-        "the spares ride on the first file"
+    assert_eq!(names(raw), ["Foo/Foo v03 (Digital).cbz"]);
+    assert_eq!(
+        spares(&raw[0]),
+        [
+            ("Foo/Foo v03 c09.cbz", How::Name),
+            ("Foo/Foo v03 c10.cbz", How::Name)
+        ]
     );
-    assert_eq!(group.shown_by.get("raw"), Some(&ShownBy::Pages));
-    assert_eq!((report.spares, report.merged), (1, 1), "spares, merged");
+    assert_eq!(group.shown_by.get("raw"), None, "no step names why");
+    assert_eq!((report.spares, report.merged), (2, 0), "spares, merged");
 }
 
-/// A chapter's bytes twice in one directory are one member and a spare, so
-/// no page shows twice; the copy first in walk order is the member.
+#[test]
+fn an_early_derive_records_chapter_copies_and_a_paused_repeat_writes_nothing() {
+    let dir = crate::tests::tempdir("copies-chapter-early");
+    for name in ["Foo v03.cbz", "Foo v03 c09.cbz", "Foo v03 c10.cbz"] {
+        write_archive(&dir.path().join("Foo").join(name), 3);
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned(&conn, dir.path());
+    crate::libraries::set_match_by_content(&conn, library_of(&root), false)
+        .expect("turns matching off");
+    let _ = picked(&conn); // Hashes and measures the files without writing a work.
+    let setup = super::super::setup(&conn, &[]).expect("the setup");
+
+    let early = super::super::fill::early_pass(&conn, derive::Documents::Skip, &setup, &Unwatched)
+        .expect("the early derive");
+
+    assert!(matches!(early, Outcome::Done(1)));
+    let flags: Vec<(String, String, Option<bool>)> = conn
+        .prepare(
+            "SELECT 'member', path, copy_chapter FROM member
+             UNION ALL
+             SELECT 'spare', path, copy_chapter FROM spare
+             ORDER BY 1, 2",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .expect("reads the early member and spare flags");
+    assert_eq!(
+        flags,
+        [
+            (
+                "member".to_owned(),
+                under(dir.path(), "Foo v03.cbz"),
+                Some(false)
+            ),
+            (
+                "spare".to_owned(),
+                under(dir.path(), "Foo v03 c09.cbz"),
+                Some(true)
+            ),
+            (
+                "spare".to_owned(),
+                under(dir.path(), "Foo v03 c10.cbz"),
+                Some(true)
+            ),
+        ],
+        "the early derive records the volume member and both chapter spares"
+    );
+
+    scan::pause(&conn, &[root]).expect("pauses the directory");
+    a_second_derive_writes_nothing(&conn);
+}
+
+#[test]
+fn chapters_do_not_become_original_pages_of_a_multipart_volume() {
+    let (part1, part2, chapter, whole) = (
+        "Foo/Foo v03 part1.cbz",
+        "Foo/Foo v03 part2.cbz",
+        "Foo/Foo v03 c09.cbz",
+        "Foo/Foo v03.cbz",
+    );
+    for (with_whole, separate_key) in [(false, false), (true, false), (true, true)] {
+        let tree = crate::tests::tempdir("copies-parts-and-chapter");
+        for path in [part1, part2] {
+            write_archive(&tree.path().join("raw").join(path), 3);
+        }
+        if with_whole {
+            write_archive(&tree.path().join("raw").join(whole), 4);
+        }
+        let directory = if separate_key { "en" } else { "raw" };
+        write_archive(&tree.path().join(directory).join(chapter), 9);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let raw = shelved(&conn, tree.path(), "raw", &["Manga"], None);
+        if separate_key {
+            shelved(&conn, tree.path(), "en", &["Manga"], Some(("en", "fan")));
+        }
+        crate::libraries::set_match_by_content(&conn, library_of(&raw), false)
+            .expect("switches matching off");
+
+        let (groups, _) = picked(&conn);
+
+        let group = only(&groups);
+        assert_eq!(group.volume, Some(3.0));
+        let raw = &group.editions["raw"];
+        assert_eq!(
+            names(raw),
+            [part1, part2],
+            "whole: {with_whole}, distinct key: {separate_key}"
+        );
+        let mut expected = Vec::new();
+        if with_whole {
+            expected.push((whole, How::Name));
+        }
+        if separate_key {
+            assert_eq!(names(&group.editions["en"]), [chapter]);
+        } else {
+            expected.push((chapter, How::Name));
+        }
+        assert_eq!(spares(&raw[0]), expected);
+        assert!(spares(&raw[1]).is_empty());
+    }
+}
+
+/// A chapter's bytes twice in one directory are one member of its series'
+/// entry and a spare, so no page shows twice: every copy of a chapter shows,
+/// and bytes twice are one copy. The file first in walk order is the member.
 #[test]
 fn byte_identical_chapters_are_a_member_and_a_spare() {
     let dir = crate::tests::tempdir("copies-identical-chapters");
@@ -332,6 +439,7 @@ fn byte_identical_chapters_are_a_member_and_a_spare() {
     let (groups, report) = picked(&conn);
 
     let group = only(&groups);
+    assert_eq!(group.volume, None, "the chapter entry, not volume 3");
     let raw = &group.editions["raw"];
     let mut shown = names(raw);
     shown.sort_unstable();
@@ -341,6 +449,87 @@ fn byte_identical_chapters_are_a_member_and_a_spare() {
         .find(|c| c.rel_path == "Foo/Foo v03 c09 (1).cbz")
         .expect("the chapter's member");
     assert_eq!(spares(first), [("Foo/Foo v03 c09.cbz", How::Bytes)]);
+    assert_eq!(group.shown_by.get("raw"), None, "one copy, nothing picked");
+    assert_eq!((report.spares, report.merged), (1, 1), "spares, merged");
+}
+
+/// With matching off a chapter joined to its volume by its name is a piece of
+/// a copy that never shows in place of the volume's own file, though every
+/// step of the order would show it: its pages are taller and more of them, its
+/// name sorts first, and a pick names it, as a store from before a chapter's
+/// copy was refused a pick can hold.
+#[test]
+fn a_chapter_is_never_shown_in_place_of_its_volumes_file() {
+    let dir = crate::tests::tempdir("copies-chapter-never-shown");
+    write_archive(&dir.path().join("Foo").join("Foo v03.cbz"), 4);
+    write_archive(&dir.path().join("Foo").join("Foo v03 c09.cbz"), 3);
+    write_archive(&dir.path().join("Foo").join("Foo v03 c10.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned(&conn, dir.path());
+    crate::libraries::set_match_by_content(&conn, library_of(&root), false)
+        .expect("switches Manga off");
+    derive::derive(&conn).expect("hashes the files");
+    measure(&conn, root.id, "Foo/Foo v03.cbz", Some(1000));
+    measure(&conn, root.id, "Foo/Foo v03 c09.cbz", Some(1600));
+    measure(&conn, root.id, "Foo/Foo v03 c10.cbz", Some(1600));
+    crate::copies::put_pick(
+        &conn,
+        &digest_at(&conn, root.id, "Foo/Foo v03 c09.cbz"),
+        None,
+        &[],
+    )
+    .expect("picks the chapter's copy");
+
+    let (groups, _report) = picked(&conn);
+
+    let group = only(&groups);
+    let raw = &group.editions["raw"];
+    assert_eq!(names(raw), ["Foo/Foo v03.cbz"]);
+    assert_eq!(
+        spares(&raw[0]),
+        [
+            ("Foo/Foo v03 c09.cbz", How::Name),
+            ("Foo/Foo v03 c10.cbz", How::Name)
+        ]
+    );
+    assert_eq!(
+        group.shown_by.get("raw"),
+        None,
+        "no step of the order shows the volume's file"
+    );
+}
+
+/// A volume's two parts twice in one directory, byte for byte: each copy is a
+/// spare of the member of its bytes, so no page shows twice; the copy first in
+/// walk order is the member.
+#[test]
+fn byte_identical_parts_are_a_member_and_a_spare() {
+    let dir = crate::tests::tempdir("copies-identical-parts");
+    let part = dir.path().join("Foo").join("Foo v03 part1.cbz");
+    write_archive(&part, 3);
+    std::fs::copy(&part, dir.path().join("Foo").join("Foo v03 part1 (1).cbz"))
+        .expect("copies the part");
+    write_archive(&dir.path().join("Foo").join("Foo v03 part2.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+
+    let (groups, report) = picked(&conn);
+
+    let group = only(&groups);
+    let raw = &group.editions["raw"];
+    let mut shown = names(raw);
+    shown.sort_unstable();
+    assert_eq!(
+        shown,
+        ["Foo/Foo v03 part1 (1).cbz", "Foo/Foo v03 part2.cbz"]
+    );
+    let first = raw
+        .iter()
+        .find(|c| c.rel_path == "Foo/Foo v03 part1 (1).cbz")
+        .expect("the part's member");
+    assert_eq!(spares(first), [("Foo/Foo v03 part1.cbz", How::Bytes)]);
     assert_eq!(group.shown_by.get("raw"), None, "one copy, nothing picked");
     assert_eq!((report.spares, report.merged), (1, 1), "spares, merged");
 }
@@ -609,10 +798,10 @@ fn of_two_editions_holding_as_much_the_older_keeps_its_copy() {
     assert_eq!(group.shown_by.get("raw"), None, "for the reason it stores");
 }
 
-/// Foo's v01 under A, then Bar's v01 as two chapters under B, each its
+/// Foo's v01 under A, then Bar's v01 as two parts under B, each its
 /// work's one copy. A rule files Bar's under Foo while A is paused and its
 /// copy unmeasured: Bar's edition holds two of the set's files and Foo's one,
-/// so Bar's chapters keep showing, though Foo's edition is the older and its
+/// so Bar's parts keep showing, though Foo's edition is the older and its
 /// v01 holds more pages.
 #[test]
 fn of_two_editions_the_one_holding_more_of_the_set_keeps_its_copy() {
@@ -623,8 +812,8 @@ fn of_two_editions_the_one_holding_more_of_the_set_keeps_its_copy() {
     let conn = library.conn();
     let root_a = scanned(&conn, a.path());
     derive::derive(&conn).expect("derives Foo's v01");
-    write_archive(&b.path().join("Bar").join("Bar v01 c01.cbz"), 2);
-    write_archive(&b.path().join("Bar").join("Bar v01 c02.cbz"), 2);
+    write_archive(&b.path().join("Bar").join("Bar v01 part1.cbz"), 2);
+    write_archive(&b.path().join("Bar").join("Bar v01 part2.cbz"), 2);
     scanned(&conn, b.path());
     derive::derive(&conn).expect("derives Bar's v01");
     let bar = |name: &str| {
@@ -642,10 +831,10 @@ fn of_two_editions_the_one_holding_more_of_the_set_keeps_its_copy() {
         by_age,
         [
             under(a.path(), "Foo v01.cbz"),
-            bar("Bar v01 c01.cbz"),
-            bar("Bar v01 c02.cbz")
+            bar("Bar v01 part1.cbz"),
+            bar("Bar v01 part2.cbz")
         ],
-        "the fixture: Foo's edition is the older, Bar's holds both chapters"
+        "the fixture: Foo's edition is the older, Bar's holds both parts"
     );
     conn.execute(
         "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
@@ -661,7 +850,7 @@ fn of_two_editions_the_one_holding_more_of_the_set_keeps_its_copy() {
     let raw = &group.editions["raw"];
     assert_eq!(
         names(raw),
-        ["Bar/Bar v01 c01.cbz", "Bar/Bar v01 c02.cbz"],
+        ["Bar/Bar v01 part1.cbz", "Bar/Bar v01 part2.cbz"],
         "the copy of the edition holding more of the set still shows"
     );
     assert_eq!(
@@ -1895,6 +2084,7 @@ fn a_file(digest: &str, path: &str) -> Candidate {
         pages: 3,
         format: taiyaku_read::Format::Zip,
         chapter: None,
+        place: None,
         part: None,
         title: None,
         kind: None,
@@ -1918,6 +2108,7 @@ fn a_shown_copy_changes_when_a_member_shows_elsewhere_or_a_spare_shows() {
         series: Some("Foo".to_owned()),
         volume: Some(1.0),
         through: None,
+        entry: false,
         editions: editions
             .into_iter()
             .map(|(key, files)| (key.to_owned(), files))
@@ -1934,6 +2125,7 @@ fn a_shown_copy_changes_when_a_member_shows_elsewhere_or_a_spare_shows() {
             pair: None,
             unless_home: None,
             pages_before: 0,
+            copy_chapter: None,
         });
         file
     };
@@ -1997,7 +2189,7 @@ fn a_shown_copy_changes_when_a_member_shows_elsewhere_or_a_spare_shows() {
     assert_eq!(answers, expected);
 }
 
-/// The shown copy is v01's chapters, c001 under Manga and c002 under Kids,
+/// The shown copy is v01's parts, part1 under Manga and part2 under Kids,
 /// of more pages than Kids' whole v01: Kids reaches only part of the shown
 /// copy, so its account would lose pages its library holds were v01 a spare.
 /// It is `raw-2`.
@@ -2005,8 +2197,8 @@ fn a_shown_copy_changes_when_a_member_shows_elsewhere_or_a_spare_shows() {
 fn a_copy_beside_part_of_the_shown_copy_is_its_own_edition() {
     let a = crate::tests::tempdir("copies-part-reached-a");
     let b = crate::tests::tempdir("copies-part-reached-b");
-    foo(a.path(), &[("Foo v01 c001.cbz", 3)]);
-    foo(b.path(), &[("Foo v01 c002.cbz", 3), ("Foo v01.cbz", 4)]);
+    foo(a.path(), &[("Foo v01 part1.cbz", 3)]);
+    foo(b.path(), &[("Foo v01 part2.cbz", 3), ("Foo v01.cbz", 4)]);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     scanned_in(&conn, a.path(), "Manga");
@@ -2020,8 +2212,8 @@ fn a_copy_beside_part_of_the_shown_copy_is_its_own_edition() {
             (
                 "raw".to_owned(),
                 vec![
-                    under(a.path(), "Foo v01 c001.cbz"),
-                    under(b.path(), "Foo v01 c002.cbz"),
+                    under(a.path(), "Foo v01 part1.cbz"),
+                    under(b.path(), "Foo v01 part2.cbz"),
                 ]
             ),
             holding("raw-2", &under(b.path(), "Foo v01.cbz")),
@@ -2321,6 +2513,103 @@ fn a_copy_in_another_spelling_joins_its_copy() {
     again.expect("derives again");
     assert_eq!(commits, 0, "a second derive commits nothing");
     assert_eq!(laid(&conn, two.tree.path()), two.together());
+}
+
+#[test]
+fn a_stored_volume_pair_can_use_a_matching_alias_of_a_whole_copy_but_not_a_chapter() {
+    for (chapter, matching_alias) in [(true, false), (true, true), (false, false), (false, true)] {
+        let tree = crate::tests::tempdir("content-aliased-pair-endpoint");
+        let name = if chapter { "v05 c09" } else { "v05" };
+        let file = format!("{SPACED}/{SPACED} {name}.cbz");
+        let source = format!("a/{file}");
+        let alias = format!("copy/{file}");
+        write_archive(&tree.path().join(&source), 3);
+        std::fs::create_dir_all(tree.path().join("copy").join(SPACED))
+            .expect("the alias's directory");
+        std::fs::copy(tree.path().join(&source), tree.path().join(&alias)).expect("a byte alias");
+        let parts = [1, 2].map(|part| format!("a/{SPACED}/{SPACED} v05 part{part}.cbz"));
+        if chapter {
+            for part in &parts {
+                write_archive(&tree.path().join(part), 2);
+            }
+        }
+        let other = spelled(tree.path(), "b", UNDERSCORED, 5, 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let a = shelved(&conn, tree.path(), "a", &["Off"], None);
+        let b = shelved(
+            &conn,
+            tree.path(),
+            "b",
+            &["Manga"],
+            Some(("raw", "official")),
+        );
+        let other_library = if matching_alias { "Manga" } else { "Off" };
+        let copied = shelved(&conn, tree.path(), "copy", &[other_library], None);
+        crate::libraries::set_match_by_content(&conn, library_of(&a), false)
+            .expect("switches matching off at the primary");
+        derive::derive(&conn).expect("hashes the files before the legacy pair");
+
+        let before = laid(&conn, tree.path());
+        let original = before
+            .iter()
+            .find(|edition| edition.0 == SPACED && edition.2 == "raw")
+            .expect("the source volume");
+        if chapter {
+            assert_eq!(original.3, parts, "the original parts show");
+            assert!(
+                before.iter().any(|edition| edition.0 == SPACED
+                    && edition.1 == Some(5.0)
+                    && (edition.3.contains(&source)
+                        || edition.5.iter().any(|spare| spare.0 == source))),
+                "the named chapter is held under its primary path on volume 5"
+            );
+        } else {
+            assert_eq!(
+                original.3.as_slice(),
+                std::slice::from_ref(&source),
+                "the primary whole copy shows"
+            );
+        }
+        let digest = whole(&conn, &a, &source);
+        assert_eq!(digest_at(&conn, copied.id, &file), digest);
+        let reach = crate::matches::reach(&conn).expect("reads matching reach");
+        assert!(!reach.contains_key(&a.id) && reach.contains_key(&b.id));
+        assert_eq!(reach.contains_key(&copied.id), matching_alias);
+        let pair = paired(&conn, &digest, &whole(&conn, &b, &other), 0.97);
+
+        derive::derive(&conn).expect("derives with the stored volume pair");
+
+        let after = laid(&conn, tree.path());
+        if !chapter && matching_alias {
+            assert_eq!(
+                after
+                    .iter()
+                    .map(|edition| edition.0.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                1,
+                "the matching alias lets the whole copy join through its pair"
+            );
+            assert!(
+                after.iter().any(|edition| edition.4 == Some(pair)
+                    || edition.5.iter().any(|spare| spare.2 == Some(pair))),
+                "the derived copy names the pair: {after:?}"
+            );
+        } else {
+            assert_eq!(
+                after, before,
+                "chapter: {chapter}, matching alias: {matching_alias}"
+            );
+        }
+        assert!(
+            crate::matches::pairs(&conn)
+                .expect("reads stored pairs")
+                .iter()
+                .any(|stored| stored.id == pair),
+            "derive keeps the original pair"
+        );
+    }
 }
 
 /// Colour against black-and-white: `Oshi no Ko` and `Oshi no Ko Colour` v01,

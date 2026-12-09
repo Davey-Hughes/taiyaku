@@ -738,7 +738,7 @@ describe('Libraries, the table', () => {
           ]
     }
     expect(line('.library-table')).toEqual([
-      'Matching volumes · 3 of 12',
+      'Matching editions · 3 of 12',
       'Cancel',
     ])
 
@@ -746,7 +746,7 @@ describe('Libraries, the table', () => {
     await feedLanded()
     expect(here()).toBe('/config/libraries/Manga')
     expect(line('.library-page')).toEqual([
-      'Matching volumes · 3 of 12',
+      'Matching editions · 3 of 12',
       'Cancel',
     ])
 

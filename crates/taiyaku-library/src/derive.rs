@@ -66,6 +66,7 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension};
 use taiyaku_core::{Direction, Edition, Member, Sidecar, Work};
 
+use crate::chapter_entry::{self, Place};
 use crate::progress::{Outcome, Step, Unwatched, Watch};
 use crate::proposals;
 use crate::rules::Engine;
@@ -187,7 +188,11 @@ pub struct DeriveReport {
     pub works: usize,
     pub editions: usize,
     pub members: usize,
-    pub unattached_chapter_dirs: usize,
+    /// Chapters placed in their series' chapter entry, once per primary.
+    pub chapters_in_entries: usize,
+    /// Chapters placed with their named volume, once per primary, even
+    /// when kept as a spare of the whole volume.
+    pub chapters_by_name: usize,
     pub unreadable: Unreadable,
     /// Entries an ancestor spoke for — a volume split into chapter
     /// subdirectories contributes one member and three of these. See
@@ -482,10 +487,8 @@ pub struct DeriveReport {
     /// standing fact, for [`Self::kept_editions`]' reason.
     ///
     /// **So a fold is not the only way in, and the name says so.**
-    /// [`fn@derive`] mints a series row for every series a rule or a
-    /// directory names, including one holding nothing but unattached chapter
-    /// directories — an ordinary shape in this project's corpus — so a first
-    /// scan of a library that has never folded anything reports one of these.
+    /// It includes rows with no work regardless of when or how they became
+    /// empty.
     pub series_holding_no_work: usize,
     /// Files joining a page sequence another file of their edition opened, as
     /// the second of a volume's two chapter directories does; a copy of a
@@ -802,12 +805,16 @@ enum Mode {
     Early,
 }
 
-/// What a derive reads before its first entry: the rules, the roots, and
-/// the roots it reads frozen.
+/// What a derive reads before its first entry: the rules, the roots, the
+/// roots it reads frozen, and the roots a library matching by content reaches.
 struct Setup {
     engine: Engine,
     roots: Vec<Root>,
     frozen: HashSet<i64>,
+    /// Each root any library with matching on reaches
+    /// ([`crate::matches::reach`]), where a file naming a volume and a chapter
+    /// is a chapter ([`is_loose`]).
+    matched: HashSet<i64>,
 }
 
 /// The [`Setup`] of a derive given `fresh`. A filling derive reads it once
@@ -837,10 +844,12 @@ fn setup(conn: &Connection, fresh: &[i64]) -> Result<Setup, String> {
         .into_iter()
         .filter(|id| !fresh.contains(id))
         .collect();
+    let matched = crate::matches::reach(conn)?.into_keys().collect();
     Ok(Setup {
         engine,
         roots,
         frozen,
+        matched,
     })
 }
 
@@ -859,11 +868,7 @@ fn derive_in(
     mode: Mode,
     vanished: Vec<String>,
 ) -> Result<Outcome<DeriveReport>, String> {
-    let Setup {
-        engine,
-        roots,
-        frozen,
-    } = setup;
+    let Setup { roots, frozen, .. } = setup;
 
     let mut report = DeriveReport {
         kept_seed_rule: crate::rules::kept_seed_rule(conn)?,
@@ -874,7 +879,7 @@ fn derive_in(
         groups,
         mut named_series,
         waiting,
-    } = match grouped(conn, engine, roots, frozen, watch, mode, &mut report)? {
+    } = match grouped(conn, setup, watch, mode, &mut report)? {
         Outcome::Done(grouped) => grouped,
         Outcome::Cancelled(step) => return Ok(Outcome::Cancelled(step)),
     };
@@ -910,9 +915,7 @@ fn derive_in(
             .collect();
     }
 
-    // Every series that produced *anything* gets a row, including one holding
-    // only unattached chapters: `proposal.subject_id` references `series(id)`,
-    // so the `attach-chapters` proposal has nothing to point at otherwise.
+    // A series with only loose chapters still needs a row to hold its entry.
     let mut series_ids: BTreeMap<String, i64> = BTreeMap::new();
     for title in named_series {
         let id = reconcile_series(conn, &title)?;
@@ -1051,6 +1054,7 @@ fn derive_in(
     // `unfoldable`, which [`retired_after`] corrects where [`retire`] then
     // deletes one of its editions.
     let mut refused_folds: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut entries_with_competing_progress = BTreeSet::new();
     for (from_work, into_work) in superseded(conn, &written, &written_editions, &wrote.copies)? {
         // **Refused while the target's document did not read this pass.** The
         // hand-value clash check reads rows and cannot see what that document
@@ -1068,7 +1072,11 @@ fn derive_in(
             continue;
         }
         let document_path = crate::hand::path_for(conn, from_work)?;
-        match crate::fold::absorb(conn, from_work, into_work)? {
+        let outcome = crate::fold::absorb(conn, from_work, into_work)?;
+        if matches!(outcome, crate::fold::Outcome::EntryProgressConflict(_)) {
+            entries_with_competing_progress.insert(from_work);
+        }
+        match outcome {
             crate::fold::Outcome::Folded(moved) => {
                 // **The target is read after the fold, unlike the path.** The
                 // fold can carry the folded work's hand title onto it
@@ -1105,7 +1113,8 @@ fn derive_in(
                     absorbed_into.insert(path, crate::hand::Absorbed { slug, title });
                 }
             }
-            crate::fold::Outcome::Refused(why) => {
+            crate::fold::Outcome::Refused(why)
+            | crate::fold::Outcome::EntryProgressConflict(why) => {
                 report.unfolded_works += 1;
                 refused_folds.insert(from_work, report.unfoldable.len());
                 report.unfoldable.push(why);
@@ -1123,6 +1132,7 @@ fn derive_in(
         &written_editions,
         &wrote,
         &hubs,
+        &entries_with_competing_progress,
         documents,
         &mut report,
     )?;
@@ -1164,8 +1174,7 @@ fn derive_in(
         .map_err(|e| format!("counting series left with no works: {e}"))?;
 
     // Raised last, because every kind of proposal points at a series row and
-    // this is the point at which every series this derive touched — including
-    // one holding only unattached chapters — is guaranteed to have one.
+    // this is the point at which every series this derive touched has one.
     // `proposals::raise` is idempotent, so a rescan over unchanged facts opens
     // nothing a person has already dismissed or accepted.
     //
@@ -1257,17 +1266,22 @@ fn pay_derive_owed(conn: &Connection) -> Result<(), String> {
 /// and goes no further, so it is neither placed nor counted.
 fn grouped(
     conn: &Connection,
-    engine: &Engine,
-    roots: &[Root],
-    frozen: &HashSet<i64>,
+    setup: &Setup,
     watch: &dyn Watch,
     mode: Mode,
     report: &mut DeriveReport,
 ) -> Result<Outcome<Grouped>, String> {
+    let Setup {
+        engine,
+        roots,
+        frozen,
+        matched,
+    } = setup;
     let mut staged: Vec<Staged> = Vec::new();
-    let mut chapter_dirs: BTreeSet<(i64, String)> = BTreeSet::new();
     let mut named_series: BTreeSet<String> = BTreeSet::new();
     let mut waiting = Waiting::default();
+    let mut waiting_chapters = BTreeSet::new();
+    let declared = chapter_entry::declared_chapters(conn)?;
 
     // Hashing is shown from here, with no total yet: sizing the folders below
     // can take a while on a share, and the screen must not stay on the walk.
@@ -1300,7 +1314,11 @@ fn grouped(
             // The full derive that hashes it counts it, so an early pass,
             // which opens no file, only notes the group it holds back.
             if mode == Mode::Early && hashes(&admitted) {
-                waiting.keys.insert(own_key_of(&admitted, root));
+                let key = own_key_of(&admitted, root, matched);
+                if key.1.is_some() && admitted.resolved.chapter.is_some() {
+                    waiting_chapters.insert(key.clone());
+                }
+                waiting.keys.insert(key);
                 waiting.entries.insert((root.id, admitted.entry.rel_path));
                 waiting.frozen.clone_from(frozen);
                 continue;
@@ -1314,10 +1332,11 @@ fn grouped(
                 admitted,
                 &mut Sorting {
                     staged: &mut staged,
-                    chapter_dirs: &mut chapter_dirs,
                     named_series: &mut named_series,
                     report,
                     frozen,
+                    matched,
+                    declared: &declared,
                 },
             )?;
             // After the digest, and for a file found gone too, the figure the
@@ -1329,8 +1348,14 @@ fn grouped(
     }
     watch.reading(conn, None);
     watch.at(Step::Hashing, hashed, Some(to_hash));
-    report.unattached_chapter_dirs = chapter_dirs.len();
-    let groups = place(conn, staged, &mut named_series)?;
+    let groups = place(
+        conn,
+        staged,
+        &mut named_series,
+        &mut waiting.keys,
+        &waiting_chapters,
+        report,
+    )?;
     // An early pass opens no file (O314 design §4), so a set it would measure
     // waits for the full derive ([`fill::early_writes`]).
     if mode == Mode::Full {
@@ -1356,19 +1381,19 @@ fn grouped(
 struct Grouped {
     /// Every group [`place`] filed.
     groups: BTreeMap<GroupKey, Group>,
-    /// Every series a group or an unattached chapter directory names.
+    /// Every series resolved during grouping and placement.
     named_series: BTreeSet<String>,
     /// In [`Mode::Early`], every entry still to hash. Empty in
     /// [`Mode::Full`], which hashes them.
     waiting: Waiting,
 }
 
-/// The entries an early pass finds still to hash, a file the queue found gone
-/// among them: outside a directory the job reads frozen, the only entries the
-/// full derive may stage that the pass does not.
+/// The entries an early pass finds still to hash and the groups that depend
+/// on them. A file the queue found gone can still hold a group back.
 #[derive(Default)]
 struct Waiting {
-    /// The own key ([`own_key_of`]) of each, which holds its group back.
+    /// The own key ([`own_key_of`]) of each and affected chapter entries
+    /// ([`join_by_name`]).
     keys: BTreeSet<GroupKey>,
     /// Each as its root's id and `rel_path`.
     entries: HashSet<(i64, String)>,
@@ -1406,7 +1431,7 @@ fn read_input<'r>(
     for root in roots {
         let within = roots_within(roots, root);
         let read = if frozen.contains(&root.id) {
-            frozen_entries(conn, engine, root, &within)?
+            frozen_entries(conn, root)?
         } else {
             entries(conn, root.id)?
         };
@@ -1563,9 +1588,9 @@ fn measure_heights<'c>(
 /// `a_volume_less_work_still_matches_itself_on_the_next_derive` pins; in no
 /// series, untitled entries include `root_id` so unrelated roots stay apart.
 ///
-/// Entries that carry a chapter *and* a volume still group by that volume,
-/// which is §7's chapter case and stays; an entry with a chapter and no
-/// volume never reaches here at all ([`classify`] settles it first).
+/// Loose chapters use their series entry or stand alone without a series.
+/// [`join_by_name`] can place a chapter under an existing volume when no
+/// matching-enabled library reaches it.
 ///
 /// **No library.** Directories group together whichever libraries hold
 /// them, so a book is one work with one reading position and an edition per
@@ -1583,22 +1608,43 @@ type GroupKey = (Option<String>, Option<u64>, Option<u64>, Option<Alone>);
 enum Alone {
     Titled(String),
     Path(String),
-    InRoot { root_id: i64, rel_path: String },
-    TitledUnder { scope: String, title: String },
+    InRoot {
+        root_id: i64,
+        rel_path: String,
+    },
+    TitledUnder {
+        scope: String,
+        title: String,
+    },
+    /// The series' chapter entry (design §6): every loose chapter of the
+    /// series, whatever its path or title, so one work holds them all and
+    /// [`held_work`] finds it by its series alone.
+    Chapters,
+}
+
+/// Whether `key` is a series' chapter entry's.
+fn is_entry(key: &GroupKey) -> bool {
+    matches!(key.3, Some(Alone::Chapters))
+}
+
+fn chapter_entry_key(series: &str) -> GroupKey {
+    (Some(series.to_string()), None, None, Some(Alone::Chapters))
 }
 
 /// The [`GroupKey`] an entry files under by itself: its series, its volume's
 /// bits, its range's end's bits, and, only where there is no volume or no
 /// series, the title a rule captured, else its own path (with `root_id` in no
-/// series). [`place`] keys every member by it, so a caller asking it agrees
-/// with `place` on every entry except a byte-identical file, a copy under
-/// another directory or a spare under one already holding its bytes, which
-/// `place` files under its primary's group, wherever that is.
+/// series). A loose chapter in a series files under its series' entry,
+/// whatever volume it names; in none it stands alone as any book there does.
+/// [`place`] keys every member by it, so a caller asking it agrees with `place`
+/// except on a byte-identical copy or spare, which `place` files under its
+/// primary's group, wherever that is.
 fn own_key(
     series: Option<&str>,
     volume: Option<f64>,
     through: Option<f64>,
     titled: Option<&str>,
+    chapter: bool,
     root_id: i64,
     rel_path: &str,
 ) -> GroupKey {
@@ -1620,6 +1666,9 @@ fn own_key(
         };
         return (None, None, None, Some(alone));
     };
+    if chapter {
+        return chapter_entry_key(series);
+    }
     let alone = volume.is_none().then(|| match titled {
         Some(title) => Alone::Titled(title.to_string()),
         None => Alone::Path(rel_path.to_string()),
@@ -1635,20 +1684,24 @@ fn own_key(
 }
 
 /// [`own_key`] of an admitted entry, from the fields [`classify`] hands
-/// [`place`]: the title a rule captured, never the one the file declares.
-///
-/// An early pass holds back the group this names until the entry is hashed. An
-/// entry that proves a copy or a spare by bytes joins its primary's group
-/// instead, which is not held back for it: that group can be written first, and
-/// the copy, once hashed, adds the work a `member_root` row and no page. Where
-/// the copy sorts before its primary in walk order, one derive would have made
-/// it the primary, under its own group; design call 14 accepts that difference.
-fn own_key_of(seen: &Seen, root: &Root) -> GroupKey {
+/// [`place`]: the title a rule captured, never the one the file declares; a
+/// chapter that may join by name keys by its volume, and [`join_by_name`]
+/// holds it back while that volume has no primary staged. An early pass holds
+/// back the group this names until the entry is hashed. A copy or spare by
+/// bytes joins its primary's group, which is not held back for it; where it
+/// sorts first in walk order, one derive would have made it the primary under
+/// its own group, a difference design call 14 accepts.
+fn own_key_of(seen: &Seen, root: &Root, matched: &HashSet<i64>) -> GroupKey {
     own_key(
         seen.series.as_deref(),
         seen.resolved.volume,
         seen.resolved.through(),
         seen.resolved.title.as_deref(),
+        is_loose(
+            &seen.resolved,
+            matched.contains(&root.id),
+            &chapter_name(&seen.entry.rel_path, root),
+        ),
         root.id,
         &seen.entry.rel_path,
     )
@@ -1695,7 +1748,13 @@ struct Candidate {
     /// What the walk read the entry as, which [`measure_heights`] reads its
     /// pages by.
     format: taiyaku_read::Format,
+    /// The chapter number its member records: the rules' for a chapter of a
+    /// volume, `chapter_entry::number` of [`Self::place`] for a loose one, so
+    /// a range is never written as its first chapter.
     chapter: Option<f64>,
+    /// Where a loose chapter (a chapter with no volume) sits among its entry's
+    /// chapters, or alone in no series; `None` for anything else.
+    place: Option<Place>,
     /// The part of its volume the file name marks
     /// ([`taiyaku_read::part_number`]): a piece of the volume, merged in
     /// order like a chapter rather than kept as a copy ([`copy_sets`]).
@@ -1760,6 +1819,10 @@ struct Group {
     volume: Option<f64>,
     /// A range's last volume, `work.volume_end` ([`crate::rules::Resolved::through`]).
     through: Option<f64>,
+    /// Whether it is its series' chapter entry ([`is_entry`] of its key),
+    /// which [`held_work`] finds by its series alone and [`title_of`] titles
+    /// by the chapters it holds.
+    entry: bool,
     editions: BTreeMap<String, Vec<Candidate>>,
     /// Why each edition of two or more copies shows the one it does, by key.
     shown_by: BTreeMap<String, crate::copies::ShownBy>,
@@ -1804,6 +1867,10 @@ impl Group {
 }
 
 impl Candidate {
+    fn is_chapter(&self) -> bool {
+        self.chapter.is_some() || self.place.is_some()
+    }
+
     /// Its own path, then each of its copies'.
     fn paths(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.path).chain(self.copies.iter().map(|k| &k.path))
@@ -1849,8 +1916,10 @@ impl Placed {
     }
 }
 
-/// The four things [`classify`] accumulates into, and the directories this
-/// derive reads frozen, gathered so it takes one argument rather than five.
+/// The three things [`classify`] accumulates into, the directories this
+/// derive reads frozen, those a library matching by content reaches, and the
+/// chapter numbers members declare, gathered so it takes one argument rather
+/// than seven.
 ///
 /// `clippy::too_many_arguments` is on by default rather than merely pedantic
 /// and refuses at eight, which is exactly what `classify` would take; a struct
@@ -1858,10 +1927,13 @@ impl Placed {
 /// same refusal, with shared borrows where these are mutable.
 struct Sorting<'a> {
     staged: &'a mut Vec<Staged>,
-    chapter_dirs: &'a mut BTreeSet<(i64, String)>,
     named_series: &'a mut BTreeSet<String>,
     report: &'a mut DeriveReport,
     frozen: &'a HashSet<i64>,
+    /// [`Setup::matched`].
+    matched: &'a HashSet<i64>,
+    /// [`chapter_entry::declared_chapters`], which places a loose chapter.
+    declared: &'a HashMap<String, f64>,
 }
 
 /// The `scan_entry` columns [`entry_of`] reads, first in a select and in order.
@@ -1912,14 +1984,12 @@ fn shape_of(entries: &[Entry], within: &[String]) -> Shape {
 /// If the store refuses a read.
 pub(crate) fn frozen_shape(
     conn: &Connection,
-    engine: &Engine,
     roots: &[Root],
     root: &Root,
 ) -> Result<Shape, String> {
-    let within = roots_within(roots, root);
     Ok(shape_of(
-        &frozen_entries(conn, engine, root, &within)?,
-        &within,
+        &frozen_entries(conn, root)?,
+        &roots_within(roots, root),
     ))
 }
 
@@ -1927,14 +1997,13 @@ pub(crate) fn frozen_shape(
 /// `all`, its every row: [`frozen_shape`] where `paused` names it.
 fn derived_shape(
     conn: &Connection,
-    engine: &Engine,
     roots: &[Root],
     root: &Root,
     paused: &HashSet<i64>,
     all: &[Entry],
 ) -> Result<Shape, String> {
     if paused.contains(&root.id) {
-        return frozen_shape(conn, engine, roots, root);
+        return frozen_shape(conn, roots, root);
     }
     Ok(shape_of(all, &roots_within(roots, root)))
 }
@@ -1942,17 +2011,12 @@ fn derived_shape(
 /// Every `scan_entry` under a paused root, in path order, so a derive hashes
 /// none of it and reads each held file by the reading its works hold (O320).
 /// Held is each digest of a member whose `member_root` names the root, a copy's
-/// and a spare's too. A chapter-only entry passes as it is; else one whose held
-/// reading is held, read by it; else one whose digest is; else one of no pages.
+/// and a spare's too. An entry whose held reading is held is read by it, a
+/// loose chapter among them; else one whose digest is; else one of no pages.
 /// Bytes that pass at a member's path pass there and at a spare's alone (O336).
-/// Any other entry waits, with the chapter-only entries it claims. Its works
-/// can still change by a short walk, a rules save, or another directory's join.
-fn frozen_entries(
-    conn: &Connection,
-    engine: &Engine,
-    root: &Root,
-    within: &[String],
-) -> Result<Vec<Entry>, String> {
+/// Any other entry, a chapter added under the pause among them, waits for the
+/// Scan. Its works can still change by a short walk, a rules save, or a join.
+fn frozen_entries(conn: &Connection, root: &Root) -> Result<Vec<Entry>, String> {
     type Row = (
         Entry,
         Option<String>,
@@ -1982,36 +2046,24 @@ fn frozen_entries(
             .collect()
         })
         .map_err(failed)?;
-    let saved: Vec<Entry> = rows.iter().map(|row| row.0.clone()).collect();
-    // Resolved under no shape, as what passes is not known until it has
-    // passed: a shape gives only a series, and the rules decide what passes by
-    // volume and chapter alone, so no shape changes it. What passes is resolved
-    // over its own shape by `read_input` and [`frozen_shape`].
-    let unshaped = Shape::default();
     let mut kept = Vec::with_capacity(rows.len());
-    let mut chapters = HashSet::new();
     for (mut entry, held_sha256, format, pages, title) in rows {
-        let chapter = chapter_only(&engine.resolve(root, &unshaped, &entry.rel_path));
-        if chapter {
-            chapters.insert(entry.rel_path.clone());
-        } else {
-            match held_sha256.filter(|sha256| held.contains(sha256)) {
-                // Before the digest: by the drop, a held reading the root holds
-                // is what its works hold for this row, and bytes hashed since
-                // may equal another member's.
-                Some(sha256) => {
-                    (entry.sha256, entry.format, entry.pages, entry.title) =
-                        (Some(sha256), format, pages, title);
-                }
-                None if entry
-                    .sha256
-                    .as_ref()
-                    .is_some_and(|sha256| held.contains(sha256)) => {}
-                // After the held reading: a member truncated since its write
-                // would pass at no pages, not the reading it was written from.
-                None if holds_no_pages(&entry) => {}
-                None => continue,
+        match held_sha256.filter(|sha256| held.contains(sha256)) {
+            // Before the digest: by the drop, a held reading the root holds
+            // is what its works hold for this row, and bytes hashed since
+            // may equal another member's.
+            Some(sha256) => {
+                (entry.sha256, entry.format, entry.pages, entry.title) =
+                    (Some(sha256), format, pages, title);
             }
+            None if entry
+                .sha256
+                .as_ref()
+                .is_some_and(|sha256| held.contains(sha256)) => {}
+            // After the held reading: a member truncated since its write
+            // would pass at no pages, not the reading it was written from.
+            None if holds_no_pages(&entry) => {}
+            None => continue,
         }
         kept.push(entry);
     }
@@ -2048,34 +2100,16 @@ fn frozen_entries(
     };
     let housed: HashSet<String> = kept
         .iter()
-        .filter(|entry| !chapters.contains(&entry.rel_path) && at(&members, entry))
+        .filter(|entry| at(&members, entry))
         .filter_map(|entry| entry.sha256.clone())
         .collect();
     kept.retain(|entry| {
-        chapters.contains(&entry.rel_path)
-            || entry
-                .sha256
-                .as_ref()
-                .is_none_or(|sha256| !housed.contains(sha256))
+        entry
+            .sha256
+            .as_ref()
+            .is_none_or(|sha256| !housed.contains(sha256))
             || at(&members, entry)
             || at(&spares, entry)
-    });
-    // What waits is what the rows claim as the walk saved them, less what
-    // passed: a new folder volume, say. A chapter-only entry passed beneath it
-    // would stand under no claim, counted unattached and naming a series no
-    // work holds. Proposals read `entries`, where the volume still claims it.
-    let passed: HashSet<&str> = kept.iter().map(|entry| entry.rel_path.as_str()).collect();
-    let mut thrown_away = DeriveReport::default();
-    let admitted: Vec<Seen> = saved
-        .into_iter()
-        .filter_map(|entry| admit(engine, root, &unshaped, within, entry, &mut thrown_away))
-        .collect();
-    let waiting: BTreeSet<String> = claims_of(&admitted)
-        .into_iter()
-        .filter(|claim| !passed.contains(claim.as_str()))
-        .collect();
-    kept.retain(|entry| {
-        !(chapters.contains(&entry.rel_path) && nested_in_claim(&waiting, &entry.rel_path))
     });
     Ok(kept)
 }
@@ -2098,18 +2132,13 @@ struct Seen {
 
 /// What one admitted entry makes of itself, once what is beneath it is known.
 ///
-/// The four outcomes are exhaustive and each has a consequence: two of them
-/// speak for the subtree (so nothing under them is looked at again), and two
+/// The three outcomes are exhaustive and each has a consequence: one of them
+/// speaks for the subtree (so nothing under it is looked at again), and two
 /// of them are counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Produces {
     /// One member of one work. Speaks for its subtree.
     Member,
-    /// §7's unattached chapter directory, and no member at all. Speaks for
-    /// its subtree too: whatever decision it is waiting for covers what is
-    /// inside it, which is why a chapter directory inside another one is not
-    /// a second question for §6's inbox.
-    ChapterDirectory,
     /// Nothing, because something *inside* it does. A container of works is
     /// not itself a work. Counted as [`DeriveReport::suppressed`], and no
     /// material is lost: what it holds is described by the entries beneath
@@ -2130,44 +2159,40 @@ impl Seen {
     ///
     /// The order of the tests is the whole rule:
     ///
-    /// 1. A chapter with no volume is §7's case, settled before pages are
-    ///    looked at because it needs none.
-    /// 2. No pages, no anything. A directory holding archives rather than
+    /// 1. No pages, no anything. A directory holding archives rather than
     ///    loose images gets `pages = Some(0)` from the walk, and
     ///    `builtin-volume` reads `v01` out of its *name* regardless. Taken as
     ///    a member, the page-less directory would suppress the archive that
     ///    actually held the pages, and `member_digest` over it is the digest
     ///    of nothing, the same hash for every such directory, so the groups
     ///    that survived would collide on `content_key` and land on one row.
-    /// 3. **A volume-less container defers to whatever is inside it.** A rule
-    ///    marked no volume here, so this entry is a name in a path and not a
-    ///    thing anybody released; if something beneath it is a member, that
-    ///    is what the material is. Without this clause the *container* would
-    ///    be taken as the member and everything under it dropped. That is
-    ///    precisely the failure C4 was settled to stop: member order is page
-    ///    order, so one member of five editions is five works concatenated.
-    /// 4. Otherwise a member — including a marked volume, which speaks for
+    /// 2. **A container marking neither a volume nor a chapter defers to
+    ///    whatever is inside it.** A rule marked nothing here, so this entry
+    ///    is a name in a path and not a thing anybody released; if something
+    ///    beneath it is a member, that is what the material is. Without this
+    ///    clause the *container* would be taken as the member and everything
+    ///    under it dropped: member order is page order, so one member of five
+    ///    editions would be five works concatenated.
+    /// 3. Otherwise a member — including a marked volume, which speaks for
     ///    its own chapter subdirectories even though they are members'
     ///    material. It is the one place a container *does* win:
     ///    `Series - v01/c001` is a piece of `v01`, not a work beside it, and
-    ///    the rules said so by resolving a volume.
+    ///    the rules said so by resolving a volume. A marked chapter speaks for
+    ///    its subtree the same way (design §1): a chapter directory of image
+    ///    directories is one chapter, and one holding chapter archives has no
+    ///    pages of its own, so it stops at 1 and its archives are the chapters.
     ///
     /// **No series is asked for**: an entry in no series is a member of a work
-    /// of its own ([`GroupKey`]) or an unattached chapter, and a directory in
-    /// no series claiming neither is passed over by [`read_input`] uncounted.
+    /// of its own ([`GroupKey`]), and a directory in no series claiming nothing
+    /// is passed over by [`read_input`] uncounted.
     ///
     /// **What this does not consult is the digest**, which is the one place
     /// it is coarser than "became a member": an entry whose bytes have gone
     /// between the walk and now still speaks for its subtree. That is
-    /// deliberate. It keeps this a question about the *facts* — rules and
-    /// page counts, the two things [`unattached_chapter_dirs`] also has — so
-    /// that function can ask it rather than reimplement a near-miss of it,
-    /// and an unmounted share reports one missing volume rather than a
-    /// missing volume and every chapter directory inside it.
+    /// deliberate: the match pass needs to know what to fingerprint, and an
+    /// unmounted share reports one missing volume rather than a missing volume
+    /// and every chapter directory inside it.
     fn produces(&self, beneath: &BTreeSet<String>) -> Produces {
-        if self.resolved.volume.is_none() && self.resolved.chapter.is_some() {
-            return Produces::ChapterDirectory;
-        }
         if !self.entry.pages.is_some_and(|pages| pages > 0) {
             return Produces::Nothing;
         }
@@ -2175,8 +2200,10 @@ impl Seen {
         // that root scans the files beneath, so a count of their pages here is
         // a walk's from before it, and as a member this would take its volumes
         // as copies. A volume directory still speaks for what it holds, a
-        // nested root among its chapters (O246).
+        // nested root among its chapters (O246), and a chapter directory
+        // what it holds.
         if self.resolved.volume.is_none()
+            && self.resolved.chapter.is_none()
             && (self.holds_a_root || any_beneath(beneath, &self.entry.rel_path))
         {
             return Produces::Deferred;
@@ -2187,10 +2214,7 @@ impl Seen {
     /// Whether this entry speaks for everything beneath it, which is the test
     /// [`nested_in_claim`] applies to ancestors.
     fn claims_subtree(&self, beneath: &BTreeSet<String>) -> bool {
-        matches!(
-            self.produces(beneath),
-            Produces::Member | Produces::ChapterDirectory
-        )
+        self.produces(beneath) == Produces::Member
     }
 }
 
@@ -2280,8 +2304,8 @@ fn admit(
 /// volume from it and the volumes beneath it claim, so it defers to them
 /// ([`Produces::Deferred`]). A volume directory does claim, so it
 /// suppresses its own chapter subdirectories, whether those resolve a chapter
-/// alone (§7's case, which would otherwise report a perfectly attached volume
-/// as unattached) or a volume *and* a chapter, which is the layout that
+/// alone (which would otherwise place them in the chapter entry) or a volume
+/// *and* a chapter, which is the layout that
 /// actually double-counts: `Series - v01/Series - v01 - c001` joins the very
 /// group its parent forms.
 ///
@@ -2304,13 +2328,12 @@ fn nested_in_claim(claims: &BTreeSet<String>, rel_path: &str) -> bool {
 }
 
 /// Whether [`classify`] reads this entry's bytes, unless the derive's report
-/// already names it gone: it is not chapter-only, it holds pages, and no digest
-/// is held for it. A watched derive sums the bytes to hash over the same test,
-/// so its count and its total cannot disagree.
+/// already names it gone: it holds pages, and no digest is held for it. A loose
+/// chapter is hashed as any member is, being one. A watched derive sums the
+/// bytes to hash over the same test, so its count and its total cannot
+/// disagree.
 fn hashes(seen: &Seen) -> bool {
-    !chapter_only(&seen.resolved)
-        && seen.entry.pages.is_some_and(|pages| pages > 0)
-        && seen.entry.sha256.is_none()
+    seen.entry.pages.is_some_and(|pages| pages > 0) && seen.entry.sha256.is_none()
 }
 
 /// Whether an entry holds no pages: a container found empty or not counted,
@@ -2321,10 +2344,28 @@ fn holds_no_pages(entry: &Entry) -> bool {
     !entry.pages.is_some_and(|pages| pages > 0)
 }
 
-/// A chapter with no volume, §7's case: [`classify`] counts it and never
-/// hashes it or makes it a member.
-fn chapter_only(resolved: &crate::rules::Resolved) -> bool {
-    resolved.volume.is_none() && resolved.chapter.is_some()
+/// A loose chapter by its reading: a chapter with no volume, or with one where
+/// a library matching by content reaches its directory (`matched`), the
+/// volume then only a hint for matching. Even with matching off, extras and
+/// ranges stay in the entry because a name alone cannot join them to a volume
+/// (design §4 and Delivery 3). Other chapters with a volume may join by name
+/// if that volume holds a file of its own ([`join_by_name`]).
+fn is_loose(resolved: &crate::rules::Resolved, matched: bool, name: &str) -> bool {
+    resolved.chapter.is_some()
+        && (resolved.volume.is_none()
+            || matched
+            || matches!(
+                chapter_entry::place_of(name, None),
+                Place::Numbered { extra: true, .. } | Place::Range { .. }
+            ))
+}
+
+fn chapter_name<'a>(rel_path: &'a str, root: &'a Root) -> std::borrow::Cow<'a, str> {
+    if rel_path.is_empty() {
+        root.path.file_name().unwrap_or_default().to_string_lossy()
+    } else {
+        rel_path.rsplit('/').next().unwrap_or_default().into()
+    }
 }
 
 /// Whether the walk recorded this entry as a folder, which its digest reads
@@ -2348,13 +2389,11 @@ fn bytes_to_hash(root: &Root, entry: &Entry) -> u64 {
         .map_or(0, |sizes| sizes.iter().sum())
 }
 
-/// Stage one admitted entry for [`place`], or count it as one more reason a
-/// directory is an unattached chapter directory, or as nothing at all.
-///
-/// The order of the tests below is load-bearing. The chapter case is settled
-/// **before** anything is hashed, because §7's answer for it is that it
-/// produces no work — so paying a digest for it would be paying for a member
-/// that is never written, on every entry of a directory of chapters.
+/// Stage one admitted entry for [`place`], or count it as nothing at all. A
+/// loose chapter is staged with its place in its series' chapter entry.
+/// A file naming a volume and a chapter that no library matching by content
+/// reaches is staged at its volume, with the place it takes in the entry should
+/// [`join_by_name`] find that volume holding no file of its own.
 fn classify(
     conn: &Connection,
     root: &Root,
@@ -2362,6 +2401,11 @@ fn classify(
     into: &mut Sorting<'_>,
 ) -> Result<(), String> {
     let hashing = hashes(&seen);
+    let loose = is_loose(
+        &seen.resolved,
+        into.matched.contains(&root.id),
+        &chapter_name(&seen.entry.rel_path, root),
+    );
     let Seen {
         entry,
         series,
@@ -2369,20 +2413,13 @@ fn classify(
         ..
     } = seen;
 
-    // §7: which chapter files constitute volume 3 is a question only the
-    // alignment answers. Count the directory and leave it visibly unattached;
-    // `proposals::raise` is what asks about it. Chapters that sit *inside* a
-    // volume never reach here — `nested_in_claim` dropped them, because that
-    // question has already been answered for them.
-    if resolved.volume.is_none() && resolved.chapter.is_some() {
-        // Counted in no series too, so no file silently makes nothing; a
-        // chapter in no series names no series row, so nothing asks about it.
-        if let Some(series) = series {
-            into.named_series.insert(series);
-        }
-        into.chapter_dirs
-            .insert((root.id, parent_of(&entry.rel_path).to_string()));
-        return Ok(());
+    // Chapters that sit *inside* a volume never reach here as loose ones —
+    // `nested_in_claim` dropped them, as pages of that volume. A loose one's
+    // series gets a row whether or not it becomes a member, as
+    // `proposals::raise` still asks about its directory.
+    let unless_held = !loose && resolved.chapter.is_some();
+    if loose && let Some(series) = &series {
+        into.named_series.insert(series.clone());
     }
 
     // A readable container whose pages the walk could not count —
@@ -2447,7 +2484,29 @@ fn classify(
         .rsplit('/')
         .next()
         .and_then(taiyaku_read::part_number);
-    let through = resolved.through();
+    // By the name on disk, the root's own where the root is the chapter, as
+    // `title_of` reads it; a number its member declares wins.
+    let entry_place = (loose || unless_held).then(|| {
+        chapter_entry::place_of(
+            &chapter_name(&entry.rel_path, root),
+            into.declared.get(&sha256).copied(),
+        )
+    });
+    let (place, unless_held) = if loose {
+        (entry_place, None)
+    } else {
+        (None, entry_place)
+    };
+    let chapter = match &place {
+        Some(place) => chapter_entry::number(place),
+        None => resolved.chapter,
+    };
+    // A loose chapter's volume is no group's: the entry is its series' alone.
+    let (volume, through) = if loose {
+        (None, None)
+    } else {
+        (resolved.volume, resolved.through())
+    };
     // A series no capture decided came from a rule's literal `set_series`;
     // an entry in no series has no series to hold it in.
     let held_by_rule = series.is_some() && !resolved.series_was_captured;
@@ -2464,7 +2523,8 @@ fn classify(
                 .as_deref()
                 .and_then(taiyaku_read::Format::from_token)
                 .unwrap_or(taiyaku_read::Format::Unknown),
-            chapter: resolved.chapter,
+            chapter,
+            place,
             part,
             title: resolved.title.or(entry.title),
             kind: resolved.kind,
@@ -2476,12 +2536,14 @@ fn classify(
             joined_by: None,
         },
         series,
-        volume: resolved.volume,
+        volume,
         through,
         edition_key: resolved
             .edition_key
             .unwrap_or_else(|| DEFAULT_EDITION_KEY.to_string()),
         titled,
+        unless_held,
+        by_name: false,
     });
     Ok(())
 }
@@ -2498,6 +2560,73 @@ struct Staged {
     /// The title a rule captured, apart from the one the file declares that
     /// [`Candidate::title`] falls back to: only this one groups.
     titled: Option<String>,
+    /// For a file naming a volume and a chapter that no library matching by
+    /// content reaches, until [`join_by_name`] reads it: the place it takes in
+    /// its series' chapter entry where its volume holds no file of its own.
+    unless_held: Option<Place>,
+    /// Whether [`join_by_name`] left it in its volume's group, by its name.
+    by_name: bool,
+}
+
+/// Eligible chapters join a volume by name only when a chapter-free primary
+/// will be placed in that volume's group. An alias follows its primary, so its
+/// own volume number cannot hold a group or change what an early pass awaits.
+fn join_by_name(
+    staged: &mut [Staged],
+    is_copy: &[bool],
+    waiting: &mut BTreeSet<GroupKey>,
+    waiting_chapters: &BTreeSet<GroupKey>,
+) {
+    let key_of = |entry: &Staged| {
+        own_key(
+            entry.series.as_deref(),
+            entry.volume,
+            entry.through,
+            entry.titled.as_deref(),
+            false,
+            entry.candidate.root_id,
+            &entry.candidate.rel_path,
+        )
+    };
+    let held: BTreeSet<GroupKey> = staged
+        .iter()
+        .zip(is_copy)
+        .filter(|(_, copy)| !**copy)
+        .map(|(entry, _)| entry)
+        .filter(|entry| {
+            entry.series.is_some() && entry.volume.is_some() && entry.candidate.chapter.is_none()
+        })
+        .map(key_of)
+        .collect();
+    // Where the whole volume is not staged yet, an unhashed chapter can add
+    // pages to the series' entry, or an unhashed volume can take pages out.
+    for key in waiting_chapters.difference(&held) {
+        if let Some(series) = &key.0 {
+            waiting.insert(chapter_entry_key(series));
+        }
+    }
+    for (entry, &copy) in staged.iter_mut().zip(is_copy) {
+        if copy {
+            continue;
+        }
+        let Some(place) = entry.unless_held.take() else {
+            continue;
+        };
+        let key = key_of(entry);
+        if held.contains(&key) {
+            entry.by_name = true;
+        } else {
+            if waiting.contains(&key)
+                && let Some(series) = &entry.series
+            {
+                waiting.insert(chapter_entry_key(series));
+            }
+            entry.candidate.chapter = chapter_entry::number(&place);
+            entry.candidate.place = Some(place);
+            entry.volume = None;
+            entry.through = None;
+        }
+    }
 }
 
 /// File every staged entry once every root has been walked. **A byte-identical
@@ -2510,8 +2639,11 @@ struct Staged {
 /// rules put them.
 fn place(
     conn: &Connection,
-    staged: Vec<Staged>,
+    mut staged: Vec<Staged>,
     named_series: &mut BTreeSet<String>,
+    waiting: &mut BTreeSet<GroupKey>,
+    waiting_chapters: &BTreeSet<GroupKey>,
+    report: &mut DeriveReport,
 ) -> Result<BTreeMap<GroupKey, Group>, String> {
     let mut by_sha: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (at, entry) in staged.iter().enumerate() {
@@ -2552,6 +2684,7 @@ fn place(
         }
     }
 
+    join_by_name(&mut staged, &is_copy, waiting, waiting_chapters);
     let mut slots: Vec<Option<Staged>> = staged.into_iter().map(Some).collect();
     let mut groups: BTreeMap<GroupKey, Group> = BTreeMap::new();
     for at in 0..slots.len() {
@@ -2565,6 +2698,8 @@ fn place(
             through,
             edition_key,
             titled,
+            by_name,
+            ..
         }) = slots[at].take()
         else {
             continue;
@@ -2587,25 +2722,33 @@ fn place(
                     pair: None,
                     unless_home: None,
                     pages_before: 0,
+                    copy_chapter: None,
                 });
             }
         }
         named_series.extend(series.clone());
-        // No volume here means no chapter either — `classify` returned for
-        // that case — so a volume-less entry, or one in no series, is keyed to
-        // the title a rule gave it, or else to itself. See [`GroupKey`].
+        // A loose chapter files under its series' entry; any other volume-less
+        // entry, or one in no series, is keyed to the title a rule gave it, or
+        // else to itself. See [`GroupKey`].
         let key = own_key(
             series.as_deref(),
             volume,
             through,
             titled.as_deref(),
+            candidate.place.is_some(),
             candidate.root_id,
             &candidate.rel_path,
         );
+        let entry = is_entry(&key);
+        // A byte alias has no placement of its own. A named join does,
+        // whether the copy pick shows that chapter or keeps it as a spare.
+        report.chapters_in_entries += usize::from(entry);
+        report.chapters_by_name += usize::from(by_name);
         let group = groups.entry(key).or_insert_with(|| Group {
             series,
             volume,
             through,
+            entry,
             editions: BTreeMap::new(),
             shown_by: BTreeMap::new(),
             copy_of: BTreeMap::new(),
@@ -2683,10 +2826,7 @@ fn digest(conn: &Connection, root: &Root, entry: &Entry) -> Result<Option<String
 /// agree rather than needing a separate case.
 ///
 /// `pub(crate)` for `proposals::common_directory_pattern`, which needs the
-/// exact same answer to derive `accept`'s rule pattern — this module's own
-/// doctrine, on [`unattached_chapter_dirs`] and [`rel_paths_for_series`], is
-/// that a second implementation of a two-line question is still a second
-/// implementation, and it is how two mechanisms come to disagree.
+/// exact same answer to derive `accept`'s rule pattern.
 pub(crate) fn parent_of(rel_path: &str) -> &str {
     match rel_path.rfind('/') {
         Some(at) => &rel_path[..at],
@@ -2810,24 +2950,35 @@ fn document(group: &Group, held_hub: Option<&str>) -> Sidecar {
     }
 
     // Only a genuinely new work chooses one, and then the choice is arbitrary
-    // but permanent: its [`Group::hub_hint`], else whichever key sorts first
-    // today. **The hub is fixed when the work is created** — `identity.rs`'s
-    // own doc says so, and it is load-bearing: `content_key` is a hash over
-    // the hub edition's members, so a work whose hub changed would get a
-    // different key, `import` would mint a second row, and the reader's
-    // progress and notes would be orphaned on the first.
+    // but permanent: its [`Group::hub_hint`], else the first key holding no
+    // chapter, else the first key. **The hub is fixed when the work is
+    // created** — `identity.rs`'s own doc says so, and it is load-bearing:
+    // `content_key` is a hash over the hub edition's members, so a work whose
+    // hub changed would get a different key, `import` would mint a second row,
+    // and the reader's progress and notes would be orphaned on the first.
     //
-    // "The key that sorts first" is stable only while the set does not change,
-    // so it is consulted once. Once the hub's files are gone, or a guest holds
-    // its key, the host's [`Group::hub_hint`], else the first key left, is
-    // hashed instead, every derive alike; never a guest's, whose files hash to
-    // its own work's key. A scan leaves `work.hub` as it was. The row
-    // [`held_work`] found takes that key; a work is minted only where it found none.
+    // Such a choice is stable only while the editions do not change, so it is
+    // made once. Once the hub's files are gone, or a guest holds its key, the
+    // host's [`Group::hub_hint`], else the key chosen below, is hashed instead,
+    // every derive alike; never a guest's, whose files hash to its own work's
+    // key. A scan leaves `work.hub` as it was. The row [`held_work`] found
+    // takes that key; a work is minted only where it found none.
     let own = |key: &str| {
         group
             .editions
             .get(key)
             .is_some_and(|candidates| candidates.iter().all(|c| c.joined_by.is_none()))
+    };
+    // A hub chosen here titles a new work and is the edition a reader opens
+    // once the work takes it, so an edition with no chapter comes first: a
+    // chapter joined to a volume by name is never shown in place of the
+    // volume's own file (Delivery 3).
+    let chapter_free = || {
+        group
+            .editions
+            .iter()
+            .find(|(_, candidates)| !candidates.iter().any(Candidate::is_chapter))
+            .map(|(key, _)| key.clone())
     };
     let hub_key = held_hub
         .filter(|held| own(held))
@@ -2835,10 +2986,8 @@ fn document(group: &Group, held_hub: Option<&str>) -> Sidecar {
         .filter(|held| editions.contains_key(*held))
         .map_or_else(
             || {
-                editions
-                    .keys()
-                    .next()
-                    .cloned()
+                chapter_free()
+                    .or_else(|| editions.keys().next().cloned())
                     .expect("a group exists only once a member has been pushed into it")
             },
             str::to_string,
@@ -2910,20 +3059,33 @@ fn unchanged(
         return Ok(None);
     };
 
-    let (series, series_hand, volume, volume_hand, volume_end): HeldAddress = conn
+    let (series, series_hand, volume, volume_hand, volume_end, entry, title): HeldAddress = conn
         .prepare_cached(
-            "SELECT series_id, series_id_hand, volume, volume_hand, volume_end
+            "SELECT series_id, series_id_hand, volume, volume_hand, volume_end,
+                    chapter_entry, title_derived
                FROM work WHERE id = ?1",
         )
         .and_then(|mut q| {
             q.query_row([work_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
             })
         })
         .map_err(|e| format!("reading work {work_id}: {e}"))?;
+    // An entry's title moves with the chapters it holds, a hand number
+    // included, where nothing else here need change.
     if series != series_hand.or(series_id)
         || volume != volume_hand.or(group.volume)
         || volume_end != end_after(volume_hand, group.through)
+        || entry != group.entry
+        || (group.entry && title.as_deref() != Some(doc.work.title.as_str()))
     {
         return Ok(None);
     }
@@ -2968,6 +3130,7 @@ fn unchanged(
         {
             return Ok(None);
         }
+        let copy_chapter = candidates.iter().any(Candidate::is_chapter);
         let members: Vec<&MemberRow> = members.collect();
         let ordered = in_page_order(candidates);
         if members.len() != ordered.len() {
@@ -2983,6 +3146,7 @@ fn unchanged(
                 || member.pages != i64::from(candidate.pages)
                 || member.root_id != Some(candidate.root_id)
                 || member.directories != directories
+                || member.copy_chapter != Some(copy_chapter)
                 || chapter_after(
                     restored
                         .get(&member.sha256)
@@ -3004,14 +3168,17 @@ fn unchanged(
     }))
 }
 
-/// A work's `(series_id, series_id_hand, volume, volume_hand, volume_end)`, as
-/// [`unchanged`] compares them with a group's.
+/// A work's `(series_id, series_id_hand, volume, volume_hand, volume_end,
+/// chapter_entry, title_derived)`, as [`unchanged`] compares them with a
+/// group's.
 type HeldAddress = (
     Option<i64>,
     Option<i64>,
     Option<f64>,
     Option<f64>,
     Option<f64>,
+    bool,
+    Option<String>,
 );
 
 /// The paths of `work_id`'s members that a range's group holds this derive.
@@ -3039,7 +3206,7 @@ fn retitled(conn: &Connection, work_id: i64, title: &str) -> Result<(), String> 
         "UPDATE work SET title_derived = ?1, title = COALESCE(title_hand, ?1) WHERE id = ?2",
         rusqlite::params![title, work_id],
     )
-    .map_err(|e| format!("retitling work {work_id} after its range left: {e}"))?;
+    .map_err(|e| format!("retitling work {work_id}: {e}"))?;
     Ok(())
 }
 
@@ -3111,6 +3278,7 @@ struct MemberRow {
     chapter: (Option<f64>, Option<String>),
     root_id: Option<i64>,
     directories: BTreeSet<i64>,
+    copy_chapter: Option<bool>,
 }
 
 /// Every member of a work in edition and page order, with its directories.
@@ -3137,7 +3305,7 @@ fn held_members_of(conn: &Connection, work_id: i64) -> Result<Vec<MemberRow>, St
     conn.prepare_cached(
         "SELECT member.id, member.edition_id, member.ordinal, member.path, member.sha256,
                 member.pages, member.chapter_declared, member.chapter_source,
-                member.root_id
+                member.root_id, member.copy_chapter
            FROM member JOIN edition ON edition.id = member.edition_id
           WHERE edition.work_id = ?1
           ORDER BY member.edition_id, member.ordinal",
@@ -3153,6 +3321,7 @@ fn held_members_of(conn: &Connection, work_id: i64) -> Result<Vec<MemberRow>, St
             pages: r.get(5)?,
             chapter: (r.get(6)?, r.get(7)?),
             root_id: r.get(8)?,
+            copy_chapter: r.get(9)?,
         })
     })
     .map_err(failed)?
@@ -3172,6 +3341,7 @@ struct SpareAt {
     how: String,
     pair_id: Option<i64>,
     pages_before: i64,
+    copy_chapter: Option<bool>,
 }
 
 /// The `spare` rows of one edition's candidates, in the order [`held_spares_of`] reads them
@@ -3182,6 +3352,7 @@ struct SpareAt {
 /// the edition's first page, so a spare a later file holds, its bytes again, stands where that
 /// file does.
 fn spare_rows(candidates: &[Candidate]) -> Vec<SpareAt> {
+    let shown_chapter = candidates.iter().any(Candidate::is_chapter);
     let mut before = 0_u32;
     let spares = in_page_order(candidates).into_iter().flat_map(|candidate| {
         let start = before;
@@ -3207,6 +3378,7 @@ fn spare_rows(candidates: &[Candidate]) -> Vec<SpareAt> {
                     how: spare.how.as_str().to_owned(),
                     pair_id: spare.pair.map(|(pair, _)| pair),
                     pages_before: i64::from(start.saturating_add(spare.pages_before)),
+                    copy_chapter: Some(spare.copy_chapter.unwrap_or(shown_chapter)),
                 });
             }
         }
@@ -3221,7 +3393,7 @@ fn held_spares_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<i64, Vec<S
     let rows = conn
         .prepare_cached(
             "SELECT s.edition_id, s.ordinal, s.path, s.sha256, s.root_id, s.pages, s.how, s.pair_id,
-                    s.pages_before
+                    s.pages_before, s.copy_chapter
                FROM spare s JOIN edition e ON e.id = s.edition_id
               WHERE e.work_id = ?1
               ORDER BY s.edition_id, s.ordinal, s.id",
@@ -3239,6 +3411,7 @@ fn held_spares_of(conn: &Connection, work_id: i64) -> Result<BTreeMap<i64, Vec<S
                     how: r.get(6)?,
                     pair_id: r.get(7)?,
                     pages_before: r.get(8)?,
+                    copy_chapter: r.get(9)?,
                 },
             ))
         })
@@ -3348,10 +3521,13 @@ fn write_work(
     // A derived title names the files its work holds. A ranged file leaving
     // for a book of its own takes its name with it (`v01-03` sorts before
     // `v01`), so the work is titled again from what it holds now, where a
-    // scan keeps a derived title otherwise (`import::update_work`).
-    if held_id == Some(work_id)
-        && !ranges_before.is_empty()
-        && ranges_before != ranges_on(conn, work_id, placed)?
+    // scan keeps a derived title otherwise (`import::update_work`). An
+    // entry's title names the chapter numbers it holds, which any derive can
+    // move.
+    if group.entry
+        || (held_id == Some(work_id)
+            && !ranges_before.is_empty()
+            && ranges_before != ranges_on(conn, work_id, placed)?)
     {
         retitled(conn, work_id, &doc.work.title)?;
     }
@@ -3538,22 +3714,26 @@ fn write_work(
     conn.execute(
         // A work whose range changes is titled by what it is now (copies spec
         // §2): by its range where it gains an end or its end or first volume
-        // moves, by its file where the end goes. A scan keeps a found row's
-        // title otherwise, which would name a range the work no longer is. A
-        // hand title stands over the derived one, which is written under it
-        // as [`retitled`] writes it, and the slug stays. Each `CASE` reads the
-        // row as it was before this `UPDATE`, so only that derive retitles.
+        // moves, by its file where the end goes; so is a row that stops being
+        // an entry, numbered by hand or not. A scan keeps a found row's title
+        // otherwise, which would name what the work no longer is. A hand title
+        // stands over the derived one, written under it as [`retitled`] writes
+        // it, and the slug stays. Each `CASE` reads the row as it was before
+        // this `UPDATE`, so only that derive retitles.
         "UPDATE work
             SET series_id  = COALESCE(series_id_hand, ?1),
                 volume     = COALESCE(volume_hand, ?2),
+                chapter_entry = ?6,
                 volume_end = CASE WHEN volume_hand IS NULL THEN ?3 END,
-                title_derived = CASE WHEN volume_hand IS NULL
-                                      AND (volume_end IS NOT ?3
-                                           OR (?3 IS NOT NULL AND volume IS NOT ?2))
+                title_derived = CASE WHEN (volume_hand IS NULL
+                                           AND (volume_end IS NOT ?3
+                                                OR (?3 IS NOT NULL AND volume IS NOT ?2)))
+                                          OR (chapter_entry = 1 AND NOT ?6)
                                      THEN ?5 ELSE title_derived END,
-                title = CASE WHEN volume_hand IS NULL
-                              AND (volume_end IS NOT ?3
-                                   OR (?3 IS NOT NULL AND volume IS NOT ?2))
+                title = CASE WHEN (volume_hand IS NULL
+                                   AND (volume_end IS NOT ?3
+                                        OR (?3 IS NOT NULL AND volume IS NOT ?2)))
+                                  OR (chapter_entry = 1 AND NOT ?6)
                              THEN COALESCE(title_hand, ?5) ELSE title END
           WHERE id = ?4",
         // `volume_end` is [`end_after`] in SQL.
@@ -3562,7 +3742,8 @@ fn write_work(
             group.volume,
             group.through,
             work_id,
-            doc.work.title
+            doc.work.title,
+            group.entry
         ],
     )
     .map_err(|e| format!("attaching work {work_id} to `{}`: {e}", group.named()))?;
@@ -3944,6 +4125,7 @@ fn retire(
     written_editions: &BTreeSet<(i64, String)>,
     wrote: &Wrote,
     hubs: &BTreeMap<i64, String>,
+    entries_with_competing_progress: &BTreeSet<i64>,
     documents: Documents,
     report: &mut DeriveReport,
 ) -> Result<BTreeMap<i64, Vec<String>>, String> {
@@ -4075,6 +4257,9 @@ fn retire(
             && !left
             && !set_left
             && !scattered.contains(&work)
+            // The fold found one volume holding every chapter, but the
+            // entry's work must stay to hold its original progress.
+            && !entries_with_competing_progress.contains(&work)
             && !members.iter().any(spare)
         {
             continue;
@@ -4445,13 +4630,14 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// oldest, which is the one a reader's progress is on: taking the imported row
 /// would strand the row these files were already derived onto.
 ///
-/// **One derive can produce that state on its own.** `derive/tests.rs`'s
-/// `a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive` is the
-/// case: content decides before the address, so one series' volume moved
-/// over another's sends the second series' group onto the first's row, the
-/// `UPDATE` in [`write_work`] then stamps that row with the second series'
-/// `(series_id, volume)`, and the row that used to hold that address keeps
-/// it. Two rows, one address.
+/// **One derive can produce that state on its own**, content deciding before
+/// the address: [`write_work`] can stamp a row with an address another holds
+/// (`a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive`).
+///
+/// **A series' chapter entry is addressed by `(series_id, chapter_entry)`**,
+/// so it keeps its row however its chapters change, and no other group takes
+/// that row by an address, which would move its readers onto another book.
+/// With none there, its files find one as a volume-less group's do.
 ///
 /// **A group with no volume, or in no series, is found by its own files**:
 /// `(series_id, NULL)` is not an address, because those groups are keyed
@@ -4489,11 +4675,35 @@ fn held_work(
     // within its series, so in none it is no address: two `1 - …` books
     // standing alone at two roots' tops are two works at volume 1.
     let mut joining: Option<GroupKey> = None;
+    if let (true, Some(series_id)) = (group.entry, series_id) {
+        // Not a row another group's edition hashes to, as at a volume's
+        // address: the import finds it by content for that group.
+        let mine: GroupKey = (group.series.clone(), None, None, Some(Alone::Chapters));
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare_cached(&format!(
+                "SELECT id, hub, content_key FROM work
+                  WHERE series_id IS ?1 AND chapter_entry = 1
+                  ORDER BY {HELD_FIRST}, id"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_map([series_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
+            })
+            .map_err(|e| format!("looking up the chapter entry of a series: {e}"))?;
+        if let Some(row) = rows
+            .into_iter()
+            .find(|row| placed.claims.get(&row.2).is_none_or(|by| *by == mine))
+        {
+            return Ok(Some(row));
+        }
+    }
     if let (Some(series_id), Some(volume)) = (series_id, group.volume) {
         // Not a row another group's edition hashes to ([`Placed::claims`]):
         // the import finds it by content for that group, and taking it here
         // would rekey it from under those files, leaving them on two works. A
-        // follower's work is one once the volume it filled arrives.
+        // follower's work is one once the volume it filled arrives. Nor the
+        // entry's, which a hand number can put here: it is found by its series,
+        // and its reader's place would move onto the volume's pages.
         let mine: GroupKey = (
             group.series.clone(),
             group.volume.map(f64::to_bits),
@@ -4505,6 +4715,7 @@ fn held_work(
                 "SELECT id, hub, content_key, series_id_hand IS NULL AND volume_hand IS NULL
                    FROM work
                   WHERE series_id IS ?1 AND volume IS ?2 AND volume_end IS ?3
+                    AND chapter_entry = 0
                   ORDER BY {HELD_FIRST}, id"
             ))
             .and_then(|mut stmt| {
@@ -4558,6 +4769,9 @@ fn held_work(
             Ok(false)
         }
     };
+    // Only an entry takes an entry's row (`?5`): a file leaving the entry for
+    // a book of its own would carry the entry's readers onto that book.
+    //
     // A path in the row's hub edition, whose files its `content_key` hashes:
     // a rule titling part of a work apart splits one group into two that both
     // hold the row's files, and only the part holding the hub's may keep it,
@@ -4571,7 +4785,7 @@ fn held_work(
             .prepare_cached(&format!(
                 "SELECT work.id, work.hub, work.content_key FROM work
                   WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
-                    AND work.volume IS ?3
+                    AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
                     AND EXISTS (SELECT 1 FROM edition
                                   JOIN member ON member.edition_id = edition.id
                                  WHERE edition.work_id = work.id AND edition.key = work.hub
@@ -4579,10 +4793,9 @@ fn held_work(
                   ORDER BY {HELD_FIRST}, work.id"
             ))
             .and_then(|mut stmt| {
-                stmt.query_map(rusqlite::params![series, path, group.volume, any], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect()
+                let params = rusqlite::params![series, path, group.volume, any, group.entry];
+                stmt.query_map(params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
             })
             .map_err(|e| format!("looking up an existing work holding `{path}`: {e}"))?;
         for row in rows {
@@ -4603,7 +4816,7 @@ fn held_work(
         .prepare_cached(&format!(
             "SELECT work.id, work.hub, work.content_key FROM work
               WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
-                AND work.volume IS ?3
+                AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
                 AND EXISTS (SELECT 1 FROM edition
                               JOIN member ON member.edition_id = edition.id
                              WHERE edition.work_id = work.id AND member.path = ?2)
@@ -4620,9 +4833,10 @@ fn held_work(
     let mut asked = HashSet::new();
     for path in group.paths() {
         let rows: Vec<(i64, String, String)> = on
-            .query_map(rusqlite::params![series, path, group.volume, any], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_map(
+                rusqlite::params![series, path, group.volume, any, group.entry],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .map_err(failed)?
             .collect::<Result<_, _>>()
             .map_err(failed)?;
@@ -4682,9 +4896,12 @@ fn stitched_before_copies(
             .collect();
         files.sort_by(|a, b| page_order(a, b));
         let key = crate::identity::key_over(files.iter().map(|c| c.sha256.as_str()));
+        // Never an entry, which no store before copies wrote: a volume whose
+        // files an entry held, a chapter as a spare, can hash to its key.
         let row = conn
             .query_row(
-                "SELECT id, hub, content_key FROM work WHERE content_key = ?1",
+                "SELECT id, hub, content_key FROM work
+                  WHERE content_key = ?1 AND chapter_entry = 0",
                 [&key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -4847,6 +5064,17 @@ fn kept_editions(conn: &Connection, work_id: i64, doc: &Sidecar) -> Result<usize
 /// reader and OPDS show. A rule's capture is a person's choice and is kept
 /// as written.
 fn title_of(group: &Group, hub_key: &str) -> String {
+    // An entry by every chapter it holds, under every key: no one file names
+    // it, and its chapters come and go.
+    if group.entry {
+        return chapter_entry::entry_title(
+            group
+                .editions
+                .values()
+                .flatten()
+                .filter_map(|candidate| candidate.place.as_ref()),
+        );
+    }
     // A range by its range, before all of those: its name on disk reads as
     // volume 1. A whole `f64` prints with no fraction, so `1.0` reads `1`.
     if let (Some(volume), Some(through)) = (group.volume, group.through) {
@@ -5285,9 +5513,15 @@ fn in_page_order(candidates: &[Candidate]) -> Vec<&Candidate> {
 }
 
 /// The order [`in_page_order`] sorts by, which [`copy_sets`] reads as well
-/// to name a copy's first file: the member that takes its spares.
+/// to name a copy's first file: the member that takes its spares. Two loose
+/// chapters go by their places (`chapter_entry::place_order`): an extra, a
+/// range or a hand number is ordered by its number, which its name's text
+/// does not give.
 fn page_order(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
-    taiyaku_read::natural_cmp(&a.rel_path, &b.rel_path)
+    match (&a.place, &b.place) {
+        (Some(x), Some(y)) => chapter_entry::place_order(x, &a.rel_path, y, &b.rel_path),
+        _ => taiyaku_read::natural_cmp(&a.rel_path, &b.rel_path),
+    }
 }
 
 /// Write the edition kind and language the rules resolved onto the `edition`
@@ -5406,9 +5640,16 @@ fn write_spares(conn: &Connection, work_id: i64, group: &Group) -> Result<(), St
     let mut insert = conn
         .prepare_cached(
             "INSERT INTO spare
-               (edition_id, sha256, root_id, path, pages, how, pair_id, ordinal, pages_before)
-             SELECT e.id, ?3, (SELECT id FROM root WHERE id = ?4), ?5, ?6, ?7, ?8, ?9, ?10
+               (edition_id, sha256, root_id, path, pages, how, pair_id, ordinal, pages_before,
+                copy_chapter)
+             SELECT e.id, ?3, (SELECT id FROM root WHERE id = ?4), ?5, ?6, ?7, ?8, ?9, ?10, ?11
                FROM edition e WHERE e.work_id = ?1 AND e.key = ?2",
+        )
+        .map_err(failed)?;
+    let mut members = conn
+        .prepare_cached(
+            "UPDATE member SET copy_chapter = ?3
+              WHERE edition_id = (SELECT id FROM edition WHERE work_id = ?1 AND key = ?2)",
         )
         .map_err(failed)?;
     let mut shown = conn
@@ -5418,6 +5659,13 @@ fn write_spares(conn: &Connection, work_id: i64, group: &Group) -> Result<(), St
         )
         .map_err(failed)?;
     for (key, candidates) in &group.editions {
+        members
+            .execute(rusqlite::params![
+                work_id,
+                key,
+                candidates.iter().any(Candidate::is_chapter)
+            ])
+            .map_err(failed)?;
         clear
             .execute(rusqlite::params![work_id, key])
             .map_err(failed)?;
@@ -5433,7 +5681,8 @@ fn write_spares(conn: &Connection, work_id: i64, group: &Group) -> Result<(), St
                     row.how,
                     row.pair_id,
                     row.ordinal,
-                    row.pages_before
+                    row.pages_before,
+                    row.copy_chapter,
                 ])
                 .map_err(failed)?;
         }
@@ -5590,38 +5839,35 @@ fn resolved_metadata(candidates: &[Candidate]) -> ResolvedMetadata {
 }
 
 /// A loose chapter: an entry the rules give a chapter and no volume, which no
-/// entry above it claims. Derive makes nothing of it; the match pass matches
-/// it by content.
+/// entry above it claims. Derive makes it a member of its series' chapter
+/// entry; the match pass matches it by content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loose {
     pub root_id: i64,
     pub rel_path: String,
-    /// The series it resolved to, `None` in none, which no proposal can name.
+    /// The series it resolved to, if any.
     pub series: Option<String>,
-    /// Its `scan_entry.sha256`. No derive hashes a chapter, so only a
-    /// fingerprint pass records one.
+    /// Its `scan_entry.sha256`, which a derive or a fingerprint pass records.
     pub sha256: Option<String>,
 }
 
-/// Every loose chapter across every root, by root and then path.
+/// Every loose chapter across every root, by root and then path: each entry
+/// [`is_loose`] reads as one, including extras and ranges and chapters reached
+/// by matching libraries, even when their names give a volume. This walk
+/// cannot decide whether a chapter would join a volume by name: that needs
+/// the effective primaries [`place`] finds, and no match pass reads such a
+/// chapter.
 ///
-/// **Shared with `proposals::raise` (through [`unattached_chapter_dirs`])
-/// and the match pass rather than walked a second time.** A second
-/// implementation of "which entry is a loose chapter" is exactly how two
-/// mechanisms come to disagree — the same argument this module's own doc
-/// comment makes about `series` and `edition` rows. This function reuses
+/// **The match pass uses the same claim rules as derive.** This function reuses
 /// [`entries`], [`admit`], [`Seen::claims_subtree`] and [`nested_in_claim`],
 /// the same primitives [`derive`] itself walks with, rather than restating
 /// their judgement: the suppression in particular is the part a second
-/// implementation would have to get identically right to avoid flagging a
-/// perfectly attached volume's own chapter subdirectories (§7's case, recorded
-/// on [`nested_in_claim`]).
+/// implementation would have to get identically right to avoid matching a
+/// volume's own chapter subdirectories as loose chapters.
 ///
 /// **That sharing is why [`Seen::claims_subtree`] does not consult the
 /// digest.** Were the claim "became a member", this function could only
-/// answer by hashing — which it must not do, since it runs on every
-/// `proposals::raise` — and would have to approximate instead, which is the
-/// second implementation this paragraph exists to refuse.
+/// answer by hashing, before the match pass has decided what to fingerprint.
 ///
 /// # Errors
 ///
@@ -5631,12 +5877,13 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
     let (engine, _complaints) = Engine::load(conn)?;
     let roots = crate::scan::roots(conn)?;
     let paused = crate::scan::paused(conn)?;
+    let matched: HashSet<i64> = crate::matches::reach(conn)?.into_keys().collect();
     let mut report = DeriveReport::default();
     let mut loose = Vec::new();
 
     for root in &roots {
         let read = entries(conn, root.id)?;
-        let shape = derived_shape(conn, &engine, &roots, root, &paused, &read)?;
+        let shape = derived_shape(conn, &roots, root, &paused, &read)?;
         let within = roots_within(&roots, root);
         let mut seen = Vec::new();
         for entry in read {
@@ -5650,7 +5897,11 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
             if nested_in_claim(&claims, &admitted.entry.rel_path) {
                 continue;
             }
-            if chapter_only(&admitted.resolved) {
+            if is_loose(
+                &admitted.resolved,
+                matched.contains(&root.id),
+                &chapter_name(&admitted.entry.rel_path, root),
+            ) {
                 loose.push(Loose {
                     root_id: root.id,
                     rel_path: admitted.entry.rel_path,
@@ -5661,34 +5912,6 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
         }
     }
     Ok(loose)
-}
-
-/// Every chapter-organised directory across every root, the directory of a
-/// [`loose_chapters`] entry, paired with the series it resolved to, `None` in
-/// none, which no proposal can name: what `proposals::raise` asks.
-///
-/// The map is keyed by `(root_id, directory rel_path)` — the same identity
-/// [`classify`]'s own `chapter_dirs` set uses — with the series name
-/// attached, which that set does not carry.
-///
-/// # Errors
-///
-/// As [`loose_chapters`].
-pub(crate) fn unattached_chapter_dirs(
-    conn: &Connection,
-) -> Result<BTreeMap<(i64, String), Option<String>>, String> {
-    let mut dirs = BTreeMap::new();
-    for loose in loose_chapters(conn)? {
-        let dir = (loose.root_id, parent_of(&loose.rel_path).to_string());
-        // A chapter in no series leaves its directory the series another one
-        // there was given, since only a series can be named in a proposal.
-        if loose.series.is_some() {
-            dirs.insert(dir, loose.series);
-        } else {
-            dirs.entry(dir).or_insert(None);
-        }
-    }
-    Ok(dirs)
 }
 
 /// One entry a derive claims: it speaks for everything beneath it, and
@@ -5707,7 +5930,7 @@ pub struct Claimed {
 ///
 /// Asked with the helpers `loose_chapters` shares with [`derive()`],
 /// so a pass reads exactly the entries the derive takes as members or as
-/// unattached chapters, in a series or in none, a paused directory's rows read
+/// loose chapters, in a series or in none, a paused directory's rows read
 /// as they were walked; and a rule edit that moves a claim moves what is read.
 ///
 /// # Errors
@@ -5723,7 +5946,7 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
 
     for root in &roots {
         let read = entries(conn, root.id)?;
-        let shape = derived_shape(conn, &engine, &roots, root, &paused, &read)?;
+        let shape = derived_shape(conn, &roots, root, &paused, &read)?;
         let within = roots_within(&roots, root);
         let mut seen = Vec::new();
         for entry in read {
@@ -5762,17 +5985,16 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
 /// would place in this series, with unreadable entries refused by that
 /// function and an entry in no series in no answer.
 ///
-/// **Shared with `proposals::accept` for the same reason
-/// [`unattached_chapter_dirs`] is shared with `proposals::raise`.** Reading
-/// the series' own `sort_title` as the answer to "which paths belong to this
-/// series" rests on reasoning that the directory rule names a series after
-/// the directory holding a book, so the title *is* that name. **False whenever
-/// a higher-ordinal rule decides the series first** — seeded rule 4 exists
-/// precisely because a filename sometimes repeats the series where the
-/// directory does not. Reading `admit`'s own resolution here, rather than
-/// re-deriving "which series does this path belong to" a second way in
-/// `proposals.rs`, is what keeps this answer and `derive`'s own from being
-/// able to disagree.
+/// **Shared with `proposals::accept` so rule previews use the derive's
+/// inputs.** Reading the series' own `sort_title` as the answer to "which paths
+/// belong to this series" rests on reasoning that the directory rule names a
+/// series after the directory holding a book, so the title *is* that name.
+/// **False whenever a higher-ordinal rule decides the series first** — seeded
+/// rule 4 exists precisely because a filename sometimes repeats the series
+/// where the directory does not. Reading `admit`'s own resolution here, rather
+/// than re-deriving "which series does this path belong to" a second way in
+/// `proposals.rs`, is what keeps this answer and `derive`'s own from being able
+/// to disagree.
 ///
 /// **The root id travels with the path** so `proposals::accept` can scope the
 /// rule it writes to the one root the subject's own material actually lives
@@ -5780,10 +6002,8 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
 /// forever, including one added after the accept, sharing nothing with the
 /// subject beyond a directory name that happens to match.
 ///
-/// Not scoped to candidates (volumes or chapters) the way
-/// [`unattached_chapter_dirs`] is — every admitted path counts, since what
-/// `accept` needs is "where does this series' material live", not "which of
-/// it is a member".
+/// Every admitted path counts, since `accept` needs to know where the series'
+/// material lives even when an entry did not become a member.
 ///
 /// **Across every library.** A subject spread over two libraries' directories
 /// is answered with both, so `proposals::common_directory_pattern` refuses it.
@@ -5866,7 +6086,7 @@ pub(crate) fn rel_paths_by_series(
 
     for root in &roots {
         let read = entries(conn, root.id)?;
-        let shape = derived_shape(conn, &engine, &roots, root, &paused, &read)?;
+        let shape = derived_shape(conn, &roots, root, &paused, &read)?;
         let within = roots_within(&roots, root);
         for entry in read {
             let Some(admitted) = admit(&engine, root, &shape, &within, entry, &mut report) else {
@@ -5891,5 +6111,7 @@ mod copy_sets;
 mod fill;
 mod joins;
 
+#[cfg(test)]
+mod chapter_tests;
 #[cfg(test)]
 pub(crate) mod tests;

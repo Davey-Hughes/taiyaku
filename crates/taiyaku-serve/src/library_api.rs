@@ -427,10 +427,10 @@ fn with_copies(
 
 /// `sets` written into `body`, a work as [`work_json`] renders it: on each
 /// edition of a set whose copies are each an edition of their own, `set`,
-/// `{key, sha256, picked, path, height, how, pair}`: the key the set's best
-/// keeps, the digest a pick of this edition's copy names, whether a pick
-/// names it, and its first file's path, its page height and how it came to
-/// the work, `pair` `{id, score}` or `null`, as a copy's row has them.
+/// `{key, sha256, picked, chapter, path, height, how, pair}`: the key the set's
+/// best keeps, the digest a pick of this edition's copy names, whether a pick
+/// names it, and its first file's path, its page height and how it came to the
+/// work, `pair` `{id, score}` or `null`, as a copy's row has them.
 fn with_sets(
     body: &mut serde_json::Value,
     sets: &std::collections::BTreeMap<String, copies::SetCard>,
@@ -442,6 +442,7 @@ fn with_sets(
                     "key": set.key,
                     "sha256": set.sha256,
                     "picked": set.picked,
+                    "chapter": set.chapter,
                     "path": set.path,
                     "height": set.height,
                     "how": set.how.as_str(),
@@ -469,7 +470,8 @@ fn with_automatic(
     }
 }
 
-/// One copy: `{sha256, path, pages, height, shown, how, pair, picked}`, with
+/// One copy:
+/// `{sha256, path, pages, height, shown, chapter, how, pair, picked}`, with
 /// `pair` `{id, score}` or `null`, and on a shown file `shown_by` too.
 fn copy_json(copy: &copies::CopyCard) -> serde_json::Value {
     let mut json = serde_json::json!({
@@ -478,6 +480,7 @@ fn copy_json(copy: &copies::CopyCard) -> serde_json::Value {
         "pages": copy.pages,
         "height": copy.height,
         "shown": copy.shown,
+        "chapter": copy.chapter,
         "how": copy.how.as_str(),
         "pair": copy.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
         "picked": copy.picked,

@@ -1,0 +1,136 @@
+//! A chapter's place in its series' chapter entry, and the entry's title
+//! words. See `docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
+//! §1 for what a chapter is and §6 for the entry.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use rusqlite::Connection;
+use taiyaku_read::{natural_cmp, read_chapter_name};
+
+/// Where a chapter sits in its entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Place {
+    /// `extra` for a fraction or a name marked extra.
+    Numbered {
+        number: f64,
+        extra: bool,
+    },
+    /// A pack sits at its first number but is never that chapter: it spans
+    /// several, so nothing may write `first` as its number.
+    Range {
+        first: f64,
+        last: f64,
+    },
+    Numberless,
+}
+
+/// `file_name`'s place by `read_chapter_name`, unless the member declares a
+/// number (`hand` or `comicinfo`, [`declared_chapters`]), which wins
+/// because it is how a misread name is fixed.
+pub(crate) fn place_of(file_name: &str, declared: Option<f64>) -> Place {
+    if let Some(number) = declared {
+        return Place::Numbered {
+            number,
+            extra: number.fract() != 0.0,
+        };
+    }
+    let name = read_chapter_name(file_name);
+    match (name.number, name.range) {
+        (Some(number), _) => Place::Numbered {
+            number,
+            extra: name.extra,
+        },
+        // The reader keeps a range as written, and a pack named high to low
+        // still holds its lower number first.
+        (None, Some((a, b))) => Place::Range {
+            first: a.min(b),
+            last: a.max(b),
+        },
+        (None, None) => Place::Numberless,
+    }
+}
+
+/// Number order; at one number the plain chapter, then an extra, then a
+/// range, which holds that chapter and those after it; every numberless
+/// chapter last, since nothing says where it falls. Ties go by
+/// `natural_cmp` of the paths so that two derives give one order.
+pub(crate) fn place_order(a: &Place, a_rel_path: &str, b: &Place, b_rel_path: &str) -> Ordering {
+    match (position(a), position(b)) {
+        (Some((x, x_rank)), Some((y, y_rank))) => x.total_cmp(&y).then(x_rank.cmp(&y_rank)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+    .then_with(|| natural_cmp(a_rel_path, b_rel_path))
+}
+
+/// The number a place sits at and its rank among the places at that number;
+/// `None` for a numberless chapter.
+fn position(place: &Place) -> Option<(f64, u8)> {
+    match *place {
+        Place::Numbered { number, extra } => Some((number, u8::from(extra))),
+        Place::Range { first, .. } => Some((first, 2)),
+        Place::Numberless => None,
+    }
+}
+
+/// The chapter number a member records: none for a range, which is no one
+/// chapter, or for a numberless chapter.
+pub(crate) fn number(place: &Place) -> Option<f64> {
+    match *place {
+        Place::Numbered { number, .. } => Some(number),
+        Place::Range { .. } | Place::Numberless => None,
+    }
+}
+
+/// `Chapters` with no number, `Chapter N` for one number, or `Chapters N–M`
+/// from the lowest to the highest number the entry holds.
+pub(crate) fn entry_title<'p>(places: impl IntoIterator<Item = &'p Place>) -> String {
+    let span = (places.into_iter())
+        .filter_map(|place| match *place {
+            Place::Numbered { number, .. } => Some((number, number)),
+            Place::Range { first, last } => Some((first, last)),
+            Place::Numberless => None,
+        })
+        .reduce(|(lo, hi), (first, last)| (lo.min(first), hi.max(last)));
+    match span {
+        None => "Chapters".to_string(),
+        Some((lo, hi)) if lo.total_cmp(&hi).is_eq() => format!("Chapter {lo}"),
+        Some((lo, hi)) => format!("Chapters {lo}–{hi}"),
+    }
+}
+
+/// Each member's declared chapter number by digest, the number [`place_of`]
+/// takes over the name. `filename` is not declared, being the derive's own
+/// reading of the name, nor is a number with no source, which
+/// `derive::chapter_after` overwrites.
+///
+/// One digest can sit in two members with two numbers. A hand number wins,
+/// being a person's fix, then the oldest member's, so every derive reads one
+/// number and gives the entry one order.
+pub(crate) fn declared_chapters(conn: &Connection) -> Result<HashMap<String, f64>, String> {
+    let reading = |e: rusqlite::Error| format!("reading the declared chapter numbers: {e}");
+    let mut statement = conn
+        .prepare(
+            "SELECT sha256, chapter_declared FROM member
+             WHERE chapter_declared IS NOT NULL
+               AND chapter_source IS NOT NULL AND chapter_source <> 'filename'
+             ORDER BY chapter_source = 'hand' DESC, id",
+        )
+        .map_err(reading)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(reading)?;
+    let mut declared = HashMap::new();
+    for row in rows {
+        let (sha256, number) = row.map_err(reading)?;
+        declared.entry(sha256).or_insert(number);
+    }
+    Ok(declared)
+}
+
+#[cfg(test)]
+mod tests;

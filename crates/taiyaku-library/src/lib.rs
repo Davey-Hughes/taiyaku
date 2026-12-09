@@ -12,6 +12,7 @@ pub mod account;
 pub mod backup;
 pub mod book_pins;
 pub mod browse;
+pub(crate) mod chapter_entry;
 pub mod chapter_matches;
 pub mod characters;
 pub mod comicinfo;

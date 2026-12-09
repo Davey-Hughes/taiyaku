@@ -17,9 +17,9 @@ use taiyaku_library::progress::Step;
 use taiyaku_library::{Library, scan};
 
 use super::tests::{
-    a_second_derive_writes_nothing, changes, counting, digest_recorded, hash, kicked,
-    noting_digests, noting_pairs, nudged, page, pair_of, plant_prints, polling, pool, renamed,
-    scanned_with_prints, scanned_with_prints_in, spread, stored,
+    a_second_derive_writes_nothing, changes, counting, hash, kicked, noting_digests, noting_pairs,
+    nudged, page, pair_of, plant_prints, polling, pool, renamed, scanned_with_prints,
+    scanned_with_prints_in, spread, stored,
 };
 use super::{PassSettings, kick};
 use crate::ServeState;
@@ -945,8 +945,8 @@ const OURS_MOVED: &str = "Bisque/Bisque - c013.cbz";
 const THEIRS_C013: &str = "Bisque Doll/Bisque Doll c013.cbz";
 
 /// The scan of directory `dir` sees a file renamed under it as a new one,
-/// with no digest, as a loose chapter has none until the fingerprint pass
-/// records one: `path`'s digest recorded so, answered.
+/// and the derive that follows hashes it as it writes the chapter into its
+/// entry: `path`'s digest so taken, answered.
 fn digest_once_read(library: &Library, dir: &str, path: &str) -> String {
     let conn = library.conn();
     let root = (scan::roots(&conn)
@@ -955,7 +955,13 @@ fn digest_once_read(library: &Library, dir: &str, path: &str) -> String {
     .find(|root| root.path.ends_with(dir))
     .expect("the directory")
     .id;
-    digest_recorded(&conn, root, path)
+    conn.query_row(
+        "SELECT sha256 FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+        rusqlite::params![root, path],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .unwrap_or_else(|e| panic!("{path}'s entry: {e}"))
+    .unwrap_or_else(|| panic!("the derive hashed {path}"))
 }
 
 /// Two directories hold the same pages, as chapter 12 in one and chapter 13

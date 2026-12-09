@@ -13,7 +13,8 @@
 //! as a series' newest read: present, and holding an edition its grant shows.
 //! The grant is the account's, never a listing's library: what the reader has
 //! read is about the reader, and the page decides only whether the card shows.
-//! A work with no volume dates its series but is never furthest or next.
+//! A chapter entry or a work with no volume dates its series without being
+//! eligible as its furthest read or next volume.
 //!
 //! Both statements return works in [`SERIES_ORDER`], so a tie and "the first
 //! above" are read off the order the series page lists, never off a second
@@ -93,7 +94,7 @@ fn waiting_series(
 ) -> Result<BTreeMap<i64, Waiting>, String> {
     let works: Vec<i64> = newest.keys().copied().collect();
     let sql = format!(
-        "SELECT w.id, w.series_id, w.volume, w.volume_end
+        "SELECT w.id, w.series_id, w.volume, w.volume_end, w.chapter_entry
            FROM work w
           WHERE w.series_id IS NOT NULL AND w.id IN ({}) AND {}
           ORDER BY w.series_id, {SERIES_ORDER}",
@@ -112,6 +113,7 @@ fn waiting_series(
                 row.get::<_, i64>(1)?,
                 row.get::<_, Option<f64>>(2)?,
                 row.get::<_, Option<f64>>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })
         .map_err(|e| format!("listing the positioned works: {e}"))?;
@@ -120,7 +122,7 @@ fn waiting_series(
     // last volume).
     let mut series: BTreeMap<i64, (String, Option<(i64, f64)>)> = BTreeMap::new();
     for row in rows {
-        let (work_id, series_id, volume, volume_end) =
+        let (work_id, series_id, volume, volume_end, chapter_entry) =
             row.map_err(|e| format!("reading the positioned works: {e}"))?;
         let (read_at, furthest) = series.entry(series_id).or_default();
         if let Some(at) = newest.get(&work_id)
@@ -128,9 +130,8 @@ fn waiting_series(
         {
             read_at.clone_from(&at.read_at);
         }
-        // After the read: a work with no volume dates its series, but is
-        // never its furthest read.
-        let Some(volume) = volume else {
+        // A hand-numbered entry still contributes only its reading time.
+        let Some(volume) = volume.filter(|_| !chapter_entry) else {
             continue;
         };
         let last = volume_end.unwrap_or(volume);
@@ -161,7 +162,7 @@ fn first_above(
     let sql = format!(
         "SELECT w.id, w.series_id, w.volume, datetime(w.imported)
            FROM work w
-          WHERE w.series_id IN ({}) AND w.volume IS NOT NULL AND {}
+          WHERE w.series_id IN ({}) AND w.volume IS NOT NULL AND w.chapter_entry = 0 AND {}
           ORDER BY w.series_id, {SERIES_ORDER}",
         holes(series.len()),
         exists_for(account)

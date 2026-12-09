@@ -1598,8 +1598,8 @@ fn one_scan_entry_row_per_path_per_root_whatever_changes_about_the_file() {
 fn a_dismissed_proposal_is_not_raised_again_when_its_target_is_null() {
     // SQLite treats NULLs as distinct in a UNIQUE constraint, so a plain
     // `UNIQUE (kind, subject_id, target_id)` would let every rescan insert a
-    // second `attach-chapters` row for the same directory — and §6's whole
-    // argument is that dismissal has to persist or the inbox becomes noise.
+    // second row with no target — and dismissal has to persist or the inbox
+    // becomes noise.
     // The expression index is what closes that.
     let conn = Connection::open_in_memory().expect("in-memory connection");
     // `migrate` does not set this and the insert below crosses a foreign key.
@@ -1615,13 +1615,13 @@ fn a_dismissed_proposal_is_not_raised_again_when_its_target_is_null() {
     .expect("series");
     let insert =
         "INSERT OR IGNORE INTO proposal (kind, subject_id, target_id, score, reason, state)
-                  VALUES ('attach-chapters', 1, NULL, 0.5, 'because', ?1)";
+                  VALUES ('align', 1, NULL, 0.5, 'because', ?1)";
     conn.execute(insert, ["dismissed"]).expect("first");
     conn.execute(insert, ["open"]).expect("second");
 
     let (count, state): (i64, String) = conn
         .query_row(
-            "SELECT count(*), max(state) FROM proposal WHERE kind = 'attach-chapters'",
+            "SELECT count(*), max(state) FROM proposal WHERE kind = 'align'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_thirty_nine() {
-    assert_eq!(SCHEMA_VERSION, 39);
+fn the_schema_version_is_forty() {
+    assert_eq!(SCHEMA_VERSION, 40);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3296,7 +3296,7 @@ fn migration_18_recreates_every_index_and_trigger_work_had() {
     let before = rows_of(&conn, objects);
     assert_eq!(before.len(), 7, "the index and six triggers: {before:?}");
 
-    migrate(&conn).expect("migrates to 18");
+    migrate_with(&conn, &MIGRATIONS[..18]).expect("migrates to 18");
 
     assert_eq!(
         rows_of(&conn, objects),
@@ -4596,6 +4596,128 @@ fn migration_38_adds_the_directory_rule_where_rule_1_is_gone() {
     );
 }
 
+/// **Migration 40 marks no work an entry.** A store from before it holds no
+/// loose chapter as a member, so every work it holds is a volume or a book;
+/// the next derive marks the entries it makes.
+#[test]
+fn migration_40_marks_no_work_an_entry() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..39]).expect("migrates to 39");
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 'kaguya-v01', 'Kaguya v01', 'rtl', 'raw'),
+                (8, 'k8', 'kaguya-c001', 'Kaguya - c001', 'rtl', 'raw');",
+    )
+    .expect("seeds a schema-39 store's works");
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (12, '/old');
+         INSERT INTO rule (ordinal, root_id, kind, match_on, pattern)
+         VALUES (99, 12, 'regex', 'name', 'Leaf(?<chapter>[0-9]+)');
+         INSERT INTO edition (id, work_id, key, label) VALUES (70, 7, 'raw', 'Raw');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages)
+         VALUES (70, 0, '/old/Kaguya v01.cbz', 'volume', 90);
+         INSERT INTO spare (edition_id, sha256, path, root_id, pages, how, ordinal)
+         VALUES (70, 'chapter', '/old/Kaguya v01 c09.cbz', 12, 30, 'name', 0),
+                (70, 'unknown', '/old/Kaguya v01 Leaf10.cbz', 12, 30, 'name', 1);",
+    )
+    .expect("a held marked chapter and a chapter only the directory's rule reads");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, at_sha256, at_nth, at_page, end_observation)
+         VALUES (1, 7, 'raw', 89, 'volume', 0, 89, ?1)",
+        [r#"{"kind":"comic","at":{"sha256":"volume","nth":0,"page":89}}"#],
+    )
+    .expect("seeds an end observed at schema 39");
+    let progress = "SELECT * FROM progress";
+    let before = rows_of(&conn, progress);
+    let rest = "SELECT type, name, tbl_name, sql FROM sqlite_master
+                 WHERE tbl_name NOT IN ('work', 'member', 'spare') ORDER BY type, name";
+    let schema = rows_of(&conn, rest);
+
+    migrate_with(&conn, &MIGRATIONS[..40]).expect("migrates to 40");
+
+    assert_eq!(version(&conn).expect("reads the version"), 40);
+    assert_eq!(rows_of(&conn, rest), schema, "every other table as it was");
+    assert_eq!(rows_of(&conn, progress), before, "the observed end stays");
+    assert_eq!(
+        crate::copies::holds_chapter(&conn, 7, "raw", "unknown"),
+        Ok(true),
+        "the rule still reads the old spare while it is present"
+    );
+    conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("removes the only source of the old reading");
+    let cards = crate::copies::copies_of(&conn, 7).expect("reads the old copies");
+    let flags: Vec<_> = cards["raw"]
+        .iter()
+        .map(|copy| (copy.sha256.as_str(), copy.chapter))
+        .collect();
+    assert_eq!(
+        flags,
+        [("volume", false), ("chapter", true), ("unknown", false)]
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT sha256, copy_chapter FROM spare ORDER BY ordinal"
+        ),
+        [["Text(\"chapter\")", "Null"], ["Text(\"unknown\")", "Null"]]
+    );
+    assert_eq!(
+        rows_of(&conn, "SELECT copy_chapter FROM member"),
+        [["Null"]]
+    );
+    assert_eq!(
+        rows_of(&conn, "SELECT id, chapter_entry FROM work ORDER BY id"),
+        [["Integer(7)", "Integer(0)"], ["Integer(8)", "Integer(0)"]]
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'work'
+                AND name = 'work_chapter_entry'"
+        ),
+        [["Text(\"work_chapter_entry\")"]]
+    );
+    assert!(
+        conn.execute("UPDATE work SET chapter_entry = 2 WHERE id = 7", [])
+            .is_err(),
+        "a work is an entry or it is not"
+    );
+}
+
+#[test]
+fn migration_40_deletes_attach_chapters_proposals() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..38]).expect("migrates to 38");
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title)
+         VALUES (1, 'First'), (2, 'Second');
+         INSERT INTO proposal (id, kind, subject_id, target_id, score, reason, state)
+         VALUES (1, 'attach-chapters', 1, NULL, 3.0, 'first directory', 'open'),
+                (2, 'attach-chapters', 2, NULL, 3.0, 'second directory', 'dismissed'),
+                (3, 'same-series', 1, 2, 3.0, 'known title', 'dismissed'),
+                (4, 'align', 1, NULL, 2.0, 'alignment needs review', 'open');",
+    )
+    .expect("seeds a schema-38 inbox and its dismissals");
+    let unrelated = rows_of(
+        &conn,
+        "SELECT * FROM proposal WHERE id IN (3, 4) ORDER BY id",
+    );
+    assert_eq!(unrelated.len(), 2);
+
+    migrate(&conn).expect("migrates from 38 through 39 to 40");
+    assert_eq!(version(&conn).expect("reads the version"), 40);
+
+    assert_eq!(
+        rows_of(&conn, "SELECT * FROM proposal ORDER BY id"),
+        unrelated,
+        "only the unrelated proposals should survive"
+    );
+}
+
 /// An editor save writes every rule back by id, so the kept rule's text
 /// changing leaves it marked.
 #[test]
@@ -5132,9 +5254,9 @@ fn migration_27_holds_no_reading_for_an_entry_on_its_members_digest() {
 #[test]
 fn a_directory_paused_before_migration_27_keeps_its_members() {
     let tree = crate::tests::tempdir("schema-27-paused");
-    let c002 = "Alpha/Alpha - v01 - c002.cbz";
-    crate::scan::tests::write_archive(&tree.path().join("Alpha/Alpha - v01 - c001.cbz"), 2);
-    crate::scan::tests::write_archive(&tree.path().join(c002), 3);
+    let part2 = "Alpha/Alpha - v01 - part2.cbz";
+    crate::scan::tests::write_archive(&tree.path().join("Alpha/Alpha - v01 - part1.cbz"), 2);
+    crate::scan::tests::write_archive(&tree.path().join(part2), 3);
     let library = crate::Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = crate::scan::add_root(&conn, tree.path()).expect("adds the directory");
@@ -5150,9 +5272,9 @@ fn a_directory_paused_before_migration_27_keeps_its_members() {
          ALTER TABLE scan_entry DROP COLUMN held_title;
          ALTER TABLE scan_entry DROP COLUMN counted_by;
          UPDATE meta SET value = '26' WHERE key = 'schema_version';
-         UPDATE scan_entry SET sha256 = NULL, pages = 4 WHERE rel_path = '{c002}';"
+         UPDATE scan_entry SET sha256 = NULL, pages = 4 WHERE rel_path = '{part2}';"
     ))
-    .expect("puts the store back to schema 26, c002 changed and walked");
+    .expect("puts the store back to schema 26, part2 changed and walked");
     crate::scan::pause(&conn, std::slice::from_ref(&root)).expect("pauses it");
 
     migrate_with(&conn, &MIGRATIONS[..27]).expect("migrates to 27");
@@ -5161,7 +5283,7 @@ fn a_directory_paused_before_migration_27_keeps_its_members() {
     assert_eq!(
         rows_of(&conn, members),
         before,
-        "c002's member stands at its digest and pages"
+        "part2's member stands at its digest and pages"
     );
 }
 

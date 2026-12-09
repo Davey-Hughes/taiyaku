@@ -9,7 +9,8 @@ export const emptyDerive: Derived = {
   works: 0,
   editions: 0,
   members: 0,
-  unattached_chapter_dirs: 0,
+  chapters_in_entries: 0,
+  chapters_by_name: 0,
   unreadable: {
     total: 0,
     refused_format: 0,

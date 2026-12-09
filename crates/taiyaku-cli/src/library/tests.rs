@@ -1803,12 +1803,30 @@ fn derive_summary_names_a_hand_document_it_could_not_read() {
 }
 
 #[test]
-fn derive_summary_prints_unattached_and_unreadable_when_nonzero() {
+fn derive_summary_prints_each_chapter_count_only_when_nonzero() {
     let mut report = derive_report();
-    report.unattached_chapter_dirs = 1;
+    for (in_entries, by_name) in [(0, 0), (3, 0), (0, 1), (3, 1)] {
+        report.chapters_in_entries = in_entries;
+        report.chapters_by_name = by_name;
+        let line = derive_summary(&report, 0);
+        for (count, label) in [
+            (in_entries, "chapters in their series' chapter entry"),
+            (by_name, "chapters joined to their volume by name"),
+        ] {
+            assert_eq!(line.contains(label), count != 0, "{line}");
+            if count != 0 {
+                assert!(line.contains(&format!("{count} {label}")), "{line}");
+            }
+        }
+        assert!(!line.contains("unattached chapter directories"), "{line}");
+    }
+}
+
+#[test]
+fn derive_summary_prints_unreadable_when_nonzero() {
+    let mut report = derive_report();
     report.unreadable.no_pages = 7;
     let line = derive_summary(&report, 0);
-    assert!(line.contains("1 unattached chapter directories"), "{line}");
     assert!(line.contains("7 unreadable ("), "{line}");
 }
 
@@ -3655,60 +3673,6 @@ fn proposals_accept_writes_a_rule_and_the_cli_surface_reaches_it() {
         })
         .expect("state");
     assert_eq!(state, "accepted");
-}
-
-/// I3's own reason for existing, checked at the surface a person actually
-/// reaches: the refusal `proposals::accept` writes for an `attach-chapters`
-/// proposal — naming `taiyaku align` rather than silently doing nothing —
-/// must reach this command's own error unreworded.
-#[test]
-fn proposals_accept_surfaces_the_attach_chapters_refusal_unreworded() {
-    let root = scratch("proposals-accept-attach-chapters");
-    let db = root.join("library.db");
-    let tree = root.join("library");
-    // `scan::tests::fixture()`'s own chapter-organised directory —
-    // "Kaguya-sama - Fan Translated" — but built by hand here rather than
-    // importing that helper across crates, since this module's tests build
-    // their own trees the same way every other `command(&["scan", …])` test
-    // in this file already does.
-    let chapters = tree.join("Kaguya-sama - Fan Translated");
-    std::fs::create_dir_all(chapters.join("Kaguya-sama - c001")).expect("mkdir c001");
-    std::fs::write(chapters.join("Kaguya-sama - c001").join("000.jpg"), b"page")
-        .expect("write page");
-
-    command(&[
-        "scan".to_string(),
-        "--add".to_string(),
-        tree.display().to_string(),
-        "--db".to_string(),
-        db.display().to_string(),
-    ])
-    .expect("scans and raises the attach-chapters proposal");
-
-    let library = Library::open(&db).expect("reopens");
-    let id = {
-        let conn = library.conn();
-        taiyaku_library::proposals::open(&conn, 0.0)
-            .expect("open")
-            .into_iter()
-            .find(|p| p.kind == "attach-chapters")
-            .expect("the attach-chapters proposal")
-            .id
-    };
-    drop(library);
-
-    let err = proposals(&[
-        "--accept".to_string(),
-        id.to_string(),
-        "--db".to_string(),
-        db.to_str().unwrap().to_string(),
-    ])
-    .unwrap_err();
-    assert!(
-        err.contains("taiyaku align raw-v01.cbz -- en-c001.cbz en-c002.cbz"),
-        "the refusal must reach this command's own error exactly as \
-         `proposals::accept` wrote it: {err}"
-    );
 }
 
 #[test]

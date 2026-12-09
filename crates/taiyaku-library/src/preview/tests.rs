@@ -2685,11 +2685,11 @@ fn apply_reads_the_rule_table_back_after_committing_not_before() {
     );
 }
 
-const C001: &str = "Series/Series - v01 - c001.cbz";
-const C002: &str = "Series/Series - v01 - c002.cbz";
+const PART1: &str = "Series/Series - v01 - part1.cbz";
+const PART2: &str = "Series/Series - v01 - part2.cbz";
 
-/// One volume of two files, [`C001`] (2 pages) and [`C002`] (3), added,
-/// scanned and derived; then `C002` rewritten at 4 pages and scanned, and the
+/// One volume of two files, [`PART1`] (2 pages) and [`PART2`] (3), added,
+/// scanned and derived; then `PART2` rewritten at 4 pages and scanned, and the
 /// directory paused, as a re-scan cancelled after its walk leaves it. With
 /// the two digests the derive took, which the work still holds.
 fn a_paused_rescan(
@@ -2701,8 +2701,8 @@ fn a_paused_rescan(
     (String, String),
 ) {
     let tree = crate::tests::tempdir(label);
-    crate::scan::tests::write_archive(&tree.path().join(C001), 2);
-    crate::scan::tests::write_archive(&tree.path().join(C002), 3);
+    crate::scan::tests::write_archive(&tree.path().join(PART1), 2);
+    crate::scan::tests::write_archive(&tree.path().join(PART2), 3);
     let library = crate::Library::open_in_memory().expect("an in-memory library opens");
     let (root, digests) = {
         let conn = library.conn();
@@ -2717,19 +2717,19 @@ fn a_paused_rescan(
             )
             .unwrap_or_else(|e| panic!("the fixture: {rel} is hashed: {e}"))
         };
-        let digests = (digest(C001), digest(C002));
-        crate::scan::tests::write_archive(&tree.path().join(C002), 4);
+        let digests = (digest(PART1), digest(PART2));
+        crate::scan::tests::write_archive(&tree.path().join(PART2), 4);
         assert_eq!(
             crate::scan::scan_root(&conn, &root)
                 .expect("scans the change")
                 .updated,
             1,
-            "the fixture: the walk sees c002 changed"
+            "the fixture: the walk sees part2 changed"
         );
         assert_eq!(
-            crate::scan::tests::held_reading(&conn, root.id, C002).0,
+            crate::scan::tests::held_reading(&conn, root.id, PART2).0,
             Some(digests.1.clone()),
-            "the fixture: the walk holds c002's old digest"
+            "the fixture: the walk holds part2's old digest"
         );
         crate::scan::pause(&conn, std::slice::from_ref(&root)).expect("pauses the directory");
         (root, digests)
@@ -2738,11 +2738,11 @@ fn a_paused_rescan(
         members(&library.conn()),
         [
             (
-                root.path.join(C001).display().to_string(),
+                root.path.join(PART1).display().to_string(),
                 digests.0.clone()
             ),
             (
-                root.path.join(C002).display().to_string(),
+                root.path.join(PART2).display().to_string(),
                 digests.1.clone()
             ),
         ],
@@ -2762,12 +2762,12 @@ fn members(conn: &rusqlite::Connection) -> Vec<(String, String)> {
 }
 
 /// O320: a preview's derive freezes a paused directory, so it hashes none of
-/// its files: c002 is gone from disk, and a preview that hashed it would find
+/// its files: part2 is gone from disk, and a preview that hashed it would find
 /// it gone and orphan its member.
 #[test]
 fn a_preview_hashes_none_of_a_paused_directory() {
     let (tree, library, _root, _) = a_paused_rescan("preview-paused");
-    std::fs::remove_file(tree.path().join(C002)).expect("deletes c002");
+    std::fs::remove_file(tree.path().join(PART2)).expect("deletes part2");
     let conn = library.conn();
 
     assert_eq!(
@@ -2789,16 +2789,16 @@ fn a_save_regroups_a_paused_directorys_files_by_their_held_readings() {
     let conn = library.conn();
     let mut proposed = crate::rules::read(&conn).unwrap().0;
     proposed.push(crate::tests::a_rule_setting_series("Moved"));
-    let (c001, c002) = (
-        root.path.join(C001).display().to_string(),
-        root.path.join(C002).display().to_string(),
+    let (part1, part2) = (
+        root.path.join(PART1).display().to_string(),
+        root.path.join(PART2).display().to_string(),
     );
 
     crate::preview::apply(&conn, &proposed).expect("saves the rules");
 
     assert_eq!(
         members(&conn),
-        [(c001.clone(), a1), (c002.clone(), a2)],
+        [(part1.clone(), a1), (part2.clone(), a2)],
         "each file holds the reading its work was written from"
     );
     let placed: Vec<(String, Option<String>)> = grouping(&conn)
@@ -2809,8 +2809,8 @@ fn a_save_regroups_a_paused_directorys_files_by_their_held_readings() {
     assert_eq!(
         placed,
         [
-            (c001, Some("Moved".to_string())),
-            (c002, Some("Moved".to_string()))
+            (part1, Some("Moved".to_string())),
+            (part2, Some("Moved".to_string()))
         ]
     );
 }

@@ -18,10 +18,9 @@ import { mount } from './support/mount'
  * every assertion in `Proposals.test.tsx` and `ProposalRow.test.tsx` would
  * pass just as happily on a row ellipsised to ten characters.
  *
- * The fixtures below are the store's own sentences, in the shapes
- * `raise_edition_of` and `raise_attach_chapters` write them, not invented
- * `reason` strings the server never emits. Both widths are here because a
- * defect can sit at exactly one of them.
+ * The paired fixtures use the store's `raise_edition_of` wording. The
+ * targetless row exercises the shorter layout. Both widths are here because
+ * a defect can sit at exactly one of them.
  *
  * **460 and 1100 are not arbitrary.** In the phone layout the sidebar leaves
  * the flow, and 460 − 2 × 16 gives `main` 428px. At 1100px `.library` is still
@@ -42,7 +41,6 @@ vi.mock('../src/curation', async (importOriginal) => ({
   reopenProposal: vi.fn(),
 }))
 
-/** The store's own wording. */
 const ROWS: curation.ListedProposal[] = [
   {
     id: 1,
@@ -92,14 +90,13 @@ const ROWS: curation.ListedProposal[] = [
   },
   {
     id: 4,
-    kind: 'attach-chapters',
+    kind: 'align',
     subject_id: 7,
     target_id: null,
     subject_title: 'Kaguya-sama - Fan Translated',
     target_title: null,
     score: 3,
-    reason:
-      '"Kaguya-sama - Fan Translated" holds one directory organised by chapter, not volume — only alignment can say which volume it belongs to, e.g. `taiyaku align raw-v01.cbz -- en-c001.cbz en-c002.cbz …`',
+    reason: 'alignment needs review',
     state: 'open',
     created_rule_id: null,
   },
@@ -110,7 +107,7 @@ async function inboxAt(width: number): Promise<HTMLElement> {
   await page.viewport(width, 640)
   vi.mocked(curation.listProposals).mockResolvedValue({
     proposals: ROWS,
-    counts: { 'edition-of': 29, 'same-series': 2, 'attach-chapters': 6 },
+    counts: { 'edition-of': 29, 'same-series': 2, align: 1 },
   })
   let host: HTMLElement | undefined
   await act(async () => {
@@ -231,17 +228,17 @@ describe('the collapsed inbox row, in a browser', () => {
   })
 
   it('leaves the arrow line off a proposal that names one series', async () => {
-    // `attach-chapters`. A row that drew it anyway reads `↳ related to null`,
+    // A row that drew it anyway reads `↳ related to null`,
     // and jsdom cannot tell that from a row one line shorter.
     const host = await inboxAt(460)
-    const chapters = rows(host)[3]
-    if (!chapters) throw new Error('no attach-chapters row')
+    const targetless = rows(host)[3]
+    if (!targetless) throw new Error('no targetless row')
 
-    expect(chapters.querySelector('.arrow')).toBeNull()
-    expect(chapters.querySelector('.subject')?.textContent).toBe(
+    expect(targetless.querySelector('.arrow')).toBeNull()
+    expect(targetless.querySelector('.subject')?.textContent).toBe(
       'Kaguya-sama - Fan Translated',
     )
     const withTarget = rows(host)[0]?.getBoundingClientRect().height ?? 0
-    expect(chapters.getBoundingClientRect().height).toBeLessThan(withTarget)
+    expect(targetless.getBoundingClientRect().height).toBeLessThan(withTarget)
   })
 })

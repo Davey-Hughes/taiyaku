@@ -96,7 +96,9 @@ fn folded_pair() -> (Connection, i64, i64) {
 fn folded(conn: &Connection, from: i64, into: i64) -> Moved {
     match absorb(conn, from, into).expect("folding") {
         Outcome::Folded(moved) => moved,
-        Outcome::Refused(why) => panic!("the fold was refused: {why}"),
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
+            panic!("the fold was refused: {why}")
+        }
     }
 }
 
@@ -728,7 +730,7 @@ fn an_edition_with_no_digest_identical_counterpart_leaves_the_work_standing() {
         // also names `raw`. `raw` is a substring of `drawn` besides, which
         // the truth-provenance arm's message contains. Only the reason
         // separates them.
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("with no digest-identical edition on work 1"),
                 "the refusal must be the unmappable-edition one, not another \
@@ -789,7 +791,7 @@ fn the_same_digests_in_a_different_order_are_not_a_counterpart() {
 
     match outcome {
         Outcome::Folded(moved) => panic!("the order was reversed, yet it folded: {moved:?}"),
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("with no digest-identical edition on work 1"),
                 "the refusal must be the unmappable-edition one, not another \
@@ -1061,7 +1063,7 @@ fn a_reader_row_on_an_edition_the_work_does_not_hold_refuses_the_fold() {
         Outcome::Folded(moved) => {
             panic!("four reader rows were on an unheld edition, yet it folded: {moved:?}")
         }
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("dropped"),
                 "the refusal must name the stranded key: {why}"
@@ -1141,7 +1143,7 @@ fn a_work_cannot_be_folded_into_itself() {
 
     match absorb(&conn, into, into).expect("absorbing") {
         Outcome::Folded(moved) => panic!("a work was folded into itself: {moved:?}"),
-        Outcome::Refused(why) => assert!(
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => assert!(
             why.contains("itself"),
             "the refusal must say what it refused: {why}"
         ),
@@ -1242,7 +1244,7 @@ fn truth_drawn_against_different_archives_refuses_the_fold() {
         Outcome::Folded(moved) => {
             panic!("two different digest lists met, yet it folded: {moved:?}")
         }
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("full-color"),
                 "the refusal must name the edition whose provenance differs: {why}"
@@ -1271,6 +1273,11 @@ fn truth_drawn_against_different_archives_refuses_the_fold() {
 #[test]
 fn a_position_that_loses_the_conflict_is_counted_rather_than_lost_silently() {
     let (conn, from, into) = folded_pair();
+    conn.execute(
+        "UPDATE work SET volume = 18 WHERE id IN (?1, ?2)",
+        params![from, into],
+    )
+    .expect("an ordinary volume fold");
     put_progress(
         &conn,
         from,
@@ -1404,7 +1411,7 @@ fn an_edition_holding_no_members_at_all_refuses_the_fold() {
 
     match absorb(&conn, 2, 1).expect("the scan must not die of this") {
         Outcome::Folded(moved) => panic!("a memberless edition was mapped: {moved:?}"),
-        Outcome::Refused(why) => assert!(
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => assert!(
             why.contains("empty"),
             "the refusal must name the edition holding nothing: {why}"
         ),
@@ -1476,7 +1483,7 @@ fn source_boxes_with_no_provenance_do_not_take_the_targets() {
         Outcome::Folded(moved) => panic!(
             "boxes with no provenance came under the target's `ccc`, yet it folded: {moved:?}"
         ),
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("full-color"),
                 "the refusal must name the edition whose provenance would spread: {why}"
@@ -1519,7 +1526,7 @@ fn target_boxes_with_no_provenance_do_not_take_the_sources() {
             "the source's `bbb` came to stand over the target's unclaimed boxes, \
              yet it folded: {moved:?}"
         ),
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("full-color"),
                 "the refusal must name the edition whose provenance would spread: {why}"
@@ -1625,7 +1632,7 @@ fn the_stranded_message_pairs_each_count_with_the_table_it_came_from() {
         Outcome::Folded(moved) => {
             panic!("fourteen reader rows were on an unheld edition, yet it folded: {moved:?}")
         }
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("14 reader row(s)"),
                 "the total counts every stranded row: {why}"
@@ -1692,7 +1699,7 @@ fn the_shared_note_refusal_counts_the_ids_and_shows_a_few() {
 
     match outcome {
         Outcome::Folded(moved) => panic!("five note ids collided, yet it folded: {moved:?}"),
-        Outcome::Refused(why) => {
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
             assert!(
                 why.contains("holds 5 note id(s)"),
                 "the count says how large the overlap is: {why}"
@@ -1848,7 +1855,7 @@ fn refused_leaving_every_note(conn: &Connection, from: i64, into: i64) -> String
         Outcome::Folded(moved) => {
             panic!("two copies of one note id that differ, yet it folded: {moved:?}")
         }
-        Outcome::Refused(why) => why,
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => why,
     };
     assert_eq!(
         every_note(conn),
@@ -2464,7 +2471,7 @@ fn refusal(conn: &Connection, from: i64, into: i64) -> String {
     match absorb(conn, from, into)
         .expect("a refusal writes nothing, so no trigger fires; an `Err` here is a write")
     {
-        Outcome::Refused(why) => why,
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => why,
         Outcome::Folded(moved) => panic!("the fold went ahead: {moved:?}"),
     }
 }
@@ -3958,7 +3965,7 @@ fn a_lost_place_past_the_end_is_planned_as_stored_not_from_its_clamp() {
                     page_at(&conn, 1, "full-color", i64::from(answered)),
                 ))
             }
-            Outcome::Refused(why) => Err(why),
+            Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => Err(why),
         });
     }
     assert_eq!(
@@ -4320,7 +4327,9 @@ fn a_fold_between_two_works_holding_the_same_hand_value_goes_ahead() {
 
         let moved = match absorb(&conn, from, into).expect("folding") {
             Outcome::Folded(moved) => moved,
-            Outcome::Refused(why) => panic!("the {field} fold was refused: {why}"),
+            Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
+                panic!("the {field} fold was refused: {why}")
+            }
         };
 
         let kept: String = conn
@@ -4420,7 +4429,9 @@ fn joined_pair() -> (Connection, i64, i64) {
 fn moved_edition(conn: &Connection, from: i64, into: i64) -> Moved {
     match move_edition(conn, from, into, "en").expect("moving the edition") {
         Outcome::Folded(moved) => moved,
-        Outcome::Refused(why) => panic!("the move was refused: {why}"),
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => {
+            panic!("the move was refused: {why}")
+        }
     }
 }
 
@@ -4446,7 +4457,7 @@ fn move_refused(conn: &Connection, from: i64, into: i64) -> String {
     let why = match move_edition(conn, from, into, "en")
         .expect("a refusal writes nothing, so no trigger fires; an `Err` here is a write")
     {
-        Outcome::Refused(why) => why,
+        Outcome::Refused(why) | Outcome::EntryProgressConflict(why) => why,
         Outcome::Folded(moved) => panic!("the move went ahead: {moved:?}"),
     };
     assert_eq!(store_dump(conn), before, "every row is as it was");
@@ -5099,6 +5110,40 @@ fn an_edition_folds_onto_one_holding_its_file_as_a_spare() {
     assert_eq!(moved.positions, 1);
 }
 
+#[test]
+fn a_chapter_entry_resumes_on_a_named_volume_copy_without_its_end_evidence() {
+    let conn = folded_onto_a_spare("name");
+    conn.execute_batch(
+        "UPDATE work SET chapter_entry = 1 WHERE id = 2;
+         UPDATE work SET volume = 1 WHERE id = 1;",
+    )
+    .expect("a chapter entry and a numbered volume");
+    place(&conn, 2, 1, "raw", 0);
+    assert_eq!(
+        conn.execute(
+            "UPDATE progress SET end_observation = ?1
+              WHERE at_sha256 = 'bbb' AND at_nth = 0 AND at_page = 0 AND at_half IS NULL",
+            [r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":0}}"#],
+        ),
+        Ok(1)
+    );
+
+    assert_eq!(folded(&conn, 2, 1).positions, 1);
+
+    assert_eq!(places_and_notes(&conn), [("progress".into(), 1, 0)]);
+    assert_eq!(answered_position(&conn, 1, "raw"), 0);
+    assert_eq!(
+        position_anchor(&conn, 1, "raw"),
+        (Some("bbb".into()), Some(0), Some(0), None)
+    );
+    assert_eq!(
+        conn.query_row("SELECT end_observation FROM progress", [], |row| {
+            row.get::<_, Option<String>>(0)
+        }),
+        Ok(None)
+    );
+}
+
 /// A spare found by content is no counterpart (copies spec §4): its readers'
 /// rows stay on the old work, so the fold is refused.
 #[test]
@@ -5190,5 +5235,438 @@ fn an_edition_holding_no_file_as_a_spare_of_a_larger_one_is_no_counterpart() {
     assert!(
         matches!(&outcome, Outcome::Refused(why) if why.contains("no digest-identical edition")),
         "{outcome:?}"
+    );
+}
+
+/// Two chapter entries, or two volumes where `entry` is false: work 1, the
+/// target, holding `b01` (3 pages) before `a02` and `a03` (2 each), and
+/// work 2 holding `a02` and `a03` alone, as a rule giving every chapter of
+/// one series to another leaves them.
+fn holding_its_files_among_others(entry: bool) -> Connection {
+    let conn = open();
+    seed_work(&conn, 1, "target", &[("raw", &["b01", "a02", "a03"])]);
+    seed_work(&conn, 2, "superseded", &[("raw", &["a02", "a03"])]);
+    conn.execute_batch(&format!(
+        "UPDATE member SET pages = CASE sha256 WHEN 'b01' THEN 3 ELSE 2 END;
+         UPDATE work SET chapter_entry = {};",
+        i64::from(entry)
+    ))
+    .expect("the page counts, and the works' kind");
+    conn
+}
+
+/// Every place and note, as `(table, work, slot)`.
+fn places_and_notes(conn: &Connection) -> Vec<(String, i64, i64)> {
+    conn.prepare(
+        "SELECT 'note', work_id, slot FROM note
+         UNION ALL SELECT 'progress', work_id, slot FROM progress ORDER BY 1",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    })
+    .expect("reads the rows")
+}
+
+/// No edition of the target is the entry's twin, only a superset, so each
+/// row is placed member by member: slot 3, `a03`'s second page, is slot 6 on
+/// the target, after `b01`'s three pages and `a02`'s two.
+#[test]
+fn an_entry_folds_onto_an_entry_holding_its_chapters_among_others() {
+    let conn = holding_its_files_among_others(true);
+    put_progress(
+        &conn,
+        2,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 3,
+        },
+    )
+    .expect("a reader's place");
+    seed_note(&conn, 2, "raw", 3);
+    let end = r#"{"kind":"comic","at":{"sha256":"a03","nth":0,"page":1}}"#;
+    assert_eq!(
+        conn.execute(
+            "UPDATE progress SET end_observation = ?1
+              WHERE at_sha256 = 'a03' AND at_nth = 0 AND at_page = 1 AND at_half IS NULL",
+            [end],
+        ),
+        Ok(1)
+    );
+
+    let moved = folded(&conn, 2, 1);
+
+    assert_eq!(
+        (moved.positions, moved.notes, moved.lost_positions),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        places_and_notes(&conn),
+        [("note".to_string(), 1, 6), ("progress".to_string(), 1, 6)],
+        "both on the target, at a03's second page"
+    );
+    let observed: Option<String> = conn
+        .query_row(
+            "SELECT end_observation FROM progress WHERE work_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reads the moved observation");
+    assert_eq!(observed.as_deref(), Some(end), "the same page was observed");
+    let left: i64 = conn
+        .query_row("SELECT count(*) FROM work WHERE id = 2", [], |r| r.get(0))
+        .expect("counting");
+    assert_eq!(left, 0, "the folded entry is gone");
+}
+
+/// A volume holding another file is another rendition, so a volume's fold
+/// keeps to twins: the same superset is refused as it always was.
+#[test]
+fn a_volume_does_not_fold_onto_one_holding_its_files_among_others() {
+    let conn = holding_its_files_among_others(false);
+    put_progress(
+        &conn,
+        2,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 3,
+        },
+    )
+    .expect("a reader's place");
+
+    let outcome = absorb(&conn, 2, 1).expect("the scan must not die of this");
+
+    assert!(
+        matches!(&outcome, Outcome::Refused(why) if why.contains("with no digest-identical edition on work 1")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        places_and_notes(&conn),
+        [("progress".to_string(), 2, 3)],
+        "the place stands where it was"
+    );
+}
+
+#[test]
+fn a_superset_fold_needs_two_entries_and_every_source_member() {
+    for (case, change) in [
+        (
+            "target volume",
+            "UPDATE work SET chapter_entry = 0, volume = 1 WHERE id = 1",
+        ),
+        (
+            "source volume",
+            "UPDATE work SET chapter_entry = 0, volume = 1 WHERE id = 2",
+        ),
+        (
+            "missing member",
+            "UPDATE member SET sha256 = 'b02', path = 'archive/b02'
+              WHERE sha256 = 'a03' AND edition_id IN (SELECT id FROM edition WHERE work_id = 1)",
+        ),
+    ] {
+        let conn = holding_its_files_among_others(true);
+        conn.execute_batch(change).expect(case);
+        place(&conn, 2, 1, "raw", 1);
+
+        let outcome = absorb(&conn, 2, 1).expect("absorbing");
+
+        assert!(
+            matches!(&outcome, Outcome::Refused(why) if why.contains("no digest-identical edition")),
+            "{case}: {outcome:?}"
+        );
+        assert_eq!(places_and_notes(&conn), [("progress".into(), 2, 1)]);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM work", [], |r| r.get::<_, i64>(0)),
+            Ok(2)
+        );
+    }
+}
+
+#[test]
+fn an_entry_superset_moves_the_second_occurrence_of_a_digest() {
+    let conn = open();
+    seed_work(&conn, 1, "target", &[("raw", &["xxx", "aaa", "aaa"])]);
+    seed_work(&conn, 2, "source", &[("raw", &["aaa", "aaa"])]);
+    conn.execute_batch(
+        "UPDATE work SET chapter_entry = 1;
+         UPDATE member SET path = path || '/' || ordinal;",
+    )
+    .expect("entries with repeated bytes at distinct paths");
+    place(&conn, 2, 1, "raw", 1);
+
+    assert_eq!(folded(&conn, 2, 1).positions, 1);
+
+    assert_eq!(places_and_notes(&conn), [("progress".into(), 1, 2)]);
+    assert_eq!(
+        position_anchor(&conn, 1, "raw"),
+        (Some("aaa".into()), Some(1), Some(0), None)
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM work WHERE id = 2", [], |r| r
+            .get::<_, i64>(0)),
+        Ok(0)
+    );
+}
+
+/// Truth numbers its pages by index and its archives by list, and neither
+/// stands as it is on a superset, so an entry holding any is not folded.
+#[test]
+fn ground_truth_on_an_entry_folding_onto_a_superset_refuses_the_fold() {
+    let conn = holding_its_files_among_others(true);
+    seed_truth(&conn, 2, "raw", 1, "a02");
+
+    let outcome = absorb(&conn, 2, 1).expect("the scan must not die of this");
+
+    assert!(
+        matches!(&outcome, Outcome::Refused(why) if why.contains("holds ground truth numbered by its own pages")),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn either_kind_of_ground_truth_on_its_own_refuses_an_entry_superset_fold() {
+    for pages_only in [true, false] {
+        let conn = holding_its_files_among_others(true);
+        if pages_only {
+            seed_truth_without_provenance(&conn, 2, "raw", 1);
+        } else {
+            let mut doc = TruthDoc::new();
+            doc.editions.insert(
+                "raw".into(),
+                TruthEdition {
+                    members: ["a02", "a03"]
+                        .map(|sha256| RegionMember {
+                            sha256: sha256.into(),
+                        })
+                        .to_vec(),
+                    pages: BTreeMap::new(),
+                },
+            );
+            put_truth(&conn, 2, &doc).expect("provenance without pages");
+        }
+        let source_truth = || {
+            let doc = crate::state::truth(&conn, 2)
+                .expect("reads truth")
+                .expect("source truth remains");
+            serde_json::to_value(doc).expect("serializes truth")
+        };
+        let before = source_truth();
+
+        let outcome = absorb(&conn, 2, 1).expect("absorbing");
+
+        assert!(
+            matches!(&outcome, Outcome::Refused(why) if why.contains("holds ground truth numbered by its own pages")),
+            "pages only = {pages_only}: {outcome:?}"
+        );
+        assert_eq!(source_truth(), before);
+        assert!(
+            crate::state::truth(&conn, 1)
+                .expect("reads target truth")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_chapter_entry_to_volume_fold_refuses_cross_key_progress_with_end_evidence() {
+    let (conn, from, into) = folded_pair();
+    conn.execute(
+        "UPDATE work SET chapter_entry = (id = ?1), volume = CASE WHEN id = ?2 THEN 1 END",
+        params![from, into],
+    )
+    .expect("a chapter entry and a numbered volume");
+    let end = r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":0}}"#;
+    for (work, key, date, count) in [
+        (from, "raw", "2026-01-02", 3),
+        (into, "full-color", "2026-01-01", 5),
+    ] {
+        place(&conn, work, 1, key, 0);
+        assert_eq!(
+            conn.execute(
+                "UPDATE progress SET updated = ?2, completed_at = ?2, read_count = ?3,
+                                     end_observation = ?4
+                  WHERE work_id = ?1 AND at_sha256 = 'bbb' AND at_page = 0",
+                params![work, date, count, end],
+            ),
+            Ok(1)
+        );
+    }
+    let positions = || {
+        conn.prepare("SELECT * FROM progress ORDER BY work_id")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    (0..row.as_ref().column_count())
+                        .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .expect("reads both full progress rows")
+    };
+    let before = positions();
+    assert_eq!(before.len(), 2);
+
+    let outcome = absorb(&conn, from, into).expect("absorbing");
+
+    assert!(
+        matches!(outcome, Outcome::EntryProgressConflict(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(positions(), before);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM work", [], |r| r.get::<_, i64>(0)),
+        Ok(2)
+    );
+}
+
+#[test]
+fn a_fold_into_a_hand_numbered_chapter_entry_keeps_the_newer_position_and_end() {
+    let (conn, from, into) = folded_pair();
+    conn.execute(
+        "UPDATE work SET chapter_entry = 1, title_derived = title",
+        [],
+    )
+    .expect("two chapter entries");
+    let mut doc = crate::librarydoc::of(&conn, into).expect("projects the target's metadata");
+    doc.volume = Some(1.0);
+    crate::librarydoc::apply(&conn, into, &doc).expect("sets the target's hand number");
+    assert_eq!(
+        conn.query_row(
+            "SELECT chapter_entry, volume_hand, volume FROM work WHERE id = ?1",
+            [into],
+            |row| Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?
+            )),
+        ),
+        Ok((true, 1.0, 1.0))
+    );
+    place(&conn, from, 1, "raw", 0);
+    place(&conn, into, 1, "full-color", 0);
+    let end = r#"{"kind":"comic","at":{"sha256":"bbb","nth":0,"page":0}}"#;
+    assert_eq!(
+        conn.execute(
+            "UPDATE progress SET updated = '2026-01-02', read_count = 3, end_observation = ?2
+              WHERE work_id = ?1 AND at_sha256 = 'bbb' AND at_nth = 0 AND at_page = 0 AND at_half IS NULL",
+            params![from, end],
+        ),
+        Ok(1)
+    );
+    conn.execute(
+        "UPDATE progress SET updated = '2026-01-01', read_count = 5 WHERE work_id = ?1",
+        [into],
+    )
+    .expect("an older position on the mapped target edition");
+
+    let moved = folded(&conn, from, into);
+
+    assert_eq!((moved.positions, moved.lost_positions), (1, 1));
+    assert_eq!(places_and_notes(&conn), [("progress".into(), into, 0)]);
+    assert_eq!(
+        conn.query_row(
+            "SELECT updated, read_count, end_observation FROM progress
+              WHERE work_id = ?1 AND edition = 'full-color'",
+            [into],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?
+            )),
+        ),
+        Ok(("2026-01-02".into(), 3, end.into()))
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM work WHERE id = ?1", [from], |row| {
+            row.get::<_, i64>(0)
+        }),
+        Ok(0)
+    );
+}
+
+/// An entry's spread flags and alignments number its own pages, which stand
+/// at other indices on a superset: the flag is not carried onto the target's
+/// edition, and the alignment naming it is left and counted.
+#[test]
+fn an_entrys_spread_flags_and_alignments_stay_off_a_superset() {
+    let conn = open();
+    seed_work(
+        &conn,
+        1,
+        "target",
+        &[("raw", &["b01", "a02", "a03"]), ("en", &["e02"])],
+    );
+    seed_work(
+        &conn,
+        2,
+        "superseded",
+        &[("raw", &["a02", "a03"]), ("en", &["e02"])],
+    );
+    conn.execute_batch(
+        "UPDATE member SET pages = CASE sha256 WHEN 'b01' THEN 3 ELSE 2 END;
+         UPDATE work SET chapter_entry = 1;",
+    )
+    .expect("the page counts, and two entries");
+    join_spread(&conn, 2, "raw", 1);
+    write_alignments(&conn, 2, &[("raw", "en", vec![run("0", Some("0"), false)])]);
+
+    let moved = folded(&conn, 2, 1);
+
+    assert_eq!(
+        (
+            spreads_on(&conn, 1, "raw"),
+            alignments_on(&conn, 1),
+            moved.uncarried_alignments,
+            moved.discarded,
+        ),
+        (vec![], vec![], 1, 1),
+        "{moved:?}"
+    );
+}
+
+/// A place and a note past the end of an entry's edition name no page there:
+/// they stood on a04's second page, and a04 has left the entry. A superset is
+/// longer, so their slot would name one of the target's own pages, and the
+/// fold is refused rather than carry the number.
+#[test]
+fn a_row_past_the_end_of_an_entry_refuses_its_fold_onto_a_superset() {
+    let conn = holding_its_files_among_others(true);
+    put_progress(
+        &conn,
+        2,
+        1,
+        &Progress {
+            edition: "raw".into(),
+            slot: 5,
+        },
+    )
+    .expect("a reader's place");
+    seed_note(&conn, 2, "raw", 5);
+    conn.execute_batch(
+        "UPDATE progress SET at_sha256 = 'a04', at_nth = 0, at_page = 1;
+         UPDATE note SET at_sha256 = 'a04', at_nth = 0, at_page = 1;",
+    )
+    .expect("both anchored on a04's second page");
+
+    let outcome = absorb(&conn, 2, 1).expect("the scan must not die of this");
+
+    assert_eq!(
+        outcome,
+        Outcome::Refused(
+            "folding work 2 into work 1 would leave 2 row(s) naming another page — work 2's \
+             `raw` (1 note, 1 progress); the two works' editions do not present those pages \
+             as the same slots, and no slot on the surviving edition names the same page and \
+             half, or a row past the end of an entry's edition would name a page of the \
+             superset it maps onto; nothing was moved and nothing was deleted"
+                .to_owned()
+        ),
+        "the whole text, as a person reads it"
+    );
+    assert_eq!(
+        places_and_notes(&conn),
+        [("note".to_string(), 2, 5), ("progress".to_string(), 2, 5)],
+        "both stand where they were"
     );
 }

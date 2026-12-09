@@ -36,6 +36,9 @@ pub(super) struct Spare {
     /// number would open a page of an earlier chapter. [`super::spare_rows`]
     /// adds the pages before the holding file.
     pub pages_before: u32,
+    /// The copy's chapter reading. A byte alias of the holding candidate
+    /// inherits the holding copy's reading until that copy becomes a spare.
+    pub copy_chapter: Option<bool>,
 }
 
 /// A copy a stored pair moved from its own spelling's group into its host's
@@ -54,16 +57,29 @@ pub(super) struct Moved {
 }
 
 /// The copies among one edition's candidates, each as indices into them in
-/// page order. A candidate marking neither a chapter nor a part is a copy of
-/// its own; the rest are pieces of one volume and together one copy, since a
-/// wrong merge shows a long volume where a wrong copy hides pages (§1).
+/// page order. Chapter-free parts form a copy apart from chapters joined by
+/// name, so the volume can show all its original parts without showing the
+/// chapters in their sequence. Each whole file is a copy on its own.
+/// Loose chapters, including ranges and numberless chapters, form one copy
+/// together: exact copies aside, every chapter of an entry edition shows.
 pub(super) fn copies_of(candidates: &[Candidate]) -> Vec<Vec<usize>> {
-    let (mut pieces, whole): (Vec<usize>, Vec<usize>) = (0..candidates.len())
-        .partition(|&at| candidates[at].chapter.is_some() || candidates[at].part.is_some());
-    let mut copies: Vec<Vec<usize>> = whole.into_iter().map(|at| vec![at]).collect();
-    if !pieces.is_empty() {
-        pieces.sort_by(|&a, &b| page_order(&candidates[a], &candidates[b]));
-        copies.push(pieces);
+    let mut copies = Vec::new();
+    let mut parts = Vec::new();
+    let mut chapters = Vec::new();
+    for (at, candidate) in candidates.iter().enumerate() {
+        if candidate.is_chapter() {
+            chapters.push(at);
+        } else if candidate.part.is_some() {
+            parts.push(at);
+        } else {
+            copies.push(vec![at]);
+        }
+    }
+    for mut pieces in [parts, chapters] {
+        if !pieces.is_empty() {
+            pieces.sort_by(|&a, &b| page_order(&candidates[a], &candidates[b]));
+            copies.push(pieces);
+        }
     }
     copies
 }
@@ -249,9 +265,9 @@ struct Linking {
     applied: Vec<usize>,
 }
 
-/// A copy a stored pair may link: a copy of one file, in a group with a
-/// volume, read whole, and the libraries with matching on that reach its
-/// directory or a copy's.
+/// A chapter-free copy a stored volume pair may link: a copy of one file, in
+/// a group with a volume, read whole, and the libraries with matching on that
+/// reach its directory or a copy's.
 struct Seat {
     group: GroupKey,
     key: String,
@@ -330,7 +346,12 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
                     continue;
                 };
                 let file = &candidates[only];
-                if held_at.get(&file.sha256) != Some(&1) || !whole.contains(&file.sha256) {
+                // A byte alias can add matching reach, but it cannot make a
+                // chapter joined by name an endpoint of a volume pair.
+                if file.is_chapter()
+                    || held_at.get(&file.sha256) != Some(&1)
+                    || !whole.contains(&file.sha256)
+                {
                     continue;
                 }
                 let libraries = std::iter::once(file.root_id)
@@ -732,6 +753,9 @@ struct Facts<'c> {
     /// directories can hold one `rel_path` and walk order must not decide.
     digests: Vec<&'c str>,
     frozen: bool,
+    /// Whether a file of it reads a chapter: in a volume's group, chapters
+    /// joined by their name, which show only where no copy reads none.
+    chapter: bool,
 }
 
 fn facts_of<'c>(
@@ -753,7 +777,15 @@ fn facts_of<'c>(
         first: files.first().map_or("", |file| file.rel_path.as_str()),
         digests: files.iter().map(|file| file.sha256.as_str()).collect(),
         frozen: files.iter().any(|file| frozen.contains(&file.root_id)),
+        chapter: files.iter().any(|file| file.is_chapter()),
     }
+}
+
+/// Whether copy `copy` of `facts` may show: one holding a chapter only where
+/// every copy holds one. The volume's own file is the copy its work shows
+/// (design, Delivery 3), whatever a chapter copy's height, pages, name or pick.
+fn may_show(facts: &[Facts<'_>], copy: usize) -> bool {
+    !facts[copy].chapter || facts.iter().all(|other| other.chapter)
 }
 
 /// What [`order_of`] answers for one edition's copies.
@@ -788,6 +820,7 @@ fn order_of(
     let by_height = facts.iter().all(|copy| copy.height.is_some());
     // Step 1: of two picks in one set, the later, whose id is the higher.
     let picked = (0..facts.len())
+        .filter(|&copy| may_show(&facts, copy))
         .filter_map(|copy| facts[copy].pick.map(|id| (id, copy)))
         .max()
         .map(|(_, copy)| copy);
@@ -861,7 +894,7 @@ fn unpicked_order(
 ) -> Result<(Vec<usize>, Option<ShownBy>), String> {
     let mut order = by_steps(facts, by_height);
     let mut by = match (order.first(), spared(&order)) {
-        (Some(&first), Some(next)) => Some(separated_by(facts, first, next, by_height)),
+        (Some(&first), Some(next)) => separated_by(facts, first, next, by_height),
         _ => None,
     };
     // A paused directory's copy cannot be measured, so the pick would be made
@@ -871,6 +904,7 @@ fn unpicked_order(
     // is named, or the edition would offer an undo no pick answers.
     if waits_on_a_pause(facts)
         && let Some((held, held_by)) = shown_now(conn, key, facts)?
+        && may_show(facts, held)
     {
         order.retain(|&copy| copy != held);
         order.insert(0, held);
@@ -881,18 +915,22 @@ fn unpicked_order(
 
 /// The first of `among` by §3's order, each step ordering only what the
 /// steps before it left tied: height, where `by_height`; pages, most first;
-/// then the name, in natural order.
+/// then the name, in natural order. A copy holding no chapter comes before
+/// every step ([`may_show`]).
 fn best(facts: &[Facts<'_>], among: &[usize], by_height: bool) -> Option<usize> {
-    let tallest = among.iter().filter_map(|&copy| facts[copy].height).max();
-    let tall = |copy: &usize| !by_height || tall_enough(facts[*copy].height, tallest);
-    let most = among
-        .iter()
-        .filter(|copy| tall(copy))
-        .map(|&copy| facts[copy].pages)
-        .max();
-    among
+    let has_whole = among.iter().any(|&copy| !facts[copy].chapter);
+    let eligible = among
         .iter()
         .copied()
+        .filter(|&copy| !has_whole || !facts[copy].chapter);
+    let tallest = eligible.clone().filter_map(|copy| facts[copy].height).max();
+    let tall = |copy: &usize| !by_height || tall_enough(facts[*copy].height, tallest);
+    let most = eligible
+        .clone()
+        .filter(tall)
+        .map(|copy| facts[copy].pages)
+        .max();
+    eligible
         .filter(|copy| tall(copy) && Some(facts[*copy].pages) == most)
         .min_by(|&a, &b| by_name(&facts[a], &facts[b]))
 }
@@ -910,16 +948,32 @@ fn by_name(a: &Facts<'_>, b: &Facts<'_>) -> Ordering {
     taiyaku_read::natural_cmp(a.first, b.first).then_with(|| a.digests.cmp(&b.digests))
 }
 
-/// The step that put `first` ahead of `second`, by the order of [`best`].
-fn separated_by(facts: &[Facts<'_>], first: usize, second: usize, by_height: bool) -> ShownBy {
-    let tallest = facts.iter().filter_map(|copy| copy.height).max();
-    if by_height && !tall_enough(facts[second].height, tallest) {
-        ShownBy::Height
-    } else if facts[first].pages != facts[second].pages {
-        ShownBy::Pages
-    } else {
-        ShownBy::Name
+/// The step that put `first` ahead of `second`, by the order of [`best`]:
+/// none where `second` holds a chapter and `first` none, which no step of
+/// §3's names.
+fn separated_by(
+    facts: &[Facts<'_>],
+    first: usize,
+    second: usize,
+    by_height: bool,
+) -> Option<ShownBy> {
+    if facts[second].chapter && !facts[first].chapter {
+        return None;
     }
+    let tallest = facts
+        .iter()
+        .filter(|copy| copy.chapter == facts[first].chapter)
+        .filter_map(|copy| copy.height)
+        .max();
+    Some(
+        if by_height && !tall_enough(facts[second].height, tallest) {
+            ShownBy::Height
+        } else if facts[first].pages != facts[second].pages {
+            ShownBy::Pages
+        } else {
+            ShownBy::Name
+        },
+    )
 }
 
 /// The copy whose digests are exactly a stored edition of `key`'s members,
@@ -1081,7 +1135,9 @@ fn show(
             continue;
         }
         let mut before = 0_u32;
-        for mut candidate in take(copy) {
+        let files = take(copy);
+        let chapter = files.iter().any(Candidate::is_chapter);
+        for mut candidate in files {
             let held = std::mem::take(&mut candidate.spares);
             let pages = candidate.pages;
             // A copy a pair brought into the set is a spare by content, with
@@ -1102,9 +1158,11 @@ fn show(
                 pair,
                 unless_home: hosts.then_some(How::Name),
                 pages_before: before,
+                copy_chapter: Some(chapter),
             });
             spares.extend(held.into_iter().map(|mut spare| {
                 spare.pages_before = spare.pages_before.saturating_add(before);
+                spare.copy_chapter.get_or_insert(chapter);
                 if pair.is_some() {
                     if hosts {
                         spare.unless_home = Some(spare.how);

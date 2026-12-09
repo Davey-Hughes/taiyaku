@@ -256,7 +256,7 @@ export interface Unreadable {
 /**
  * `derive::DeriveReport` — what derivation made of the walk.
  *
- * **All forty-six fields, because the server sends all forty-six.** The
+ * **All forty-seven fields, because the server sends all forty-seven.** The
  * route destructures both reports with no `..` precisely so a field cannot go
  * missing on the way out; a client type that omitted one would undo that at
  * the last step. C4 §3's discipline is that a scan names what it did not do.
@@ -266,7 +266,8 @@ export interface Derived {
   works: number
   editions: number
   members: number
-  unattached_chapter_dirs: number
+  chapters_in_entries: number
+  chapters_by_name: number
   unreadable: Unreadable
   suppressed: number
   rekeyed: number

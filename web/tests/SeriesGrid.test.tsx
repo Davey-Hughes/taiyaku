@@ -609,12 +609,14 @@ describe('SeriesGrid, a book’s panel', () => {
     how: 'name',
     pair: null,
     picked: false,
+    chapter: false,
   })
   /** A copy edition of set `ja`, showing the copy `sha256`. */
   const setOf = (sha256: string): library.CopySet => ({
     key: 'ja',
     sha256,
     picked: false,
+    chapter: false,
     path: `/srv/books/${sha256.slice(0, 2)}/Autumn Lamp.cbz`,
     height: 1600,
     how: 'name',

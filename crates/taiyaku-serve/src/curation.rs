@@ -74,6 +74,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use rusqlite::OptionalExtension;
 use taiyaku_library::derive::{self, DeriveReport};
 use taiyaku_library::proposals::{self, Filter, Offer, ProposedRule};
 use taiyaku_library::{copies, lease, matches};
@@ -801,11 +802,18 @@ pub(crate) async fn pick_copy(
     // `split_match`'s reasoning.
     let picked = tokio::task::spawn_blocking(move || {
         deriving(&state, "show this copy again", |conn| {
-            let others = others_in_the_set(conn, &work, &edition, &sha256)?.ok_or_else(|| {
-                NoAnswer::Absent(format!(
-                    "edition {edition} of work {work} holds no copy {sha256}"
-                ))
-            })?;
+            let (work_id, others) =
+                others_in_the_set(conn, &work, &edition, &sha256)?.ok_or_else(|| {
+                    NoAnswer::Absent(format!(
+                        "edition {edition} of work {work} holds no copy {sha256}"
+                    ))
+                })?;
+            if copies::holds_chapter(conn, work_id, &edition, &sha256).map_err(NoAnswer::Failed)? {
+                return Err(NoAnswer::Refused(format!(
+                    "copy {sha256} of edition {edition} of work {work} holds a chapter, and a \
+                     volume's own file is always the copy shown"
+                )));
+            }
             copies::put_pick(conn, &sha256, Some(by), &others).map_err(NoAnswer::Failed)
         })
     })
@@ -855,54 +863,47 @@ pub(crate) async fn unpick_copy(
     }
 }
 
-/// The digests of the copies in edition `key` of work `slug`'s set besides
-/// `sha256`, members' and spares', where `sha256` is one of that edition's:
-/// with the set's copies each an edition of their own, every edition of the
-/// set's, so a pick from any of them leaves the set one pick, and Use the
-/// automatic pick hands it to the automatic order rather than to an older
-/// pick. `None` where the store holds no such edition or it holds no copy
-/// of `sha256`.
+/// The work id and the digests of the copies in edition `key` of work `slug`'s
+/// set besides `sha256`, members' and spares', where `sha256` is one of that
+/// edition's: with the set's copies each an edition of their own, every edition
+/// of the set's, so a pick from any of them leaves the set one pick, and Use
+/// the automatic pick hands it to the automatic order rather than to an older
+/// pick. `None` where the store holds no such edition or it holds no copy of
+/// `sha256`.
 fn others_in_the_set(
     conn: &rusqlite::Connection,
     slug: &str,
     key: &str,
     sha256: &str,
-) -> Result<Option<Vec<String>>, NoAnswer> {
-    let read = |sql: &str| -> Result<Vec<String>, NoAnswer> {
-        conn.prepare(sql)
-            .and_then(|mut stmt| {
-                stmt.query_map(rusqlite::params![slug, key], |r| r.get(0))?
-                    .collect()
-            })
-            .map_err(|e| NoAnswer::Failed(format!("reading edition {key} of work {slug}: {e}")))
-    };
-    let held = read(
-        "SELECT m.sha256 FROM work w
-           JOIN edition e ON e.work_id = w.id
-           JOIN member m ON m.edition_id = e.id
+) -> Result<Option<(i64, Vec<String>)>, NoAnswer> {
+    let failed = |e| NoAnswer::Failed(format!("reading edition {key} of work {slug}: {e}"));
+    let held = conn
+        .query_row(
+            "SELECT w.id FROM work w JOIN edition e ON e.work_id = w.id
           WHERE w.slug = ?1 AND e.key = ?2
-         UNION
-         SELECT s.sha256 FROM work w
-           JOIN edition e ON e.work_id = w.id
-           JOIN spare s ON s.edition_id = e.id
-          WHERE w.slug = ?1 AND e.key = ?2",
-    )?;
-    if !held.iter().any(|digest| digest == sha256) {
+            AND (EXISTS (SELECT 1 FROM member m WHERE m.edition_id = e.id AND m.sha256 = ?3)
+              OR EXISTS (SELECT 1 FROM spare s WHERE s.edition_id = e.id AND s.sha256 = ?3))",
+            rusqlite::params![slug, key, sha256],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    let Some(work_id) = held else {
         return Ok(None);
-    }
-    let set = read(
-        "WITH chosen AS (SELECT e.work_id, COALESCE(e.copy_of, e.key) AS set_key
-                           FROM work w JOIN edition e ON e.work_id = w.id
-                          WHERE w.slug = ?1 AND e.key = ?2),
+    };
+    let others = conn.prepare(
+        "WITH chosen AS (SELECT work_id, COALESCE(copy_of, key) AS set_key FROM edition
+                          WHERE work_id = ?1 AND key = ?2),
               apart AS (SELECT e.id FROM edition e JOIN chosen c ON c.work_id = e.work_id
                          WHERE e.key = c.set_key OR e.copy_of = c.set_key)
-         SELECT m.sha256 FROM member m WHERE m.edition_id IN (SELECT id FROM apart)
+         SELECT m.sha256 FROM member m WHERE m.edition_id IN (SELECT id FROM apart) AND m.sha256 != ?3
          UNION
-         SELECT s.sha256 FROM spare s WHERE s.edition_id IN (SELECT id FROM apart)",
-    )?;
-    Ok(Some(
-        set.into_iter().filter(|digest| digest != sha256).collect(),
-    ))
+         SELECT s.sha256 FROM spare s WHERE s.edition_id IN (SELECT id FROM apart) AND s.sha256 != ?3",
+    ).and_then(|mut stmt| {
+        stmt.query_map(rusqlite::params![work_id, key, sha256], |r| r.get(0))?
+            .collect()
+    }).map_err(failed)?;
+    Ok(Some((work_id, others)))
 }
 
 /// `Ok` where pair `id` is stored.

@@ -142,7 +142,8 @@ pub fn reach(conn: &Connection) -> Result<HashMap<i64, BTreeSet<i64>>, String> {
 }
 
 /// Every file that takes part, by digest: the only member of its edition, in a
-/// work with a volume, with a `whole` fingerprint of `fingerprint_version`,
+/// work with a volume, never a chapter entry, whose hand number only places it
+/// in its series, with a `whole` fingerprint of `fingerprint_version`,
 /// under a directory (its own or a copy's) a library with matching on
 /// reaches ([`reach`]). One per digest, the first such member's: the lookup
 /// and the pair store know a file by its digest, and a digest paired with
@@ -185,6 +186,7 @@ pub fn participants(
                JOIN work w ON w.id = e.work_id
                JOIN fingerprint f ON f.sha256 = m.sha256
               WHERE f.outcome = 'whole' AND f.version = ?1 AND w.volume IS NOT NULL
+                AND w.chapter_entry = 0
                 AND (SELECT count(*) FROM member o WHERE o.edition_id = m.edition_id) = 1
               ORDER BY m.sha256, m.id",
         )

@@ -2667,6 +2667,30 @@ async fn a_scan_report_counts_the_alignments_a_fold_left_behind() {
     );
 }
 
+#[test]
+fn the_derive_report_renders_the_two_chapter_counts() {
+    let report = taiyaku_library::derive::DeriveReport {
+        chapters_in_entries: 3,
+        chapters_by_name: 1,
+        ..Default::default()
+    };
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(json.get("chapters_in_entries"), Some(&serde_json::json!(3)));
+    assert_eq!(json.get("chapters_by_name"), Some(&serde_json::json!(1)));
+    let chapter_keys: std::collections::BTreeSet<_> = json
+        .as_object()
+        .expect("a derive report object")
+        .keys()
+        .map(String::as_str)
+        .filter(|key| key.contains("chapter"))
+        .collect();
+    assert_eq!(
+        chapter_keys,
+        ["chapters_in_entries", "chapters_by_name"].into()
+    );
+}
+
 /// O90: `unreadable` is an object naming each cause, rendered whole.
 ///
 /// **Every key, with its value, asserted by equality.** `derive_report_json`

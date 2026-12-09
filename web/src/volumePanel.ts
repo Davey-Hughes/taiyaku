@@ -82,7 +82,9 @@ export function copyGroupOf(
   if (group.slice(0, at) === 'copies') {
     const copies = editions.find((e) => e.key === key)?.copies ?? []
     if (copies.length === 0) return undefined
-    const digests = [...new Set(copies.map((c) => c.sha256))]
+    const digests = [
+      ...new Set(copies.filter((c) => !c.chapter).map((c) => c.sha256)),
+    ]
     return {
       offered: digests.map((sha256) => ({ sha256, key })),
       stored: copies.find((c) => c.picked)?.sha256 ?? AUTOMATIC,
@@ -93,10 +95,12 @@ export function copyGroupOf(
   )
   if (sets.length < 2) return undefined
   return {
-    offered: sets.map(({ key: own, set }) => ({
-      sha256: set.sha256,
-      key: own,
-    })),
+    offered: sets
+      .filter(({ set }) => !set.chapter)
+      .map(({ key: own, set }) => ({
+        sha256: set.sha256,
+        key: own,
+      })),
     stored: sets.find(({ set }) => set.picked)?.set.sha256 ?? AUTOMATIC,
   }
 }

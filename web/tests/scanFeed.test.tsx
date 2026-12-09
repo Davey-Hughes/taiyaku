@@ -1455,8 +1455,8 @@ describe('stepLine', () => {
 
   it('words the match pass’s count as it stands, with no noun after it', () => {
     expect([matchPass(), matchPass({ of: null })].map(stepLine)).toEqual([
-      'Matching volumes · 3 of 12',
-      'Matching volumes · 3',
+      'Matching editions · 3 of 12',
+      'Matching editions · 3',
     ])
   })
 
@@ -1479,7 +1479,7 @@ describe('stepLine', () => {
       'Writing works',
       'Finishing',
       'Fingerprinting pages',
-      'Matching volumes',
+      'Matching editions',
     ])
   })
 })

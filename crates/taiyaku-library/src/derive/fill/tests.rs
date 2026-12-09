@@ -28,12 +28,12 @@ use crate::{Library, NOTES_VERSION, Note, Notes, Progress, derive, scan};
 const ALPHA: &str = "Alpha/Alpha v01.cbz";
 const BETA: &str = "Beta/Beta v01.cbz";
 const GAMMA: &str = "Gamma/Gamma v01";
-const C001: &str = "Alpha/Alpha - v01 - c001.cbz";
+const PART1: &str = "Alpha/Alpha - v01 - part1.cbz";
 const ALPHA_V02: &str = "Alpha/Alpha v02.cbz";
 const BETA_V02: &str = "Beta/Beta v02.cbz";
 const GAMMA_CBZ: &str = "Gamma/Gamma v01.cbz";
-const DELTA_C001: &str = "Delta/Delta - v01 - c001.cbz";
-const DELTA_C002: &str = "Delta/Delta - v01 - c002.cbz";
+const DELTA_PART1: &str = "Delta/Delta - v01 - part1.cbz";
+const DELTA_PART2: &str = "Delta/Delta - v01 - part2.cbz";
 const ONESHOT: &str = "Oneshot/Some Oneshot.cbz";
 
 /// Hashes one entry as the filling derive's queue will: the digest
@@ -125,6 +125,268 @@ fn a_pass_holds_back_a_volume_until_its_file_in_every_directory_is_hashed() {
     assert_eq!(hub, "en", "the hub one derive gives");
 }
 
+/// A new series' chapters make one entry, so a pass holds the entry back while
+/// any of them is still to hash, as it holds back a volume, and writes it once,
+/// whole: written with c001 alone, it would be rewritten under its readers
+/// when c002 arrived.
+#[test]
+fn an_early_pass_holds_back_an_entry_until_its_new_chapter_is_hashed() {
+    let (c001, c002) = ("S/S - c001.cbz", "S/S - c002.cbz");
+    let tree = crate::tests::tempdir("fill-held-entry");
+    write_archive(&tree.path().join(c001), 2);
+    write_archive(&tree.path().join(c002), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    hash_now(&conn, &root, c001);
+
+    let first = pass(&conn);
+
+    assert_eq!(
+        (
+            first,
+            scalar(&conn, "SELECT count(*) FROM work"),
+            scalar(&conn, "SELECT count(*) FROM series"),
+        ),
+        (Outcome::Done(0), 0, 0),
+        "c002 is still to hash: no entry is written with c001 alone, and no series shows"
+    );
+
+    hash_now(&conn, &root, c002);
+    let second = pass(&conn);
+
+    assert_eq!(second, Outcome::Done(1), "both chapters are hashed");
+    let path = |rel_path: &str| tree.path().join(rel_path).to_string_lossy().into_owned();
+    assert_eq!(
+        (
+            scalar(&conn, "SELECT count(*) FROM work WHERE chapter_entry = 1"),
+            member_paths(&conn),
+        ),
+        (1, vec![path(c001), path(c002)]),
+        "S's entry, holding both"
+    );
+}
+
+/// An entry already written is left to the full derive: while a chapter it
+/// gains is still to hash, its key waits; once hashed, a work stands at the
+/// entry's address (rule 2), which is all that holds it where every chapter
+/// is new, its old ones gone, and no member holds the bytes.
+#[test]
+fn an_early_pass_leaves_an_entry_already_written_to_the_full_derive() {
+    let (c001, c002, c003) = ("S/S - c001.cbz", "S/S - c002.cbz", "S/S - c003.cbz");
+    for every_chapter_changes in [false, true] {
+        let tree = crate::tests::tempdir("fill-written-entry");
+        write_archive(&tree.path().join(c001), 2);
+        write_archive(&tree.path().join(c002), 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        derive::derive(&conn).expect("derives");
+        let entry = scalar(&conn, "SELECT id FROM work WHERE chapter_entry = 1");
+        let path = |rel_path: &str| tree.path().join(rel_path).to_string_lossy().into_owned();
+        let before = member_paths(&conn);
+        assert_eq!(before, [path(c001), path(c002)], "the fixture: S's entry");
+        if every_chapter_changes {
+            for gone in [c001, c002] {
+                std::fs::remove_file(tree.path().join(gone)).expect("the old chapter goes");
+            }
+        }
+        write_archive(&tree.path().join(c003), 4);
+        scan::scan_root(&conn, &root).expect("rescans");
+
+        for hashed in [false, true] {
+            if hashed {
+                hash_now(&conn, &root, c003);
+            }
+            assert_eq!(
+                (pass(&conn), member_paths(&conn)),
+                (Outcome::Done(0), before.clone()),
+                "every chapter changes: {every_chapter_changes}, c003 hashed: {hashed}; \
+                 the pass leaves the entry as it stands"
+            );
+        }
+
+        derive::derive(&conn).expect("derives");
+        let after = if every_chapter_changes {
+            vec![path(c003)]
+        } else {
+            vec![path(c001), path(c002), path(c003)]
+        };
+        assert_eq!(
+            (
+                scalar(&conn, "SELECT id FROM work WHERE chapter_entry = 1"),
+                member_paths(&conn)
+            ),
+            (entry, after),
+            "every chapter changes: {every_chapter_changes}; the full derive writes the \
+             entry's row"
+        );
+    }
+}
+
+/// A pass holds back the group a full derive files an unhashed file naming a
+/// volume and a chapter in. Where a library matching by content reaches it,
+/// that is its series' entry, so volume 1 is written and the entry, holding
+/// c001 alone so far, is not; where none does, volume 1, which it joins by
+/// name, so the entry is written and volume 1 is not.
+#[test]
+fn an_early_pass_holds_back_the_entry_for_an_unhashed_volume_and_chapter_file() {
+    let (volume, chapter, both) = ("S/S - v01.cbz", "S/S - c001.cbz", "S/S - v01 c002.cbz");
+    for matching in [true, false] {
+        let tree = crate::tests::tempdir("fill-held-volume-and-chapter");
+        write_archive(&tree.path().join(volume), 4);
+        write_archive(&tree.path().join(chapter), 2);
+        write_archive(&tree.path().join(both), 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        crate::libraries::set_match_by_content(&conn, root.libraries[0], matching)
+            .expect("switches matching");
+        hash_now(&conn, &root, volume);
+        hash_now(&conn, &root, chapter);
+
+        let outcome = pass(&conn);
+
+        let written: Vec<(Option<f64>, bool)> = conn
+            .prepare("SELECT volume, chapter_entry FROM work")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .expect("reads the works");
+        let expected = if matching {
+            (Some(1.0), false)
+        } else {
+            (None, true)
+        };
+        assert_eq!(
+            (outcome, written),
+            (Outcome::Done(1), vec![expected]),
+            "matching {matching}: the one work written"
+        );
+    }
+}
+
+#[test]
+fn matching_off_an_early_pass_does_not_write_an_entry_that_can_gain_or_lose_a_chapter() {
+    let (volume, chapter, both) = ("S/S - v01.cbz", "S/S - c001.cbz", "S/S - v01 c002.cbz");
+    for volume_waits in [false, true] {
+        let tree = crate::tests::tempdir("fill-vc-without-a-hashed-volume");
+        write_archive(&tree.path().join(chapter), 2);
+        write_archive(&tree.path().join(both), 3);
+        if volume_waits {
+            write_archive(&tree.path().join(volume), 4);
+        }
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        crate::libraries::set_match_by_content(&conn, root.libraries[0], false)
+            .expect("switches matching off");
+        hash_now(&conn, &root, chapter);
+        if volume_waits {
+            hash_now(&conn, &root, both);
+        }
+
+        assert_eq!(
+            pass(&conn),
+            Outcome::Done(0),
+            "volume waits: {volume_waits}; neither the entry nor the volume is ready"
+        );
+    }
+}
+
+#[test]
+fn matching_off_an_unhashed_extra_or_range_waits_on_the_entry_not_its_held_volume() {
+    for special in [
+        "S/S - v01 c002.5.cbz",
+        "S/S - v01 c002_extra.cbz",
+        "S/S - v01 c002-003.cbz",
+    ] {
+        let (volume, chapter) = ("S/S - v01.cbz", "S/S - c001.cbz");
+        let tree = crate::tests::tempdir("fill-extra-or-range");
+        for path in [volume, chapter, special] {
+            write_archive(&tree.path().join(path), 2);
+        }
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        crate::libraries::set_match_by_content(&conn, root.libraries[0], false)
+            .expect("switches matching off");
+        hash_now(&conn, &root, volume);
+        hash_now(&conn, &root, chapter);
+
+        assert_eq!(pass(&conn), Outcome::Done(1), "{special}: early pass");
+        assert_eq!(
+            scalar(&conn, "SELECT count(*) FROM work WHERE volume = 1"),
+            1,
+            "{special}: the volume is ready"
+        );
+        assert_eq!(
+            scalar(&conn, "SELECT count(*) FROM work WHERE chapter_entry = 1"),
+            0
+        );
+
+        hash_now(&conn, &root, special);
+        assert_eq!(pass(&conn), Outcome::Done(1));
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT count(*) FROM member JOIN edition ON edition.id = member.edition_id
+             JOIN work ON work.id = edition.work_id WHERE work.chapter_entry = 1"
+            ),
+            2
+        );
+    }
+}
+
+#[test]
+fn an_unhashed_chapter_waits_on_its_entry_when_its_volume_file_is_an_alias() {
+    let (first, alias) = ("S/S - v17.cbz", "S/S - v18.cbz");
+    let (loose, named) = ("S/S - c170.cbz", "S/S - v18 c171.cbz");
+    let tree = crate::tests::tempdir("fill-aliased-volume");
+    for path in [first, loose, named] {
+        write_archive(&tree.path().join(path), 2);
+    }
+    std::fs::copy(tree.path().join(first), tree.path().join(alias)).expect("adds the alias");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    crate::libraries::set_match_by_content(&conn, root.libraries[0], false)
+        .expect("switches matching off");
+    for path in [first, alias, loose] {
+        hash_now(&conn, &root, path);
+    }
+
+    assert_eq!(
+        pass(&conn),
+        Outcome::Done(1),
+        "only the alias's primary volume is ready"
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM work WHERE volume = 17"),
+        1
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM work WHERE chapter_entry = 1"),
+        0
+    );
+
+    hash_now(&conn, &root, named);
+    assert_eq!(pass(&conn), Outcome::Done(1), "the entry is now whole");
+    assert_eq!(
+        scalar(&conn, "SELECT count(*) FROM work WHERE volume = 18"),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT count(*) FROM member JOIN edition ON edition.id = member.edition_id
+             JOIN work ON work.id = edition.work_id WHERE work.chapter_entry = 1"
+        ),
+        2
+    );
+}
+
 /// Design §7: a pass opens no file. An entry still to hash is neither hashed
 /// nor written, and the pass reports no step: it runs inside the job's
 /// Hashing step, whose count its own figures would overwrite.
@@ -166,14 +428,14 @@ fn a_pass_writes_a_volume_without_its_new_file_in_a_frozen_directory() {
     let paused = crate::tests::tempdir("fill-frozen-paused");
     let scanned = crate::tests::tempdir("fill-frozen-scanned");
     write_archive(&paused.path().join(ALPHA), 3);
-    write_archive(&scanned.path().join(C001), 2);
+    write_archive(&scanned.path().join(PART1), 2);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     // P first, so the frozen directory is the one read first.
     let p = scanned_root(&conn, paused.path(), None);
     pause(&conn, &p);
     let s = scanned_root(&conn, scanned.path(), None);
-    hash_now(&conn, &s, C001);
+    hash_now(&conn, &s, PART1);
 
     let outcome = early_pass(
         &conn,
@@ -186,7 +448,7 @@ fn a_pass_writes_a_volume_without_its_new_file_in_a_frozen_directory() {
     assert_eq!(outcome, Outcome::Done(1), "P's new file holds nothing back");
     assert_eq!(
         member_paths(&conn),
-        [scanned.path().join(C001).to_string_lossy()],
+        [scanned.path().join(PART1).to_string_lossy()],
         "S's file is the volume's only member"
     );
     let written = standing(&conn);
@@ -394,18 +656,18 @@ fn a_pass_leaves_a_new_volume_whose_bytes_a_work_already_holds() {
     let was = rows(&conn);
     let placed: Vec<_> = was.keys().map(|&id| (id, work(&conn, id))).collect();
     let held = [ALPHA, BETA].map(|file| digest(&conn, &root, file));
-    for (from, to) in [(ALPHA, GAMMA_CBZ), (BETA, DELTA_C002)] {
+    for (from, to) in [(ALPHA, GAMMA_CBZ), (BETA, DELTA_PART2)] {
         let to = tree.path().join(to);
         std::fs::create_dir_all(to.parent().expect("a directory")).expect("mkdir");
         std::fs::rename(tree.path().join(from), to).expect("moves the file");
     }
-    write_archive(&tree.path().join(DELTA_C001), 2);
+    write_archive(&tree.path().join(DELTA_PART1), 2);
     scan::scan_root(&conn, &root).expect("rescan");
-    for file in [GAMMA_CBZ, DELTA_C001, DELTA_C002] {
+    for file in [GAMMA_CBZ, DELTA_PART1, DELTA_PART2] {
         hash_now(&conn, &root, file);
     }
     assert_eq!(
-        [GAMMA_CBZ, DELTA_C002].map(|file| digest(&conn, &root, file)),
+        [GAMMA_CBZ, DELTA_PART2].map(|file| digest(&conn, &root, file)),
         held,
         "the fixture: Gamma's file and Delta's second hold Alpha's and Beta's bytes"
     );
@@ -1057,12 +1319,11 @@ fn work_holding(shot: &Shot, path: &std::path::Path) -> (i64, WorkRow) {
     (*id, row.clone())
 }
 
-/// Rule 3's stray holds only for an entry the pass waits on, one the queue
-/// has still to hash or found gone. A chapter with no volume is not queued
-/// and no derive of the job stages it, so at raw 5's page count beside raw 4
-/// it names nothing and raw 4 is written early, at the pass before raw 6,
-/// which is at another count. Counted, every such chapter file would hold its
-/// directory back to the full derive.
+/// A chapter with no volume is queued and hashed as any member is, a member
+/// of its series' chapter entry, whose key sorts before the volumes'. The pass
+/// after it waits on raw 4 at raw 5's page count, which names Oshinoko/ (rule
+/// 3's stray) and holds the entry back; the pass after raw 4 writes raw 4 and
+/// the entry together, before raw 6, which is at another count.
 #[test]
 fn a_pass_writes_a_volume_beside_a_chapter_file_of_a_gone_matched_files_page_count() {
     let (shelf, library, shelved) = beside_a_stray("fill-stray-chapter");
@@ -1076,13 +1337,13 @@ fn a_pass_writes_a_volume_beside_a_chapter_file_of_a_gone_matched_files_page_cou
     let report = derive::done(fill(&conn, &probe, Duration::ZERO)).expect("the job ends");
 
     assert_eq!(
-        report.unattached_chapter_dirs, 1,
+        report.chapters_in_entries, 1,
         "the fixture: a chapter with no volume"
     );
     assert_eq!(
         probe.recording.written_so_far(),
-        [1],
-        "raw 4 is written early beside the chapter"
+        [2],
+        "raw 4 is written early with the chapter's entry, once raw 4 is hashed"
     );
     let raw4 = shelf.path("Raw", &oshinoko(4));
     assert_eq!(
@@ -1092,12 +1353,13 @@ fn a_pass_writes_a_volume_beside_a_chapter_file_of_a_gone_matched_files_page_cou
     );
 }
 
-/// A chapter's folder of loose images is no volume: the queue does not hash
-/// it and no derive of the job stages it, so totalling raw 5's page count
-/// beside raw 4 it names nothing and raw 4 is written early. A folder volume
-/// is queued and holds until hashed
-/// ([`a_pass_leaves_a_volume_beside_a_joined_folder_renamed_in_its_directory`]);
-/// counted, any folder at a stray's count would hold its parent back.
+/// A chapter's directory of loose images is queued and hashed as a directory
+/// volume is, a member of its series' chapter entry, whose key sorts before
+/// the volumes' (the volume's case is
+/// [`a_pass_leaves_a_volume_beside_a_joined_folder_renamed_in_its_directory`]).
+/// The pass after it waits on raw 4 at raw 5's page count, which names
+/// Oshinoko/ and holds the entry back; the pass after raw 4 writes raw 4 and
+/// the entry together.
 #[test]
 fn a_pass_writes_a_volume_beside_a_chapters_folder_of_a_gone_matched_files_page_count() {
     let (shelf, library, shelved) = beside_a_stray("fill-stray-chapter-folder");
@@ -1111,13 +1373,13 @@ fn a_pass_writes_a_volume_beside_a_chapters_folder_of_a_gone_matched_files_page_
     let report = derive::done(fill(&conn, &probe, Duration::ZERO)).expect("the job ends");
 
     assert_eq!(
-        report.unattached_chapter_dirs, 1,
+        report.chapters_in_entries, 1,
         "the fixture: a chapter's folder with no volume"
     );
     assert_eq!(
         probe.recording.written_so_far(),
-        [1],
-        "raw 4 is written early beside the chapter's folder"
+        [2],
+        "raw 4 is written early with the chapter directory's entry, once raw 4 is hashed"
     );
     let raw4 = shelf.path("Raw", &oshinoko(4));
     assert_eq!(
@@ -1157,44 +1419,72 @@ fn a_pass_leaves_a_volume_beside_a_file_of_a_strays_page_count_the_queue_found_g
     );
 }
 
-/// An entry the pass does not wait on names nothing though the job hashes it.
-/// Inner, at Manga's series directory, reads `S 01.cbz` as a chapter with no
-/// volume, since a file it read in no series would be a work of its own, so
-/// it makes no member of it; its digest is a stray once Manga excludes `S/`.
-/// The queue passes it over, so volume 5 beside it is written early, and the
-/// full derive's tail, which hashes an entry a member names by path, gives it
-/// the stray digest after the job's last report. Held, volume 5 would wait for
-/// an entry no derive of the job stages.
-#[test]
-fn a_pass_writes_a_volume_beside_a_file_only_the_full_derives_tail_hashes() {
-    let (top, library, manga) = crate::scan::tests::manga_holding(
-        "fill-stray-tail",
-        &[("S/S 01.cbz", 3), ("T/T v01.cbz", 3)],
-    );
-    let conn = library.conn();
-    let stray = digest(&conn, &manga, "S/S 01.cbz");
-    pair(&conn, &stray, &digest(&conn, &manga, "T/T v01.cbz"), 0.95);
-    conn.execute(
-        "UPDATE root SET exclude_globs = 'S/' WHERE id = ?1",
-        [manga.id],
-    )
-    .expect("Manga excludes S/");
+/// Manga's book `S Sketches`, a directory of [`SKETCHES_PAGES`] pages, and
+/// `T/T v01.cbz`, derived; then Manga excludes `S/`, Inner is added at
+/// `m/S`, and a volume is dropped inside the sketches. Holding a member, the
+/// sketches are none to Inner (`Produces::Deferred`), so no derive of the job
+/// stages their entry and only the full derive's tail hashes it, for the book
+/// Manga made of them. Each of `volumes` is written beside them, and both
+/// directories are walked. Answers the sketches' digest as Manga took it.
+fn sketches_only_the_tail_hashes(
+    label: &str,
+    volumes: &[(&str, usize)],
+) -> (TempDir, Library, scan::Root, scan::Root, String) {
+    let (top, library, manga) = crate::scan::tests::manga_holding(label, &[("T/T v01.cbz", 3)]);
+    let (inner, sketches) = {
+        let conn = library.conn();
+        write_pages(&top.path().join("m/S/S Sketches"), SKETCHES_PAGES);
+        scan::scan_root(&conn, &manga).expect("Manga walks the sketches");
+        derive::derive(&conn).expect("Manga makes a book of them");
+        let sketches = digest(&conn, &manga, "S/S Sketches");
+        conn.execute(
+            "UPDATE root SET exclude_globs = 'S/' WHERE id = ?1",
+            [manga.id],
+        )
+        .expect("Manga excludes S/");
+        let inner = scan::add_root_checked_in(
+            &conn,
+            &manga.path.join("S"),
+            scan::InLibrary::Named("Inner"),
+        )
+        .expect("adds Inner")
+        .root;
+        write_archive(&top.path().join("m/S/S Sketches/S - v07.cbz"), 1);
+        for (rel_path, pages) in volumes {
+            write_archive(&top.path().join("m/S").join(rel_path), *pages);
+        }
+        (inner, sketches)
+    };
     let manga = scan::Root {
         exclude_globs: Some("S/".to_string()),
         ..manga
     };
-    let inner = scan::add_root_checked_in(
-        &conn,
-        &manga.path.join("S"),
-        scan::InLibrary::Named("Inner"),
-    )
-    .expect("adds Inner")
-    .root;
-    crate::scan::tests::read_bare_numbers_as_chapters(&conn, &inner);
-    write_archive(&top.path().join("m/S/S - v05.cbz"), 2);
-    write_archive(&top.path().join("m/S/S - v06.cbz"), 4);
-    scan::scan_root(&conn, &manga).expect("Manga drops S/");
-    scan::scan_root(&conn, &inner).expect("Inner walks S");
+    {
+        let conn = library.conn();
+        scan::scan_root(&conn, &manga).expect("Manga drops S/");
+        scan::scan_root(&conn, &inner).expect("Inner walks S");
+    }
+    (top, library, manga, inner, sketches)
+}
+
+/// The page count of the sketches in [`sketches_only_the_tail_hashes`], a
+/// stray's where a match names their digest.
+const SKETCHES_PAGES: usize = 3;
+
+/// An entry the pass does not wait on names nothing though the job hashes it.
+/// Inner, at Manga's series directory, reads `S Sketches`, the book Manga
+/// made of a directory of pages, as no member once a volume is dropped inside
+/// it ([`sketches_only_the_tail_hashes`]); its digest is a stray once Manga
+/// excludes `S/`. The queue passes it over, so volume 5 beside it is written
+/// early, and the full derive's tail, which hashes an entry a member names by
+/// path, gives it the stray digest after the job's last report. Held, volume 5
+/// would wait for an entry no derive of the job stages.
+#[test]
+fn a_pass_writes_a_volume_beside_a_file_only_the_full_derives_tail_hashes() {
+    let (top, library, manga, inner, stray) =
+        sketches_only_the_tail_hashes("fill-stray-tail", &[("S - v05.cbz", 2), ("S - v06.cbz", 4)]);
+    let conn = library.conn();
+    pair(&conn, &stray, &digest(&conn, &manga, "T/T v01.cbz"), 0.95);
     assert_eq!(
         hashed_under(&conn, &inner),
         Vec::<String>::new(),
@@ -1206,36 +1496,37 @@ fn a_pass_writes_a_volume_beside_a_file_only_the_full_derives_tail_hashes() {
 
     assert_eq!(
         probe.recording.written_so_far(),
-        [1],
-        "volume 5 is written early beside S 01.cbz"
+        [1, 2],
+        "volume 5 is written early beside S Sketches, and volume 6 at the pass after it"
     );
     assert_eq!(
-        (probe.digested(), digest(&conn, &inner, "S 01.cbz")),
+        (probe.digested(), digest(&conn, &inner, "S Sketches")),
         (
             vec![
                 (inner.id, "S - v05.cbz".to_owned()),
                 (inner.id, "S - v06.cbz".to_owned()),
+                (inner.id, "S Sketches/S - v07.cbz".to_owned()),
             ],
             stray,
         ),
-        "the queue hashes the two volumes alone, and the tail gives S 01.cbz the stray digest"
+        "the queue hashes the three volumes alone, and the tail gives S Sketches the stray digest"
     );
     let volume5 = top.path().join("m/S/S - v05.cbz");
     assert_eq!(
         work_holding(&shot(&conn), &volume5),
         work_holding(probe.shots().last().expect("a pass wrote"), &volume5),
-        "volume 5's work at the job's end is the one the pass wrote beside S 01.cbz"
+        "volume 5's work at the job's end is the one the pass wrote beside S Sketches"
     );
 }
 
 /// `Waiting` keys an entry by its root as well as its `rel_path`. A rule on
-/// the raws alone reads a chapter's number as a volume, so the raws' file of
-/// a path is queued and waited on while the English file of that path, a
-/// chapter with no volume, is not. Both are at raw 5's page count, and
-/// English 2 beside the English one is written early, at the pass before the
-/// raws' file is hashed. Keyed by path alone, where the key is built or where
-/// it is compared, a file no derive of the job stages would hold its
-/// directory back whenever another root's file of its path waits.
+/// the raws alone gives the chapter a volume number too. The raws already
+/// hold volume 9's own file and matching is off, so their chapter holds back
+/// volume 9. The English chapter has no volume and is already hashed, so the
+/// entry and English 2 can be written before the raw chapter is hashed.
+/// An unhashed file that does not wait at all is covered separately:
+/// [`an_entry_a_pass_waits_on_names_its_directory_under_its_own_root_alone`]
+/// makes that waiting set by hand.
 #[test]
 fn a_pass_writes_a_volume_beside_a_file_whose_path_waits_under_another_root() {
     let (shelf, library, shelved) = beside_a_stray("fill-stray-roots-job");
@@ -1248,11 +1539,17 @@ fn a_pass_writes_a_volume_beside_a_file_whose_path_waits_under_another_root() {
     .expect("a rule on the raws alone");
     let chapter = "Same/Same - c009.cbz";
     let volume = "Same/Same v02.cbz";
+    let raw_volume = "Same/Same v09.cbz";
     write_archive(&shelf.path("Raw", chapter), 3);
+    write_archive(&shelf.path("Raw", raw_volume), 4);
     write_archive(&shelf.path("Volumes", chapter), 3);
     write_archive(&shelf.path("Volumes", volume), 4);
     scan::scan_root(&conn, &shelved.raw).expect("walks the raws");
     scan::scan_root(&conn, &shelved.volumes).expect("walks the English");
+    crate::libraries::set_match_by_content(&conn, shelved.raw.libraries[0], false)
+        .expect("switches matching off");
+    hash_now(&conn, &shelved.raw, raw_volume);
+    hash_now(&conn, &shelved.volumes, chapter);
     let probe = Probe::new(&conn);
 
     derive::done(fill(&conn, &probe, Duration::ZERO)).expect("the job ends");
@@ -1268,9 +1565,9 @@ fn a_pass_writes_a_volume_beside_a_file_whose_path_waits_under_another_root() {
     );
     assert_eq!(
         probe.recording.written_so_far(),
-        [1],
-        "English 2 is written early beside a file the pass does not wait on, though the raws' \
-         file of its path waits"
+        [2],
+        "English 2, and Same's entry holding the English file of the path, are written early \
+         beside a file the pass does not wait on, though the raws' file of its path waits"
     );
 }
 
@@ -2856,35 +3153,35 @@ fn v01(series: &str, key: &str, members: &[&str], spares: &[&str], reach: &[&str
     )
 }
 
-/// Foo v01 of two chapter files under A, and a byte copy of chapter `part`
+/// Foo v01 of two part files under A, and a byte copy of part `part`
 /// at Spare/Spare v01.cbz under A or (`elsewhere`) B, one library. The store
 /// holds the copy as one from before copies: the one member of a work of its
-/// own, Spare v1, no spare row, no `member_root` row of B on the chapter, and
-/// a place and a note on Spare v1 at slot 2. Answers the chapters' and the
+/// own, Spare v1, no spare row, no `member_root` row of B on the part, and
+/// a place and a note on Spare v1 at slot 2. Answers the parts' and the
 /// copy's paths, A's and B's, and Foo v01's and Spare v1's works.
-fn a_chapter_copied_as_a_work_of_its_own(
+fn a_part_copied_as_a_work_of_its_own(
     label: &str,
     part: &str,
     elsewhere: bool,
 ) -> (TempDir, Library, [String; 3], [String; 2], [i64; 2]) {
     let tree = crate::tests::tempdir(label);
     let top = tree.path().to_path_buf();
-    let chapter = |name: &str| {
+    let part_file = |name: &str| {
         top.join("A")
             .join("Foo")
             .join(format!("Foo v01 {name}.cbz"))
     };
-    write_archive(&chapter("c001"), 3);
-    write_archive(&chapter("c002"), 4);
+    write_archive(&part_file("part1"), 3);
+    write_archive(&part_file("part2"), 4);
     std::fs::create_dir_all(top.join("B")).expect("makes B");
     let copy = top
         .join(if elsewhere { "B" } else { "A" })
         .join("Spare")
         .join("Spare v01.cbz");
     std::fs::create_dir_all(copy.parent().expect("a directory")).expect("makes it");
-    std::fs::copy(chapter(part), &copy).expect("copies the chapter");
-    let paths =
-        [chapter("c001"), chapter("c002"), copy].map(|path| path.to_string_lossy().into_owned());
+    std::fs::copy(part_file(part), &copy).expect("copies the part");
+    let paths = [part_file("part1"), part_file("part2"), copy]
+        .map(|path| path.to_string_lossy().into_owned());
     let library = Library::open_in_memory().expect("open");
     let (roots, works) = {
         let conn = library.conn();
@@ -2902,10 +3199,10 @@ fn a_chapter_copied_as_a_work_of_its_own(
             .query_row(
                 "SELECT e.work_id, m.edition_id, m.sha256, m.pages
                    FROM member m JOIN edition e ON e.id = m.edition_id WHERE m.path = ?1",
-                [chapter(part).to_string_lossy().into_owned()],
+                [part_file(part).to_string_lossy().into_owned()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .expect("the chapter's member");
+            .expect("the part's member");
         conn.execute_batch(
             "INSERT INTO series (sort_title) VALUES ('Spare');
              INSERT INTO series_title (series_id, title, is_primary)
@@ -2946,7 +3243,7 @@ fn a_chapter_copied_as_a_work_of_its_own(
                 AND member_id IN (SELECT id FROM member WHERE edition_id = ?2)",
             rusqlite::params![b, edition],
         )
-        .expect("B off the chapter");
+        .expect("B off the part");
         conn.execute("UPDATE edition SET shown_by = NULL", [])
             .expect("no edition says why");
         let keyed = crate::project::sidecar(&conn, spare).expect("projects the work");
@@ -3004,7 +3301,7 @@ fn a_chapter_copied_as_a_work_of_its_own(
                     &[&roots[usize::from(elsewhere)]]
                 ),
             ],
-            "the fixture: Foo v01 holds both chapters and reaches A alone, and Spare v1 holds \
+            "the fixture: Foo v01 holds both parts and reaches A alone, and Spare v1 holds \
              the copy"
         );
         (roots, [foo, spare])
@@ -3061,25 +3358,25 @@ fn the_job_then_a_derive(library: &Library) -> AfterTheJob {
     )
 }
 
-/// A byte copy of one chapter of a volume of two, held by a store from before
+/// A byte copy of one part of a volume of two, held by a store from before
 /// copies as a work of its own, Spare v1: its fold is refused (O243). Beside
 /// the volume the copy is the volume's spare, so Spare v1's edition is retired
 /// and the work stands with none, its readers' rows waiting on it at their
 /// slot, the refusal saying so. Under another directory the copy is the
-/// chapter's copy there, and Spare v1 stands with its edition, its rows at the
+/// part's copy there, and Spare v1 stands with its edition, its rows at the
 /// copy's page, unfolded on every derive. No path is both a member and a
 /// spare, and a second derive writes nothing.
 #[test]
-fn a_chapters_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows() {
+fn a_parts_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows() {
     let (mut each, mut expected) = (Vec::new(), Vec::new());
     for (part, elsewhere) in [
-        ("c001", false),
-        ("c002", false),
-        ("c001", true),
-        ("c002", true),
+        ("part1", false),
+        ("part2", false),
+        ("part1", true),
+        ("part2", true),
     ] {
         let (_tree, library, paths, [a, b], [foo, spare]) =
-            a_chapter_copied_as_a_work_of_its_own("fill-chapter-work", part, elsewhere);
+            a_part_copied_as_a_work_of_its_own("fill-part-work", part, elsewhere);
         let (report, works, editions, saved_rows, written, again) = the_job_then_a_derive(&library);
 
         each.push((
@@ -3101,7 +3398,7 @@ fn a_chapters_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows(
                 again.unfoldable,
             ),
         ));
-        let [c001, c002, copy] = &paths;
+        let [part1, part2, copy] = &paths;
         let rows = |page: Option<(String, i64)>| {
             vec![
                 (("note", spare, "raw".to_owned(), 2), page.clone()),
@@ -3119,7 +3416,7 @@ fn a_chapters_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows(
                 refused.clone(),
                 (2, 0, 0),
                 vec![
-                    v01("Foo", "raw", &[c001, c002], &[], &[&a, &b]),
+                    v01("Foo", "raw", &[part1, part2], &[], &[&a, &b]),
                     v01("Spare", "raw", &[copy], &[], &[&b]),
                 ],
                 rows(Some((copy.clone(), 2))),
@@ -3137,7 +3434,7 @@ fn a_chapters_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows(
                      the work"
                 )],
                 (2, 1, 0),
-                vec![v01("Foo", "raw", &[c001, c002], &[copy], &[&a])],
+                vec![v01("Foo", "raw", &[part1, part2], &[copy], &[&a])],
                 rows(None),
                 (0, 0),
                 (0, 0, vec![]),
@@ -3146,7 +3443,7 @@ fn a_chapters_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows(
     }
     assert_eq!(
         each, expected,
-        "a copy of either chapter: beside the volume, Spare v1's fold is refused, its edition \
+        "a copy of either part: beside the volume, Spare v1's fold is refused, its edition \
          retired and counted, the copy the volume's spare, two works standing, Spare v1 with no \
          edition and its place and note still on it at slot 2, the refusal saying so; under \
          another directory, refused and nothing retired, Spare v1 holding the copy, its place \
@@ -3156,27 +3453,26 @@ fn a_chapters_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows(
     );
 }
 
-/// Foo v01 and Spare v01 of two chapter files each, under A and derived; then
-/// Spare's first chapter is overwritten with Foo's first's bytes, in a library
+/// Foo v01 and Spare v01 of two part files each, under A and derived; then
+/// Spare's first part is overwritten with Foo's first's bytes, in a library
 /// that never held a store from before copies. Foo's group sorts first and
 /// files that file its spare by bytes while Spare v1 still holds it as a
-/// member, and Spare's own group then rewrites Spare v1 as its second chapter
+/// member, and Spare's own group then rewrites Spare v1 as its second part
 /// alone. The job files the spare, so a second derive writes nothing: a spare
 /// the job left out would be written there.
 #[test]
 fn a_file_given_another_volumes_bytes_is_filed_a_spare_in_the_job_as_its_old_work_is_rewritten() {
     let tree = crate::tests::tempdir("fill-holder-rewritten");
     let top = tree.path().join("A");
-    let file =
-        |series: &str, chapter: &str| top.join(series).join(format!("{series} v01 {chapter}.cbz"));
-    let path = |series: &str, chapter: &str| file(series, chapter).to_string_lossy().into_owned();
-    for (series, chapter, pages) in [
-        ("Foo", "c001", 3),
-        ("Foo", "c002", 4),
-        ("Spare", "c001", 6),
-        ("Spare", "c002", 5),
+    let file = |series: &str, part: &str| top.join(series).join(format!("{series} v01 {part}.cbz"));
+    let path = |series: &str, part: &str| file(series, part).to_string_lossy().into_owned();
+    for (series, part, pages) in [
+        ("Foo", "part1", 3),
+        ("Foo", "part2", 4),
+        ("Spare", "part1", 6),
+        ("Spare", "part2", 5),
     ] {
-        write_archive(&file(series, chapter), pages);
+        write_archive(&file(series, part), pages);
     }
     let library = Library::open_in_memory().expect("open");
     let a = {
@@ -3192,23 +3488,23 @@ fn a_file_given_another_volumes_bytes_is_filed_a_spare_in_the_job_as_its_old_wor
                 v01(
                     "Foo",
                     "raw",
-                    &[&path("Foo", "c001"), &path("Foo", "c002")],
+                    &[&path("Foo", "part1"), &path("Foo", "part2")],
                     &[],
                     &[&a]
                 ),
                 v01(
                     "Spare",
                     "raw",
-                    &[&path("Spare", "c001"), &path("Spare", "c002")],
+                    &[&path("Spare", "part1"), &path("Spare", "part2")],
                     &[],
                     &[&a]
                 ),
             ],
-            "the fixture: Foo v01 and Spare v01 each hold their two chapters"
+            "the fixture: Foo v01 and Spare v01 each hold their two parts"
         );
-        std::fs::copy(file("Foo", "c001"), file("Spare", "c001"))
-            .expect("overwrites it with Foo's first chapter");
-        stamp_changed(&file("Spare", "c001"));
+        std::fs::copy(file("Foo", "part1"), file("Spare", "part1"))
+            .expect("overwrites it with Foo's first part");
+        stamp_changed(&file("Spare", "part1"));
         scan::scan_root(&conn, &roots[0]).expect("walks the change");
         a
     };
@@ -3238,23 +3534,23 @@ fn a_file_given_another_volumes_bytes_is_filed_a_spare_in_the_job_as_its_old_wor
                 v01(
                     "Foo",
                     "raw",
-                    &[&path("Foo", "c001"), &path("Foo", "c002")],
-                    &[&path("Spare", "c001")],
+                    &[&path("Foo", "part1"), &path("Foo", "part2")],
+                    &[&path("Spare", "part1")],
                     &[&a],
                 ),
-                v01("Spare", "raw", &[&path("Spare", "c002")], &[], &[&a]),
+                v01("Spare", "raw", &[&path("Spare", "part2")], &[], &[&a]),
             ],
             vec![],
             (0, 0),
             1,
         ),
         "the overwritten file is Foo v01's spare at the job's end, Spare v01 holds its second \
-         chapter alone, nothing folds or is retired, no path is both a member and a spare, and a \
+         part alone, nothing folds or is retired, no path is both a member and a spare, and a \
          second derive commits and changes nothing, counting the spare again"
     );
 }
 
-/// [`a_chapter_copied_as_a_work_of_its_own`] beside the volume, and a kept
+/// [`a_part_copied_as_a_work_of_its_own`] beside the volume, and a kept
 /// edition `en` on Foo v01 holding one member of the copy's bytes at a gone
 /// path, as a rule or the switch leaves one when it takes a key away and the
 /// import keeps. Spare v1's edition is `en`'s twin, though no edition the
@@ -3262,20 +3558,20 @@ fn a_file_given_another_volumes_bytes_is_filed_a_spare_in_the_job_as_its_old_wor
 /// there. The job files the copy a spare of Foo's `raw`, so a second derive
 /// writes nothing: a spare the job left out would be written there.
 #[test]
-fn a_chapters_own_work_folds_onto_a_kept_twin_and_its_copy_is_filed_a_spare_in_the_job() {
+fn a_parts_own_work_folds_onto_a_kept_twin_and_its_copy_is_filed_a_spare_in_the_job() {
     let (_tree, library, paths, [a, _], [foo, _]) =
-        a_chapter_copied_as_a_work_of_its_own("fill-kept-twin", "c001", false);
-    let [c001, c002, copy] = &paths;
-    let gone = c001.replace("c001.cbz", "c001 [EN].cbz");
+        a_part_copied_as_a_work_of_its_own("fill-kept-twin", "part1", false);
+    let [part1, part2, copy] = &paths;
+    let gone = part1.replace("part1.cbz", "part1 [EN].cbz");
     {
         let conn = library.conn();
         let (raw, sha256, root): (i64, String, i64) = conn
             .query_row(
                 "SELECT edition_id, sha256, root_id FROM member WHERE path = ?1",
-                [c001],
+                [part1],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .expect("c001's member");
+            .expect("part1's member");
         conn.execute(
             "INSERT INTO edition (work_id, key, label, language, kind, label_derived)
              SELECT work_id, 'en', 'English', 'en', kind, label_derived FROM edition WHERE id = ?1",
@@ -3315,7 +3611,7 @@ fn a_chapters_own_work_folds_onto_a_kept_twin_and_its_copy_is_filed_a_spare_in_t
             (1, 0, 0),
             vec![
                 v01("Foo", "en", &[&gone], &[], &[&a]),
-                v01("Foo", "raw", &[c001, c002], &[copy], &[&a]),
+                v01("Foo", "raw", &[part1, part2], &[copy], &[&a]),
             ],
             vec![
                 (("note", foo, "en".to_owned(), 2), page.clone()),
@@ -4590,7 +4886,7 @@ fn a_scan_jobs_cadence_waits_four_times_the_last_pass_before_the_next() {
     );
 }
 
-const C002: &str = "Alpha/Alpha - v01 - c002.cbz";
+const PART2: &str = "Alpha/Alpha - v01 - part2.cbz";
 const FAGLES: &str = "Homer/The Odyssey (Fagles)/The Odyssey (Fagles).cbz";
 const LATTIMORE: &str =
     "Homer/The Odyssey of Homer (Lattimore)/The Odyssey of Homer (Lattimore).cbz";
@@ -4605,8 +4901,8 @@ fn every_shape(label: &str) -> (TempDir, TempDir) {
     let ja = crate::tests::tempdir(&format!("{label}-ja"));
     let en = crate::tests::tempdir(&format!("{label}-en"));
     for (tree, rel_path, pages, tag) in [
-        (&en, C001, 2, "Alpha c001"),
-        (&en, C002, 3, "Alpha c002"),
+        (&en, PART1, 2, "Alpha part1"),
+        (&en, PART2, 3, "Alpha part2"),
         (&ja, BETA, 2, "Beta ja"),
         (&en, BETA, 3, "Beta en"),
         (&ja, FAGLES, 2, "Fagles"),
@@ -4864,8 +5160,9 @@ fn a_hand_document_that_does_not_read_beside_a_volume_a_pass_writes_is_reported_
 
         assert_eq!(
             recording.written_so_far(),
-            [1],
-            "a pass writes volume 1 beside its {label} document"
+            [1, 2],
+            "a pass writes volume 1 beside its {label} document, and the next volume 2, \
+             the chapter entry last in the queue and left to the full derive"
         );
         let once = Library::open_in_memory().expect("open");
         let once_conn = once.conn();
@@ -5074,8 +5371,8 @@ fn members_of(conn: &Connection, series: &str) -> Vec<String> {
     .expect("reads the members")
 }
 
-const XENO_C9: &str = "Xeno/Xeno - v01 - c9.cbz";
-const XENO_C10: &str = "Xeno/Xeno - v01 - c10.cbz";
+const XENO_PART9: &str = "Xeno/Xeno - v01 - part9.cbz";
+const XENO_PART10: &str = "Xeno/Xeno - v01 - part10.cbz";
 
 /// A reader's place or note, as `(table, work id, edition, slot)`, beside the
 /// page its slot names.
@@ -5181,19 +5478,19 @@ fn read_every_new_work(conn: &Connection) -> Vec<Saved> {
 
 /// Design §8 test 4, the second new anti-goal: a place and a note saved on a
 /// volume a pass wrote keep their work, edition and slot through the full
-/// derive, and the slot names the page it named. Xeno's `c10` sorts before
-/// `c9` by path and after it by page, and is hashed before the job, so a
-/// Xeno written while `c9` waits would begin at `c10`'s first page.
+/// derive, and the slot names the page it named. Xeno's `part10` sorts before
+/// `part9` by path and after it by page, and is hashed before the job, so a
+/// Xeno written while `part9` waits would begin at `part10`'s first page.
 #[test]
 fn a_place_saved_on_a_volume_a_pass_wrote_names_the_same_page_after_the_job() {
     let tree = crate::tests::tempdir("fill-place");
-    for (rel_path, pages) in [(ALPHA, 2), (XENO_C10, 3), (XENO_C9, 2)] {
+    for (rel_path, pages) in [(ALPHA, 2), (XENO_PART10, 3), (XENO_PART9, 2)] {
         write_archive(&tree.path().join(rel_path), pages);
     }
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = scanned_root(&conn, tree.path(), None);
-    hash_now(&conn, &root, XENO_C10);
+    hash_now(&conn, &root, XENO_PART10);
     let at_save: RefCell<Vec<Saved>> = RefCell::default();
     let probe = Probe::new(&conn).on_written(|conn| {
         at_save.borrow_mut().extend(read_every_new_work(conn));
@@ -5214,8 +5511,8 @@ fn a_place_saved_on_a_volume_a_pass_wrote_names_the_same_page_after_the_job() {
     let path = |rel_path: &str| tree.path().join(rel_path).to_string_lossy().into_owned();
     assert_eq!(
         members_of(&conn, "Xeno"),
-        [path(XENO_C9), path(XENO_C10)],
-        "the fixture: Xeno's volume begins at c9's pages"
+        [path(XENO_PART9), path(XENO_PART10)],
+        "the fixture: Xeno's volume begins at part9's pages"
     );
     assert_eq!(
         saved(&conn),
@@ -5276,8 +5573,8 @@ fn stopped(conn: &Connection, watch: &dyn Watch) {
     );
 }
 
-const BETA_C001: &str = "Beta/Beta - v01 - c001.cbz";
-const BETA_C002: &str = "Beta/Beta - v01 - c002.cbz";
+const BETA_PART1: &str = "Beta/Beta - v01 - part1.cbz";
+const BETA_PART2: &str = "Beta/Beta - v01 - part2.cbz";
 
 /// Design §8 test 8, §7 "Cancel": a cancel after a pass, while the next
 /// volume's files are hashed, leaves what a stop at that report leaves: the
@@ -5291,13 +5588,13 @@ fn a_cancel_after_a_pass_keeps_its_volumes_as_a_stop_at_that_point_would() {
     let q = crate::tests::tempdir("fill-stops-q");
     for (tree, rel_path, pages) in [
         (&r, ALPHA, 2),
-        (&r, BETA_C001, 3),
-        (&r, BETA_C002, 2),
+        (&r, BETA_PART1, 3),
+        (&r, BETA_PART2, 2),
         (&q, GAMMA_CBZ, 2),
     ] {
         write_archive(&tree.path().join(rel_path), pages);
     }
-    let stop_at: u64 = [ALPHA, BETA_C001]
+    let stop_at: u64 = [ALPHA, BETA_PART1]
         .iter()
         .map(|file| {
             std::fs::metadata(r.path().join(file))
@@ -5328,7 +5625,7 @@ fn a_cancel_after_a_pass_keeps_its_volumes_as_a_stop_at_that_point_would() {
         digests_held(&conn),
         BTreeSet::from([
             (r_root.id, ALPHA.to_string()),
-            (r_root.id, BETA_C001.to_string())
+            (r_root.id, BETA_PART1.to_string())
         ]),
         "every digest made: Alpha's file's and Beta's first"
     );
@@ -5536,9 +5833,11 @@ fn a_job_stopped_after_a_pass_and_run_again_ends_as_one_that_ran_through() {
 /// Gamma's volume is not the queue's last, so a pass can write it.
 #[test]
 fn a_file_gone_before_its_hash_holds_back_only_its_own_volume() {
-    let (tree, library) =
-        scanned_files("fill-gone", &[ALPHA, BETA_C001, BETA_C002, GAMMA_CBZ, ZETA]);
-    let gone = tree.path().join(BETA_C001);
+    let (tree, library) = scanned_files(
+        "fill-gone",
+        &[ALPHA, BETA_PART1, BETA_PART2, GAMMA_CBZ, ZETA],
+    );
+    let gone = tree.path().join(BETA_PART1);
     std::fs::remove_file(&gone).expect("Beta's first file goes");
     let conn = library.conn();
     let recording = Recording::default();
@@ -5568,7 +5867,7 @@ fn a_file_gone_before_its_hash_holds_back_only_its_own_volume() {
     );
     assert_eq!(
         members_of(&conn, "Beta"),
-        [tree.path().join(BETA_C002).to_string_lossy().into_owned()],
+        [tree.path().join(BETA_PART2).to_string_lossy().into_owned()],
         "Beta's volume of its second file alone"
     );
     assert_eq!(
@@ -5584,9 +5883,9 @@ fn a_file_gone_before_its_hash_holds_back_only_its_own_volume() {
 fn a_file_the_queue_finds_gone_is_opened_once() {
     let (tree, library) = scanned_files(
         "fill-gone-once",
-        &[ALPHA, BETA_C001, BETA_C002, GAMMA_CBZ, ZETA],
+        &[ALPHA, BETA_PART1, BETA_PART2, GAMMA_CBZ, ZETA],
     );
-    std::fs::remove_file(tree.path().join(BETA_C001)).expect("Beta's first file goes");
+    std::fs::remove_file(tree.path().join(BETA_PART1)).expect("Beta's first file goes");
     let conn = library.conn();
     crate::derive::DIGEST_OPENS.with_borrow_mut(Vec::clear);
 
@@ -5603,13 +5902,13 @@ fn a_file_the_queue_finds_gone_is_opened_once() {
     .expect("the job ends");
 
     assert_eq!(
-        crate::derive::tests::recorded(&crate::derive::DIGEST_OPENS, BETA_C001),
+        crate::derive::tests::recorded(&crate::derive::DIGEST_OPENS, BETA_PART1),
         1,
         "the queue's digest opens the gone file, and nothing after it"
     );
     assert_eq!(
         report.unreadable.vanished,
-        [tree.path().join(BETA_C001).display().to_string()],
+        [tree.path().join(BETA_PART1).display().to_string()],
         "the gone file counted vanished, once"
     );
 }
@@ -5621,7 +5920,7 @@ fn a_file_the_queue_finds_gone_is_opened_once() {
 fn a_changed_file_the_queue_finds_gone_is_opened_once_and_keeps_its_held_reading() {
     let (tree, library) = scanned_files(
         "fill-gone-held",
-        &[ALPHA, BETA_C001, BETA_C002, GAMMA_CBZ, ZETA],
+        &[ALPHA, BETA_PART1, BETA_PART2, GAMMA_CBZ, ZETA],
     );
     let conn = library.conn();
     derive::derive(&conn).expect("the first derive");
@@ -6000,36 +6299,14 @@ fn the_filling_derive_marks_each_files_directory_and_none_for_a_pass() {
 
 /// O456: the full derive a filling derive ends with marks the directory of a
 /// held member its tail hashes, through the watch that drops its Hashing
-/// reports, and none once the tail has read it. Inner reads `S 01.cbz` as a
-/// chapter with no volume, as a file it read in no series would be a work its
-/// own derive hashes, so only the tail reads it.
+/// reports, and none once the tail has read it. Inner reads `S Sketches`, the
+/// book Manga made, as no member once a volume is dropped inside it
+/// ([`sketches_only_the_tail_hashes`]), so only the tail reads it.
 #[test]
 fn the_full_derives_tail_marks_the_directory_of_a_member_it_hashes() {
-    let (top, library, manga) = crate::scan::tests::manga_holding(
-        "fill-reads-tail",
-        &[("S/S 01.cbz", 3), ("T/T v01.cbz", 3)],
-    );
+    let (_top, library, _manga, inner, _) =
+        sketches_only_the_tail_hashes("fill-reads-tail", &[("S - v05.cbz", 2)]);
     let conn = library.conn();
-    conn.execute(
-        "UPDATE root SET exclude_globs = 'S/' WHERE id = ?1",
-        [manga.id],
-    )
-    .expect("Manga excludes S/");
-    let manga = scan::Root {
-        exclude_globs: Some("S/".to_string()),
-        ..manga
-    };
-    let inner = scan::add_root_checked_in(
-        &conn,
-        &manga.path.join("S"),
-        scan::InLibrary::Named("Inner"),
-    )
-    .expect("adds Inner")
-    .root;
-    crate::scan::tests::read_bare_numbers_as_chapters(&conn, &inner);
-    write_archive(&top.path().join("m/S/S - v05.cbz"), 2);
-    scan::scan_root(&conn, &manga).expect("Manga drops S/");
-    scan::scan_root(&conn, &inner).expect("Inner walks S");
     let reads = Reads::new(&conn);
 
     derive::done(
@@ -6051,10 +6328,14 @@ fn the_full_derives_tail_marks_the_directory_of_a_member_it_hashes() {
             digested(inner.id, "S - v05.cbz"),
             Read::Marked(None),
             Read::Marked(Some(inner.id)),
-            digested(inner.id, "S 01.cbz"),
+            digested(inner.id, "S Sketches/S - v07.cbz"),
+            Read::Marked(None),
+            Read::Marked(Some(inner.id)),
+            digested(inner.id, "S Sketches"),
             Read::Marked(None),
         ],
-        "the queue's volume, then the tail's member, each under Inner's mark"
+        "the queue's two volumes with a pass between them, then the tail's member, each \
+         under Inner's mark"
     );
 }
 

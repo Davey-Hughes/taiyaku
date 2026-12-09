@@ -21,8 +21,8 @@ use crate::test_support::{
 use crate::{ServeState, fingerprint};
 
 /// A library over `<fixture>/lib` holding each of `files`, a cbz of three
-/// pages unlike every other's, walked and derived: the derive takes a
-/// volume's digest and no chapter's.
+/// pages unlike every other's, walked and derived: the derive takes the
+/// digest of each file it makes a member, a chapter's among them.
 fn scanned(tag: &str, files: &[&str]) -> (Fixture, Arc<Library>, scan::Root) {
     let fixture = Fixture::new(tag);
     let top = fixture.join("lib");
@@ -36,6 +36,21 @@ fn scanned(tag: &str, files: &[&str]) -> (Fixture, Arc<Library>, scan::Root) {
         root
     };
     (fixture, library, root)
+}
+
+/// Clear the digest the derive took of each of `rel_paths`, as a walk leaves
+/// the entry of a file it finds changed: the derive hashes every member it
+/// writes, a loose chapter among them, and a pass hashes only a file whose
+/// digest it does not know.
+fn unhashed(library: &Library, root: &scan::Root, rel_paths: &[&str]) {
+    let conn = library.conn();
+    for rel_path in rel_paths {
+        conn.execute(
+            "UPDATE scan_entry SET sha256 = NULL WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![root.id, rel_path],
+        )
+        .unwrap_or_else(|e| panic!("clears {rel_path}'s digest: {e}"));
+    }
 }
 
 /// Each of `files` under `top`, a cbz of three pages unlike every other's,
@@ -117,16 +132,17 @@ const VOLUMES: [&str; 3] = [
 ];
 const CHAPTER: &str = "Kaguya/Kaguya - c001.cbz";
 
-/// The chapter has no digest until the pass takes one, so it is read only if
-/// the pass hashes it and records it as the derive would.
+/// The chapter's digest is cleared, so it is read only if the pass hashes it
+/// and records it as the derive would.
 #[test]
 fn a_pass_fingerprints_every_due_unit_and_ends_counted() {
     let files = [VOLUMES[0], VOLUMES[1], VOLUMES[2], CHAPTER];
     let (fixture, library, root) = scanned("pass-every-unit", &files);
+    unhashed(&library, &root, &[CHAPTER]);
     assert_eq!(
         digest_at(&library, root.id, CHAPTER),
         None,
-        "the fixture: no derive hashes a chapter"
+        "the fixture: the chapter's digest is not known"
     );
     let state = state_of(Arc::clone(&library), &fixture, PassSettings::default());
 
@@ -441,6 +457,7 @@ fn a_worker_runs_niced_and_idle() {
 #[test]
 fn a_file_changed_once_hashed_is_given_no_digest() {
     let (fixture, library, root) = scanned("pass-changed-once-hashed", &[CHAPTER]);
+    unhashed(&library, &root, &[CHAPTER]);
     let due =
         fingerprints::due(&library.conn(), fingerprint::VERSION, None).expect("lists what is due");
     assert_eq!(
@@ -947,6 +964,7 @@ fn each_file_waits_out_a_reader_served_during_the_one_before() {
 #[test]
 fn a_digest_waits_for_the_job_lock() {
     let (fixture, library, root) = scanned("pass-digest-waits", &[CHAPTER]);
+    unhashed(&library, &root, &[CHAPTER]);
     let served: Arc<OnceLock<Weak<ServeState>>> = Arc::default();
     let held: Arc<Mutex<Option<test_support::HeldJob>>> = Arc::default();
     let (hashed, has_hashed) = mpsc::channel::<()>();
@@ -1425,6 +1443,7 @@ fn a_chapter_losing_coverage_as_it_is_hashed_is_read_once_covered_again(
     on: fn(&Library, &scan::Root),
 ) {
     let (fixture, library, root) = scanned(tag, &[VOLUMES[0], CHAPTER]);
+    unhashed(&library, &root, &[CHAPTER]);
     let (hold, held, release) = gate();
     let (hold_hashed, hashed, release_hashed) = gate();
     let volume = root.path.join(VOLUMES[0]);
@@ -1712,6 +1731,7 @@ fn the_chapter_is_queued_once_however_often_the_pass_is_kicked(
     arrange: impl FnOnce(&Library, &Path, PassSettings) -> PassSettings,
 ) {
     let (fixture, library, root) = scanned(tag, &[VOLUMES[0], CHAPTER]);
+    unhashed(&library, &root, &[CHAPTER]);
     let (hold, held, release) = gate();
     let volume = root.path.join(VOLUMES[0]);
     let listings = Arc::new(AtomicUsize::new(0));
@@ -2311,9 +2331,9 @@ fn a_panic_on_a_file_that_changed_stores_nothing() {
     assert_eq!(listed_order(&library), [VOLUMES[0]], "still due");
 }
 
-/// Four chapters, which no derive hashes, on the default four workers, with
-/// every file large: each hash holds its hook a while, so two hashes at once
-/// would meet there.
+/// Four chapters whose digests are cleared, on the default four workers,
+/// with every file large: each hash holds its hook a while, so two hashes at
+/// once would meet there.
 #[test]
 fn a_large_file_is_hashed_alone() {
     let chapters = [
@@ -2323,6 +2343,7 @@ fn a_large_file_is_hashed_alone() {
         "Orb/Orb - c001.cbz",
     ];
     let (fixture, library, root) = scanned("pass-hashes-alone", &chapters);
+    unhashed(&library, &root, &chapters);
     for rel_path in chapters {
         assert_eq!(
             digest_at(&library, root.id, rel_path),
@@ -2417,8 +2438,8 @@ const FOLDER: &str = "Nana/Nana - c001";
 
 /// A library holding [`SMALL`], a cbz of three pages; [`BIG`], a cbz whose
 /// size is the large-page size this returns; and [`FOLDER`], a folder whose
-/// pages `pages` writes, given that size: three chapters no derive hashes,
-/// each due with no digest, listed in `order`.
+/// pages `pages` writes, given that size: three chapters whose digests are
+/// cleared, each due with no digest, listed in `order`.
 fn lock_fixture(
     tag: &str,
     pages: impl FnOnce(&Path, usize),
@@ -2437,6 +2458,9 @@ fn lock_fixture(
         let conn = library.conn();
         scan::scan_root(&conn, &root).expect("walks the new chapters");
         derive::derive(&conn).expect("derives");
+        drop(conn);
+        unhashed(&library, &root, &[SMALL, BIG, FOLDER]);
+        let conn = library.conn();
         // The newest seen is listed first.
         for (second, rel_path) in order.iter().rev().enumerate() {
             conn.execute(
@@ -3106,9 +3130,9 @@ fn the_page_hook_is_asked_for_each_walked_page_once_and_for_no_sampled_one() {
     );
 }
 
-/// Two chapters of the same bytes, neither hashed when the pass lists them, so
-/// both are listed: the first is read and stored, and the second, once hashed,
-/// is found to hold the first's row and is not read again.
+/// Two chapters of the same bytes, each digest cleared before the pass lists
+/// them, so both are listed: the first is read and stored, and the second, once
+/// hashed, is found to hold the first's row and is not read again.
 #[test]
 fn a_copy_hashed_mid_pass_is_not_read_again_once_its_twin_is_stored() {
     const COPY: &str = "Kaguya/Kaguya - c002.cbz";
@@ -3124,6 +3148,7 @@ fn a_copy_hashed_mid_pass_is_not_read_again_once_its_twin_is_stored() {
         derive::derive(&conn).expect("derives");
         root
     };
+    unhashed(&library, &root, &[CHAPTER, COPY]);
     let due =
         fingerprints::due(&library.conn(), fingerprint::VERSION, None).expect("lists what is due");
     assert_eq!(

@@ -384,7 +384,7 @@ pub(crate) fn holes(n: usize) -> String {
 ///
 /// Reachable in the *default* configuration rather than in a corner: two roots
 /// added with `library scan --add` carry no `edition_key`, both fall back to
-/// `raw`, and derivation merges their chapter files of a volume into one edition.
+/// `raw`, and one edition then holds both roots' chapters or a volume's parts.
 fn member_clause(access: &Access) -> String {
     member_clause_for("m", access)
 }
@@ -617,21 +617,21 @@ fn aligned_clause(access: &Access, account: &Access) -> String {
 ///
 /// **One ordering for both of [`cover_work`]'s steps.** Only editions with a
 /// visible member are ranked, so a hand-set cover the grant hides is not a
-/// candidate; the hand-set work's editions rank first, then the lowest
-/// `volume` (a range after its first volume), `w.id` as the tiebreak so
-/// volume-less works answer the same row every time, then the first key.
-/// [`series`] and [`cover_target`] both read this, so for one access the grid
-/// and the `307` cannot choose different covers; a grid narrowed by `library`
-/// reads a narrower access, and its cover can differ from the `307`'s.
+/// candidate; the hand-set work's editions rank first, then the works in
+/// [`SERIES_ORDER`], the chapter entry standing as the cover only where no
+/// other work can. [`series`] and [`cover_target`] both read this, so for one
+/// access the grid and the `307` cannot choose different covers; a grid
+/// narrowed by `library` reads a narrower access, and its cover can differ.
 ///
-/// Requires `s` in scope, and is placed where the caller has no `cs`, `w`, `e`
-/// or `m` of its own, since it names its own. Contributes one
-/// [`member_clause`] group.
+/// Within the work, an edition holding no chapter comes before key order, so
+/// a chapter joined to a volume by name never stands for the volume's own
+/// file (Delivery 3). The derive writes one `copy_chapter` to every member of
+/// an edition, so any member answers for it, whatever the grant.
 ///
-/// **The `ORDER BY` reads its own `series cs`, never the caller's `s`.**
-/// SQLite 3.40 cannot resolve an outer column in a subquery's `ORDER BY` and
-/// refuses the statement with `no such column`; the SQLite this crate compiles
-/// accepts both forms, so this one keeps the statement valid on either.
+/// Requires `s` in scope where the caller has no `cs`, `w`, `e` or `m`, since
+/// it names its own. Contributes one [`member_clause`] group. The `ORDER BY`
+/// reads its own `series cs`: SQLite 3.40 cannot resolve an outer column in a
+/// subquery's `ORDER BY` and refuses the statement with `no such column`.
 fn cover_edition(access: &Access) -> String {
     let joined = member_clause(access);
     format!(
@@ -640,7 +640,10 @@ fn cover_edition(access: &Access) -> String {
            JOIN edition e ON e.work_id = w.id
           WHERE cs.id = s.id
             AND EXISTS (SELECT 1 FROM member m WHERE m.edition_id = e.id{joined})
-          ORDER BY (w.id IS cs.cover_work_id) DESC, {SERIES_ORDER}, e.key
+          ORDER BY (w.id IS cs.cover_work_id) DESC, {SERIES_ORDER},
+                   EXISTS (SELECT 1 FROM member cm
+                            WHERE cm.edition_id = e.id AND cm.copy_chapter = 1),
+                   e.key
           LIMIT 1)"
     )
 }
@@ -1269,15 +1272,14 @@ pub fn one_series(
     Ok(Some((card, works)))
 }
 
-/// The order of a series' works, over `work w`: by volume, a range after the
-/// volume it starts at and then by its end, and `w.id` last, since a range
-/// written before its first volume holds the smaller id.
+/// Sort the chapter entry last, since its missing volume would sort it first.
+/// A range follows the volume it starts at, even if it was written first.
 ///
 /// **The one spelling:** [`one_series`] lists a series in it, [`cover_edition`]
 /// falls back to its first work, and [`crate::next_volume`] takes Continue's
-/// next volume from it. Content matching's 5c and 5d, which place chapters,
-/// change it here, and Track 3's "next in series" reads it here.
-pub(crate) const SERIES_ORDER: &str = "w.volume, w.volume_end IS NOT NULL, w.volume_end, w.id";
+/// next volume from it.
+pub(crate) const SERIES_ORDER: &str =
+    "w.chapter_entry, w.volume, w.volume_end IS NOT NULL, w.volume_end, w.id";
 
 /// One work by slug, or `None` if this caller cannot see it.
 ///
@@ -1746,13 +1748,13 @@ fn with_next_volumes(
 ///
 /// **A fallback, not a lookup.** `series.cover_work_id` exists in migration 1
 /// and nothing but a test writes it, so it is NULL for every series a scan has
-/// produced, which is all of them. C1 writes it at no point, and C3's
-/// `PATCH /api/library/series/{id}` has no field for it either — `SeriesEdit`
-/// covers titles, reading, tags and external ids, not a cover choice.
+/// produced; `PATCH /api/library/series/{id}` has no field for it either —
+/// `SeriesEdit` covers titles, reading, tags and external ids, not a cover.
 ///
 /// The fallback is the lowest-`volume` work this caller may see, `w.id` as the
 /// tiebreak so a series of volume-less works answers the same row every time
-/// rather than whichever the b-tree returned.
+/// rather than whichever the b-tree returned. The series' chapter entry is
+/// the fallback only where the caller sees no other work of the series.
 ///
 /// A hand-set cover still has to survive the filter: a reader granted one root
 /// must not be handed a cover generated from a root they cannot see.

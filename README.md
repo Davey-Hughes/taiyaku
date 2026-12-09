@@ -412,7 +412,7 @@ fingerprint pass ends without a Cancel, a second pass looks up each file it
 has not looked up before among the files a library with matching on reaches
 with it, scores it page by page against its three likeliest partners, and
 keeps each pair scoring 0.6 or more. While it runs, the same pages show a line
-such as "Matching volumes · 30 of 363" with a **Cancel**, which keeps what the
+such as "Matching editions · 30 of 363" with a **Cancel**, which keeps what the
 pass has scored for the next pass to carry on from. Where a pair scores 0.87
 or more, the derive that follows puts the two volumes in one work, each file
 keeping its own edition key, so a raw volume and its English release become

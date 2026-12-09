@@ -186,12 +186,6 @@ async fn the_inbox_lists_proposals_and_their_counts() {
 
 /// `target_title` is `null` exactly where `target_id` is, and the row is
 /// still listed.
-///
-/// The `attach-chapters` shape, which only a chapter-organised tree raises
-/// and which no fixture here builds — so the row is written directly, for the
-/// reason [`a_weaker_proposal_beside`] is written rather than raised: the
-/// question is what the store's join does with a NULL target, and the wrong
-/// answer is not a wrong title but a row that vanishes from the inbox.
 #[tokio::test]
 async fn a_proposal_naming_one_series_is_listed_with_a_null_target_title() {
     let (router, state, _fixture) = test_support::router_over_two_suffixed_series();
@@ -205,7 +199,7 @@ async fn a_proposal_naming_one_series_is_listed_with_a_null_target_title() {
             .expect("the fixture's own proposal");
         conn.execute(
             "INSERT INTO proposal (kind, subject_id, target_id, score, reason, state)
-             VALUES ('attach-chapters', ?1, NULL, 3.0, 'organised by chapter', 'open')",
+             VALUES ('align', ?1, NULL, 3.0, 'alignment needs review', 'open')",
             [subject_id],
         )
         .expect("writes the targetless proposal");
@@ -214,17 +208,17 @@ async fn a_proposal_naming_one_series_is_listed_with_a_null_target_title() {
     let body = get_json(&router, "/api/library/proposals?state=open&min_score=0").await;
 
     let listed = body["proposals"].as_array().expect("proposals");
-    let chapters = listed
+    let targetless = listed
         .iter()
-        .find(|row| row["kind"] == "attach-chapters")
+        .find(|row| row["kind"] == "align")
         .unwrap_or_else(|| panic!("the targetless proposal is still listed: {body}"));
     assert_eq!(
-        chapters["target_title"],
-        serde_json::Value::Null,
+        targetless.get("target_title"),
+        Some(&serde_json::Value::Null),
         "there is no second series for the row to name: {body}"
     );
     assert_eq!(
-        chapters["subject_title"], "Go-Toubun no Hanayome - Full Color Edition",
+        targetless["subject_title"], "Go-Toubun no Hanayome - Full Color Edition",
         "while the one series it does name is still there: {body}"
     );
 }
@@ -2759,7 +2753,7 @@ async fn split_answers_409_while_another_derive_holds_the_lease() {
 /// Each request names what the store does not hold as a Split needs it, and
 /// is a 404 that splits nothing: pair 9999, on both routes; the raw's edition
 /// under Oshi v02, whose work holds no `ja` edition (by key alone, Oshi v01's
-/// would be found); the fan's edition of two chapters, which no derive marks, so
+/// would be found); the fan's edition of two parts, which no derive marks, so
 /// it is marked here with the pair naming one of them and only its count
 /// refuses it; Oshi v02's English edition, which no pair joined; and the
 /// Korean scanlation, which moved with the raw's group and carries the pair
@@ -2767,8 +2761,8 @@ async fn split_answers_409_while_another_derive_holds_the_lease() {
 #[tokio::test]
 async fn a_split_naming_what_the_store_does_not_hold_is_a_404_and_splits_nothing() {
     const OSHI_2: &str = "Oshi/v02/Oshi v02.cbz";
-    const SCANS_A: &str = "Oshi Scans/v01/Oshi Scans v01 c001.cbz";
-    const SCANS_B: &str = "Oshi Scans/v01/Oshi Scans v01 c002.cbz";
+    const SCANS_A: &str = "Oshi Scans/v01/Oshi Scans v01 part1.cbz";
+    const SCANS_B: &str = "Oshi Scans/v01/Oshi Scans v01 part2.cbz";
     let (router, state, _fixture, digests) = shelved(
         "split-not-found",
         &[
@@ -4279,6 +4273,164 @@ async fn a_pick_naming_what_the_store_does_not_hold_is_a_404_and_picks_nothing()
 
     assert_eq!(picks_stored(&state), [], "nothing picked");
     assert_eq!(shown(&state, work), [v01], "v01 still shows");
+}
+
+#[tokio::test]
+async fn a_pick_naming_a_chapter_copy_is_refused() {
+    const CHAPTERS: [&str; 2] = ["Oshi/v01/Oshi v01 c09.cbz", "Oshi/v01/Oshi v01 c10.cbz"];
+    let (router, state, _fixture, digests) = shelved(
+        "pick-chapter-copy",
+        &[("Volumes", VOLUMES, &[OSHI, CHAPTERS[0], CHAPTERS[1]])],
+    );
+    let library = {
+        let conn = state.library.conn();
+        let roots = taiyaku_library::scan::roots(&conn).expect("the directories");
+        let library = roots[0].libraries[0];
+        taiyaku_library::libraries::set_match_by_content(&conn, library, false)
+            .expect("turns matching off");
+        library
+    };
+    derived(&state);
+
+    let volume = &digests[&at("Volumes", OSHI)];
+    let chapters = CHAPTERS.map(|path| digests[&at("Volumes", path)].clone());
+    let work = holder(&state, volume);
+    assert_eq!(shown(&state, work), [volume.as_str()]);
+    assert_eq!(spared(&state, work), chapters);
+    let slug = slug(&state, work);
+
+    for (apart, key) in [(false, "en"), (true, "en-2")] {
+        if apart {
+            taiyaku_library::libraries::set_each_copy_an_edition(
+                &state.library.conn(),
+                library,
+                true,
+            )
+            .expect("shows each copy in its own edition");
+            derived(&state);
+        }
+        for chapter in &chapters {
+            let (status, body) = show_copy(&router, chapter, &slug, key).await;
+
+            assert_eq!(
+                (status, picks_stored(&state)),
+                (StatusCode::CONFLICT, vec![]),
+                "{body}"
+            );
+            assert_eq!(
+                body,
+                format!(
+                    "copy {chapter} of edition {key} of work {slug} holds a chapter, and a volume's \
+                     own file is always the copy shown"
+                )
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retained_chapter_spare_still_refuses_a_pick_after_its_rule_is_deleted() {
+    const CHAPTER: &str = "Oshi/v01/Oshi v01 Leaf09.cbz";
+    let (router, state, _fixture, digests) = shelved(
+        "pick-after-chapter-rule-deletion",
+        &[("Volumes", VOLUMES, &[OSHI, CHAPTER])],
+    );
+    {
+        let conn = state.library.conn();
+        let roots = taiyaku_library::scan::roots(&conn).expect("the directories");
+        taiyaku_library::libraries::set_match_by_content(&conn, roots[0].libraries[0], false)
+            .expect("turns matching off");
+        conn.execute(
+            "INSERT INTO rule (ordinal, root_id, kind, match_on, pattern)
+             VALUES (99, ?1, 'regex', 'name', 'Leaf(?<chapter>[0-9]+)')",
+            [roots[0].id],
+        )
+        .expect("the directory's custom chapter rule");
+    }
+    derived(&state);
+
+    let chapter = &digests[&at("Volumes", CHAPTER)];
+    let work = holder(&state, &digests[&at("Volumes", OSHI)]);
+    assert_eq!(spared(&state, work), [chapter.as_str()]);
+    let slug = slug(&state, work);
+    assert_eq!(chapter_flag(&router, &slug, chapter).await, Some(true));
+    state
+        .library
+        .conn()
+        .execute("DELETE FROM rule WHERE ordinal = 99", [])
+        .expect("deletes the rule without deriving");
+
+    let flag = chapter_flag(&router, &slug, chapter).await;
+    let (status, body) = show_copy(&router, chapter, &slug, "en").await;
+    assert_eq!(
+        (flag, status, picks_stored(&state)),
+        (Some(true), StatusCode::CONFLICT, vec![]),
+        "{body}"
+    );
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE spare SET root_id = NULL WHERE sha256 = ?1",
+            [chapter],
+        )
+        .expect("leaves the spare without a directory");
+    assert_eq!(chapter_flag(&router, &slug, chapter).await, Some(true));
+}
+
+#[tokio::test]
+async fn a_gap_in_a_legacy_chapter_copy_does_not_make_a_part_pickable() {
+    let (router, state, _fixture, (volume, ordinary, _)) = two_copies("pick-gapped-chapter-copy");
+    let work = holder(&state, &volume);
+    let slug = slug(&state, work);
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "UPDATE spare SET ordinal = 3 WHERE sha256 = ?1",
+            [&ordinary],
+        )
+        .expect("the ordinary copy follows the mixed copy");
+        conn.execute(
+            "INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before)
+             SELECT id, 'part', '/old/Oshi v01 part1.cbz', 30, 'name', 0, 0
+               FROM edition WHERE work_id = ?1
+             UNION ALL
+             SELECT id, 'gone', '/old/Oshi v01 part2.cbz', 30, 'name', 1, 30
+               FROM edition WHERE work_id = ?1
+             UNION ALL
+             SELECT id, 'chapter', '/old/Oshi v01 c09.cbz', 30, 'name', 2, 60
+               FROM edition WHERE work_id = ?1",
+            [work],
+        )
+        .expect("a schema-38 mixed spare copy");
+        conn.execute("DELETE FROM spare WHERE sha256 = 'gone'", [])
+            .expect("removes the middle row as stale-spare cleanup would");
+    }
+
+    let flags = (
+        chapter_flag(&router, &slug, "part").await,
+        chapter_flag(&router, &slug, &ordinary).await,
+    );
+    let (status, body) = show_copy(&router, "part", &slug, "en").await;
+    assert_eq!(
+        (flags, status, picks_stored(&state)),
+        ((Some(true), Some(false)), StatusCode::CONFLICT, vec![]),
+        "{body}"
+    );
+    let (status, body) = show_copy(&router, &ordinary, &slug, "en").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(picks_stored(&state), [(ordinary, ADMIN)]);
+}
+
+async fn chapter_flag(router: &axum::Router, slug: &str, digest: &str) -> Option<bool> {
+    let work = get_json(router, &format!("/api/library/works/{slug}")).await;
+    work["editions"][0]["copies"]
+        .as_array()
+        .expect("copies")
+        .iter()
+        .find(|copy| copy["sha256"] == digest)
+        .expect("the held copy")["chapter"]
+        .as_bool()
 }
 
 /// A pick and its undoing derive, so each refuses while the job lock is

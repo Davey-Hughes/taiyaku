@@ -1786,8 +1786,8 @@ fn raw_slot(conn: &Connection, work_id: i64) -> Vec<(String, u32)> {
         .collect()
 }
 
-/// O244's own case: a position on c002's second page (slot 4) stays on that
-/// page when c001's directory goes and c002's pages move down three slots.
+/// O244's own case: a position on part2's second page (slot 4) stays on that
+/// page when part1's directory goes and part2's pages move down three slots.
 #[test]
 fn a_position_stays_on_its_page_when_a_directory_before_it_goes() {
     let volume = crate::tests::a_volume_across_two_directories();
@@ -1798,14 +1798,14 @@ fn a_position_stays_on_its_page_when_a_directory_before_it_goes() {
     assert_eq!(
         raw_slot(&volume.conn(), volume.work_id),
         vec![("raw".to_string(), 1)],
-        "c002's second page, now slot 1"
+        "part2's second page, now slot 1"
     );
 }
 
 /// A position whose file goes falls back to its stored slot, clamped into
 /// what is left, and the row is not rewritten: the page comes back with the
-/// file. On c002's last page (slot 6), so the stored slot falls out of the
-/// three slots c001 leaves.
+/// file. On part2's last page (slot 6), so the stored slot falls out of the
+/// three slots part1 leaves.
 #[test]
 fn a_position_whose_file_goes_is_clamped_and_finds_its_page_when_it_returns() {
     let volume = crate::tests::a_volume_across_two_directories();
@@ -1815,14 +1815,14 @@ fn a_position_whose_file_goes_is_clamped_and_finds_its_page_when_it_returns() {
     assert_eq!(
         raw_slot(&volume.conn(), volume.work_id),
         vec![("raw".to_string(), 2)],
-        "c001's last slot, the clamp"
+        "part1's last slot, the clamp"
     );
 
     volume.put_back(&volume.b);
     assert_eq!(
         raw_slot(&volume.conn(), volume.work_id),
         vec![("raw".to_string(), 6)],
-        "c002's last page again"
+        "part2's last page again"
     );
 }
 
@@ -1966,8 +1966,8 @@ fn on(id: &str, edition: &str, slot: u32, stale: bool) -> (String, String, u32, 
 }
 
 /// Decision 2: a note whose file goes stays at its stored slot, `stale`,
-/// and finds its page again when the file returns. On c002's last page (slot
-/// 6), past the three slots c001 leaves, so a clamp would show.
+/// and finds its page again when the file returns. On part2's last page (slot
+/// 6), past the three slots part1 leaves, so a clamp would show.
 #[test]
 fn a_note_whose_file_goes_stays_at_its_slot_stale_and_finds_its_page_when_it_returns() {
     let volume = crate::tests::a_volume_across_two_directories();
@@ -1977,18 +1977,18 @@ fn a_note_whose_file_goes_stays_at_its_slot_stale_and_finds_its_page_when_it_ret
     assert_eq!(
         note_slots(&volume.conn(), volume.work_id),
         vec![on("n", "raw", 6, true)],
-        "its stored slot, not c001's last (2), and stale"
+        "its stored slot, not part1's last (2), and stale"
     );
 
     volume.put_back(&volume.b);
     assert_eq!(
         note_slots(&volume.conn(), volume.work_id),
         vec![on("n", "raw", 6, false)],
-        "c002's last page again"
+        "part2's last page again"
     );
 }
 
-/// Decision 3: a rule that moves c001 to another edition leaves a note on its
+/// Decision 3: a rule that moves part1 to another edition leaves a note on its
 /// page with its own edition, `stale`; the page is not looked for in the
 /// work's other editions.
 #[test]
@@ -2004,7 +2004,7 @@ fn a_note_whose_file_moves_to_another_edition_stays_on_its_own_stale() {
                 enabled: true,
                 root_id: None,
                 kind: crate::rules::RuleKind::Regex,
-                pattern: "c001".into(),
+                pattern: "part1".into(),
                 match_on: crate::rules::MatchOn::Path,
                 set_edition_key: Some("colour".into()),
                 set_kind: None,
@@ -2013,7 +2013,7 @@ fn a_note_whose_file_moves_to_another_edition_stays_on_its_own_stale() {
                 note: None,
             },
         )
-        .expect("a rule sending c001 to colour");
+        .expect("a rule sending part1 to colour");
         crate::scan::scan_root(&conn, &volume.a).expect("scans a again");
         crate::derive::derive(&conn).expect("derives with the rule");
 
@@ -2034,7 +2034,7 @@ fn a_note_whose_file_moves_to_another_edition_stays_on_its_own_stale() {
                 (volume.work_id, "colour".to_string(), 1),
                 (volume.work_id, "raw".to_string(), 1),
             ],
-            "the fixture: one work, c001 on colour and c002 left on raw"
+            "the fixture: one work, part1 on colour and part2 left on raw"
         );
     }
 
@@ -2131,11 +2131,11 @@ fn a_note_on_an_edition_the_work_no_longer_has_is_stale() {
 
 type NoteAnchor = (Option<String>, Option<u32>, Option<u32>, Option<String>);
 
-/// The digest of the member whose file names `chapter`.
-fn digest_of(conn: &Connection, chapter: &str) -> String {
+/// The digest of the member whose file names `part`.
+fn digest_of(conn: &Connection, part: &str) -> String {
     conn.query_row(
         "SELECT sha256 FROM member WHERE path LIKE '%' || ?1 || '.cbz'",
-        [chapter],
+        [part],
         |r| r.get(0),
     )
     .expect("the member's digest")
@@ -2154,8 +2154,8 @@ fn note_anchor(conn: &Connection, id: &str) -> NoteAnchor {
 
 /// Trap 1: saving the document keeps the page of a note nobody moved, so a
 /// lost note finds its page again when its file returns. A is removed, not
-/// B, so n1's stored slot (1) names one of c002's pages in what is left: an
-/// anchor made again from it would name that page instead of c001's.
+/// B, so n1's stored slot (1) names one of part2's pages in what is left: an
+/// anchor made again from it would name that page instead of part1's.
 #[test]
 fn saving_the_notes_keeps_the_page_of_a_lost_note_nobody_moved() {
     let volume = crate::tests::a_volume_across_two_directories();
@@ -2168,7 +2168,7 @@ fn saving_the_notes_keeps_the_page_of_a_lost_note_nobody_moved() {
     assert_eq!(
         note_slots(&volume.conn(), volume.work_id),
         vec![on("n1", "raw", 1, true), on("n2", "raw", 1, false)],
-        "the fixture: n1 lost, n2 on c002's second page, now slot 1"
+        "the fixture: n1 lost, n2 on part2's second page, now slot 1"
     );
 
     {
@@ -2182,7 +2182,7 @@ fn saving_the_notes_keeps_the_page_of_a_lost_note_nobody_moved() {
     assert_eq!(
         note_slots(&volume.conn(), volume.work_id),
         vec![on("n1", "raw", 1, false), on("n2", "raw", 4, false)],
-        "n1 on c001's second page again, n2 on c002's"
+        "n1 on part1's second page again, n2 on part2's"
     );
 }
 
@@ -2204,8 +2204,8 @@ fn a_note_moved_to_another_page_names_that_page() {
     );
     assert_eq!(
         note_anchor(&conn, "n2"),
-        (Some(digest_of(&conn, "c002")), Some(0), Some(1), None),
-        "the fixture: n2 names c002's second page"
+        (Some(digest_of(&conn, "part2")), Some(0), Some(1), None),
+        "the fixture: n2 names part2's second page"
     );
 
     hold_notes(
@@ -2220,8 +2220,8 @@ fn a_note_moved_to_another_page_names_that_page() {
 
     assert_eq!(
         note_anchor(&conn, "n2"),
-        (Some(digest_of(&conn, "c002")), Some(0), Some(3), None),
-        "n2 names c002's last page, where it moved"
+        (Some(digest_of(&conn, "part2")), Some(0), Some(3), None),
+        "n2 names part2's last page, where it moved"
     );
     assert_eq!(
         note_anchor(&conn, "n3"),
@@ -2245,7 +2245,7 @@ fn a_note_moved_to_another_page_names_that_page() {
 
 /// `same_anchor` compares slots, so a write reads the notes it holds in the
 /// numbering it was handed. Here the server's document (after B went) lacks
-/// c002, which the store (B back, A gone) holds: n2 is lost in the document
+/// part2, which the store (B back, A gone) holds: n2 is lost in the document
 /// at its stored slot 4 and is on slot 1 in the store.
 #[test]
 fn a_write_reads_the_notes_it_holds_in_the_numbering_it_was_handed() {
@@ -2271,7 +2271,7 @@ fn a_write_reads_the_notes_it_holds_in_the_numbering_it_was_handed() {
     assert_eq!(
         note_slots(&conn, volume.work_id),
         vec![on("n1", "raw", 0, true), on("n2", "raw", 1, false)],
-        "the fixture: in the store, n2 is on c002's second page, slot 1"
+        "the fixture: in the store, n2 is on part2's second page, slot 1"
     );
 
     doc.notes[0].body = "n1, retyped".into();
@@ -2281,7 +2281,7 @@ fn a_write_reads_the_notes_it_holds_in_the_numbering_it_was_handed() {
     assert_eq!(
         note_slots(&conn, volume.work_id),
         vec![on("n1", "raw", 0, true), on("n2", "raw", 1, false)],
-        "n2 still on c002's second page"
+        "n2 still on part2's second page"
     );
 }
 
@@ -2315,7 +2315,7 @@ fn stamp_the_volume(volume: &crate::tests::VolumeAcrossTwoDirectories) {
     assert_eq!(
         planned.len(),
         2,
-        "the fixture: the stamp rewrites c001 and c002"
+        "the fixture: the stamp rewrites part1 and part2"
     );
     crate::stamp::apply(&conn, volume.work_id, 1, &planned).expect("stamps");
 }
@@ -2326,25 +2326,25 @@ fn stamp_the_volume(volume: &crate::tests::VolumeAcrossTwoDirectories) {
 #[test]
 fn a_stamp_remembers_each_digest_it_moved() {
     let volume = crate::tests::a_volume_across_two_directories();
-    let was: Vec<String> = ["c001", "c002"]
+    let was: Vec<String> = ["part1", "part2"]
         .iter()
-        .map(|chapter| digest_of(&volume.conn(), chapter))
+        .map(|part| digest_of(&volume.conn(), part))
         .collect();
 
     stamp_the_volume(&volume);
 
     let conn = volume.conn();
-    for (chapter, was) in ["c001", "c002"].iter().zip(&was) {
-        let now = digest_of(&conn, chapter);
-        assert_ne!(&now, was, "the fixture: the stamp moved {chapter}'s digest");
+    for (part, was) in ["part1", "part2"].iter().zip(&was) {
+        let now = digest_of(&conn, part);
+        assert_ne!(&now, was, "the fixture: the stamp moved {part}'s digest");
         assert_eq!(
             crate::stamp::alias_of(&conn, volume.work_id, "raw", was, 0),
             Ok(Some((now, 0))),
-            "{chapter}'s digest before the stamp names its digest after it"
+            "{part}'s digest before the stamp names its digest after it"
         );
     }
     assert_eq!(
-        crate::stamp::alias_of(&conn, volume.work_id, "raw", &digest_of(&conn, "c001"), 0),
+        crate::stamp::alias_of(&conn, volume.work_id, "raw", &digest_of(&conn, "part1"), 0),
         Ok(None),
         "a digest no stamp moved names nothing"
     );
@@ -2362,7 +2362,7 @@ fn rescan_the_volume(volume: &crate::tests::VolumeAcrossTwoDirectories) {
 /// The notes as `note_slots` answers them, and the positions as `raw_slot` does.
 type NotesAndPositions = (Vec<(String, String, u32, bool)>, Vec<(String, u32)>);
 
-/// A note and a position on c002's second page (slot 4), and A removed after
+/// A note and a position on part2's second page (slot 4), and A removed after
 /// `before_a_goes`: what `state::` answers for them then.
 fn after_a_stamp_and_a_removal(
     before_a_goes: impl FnOnce(&crate::tests::VolumeAcrossTwoDirectories),
@@ -2379,7 +2379,7 @@ fn after_a_stamp_and_a_removal(
     )
 }
 
-/// O244's own case after a stamp: the stamp gives c002 a new digest and
+/// O244's own case after a stamp: the stamp gives part2 a new digest and
 /// keeps its pages, so a note and a position on its second page still name
 /// that page, and stay on it when A goes.
 #[test]
@@ -2400,28 +2400,28 @@ fn a_stamp_keeps_a_note_and_a_position_on_their_page() {
             vec![on("n1", "raw", 1, false)],
             vec![("raw".to_string(), 1)]
         ),
-        "c002's second page, now slot 1"
+        "part2's second page, now slot 1"
     );
 }
 
-/// A derive before the next scan keeps c002's new digest, which the stamp
+/// A derive before the next scan keeps part2's new digest, which the stamp
 /// wrote to the scan's entry too (O270), so the rows the stamp moved to it
 /// stay on their page through the scan.
 #[test]
 fn a_derive_between_a_stamp_and_the_next_scan_leaves_the_rows_on_their_page() {
     let answered = after_a_stamp_and_a_removal(|volume| {
-        let unstamped = digest_of(&volume.conn(), "c002");
+        let unstamped = digest_of(&volume.conn(), "part2");
         stamp_the_volume(volume);
-        let stamped = digest_of(&volume.conn(), "c002");
+        let stamped = digest_of(&volume.conn(), "part2");
         assert_ne!(
             stamped, unstamped,
-            "the fixture: the stamp moved c002's digest"
+            "the fixture: the stamp moved part2's digest"
         );
         crate::derive::derive(&volume.conn()).expect("derives before the next scan");
         assert_eq!(
-            digest_of(&volume.conn(), "c002"),
+            digest_of(&volume.conn(), "part2"),
             stamped,
-            "the derive keeps c002's stamped digest"
+            "the derive keeps part2's stamped digest"
         );
         rescan_the_volume(volume);
     });
@@ -2432,20 +2432,20 @@ fn a_derive_between_a_stamp_and_the_next_scan_leaves_the_rows_on_their_page() {
             vec![on("n1", "raw", 1, false)],
             vec![("raw".to_string(), 1)]
         ),
-        "c002's second page, now slot 1"
+        "part2's second page, now slot 1"
     );
 }
 
-/// The volume with a note `n` and a position on c002's second page (slot 4),
+/// The volume with a note `n` and a position on part2's second page (slot 4),
 /// then the directory `gone` picks removed; beside it the page both rows were
 /// written with, read before the directory went.
-fn on_c002s_second_page_then_without(
+fn on_part2s_second_page_then_without(
     gone: fn(&crate::tests::VolumeAcrossTwoDirectories) -> i64,
 ) -> (crate::tests::VolumeAcrossTwoDirectories, MemberPage) {
     let volume = crate::tests::a_volume_across_two_directories();
     put_raw(&volume.conn(), volume.work_id, 1, 4);
     hold_notes(&volume.conn(), volume.work_id, vec![a_raw_note("n", 4)]);
-    let page = an_anchor(&digest_of(&volume.conn(), "c002"), 0, 1, None);
+    let page = an_anchor(&digest_of(&volume.conn(), "part2"), 0, 1, None);
     crate::scan::remove_root(&volume.conn(), gone(&volume)).expect("removes the directory");
     (volume, page)
 }
@@ -2478,18 +2478,18 @@ fn positions_at(
 }
 
 /// The anchored read answers a note's page as stored, found or not (O240).
-/// With B gone the note is stale at slot 4, past c001's three slots, so no
+/// With B gone the note is stale at slot 4, past part1's three slots, so no
 /// page derived from its slot could be the one answered.
 #[test]
 fn the_anchored_notes_read_answers_each_notes_stored_page() {
-    let (volume, page) = on_c002s_second_page_then_without(|volume| volume.a.id);
+    let (volume, page) = on_part2s_second_page_then_without(|volume| volume.a.id);
     assert_eq!(
         notes_at(&volume, notes_anchored_in),
         vec![(1, false, Some(page))],
-        "c002's second page, now slot 1"
+        "part2's second page, now slot 1"
     );
 
-    let (volume, page) = on_c002s_second_page_then_without(|volume| volume.b.id);
+    let (volume, page) = on_part2s_second_page_then_without(|volume| volume.b.id);
     assert_eq!(
         notes_at(&volume, notes_anchored_in),
         vec![(4, true, Some(page))],
@@ -2498,22 +2498,22 @@ fn the_anchored_notes_read_answers_each_notes_stored_page() {
 }
 
 /// The anchored read answers a position's page as stored, found or not
-/// (O240). With B gone the position is clamped to c001's last slot (2),
-/// whose own page is c001's, not the one answered.
+/// (O240). With B gone the position is clamped to part1's last slot (2),
+/// whose own page is part1's, not the one answered.
 #[test]
 fn the_anchored_progress_read_answers_each_positions_stored_page() {
-    let (volume, page) = on_c002s_second_page_then_without(|volume| volume.a.id);
+    let (volume, page) = on_part2s_second_page_then_without(|volume| volume.a.id);
     assert_eq!(
         positions_at(&volume, progress_anchored_in),
         vec![("raw".to_string(), 1, Some(page))],
-        "c002's second page, now slot 1"
+        "part2's second page, now slot 1"
     );
 
-    let (volume, page) = on_c002s_second_page_then_without(|volume| volume.b.id);
+    let (volume, page) = on_part2s_second_page_then_without(|volume| volume.b.id);
     assert_eq!(
         positions_at(&volume, progress_anchored_in),
         vec![("raw".to_string(), 2, Some(page))],
-        "clamped to c001's last slot, its page as stored"
+        "clamped to part1's last slot, its page as stored"
     );
 }
 
@@ -2521,14 +2521,14 @@ fn the_anchored_progress_read_answers_each_positions_stored_page() {
 /// other caller but serve read through them (O240).
 #[test]
 fn the_plain_reads_answer_no_page() {
-    let (volume, _) = on_c002s_second_page_then_without(|volume| volume.a.id);
+    let (volume, _) = on_part2s_second_page_then_without(|volume| volume.a.id);
     assert_eq!(notes_at(&volume, notes_in), vec![(1, false, None)]);
     assert_eq!(
         positions_at(&volume, progress_in),
         vec![("raw".to_string(), 1, None)]
     );
 
-    let (volume, _) = on_c002s_second_page_then_without(|volume| volume.b.id);
+    let (volume, _) = on_part2s_second_page_then_without(|volume| volume.b.id);
     assert_eq!(notes_at(&volume, notes_in), vec![(4, true, None)]);
     assert_eq!(
         positions_at(&volume, progress_in),
@@ -2910,46 +2910,46 @@ fn the_work(conn: &Connection) -> i64 {
         .expect("one work")
 }
 
-/// The chapters `Foo v03 c09.cbz` and `Foo v03 c10.cbz` (3 pages each)
-/// derived as volume 3's one copy, and reader 1 on c10's page 1: the copy's
+/// The parts `Foo v03 part1.cbz` and `Foo v03 part2.cbz` (3 pages each)
+/// derived as volume 3's one copy, and reader 1 on part2's page 1: the copy's
 /// page 4, slot 4. Answers the work.
-fn on_c10s_first_page(conn: &Connection) -> i64 {
-    crate::derive::derive(conn).expect("derives the chapters");
+fn on_part2s_first_page(conn: &Connection) -> i64 {
+    crate::derive::derive(conn).expect("derives the parts");
     let work = the_work(conn);
-    let c10 = walked_digest(conn, "Foo/Foo v03 c10.cbz");
-    a_place_on(conn, (work, 1), "raw", 4, (&c10, 1));
+    let part2 = walked_digest(conn, "Foo/Foo v03 part2.cbz");
+    a_place_on(conn, (work, 1), "raw", 4, (&part2, 1));
     assert_eq!(
         opens(conn, work, 1, "raw"),
-        (4, Some(an_anchor(&c10, 0, 1, None))),
-        "the fixture: the chapters show, and the place is c10's page 1"
+        (4, Some(an_anchor(&part2, 0, 1, None))),
+        "the fixture: the parts show, and the place is part2's page 1"
     );
     work
 }
 
 /// `Foo v03.cbz` (7 pages) arrives after the place, and shows by its pages.
 fn a_better_copy(conn: &Connection, dir: &Path, root: &crate::scan::Root) -> i64 {
-    foo_files(dir, &[("Foo v03 c09.cbz", 3), ("Foo v03 c10.cbz", 3)]);
-    crate::scan::scan_root(conn, root).expect("walks the chapters");
-    let work = on_c10s_first_page(conn);
+    foo_files(dir, &[("Foo v03 part1.cbz", 3), ("Foo v03 part2.cbz", 3)]);
+    crate::scan::scan_root(conn, root).expect("walks the parts");
+    let work = on_part2s_first_page(conn);
     foo_files(dir, &[("Foo v03.cbz", 7)]);
     crate::scan::scan_root(conn, root).expect("walks v03");
     crate::derive::derive(conn).expect("derives v03");
     work
 }
 
-/// `Foo v03.cbz` (5 pages) stands beside the chapters, which show by their
+/// `Foo v03.cbz` (5 pages) stands beside the parts, which show by their
 /// pages until an admin picks it.
 fn a_pick_of_the_whole_file(conn: &Connection, dir: &Path, root: &crate::scan::Root) -> i64 {
     foo_files(
         dir,
         &[
-            ("Foo v03 c09.cbz", 3),
-            ("Foo v03 c10.cbz", 3),
+            ("Foo v03 part1.cbz", 3),
+            ("Foo v03 part2.cbz", 3),
             ("Foo v03.cbz", 5),
         ],
     );
     crate::scan::scan_root(conn, root).expect("walks the three files");
-    let work = on_c10s_first_page(conn);
+    let work = on_part2s_first_page(conn);
     let v03 = walked_digest(conn, "Foo/Foo v03.cbz");
     crate::copies::put_pick(conn, &v03, None, &[]).expect("picks v03");
     crate::derive::derive(conn).expect("derives the pick");
@@ -2957,14 +2957,14 @@ fn a_pick_of_the_whole_file(conn: &Connection, dir: &Path, root: &crate::scan::R
 }
 
 /// The library shows each copy as an edition, and `Foo v03.cbz` (7 pages)
-/// arrives: it shows as `raw`, and the chapters are `raw-2`'s members.
+/// arrives: it shows as `raw`, and the parts are `raw-2`'s members.
 fn the_copies_switch_on(conn: &Connection, dir: &Path, root: &crate::scan::Root) -> i64 {
     the_switch_on_beside(conn, dir, root, false)
 }
 
-/// As [`the_copies_switch_on`], with c10's bytes again beside it, its spare
-/// in `raw-2`, named to follow c10 in walk order.
-fn the_copies_switch_on_beside_c10s_bytes(
+/// As [`the_copies_switch_on`], with part2's bytes again beside it, its spare
+/// in `raw-2`, named to follow part2 in walk order.
+fn the_copies_switch_on_beside_part2s_bytes(
     conn: &Connection,
     dir: &Path,
     root: &crate::scan::Root,
@@ -2978,19 +2978,19 @@ fn the_switch_on_beside(
     root: &crate::scan::Root,
     bytes_again: bool,
 ) -> i64 {
-    foo_files(dir, &[("Foo v03 c09.cbz", 3), ("Foo v03 c10.cbz", 3)]);
-    crate::scan::scan_root(conn, root).expect("walks the chapters");
-    let work = on_c10s_first_page(conn);
+    foo_files(dir, &[("Foo v03 part1.cbz", 3), ("Foo v03 part2.cbz", 3)]);
+    crate::scan::scan_root(conn, root).expect("walks the parts");
+    let work = on_part2s_first_page(conn);
     let library = *root.libraries.first().expect("a directory is in a library");
     crate::libraries::set_each_copy_an_edition(conn, library, true).expect("switches it on");
     foo_files(dir, &[("Foo v03.cbz", 7)]);
     if bytes_again {
-        let c10 = dir.join("Foo").join("Foo v03 c10.cbz");
+        let part2 = dir.join("Foo").join("Foo v03 part2.cbz");
         crate::scan::tests::write_archive_labelled(
-            &dir.join("Foo").join("Foo v03 c10b.cbz"),
+            &dir.join("Foo").join("Foo v03 part2b.cbz"),
             3,
             "jpg",
-            &c10.to_string_lossy(),
+            &part2.to_string_lossy(),
         );
     }
     crate::scan::scan_root(conn, root).expect("walks v03");
@@ -3017,20 +3017,20 @@ fn the_switch_on_beside(
         })
         .collect();
     let mut expected = vec![
-        ("raw-2", "Foo v03 c09.cbz".to_owned(), false),
-        ("raw-2", "Foo v03 c10.cbz".to_owned(), false),
+        ("raw-2", "Foo v03 part1.cbz".to_owned(), false),
+        ("raw-2", "Foo v03 part2.cbz".to_owned(), false),
     ];
     if bytes_again {
-        expected.push(("raw-2", "Foo v03 c10b.cbz".to_owned(), true));
+        expected.push(("raw-2", "Foo v03 part2b.cbz".to_owned(), true));
     }
-    assert_eq!(named, expected, "the fixture: the chapters are raw-2's");
+    assert_eq!(named, expected, "the fixture: the parts are raw-2's");
     work
 }
 
-/// A store from before copies: `Foo v03.cbz` (7 pages) and the chapters
-/// stitched into one edition of three members, and reader 1 on c10's page 1,
+/// A store from before copies: `Foo v03.cbz` (7 pages) and the parts
+/// stitched into one edition of three members, and reader 1 on part2's page 1,
 /// slot 11. The first derive after the upgrade shows v03 and files the
-/// chapters as its spares.
+/// parts as its spares.
 fn the_first_derive_after_the_upgrade(
     conn: &Connection,
     dir: &Path,
@@ -3039,8 +3039,8 @@ fn the_first_derive_after_the_upgrade(
     foo_files(
         dir,
         &[
-            ("Foo v03 c09.cbz", 3),
-            ("Foo v03 c10.cbz", 3),
+            ("Foo v03 part1.cbz", 3),
+            ("Foo v03 part2.cbz", 3),
             ("Foo v03.cbz", 7),
         ],
     );
@@ -3053,7 +3053,7 @@ fn the_first_derive_after_the_upgrade(
          DELETE FROM spare;
          UPDATE edition SET shown_by = NULL;",
     )
-    .expect("stitches the chapters in after v03");
+    .expect("stitches the parts in after v03");
     let stitched = crate::project::sidecar(conn, work).expect("projects the stitched work");
     conn.execute(
         "UPDATE work SET content_key = ?1 WHERE id = ?2",
@@ -3063,12 +3063,12 @@ fn the_first_derive_after_the_upgrade(
         ],
     )
     .expect("the key a stitched store hashed");
-    let c10 = walked_digest(conn, "Foo/Foo v03 c10.cbz");
-    a_place_on(conn, (work, 1), "raw", 11, (&c10, 1));
+    let part2 = walked_digest(conn, "Foo/Foo v03 part2.cbz");
+    a_place_on(conn, (work, 1), "raw", 11, (&part2, 1));
     assert_eq!(
         opens(conn, work, 1, "raw"),
-        (11, Some(an_anchor(&c10, 0, 1, None))),
-        "the fixture: stitched, the place is c10's page 1, slot 11"
+        (11, Some(an_anchor(&part2, 0, 1, None))),
+        "the fixture: stitched, the place is part2's page 1, slot 11"
     );
     crate::derive::derive(conn).expect("the first derive after the upgrade");
     work
@@ -3077,10 +3077,10 @@ fn the_first_derive_after_the_upgrade(
 /// Copies spec §6 for a copy of several files: a place on a file after the
 /// first opens its page within the whole copy, the pages of the copy's files
 /// before it added, through each route that makes the copy one its edition
-/// does not show. Reader 1 stands on c10's page 1 of the chapters
-/// `Foo v03 c09.cbz` and `Foo v03 c10.cbz`: page 4 of their copy, which opens
-/// page 4 of `Foo v03.cbz`, slot 4. Read as c10's own page 1 it opens slot 1.
-/// Each work keeps its id, and a second derive writes nothing.
+/// does not show. Reader 1 stands on part2's page 1 of the parts
+/// `Foo v03 part1.cbz` and `Foo v03 part2.cbz`: page 4 of their copy, which
+/// opens page 4 of `Foo v03.cbz`, slot 4. Read as part2's own page 1 it opens
+/// slot 1. Each work keeps its id, and a second derive writes nothing.
 #[test]
 fn a_place_on_a_later_file_of_a_copy_of_several_files_opens_its_page_in_the_copy() {
     type Route = fn(&Connection, &Path, &crate::scan::Root) -> i64;
@@ -3089,8 +3089,8 @@ fn a_place_on_a_later_file_of_a_copy_of_several_files_opens_its_page_in_the_copy
         ("a pick of the whole file", a_pick_of_the_whole_file),
         ("the copies switch on", the_copies_switch_on),
         (
-            "the switch on beside c10's bytes",
-            the_copies_switch_on_beside_c10s_bytes,
+            "the switch on beside part2's bytes",
+            the_copies_switch_on_beside_part2s_bytes,
         ),
         (
             "the first derive after the upgrade",
@@ -3099,7 +3099,7 @@ fn a_place_on_a_later_file_of_a_copy_of_several_files_opens_its_page_in_the_copy
     ];
     let (mut answers, mut expected) = (Vec::new(), Vec::new());
     for (at, (route, run)) in cases.into_iter().enumerate() {
-        let dir = crate::tests::tempdir(&format!("state-chapters-place-{at}"));
+        let dir = crate::tests::tempdir(&format!("state-parts-place-{at}"));
         let library = Library::open_in_memory().expect("library");
         let conn = library.conn();
         let root = crate::scan::add_root(&conn, dir.path()).expect("adds the directory");
