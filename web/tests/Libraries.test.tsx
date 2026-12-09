@@ -4827,11 +4827,13 @@ describe('Libraries, addressed by name', () => {
           members: [
             {
               path: 'Foo v01 part1.cbz',
+              root: 10,
               pages: 6,
               directories: [{ root: 10, path: '/media/Manga', libraries: [1] }],
             },
             {
               path: 'Foo v01 part2.cbz',
+              root: 30,
               pages: 3,
               directories: [{ root: 30, path: '/media/Kids', libraries: [3] }],
             },

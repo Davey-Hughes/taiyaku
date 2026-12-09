@@ -98,25 +98,41 @@ const MANGA = manga(40)
 
 /** A path with no space or hyphen in it, longer than any box is wide. */
 const LONG = `/media/${'AkagaminoShirayukihime'.repeat(12)}/v01.cbz`
+const LONG_SUFFIX = `Series/${'SnowWhitewiththeRedHair'.repeat(12)}/v01.cbz`
+const LONG_EDITION = 'JapaneseFirstPrint'.repeat(24)
 
-/** One split edition, whose file and directory are both `LONG`. */
-const SPLIT: splitApi.SplitEdition = {
-  work: 'shirayuki',
-  title: 'Shirayuki',
-  edition: 'en',
-  pages: 9,
-  members: [
-    {
-      path: LONG,
-      pages: 4,
-      directories: [
-        { root: MANGA.dirs[2].id, path: LONG, libraries: [MANGA.id] },
-      ],
-    },
-    { path: 'v02.cbz', pages: 5, directories: [] },
-  ],
-  libraries: [{ id: MANGA.id, name: MANGA.name, members: 1, pages: 4 }],
-}
+const SPLIT: splitApi.SplitEdition[] = [
+  {
+    work: 'shirayuki',
+    title: 'Shirayuki',
+    edition: 'en',
+    pages: 9,
+    members: [
+      {
+        path: `${LONG}/${LONG_SUFFIX}`,
+        root: MANGA.dirs[2].id,
+        pages: 4,
+        directories: [
+          { root: MANGA.dirs[2].id, path: LONG, libraries: [MANGA.id] },
+          { root: MANGA.dirs[3].id, path: '/shared', libraries: [MANGA.id] },
+        ],
+      },
+      { path: 'v02.cbz', root: null, pages: 5, directories: [] },
+    ],
+    libraries: [{ id: MANGA.id, name: MANGA.name, members: 1, pages: 4 }],
+  },
+  {
+    work: 'shirayuki',
+    title: 'Shirayuki',
+    edition: LONG_EDITION,
+    pages: 18,
+    members: [
+      { path: 'raw.cbz', root: null, pages: 8, directories: [] },
+      { path: 'raw02.cbz', root: null, pages: 10, directories: [] },
+    ],
+    libraries: [{ id: MANGA.id, name: MANGA.name, members: 1, pages: 8 }],
+  },
+]
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -137,7 +153,7 @@ beforeEach(() => {
     overrides: [],
   })
   vi.mocked(backup.listBackups).mockResolvedValue({ backups: [] })
-  vi.mocked(splitApi.listSplitEditions).mockResolvedValue({ editions: [SPLIT] })
+  vi.mocked(splitApi.listSplitEditions).mockResolvedValue({ editions: SPLIT })
 })
 
 /** The width a scrollbar takes in this launch: 0 where scrollbars are hidden. */
@@ -318,24 +334,72 @@ describe('every Configuration screen keeps the gutter the pair keeps', () => {
   }
 })
 
-describe('a split edition’s long path', () => {
+describe('the grouped split editions table', () => {
   // The gutter holds whether or not the path breaks, so the box is what
   // shows it does: a path that ran on would widen what scrolls past it.
   for (const width of [1920, 390]) {
-    it(`breaks inside its box, the file and its directory, at ${width} px`, async () => {
+    it(`keeps the files and their metadata within the table at ${width} px`, async () => {
       const host = await configAt(width, 1200, '/config/split-editions')
       const box = need(host, '.split-editions .settings-box')
-      const paths = [
-        need(box, '.split-edition-file code'),
-        need(box, '.split-edition-dirs a code'),
-      ]
-      expect(paths.map((path) => path.textContent)).toEqual([LONG, LONG])
+      const tables = box.querySelectorAll<HTMLTableElement>('table')
+      expect(tables).toHaveLength(1)
+      const table = tables[0]
+      const [first, second] = table.tBodies
+      expect(table.tBodies).toHaveLength(2)
+      const fileRow = first.rows[1]
+      const [file, pages, directories] = fileRow.cells
+      const links = [...directories.querySelectorAll('a')]
+      expect(
+        links.map((link) => [link.textContent, link.getAttribute('href')]),
+      ).toEqual([
+        [LONG, dirPath(MANGA.name, MANGA.dirs[2].id)],
+        ['/shared', dirPath(MANGA.name, MANGA.dirs[3].id)],
+      ])
+      const paths = [need(file, 'code'), need(links[0], 'code')]
+      expect(paths.map((path) => path.textContent)).toEqual([LONG_SUFFIX, LONG])
       for (const path of paths) {
         expect(path.getBoundingClientRect().height).toBeGreaterThan(
           2 * Number.parseFloat(getComputedStyle(path).lineHeight),
         )
       }
       expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth)
+
+      if (width === 1920) {
+        const columns = [...(table.tHead?.rows[0].cells ?? [])].map(
+          (cell) => cell.getBoundingClientRect().left,
+        )
+        for (const group of [first, second]) {
+          for (const row of [...group.rows].slice(1)) {
+            expect(
+              [...row.cells].map((cell) => cell.getBoundingClientRect().left),
+            ).toEqual(columns)
+            expect(getComputedStyle(row.cells[1]).textAlign).toBe('right')
+          }
+        }
+        expect(pages.innerText).toBe('4')
+        expect(second.rows[2].cells[1].innerText).toBe('10')
+      } else {
+        const firstHeader = first.rows[0].cells[0].getBoundingClientRect()
+        const secondHeader = second.rows[0].cells[0].getBoundingClientRect()
+        expect(firstHeader.bottom).toBeLessThanOrEqual(
+          fileRow.getBoundingClientRect().top,
+        )
+        expect(secondHeader.top).toBeGreaterThanOrEqual(
+          first.rows[2].getBoundingClientRect().bottom,
+        )
+        expect(secondHeader.bottom).toBeLessThanOrEqual(
+          second.rows[1].getBoundingClientRect().top,
+        )
+        expect(need(second.rows[1], 'code').textContent).toBe('raw.cbz')
+        const edition = need(second.rows[0], 'h3 code')
+        expect(edition.textContent).toBe(LONG_EDITION)
+        expect(edition.getClientRects().length).toBeGreaterThan(1)
+        expect(pages.innerText).toBe('4 pages')
+        expect(directories.innerText).toContain('Directories:')
+        expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+          document.documentElement.clientWidth,
+        )
+      }
     })
   }
 })

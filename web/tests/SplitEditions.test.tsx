@@ -34,7 +34,8 @@ const TWO: splitApi.SplitEdition[] = [
     pages: 10,
     members: [
       {
-        path: 'Bar 01.cbz',
+        path: '/s/Series/Sub/Bar 01.cbz',
+        root: 7,
         pages: 4,
         directories: [
           { root: 3, path: '/m', libraries: [1] },
@@ -43,6 +44,7 @@ const TWO: splitApi.SplitEdition[] = [
       },
       {
         path: 'Bar 02.cbz',
+        root: 7,
         pages: 6,
         directories: [{ root: 7, path: '/s', libraries: [3] }],
       },
@@ -60,16 +62,19 @@ const TWO: splitApi.SplitEdition[] = [
     members: [
       {
         path: 'Foo v01 part1.cbz',
+        root: 3,
         pages: 1,
         directories: [{ root: 3, path: '/m', libraries: [1] }],
       },
       {
         path: 'Foo v01 part2.cbz',
+        root: 5,
         pages: 3,
         directories: [{ root: 5, path: '/k', libraries: [2] }],
       },
       {
         path: 'Foo v01 part3.cbz',
+        root: 3,
         pages: 5,
         directories: [{ root: 3, path: '/m', libraries: [1] }],
       },
@@ -97,28 +102,30 @@ async function settle() {
   return host
 }
 
-/** The editions listed, one `li` each. */
+/** The editions listed, one row group each. */
 const listed = (host: HTMLElement) => [
-  ...host.querySelectorAll(
-    '.split-editions > .settings-section > .settings-box > .settings-group > li',
+  ...host.querySelectorAll<HTMLTableSectionElement>(
+    '.split-editions table > tbody',
   ),
 ]
 
-/** One edition's row as a person reads it, part by part. */
-const read = (li: Element) => ({
-  title: li.querySelector(':scope > .split-edition-title')?.textContent,
-  sees: [...li.querySelectorAll(':scope > .split-edition-sees > li')].map(
-    (line) => line.textContent,
-  ),
-  files: [...li.querySelectorAll(':scope > .split-edition-files > li')].map(
-    (file) => ({
-      file: file.querySelector(':scope > .split-edition-file')?.textContent,
-      dirs: [
-        ...file.querySelectorAll(':scope > .split-edition-dirs > li > a'),
-      ].map((a) => [a.textContent, a.getAttribute('href')]),
-    }),
-  ),
-})
+/** One edition as a person reads it: its heading, coverage and file rows. */
+const read = (group: HTMLTableSectionElement) => {
+  const [heading, ...files] = group.rows
+  const header = heading.cells[0]
+  return {
+    title: header.querySelector('h3')?.textContent,
+    sees: [...header.querySelectorAll('li')].map((line) => line.textContent),
+    files: files.map(({ cells: [file, pages, directories] }) => ({
+      file: file.textContent,
+      pages: pages.textContent,
+      dirs: [...directories.querySelectorAll('a')].map((a) => [
+        a.textContent,
+        a.getAttribute('href'),
+      ]),
+    })),
+  }
+}
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -144,7 +151,21 @@ describe('SplitEditions', () => {
   it('lists each edition with a line per library, in the order sent, and says every file where a library holds them all', async () => {
     vi.mocked(splitApi.listSplitEditions).mockResolvedValue({ editions: TWO })
     const host = await settle()
-    const rows = listed(host).map(read)
+    const tables = host.querySelectorAll('.split-editions table')
+    expect(tables).toHaveLength(1)
+    expect(
+      [...tables[0].querySelectorAll('thead th[scope="col"]')].map(
+        (th) => th.textContent,
+      ),
+    ).toEqual(['File', 'Pages', 'Directories'])
+    const groups = listed(host)
+    for (const group of groups) {
+      expect(group.rows[0].cells).toHaveLength(1)
+      const header = group.rows[0].cells[0]
+      expect(header.matches('th[scope="rowgroup"]')).toBe(true)
+      expect(header.colSpan).toBe(3)
+    }
+    const rows = groups.map(read)
     expect(rows.map(({ title, sees }) => ({ title, sees }))).toEqual([
       {
         title: 'Bar\u00a0·\u00a0en',
@@ -163,38 +184,170 @@ describe('SplitEditions', () => {
     ])
   })
 
+  it('keeps different editions of the same work in separate groups in the order sent', async () => {
+    const [bar] = TWO
+    vi.mocked(splitApi.listSplitEditions).mockResolvedValue({
+      editions: [
+        { ...bar, edition: 'raw', members: bar.members.slice(1) },
+        { ...bar, members: bar.members.slice(0, 1) },
+      ],
+    })
+    const host = await settle()
+    expect(
+      listed(host)
+        .map(read)
+        .map(({ title, files }) => [title, files.map(({ file }) => file)]),
+    ).toEqual([
+      ['Bar\u00a0·\u00a0raw', ['Bar 02.cbz']],
+      ['Bar\u00a0·\u00a0en', ['Series/Sub/Bar 01.cbz']],
+    ])
+  })
+
+  it('associates each file cell with its column and edition headers', async () => {
+    vi.mocked(splitApi.listSplitEditions).mockResolvedValue({ editions: TWO })
+    const host = await settle()
+    const columns = [...host.querySelectorAll('.split-editions thead th')]
+    const groups = listed(host)
+    const headers = [...host.querySelectorAll('.split-editions th[id]')]
+    expect(headers).toHaveLength(5)
+    expect(new Set(headers.map(({ id }) => id)).size).toBe(5)
+    for (const group of groups) {
+      const [heading, ...files] = group.rows
+      for (const file of files) {
+        for (const [i, cell] of [...file.cells].entries()) {
+          const ids = cell.headers.split(/\s+/)
+          expect(
+            ids.map((id) => headers.find((header) => header.id === id)),
+          ).toEqual([columns[i], heading.cells[0]])
+        }
+      }
+    }
+  })
+
   it('lists each file with its pages, and links each directory holding it to that directory’s page in its own library', async () => {
     vi.mocked(splitApi.listSplitEditions).mockResolvedValue({ editions: TWO })
     const host = await settle()
-    expect(listed(host).map((li) => read(li).files)).toEqual([
+    expect(listed(host).map((group) => read(group).files)).toEqual([
       [
         {
-          file: 'Bar 01.cbz\u00a0·\u00a04 pages',
+          file: 'Series/Sub/Bar 01.cbz',
+          pages: '4 pages',
           dirs: [
             ['/m', '/config/libraries/Manga/dirs/3'],
             ['/s', '/config/libraries/Shared/dirs/7'],
           ],
         },
         {
-          file: 'Bar 02.cbz\u00a0·\u00a06 pages',
+          file: 'Bar 02.cbz',
+          pages: '6 pages',
           dirs: [['/s', '/config/libraries/Shared/dirs/7']],
         },
       ],
       [
         {
-          file: 'Foo v01 part1.cbz\u00a0·\u00a01 page',
+          file: 'Foo v01 part1.cbz',
+          pages: '1 page',
           dirs: [['/m', '/config/libraries/Manga/dirs/3']],
         },
         {
-          file: 'Foo v01 part2.cbz\u00a0·\u00a03 pages',
+          file: 'Foo v01 part2.cbz',
+          pages: '3 pages',
           dirs: [['/k', '/config/libraries/Kids%20corner/dirs/5']],
         },
         {
-          file: 'Foo v01 part3.cbz\u00a0·\u00a05 pages',
+          file: 'Foo v01 part3.cbz',
+          pages: '5 pages',
           dirs: [['/m', '/config/libraries/Manga/dirs/3']],
         },
       ],
     ])
+  })
+
+  it('uses the recorded owner when another directory contains the stored path', async () => {
+    const [bar] = TWO
+    vi.mocked(splitApi.listSplitEditions).mockResolvedValue({
+      editions: [
+        {
+          ...bar,
+          members: [
+            {
+              ...bar.members[0],
+              directories: [
+                { root: 3, path: '/s/Series', libraries: [1] },
+                { root: 7, path: '/s', libraries: [3] },
+              ],
+            },
+            bar.members[1],
+          ],
+        },
+      ],
+    })
+    const host = await settle()
+    expect(host.querySelector('tbody td.lead > code')?.textContent).toBe(
+      'Series/Sub/Bar 01.cbz',
+    )
+  })
+
+  it('keeps the stored path when it cannot be made relative', async () => {
+    const [bar] = TWO
+    const paths: [number | null | undefined, string, string?][] = [
+      [null, '/media/volumes/no-owner.cbz'],
+      [undefined, '/media/volumes/old-response.cbz'],
+      [99, '/media/volumes/missing-owner.cbz'],
+      [7, '/media/volumes-extra/book.cbz'],
+      [7, '/media/volumes'],
+      [7, '/media/volumes/../book.cbz'],
+      [7, '/media/volumes/./book.cbz'],
+      [7, '/media/volumes//book.cbz'],
+      [7, '/media/volumes/book.cbz/'],
+      [7, 'Series/book.cbz'],
+      [7, 'media/volumes/Series/book.cbz', 'media/volumes'],
+      [7, '/media//volumes/book.cbz', '/media//volumes'],
+      [7, '/media/./volumes/book.cbz', '/media/./volumes'],
+      [7, '/media/../volumes/book.cbz', '/media/../volumes'],
+    ]
+    const members = paths.map(([root, path, base = '/media/volumes']) => ({
+      root,
+      path,
+      pages: 1,
+      directories: [{ root: 7, path: base, libraries: [3] }],
+    }))
+    // The legacy JSON member has no root key.
+    vi.mocked(splitApi.listSplitEditions).mockResolvedValue(
+      JSON.parse(JSON.stringify({ editions: [{ ...bar, members }] })),
+    )
+    const host = await settle()
+    expect(
+      [...host.querySelectorAll('tbody td.lead > code')].map(
+        (code) => code.textContent,
+      ),
+    ).toEqual(paths.map(([, path]) => path))
+  })
+
+  it.each([
+    ['/', '/Series/book.cbz'],
+    ['/media/volumes/', '/media/volumes/Series/book.cbz'],
+  ])('displays the file relative to %s', async (base, path) => {
+    const [bar] = TWO
+    vi.mocked(splitApi.listSplitEditions).mockResolvedValue({
+      editions: [
+        {
+          ...bar,
+          members: [
+            {
+              path,
+              root: 7,
+              pages: 1,
+              directories: [{ root: 7, path: base, libraries: [3] }],
+            },
+          ],
+        },
+      ],
+    })
+    const host = await settle()
+    expect(host.querySelector('tbody td.lead > code')?.textContent).toBe(
+      'Series/book.cbz',
+    )
   })
 
   it('draws a directory whose library the edition does not list as its path alone, with no link', async () => {
@@ -204,9 +357,7 @@ describe('SplitEditions', () => {
     })
     const host = await settle()
     const dirs = [
-      ...listed(host)[0].querySelectorAll(
-        ':scope > .split-edition-files > li > .split-edition-dirs > li',
-      ),
+      ...listed(host)[0].querySelectorAll('.split-edition-dirs > li'),
     ].map((li) => [li.textContent, li.querySelector('a')?.getAttribute('href')])
     expect(dirs).toEqual([
       ['/m', '/config/libraries/Manga/dirs/3'],
@@ -222,6 +373,7 @@ describe('SplitEditions', () => {
       members: [
         {
           path: 'Bar 01.cbz',
+          root: 3,
           pages: 4,
           directories: [{ root: 3, path: '/m', libraries }],
         },
@@ -233,9 +385,7 @@ describe('SplitEditions', () => {
       })
       const host = await settle()
       return [
-        ...listed(host)[0].querySelectorAll(
-          ':scope > .split-edition-files > li > .split-edition-dirs > li',
-        ),
+        ...listed(host)[0].querySelectorAll('.split-edition-dirs > li'),
       ].map((li) => [
         li.textContent,
         [...li.querySelectorAll('a')].map((a) => a.getAttribute('href')),
@@ -274,9 +424,7 @@ describe('SplitEditions', () => {
     const box = root.querySelector(
       ':scope > .settings-section > .settings-box',
     ) as HTMLElement
-    expect([...box.children].map((child) => child.className)).toEqual([
-      'settings-group',
-    ])
+    expect([...box.children].map((child) => child.tagName)).toEqual(['TABLE'])
     const after = root.querySelector(':scope > .settings-section + p')
     expect(after?.className).toBe('split-edition-how')
     expect(after?.textContent).toBe(
@@ -292,6 +440,7 @@ describe('SplitEditions', () => {
     ) as HTMLElement
     expect([...box.children].map((child) => child.className)).toEqual(['empty'])
     expect(box.textContent).toBe('No edition is split between libraries.')
+    expect(root.querySelector('table')).toBeNull()
     expect(root.querySelector('.split-edition-how')).toBeNull()
   })
 
@@ -390,7 +539,7 @@ describe('Configuration’s Split editions tab', () => {
 
     again.resolve({ editions: TWO.slice(1) })
     await land()
-    expect(listed(host).map((li) => read(li).title)).toEqual([
+    expect(listed(host).map((group) => read(group).title)).toEqual([
       'Foo\u00a0·\u00a0raw',
     ])
   })

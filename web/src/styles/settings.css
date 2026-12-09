@@ -1055,45 +1055,24 @@ fieldset.settings-group:has(
   text-decoration: underline;
 }
 
-/* A split edition in its box: its title, a line per library, then its
-   files, each over the directories holding it. Lists of lines, not of
-   things to pick, so they draw no markers; a file's directories are set in
-   under it, so which file a directory holds is read from where it sits. A
-   path can run longer than the box with nowhere to break. */
 .split-edition-title {
   margin: 0;
   font-size: var(--text-body);
 }
 
 .split-edition-sees,
-.split-edition-files,
 .split-edition-dirs {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.split-edition-sees,
-.split-edition-files {
+.split-edition-sees {
   margin-top: var(--space-2);
-}
-
-.split-edition-files > li + li {
-  margin-top: var(--space-2);
-}
-
-.split-edition-file {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-.split-edition-dirs {
-  padding-inline-start: var(--space-4);
-  overflow-wrap: anywhere;
 }
 
 /* How to give a directory's files an edition of their own, under the
-   list, at the list's measure. */
+   table, at the table's measure. */
 .split-edition-how {
   max-width: var(--config-measure);
   margin: var(--space-4) 0 0;

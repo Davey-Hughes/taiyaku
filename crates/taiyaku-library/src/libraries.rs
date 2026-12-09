@@ -421,6 +421,8 @@ pub struct SplitMember {
     /// As `member.path` stores it.
     pub path: String,
     pub pages: i64,
+    /// The directory of the copy named by `path`, as stored in `member.root_id`.
+    pub root: Option<i64>,
     /// By path.
     pub directories: Vec<MemberDirectory>,
 }
@@ -517,7 +519,9 @@ pub fn split_editions(conn: &Connection) -> Result<Vec<SplitEdition>, String> {
         })
         .map_err(failed)?;
     let mut members = conn
-        .prepare("SELECT id, path, pages FROM member WHERE edition_id = ?1 ORDER BY ordinal")
+        .prepare(
+            "SELECT id, path, pages, root_id FROM member WHERE edition_id = ?1 ORDER BY ordinal",
+        )
         .map_err(failed)?;
     // Each directory's libraries in the statement that finds it, so a
     // directory added since `roots` was read is named as it stands, and once:
@@ -557,13 +561,14 @@ pub fn split_editions(conn: &Connection) -> Result<Vec<SplitEdition>, String> {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
                 ))
             })
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(failed)?;
         let mut listed = Vec::with_capacity(held.len());
         let mut libraries: Vec<SplitLibrary> = Vec::new();
-        for (member_id, path, pages) in held {
+        for (member_id, path, pages, root) in held {
             let under = directories
                 .query_map([member_id], |r| {
                     Ok((
@@ -610,6 +615,7 @@ pub fn split_editions(conn: &Connection) -> Result<Vec<SplitEdition>, String> {
             listed.push(SplitMember {
                 path,
                 pages,
+                root,
                 directories: under,
             });
         }
