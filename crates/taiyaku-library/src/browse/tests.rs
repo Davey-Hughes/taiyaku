@@ -602,6 +602,113 @@ fn an_unfiled_work_carries_no_series() {
     assert_eq!(detail.series, None);
 }
 
+/// Series and unfiled works are listed with a digit run read as its number,
+/// so `2` comes before `10` (O724). As text, `NOCASE` puts `10` first.
+///
+/// Each `10` is written before its `2`, so it has the lower id, and neither
+/// the order of ids nor the order of bytes is the answer. Search keeps the
+/// first [`LIST_CAP`] series in this order, so its hits are pinned too.
+#[test]
+fn series_and_unfiled_works_list_by_the_numbers_in_their_titles() {
+    let library = Library::open_in_memory().expect("in-memory");
+    for (title, path) in [
+        ("Filed ten", "/filed-ten/taiyaku.json"),
+        ("Filed two", "/filed-two/taiyaku.json"),
+        ("Vol 10", "/vol-10/taiyaku.json"),
+        ("Vol 2", "/vol-2/taiyaku.json"),
+    ] {
+        import_a_work(&library, title, path);
+    }
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (61, 'Scanned ten'), (62, 'Scanned two');
+         INSERT INTO series_title (series_id, title, kind, is_primary)
+              VALUES (61, 'Saga 10', 'english', 1), (62, 'Saga 2', 'english', 1);
+         UPDATE work SET series_id = 61 WHERE title = 'Filed ten';
+         UPDATE work SET series_id = 62 WHERE title = 'Filed two';",
+    )
+    .expect("files two of the works under two series");
+
+    assert_eq!(
+        titles(series(&conn, &Access::Every, 1, None).expect("lists the series")),
+        ["Saga 2", "Saga 10"],
+        "the series grid"
+    );
+    let hits = search(&conn, &Access::Every, 1, "Saga", None).expect("searches");
+    assert_eq!(
+        titles(hits.series),
+        ["Saga 2", "Saga 10"],
+        "search's series"
+    );
+    let unfiled: Vec<String> = unfiled(&conn, &Access::Every, 1, None)
+        .expect("lists the unfiled works")
+        .into_iter()
+        .map(|w| w.title)
+        .collect();
+    assert_eq!(unfiled, ["Vol 2", "Vol 10"], "the works in no series");
+    let hits = search(&conn, &Access::Every, 1, "Vol", None).expect("searches");
+    let unfiled_hits: Vec<String> = hits.unfiled.into_iter().map(|w| w.title).collect();
+    assert_eq!(
+        unfiled_hits,
+        ["Vol 2", "Vol 10"],
+        "search's works in no series"
+    );
+}
+
+#[test]
+fn dotted_titles_sort_by_separate_digit_runs_before_the_search_cutoff() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let earlier: Vec<_> = (1..=19).map(|n| format!("Vol 0 Part {n}")).collect();
+    let dotted = ["Vol 1.10", "Vol 1.5"];
+    for (index, title) in dotted
+        .into_iter()
+        .chain(earlier.iter().rev().map(String::as_str))
+        .enumerate()
+    {
+        import_a_work(&library, title, &format!("/unfiled-{index}/taiyaku.json"));
+        let filed = format!("Filed {title}");
+        import_a_work(&library, &filed, &format!("/filed-{index}/taiyaku.json"));
+        let conn = library.conn();
+        conn.execute("INSERT INTO series (sort_title) VALUES (?1)", [title])
+            .expect("creates a series");
+        conn.execute(
+            "UPDATE work SET series_id = last_insert_rowid() WHERE title = ?1",
+            [&filed],
+        )
+        .expect("files a work in the series");
+    }
+
+    let conn = library.conn();
+    let grid_series = titles(series(&conn, &Access::Every, 1, None).expect("lists the series"));
+    let grid_unfiled: Vec<_> = unfiled(&conn, &Access::Every, 1, None)
+        .expect("lists the unfiled works")
+        .into_iter()
+        .map(|w| w.title)
+        .collect();
+    let hits = search(&conn, &Access::Every, 1, "Vol", None).expect("searches");
+    let hit_series = titles(hits.series);
+    let hit_unfiled: Vec<_> = hits.unfiled.into_iter().map(|w| w.title).collect();
+
+    for list in [&grid_series, &grid_unfiled, &hit_series, &hit_unfiled] {
+        assert_eq!(list.get(..19), Some(earlier.as_slice()));
+    }
+    assert_eq!(
+        (
+            &grid_series[19..],
+            &grid_unfiled[19..],
+            &hit_series[19..],
+            &hit_unfiled[19..],
+        ),
+        (
+            ["Vol 1.5".to_owned(), "Vol 1.10".to_owned()].as_slice(),
+            ["Vol 1.5".to_owned(), "Vol 1.10".to_owned()].as_slice(),
+            ["Vol 1.5".to_owned()].as_slice(),
+            ["Vol 1.5".to_owned()].as_slice(),
+        ),
+        "the grid keeps both dotted titles; search keeps only the first in each kind (hit 20)"
+    );
+}
+
 #[test]
 fn search_finds_a_series_by_its_title() {
     let (library, _, _, _en, _raw) = two_root_library();

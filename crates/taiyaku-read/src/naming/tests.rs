@@ -23,7 +23,7 @@ fn a_fractional_chapter_sorts_after_its_whole_number() {
 #[test]
 fn a_decimal_point_joins_the_number_only_when_digits_follow_it() {
     assert_eq!(
-        tokenize("c005.cbz"),
+        tokenize("c005.cbz", NumberMode::Decimal),
         vec![
             Token::Text("c".into()),
             Token::Number(5.0),
@@ -32,7 +32,7 @@ fn a_decimal_point_joins_the_number_only_when_digits_follow_it() {
         "the extension's dot is text, not part of the chapter number"
     );
     assert_eq!(
-        tokenize("c005.5.cbz"),
+        tokenize("c005.5.cbz", NumberMode::Decimal),
         vec![
             Token::Text("c".into()),
             Token::Number(5.5),
@@ -57,12 +57,12 @@ fn a_decimal_point_joins_the_number_only_when_digits_follow_it() {
 #[test]
 fn a_name_ending_at_a_loop_bound_is_tokenized_rather_than_indexed_past() {
     assert_eq!(
-        tokenize("page1"),
+        tokenize("page1", NumberMode::Decimal),
         vec![Token::Text("page".into()), Token::Number(1.0)],
         "ends on a digit: the digit run reaches the end of the string"
     );
     assert_eq!(
-        tokenize("c005."),
+        tokenize("c005.", NumberMode::Decimal),
         vec![
             Token::Text("c".into()),
             Token::Number(5.0),
@@ -71,7 +71,7 @@ fn a_name_ending_at_a_loop_bound_is_tokenized_rather_than_indexed_past() {
         "ends on a dot with nothing after it to look at"
     );
     assert_eq!(
-        tokenize("c005.5"),
+        tokenize("c005.5", NumberMode::Decimal),
         vec![Token::Text("c".into()), Token::Number(5.5)],
         "ends on the digits after the dot"
     );

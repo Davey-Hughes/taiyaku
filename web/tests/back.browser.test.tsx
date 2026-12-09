@@ -507,11 +507,11 @@ describe.each([1280, 390])('Back at %i px', (width) => {
         left: at(far),
         word: 'Search',
         back: ['/?q=kaguya', 'kaguya', at(far), -1, 0],
-        // A search's hits are drawn in title order, books among series.
+        // A search's hits are drawn in numeric title order, books among series.
         titles: [
           ...hits.series.map((s) => s.title),
           ...hits.unfiled.map((w) => w.title),
-        ].sort((a, b) => a.localeCompare(b)),
+        ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
       },
       true,
     ])

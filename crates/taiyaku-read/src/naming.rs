@@ -1,20 +1,21 @@
-//! Ordering page and chapter names the way a reader would.
+//! Natural ordering for page names, chapter names and titles.
 
 use std::cmp::Ordering;
 
 /// One token of a name: a run of digits read as a number, or anything else.
-///
-/// Digit runs carry an optional `.digits` tail so `005.5` reads as one number
-/// rather than as `5`, `.`, `5`. Without that, ordinary natural sorting still
-/// puts `c005.5` before `c005`, because it ends up comparing the separator `.`
-/// against the extension `.cbz`.
 #[derive(Debug, PartialEq)]
 enum Token {
     Number(f64),
     Text(String),
 }
 
-fn tokenize(name: &str) -> Vec<Token> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberMode {
+    Decimal,
+    DigitRuns,
+}
+
+fn tokenize(name: &str, numbers: NumberMode) -> Vec<Token> {
     let chars: Vec<char> = name.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -25,7 +26,11 @@ fn tokenize(name: &str) -> Vec<Token> {
                 i += 1;
             }
             // A decimal point counts only when digits follow it.
-            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            if numbers == NumberMode::Decimal
+                && i + 1 < chars.len()
+                && chars[i] == '.'
+                && chars[i + 1].is_ascii_digit()
+            {
                 i += 1;
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
@@ -472,9 +477,24 @@ pub fn chapter_number(name: &str) -> Option<f64> {
 }
 
 /// Compare two names in natural order.
+///
+/// Fractional chapters belong after their whole-number chapter.
+/// A `.digits` suffix stays with the number so `c005.cbz` sorts before
+/// `c005.5.cbz`: comparing the separator `.` against the extension `.cbz`
+/// would put them in the opposite order.
 #[must_use]
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (ta, tb) = (tokenize(a), tokenize(b));
+    compare_names(a, b, NumberMode::Decimal)
+}
+
+/// Compare titles in natural order, treating each ASCII digit run as its own number.
+#[must_use]
+pub fn digit_run_cmp(a: &str, b: &str) -> Ordering {
+    compare_names(a, b, NumberMode::DigitRuns)
+}
+
+fn compare_names(a: &str, b: &str, numbers: NumberMode) -> Ordering {
+    let (ta, tb) = (tokenize(a, numbers), tokenize(b, numbers));
     for pair in ta.iter().zip(tb.iter()) {
         let ordering = match pair {
             (Token::Number(x), Token::Number(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
