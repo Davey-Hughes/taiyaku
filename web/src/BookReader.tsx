@@ -30,7 +30,13 @@ import {
   useRef,
   useState,
 } from 'react'
-import { BookImageLoading, bookImageLoading } from './bookImageLoading'
+import {
+  BookImageLoading,
+  bookImageLoading,
+  figureLoading,
+  figuresShown,
+  OpeningFigures,
+} from './bookImageLoading'
 import { Account } from './Account'
 import {
   getProgress,
@@ -91,6 +97,7 @@ import {
   bookEndView,
   bringIntoSight,
   canSpreadVertically,
+  flowOf,
   keepsRead,
   kept,
   matchShows,
@@ -1569,6 +1576,24 @@ export function BookReader({
     save,
   ])
 
+  // The figures on the page or spread the book is first placed on paged,
+  // which `Figures` fetches at once though `/book` sizes them. Taken after
+  // the placing above in the same commit, so they turn eager in the task
+  // that made them lazy and are asked for before the browser draws; and
+  // kept, since a figure the reader comes to later is fetched as they near
+  // it. Paged as the text is drawn, not as the preference says: a switch to
+  // paged is drawn a commit before the place is shown again.
+  const [openingFigures, setOpeningFigures] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  )
+  const openingTaken = useRef(false)
+  useLayoutEffect(() => {
+    const host = text.current
+    if (!place || !host || openingTaken.current || !flowOf(host).paged) return
+    openingTaken.current = true
+    setOpeningFigures(figuresShown(host))
+  }, [place])
+
   // The text's settings as last asked for, ahead of the drawing that shows
   // them, so a size step can tell whether it changes the size at all.
   const typesetAsked = useRef(typeset)
@@ -1686,7 +1711,17 @@ export function BookReader({
       const move = readingMove.current
       const committed = placedBefore.current
       const held = anchor.current
-      if (restoreEnd.current || movesAnchor(host, anchor.current, image)) {
+      // A figure `/book` sizes, the only one `Figures` gives both dimensions,
+      // keeps its box as it loads, so its load moves nothing, and placing the
+      // reader again would only race their next turn. Not its `error`:
+      // WebKit draws a broken one at another size.
+      const boxed =
+        event.type === 'load' &&
+        image.matches('[data-figure] img[width][height]')
+      if (
+        restoreEnd.current ||
+        (!boxed && movesAnchor(host, anchor.current, image))
+      ) {
         cancelAnimationFrame(observationFrame.current)
         const retry = move && awaitsEnd(move) ? move : undefined
         setPlace((p) => backTo(p, committed, held, retry))
@@ -2894,9 +2929,11 @@ export function BookReader({
           }}
         >
           <BookImageLoading value={bookImageLoading(pagedPref)}>
-            <PagedFigures value={pagedPref}>
-              {compared ?? paragraphs}
-            </PagedFigures>
+            <OpeningFigures value={openingFigures}>
+              <PagedFigures value={pagedPref}>
+                {compared ?? paragraphs}
+              </PagedFigures>
+            </OpeningFigures>
           </BookImageLoading>
         </div>
       </div>
@@ -3558,6 +3595,7 @@ function Figures({
 }) {
   const loading = useContext(BookImageLoading)
   const paged = useContext(PagedFigures)
+  const opening = useContext(OpeningFigures)
   return figures?.map((figure, k) => {
     const page = isPageImage(figure)
     const { width, height } = figure
@@ -3570,9 +3608,10 @@ function Figures({
       Number.isInteger(height) &&
       width > 0 &&
       height > 0
+    const address = bookImageUrl(work, edition, figure.image, imageVersion)
     const image = (
       <img
-        src={bookImageUrl(work, edition, figure.image, imageVersion)}
+        src={address}
         alt={figure.alt}
         width={sized ? width : undefined}
         height={sized ? height : undefined}
@@ -3581,7 +3620,7 @@ function Figures({
             ? ({ '--figure-ratio': width / height } as CSSProperties)
             : undefined
         }
-        loading={loading}
+        loading={figureLoading(loading, sized, opening.has(address))}
         decoding="async"
       />
     )

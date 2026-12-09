@@ -1335,9 +1335,12 @@ WebKit is the iPad's engine, and leaves a multicol box's end padding out of
 what it scrolls, which only a run there sees at a book's end; Firefox is the
 owner's desktop browser (O135), and has neither of the settings WebKit and
 Chromium lay a vertical spread out by (spec 2026-11-28 §6.3), so there those
-files check that a vertical book keeps one page (O644). Only Chromium has
-CDP, so those files take no taps from `tests/support/touch.ts`, which
-drives it. A test file under
+files check that a vertical book keeps one page (O644).
+`bookLazyFigures.browser.test.tsx`, the paged book's lazily fetched figures
+(O332), runs in WebKit and Firefox too, since each engine's own
+`loading="lazy"` decides when a figure off the page is asked for. Only
+Chromium has CDP, so those files take no taps from `tests/support/touch.ts`,
+which drives it. A test file under
 `src/` would match none of them and never run,
 so `tests/srcHoldsNoTests.test.ts` fails while one is there, naming it.
 Coverage measures `src/` alone, so nothing under `tests/` is counted as source.

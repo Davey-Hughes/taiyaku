@@ -6,6 +6,7 @@ import { playwright } from '@vitest/browser-playwright'
 // rather than a silently ignored block.
 import { defaultExclude, defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
+import { servedImages } from './browserCommands.ts'
 import { favicons } from './favicons.ts'
 import { stripWoff } from './src/stripWoff.ts'
 
@@ -41,6 +42,13 @@ const SHOWN_SCROLLBARS = 'tests/**/*.scrollbars.browser.test.tsx'
 // (O644). Only Chromium has CDP, so these files never import
 // `tests/support/touch.ts`, whose taps drive it.
 const TWO_PAGES = 'tests/**/*.spread.browser.test.tsx'
+
+// The paged book's lazily fetched figures (O332), run in WebKit and Firefox
+// as well as Chromium: each engine's own `loading="lazy"` decides when a
+// figure off the page is asked for, so whether a page turned or jumped to
+// finds it asked for. The file holds a figure's bytes back through
+// `browserCommands.ts`'s Playwright routing, not CDP, which only Chromium has.
+const LAZY_FIGURES = 'tests/bookLazyFigures.browser.test.tsx'
 
 // The reader is served from Vite in development and talks to `taiyaku serve`
 // on another port. Proxying rather than enabling CORS on the server: CORS
@@ -131,6 +139,9 @@ export default defineConfig(({ isSsrBuild }) => ({
             // `browser.provider` outright.
             provider: playwright(),
             headless: true,
+            // `browserCommands.ts`: images a test serves, and holds back, in
+            // every engine below.
+            commands: servedImages,
             // **Two launches of one Chromium, then WebKit and Firefox**, all
             // run by `--project browser`, so by `test:browser` and
             // `scripts/check-all.sh`. Playwright starts headless Chromium with
@@ -154,17 +165,18 @@ export default defineConfig(({ isSsrBuild }) => ({
                   launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] },
                 }),
               },
-              // The two-page files alone run in WebKit and Firefox too, for
-              // the reasons `TWO_PAGES`'s comment gives.
+              // The two-page and lazy-figure files alone run in WebKit and
+              // Firefox too, for the reasons `TWO_PAGES`'s and
+              // `LAZY_FIGURES`'s comments give.
               {
                 browser: 'webkit',
-                name: 'browser (webkit, two pages)',
-                include: [TWO_PAGES],
+                name: 'browser (webkit)',
+                include: [TWO_PAGES, LAZY_FIGURES],
               },
               {
                 browser: 'firefox',
-                name: 'browser (firefox, two pages)',
-                include: [TWO_PAGES],
+                name: 'browser (firefox)',
+                include: [TWO_PAGES, LAZY_FIGURES],
               },
             ],
           },
