@@ -664,10 +664,11 @@ function answerPages() {
         members: [
           {
             path: 'Foo 01.cbz',
+            root: 3,
             pages: 2,
             directories: [{ root: 3, path: '/srv/manga', libraries: [1] }],
           },
-          { path: 'Foo 02.cbz', pages: 3, directories: [] },
+          { path: 'Foo 02.cbz', root: null, pages: 3, directories: [] },
         ],
         libraries: [{ id: 1, name: 'Manga', members: 1, pages: 2 }],
       },

@@ -37399,3 +37399,31 @@ limit at 390 px. At 454 px the form moved 21 px on the authoritative read
 before the fixed reservation; the same case passes with it. The tests
 also cover keyboard order and the count write followed by the Off write.
 The owner accepted the schedule on the combined live preview.
+
+## Split editions' relative file paths (2026-12-08)
+
+The owner's 2026-11-04 follow-up shortens the file line in Configuration →
+Split editions. The administrator's response carries the stored member's
+nullable `root` alongside the holding directories. A holding copy can have
+a different path, so `SplitEditions.tsx` uses only the directory with that
+id. It displays the literal suffix for a strict descendant of that absolute
+directory and leaves the stored text as is if the owner or containment is
+missing. The table groups rows by edition. Each stored file appears once,
+with its page count and the holding directories' full path links. On
+narrow screens those fields stack within the row. Each cell explicitly
+names both its column header and its edition group header; WebKitGTK did
+not expose the group association from `scope` alone. The accessibility
+check used WebKitGTK. Safari and VoiceOver were not checked.
+
+The route test retains absolute stored paths and checks the owner IDs; the
+library test checks `null` even when another directory holds a copy.
+`SplitEditions.test.tsx` checks that `/s/Series/Sub/Bar 01.cbz`, owned by `/s`,
+still shows `Series/Sub/Bar 01.cbz` when `/s/Series` is listed first. With
+the renderer changed to prefer the first containing directory, it showed
+`Sub/Bar 01.cbz` and the test failed. The scrollbar browser test checks the
+long suffix and directory label wrap at 390 and 1920 px. The production
+Chromium canary at `8a630a0c` checked the table against the live API at
+1280 and 390 px, and followed both links for the shared file to their
+respective directory pages at each width. The owner accepted the displayed
+paths and the table on the live preview. The full gate for this branch
+remains pending.

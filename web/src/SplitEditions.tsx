@@ -14,6 +14,7 @@
  * is one link, not one per library: links of one path to different pages
  * could not be told apart.
  */
+import { useId } from 'react'
 import { Link } from 'react-router'
 import { dirPath } from './configAddress'
 import { JOINING_DOT } from './joiningDot'
@@ -24,11 +25,16 @@ import type {
   MemberDirectory,
   SplitEdition,
   SplitLibrary,
+  SplitMember,
 } from './splitEditions'
 import { usePage } from './usePage'
 
-const pageCount = (pages: number) =>
-  `${pages} ${pages === 1 ? 'page' : 'pages'}`
+const pageCount = (pages: number) => (
+  <>
+    {pages}
+    <span className="cell-unit"> {pages === 1 ? 'page' : 'pages'}</span>
+  </>
+)
 
 /** What an account granted `library` alone sees of `edition`. */
 function sees(library: SplitLibrary, edition: SplitEdition): string {
@@ -36,6 +42,24 @@ function sees(library: SplitLibrary, edition: SplitEdition): string {
   return library.members === files
     ? `${library.name} sees every file`
     : `${library.name} sees ${library.members} of ${files} files, ${library.pages} of ${edition.pages} pages`
+}
+
+function memberDisplayPath(member: SplitMember): string {
+  const { path, root, directories } = member
+  if (root === null || root === undefined) return path
+
+  const owner = directories.find((dir) => dir.root === root)
+  if (!owner?.path.startsWith('/')) return path
+
+  const prefix = `${owner.path.replace(/\/+$/, '')}/`
+  if (!path.startsWith(prefix)) return path
+
+  // With the prefix matched, these components cover the base and suffix.
+  const components = path.slice(1).split('/')
+  if (components.some((part) => part === '' || part === '.' || part === '..')) {
+    return path
+  }
+  return path.slice(prefix.length)
 }
 
 /**
@@ -62,6 +86,10 @@ function DirLink({
 }
 
 export function SplitEditions() {
+  const tableId = useId()
+  const fileHeader = `${tableId}-file`
+  const pagesHeader = `${tableId}-pages`
+  const directoriesHeader = `${tableId}-directories`
   const {
     ready,
     answers: [list],
@@ -95,40 +123,83 @@ export function SplitEditions() {
             {editions.length === 0 ? (
               <p className="empty">No edition is split between libraries.</p>
             ) : (
-              <ul className="settings-group">
-                {editions.map((edition) => (
-                  <li key={`${edition.work}\n${edition.edition}`}>
-                    <h3 className="split-edition-title">
-                      {edition.title}
-                      {JOINING_DOT}
-                      <code>{edition.edition}</code>
-                    </h3>
-                    <ul className="split-edition-sees">
-                      {edition.libraries.map((library) => (
-                        <li key={library.id}>{sees(library, edition)}</li>
-                      ))}
-                    </ul>
-                    <ul className="split-edition-files">
-                      {edition.members.map((member) => (
-                        <li key={member.path}>
-                          <p className="split-edition-file">
-                            <code>{member.path}</code>
+              <table className="config-table">
+                <thead>
+                  <tr>
+                    <th id={fileHeader} scope="col">
+                      File
+                    </th>
+                    <th
+                      id={pagesHeader}
+                      scope="col"
+                      className="split-edition-pages"
+                    >
+                      Pages
+                    </th>
+                    <th id={directoriesHeader} scope="col">
+                      Directories
+                    </th>
+                  </tr>
+                </thead>
+                {editions.map((edition, index) => {
+                  // A spanning rowgroup header is not exposed for each
+                  // file cell by scope alone in WebKitGTK.
+                  const editionHeader = `${tableId}-edition-${index}`
+                  return (
+                    <tbody key={`${edition.work}\n${edition.edition}`}>
+                      <tr>
+                        <th id={editionHeader} scope="rowgroup" colSpan={3}>
+                          <h3 className="split-edition-title">
+                            {edition.title}
                             {JOINING_DOT}
-                            {pageCount(member.pages)}
-                          </p>
-                          <ul className="split-edition-dirs">
-                            {member.directories.map((dir) => (
-                              <li key={dir.root}>
-                                <DirLink dir={dir} edition={edition} />
-                              </li>
+                            <code>{edition.edition}</code>
+                          </h3>
+                          <ul className="split-edition-sees">
+                            {edition.libraries.map((library) => (
+                              <li key={library.id}>{sees(library, edition)}</li>
                             ))}
                           </ul>
-                        </li>
+                        </th>
+                      </tr>
+                      {edition.members.map((member) => (
+                        <tr key={member.path}>
+                          <td
+                            className="lead"
+                            headers={`${fileHeader} ${editionHeader}`}
+                          >
+                            <code>{memberDisplayPath(member)}</code>
+                          </td>
+                          <td
+                            className="split-edition-pages"
+                            headers={`${pagesHeader} ${editionHeader}`}
+                          >
+                            {pageCount(member.pages)}
+                          </td>
+                          <td
+                            className="wraps"
+                            headers={`${directoriesHeader} ${editionHeader}`}
+                          >
+                            {member.directories.length > 0 && (
+                              <>
+                                <span className="cell-label">
+                                  Directories:{' '}
+                                </span>
+                                <ul className="split-edition-dirs">
+                                  {member.directories.map((dir) => (
+                                    <li key={dir.root}>
+                                      <DirLink dir={dir} edition={edition} />
+                                    </li>
+                                  ))}
+                                </ul>
+                              </>
+                            )}
+                          </td>
+                        </tr>
                       ))}
-                    </ul>
-                  </li>
-                ))}
-              </ul>
+                    </tbody>
+                  )
+                })}
+              </table>
             )}
           </Section>
           {editions.length > 0 && (

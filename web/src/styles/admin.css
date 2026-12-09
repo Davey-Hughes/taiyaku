@@ -2009,6 +2009,25 @@
   display: none;
 }
 
+/* The title and coverage span all file columns and can outgrow their
+   width. Each edition starts with a divider even though the last row of
+   each settings-box row group has no bottom border. */
+.split-editions .config-table th[scope="rowgroup"] {
+  background: var(--surface);
+  font-weight: 400;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.split-editions .config-table tbody + tbody tr:first-child {
+  border-top: 1px solid var(--line);
+}
+
+.split-editions .config-table .split-edition-pages {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 /* At a phone's width a row is a block of two lines: the name, and the rest
    after it, so the table never scrolls sideways. One of three copies, with
    the side-by-side list's (`settings.css`) and a library's Directories
@@ -2071,6 +2090,23 @@
   .config-table .cell-unit,
   .config-table .cell-label {
     display: inline;
+  }
+
+  .split-editions .config-table th[scope="rowgroup"] {
+    flex-basis: 100%;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .split-editions .config-table td.split-edition-pages,
+  .split-editions .config-table td.wraps {
+    flex-basis: 100%;
+    text-align: left;
+  }
+
+  .split-editions .config-table td.split-edition-pages::after {
+    content: none;
   }
 }
 

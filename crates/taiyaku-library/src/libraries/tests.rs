@@ -681,10 +681,13 @@ fn split_editions_are_those_a_library_holds_part_of_and_not_all() {
         "the fixture: by path, Comics and Chapters come before Volumes, made before them"
     );
 
-    let member = |path: &str, pages: i64, directories: Vec<MemberDirectory>| SplitMember {
-        path: path.to_string(),
-        pages,
-        directories,
+    let member = |path: &str, pages: i64, root: Option<i64>, directories: Vec<MemberDirectory>| {
+        SplitMember {
+            path: path.to_string(),
+            pages,
+            root,
+            directories,
+        }
     };
     let held = |id: i64, name: &str, members: usize, pages: i64| SplitLibrary {
         id,
@@ -701,10 +704,16 @@ fn split_editions_are_those_a_library_holds_part_of_and_not_all() {
                 edition: "raw".to_string(),
                 pages: 13,
                 members: vec![
-                    member("alpha-0", 6, vec![held_under(&comics, comic)]),
+                    member(
+                        "alpha-0",
+                        6,
+                        Some(comics.id),
+                        vec![held_under(&comics, comic)]
+                    ),
                     member(
                         "alpha-1",
                         7,
+                        Some(chapters.id),
                         vec![held_under(&chapters, manga), held_under(&volumes, manga)],
                     ),
                 ],
@@ -716,8 +725,18 @@ fn split_editions_are_those_a_library_holds_part_of_and_not_all() {
                 edition: "de".to_string(),
                 pages: 17,
                 members: vec![
-                    member("zeta-4", 8, vec![held_under(&comics, comic)]),
-                    member("zeta-5", 9, vec![held_under(&chapters, manga)]),
+                    member(
+                        "zeta-4",
+                        8,
+                        Some(comics.id),
+                        vec![held_under(&comics, comic)]
+                    ),
+                    member(
+                        "zeta-5",
+                        9,
+                        Some(chapters.id),
+                        vec![held_under(&chapters, manga)]
+                    ),
                 ],
                 libraries: vec![held(comic, "Comics", 1, 8), held(manga, "Manga", 1, 9)],
             },
@@ -727,18 +746,47 @@ fn split_editions_are_those_a_library_holds_part_of_and_not_all() {
                 edition: "raw".to_string(),
                 pages: 9,
                 members: vec![
-                    member("zeta-2", 4, vec![held_under(&chapters, manga)]),
+                    member(
+                        "zeta-2",
+                        4,
+                        Some(chapters.id),
+                        vec![held_under(&chapters, manga)]
+                    ),
                     member(
                         "zeta-0",
                         2,
+                        Some(volumes.id),
                         vec![held_under(&comics, comic), held_under(&volumes, manga)],
                     ),
-                    member("zeta-1", 3, vec![held_under(&comics, comic)]),
+                    member(
+                        "zeta-1",
+                        3,
+                        Some(comics.id),
+                        vec![held_under(&comics, comic)]
+                    ),
                 ],
                 libraries: vec![held(comic, "Comics", 2, 5), held(manga, "Manga", 2, 6)],
             },
         ]
     );
+
+    conn.execute(
+        "UPDATE member SET root_id = NULL WHERE path = 'alpha-1'",
+        [],
+    )
+    .expect("clears the primary directory of alpha-1");
+    let ownerless = split_editions(&conn)
+        .expect("lists")
+        .into_iter()
+        .flat_map(|edition| edition.members)
+        .find(|member| member.path == "alpha-1")
+        .expect("alpha-1 still splits the edition with its copy");
+    assert_eq!(
+        ownerless,
+        member("alpha-1", 7, None, vec![held_under(&volumes, manga)])
+    );
+    let wire = serde_json::to_value(&ownerless).expect("serializes");
+    assert_eq!(wire.get("root"), Some(&serde_json::Value::Null));
 }
 
 /// A byte-identical copy in two libraries is one member held under both, so
@@ -855,11 +903,13 @@ fn a_library_holds_the_members_under_the_directories_it_reaches() {
                 SplitMember {
                     path: "nested-0".to_string(),
                     pages: 2,
+                    root: Some(n.m),
                     directories: vec![held_under(dir(n.m), n.manga)],
                 },
                 SplitMember {
                     path: "nested-1".to_string(),
                     pages: 3,
+                    root: Some(n.m_kids),
                     directories: vec![held_under(dir(n.m_kids), n.kids)],
                 },
             ],

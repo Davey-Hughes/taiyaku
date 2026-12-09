@@ -145,7 +145,9 @@ alignments (spec §3.8, O239). Only an
 administrator, by a browser session or the account's password, never a key,
 writes either document, and a key still reads both (O58).
 Configuration → Split editions lists each such edition for administrators,
-with what each library sees of it. A store `main`
+with what each library sees of it. Each file is shown relative to its stored
+owning directory when the path is contained there; the directory links keep
+their full paths. A store `main`
 made opens, migrates and rescans that way on a copy of the test library
 (`notes.md`, "Overlapping libraries PR 1 on the test library"), a merged
 edition is narrowed on it (`notes.md`, "Narrowing a merged edition on the test
@@ -180,8 +182,8 @@ and, for libraries whose directories overlap,
 
 ## What is built
 
-Six crates, 5848 tests, plus 6,940 in `web/`'s TypeScript — 2,356 in the `node`
-project and 4,584 in the `jsdom` one — and three thousand three hundred and
+Six crates, 5848 tests, plus 6,946 in `web/`'s TypeScript — 2,356 in the `node`
+project and 4,590 in the `jsdom` one — and three thousand three hundred and
 fifteen more in a **browser** project of its own (each two-page test counted
 once for each of Chromium, WebKit and Firefox that runs it, and the thirty-nine
 vertical spread tests Firefox skips not counted), no dependencies beyond
@@ -10357,13 +10359,21 @@ transform is stored, in the sidecar or beside it. §5 above is what shipped.
   Remove from this library unlinks it, and Remove this directory removes it
   from every library.
 
-- **Split editions' paths, relative to their directories.** The
-  Configuration → Split editions tab (`SplitEditions.tsx`) shows each file by
-  its full absolute path, and under it each directory's link repeats most of
-  that path, which crowds the card at phone width. The user decided on
-  2026-11-04 to show each file relative to its directory instead, as a
-  follow-up after the overlapping-libraries PR 1, tried on a live server
-  first.
+- **Split editions' grouped table and relative paths — built 2026-12-08.**
+  The user decided on 2026-11-04 to shorten the file line in Configuration →
+  Split editions because the directory links below it repeated most of the
+  path at phone width. The file line now shows the portion of the stored path
+  below its owning directory, including nested subdirectories. If the owner
+  is unknown or the path is not strictly inside it, the line shows the stored
+  path as is.
+  A grouped table keeps the file, page count and holding directories on
+  one row per stored file. The links still show each directory's full path.
+  Each cell names both its column and its edition group header.
+  The owner accepted the displayed paths and the table on the live preview.
+  The production Chromium canary checked layout and followed both directory
+  links for a shared file at 1280 and 390 px. The accessibility check used
+  WebKitGTK; Safari and VoiceOver were not checked. The full gate for this
+  branch remains pending. See `notes.md`, "Split editions' relative file paths".
 
 - **A sidebar and readability redesign. Its first PR shipped on 2026-10-19**
   on `sidebar-readability`; spec `2026-10-18-sidebar-readability-about-design.md`

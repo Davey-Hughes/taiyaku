@@ -18,6 +18,8 @@ export interface MemberDirectory {
 export interface SplitMember {
   /** As the store keeps it. */
   path: string
+  /** The owning directory of the stored path, if known. */
+  root: number | null
   pages: number
   /** By path. */
   directories: MemberDirectory[]
