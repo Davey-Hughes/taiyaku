@@ -138,7 +138,7 @@ pub(in crate::match_experiment) fn committed() -> Vec<TestMember> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PairClass {
+pub(in crate::match_experiment) enum PairClass {
     /// The same volume in two editions.
     True,
     /// The same volume with one copy damaged: outside pass and fail.
@@ -153,7 +153,7 @@ pub(super) enum PairClass {
 /// What a pair is, the same whichever member comes first. The order matters:
 /// a damaged pair is also a same-numbered pair of partner editions, so
 /// `Damaged` must be asked before `True`.
-pub(super) fn pair_class(a: &TestMember, b: &TestMember) -> PairClass {
+pub(in crate::match_experiment) fn pair_class(a: &TestMember, b: &TestMember) -> PairClass {
     if a.series != b.series {
         PairClass::Wrong
     } else if different_split(a, b) {

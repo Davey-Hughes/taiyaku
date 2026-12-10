@@ -15,14 +15,14 @@ use super::manifest::{Kind, Transcription};
 use super::volume_test::pr1_evidence;
 use super::{Log, git, material, refuse_unusable, sheet, stamp};
 
-mod bars;
+pub(in crate::match_experiment) mod bars;
 mod control;
 mod judge;
-mod members;
-mod name;
+pub(in crate::match_experiment) mod members;
+pub(in crate::match_experiment) mod name;
 mod pairs;
 mod place;
-mod run;
+pub(in crate::match_experiment) mod run;
 mod tests;
 mod truth;
 mod volume_only;

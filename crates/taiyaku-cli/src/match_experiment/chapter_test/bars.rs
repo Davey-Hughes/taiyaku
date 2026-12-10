@@ -64,7 +64,7 @@ pub(super) fn read_frozen(text: &str) -> Result<Frozen, String> {
 
 /// A pair as one rule reads it; a pair outside the rule's gates has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Class {
+pub(in crate::match_experiment) enum Class {
     Positive,
     Negative,
     Unlabelled,
@@ -224,8 +224,8 @@ fn dev_verdicts(
 }
 
 /// Each row as lines 1 and 2 read it and as line 3 reads it, under the
-/// owner's dev verdicts in `judged`.
-fn classes(
+/// owner's verdicts in `judged`, of either split.
+pub(in crate::match_experiment) fn classes(
     judged: &Manifest,
     rows: &[PairRow],
     pairs: &[(usize, usize)],

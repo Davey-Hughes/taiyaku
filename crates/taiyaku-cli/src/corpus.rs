@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use taiyaku_core::{Half, Sidecar, Slot, counterpart, solve};
 
 use crate::cached_edition;
+use crate::fingerprint::variant::Variant;
 
 /// Loss above which the star is not doing its job.
 ///
@@ -202,7 +203,8 @@ fn composing_through_the_hub_agrees_with_a_direct_solve() {
             .map(PathBuf::from)
             .collect();
         let (hashes, table, _) =
-            cached_edition(&cache, &paths, sidecar.work.reading).expect("fingerprints");
+            cached_edition(&cache, &paths, sidecar.work.reading, Variant::Today)
+                .expect("fingerprints");
         fingerprints.insert(edition, (hashes, table));
     }
 
@@ -324,6 +326,7 @@ fn duplicates_finds_the_identity_hidden_behind_the_first_copy() {
         None,
         taiyaku_core::Direction::RightToLeft,
         &duplicate_cache(&root),
+        Variant::Today,
     )
     .expect("v077 resolves");
 
@@ -390,6 +393,7 @@ fn duplicates_sees_through_a_different_pagination() {
         None,
         taiyaku_core::Direction::RightToLeft,
         &duplicate_cache(&root),
+        Variant::Today,
     )
     .expect("v092 resolves");
 
@@ -447,6 +451,7 @@ fn duplicates_flags_a_file_that_is_not_the_volume_it_claims() {
         None,
         taiyaku_core::Direction::RightToLeft,
         &duplicate_cache(&root),
+        Variant::Today,
     )
     .expect("bocchi resolves");
 
@@ -515,9 +520,14 @@ fn duplicates_against_the_gaiden_edition_inverts_which_copy_is_flagged() {
     );
     let cache = duplicate_cache(&root);
 
-    let without_reference =
-        crate::duplicates::resolve(&set, None, taiyaku_core::Direction::RightToLeft, &cache)
-            .expect("bocchi resolves with no reference");
+    let without_reference = crate::duplicates::resolve(
+        &set,
+        None,
+        taiyaku_core::Direction::RightToLeft,
+        &cache,
+        Variant::Today,
+    )
+    .expect("bocchi resolves with no reference");
     eprintln!(
         "bocchi, no reference:          {}",
         crate::duplicates::set_line(&without_reference)
@@ -529,6 +539,7 @@ fn duplicates_against_the_gaiden_edition_inverts_which_copy_is_flagged() {
         Some(&reference),
         taiyaku_core::Direction::RightToLeft,
         &cache,
+        Variant::Today,
     )
     .expect("bocchi resolves against the Gaiden edition");
     eprintln!(
@@ -589,6 +600,7 @@ fn duplicates_ranks_scans_against_a_reference_edition() {
         Some(&against),
         taiyaku_core::Direction::RightToLeft,
         &duplicate_cache(&root),
+        Variant::Today,
     )
     .expect("chainsawman resolves");
 

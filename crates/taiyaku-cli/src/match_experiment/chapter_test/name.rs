@@ -29,7 +29,7 @@ pub(super) fn read_name(file_name: &str) -> Reading {
     let chapter = (0..b.len()).find_map(|i| chapter_at(b, i));
     let volume = (0..b.len()).find_map(|i| volume_at(b, i));
     let (number, extra, range) = match chapter {
-        Some(Marked::One(n, word)) => {
+        Some(Marked::One(n, word, _)) => {
             let n: Option<f64> = n.parse().ok();
             (n, word || n.is_some_and(|n| n.fract() != 0.0), None)
         }
@@ -40,7 +40,7 @@ pub(super) fn read_name(file_name: &str) -> Reading {
     };
     // A volume range or a fraction hints at no one volume.
     let volume_hint = match volume {
-        Some(Marked::One(n, _)) => n.parse().ok(),
+        Some(Marked::One(n, ..)) => n.parse().ok(),
         _ => None,
     };
     Reading {
@@ -104,9 +104,10 @@ pub(super) fn names_tsv(stamp: &str, members: &[Member]) -> String {
     out
 }
 
-enum Marked<'a> {
-    /// The number, and whether `extra` is joined to it.
-    One(&'a str, bool),
+pub(in crate::match_experiment) enum Marked<'a> {
+    /// The number as named, whether `extra` is joined to it, and where the
+    /// number ends, a copy suffix included.
+    One(&'a str, bool, usize),
     Range(&'a str, &'a str),
 }
 
@@ -133,11 +134,11 @@ const VOLUME: Markers = Markers {
     copy_suffix: true,
 };
 
-fn chapter_at(b: &[u8], i: usize) -> Option<Marked<'_>> {
+pub(in crate::match_experiment) fn chapter_at(b: &[u8], i: usize) -> Option<Marked<'_>> {
     marked_at(b, i, &CHAPTER)
 }
 
-fn volume_at(b: &[u8], i: usize) -> Option<Marked<'_>> {
+pub(in crate::match_experiment) fn volume_at(b: &[u8], i: usize) -> Option<Marked<'_>> {
     marked_at(b, i, &VOLUME)
 }
 
@@ -177,7 +178,7 @@ fn marked_at<'a>(b: &'a [u8], i: usize, markers: &Markers) -> Option<Marked<'a>>
     let joined = matches!(b.get(end), Some(b'_' | b' '))
         && (b.get(end + 1..end + 6)).is_some_and(|w| w.eq_ignore_ascii_case(b"extra"))
         && ends_token(b, end + 6);
-    Some(Marked::One(first, joined))
+    Some(Marked::One(first, joined, end))
 }
 
 /// Past letters, or `_` and letters, straight after a number; `i` when there

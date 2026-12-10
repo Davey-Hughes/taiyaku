@@ -21,6 +21,7 @@ use super::super::{Log, Material, git, put, stamp};
 use super::bar::{FrozenBar, derive, number, pairs_text, read_frozen, read_pr1, sha256_hex};
 use super::members::{PairClass, TestMember, all_pairs, pair_class, to_manifest};
 use super::unread::left_out;
+use crate::fingerprint::variant::Variant;
 
 /// Where the frozen bar lives, relative to this package.
 pub(super) const BAR_FILE: &str = "src/match_experiment/volume_test/bar.json";
@@ -62,7 +63,7 @@ const SCORES_COLUMNS: &str =
 
 /// One scored pair. `a` is the shorter side.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PairRow {
+pub(in crate::match_experiment) struct PairRow {
     pub a: String,
     pub b: String,
     pub class: PairClass,
@@ -240,37 +241,94 @@ pub(in crate::match_experiment) struct GitFacts {
 
 /// Asks `ask`, which runs git in this package's directory, for the facts about
 /// `bar_file`, a path from this package. The other paths are given from the
-/// repository's top for that reason. `-m` keeps a merge from hiding what it or
-/// its side branch brought in, and `--no-renames` keeps a file moved onto the
-/// verdicts from reading as the verdicts alone.
+/// repository's top for that reason.
 pub(in crate::match_experiment) fn git_facts(
     ask: impl Fn(&[&str]) -> Option<String>,
     bar_file: &str,
 ) -> GitFacts {
-    let touching = ask(&["log", "--format=%H", "--", bar_file]);
-    let freeze = (touching.as_deref().map(str::trim))
-        .filter(|commits| !commits.is_empty() && !commits.contains('\n'));
-    let later = freeze.and_then(|freeze| {
-        ask(&[
+    // Walk every side branch, even when a merge restores the same tree.
+    // Combined diffs count a merge's own bar edit, not a bar inherited intact.
+    let history = ask(&[
+        "log",
+        "--full-history",
+        "--diff-merges=combined",
+        "--no-renames",
+        "--format=%x00%H %h %ct",
+        "--name-only",
+        "--",
+        bar_file,
+    ]);
+    let changes: Option<Vec<_>> = history.as_deref().map(|text| {
+        text.split('\0')
+            .filter_map(|entry| {
+                let (header, paths) = entry.split_once('\n')?;
+                (!paths.trim().is_empty())
+                    .then(|| header.split_once(' '))
+                    .flatten()
+            })
+            .collect()
+    });
+    let freeze = match changes.as_deref() {
+        Some([one]) => Some(*one),
+        _ => None,
+    };
+    let later = freeze.and_then(|(hash, _)| code_since(&ask, hash));
+    GitFacts {
+        committed: ask(&["show", &format!("HEAD:./{bar_file}")]),
+        commit: freeze.map(|(_, stamp)| stamp.to_owned()),
+        status: ask(&["status", "--porcelain", "--untracked-files=normal"]),
+        touching: changes.map(|rows| {
+            rows.into_iter()
+                .map(|(hash, _)| hash)
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        later,
+    }
+}
+
+fn code_since(ask: impl Fn(&[&str]) -> Option<String>, freeze: &str) -> Option<String> {
+    const CODE: &[&str] = &[":/crates", ":/Cargo.toml", ":/Cargo.lock"];
+    let range = format!("{freeze}..HEAD");
+    let mut touched = ask(&[
+        &[
             "log",
-            "-m",
+            "--full-history",
+            "--sparse",
+            "--no-merges",
             "--no-renames",
             "--format=",
             "--name-only",
-            &format!("{freeze}..HEAD"),
+            &range,
             "--",
-            ":/crates",
-            ":/Cargo.toml",
-            ":/Cargo.lock",
-        ])
-    });
-    GitFacts {
-        committed: ask(&["show", &format!("HEAD:./{bar_file}")]),
-        commit: ask(&["log", "-1", "--format=%h %ct", "--", bar_file]),
-        status: ask(&["status", "--porcelain", "--untracked-files=normal"]),
-        touching,
-        later,
+        ][..],
+        CODE,
+    ]
+    .concat())?;
+    let graph = ask(&["rev-list", "--parents", "--topo-order", "--reverse", &range])?;
+    let mut carries_freeze = BTreeSet::from([freeze]);
+    for line in graph.lines() {
+        let mut fields = line.split_whitespace();
+        let commit = fields.next()?;
+        let parents = fields.collect::<Vec<_>>();
+        // Parents come first, so ancestry is known even if Git lists the
+        // frozen side second. Taking pre-freeze code then differs from it.
+        let frozen_parent = parents.iter().find(|p| carries_freeze.contains(*p));
+        if frozen_parent.is_some() {
+            carries_freeze.insert(commit);
+        }
+        if let [first, _, ..] = parents.as_slice() {
+            let base = frozen_parent.unwrap_or(first);
+            let paths = ask(&[
+                &["diff", "--no-renames", "--name-only", base, commit, "--"][..],
+                CODE,
+            ]
+            .concat())?;
+            touched.push('\n');
+            touched.push_str(&paths);
+        }
     }
+    Some(touched)
 }
 
 /// Refuses a file that is not what the rule derives from the first
@@ -459,7 +517,7 @@ pub(super) fn measure(
 
 /// Refuses a fingerprint cache holding any entry: an entry was written by an
 /// earlier read of a test page, and answering from it would hide that read.
-pub(super) fn cache_is_unused(dir: &Path) -> Result<(), String> {
+pub(in crate::match_experiment) fn cache_is_unused(dir: &Path) -> Result<(), String> {
     let mut entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -509,7 +567,7 @@ pub(super) fn frozen_text(
 }
 
 /// A true pair's edition kind, named for the report's four groups.
-pub(super) fn edition_kind(a: &TestMember, b: &TestMember) -> String {
+pub(in crate::match_experiment) fn edition_kind(a: &TestMember, b: &TestMember) -> String {
     if pair_class(a, b) != PairClass::True {
         return "-".to_owned();
     }
@@ -544,7 +602,7 @@ fn pair_rows(members: &[TestMember], scored: &[Scored]) -> Vec<PairRow> {
 }
 
 /// `scores.tsv`: a row for every pair, the stamp and the columns first.
-pub(super) fn scores_text(stamp: &str, rows: &[PairRow]) -> String {
+pub(in crate::match_experiment) fn scores_text(stamp: &str, rows: &[PairRow]) -> String {
     let mut out = format!("{stamp}\n{SCORES_COLUMNS}\n");
     for r in rows {
         let _ = writeln!(
@@ -621,7 +679,9 @@ fn read_row(line: &str) -> Result<PairRow, String> {
 }
 
 /// The stamp and every row of `scores.tsv`.
-pub(super) fn read_scores(text: &str) -> Result<(String, Vec<PairRow>), String> {
+pub(in crate::match_experiment) fn read_scores(
+    text: &str,
+) -> Result<(String, Vec<PairRow>), String> {
     let mut lines = text.lines();
     let stamp = (lines.next())
         .filter(|line| line.starts_with("# "))
@@ -824,7 +884,7 @@ pub(super) fn score(
     let skipped = left_out(library, members)?;
     let stamped = stamp("score_volume_test");
     let m = to_manifest(members);
-    let (prints, read) = print_all(&ev.join("fp-cache"), library, &m);
+    let (prints, read) = print_all(&ev.join("fp-cache"), library, &m, Variant::Today);
     put(
         &ev.join("members.tsv"),
         &members_table(&stamped, &read, &skipped),
@@ -963,7 +1023,7 @@ fn sheet_pair(library: &Path, ev: &Path, m: &Manifest, row: &PairRow) -> Result<
         let member = (m.members.iter())
             .find(|member| member.path == path)
             .ok_or_else(|| format!("{path}: not a member of the test"))?;
-        print_member(&ev.join("fp-cache"), library, member)
+        print_member(&ev.join("fp-cache"), library, member, Variant::Today)
     };
     let (a, b) = (print(&row.a)?, print(&row.b)?);
     let (_, runs) = aligned(&a.slots, &b.slots);

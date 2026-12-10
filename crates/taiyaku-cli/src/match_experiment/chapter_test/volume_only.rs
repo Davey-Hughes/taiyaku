@@ -26,6 +26,7 @@ use super::judge::{DEV_WIDTH, LABEL_WIDTH, Ruled, Scene, ruled};
 use super::members::in_no_held_volume;
 use super::pairs::{chapter_kind, volume_kind};
 use super::run::{PairRow, tables};
+use crate::fingerprint::variant::Variant;
 
 /// The most leaders read.
 pub(super) const MOST_LEADERS: usize = 10;
@@ -797,7 +798,7 @@ pub(super) fn run(
         return Err("bars.json holds no chapter-in-volume or copy bar".to_owned());
     };
     let cache = ev.join("fp-cache");
-    let (prints, read) = print_all(&cache, library, m);
+    let (prints, read) = print_all(&cache, library, m, Variant::Today);
     let whole = |r: &Row| r.error.is_none() && r.cache.is_some_and(|(hits, paths)| hits == paths);
     let missed: Vec<&str> = (read.iter().filter(|r| !whole(r)))
         .map(|r| r.path.as_str())

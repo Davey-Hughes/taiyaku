@@ -25,7 +25,7 @@ fn ink(x: u32, y: u32) -> u8 {
 
 /// A `Page` carrying `image` as encoded PNG, which is what the entry points
 /// take: `common_border` and `describe_pages` both decode before measuring.
-fn encoded(name: &str, image: &GrayImage) -> Page {
+pub(crate) fn encoded(name: &str, image: &GrayImage) -> Page {
     let mut out = Cursor::new(Vec::new());
     image::DynamicImage::ImageLuma8(image.clone())
         .write_to(&mut out, image::ImageFormat::Png)
@@ -495,19 +495,7 @@ fn hamming_counts_the_bits_that_differ_and_nothing_else() {
 /// cannot pass.
 #[test]
 fn pr1_describes_the_print_fixture_as_pinned() {
-    use taiyaku_read::test_support::{PRINT_FIXTURE, PinnedPrint, TempDir, print_fixture_cbz};
-
-    fn words(hash: [u64; 4]) -> String {
-        let hex: Vec<String> = hash
-            .iter()
-            .map(|word| {
-                let digits = format!("{word:016X}");
-                let groups: Vec<&str> = (0..4).map(|k| &digits[k * 4..k * 4 + 4]).collect();
-                format!("0x{}", groups.join("_"))
-            })
-            .collect();
-        format!("[{}]", hex.join(", "))
-    }
+    use taiyaku_read::test_support::{PRINT_FIXTURE, TempDir, print_fixture_cbz};
 
     let dir = TempDir::new("print-fixture");
     let pages = taiyaku_read::read_edition(&[print_fixture_cbz(&dir)]).expect("the fixture reads");
@@ -523,8 +511,33 @@ fn pr1_describes_the_print_fixture_as_pinned() {
         "the median of pages 0, 2, …, 24, each pair evened up to its larger side"
     );
 
-    let actual: Vec<PinnedPrint> = describe_pages(&pages)
-        .expect("every page decodes")
+    assert_describes_the_print_fixture(
+        "describe_pages",
+        &describe_pages(&pages).expect("every page decodes"),
+    );
+}
+
+/// Holds `described` to `PRINT_FIXTURE` page by page; a failure prints what
+/// `what` gave as a literal to re-pin from, should the print change on purpose.
+pub(crate) fn assert_describes_the_print_fixture(
+    what: &str,
+    described: &[crate::cache::CachedPage],
+) {
+    use taiyaku_read::test_support::{PRINT_FIXTURE, PinnedPrint};
+
+    fn words(hash: [u64; 4]) -> String {
+        let hex: Vec<String> = hash
+            .iter()
+            .map(|word| {
+                let digits = format!("{word:016X}");
+                let groups: Vec<&str> = (0..4).map(|k| &digits[k * 4..k * 4 + 4]).collect();
+                format!("0x{}", groups.join("_"))
+            })
+            .collect();
+        format!("[{}]", hex.join(", "))
+    }
+
+    let actual: Vec<PinnedPrint> = described
         .iter()
         .map(|page| PinnedPrint {
             width: page.width,
@@ -562,19 +575,19 @@ fn pr1_describes_the_print_fixture_as_pinned() {
     for (i, (got, pinned)) in actual.iter().zip(&PRINT_FIXTURE).enumerate() {
         assert_eq!(
             got.hash, pinned.hash,
-            "page {i}'s hash; describe_pages gives:\n{literal}"
+            "page {i}'s hash; {what} gives:\n{literal}"
         );
         assert_eq!(
             got.width, pinned.width,
-            "page {i}'s width; describe_pages gives:\n{literal}"
+            "page {i}'s width; {what} gives:\n{literal}"
         );
         assert_eq!(
             got.height, pinned.height,
-            "page {i}'s height; describe_pages gives:\n{literal}"
+            "page {i}'s height; {what} gives:\n{literal}"
         );
         assert_eq!(
             got.halves, pinned.halves,
-            "page {i}'s halves; describe_pages gives:\n{literal}"
+            "page {i}'s halves; {what} gives:\n{literal}"
         );
     }
 }

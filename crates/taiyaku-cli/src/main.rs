@@ -135,6 +135,8 @@ use taiyaku_core::{
     Source, Verdict, Via, Work, compose, confidence, counterpart, entries_from_runs, solve,
 };
 
+use crate::fingerprint::variant::Variant;
+
 // glibc's malloc keeps memory freed after a burst resident in its per-thread
 // arenas; jemalloc's background threads give it back on a timer, even in a
 // server that makes no further allocator call (O349). They are on through the
@@ -670,6 +672,7 @@ fn verify(args: &[String]) -> Result<(), String> {
     let cache_root = std::path::PathBuf::from(
         option_value(args, "--cache", "a directory")?.unwrap_or(".taiyaku-cache"),
     );
+    let variant = Variant::selected()?;
     // O22, O20's rule in the command O20 did not reach. Both of these are read
     // only from the `--sidecar` arm below: without a sidecar `verify` solves
     // the pair directly, never calls `cached_edition`, and so consults neither
@@ -714,8 +717,10 @@ fn verify(args: &[String]) -> Result<(), String> {
     // scoring it against page hashes silently compares the wrong things.
     let scored = match sidecar_path {
         Some(_) => {
-            let (a_slot_hashes, a_slots, _) = cached_edition(&cache_root, &a_members, direction)?;
-            let (b_slot_hashes, b_slots, _) = cached_edition(&cache_root, &b_members, direction)?;
+            let (a_slot_hashes, a_slots, _) =
+                cached_edition(&cache_root, &a_members, direction, variant)?;
+            let (b_slot_hashes, b_slots, _) =
+                cached_edition(&cache_root, &b_members, direction, variant)?;
             let slot_scores = confidence(&a_slot_hashes, &b_slot_hashes, &runs);
             on_pages(slot_scores, &a_slots, &b_slots)
         }
@@ -1832,7 +1837,8 @@ fn route_note(via: &Via, from: &str, to: &str) -> String {
     }
 }
 
-/// Fingerprint an edition through the cache, splitting joined spreads.
+/// Fingerprint an edition through the cache as `variant` prints it, splitting
+/// joined spreads.
 ///
 /// Returns the hashes, the slot table, and how many members were served from
 /// cache — worth reporting, because a cold run and a warm one differ so much
@@ -1841,13 +1847,14 @@ fn cached_edition(
     root: &std::path::Path,
     members: &[PathBuf],
     direction: Direction,
+    variant: Variant,
 ) -> Result<(Vec<taiyaku_core::PageHash>, Vec<Slot>, usize), String> {
     let mut described = Vec::new();
     let mut hits = 0;
     let mut ordered = members.to_vec();
     ordered.sort_by(|a, b| taiyaku_read::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
     for member in &ordered {
-        let (pages, hit) = cache::member_pages(root, member)?;
+        let (pages, hit) = cache::member_pages_as(root, member, variant)?;
         hits += usize::from(hit);
         described.extend(pages);
     }
@@ -2328,6 +2335,7 @@ fn align(args: &[String]) -> Result<(), String> {
         title,
         cache_root,
     } = align_flags(args)?;
+    let variant = Variant::selected()?;
 
     if !split_spreads {
         let a_pages = taiyaku_read::read_edition(&a_members)?;
@@ -2356,8 +2364,9 @@ fn align(args: &[String]) -> Result<(), String> {
     // the other way round puts the spreads on the other side.
     let direction = reading_direction(args);
     let started = std::time::Instant::now();
-    let (a_slots_hashes, a_slots, a_hits) = cached_edition(&cache_root, &a_members, direction)?;
-    let (b, b_slots, b_hits) = cached_edition(&cache_root, &b_members, direction)?;
+    let (a_slots_hashes, a_slots, a_hits) =
+        cached_edition(&cache_root, &a_members, direction, variant)?;
+    let (b, b_slots, b_hits) = cached_edition(&cache_root, &b_members, direction, variant)?;
     eprintln!(
         "fingerprints in {:?} | {} of {} members from cache",
         started.elapsed(),

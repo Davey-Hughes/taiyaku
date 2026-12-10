@@ -26,6 +26,7 @@ use super::manifest::{
 use super::rule::{Rule, SHOWN_NEGATIVE, ScoredRow, dev_outcome, feature_line, label_name, report};
 use super::sheet::{Question, SheetPair, pairing_sheet};
 use super::{put, stamp};
+use crate::fingerprint::variant::Variant;
 
 pub(super) const RULES: [Rule; 3] = [Rule::Volume, Rule::Chapter, Rule::Pack];
 
@@ -583,7 +584,7 @@ fn prints(
     need: &[bool],
 ) -> (Vec<Option<Print>>, Vec<String>) {
     let results: Vec<Option<Result<Print, String>>> = (m.members.par_iter().zip(need))
-        .map(|(member, &need)| need.then(|| print_member(cache, library, member)))
+        .map(|(member, &need)| need.then(|| print_member(cache, library, member, Variant::Today)))
         .collect();
     let mut errors = Vec::new();
     let prints = (results.into_iter())

@@ -31,6 +31,7 @@ use super::super::{Log, put, stamp};
 use super::bars::{Frozen, derive, read_frozen, standing};
 use super::judge::{Tables, report_text, to_judge};
 use super::pairs::{Family, chapter_kind, copy_class, pairs, volume_kind};
+use crate::fingerprint::variant::Variant;
 
 /// The columns `scores_text` writes. Rows are read by position, so a table
 /// of any other shape would put one column's number in another's place.
@@ -44,7 +45,7 @@ const LOOKUP_COLUMNS: &str = "member\tranked";
 /// class of two chapters (`-` for any other pair), and `verdict` the
 /// solver's.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PairRow {
+pub(in crate::match_experiment) struct PairRow {
     pub a: String,
     pub b: String,
     pub split: Split,
@@ -70,7 +71,7 @@ pub(super) struct LookupLine {
 }
 
 /// Line 3's class of members `i` and `j` as `scores.tsv` writes it.
-pub(super) fn copy_cell(m: &Manifest, i: usize, j: usize) -> String {
+pub(in crate::match_experiment) fn copy_cell(m: &Manifest, i: usize, j: usize) -> String {
     if chapter_kind(m.members[i].kind) && chapter_kind(m.members[j].kind) {
         format!("{:?}", copy_class(m, i, j))
     } else {
@@ -138,7 +139,7 @@ pub(super) fn score(
         members: readable.iter().map(|&i| m.members[i].clone()).collect(),
         adjudications: Vec::new(),
     };
-    let (prints, read) = print_all(&ev.join("fp-cache"), library, &indexed);
+    let (prints, read) = print_all(&ev.join("fp-cache"), library, &indexed, Variant::Today);
     let printed = prints.iter().flatten().count();
     let held_out = (prints.iter().zip(&indexed.members))
         .filter(|(print, x)| print.is_some() && x.split == Split::HeldOut)
@@ -276,7 +277,7 @@ pub(super) fn dev(
 }
 
 /// `scores.tsv`: a row for every pair, the stamp and the columns first.
-pub(super) fn scores_text(stamp: &str, rows: &[PairRow]) -> String {
+pub(in crate::match_experiment) fn scores_text(stamp: &str, rows: &[PairRow]) -> String {
     let mut out = format!("{stamp}\n{SCORES_COLUMNS}\n");
     for r in rows {
         let _ = writeln!(
@@ -363,7 +364,9 @@ fn read_row(line: &str) -> Result<PairRow, String> {
 }
 
 /// The stamp and every row of `scores.tsv`.
-pub(super) fn read_scores(text: &str) -> Result<(String, Vec<PairRow>), String> {
+pub(in crate::match_experiment) fn read_scores(
+    text: &str,
+) -> Result<(String, Vec<PairRow>), String> {
     let mut lines = text.lines();
     let stamp = (lines.next())
         .filter(|line| line.starts_with("# "))
@@ -439,7 +442,7 @@ pub(super) fn checkout_facts(ask: impl Fn(&[&str]) -> Option<String>) -> GitFact
     git_facts(ask, BARS_FILE)
 }
 
-pub(super) fn read_verdicts(text: &str) -> Result<Vec<Adjudication>, String> {
+pub(in crate::match_experiment) fn read_verdicts(text: &str) -> Result<Vec<Adjudication>, String> {
     serde_json::from_str(text).map_err(|e| format!("verdicts.json: {e}"))
 }
 
@@ -779,7 +782,7 @@ fn shown(
         if split == Split::Dev && x.split == Split::HeldOut {
             return Err(format!("{path}: a held-out member on a dev sheet"));
         }
-        print_member(&ev.join("fp-cache"), library, x)
+        print_member(&ev.join("fp-cache"), library, x, Variant::Today)
     };
     let (short, long) = (print(&row.a)?, print(&row.b)?);
     let (_, runs) = aligned(&short.slots, &long.slots);

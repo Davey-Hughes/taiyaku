@@ -24,26 +24,28 @@ const COLUMNS: &str = "a\tb\tsource\tlabel\tvolume\tchapter\tpack\ta_slots\tb_sl
      separation\tmargin\tavg_run\tpaired\truns\tlong_paired\tspan_b\tV\tC\tms";
 
 /// One row of the first measurement's `scores.tsv`. `class` is the volume
-/// rule's cell.
+/// rule's cell and `pack` the pack rule's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::match_experiment) struct Pr1Row {
     pub a: String,
     pub b: String,
     pub label: String,
     pub class: String,
+    pub pack: String,
     pub verdict: String,
     pub v_cell: String,
     pub a_slots: u32,
     pub b_slots: u32,
     pub paired: u32,
     pub long_paired: u32,
+    pub span_b: u32,
     pub runs: usize,
 }
 
 impl Pr1Row {
     /// V from the integers: the printed cell is rounded, and a bar taken from
     /// it could sit just under a score it should keep out.
-    pub(super) fn v(&self) -> f64 {
+    pub(in crate::match_experiment) fn v(&self) -> f64 {
         volume_score(self.long_paired, self.a_slots, self.b_slots)
     }
 }
@@ -68,7 +70,7 @@ fn read_row(line: &str) -> Result<Pr1Row, String> {
         label,
         class,
         _chapter,
-        _pack,
+        pack,
         a_slots,
         b_slots,
         verdict,
@@ -78,7 +80,7 @@ fn read_row(line: &str) -> Result<Pr1Row, String> {
         paired,
         runs,
         long_paired,
-        _span_b,
+        span_b,
         v_cell,
         _c,
         _ms,
@@ -92,12 +94,14 @@ fn read_row(line: &str) -> Result<Pr1Row, String> {
         b: b.to_owned(),
         label: label.to_owned(),
         class: class.to_owned(),
+        pack: pack.to_owned(),
         verdict: verdict.to_owned(),
         v_cell: v_cell.to_owned(),
         a_slots: number(&pair, "a_slots", a_slots)?,
         b_slots: number(&pair, "b_slots", b_slots)?,
         paired: number(&pair, "paired", paired)?,
         long_paired: number(&pair, "long_paired", long_paired)?,
+        span_b: number(&pair, "span_b", span_b)?,
         runs: number(&pair, "runs", runs)?,
     };
     let printed = format!("{:.6}", row.v());

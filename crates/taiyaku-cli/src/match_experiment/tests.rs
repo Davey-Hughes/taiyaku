@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use taiyaku_core::{PageHash, PageRange, Run, Verdict};
 use taiyaku_read::test_support::{TempDir, cbz_pages};
 
+use crate::fingerprint::variant::Variant;
+
 use super::features::{
     LONG_RUN, PairFeatures, containment_score, features, long_runs, oriented, volume_score,
 };
@@ -285,7 +287,7 @@ fn an_unreadable_member_is_listed_with_its_reason() {
         adjudications: Vec::new(),
     };
 
-    let (prints, rows) = print_all(&cache, &library, &manifest);
+    let (prints, rows) = print_all(&cache, &library, &manifest, Variant::Today);
     assert_eq!((prints.len(), rows.len()), (3, 3));
     let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
     assert_eq!(paths, ["s/bad.cbz", "s/empty", "s/good.cbz"]);
@@ -403,17 +405,34 @@ fn a_directory_of_archives_prints_as_its_archives_in_name_order() {
     std::fs::write(dir.join("notes.txt"), b"not an archive").expect("write beside the archives");
     let alone = |archive: &std::path::Path| {
         let edition = [archive.to_path_buf()];
-        crate::cached_edition(&cache, &edition, taiyaku_core::Direction::RightToLeft)
-            .expect("an archive prints alone")
-            .0
+        crate::cached_edition(
+            &cache,
+            &edition,
+            taiyaku_core::Direction::RightToLeft,
+            Variant::Today,
+        )
+        .expect("an archive prints alone")
+        .0
     };
 
-    let print = print_member(&cache, &library, &pack("s/v01-02", "s", 1, 2)).expect("prints");
+    let print = print_member(
+        &cache,
+        &library,
+        &pack("s/v01-02", "s", 1, 2),
+        Variant::Today,
+    )
+    .expect("prints");
     assert_eq!(print.slots, [alone(&first), alone(&second)].concat());
     assert_eq!(print.pages, 5);
     assert_eq!(print.bytes, file_len(&first) + file_len(&second));
     assert_eq!((print.hits, print.paths), (0, 2));
-    let again = print_member(&cache, &library, &pack("s/v01-02", "s", 1, 2)).expect("prints");
+    let again = print_member(
+        &cache,
+        &library,
+        &pack("s/v01-02", "s", 1, 2),
+        Variant::Today,
+    )
+    .expect("prints");
     assert_eq!((again.hits, again.paths), (2, 2));
 
     let beside = |n: u32, extra: &str| {
@@ -421,7 +440,12 @@ fn a_directory_of_archives_prints_as_its_archives_in_name_order() {
         std::fs::create_dir_all(dir.join("sub")).expect("make the directory");
         cbz_pages(&dir, &format!("v{n:02}.cbz"), 2, 1);
         std::fs::write(dir.join(extra), b"never decoded").expect("write beside the archive");
-        print_member(&cache, &library, &volume(&format!("s/v{n:02}"), "s", n))
+        print_member(
+            &cache,
+            &library,
+            &volume(&format!("s/v{n:02}"), "s", n),
+            Variant::Today,
+        )
     };
     for (n, page) in [(3, "cover.png"), (4, "sub/001.png")] {
         let why = beside(n, page).expect_err("pages beside an archive");
@@ -450,8 +474,15 @@ fn a_directory_of_loose_pages_prints_as_one_member() {
         .map(|entry| file_len(&entry.expect("a page").path()))
         .sum();
 
-    let print = print_member(&cache, &library, &volume("s/v01", "s", 1)).expect("prints");
-    let whole = print_member(&cache, &library, &volume("pages.cbz", "s", 1)).expect("prints");
+    let print =
+        print_member(&cache, &library, &volume("s/v01", "s", 1), Variant::Today).expect("prints");
+    let whole = print_member(
+        &cache,
+        &library,
+        &volume("pages.cbz", "s", 1),
+        Variant::Today,
+    )
+    .expect("prints");
     assert_eq!((print.pages, &print.slots), (3, &whole.slots));
     assert_eq!(print.bytes, files);
 }
@@ -470,7 +501,13 @@ fn a_page_that_does_not_decode_names_its_member() {
     zip.write_all(b"not an image").expect("write the page");
     zip.finish().expect("finish the cbz");
 
-    let why = print_member(&cache, &library, &volume("s/broken.cbz", "s", 1)).expect_err("broken");
+    let why = print_member(
+        &cache,
+        &library,
+        &volume("s/broken.cbz", "s", 1),
+        Variant::Today,
+    )
+    .expect_err("broken");
     assert!(
         why.starts_with("s/broken.cbz: ") && why.contains("000.png"),
         "{why}"

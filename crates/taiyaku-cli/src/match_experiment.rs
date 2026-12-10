@@ -33,7 +33,8 @@
 //! measured material only beside `cache hits: 0` on its members line, the
 //! members any of whose fingerprints came from `$EV/fp-cache`. With hits, the
 //! oldest entry under `$EV/fp-cache` dates it instead: an entry is keyed by
-//! content and written only on a miss, so a rerun cannot move it earlier.
+//! content and print and written only on a miss, so a rerun cannot move it
+//! earlier.
 //! Cargo's output and the run's exit status go to a file of their own:
 //!
 //! ```sh
@@ -55,11 +56,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use taiyaku_core::PageHash;
 
+use crate::fingerprint::variant::Variant;
+
 mod chapter_test;
 mod features;
 mod held_out;
 mod lookup;
 mod manifest;
+mod print_test;
 mod rule;
 mod score;
 mod sheet;
@@ -401,7 +405,7 @@ fn run(library: &Path, ev: &Path, m: &manifest::Manifest) -> Result<(), String> 
     let stamp = stamp("fingerprint_and_lookup");
     let mut log = Log::create(&ev.join("logs/fingerprint.log"), &stamp);
     let started = std::time::Instant::now();
-    let (prints, rows) = lookup::print_all(&ev.join("fp-cache"), library, m);
+    let (prints, rows) = lookup::print_all(&ev.join("fp-cache"), library, m, Variant::Today);
     let seconds = started.elapsed().as_secs_f64();
     put(&ev.join("members.tsv"), &lookup::members_tsv(&stamp, &rows));
     let printed = prints.iter().flatten().count();
