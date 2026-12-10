@@ -38,6 +38,7 @@ use super::run::{
 };
 use super::truth::{Ruling, SHEET_VOLUMES, Wins, extract_missing};
 use super::volume_only::{Asked, MOST_LEADERS, five_a_p2, kept_index, settled, volume_leaders};
+use crate::fingerprint::variant::Variant;
 
 type Case = (
     &'static str,
@@ -3026,7 +3027,7 @@ fn the_held_out_run_refuses_a_cached_held_out_member() {
     let cache = w.ev.join("fp-cache");
     let print = |path: &str| {
         let x = &w.m.members[at(&w.m, path)];
-        print_member(&cache, &w.library, x).unwrap_or_else(|why| panic!("{why}"));
+        print_member(&cache, &w.library, x, Variant::Today).unwrap_or_else(|why| panic!("{why}"));
     };
     print("s/c001.cbz");
     w.preflight(&w.ev, &c).unwrap_or_else(|why| panic!("{why}"));

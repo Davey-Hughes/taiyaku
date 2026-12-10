@@ -257,7 +257,7 @@ pub(super) fn committed() -> Vec<Member> {
 /// alone: the first measurement's held-out series are scored, so dev here, and
 /// its Chainsaw Man and Dandadan volumes go to held out with their series'
 /// chapters. Its adjudications stay, as they settle pairs the names cannot.
-pub(super) fn manifest() -> Manifest {
+pub(in crate::match_experiment) fn manifest() -> Manifest {
     let pr1: Manifest =
         serde_json::from_str(include_str!("../manifest.json")).expect("manifest.json parses");
     let mut members: Vec<Member> = (pr1.members.into_iter())

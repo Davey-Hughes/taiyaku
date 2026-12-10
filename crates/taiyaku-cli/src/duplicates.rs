@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use taiyaku_core::{Direction, PageHash, PageRange, Run, Verdict, paired_slots, solve, verdict};
 
+use crate::fingerprint::variant::Variant;
 use crate::signature::{Signature, content_digest};
 use crate::stats::verdict_word;
 
@@ -138,6 +139,7 @@ fn memoized_confirm(
 
 pub fn command(args: &[String]) -> Result<(), String> {
     crate::reject_unknown_flags("duplicates", args, &["--against", "--cache", "--ltr"])?;
+    let variant = Variant::selected()?;
     let copies = groups(args)?;
     let direction = crate::reading_direction(args);
     let cache = PathBuf::from(
@@ -145,14 +147,15 @@ pub fn command(args: &[String]) -> Result<(), String> {
     );
     let against = against_members(args)?;
 
-    let resolution = resolve(&copies, against.as_deref(), direction, &cache)?;
+    let resolution = resolve(&copies, against.as_deref(), direction, &cache, variant)?;
 
     eprint!("{}", tables(&resolution));
     println!("{}", set_line(&resolution));
     Ok(())
 }
 
-/// Run the protocol over one set, fingerprinting through the cache.
+/// Run the protocol over one set, fingerprinting through the cache as
+/// `variant` prints.
 ///
 /// Spreads always split. In One Piece v092 c0's slots come out wholly within
 /// c1's — every one of c1's images detects as a spread, so slot expansion
@@ -165,9 +168,10 @@ pub fn resolve(
     against: Option<&[PathBuf]>,
     direction: Direction,
     cache: &Path,
+    variant: Variant,
 ) -> Result<Resolution, String> {
     let mut fingerprint =
-        |members: &[PathBuf]| Ok(crate::cached_edition(cache, members, direction)?.0);
+        |members: &[PathBuf]| Ok(crate::cached_edition(cache, members, direction, variant)?.0);
     resolve_with(copies, against, &mut fingerprint)
 }
 

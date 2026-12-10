@@ -37606,3 +37606,258 @@ O834; `status.md` has each row.
   load removed, its page-back walk failed in all three engines, every layout
   it runs, on one `scrollTo` per press. CI does not run the browser
   project.
+
+## Print fix PR 1: the measurement (2026-12-09)
+
+The design is `docs/superpowers/specs/2026-12-06-print-fix-design.md` and
+the plan `docs/superpowers/plans/2026-12-06-print-fix-1-measurement.md`. The
+harness is `taiyaku-cli`'s `#[cfg(test)]` module
+`match_experiment::print_test`, and the prints are in
+`fingerprint::variant`; nothing the server runs changes. The evidence is in
+`.superpowers/sdd/2026-12-06-o776-print-fix/evidence/` (E below), which git
+ignores, and the lane's run reports in
+`~/.local/state/agents/taiyaku/o776-print-fix/` (R below), outside the
+repository. O776 and O778 stay open for PR 2, the server change.
+
+### The prints as built
+
+- **Today**, the server's print, is the control. **A** joins strips, then
+  crops each page to its own ink box: the rows and columns where at least 1%
+  of pixels are below 128 (`INK_PERCENT`, `INK_BELOW`), and a box whose last
+  row or column is no more than 8 past its first (`MIN_INK_BOX`) is no box,
+  so the page keeps its size. **B** joins strips, then crops every page of a
+  file to one box, each side the median of the sampled pages' boxes, without
+  `symmetric`'s evening; the sample is `border_sample`'s, as the server
+  reads it, an entry inside a run measures the joined page, and a page
+  sampled twice is measured once. **C** joins strips and keeps today's flat
+  border, from the same sample.
+- **The strict strip join** (`strip_runs`), A's and B's, is the spec's:
+  "Inside one archive, a run of images of equal width, each as tall as the
+  first except the last, which is shorter, where the first is wider than
+  tall, becomes one page."
+- **C′** (`tight_strip_runs`, named `c2`) replaced C after C failed; the
+  section below says how. Its last image joins only when it is cut from the
+  band, as wide and at most nine tenths as tall (`is_cut`), and a band that
+  does not repeat joins only when another image of the file, of any width,
+  is cut at the band's height. Its border is today's.
+
+### Dev, the control, and where the runs ran
+
+Dev is everything already scored: PR 1's dev and held out, O340's series,
+5a's dev and held out, and O767's pairs, read through 3,116 readers
+(R/`macbook-batch-plan.md`). Under today's print every pair of the six
+sources scored as recorded ("0 moved" for each), and each line's recorded
+highest wrong pair reproduced, the pack line's as the bar it gives with the
+gap (E/`dev/today/control.txt`, "control: reproduced").
+
+The variant runs began on this Linux workstation and moved to a MacBook. C's
+run here stopped on two archives whose ZIP checksum failed while rereads of
+them were whole; a captured failure showed a bit changed in the compressed
+input before inflate (R/`task-6-capture-report.md`,
+R/`task-6-storage-report.md`). The second NVMe drive passed a bounded run
+(R/`task-6-storage-report.md`) and a full run of today's print
+(R/`task-6-secondary-control-report.md`), but on 2026-12-07 a full run of A
+from it stopped on a ZIP checksum as well, though the entry reread whole
+afterwards (R/`task-6-secondary-variants-report.md`). So today's, A's, B's,
+C's and C′'s prints ran on the MacBook, from 2026-12-07
+(E/`dev/today/control.txt`), in batches of whole editions, each copy checked
+by SHA-256 before it was printed, since the whole set does not fit its disk
+at once (R/`macbook-batch-plan.md`). Bad reads here recurred on 2026-12-09:
+two first reads from the second drive during C′'s census, which passed on
+the reread (R/`c-prime-census-report.md`); one 4 KiB page of Grand Blue
+Dreaming v04's copy for batch 005, most likely a bad read here (a write
+fault on the Mac is not ruled out), caught by the Mac's check before the
+print and mended by a reviewed exchange of that one file
+(R/`macbook-batch-task4-run-report.md`); and a disagreeing read of Inisharu
+Di (Omnibus Edition) v07 while the held-out manifest was made
+(R/`task-12-mac-prep-report.md`). The held-out run ran on the MacBook too.
+The freeze, which prints nothing, and the truth, which scores nothing, were
+made here.
+
+### Each line under each print
+
+From E/`dev/choice.txt`: each cell is the bar, kept or set again, the
+highest wrong pair's score, and the true pairs at the bar against all.
+
+| Line, today's bar | Today | A | B | C′ |
+|---|---|---|---|---|
+| volume, V 0.87 | kept; 0.8109090909090909; 326 of 362 | kept; 0.8072727272727273; 329 | kept; 0.8109090909090909; 231 | kept; 0.8109090909090909; 326 |
+| chapter in volume, C 0.9 | kept; 0.75; 2094 of 3900 | set again, none; 0.9; 0 | kept; 0.7401315789473685; 1425 | kept; 0.75; 2094 |
+| copy, C 0.5666666666666667 | kept; 0.4166666666666667; 184 of 222 | set again, 0.8166666666666667; 0.6666666666666666; 209 | kept; 0.4166666666666667; 196 | kept; 0.4166666666666667; 209 |
+| pack, C 0.49565584854631506 | kept; 0.3456558485463151; 407 of 446 | kept; 0.36360698125404; 432 | kept; 0.33006242855886747; 210 | kept; 0.3456558485463151; 407 |
+
+C′'s highest wrong pair is today's on every line: Parasyte's Full Color v10
+against the Full Color Collection's v08 (volume), Go-Toubun's fan c068.5
+against its raw v03 (chapter in volume), Kaguya-sama's v5 c50.5 against
+Go-Toubun's c050.5 (copy), and Kaguya-sama's raw v19 against Oshi no Ko's
+raw v01-03 (pack). A's chapter-in-volume wrong pair at 0.9, Kaguya-sama's v5
+c50 against the raw v06-10, sets that bar, with the gap, past 1, which is no
+bar.
+
+**Slot counts.** A changes the slot count of 485 volumes, B of three
+(Kobayashi-san's raw v10-11, 229 to 306; Hunter × Hunter v26, 206 to 203,
+and v30, 208 to 205), and C′ of none. A and B each flip the 8-slot gate for
+five chapter pairs, all of one Bocchi the Rock chapter (10 slots to 5), and
+C′ for none (E/`dev/choice.txt`).
+
+**The choice.** A is not eligible (chapter in volume 0 against today's
+2094), nor B (volume 231 against 326, chapter in volume 1425 against 2094,
+pack 210 against 407), and C′ is, so the clause that decides is "C wins only
+if neither A nor B is eligible": `choice: c2 (neither A nor B is eligible,
+and C is)` (E/`dev/choice.txt`). Of 5a's chapters, 793 of 1258 have a true
+pair at C 0.9 under C′, as under today's print; A would have brought 836.
+
+### C, and its one revision
+
+C as first built was not eligible: volume 325 against today's 326, its other
+lines as C′'s (R/`macbook-batch-task3/choice.txt`). The strict join had
+stacked two complete story spreads of Hunter × Hunter v26 (chapter 278, both
+6038 px wide, the second 12 px shorter) into one page, which took O340's
+true pair of that volume against its Official Colored edition from
+0.8863636363636364 to 0.8636363636363636, under 0.87
+(R/`c-hunter-v26-regression.md`).
+
+The owner ruled at about 11:20Z on 2026-12-09: tighten C's join once, on dev
+material only, score it on the MacBook, and choose again with the chooser
+unchanged, looking at nothing held out but names and image sizes until the
+freeze. A census of every run C joins on dev found 435: 425 genuine and 10
+false, two in Hunter × Hunter, each two whole spreads, and eight in
+Dandadan, a banner after a spread or after the tail of a cut advertisement
+(R/`c-prime-census-report.md`). C′'s two clauses keep the 425 and drop the
+10: the vouch alone separates the list, and the nine-tenths ratio is there
+because 278 dev members carry near-equal drops that would vouch for a Hunter
+× Hunter-like pair (the lane's SDD ledger,
+`.superpowers/sdd/2026-12-06-o776-print-fix/sdd-workspace/progress.md`,
+"Ruling (rule choice)"). Its stated costs: a genuine cut whose tail is over
+nine tenths of its band stays unjoined, two false pairs of one height in one
+file would vouch for each other, and since the rule was read off dev, the
+held-out run is its only test (O805). A and B keep the join they were
+measured with, and `c` is now refused.
+
+### The freeze
+
+The freeze commit, at 2026-12-09T16:06:52Z (R/`task-10-freeze-report.md`;
+E/`held-out/report.txt`), holds `print_test/bars.json` and
+`print_test/prediction.json` alone. It names print `c2`, keeps all four of
+today's bars, records each line's highest wrong pair as above, and predicts
+0 wrong pairs at the bar on every line, with each kind of copy's share of
+true pairs at the bar taken from dev. It was written twice, in the worktree
+and in an export, byte for byte the same (R/`task-10-freeze-report.md`),
+against this host's bad reads (the SDD ledger above, Task 10).
+
+The rebase onto main and the squash merge give the freeze a new commit, so
+`rejudge_print_held_out` would refuse the recorded `scores.tsv`, whose
+header names the freeze commit as it was at the run ("not from this
+freeze"). The lasting link between this evidence and the merged files is the
+two sha256 lines in E/`held-out/run.txt`, the frozen files' hashes, which
+the merged files keep.
+
+### The new material, and the strip check
+
+The held-out set is new material (the owner's choice of 2026-12-06):
+chapters newly downloaded, and volumes no measurement had scored, from the
+NAS and the owner's raws, staged under
+`/home/davey/temp/o776-material/library`: 831 members, of them 508 chapters,
+181 English single volumes, 16 omnibuses and 126 raw volumes
+(R/`task-8-resume-report.md`). Most chapters came from the NAS's Suwayomi;
+the owner's raw RARs were unpacked into stored zips, and Zelda's Legendary
+Editions, RARs under `.cbz` names, were repacked as stored zips. Until the
+freeze nobody read them beyond entry names and header sizes.
+
+The strip check, by header sizes under the strict join, found runs in 62 of
+135 Mangakakalot archives, 2 of 126 raw, 1 of 192 official, 1 of 132
+scanlation, and none of 49 MANGA Plus or 197 volumes
+(E/`staging/task8-resume/strips.tsv`). In the four Comick "Mangakakalot"
+archives of Jujutsu Kaisen and Akane-banashi whose sizes were read, every
+page is two images, 1067×1500 then 1067×100, which neither strip join puts
+together, the strict one nor C′'s, since each starts a run only at an image
+wider than tall; their runs are spreads and their tails
+(`.superpowers/sdd/2026-12-06-o776-print-fix/sdd-workspace/task-8-report.md`,
+check (c)). Dai Dark 46 to 50 from MangaGoku cut each page into three
+entries, which it joins (R/`task-8-resume-report.md`).
+
+### Where the truth came from
+
+Before the freeze, truth came from names: page names placed most chapters in
+their volumes (R/`task-8-resume-report.md`). After it, 22 members from
+contents pages: the 11 Initial D omnibuses' holds, and Akane-banashi 228 to
+232 and Kusuriya (Square Enix) 75 to 80 as newer than any volume
+(R/`task-11-truth-report.md`). Kusuriya's v14 holds chapters 69 to 74, so 75
+to 80 are the newer ones, not the 70 to 80 the spec named; the spec carries
+the correction. Forty more went to the owner: Goblin Slayer's, Year One's
+and Kimetsu's extras and `.5` or `.1` chapters, and 31 Jujutsu Kaisen
+chapters whose volumes have no contents page.
+
+The owner ruled at about 21:30Z on 2026-12-09, on the first of them: "in
+general chapters or loose pages that match a volume should go with that
+volume". Each of the 40 went to the one volume that prints its pages,
+whatever its number says: Goblin Slayer's omake numbered 4.1 and 4.5 are
+printed in v02 and the one numbered 9.1 in v01 (R/`task-11-rulings.md`; each
+case's `answer.md` under `/home/davey/temp/o776-material/rulings/`). The
+truth was committed at 2026-12-09T21:41:05Z (R/`task-11-rulings.md`), before
+the run.
+
+### The held-out run, against the prediction
+
+It ran once, on the MacBook, from 2026-12-09T22:55:50Z to 23:01:45Z
+(R/`task-12-run-report.md`). Every line reads "PASS: 0 wrong at bar
+(predicted 0)", and the report ends "held out: PASS"
+(E/`held-out/report.txt`). The highest wrong pair of each built-in kind:
+
+- volume (bar 0.87): neighbour 0.6432160804020101, other adaptation
+  0.48333333333333334, spin-off 0.6631578947368421;
+- chapter in volume (bar 0.9): newer than any volume 0.08695652173913043,
+  partner 0.3;
+- copy (bar 0.5666666666666667): partner 0, same number, other series 0;
+- pack (bar 0.49565584854631506): not inside 0.13664596273291926, other game
+  0.14324023965983765.
+
+The shares of true pairs at the bar, reported and not judged, beside the
+prediction, for each kind the held-out set holds (E/`held-out/report.txt`):
+
+| Line | Kind | Held out | Predicted |
+|---|---|---|---|
+| volume | raw-en | 101 of 110 | 142 of 161 |
+| chapter in volume | mangakakalot in volume | 35 of 122 | 68 of 116 |
+| chapter in volume | mangaplus in volume | 41 of 49 | 17 of 24 |
+| chapter in volume | official in volume | 174 of 184 | 37 of 40 |
+| chapter in volume | scanlation in volume | 75 of 103 | 789 of 1291 |
+| copy | mangakakalot+mangaplus | 0 of 3 | unpredicted |
+| copy | mangakakalot+official | 0 of 25 | unpredicted |
+| copy | mangakakalot+scanlation | 6 of 6 | 50 of 51 |
+| copy | mangaplus+official | 23 of 23 | 59 of 70 |
+| copy | official+official | 23 of 23 | 21 of 22 |
+| copy | official+scanlation | 121 of 121 | 24 of 24 |
+| copy | scanlation+scanlation | 26 of 26 | 35 of 35 |
+| pack | pack | 31 of 32 | 407 of 446 |
+
+The Mangakakalot rows' misses are the two-image pages above. None of Jujutsu
+Kaisen's 62 Mangakakalot files, nor the 25 of Akane-banashi's that a volume
+holds, reached the chapter bar, none scoring over 0.125, and none of
+Akane-banashi's reached the copy bar, while Goblin Slayer's, whole pages,
+reached the chapter bar 35 of 35 and Dai Dark's MangaGoku copies the copy
+bar 6 of 6 (E/`held-out/scores.tsv`). O804 records it.
+
+**One pair outside the gate.** Goblin Slayer's Official Ch. 4.1 against Year
+One v12, a wrong pair (partner), scored 1 on 4 of 198 slots; under 8 slots
+the chapter is outside the gate, so the frozen rule does not count it. It is
+the only one of the 142 pairs the report lists outside the gate that scores
+above 0 (E/`held-out/report.txt`). Printed again here after the run
+(E/`logs/task13-goblin-slayer-look.log`), the chapter's four slots are a
+Ravens Scans credits page wide enough to be read as a spread and two
+"Gobslay-san" four-panel pages, and the run they align with in v12 is a
+"turn to the back of the book" note, a nearly blank page with one panel, and
+two pages of a prose short story. No page is shared; they lined up by
+chance, which is what the gate is for, in the server as here
+(`chapter_matches::MIN_SLOTS`).
+
+### What PR 2 takes from it
+
+- **The print:** C′, `tight_strip_runs` and today's flat border, with no ink
+  box. Neither ink box was eligible, so the framing shapes O767 found (trim
+  and crop) are not fixed by it.
+- **The bars:** `print_test/bars.json`'s, today's four unchanged: V 0.87, C
+  0.9 for chapter in volume, C 0.5666666666666667 for copy and C
+  0.49565584854631506 for pack.
+- **Two rows:** O804, the Mangakakalot pages the join leaves apart, and
+  O805, C′'s stated costs.

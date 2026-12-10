@@ -115,5 +115,7 @@ pub(crate) fn hamming(a: PageHash, b: PageHash) -> u32 {
         .sum()
 }
 
+pub mod variant;
+
 #[cfg(test)]
 mod tests;

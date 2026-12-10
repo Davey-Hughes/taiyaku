@@ -332,12 +332,14 @@ fn scored_row(m: &Manifest, a: &str, b: &str, class: &str, long_paired: u32) -> 
         b: b.to_owned(),
         label: label_name(label(m, at(a), at(b))),
         class: class.to_owned(),
+        pack: "-".to_owned(),
         verdict: "Sound".to_owned(),
         v_cell: format!("{:.6}", volume_score(long_paired, 20, 20)),
         a_slots: 20,
         b_slots: 20,
         paired: long_paired,
         long_paired,
+        span_b: 0,
         runs: 1,
     }
 }
@@ -564,12 +566,14 @@ fn control_row() -> Pr1Row {
         b: "b.cbz".to_owned(),
         label: "Neighbour".to_owned(),
         class: "negative".to_owned(),
+        pack: "-".to_owned(),
         verdict: "Sound".to_owned(),
         v_cell: "0.400000".to_owned(),
         a_slots: 3,
         b_slots: 5,
         paired: 4,
         long_paired: 2,
+        span_b: 0,
         runs: 7,
     }
 }
@@ -1279,15 +1283,18 @@ fn only_the_owners_verdicts_may_follow_the_freeze_into_a_finished_run() {
     assert!(repository.join(VERDICTS_PATH).is_file());
 }
 
-/// A repository laid out as this one is, whose first commit is the freeze.
+/// A repository laid out as this one is, with a branch point before the freeze.
 struct ScratchRepo(TempDir);
 
 impl ScratchRepo {
     const SERVE: &str = "crates/taiyaku-serve/src/lib.rs";
+    const PRE_FREEZE_CODE: &str = "scoring before the freeze";
 
     fn new() -> Self {
         let repo = Self(TempDir::new("volume-test-repo"));
         repo.git(&["init", "-q", "-b", "main"]);
+        repo.write(Self::SERVE, Self::PRE_FREEZE_CODE);
+        repo.commit("before the freeze");
         let bar = format!("crates/taiyaku-cli/{BAR_FILE}");
         for path in [
             bar.as_str(),
@@ -1330,6 +1337,13 @@ impl ScratchRepo {
     fn git(&self, args: &[&str]) {
         let done = Self::output(self.0.path(), args);
         assert!(done.is_some(), "git {args:?}");
+    }
+
+    fn head(&self) -> String {
+        Self::output(self.0.path(), &["rev-parse", "HEAD"])
+            .expect("HEAD")
+            .trim()
+            .to_owned()
     }
 
     fn write(&self, path: &str, text: &str) {
@@ -1457,6 +1471,98 @@ fn a_merge_cannot_hide_the_code_it_brought_in() {
         "{:?}",
         dropped_by_the_merge.later()
     );
+}
+
+#[test]
+fn a_same_tree_merge_cannot_hide_a_reverted_bar_edit() {
+    let repo = ScratchRepo::new();
+    let freeze = repo.head();
+    let bar = format!("crates/taiyaku-cli/{BAR_FILE}");
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    repo.write(&bar, "changed on the side");
+    repo.commit("change the bar");
+    let changed = repo.head();
+    repo.write(&bar, &bar);
+    repo.commit("restore the bar");
+    let restored = repo.head();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("docs/main.md", "on main");
+    repo.commit("docs on main");
+    repo.git(&["merge", "-q", "--no-ff", "--no-edit", "side"]);
+
+    let facts = repo.facts();
+    assert_eq!(facts.committed.as_deref(), Some(bar.as_str()));
+    let touching = facts.touching.expect("the history");
+    assert_eq!(
+        touching.lines().collect::<BTreeSet<_>>(),
+        [freeze.as_str(), changed.as_str(), restored.as_str()]
+            .into_iter()
+            .collect(),
+        "{touching}"
+    );
+}
+
+#[test]
+fn an_irrelevant_merge_does_not_touch_the_bar_or_scoring_code() {
+    let repo = ScratchRepo::new();
+    let freeze = repo.head();
+    repo.git(&["checkout", "-q", "-b", "docs-side", "HEAD^"]);
+    repo.write("docs/branch.md", "only docs on this branch");
+    repo.commit("docs on the other side");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write(VERDICTS_PATH, "owner verdicts");
+    repo.commit("commit the allowed verdicts");
+    repo.git(&["merge", "-q", "--no-ff", "--no-edit", "docs-side"]);
+
+    let facts = repo.facts();
+    let touching = facts.touching.expect("the history");
+    assert_eq!(touching.trim(), freeze);
+    let commit = facts.commit.expect("the freeze stamp");
+    assert!(
+        freeze.starts_with(commit.split_once(' ').expect("hash and time").0),
+        "{commit}"
+    );
+    let later = facts.later.expect("code since the freeze");
+    assert_eq!(
+        later
+            .lines()
+            .filter(|path| !path.is_empty())
+            .collect::<Vec<_>>(),
+        [VERDICTS_PATH],
+        "{later}"
+    );
+    assert_eq!(
+        super::run::no_code_since_the_freeze(Some(&later), &[VERDICTS_PATH]),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_docs_branch_can_merge_the_frozen_branch_without_touching_code() {
+    let repo = ScratchRepo::new();
+    repo.git(&["checkout", "-q", "-b", "docs-side", "HEAD^"]);
+    repo.write("docs/branch.md", "only docs on this branch");
+    repo.commit("docs");
+    repo.git(&["merge", "-q", "--no-ff", "--no-edit", "main"]);
+
+    let later = repo.facts().later.expect("the frozen history");
+    assert_eq!(
+        super::run::no_code_since_the_freeze(Some(&later), &[VERDICTS_PATH]),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_merge_cannot_take_pre_freeze_code_from_its_first_parent() {
+    let repo = ScratchRepo::new();
+    repo.git(&["checkout", "-q", "-b", "docs-side", "HEAD^"]);
+    repo.write("docs/branch.md", "only docs on this branch");
+    repo.commit("docs");
+    repo.git(&["merge", "-q", "--no-ff", "--no-commit", "main"]);
+    repo.write(ScratchRepo::SERVE, ScratchRepo::PRE_FREEZE_CODE);
+    repo.commit("keep the branch's old scoring code");
+
+    assert_eq!(repo.later(), [ScratchRepo::SERVE]);
 }
 
 #[test]

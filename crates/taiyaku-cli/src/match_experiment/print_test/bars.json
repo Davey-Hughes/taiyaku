@@ -1,0 +1,49 @@
+{
+  "print": "c2",
+  "gap": 0.15,
+  "lines": {
+    "chapter-in-volume": {
+      "bar": 0.9,
+      "kept": true,
+      "highest_wrong": [
+        "Chapters/Go-Toubun no Hanayome - Fan Translated/Go-Toubun no Hanayome - Fan Translated - c068.5.cbz",
+        "Raw/Go-Toubun no Hanayome/Go-Toubun no Hanayome - v03.cbz",
+        0.75
+      ]
+    },
+    "copy": {
+      "bar": 0.5666666666666667,
+      "kept": true,
+      "highest_wrong": [
+        "Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Fan Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v5 c50.5.cbz",
+        "Chapters/Go-Toubun no Hanayome - Fan Translated/Go-Toubun no Hanayome - Fan Translated - c050.5.cbz",
+        0.4166666666666667
+      ]
+    },
+    "pack": {
+      "bar": 0.49565584854631506,
+      "kept": true,
+      "highest_wrong": [
+        "Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v19",
+        "Raw/[Oshi no Ko]/Oshinoko v01-03",
+        0.3456558485463151
+      ]
+    },
+    "volume": {
+      "bar": 0.87,
+      "kept": true,
+      "highest_wrong": [
+        "Volumes/Parasyte - Full Color (Colored Council)/Parasyte - Full Color v10 (2021) (Colored Council).cbz",
+        "Volumes/Parasyte - Full Color Collection/Parasyte - Full Color Collection - v08 (2024).cbz",
+        0.8109090909090909
+      ]
+    }
+  },
+  "dev_scores_sha256": {
+    "a": "4a44adb282a75bcebf38c5efa48152758a227e7f3eb5c5915af0bb9c40b86138",
+    "b": "f853a5d434729c1bbab43f8a3f8e643afbba48d66a4d38cd598a886c6e49c36d",
+    "c2": "f188d5ed7ff560671c3efdd7a1ef074b012082311aee20237c10456bef3d884b",
+    "today": "5ffb3680e090521519073cce624bd7aeab91d022ab5878f062b4333c1452aed8"
+  },
+  "members_sha256": "f2b6975b1302f23a4e93df3372d77d2ce15058ab416beac4b90f298546298cd7"
+}

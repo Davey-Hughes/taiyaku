@@ -58,6 +58,7 @@ use taiyaku_core::{Direction, Half, PageHash, similarity, solve};
 
 use crate::cached_edition;
 use crate::corpus::{corpus, members};
+use crate::fingerprint::variant::Variant;
 use crate::fingerprint::{decode_luma, fingerprint};
 
 /// Every volume of the aligned corpus, all four series at v01, v03 and v08.
@@ -654,8 +655,10 @@ fn measure(root: &Path, name: &'static str, cache: &Path) -> Result<Volume, Stri
         .map(PathBuf::from)
         .collect();
 
-    let (a_hashes, a_slots, _) = cached_edition(cache, &a_members, READING)?;
-    let (b_hashes, b_slots, _) = cached_edition(cache, &b_members, READING)?;
+    // Today's print, one page per entry: the picks below index `read_edition`'s
+    // pages, which a strip join would shift.
+    let (a_hashes, a_slots, _) = cached_edition(cache, &a_members, READING, Variant::Today)?;
+    let (b_hashes, b_slots, _) = cached_edition(cache, &b_members, READING, Variant::Today)?;
     let runs = solve(&a_hashes, &b_hashes);
     let (found, paired, mismatched, blank) =
         eligible(&runs, &a_slots, &b_slots, &a_hashes, &b_hashes);

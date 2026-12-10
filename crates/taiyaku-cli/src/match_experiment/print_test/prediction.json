@@ -1,0 +1,126 @@
+{
+  "print": "c2",
+  "lines": {
+    "chapter-in-volume": {
+      "wrong_at_bar": 0,
+      "shares": {
+        "mangakakalot in volume": {
+          "at_bar": 68,
+          "of": 116
+        },
+        "mangaplus in raw": {
+          "at_bar": 32,
+          "of": 34
+        },
+        "mangaplus in volume": {
+          "at_bar": 17,
+          "of": 24
+        },
+        "official in raw": {
+          "at_bar": 46,
+          "of": 52
+        },
+        "official in volume": {
+          "at_bar": 37,
+          "of": 40
+        },
+        "raw in raw": {
+          "at_bar": 1,
+          "of": 1
+        },
+        "scanlation in raw": {
+          "at_bar": 1104,
+          "of": 2342
+        },
+        "scanlation in volume": {
+          "at_bar": 789,
+          "of": 1291
+        }
+      },
+      "built_in": [
+        "partner",
+        "newer than any volume"
+      ]
+    },
+    "copy": {
+      "wrong_at_bar": 0,
+      "shares": {
+        "mangakakalot+scanlation": {
+          "at_bar": 50,
+          "of": 51
+        },
+        "mangaplus+official": {
+          "at_bar": 59,
+          "of": 70
+        },
+        "mangaplus+scanlation": {
+          "at_bar": 20,
+          "of": 20
+        },
+        "official+official": {
+          "at_bar": 21,
+          "of": 22
+        },
+        "official+scanlation": {
+          "at_bar": 24,
+          "of": 24
+        },
+        "scanlation+scanlation": {
+          "at_bar": 35,
+          "of": 35
+        }
+      },
+      "built_in": [
+        "partner",
+        "same number, other series"
+      ]
+    },
+    "pack": {
+      "wrong_at_bar": 0,
+      "shares": {
+        "pack": {
+          "at_bar": 407,
+          "of": 446
+        }
+      },
+      "built_in": [
+        "other game",
+        "not inside"
+      ]
+    },
+    "volume": {
+      "wrong_at_bar": 0,
+      "shares": {
+        "bw-collection": {
+          "at_bar": 7,
+          "of": 8
+        },
+        "bw-colour": {
+          "at_bar": 31,
+          "of": 35
+        },
+        "colour": {
+          "at_bar": 110,
+          "of": 112
+        },
+        "copy": {
+          "at_bar": 13,
+          "of": 18
+        },
+        "fan": {
+          "at_bar": 23,
+          "of": 28
+        },
+        "raw-en": {
+          "at_bar": 142,
+          "of": 161
+        }
+      },
+      "built_in": [
+        "neighbour",
+        "other adaptation",
+        "spin-off"
+      ]
+    }
+  }
+}

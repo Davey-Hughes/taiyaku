@@ -70,21 +70,22 @@ fn an_entry_from_another_cache_version_is_ignored_rather_than_trusted() {
     member_of_three_pages(&member);
     let cache = root.join("cache");
 
-    let (pages, _) = member_pages(&cache, &member).expect("decodes");
+    let (pages, _) = member_pages_as(&cache, &member, Variant::Today).expect("decodes");
     // Rewrite the entry with everything intact except the version.
     let digest = taiyaku_read::member_digest(&member).unwrap();
     let stale = CachedMember {
         version: CACHE_VERSION + 1,
         sha256: digest.clone(),
+        print: None,
         pages,
     };
     std::fs::write(
-        entry_path(&cache, &digest),
+        entry_path(&cache, &digest, Variant::Today),
         serde_json::to_string(&stale).unwrap(),
     )
     .unwrap();
 
-    let (_, was_cached) = member_pages(&cache, &member).expect("decodes again");
+    let (_, was_cached) = member_pages_as(&cache, &member, Variant::Today).expect("decodes again");
 
     let _ = std::fs::remove_dir_all(&root);
     assert!(!was_cached, "an entry of another version is not a hit");
@@ -100,21 +101,181 @@ fn an_entry_whose_digest_disagrees_with_the_member_is_ignored() {
     member_of_three_pages(&member);
     let cache = root.join("cache");
 
-    let (pages, _) = member_pages(&cache, &member).expect("decodes");
+    let (pages, _) = member_pages_as(&cache, &member, Variant::Today).expect("decodes");
     let digest = taiyaku_read::member_digest(&member).unwrap();
     let mismatched = CachedMember {
         version: CACHE_VERSION,
         sha256: "not the digest of anything".to_string(),
+        print: None,
         pages,
     };
     std::fs::write(
-        entry_path(&cache, &digest),
+        entry_path(&cache, &digest, Variant::Today),
         serde_json::to_string(&mismatched).unwrap(),
     )
     .unwrap();
 
-    let (_, was_cached) = member_pages(&cache, &member).expect("decodes again");
+    let (_, was_cached) = member_pages_as(&cache, &member, Variant::Today).expect("decodes again");
 
     let _ = std::fs::remove_dir_all(&root);
     assert!(!was_cached, "an entry that names other bytes is not a hit");
+}
+
+/// The cache file a print's entry for `member` sits in: `suffix` is empty for
+/// today's and `.{name}` for a variant's.
+fn entry_file(cache: &Path, member: &Path, suffix: &str) -> PathBuf {
+    let digest = taiyaku_read::member_digest(member).unwrap();
+    cache.join(format!("{digest}{suffix}.json"))
+}
+
+/// A variant that read today's entry would measure the control under its own
+/// name, and one that wrote over it would leave the recorded caches holding
+/// another print.
+#[test]
+fn a_variant_never_reads_todays_entry() {
+    let root = scratch("variant-reads-today");
+    let member = root.join("v01");
+    member_of_three_pages(&member);
+    let cache = root.join("cache");
+    let today = entry_file(&cache, &member, "");
+
+    member_pages_as(&cache, &member, Variant::Today).expect("decodes");
+    let before = std::fs::read_to_string(&today).expect("today's entry is written");
+    let (_, was_cached) = member_pages_as(&cache, &member, Variant::InkFile).expect("decodes");
+    let after = std::fs::read_to_string(&today).expect("today's entry is still there");
+    let written = entry_file(&cache, &member, ".b").exists();
+
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!was_cached, "B has no entry of its own yet");
+    assert_eq!(before, after, "B leaves today's entry byte for byte");
+    assert!(written, "B's entry is {{digest}}.b.json");
+}
+
+/// Each print's entry has a file of its own, so no print reads another's, and
+/// C′'s is not the file the earlier join's entries were left in.
+#[test]
+fn every_print_has_its_own_entry_file() {
+    let root = Path::new("cache");
+    let files: std::collections::BTreeSet<PathBuf> = (Variant::ALL.iter())
+        .map(|&variant| entry_path(root, "d", variant))
+        .collect();
+    assert_eq!(files.len(), Variant::ALL.len());
+    assert_eq!(
+        entry_path(root, "d", Variant::JoinOnly),
+        root.join("d.c2.json")
+    );
+}
+
+/// The other way round: today's print never reads, or writes over, the entry
+/// a variant run left in the same cache.
+#[test]
+fn today_never_reads_a_variants_entry() {
+    let root = scratch("today-reads-variant");
+    let member = root.join("v01");
+    member_of_three_pages(&member);
+    let cache = root.join("cache");
+    let variant = entry_file(&cache, &member, ".b");
+
+    member_pages_as(&cache, &member, Variant::InkFile).expect("decodes");
+    let before = std::fs::read_to_string(&variant).expect("B's entry is written");
+    let (_, was_cached) = member_pages_as(&cache, &member, Variant::Today).expect("decodes");
+    let after = std::fs::read_to_string(&variant).expect("B's entry is still there");
+    let written = entry_file(&cache, &member, "").exists();
+
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!was_cached, "today's print has no entry of its own yet");
+    assert_eq!(
+        before, after,
+        "today's print leaves B's entry byte for byte"
+    );
+    assert!(written, "today's entry is {{digest}}.json");
+}
+
+/// The file name is not the only thing keeping prints apart: an entry names
+/// its print, and one in the wrong file, copied or renamed there, is a miss.
+#[test]
+fn an_entry_whose_print_disagrees_with_its_name_is_ignored() {
+    let root = scratch("print-disagrees");
+    let member = root.join("v01");
+    member_of_three_pages(&member);
+    let cache = root.join("cache");
+
+    member_pages_as(&cache, &member, Variant::InkFile).expect("decodes");
+    std::fs::copy(
+        entry_file(&cache, &member, ".b"),
+        entry_file(&cache, &member, ""),
+    )
+    .expect("copy B's entry over today's");
+    let (_, was_cached) = member_pages_as(&cache, &member, Variant::Today).expect("decodes again");
+
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        !was_cached,
+        "an entry B wrote is not today's in today's file"
+    );
+}
+
+/// Today's entry is the bytes an entry was before a print had a name: no
+/// `print` key and no `entries` key. The fp-caches the recorded runs left are
+/// the control's, so they must stay today's entries and read back as hits.
+#[test]
+fn todays_entry_is_written_as_before() {
+    #[derive(Serialize)]
+    struct Page {
+        width: u32,
+        height: u32,
+        hash: PageHash,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        halves: Option<(PageHash, PageHash)>,
+    }
+    #[derive(Serialize)]
+    struct Before {
+        version: u32,
+        sha256: String,
+        pages: Vec<Page>,
+    }
+
+    let root = scratch("today-as-before");
+    let member = root.join("v01");
+    member_of_three_pages(&member);
+    let cache = root.join("cache");
+
+    let (pages, _) = member_pages_as(&cache, &member, Variant::Today).expect("decodes");
+    let written = std::fs::read_to_string(entry_file(&cache, &member, "")).expect("written");
+    let before = serde_json::to_string(&Before {
+        version: CACHE_VERSION,
+        sha256: taiyaku_read::member_digest(&member).unwrap(),
+        pages: pages
+            .iter()
+            .map(|page| Page {
+                width: page.width,
+                height: page.height,
+                hash: page.hash,
+                halves: page.halves,
+            })
+            .collect(),
+    })
+    .unwrap();
+    let (_, was_cached) = member_pages_as(&cache, &member, Variant::Today).expect("reads it");
+
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!written.contains("\"print\""), "no print key: {written}");
+    assert!(
+        !written.contains("\"entries\""),
+        "no entries key: {written}"
+    );
+    assert_eq!(written, before, "today's entry is written as before");
+    assert!(was_cached, "and an entry written as before is read back");
+}
+
+/// A misspelt or empty `TAIYAKU_MATCH_PRINT` run as today's print would
+/// measure the control under the variant's name, and `c` run as C′ would
+/// file C′'s results beside those a looser join made under that name.
+#[test]
+fn an_unknown_variant_name_is_refused() {
+    for name in ["A", "ink", "", "c"] {
+        let error = Variant::chosen(Some(name)).expect_err("no print has that name");
+        assert!(error.ends_with("today, a, b, c2"), "{name:?}: {error}");
+    }
+    assert_eq!(Variant::chosen(None), Ok(Variant::Today));
 }

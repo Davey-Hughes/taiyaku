@@ -19,6 +19,7 @@ use taiyaku_core::{Direction, PageHash, Slot};
 use super::manifest::{ARCHIVES, Kind, Label, Manifest, Member, Split, label};
 use super::rule::MIN_CHAPTER_SLOTS;
 use crate::fingerprint::hamming;
+use crate::fingerprint::variant::Variant;
 
 /// How many of a member's leaders are scored as candidate pairs.
 pub(super) const LEADERS: usize = 3;
@@ -122,35 +123,58 @@ pub(super) struct Row {
     pub error: Option<String>,
 }
 
-/// A member's fingerprints through the CLI's cache, as `align` reads it. A
-/// page's own error names only the page, so the member is added to it.
-pub(super) fn print_member(cache: &Path, library: &Path, m: &Member) -> Result<Print, String> {
-    let direction = if m.ltr {
+/// A member's fingerprints through the CLI's cache, as `align` reads it and
+/// `variant` prints it: a line passes the print its bars were set on.
+pub(super) fn print_member(
+    cache: &Path,
+    library: &Path,
+    m: &Member,
+    variant: Variant,
+) -> Result<Print, String> {
+    print_path(cache, library, &m.path, m.ltr, variant).map(|(print, _)| print)
+}
+
+/// [`print_member`] by the member's path and direction, and the paths
+/// `cached_edition` read for it. Every line prints through this one body,
+/// so no line's print can drift from another's.
+pub(super) fn print_path(
+    cache: &Path,
+    library: &Path,
+    path: &str,
+    ltr: bool,
+    variant: Variant,
+) -> Result<(Print, Vec<PathBuf>), String> {
+    let direction = if ltr {
         Direction::LeftToRight
     } else {
         Direction::RightToLeft
     };
     let read = || {
-        let edition = edition_paths(&library.join(&m.path))?;
-        let (slots, table, hits) = crate::cached_edition(cache, &edition, direction)?;
+        let edition = edition_paths(&library.join(path))?;
+        let (slots, table, hits) = crate::cached_edition(cache, &edition, direction, variant)?;
         let bytes = edition.iter().map(|p| size(p)).sum::<Result<u64, _>>()?;
         let pages = table.last().map_or(0, |slot| slot.page + 1);
-        Ok(Print {
+        let print = Print {
             slots,
             table,
             pages,
             bytes,
             hits,
             paths: edition.len(),
-        })
+        };
+        Ok((print, edition))
     };
-    read().map_err(|e: String| {
-        if e.contains(&m.path) {
-            e
-        } else {
-            format!("{}: {e}", m.path)
-        }
-    })
+    read().map_err(|e: String| naming(path, e))
+}
+
+/// `e` naming the member at `path`: a page's own error names only the
+/// page.
+pub(super) fn naming(path: &str, e: String) -> String {
+    if e.contains(path) {
+        e
+    } else {
+        format!("{path}: {e}")
+    }
 }
 
 /// What `cached_edition` reads for a member: the member itself, or, for a
@@ -215,11 +239,12 @@ pub(super) fn print_all(
     cache: &Path,
     library: &Path,
     m: &Manifest,
+    variant: Variant,
 ) -> (Vec<Option<Print>>, Vec<Row>) {
     (m.members.iter())
         .map(|member| {
             let started = Instant::now();
-            let print = print_member(cache, library, member);
+            let print = print_member(cache, library, member, variant);
             let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let row = Row {
                 path: member.path.clone(),

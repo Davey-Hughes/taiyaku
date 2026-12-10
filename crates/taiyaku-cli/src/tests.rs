@@ -336,18 +336,21 @@ fn a_joined_spread_becomes_two_slot_hashes_in_reading_order() {
             height: 150,
             hash: hash(1),
             halves: None,
+            entries: 1,
         },
         cache::CachedPage {
             width: 200,
             height: 150,
             hash: hash(2),
             halves: Some((hash(20), hash(21))),
+            entries: 1,
         },
         cache::CachedPage {
             width: 100,
             height: 150,
             hash: hash(3),
             halves: None,
+            entries: 1,
         },
     ];
 
@@ -516,8 +519,18 @@ fn a_warm_edition_reports_every_member_as_a_cache_hit() {
         .collect();
     let cache_root = root.join("cache");
 
-    let cold = cached_edition(&cache_root, &members, Direction::RightToLeft);
-    let warm = cached_edition(&cache_root, &members, Direction::RightToLeft);
+    let cold = cached_edition(
+        &cache_root,
+        &members,
+        Direction::RightToLeft,
+        Variant::Today,
+    );
+    let warm = cached_edition(
+        &cache_root,
+        &members,
+        Direction::RightToLeft,
+        Variant::Today,
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     let (cold_hashes, _, cold_hits) = cold.expect("decodes");
@@ -1912,12 +1925,14 @@ fn align_runs_the_default_diagnostic_against_real_pages() {
         &probe_cache,
         std::slice::from_ref(&a),
         Direction::LeftToRight,
+        Variant::Today,
     )
     .expect("a fingerprints");
     let (b_hashes, _, _) = cached_edition(
         &probe_cache,
         std::slice::from_ref(&b),
         Direction::LeftToRight,
+        Variant::Today,
     )
     .expect("b fingerprints");
     let runs = solve(&a_hashes, &b_hashes);

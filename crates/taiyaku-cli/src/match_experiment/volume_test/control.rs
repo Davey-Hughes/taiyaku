@@ -17,6 +17,7 @@ use super::super::lookup::{Print, print_member};
 use super::super::manifest::{Manifest, Source};
 use super::super::score::score_pairs;
 use super::bar::{Pr1Row, derive, read_pr1};
+use crate::fingerprint::variant::Variant;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +101,12 @@ pub(in crate::match_experiment) fn fresh_prints(
     need: &[usize],
 ) -> Result<Vec<Option<Print>>, String> {
     let read: Vec<(usize, Result<Print, String>)> = (need.par_iter())
-        .map(|&k| (k, print_member(cache, library, &m.members[k])))
+        .map(|&k| {
+            (
+                k,
+                print_member(cache, library, &m.members[k], Variant::Today),
+            )
+        })
         .collect();
     let mut prints: Vec<Option<Print>> = m.members.iter().map(|_| None).collect();
     for (k, print) in read {
