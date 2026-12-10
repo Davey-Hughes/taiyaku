@@ -1920,9 +1920,13 @@ pub struct Side {
     /// signal is scored from, so the expanded row and the score beside it
     /// are reading one number.
     pub volume_count: usize,
-    /// The volume numbers those works carry, ascending — the list C3 §2 asks
-    /// for so that "11 against 14" is visible rather than summarised.
-    /// Shorter than [`Self::volume_count`] where a work carries no number.
+    /// The volume numbers those works hold, ascending — the list C3 §2 asks
+    /// for so that "11 against 14" is visible rather than summarised. A
+    /// range book adds each of its volumes, or only its first and last where
+    /// listing them all would pass 256 entries or reach past ±2^53 (see
+    /// [`volumes_held`]), and a volume is listed once for each work that holds
+    /// it, so this can be longer than [`Self::volume_count`] where a book holds
+    /// several volumes, and can be shorter where a work carries no number.
     pub volumes: Vec<f64>,
     /// The final component of the root this side's entries sit under, or
     /// `None` where they sit under several roots or under none.
@@ -2181,23 +2185,74 @@ fn material_of(
     Ok((directories.into_iter().collect(), root_name))
 }
 
-/// The volume numbers this series' works carry, ascending — the works
-/// carrying none are left out, which is why this is not
-/// [`volume_count`]'s list. Its chapter entry is left out too: a hand number
-/// only places the entry in its series.
+/// The volume numbers this series' works hold, ascending, with a volume
+/// listed once for each work that holds it. A range book adds each volume it
+/// holds, or its two ends past [`MOST_VOLUMES_HELD`] entries ([`volumes_held`]),
+/// and a work carrying no number adds none, so this is not [`volume_count`]'s
+/// list: it can be longer where a book holds several volumes and can be
+/// shorter where a work carries no number. Its chapter entry is left out
+/// too: a hand number only places the entry in its series.
 fn volumes_of(conn: &Connection, series_id: i64) -> Result<Vec<f64>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT volume FROM work
-              WHERE series_id = ?1 AND volume IS NOT NULL AND chapter_entry = 0
-              ORDER BY volume",
+            "SELECT volume, volume_end FROM work
+              WHERE series_id = ?1 AND volume IS NOT NULL AND chapter_entry = 0",
         )
         .map_err(|e| format!("listing the volumes of series {series_id}: {e}"))?;
     let rows = stmt
-        .query_map([series_id], |r| r.get(0))
+        .query_map([series_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| format!("listing the volumes of series {series_id}: {e}"))?;
-    rows.collect::<Result<Vec<f64>, _>>()
-        .map_err(|e| format!("listing the volumes of series {series_id}: {e}"))
+    let mut volumes = Vec::new();
+    for row in rows {
+        let (volume, end) =
+            row.map_err(|e| format!("listing the volumes of series {series_id}: {e}"))?;
+        volumes.extend(volumes_held(volume, end));
+    }
+    // The whole list, not each work's: a range's later volumes sit among the
+    // single volumes after it, so they are not in place until it is sorted.
+    volumes.sort_by(f64::total_cmp);
+    Ok(volumes)
+}
+
+/// The most entries [`volumes_held`] lists for one work (O700). A file name
+/// sets a range's end and [`taiyaku_read::volume_range_marked`] takes any end
+/// above the start, so `v01-2019` reads as volumes 1 to 2019: listed whole,
+/// one name would put thousands of chips, or millions, in every proposal of
+/// its series. Its two ends still show where the range starts and stops.
+const MOST_VOLUMES_HELD: u32 = 256;
+
+/// 2^53: every whole number no larger than it in size is an `f64`, and adding
+/// one to any of them but 2^53 itself is exact. Past ±2^53 not every whole
+/// number is one: adding one can give the same number back or skip one, so a
+/// range there is not stepped through.
+const EXACT_WHOLES: f64 = 9_007_199_254_740_992.0;
+
+/// The volumes one work holds: its `volume` alone, or for a range book its
+/// first volume, each whole number above it and below its end, then its end
+/// (`v01-03` holds 1, 2 and 3). An end not above the first volume is not a
+/// range, as [`taiyaku_read::volume_range_marked`] reads one, so it adds the
+/// volume alone. A range that would list more than [`MOST_VOLUMES_HELD`]
+/// entries, or whose whole numbers an `f64` cannot count one at a time (past
+/// ±[`EXACT_WHOLES`]), lists its two ends, counted before any is listed.
+fn volumes_held(volume: f64, end: Option<f64>) -> Vec<f64> {
+    let Some(end) = end.filter(|end| *end > volume) else {
+        return vec![volume];
+    };
+    let first = volume.floor() + 1.0;
+    let between = (end.ceil() - first).max(0.0);
+    if volume < -EXACT_WHOLES || end > EXACT_WHOLES || between + 2.0 > f64::from(MOST_VOLUMES_HELD)
+    {
+        return vec![volume, end];
+    }
+    let mut held = vec![volume];
+    // Bounded by the cap as well as by `end`, so no value can keep it going.
+    held.extend(
+        (0..MOST_VOLUMES_HELD)
+            .map(|k| first + f64::from(k))
+            .take_while(|whole| *whole < end),
+    );
+    held.push(end);
+    held
 }
 
 /// The work heading `series_id` and its hub edition: its lowest-numbered

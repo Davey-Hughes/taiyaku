@@ -82,10 +82,11 @@ ALTER TABLE match_lookup ADD COLUMN range_end REAL;
 -- holding no work, as every store made new does, has no end to wait for.
 CREATE TABLE derive_owed (id INTEGER PRIMARY KEY CHECK (id = 1));
 INSERT INTO derive_owed (id) SELECT 1 WHERE EXISTS (SELECT 1 FROM work);
--- The per-library copies switch (spec §5), built as `match_by_content` is:
--- off for each library already stored and each made later, so a copy is a
--- spare unless an admin makes each copy an edition of its own. The CHECK keeps
--- it 0 or 1, so SQL testing `= 1` and Rust reading any non-zero as on cannot
--- disagree about a library.
+-- The per-library copies switch (spec §5): a column on `library` as
+-- `match_by_content` is (028), so it reaches each library already stored and
+-- each made later, but off by default where that one is on by default, so a
+-- copy is a spare unless an admin makes each copy an edition of its own. The
+-- CHECK keeps it 0 or 1, so SQL testing `= 1` and Rust reading any non-zero as
+-- on cannot disagree about a library.
 ALTER TABLE library ADD COLUMN each_copy_an_edition INTEGER NOT NULL DEFAULT 0
   CHECK (each_copy_an_edition IN (0, 1));

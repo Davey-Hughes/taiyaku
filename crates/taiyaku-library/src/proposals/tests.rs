@@ -4008,8 +4008,8 @@ fn evidence_shows_the_lowest_numbered_volume_rather_than_an_unnumbered_one_shot(
     // `ORDER BY volume, id` would fall back on point the wrong way.
     //
     // `volume_count` counts every `work` row and `volumes` lists only the
-    // numbered ones, and against every other fixture here those are the same
-    // number. Here they are 2 and 1.
+    // numbered ones, so where each work holds one numbered volume those are
+    // the same number. Here they are 2 and 1.
     let dir = crate::tests::tempdir("proposals-evidence-one-shot");
     let series = dir.path().join("Go-Toubun no Hanayome");
     write_pages(&series.join("Go-Toubun no Hanayome - v01"), 2);
@@ -4160,6 +4160,165 @@ fn first_volume_is_a_one_shot_rather_than_a_chapter_entry_written_first() {
         (first.work_slug, first.page_count),
         (slug, 5),
         "the five-page one-shot, not the entry written before it"
+    );
+}
+
+/// The same series with a single volume 2 beside the book of volumes 1 to 3:
+/// the list holds every volume the book holds, each in its place among the
+/// single volumes, and keeps the repeats, so a volume two works hold shows
+/// twice. The count stays a count of works.
+#[test]
+fn evidence_lists_each_volume_a_range_book_holds_among_the_single_volumes() {
+    let dir = crate::tests::tempdir("proposals-evidence-range-volumes");
+    let series = dir.path().join("Go-Toubun no Hanayome");
+    write_pages(&series.join("Go-Toubun no Hanayome - v01-03"), 5);
+    write_pages(
+        &dir.path()
+            .join("Go-Toubun no Hanayome - Full Color Edition")
+            .join("Go-Toubun no Hanayome - Full Color Edition - v01"),
+        3,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("add root");
+    scan::scan_root(&conn, &root).expect("scan");
+    derive::derive(&conn).expect("derives the range");
+    write_pages(&series.join("Go-Toubun no Hanayome - v01"), 2);
+    write_pages(&series.join("Go-Toubun no Hanayome - v02"), 4);
+    scan::scan_root(&conn, &root).expect("scans volumes 1 and 2");
+    derive::derive(&conn).expect("derives volumes 1 and 2");
+    proposals::raise(&conn).expect("raise");
+    let proposal = proposals::open(&conn, 0.0)
+        .expect("open")
+        .into_iter()
+        .find(|p| p.kind == "edition-of")
+        .expect("an edition-of proposal");
+
+    let ev = proposals::evidence(&conn, proposal.id).expect("evidence");
+
+    let target = ev.target.expect("the base series is the target");
+    let ranges: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work WHERE series_id = ?1 AND volume = 1.0 AND volume_end = 3.0",
+            [target.series_id],
+            |r| r.get(0),
+        )
+        .expect("count the range books");
+    assert_eq!(ranges, 1, "the fixture: one book of volumes 1 to 3");
+    assert_eq!(
+        target.volumes,
+        vec![1.0, 1.0, 2.0, 2.0, 3.0],
+        "the book's 1, 2 and 3 beside the single 1 and 2, ascending, repeats kept"
+    );
+    assert_eq!(target.volume_count, 3, "three works, the book counted once");
+    assert_eq!(ev.subject.volumes, vec![1.0]);
+}
+
+#[test]
+fn a_work_holds_its_volume_or_each_volume_of_its_range() {
+    let held = super::volumes_held;
+    assert_eq!(held(1.0, None), vec![1.0], "a single volume");
+    assert_eq!(held(1.0, Some(3.0)), vec![1.0, 2.0, 3.0], "v01-03");
+    assert_eq!(
+        held(1.5, Some(3.0)),
+        vec![1.5, 2.0, 3.0],
+        "a half first volume"
+    );
+    assert_eq!(
+        held(1.0, Some(3.5)),
+        vec![1.0, 2.0, 3.0, 3.5],
+        "a half last volume"
+    );
+    assert_eq!(held(3.0, Some(2.0)), vec![3.0], "an end below is no range");
+    assert_eq!(
+        held(3.0, Some(3.0)),
+        vec![3.0],
+        "nor is an end at the volume"
+    );
+    assert_eq!(
+        held(1.5, Some(2.0)),
+        vec![1.5, 2.0],
+        "the end is the next whole"
+    );
+    assert_eq!(
+        held(1.2, Some(1.8)),
+        vec![1.2, 1.8],
+        "no whole number between"
+    );
+    assert_eq!(
+        held(-2.5, Some(-0.5)),
+        vec![-2.5, -2.0, -1.0, -0.5],
+        "a range below zero"
+    );
+}
+
+/// A range of exactly 256 entries lists every one, a whole or a half at
+/// either end.
+#[test]
+fn a_range_of_256_entries_lists_every_volume() {
+    let held = super::volumes_held;
+    let wholes = |from: u32, to: u32| (from..=to).map(f64::from).collect::<Vec<f64>>();
+    let whole_ends = held(1.0, Some(256.0));
+    let half_start = held(0.5, Some(255.0));
+    let half_end = held(1.0, Some(255.5));
+    assert_eq!(whole_ends, wholes(1, 256), "1 to 256");
+    assert_eq!(
+        half_start,
+        [vec![0.5], wholes(1, 255)].concat(),
+        "0.5 to 255"
+    );
+    assert_eq!(
+        half_end,
+        [wholes(1, 255), vec![255.5]].concat(),
+        "1 to 255.5"
+    );
+    for list in [whole_ends, half_start, half_end] {
+        assert_eq!(list.len(), 256, "the cap");
+    }
+}
+
+/// One entry more, or a year read as a range's end, lists the two ends.
+#[test]
+fn a_range_past_256_entries_lists_its_two_ends() {
+    let held = super::volumes_held;
+    assert_eq!(held(1.0, Some(257.0)), vec![1.0, 257.0], "1 to 257");
+    assert_eq!(held(1.0, Some(256.5)), vec![1.0, 256.5], "1 to 256.5");
+    assert_eq!(held(0.5, Some(256.0)), vec![0.5, 256.0], "0.5 to 256");
+    assert_eq!(held(1.0, Some(2019.0)), vec![1.0, 2019.0], "v01-2019");
+}
+
+/// Past ±2^53 not every whole number is an f64, so adding one can give the
+/// same number back or skip one: a range there lists its two ends, as an
+/// infinite end does.
+#[test]
+fn a_range_an_f64_cannot_step_through_lists_its_two_ends() {
+    let held = super::volumes_held;
+    let exact = 2f64.powi(53);
+    assert_eq!(exact + 1.0, exact, "the fixture: 2^53 + 1 is not an f64");
+    assert_eq!(
+        held(exact, Some(exact + 2.0)),
+        vec![exact, exact + 2.0],
+        "a start at 2^53"
+    );
+    assert_eq!(
+        held(exact - 3.0, Some(exact)),
+        vec![exact - 3.0, exact - 2.0, exact - 1.0, exact],
+        "an end at 2^53 still steps"
+    );
+    assert_eq!(
+        held(-exact, Some(-exact + 2.0)),
+        vec![-exact, -exact + 1.0, -exact + 2.0],
+        "a start at -2^53 still steps"
+    );
+    assert_eq!(
+        held(-exact - 4.0, Some(-exact + 2.0)),
+        vec![-exact - 4.0, -exact + 2.0],
+        "a start below -2^53"
+    );
+    assert_eq!(held(1.0, Some(f64::INFINITY)), vec![1.0, f64::INFINITY]);
+    assert_eq!(
+        held(f64::NEG_INFINITY, Some(3.0)),
+        vec![f64::NEG_INFINITY, 3.0]
     );
 }
 
