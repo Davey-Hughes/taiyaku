@@ -16,6 +16,7 @@ use crate::scan;
 /// Each root in `of`, and every root nested strictly inside one of them whose
 /// path, relative to that one, its [`scan::Excluder::visits`] as a directory.
 /// Ascending, deduplicated.
+#[must_use]
 pub fn reach(roots: &[scan::Root], of: &[i64]) -> Vec<i64> {
     let mut reached = BTreeSet::new();
     for outer in roots.iter().filter(|root| of.contains(&root.id)) {
@@ -39,6 +40,7 @@ pub fn reach(roots: &[scan::Root], of: &[i64]) -> Vec<i64> {
 /// Why `outer` does not show `inner`, a root nested strictly inside it, or
 /// `None` where it does, or where `inner` is not inside it: asked as
 /// [`reach`] asks.
+#[must_use]
 pub fn kept_out(outer: &scan::Root, inner: &scan::Root) -> Option<scan::KeptOut> {
     let rel = nested_in(&inner.path, &outer.path)?;
     scan::Excluder::build(outer.exclude_globs.as_deref()).keeps_out(&rel, true)
@@ -51,6 +53,7 @@ pub fn kept_out(outer: &scan::Root, inner: &scan::Root) -> Option<scan::KeptOut>
 /// a library's page, its counts and feeds, Move's sight lists and "Scan
 /// library" all read it, so a library shows, counts and walks the same
 /// directories wherever it is asked.
+#[must_use]
 pub fn of_libraries(roots: &[scan::Root], libraries: &[i64]) -> Vec<i64> {
     let own: Vec<i64> = roots
         .iter()
@@ -63,6 +66,7 @@ pub fn of_libraries(roots: &[scan::Root], libraries: &[i64]) -> Vec<i64> {
 /// Each library whose directories ([`of_libraries`]) include one of `dirs`,
 /// ascending: the libraries whose pages show a scan of `dirs`, an outer
 /// library among them wherever one of `dirs` is nested in its reach.
+#[must_use]
 pub fn libraries_reaching(all: &[scan::Root], dirs: &[i64]) -> Vec<i64> {
     let libraries: BTreeSet<i64> = all
         .iter()
@@ -83,6 +87,7 @@ pub fn libraries_reaching(all: &[scan::Root], dirs: &[i64]) -> Vec<i64> {
 /// Each library's [`of_libraries`] is read once and inverted, so a derive keys
 /// every directory's loose chapters by its set without a pass over the
 /// libraries per directory.
+#[must_use]
 pub fn libraries_reaching_each(roots: &[scan::Root]) -> HashMap<i64, Vec<i64>> {
     let mut reaching: HashMap<i64, Vec<i64>> =
         roots.iter().map(|root| (root.id, Vec::new())).collect();
@@ -105,6 +110,7 @@ pub fn libraries_reaching_each(roots: &[scan::Root]) -> HashMap<i64, Vec<i64>> {
 /// **By path**, so a directory is walked before the directories nested in it,
 /// and a nested directory's walk, which takes over the files under it (spec
 /// §4), comes after the walk around it.
+#[must_use]
 pub fn walked_by(roots: &[scan::Root], library: i64) -> Vec<scan::Root> {
     let reached = of_libraries(roots, &[library]);
     let mut walked: Vec<scan::Root> = roots

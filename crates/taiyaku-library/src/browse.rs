@@ -404,6 +404,7 @@ fn member_clause_for(alias: &str, access: &Access) -> String {
 /// its walk off the file, outside that directory's grant (the owner's ruling
 /// "Narrow the grant", O91). The entries are asked first, so the patterns are
 /// read only for a row with none. `alias` is a literal.
+#[must_use]
 pub fn member_under(alias: &str, holes: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM member_root mr JOIN root r ON r.id = mr.root_id \
@@ -498,6 +499,7 @@ impl LibraryScope {
     /// **The directories as they are, never reached from again.** Reach does
     /// not chain: `/m/kids/tiny` is asked of `/m` directly, so reaching from
     /// `/m/kids` once more could add a directory `/m`'s own patterns leave out.
+    #[must_use]
     pub fn access(&self) -> Access {
         Access::Only {
             roots: self.dirs.clone(),
@@ -1487,8 +1489,8 @@ pub fn search(
     };
     let matcher = match_for(trimmed);
 
-    let mut matched = matching_series(conn, &matcher, trimmed)?;
-    matched.extend(series_of_matching_works(conn, &matcher, trimmed)?);
+    let mut series_ids = matching_series(conn, &matcher, trimmed)?;
+    series_ids.extend(series_of_matching_works(conn, &matcher, trimmed)?);
 
     // Filtered through `series` and `unfiled` rather than joined into the FTS
     // queries, so a hit this caller may not see is dropped by exactly the same
@@ -1496,7 +1498,7 @@ pub fn search(
     let cap = usize::try_from(LIST_CAP).unwrap_or(usize::MAX);
     let series_hits = series_cards(conn, &listed, access, user_id)?
         .into_iter()
-        .filter(|c| matched.contains(&c.id))
+        .filter(|c| series_ids.contains(&c.id))
         .take(cap)
         .collect();
 
@@ -1669,7 +1671,8 @@ pub fn home(
     let (read, continuing): (Vec<WorkCard>, Vec<WorkCard>) = positioned
         .into_iter()
         .partition(|card| done.contains(&card.id));
-    let continuing = with_next_volumes(conn, &listed, access, user_id, &newest, continuing, nexts)?;
+    let continuing =
+        with_next_volumes(conn, &listed, access, user_id, &newest, continuing, &nexts)?;
     // **`LIMIT` in the SQL, not `.take()` afterwards.** It keeps the rows read
     // proportional to what the route returns rather than to the size of
     // the library.
@@ -1704,7 +1707,7 @@ fn with_next_volumes(
     user_id: i64,
     newest: &HashMap<i64, Newest>,
     continuing: Vec<WorkCard>,
-    nexts: Vec<Next>,
+    nexts: &[Next],
 ) -> Result<Vec<WorkCard>, String> {
     let ids: Vec<i64> = nexts.iter().map(|next| next.work_id).collect();
     let cards = if ids.is_empty() {

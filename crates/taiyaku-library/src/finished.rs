@@ -22,6 +22,10 @@ use crate::{EndObservation, Position};
 type Asked = (i64, String);
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "named for the Edition::members field it fills"
+)]
 struct Members {
     members: Vec<Member>,
     visible: Vec<bool>,
@@ -389,11 +393,11 @@ pub fn accepts_observation(
 /// # Errors
 ///
 /// Returns an error if the current layouts cannot be queried.
-pub fn epub_revisions(
+pub fn epub_revisions<S: std::hash::BuildHasher>(
     conn: &Connection,
     account: &Access,
     work: i64,
-    keys: &HashSet<String>,
+    keys: &HashSet<String, S>,
 ) -> Result<HashMap<String, String>, String> {
     let asked: Vec<_> = keys.iter().map(|key| (work, key.clone())).collect();
     Ok(layouts_of(conn, account, &asked)?

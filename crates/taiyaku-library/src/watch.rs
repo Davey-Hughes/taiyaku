@@ -33,10 +33,10 @@ pub struct Probe {
 
 /// Long where watching works: a safety net for events missed while the server
 /// was down, not the mechanism.
-const WATCHED_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const WATCHED_INTERVAL: Duration = Duration::from_hours(24);
 
 /// Short where it does not, because then it is the only mechanism.
-pub(crate) const UNWATCHED_INTERVAL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const UNWATCHED_INTERVAL: Duration = Duration::from_mins(15);
 
 /// Ask by experiment whether `root` can be watched, rather than guessing from
 /// its filesystem type.
@@ -55,14 +55,10 @@ pub(crate) const UNWATCHED_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// cannot be started, all come back `watching: false` with the OS error as
 /// `reason`, because a root that cannot be probed is a root that gets
 /// scanned on the short interval, not a scan that refuses to run at all.
-///
-/// No `#[must_use]` here, unlike [`interval_for`] and [`report_line`]:
-/// `the_probe_removes_the_file_it_wrote` (this module's own test) calls this
-/// only for the side effect and checks the directory afterward rather than
-/// the `Probe` — clippy's pedantic suggestion is advisory (`check-all.sh`,
-/// "The pedantic lints, and why they are advisory") and this is the one call
-/// site where taking it would fight a legitimate caller rather than catch a
-/// real bug.
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a caller may want only the side effect, as the cleanup test does"
+)]
 pub fn probe(root: &Path, timeout: Duration) -> Probe {
     let probe_path = root.join(format!(".taiyaku-watch-probe-{}", std::process::id()));
 

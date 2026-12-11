@@ -1550,13 +1550,12 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
             let Some(current) = current else {
                 continue;
             };
-            let looked_up = match series_ids.get(&current) {
-                Some(hit) => *hit,
-                None => {
-                    let found = series_id_by_sort_title(conn, &current)?;
-                    series_ids.insert(current.clone(), found);
-                    found
-                }
+            let looked_up = if let Some(hit) = series_ids.get(&current) {
+                *hit
+            } else {
+                let found = series_id_by_sort_title(conn, &current)?;
+                series_ids.insert(current.clone(), found);
+                found
             };
             let Some(series_id) = looked_up else {
                 continue;
@@ -2001,6 +2000,11 @@ pub struct Evidence {
 /// rule through [`crate::rules::Engine::load`] — or `scan_entry` fail. A
 /// proposal that cannot be previewed is **not** an error: it answers with
 /// `rule: None`.
+///
+/// # Panics
+///
+/// Panics if the proposal has a target but no target title. It cannot: the
+/// title is read for that same `target_id` before the target side is built.
 pub fn evidence(conn: &Connection, id: i64) -> Result<Evidence, String> {
     let proposal = one(conn, id)?;
     let subject_title = series_title(conn, proposal.subject_id)?;

@@ -133,7 +133,7 @@ pub fn listed<S: AsRef<str>>(first: &str, rest: &[S]) -> String {
 }
 
 /// `name` with white space stripped from both ends: the characters Unicode
-/// calls White_Space, which `str::trim` strips.
+/// calls `White_Space`, which `str::trim` strips.
 ///
 /// **One character set wherever a library name is made or looked up.**
 /// Migration 16 stripped the names already stored with SQLite's two-argument

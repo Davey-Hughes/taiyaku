@@ -346,7 +346,7 @@ fn resolve_counterpart(
 /// they are adjudicating.
 ///
 /// Absent file, absent element and empty value are all `None` — an edition
-/// whose ComicInfo carries `<ScanInformation></ScanInformation>` claims no
+/// whose `ComicInfo` carries `<ScanInformation></ScanInformation>` claims no
 /// more than one carrying no element at all.
 fn scan_information(entries: &[(String, Vec<u8>)]) -> Option<String> {
     const OPEN: &str = "<ScanInformation>";

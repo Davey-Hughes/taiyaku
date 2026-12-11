@@ -405,7 +405,7 @@ pub fn reimport(
     // forward unconditionally — a re-solve wins, and a changed hub means the
     // *old* projection was the stale one, not the new one.
     held.work = incoming.work.clone();
-    held.hub = incoming.hub.clone();
+    held.hub.clone_from(&incoming.hub);
     held.editions.insert(incoming.hub.clone(), from_side);
 
     // 4. write the merged document back.
@@ -486,7 +486,7 @@ fn clear_stale_path_claim(conn: &Connection, work_id: i64, path: &Path) -> Resul
         "UPDATE work SET sidecar_path = NULL WHERE sidecar_path = ?1 AND id != ?2",
         rusqlite::params![text.as_ref(), work_id],
     )
-    .map_err(|e| format!("clearing a stale sidecar path claim on `{}`: {e}", text))?;
+    .map_err(|e| format!("clearing a stale sidecar path claim on `{text}`: {e}"))?;
     Ok(())
 }
 
@@ -866,6 +866,7 @@ const WHOLE_NUMBER_THRESHOLD: f64 = 4_503_599_627_370_496.0; // 2^52
 /// `f64` values is already `>= 1.0`, so every such volume is already a whole
 /// number with no fraction to round, and can be formatted directly instead
 /// of multiplied.
+#[must_use]
 pub fn volume_text(volume: f64) -> String {
     let magnitude = volume.abs();
     let (whole, fraction) = if magnitude >= WHOLE_NUMBER_THRESHOLD {
@@ -1115,12 +1116,14 @@ fn replace_editions(
         // `ordinal` is the position in the document, counting from 0.
         // `project.rs` reads members back `ORDER BY ordinal`.
         for (ordinal, member) in edition.members.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal)
+                .map_err(|e| format!("inserting a member of `{key}`: {e}"))?;
             conn.execute(
                 "INSERT INTO member (edition_id, ordinal, path, sha256, pages)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
                     edition_id,
-                    ordinal as i64,
+                    ordinal,
                     member.path,
                     member.sha256,
                     member.pages,
@@ -1446,6 +1449,7 @@ pub(crate) fn held_member_meta(
     conn: &Connection,
     work_id: i64,
 ) -> Result<HashMap<String, HeldMember>, String> {
+    type Row = (String, Option<f64>, Option<String>, Option<i64>, String);
     let mut stmt = conn
         .prepare(
             "SELECT member.sha256, member.chapter_declared, member.chapter_source,
@@ -1458,7 +1462,6 @@ pub(crate) fn held_member_meta(
              ORDER BY edition.id, member.ordinal",
         )
         .map_err(|e| format!("preparing held member metadata: {e}"))?;
-    type Row = (String, Option<f64>, Option<String>, Option<i64>, String);
     let rows = stmt
         .query_map([work_id], |row| {
             Ok((
@@ -1627,6 +1630,7 @@ fn insert_alignment(conn: &Connection, work_id: i64, alignment: &Alignment) -> R
     // `ordinal` is the position in the document, counting from 0.
     // `project.rs` reads runs back `ORDER BY ordinal`.
     for (ordinal, run) in alignment.runs.iter().enumerate() {
+        let ordinal = i64::try_from(ordinal).map_err(|e| format!("inserting a run: {e}"))?;
         let (b_start_page, b_start_half, b_end_page, b_end_half) = match &run.b {
             // `None` becomes NULL in `b_start_page`, which is how
             // `project.rs` tells an unpaired run from a zero-length span.
@@ -1645,7 +1649,7 @@ fn insert_alignment(conn: &Connection, work_id: i64, alignment: &Alignment) -> R
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             rusqlite::params![
                 alignment_id,
-                ordinal as i64,
+                ordinal,
                 run.a.start.page,
                 half_text(run.a.start.half),
                 run.a.end.page,

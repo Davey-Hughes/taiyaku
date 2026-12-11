@@ -978,15 +978,14 @@ pub fn overrides(
     // resolution order `crate::rules::Engine::compile` itself sorts into:
     // `(ordinal, id)` ascending, ties broken on the relabelled id exactly as
     // `compile` breaks them on the real one.
+    let count = i64::try_from(proposed.len())
+        .map_err(|e| format!("relabelling the proposed rules: {e}"))?;
     let relabelled: Vec<crate::rules::Rule> = proposed
         .iter()
-        .enumerate()
-        .map(|(index, rule)| {
+        .zip(i64::MAX - count..)
+        .map(|(rule, id)| {
             if rule.id == 0 {
-                crate::rules::Rule {
-                    id: i64::MAX - (proposed.len() as i64) + index as i64,
-                    ..rule.clone()
-                }
+                crate::rules::Rule { id, ..rule.clone() }
             } else {
                 rule.clone()
             }
