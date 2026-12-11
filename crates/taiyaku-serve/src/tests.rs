@@ -902,6 +902,129 @@ async fn serve_counts_no_read_a_recorded_clean_stop_cut_and_clears_its_mark() {
     );
 }
 
+/// Serve `library` over fixed works until it answers, then stop it (O638's
+/// starts, which need no pass of their own).
+async fn served_until_it_answers(
+    tmp: &crate::test_support::Fixture,
+    library: &std::sync::Arc<taiyaku_library::Library>,
+) {
+    let works = vec![crate::test_support::work(tmp)];
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cache = tmp.join("cache");
+    let serving = tokio::spawn({
+        let addr = addr.clone();
+        let library = std::sync::Arc::clone(library);
+        async move {
+            crate::serve(
+                library,
+                crate::Works::fixed(works),
+                crate::ServeOptions {
+                    addr,
+                    cache: Some(cache),
+                    ..crate::ServeOptions::default()
+                },
+            )
+            .await
+        }
+    });
+    let url = format!("http://{addr}/api/works");
+    let answered = first_answer(&serving, |left| {
+        ureq::get(&url)
+            .header(
+                "authorization",
+                crate::test_support::fixture_authorization(),
+            )
+            .config()
+            .timeout_global(Some(left))
+            .build()
+            .call()
+    })
+    .await
+    .is_some();
+    serving.abort();
+    assert!(answered, "serve must bind the address and answer on it");
+}
+
+/// A fingerprint pass's read of `d-x` marked, at two deaths counted: what two
+/// earlier ends of the server left, and a third life reading it again.
+/// Planted by hand, so the fixture holds whatever the start step does.
+fn a_read_at_two_deaths(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO fingerprint_reading (sha256, path, deaths, reading_at)
+         VALUES ('d-x', '/srv/x/X v01.cbz', 2, datetime('now'))",
+        [],
+    )
+    .expect("plants the read");
+}
+
+/// O638: `serve` counts a fingerprint read the server before it left marked,
+/// after an end that was not a recorded clean stop, as that file's death, by
+/// the time it answers: at the third it stores the file unreadable for this
+/// build and deletes the record. The registry is fixed, so no pass of its own
+/// runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_counts_a_death_the_fingerprint_pass_s_read_left_and_stores_the_file_at_the_limit() {
+    let tmp = crate::test_support::Fixture::new("serve-fingerprint-deaths");
+    let library = crate::test_support::library();
+    a_read_at_two_deaths(&library.conn());
+
+    served_until_it_answers(&tmp, &library).await;
+
+    let conn = library.conn();
+    let row = taiyaku_library::fingerprints::read(&conn, "d-x")
+        .expect("reads the store")
+        .expect("a row stored");
+    assert_eq!(
+        (row.outcome, row.reason.as_deref(), row.build, row.version),
+        (
+            taiyaku_library::fingerprints::Outcome::Unreadable,
+            Some("reading it ended the server 3 times"),
+            crate::about::this_build(),
+            crate::fingerprint::VERSION,
+        )
+    );
+    assert_eq!(
+        taiyaku_library::fingerprints::read_records(&conn).expect("reads the records"),
+        [],
+        "the record gone"
+    );
+}
+
+/// O638 and O456's reset: after a recorded clean stop, `serve` counts no
+/// fingerprint read the stop cut, deletes every record and stores nothing,
+/// by the time it answers. The twin of
+/// [`serve_counts_a_death_the_fingerprint_pass_s_read_left_and_stores_the_file_at_the_limit`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_counts_no_fingerprint_read_a_recorded_clean_stop_cut() {
+    let tmp = crate::test_support::Fixture::new("serve-fingerprint-stopped");
+    let library = crate::test_support::library();
+    {
+        let conn = library.conn();
+        a_read_at_two_deaths(&conn);
+        taiyaku_library::scan::mark_started(&conn).expect("the last server's tick ran");
+        assert!(
+            taiyaku_library::scan::record_stop(&conn).expect("records the stop"),
+            "the fixture: the stop is recorded"
+        );
+    }
+
+    served_until_it_answers(&tmp, &library).await;
+
+    let conn = library.conn();
+    assert_eq!(
+        taiyaku_library::fingerprints::read(&conn, "d-x").expect("reads the store"),
+        None,
+        "no row"
+    );
+    assert_eq!(
+        taiyaku_library::fingerprints::read_records(&conn).expect("reads the records"),
+        [],
+        "no record"
+    );
+}
+
 /// O456: a stopping server whose store another connection holds the write
 /// lock of gives up its record of the clean stop within
 /// [`crate::RECORD_STOP_WAIT`], not the store's longer busy timeout, so the

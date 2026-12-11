@@ -9,6 +9,16 @@
 //! stopped partway, by a cancel or a restart, resumes at the next file. A pass
 //! that goes idle uncancelled starts the match pass ([`crate::match_pass`]),
 //! which looks up what it read.
+//!
+//! A worker records each file it decodes, by digest, before its pages are
+//! read, and deletes the record once the read ends, however it ends
+//! ([`fingerprints::mark_reading`]). A native crash or a kill for memory
+//! ends the process before any row is stored, so `serve`'s start counts each
+//! record it finds still reading as a death of that file, before the bind
+//! ([`count_last_end`]), and at [`schedule::CUT_READS`] stores the file
+//! unreadable for this build, which no later pass reads (O638). A listing
+//! holding a file with a death counted runs on one worker, so the next death
+//! names that file alone.
 
 pub(crate) mod priority;
 mod read;
@@ -24,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use taiyaku_library::fingerprints::{self, Outcome, Row, Unit};
 use taiyaku_library::progress::Step;
+use taiyaku_library::schedule;
 
 use crate::scan_jobs::{Job, JobEnded, panic_message};
 use crate::{ServeState, about, fingerprint};
@@ -248,9 +259,14 @@ pub struct Pass {
     /// stops, so a coordinator waiting on its workers lists again at once.
     woken: Condvar,
     /// When a reader was last served, in milliseconds from `epoch`, plus one
-    /// so that zero says never: a page request pays one store.
+    /// so that zero says never: a page request pays one store, and a
+    /// download one per chunk its body sends.
     reader: AtomicU64,
     epoch: Instant,
+    /// The digests whose reads a cancel ended while the job lock was held, so
+    /// their records were left for a coordinator to delete once it finds the
+    /// lock free ([`drop_unclaimed_once_free`]; O638).
+    unmark_later: Mutex<Vec<String>>,
 }
 
 impl Default for Pass {
@@ -261,6 +277,7 @@ impl Default for Pass {
             woken: Condvar::new(),
             reader: AtomicU64::new(0),
             epoch: Instant::now(),
+            unmark_later: Mutex::default(),
         }
     }
 }
@@ -299,7 +316,7 @@ impl Pass {
         }
     }
 
-    /// A page or a book was served to a reader now.
+    /// A page, a book or a chunk of a download was served to a reader now.
     pub(crate) fn reader_seen(&self) {
         self.mark_reader(Instant::now());
     }
@@ -389,6 +406,54 @@ pub(crate) fn at_startup(state: &Arc<ServeState>) {
     kick(state);
 }
 
+/// Count the reads of the last process's pass its end cut, under this
+/// build's layout and stamp, and say each on stderr
+/// ([`fingerprints::count_last_end`]; O638); after a clean stop (`stopped`,
+/// as [`crate::scheduler::count_last_end`] answers), clear every count.
+///
+/// **`serve` calls it before the bind**, since a pass of its own would mark
+/// files. Never fatal. `writeln!`, not `eprintln!`, which panics with no
+/// stderr.
+pub(crate) fn count_last_end(library: &taiyaku_library::Library, stopped: bool) {
+    let counted = library.working().and_then(|conn| {
+        fingerprints::count_last_end(
+            &conn,
+            stopped,
+            fingerprint::VERSION,
+            about::this_build().as_deref(),
+        )
+    });
+    let lines = match counted {
+        Ok(cut) => cut.into_iter().flat_map(|read| said(&read)).collect(),
+        Err(why) => vec![format!(
+            "taiyaku: could not count the fingerprint reads the server's end cut: {why}"
+        )],
+    };
+    let mut stderr = std::io::stderr();
+    for line in lines {
+        let _ = writeln!(stderr, "{line}");
+    }
+}
+
+/// What a start says of a read it counted: the count, and the row once it is
+/// stored.
+fn said(read: &fingerprints::CutRead) -> Vec<String> {
+    let path = read.path.display();
+    let limit = schedule::CUT_READS;
+    let mut lines = vec![format!(
+        "taiyaku: the server ended while the fingerprint pass read {path}: {} time(s) \
+         counted; at {limit} it is stored unreadable for this build",
+        read.deaths
+    )];
+    if read.stored {
+        lines.push(format!(
+            "taiyaku: stored {path} unreadable for this build: the server ended {limit} times \
+             while the fingerprint pass read it"
+        ));
+    }
+    lines
+}
+
 /// The coordinator: list what is due, read it, list again at each kick, and
 /// end the job once a listing that no kick has outdated is done.
 fn coordinate(state: &Arc<ServeState>) {
@@ -450,14 +515,25 @@ fn coordinate(state: &Arc<ServeState>) {
 }
 
 /// Drop the rows no claimed unit holds once the job lock is free, as a row
-/// waits to be stored. A cancel of `job` ends the wait with nothing dropped:
-/// the next pass drops what this one leaves.
+/// waits to be stored, and delete the read records a cancel left
+/// ([`Pass::unmark_later`]). A cancel of `job` ends the wait with nothing
+/// dropped or deleted: the next pass does what this one leaves.
 fn drop_unclaimed_once_free(state: &ServeState, poll: Duration, job: Option<&Job>) {
     while state.library_job.is_held() {
         if job.is_some_and(Job::cancelling) {
             return;
         }
         std::thread::sleep(poll);
+    }
+    let later = std::mem::take(&mut *locked(&state.fingerprints.unmark_later));
+    for digest in later {
+        let unmarked = state
+            .library
+            .working()
+            .and_then(|conn| fingerprints::unmark_reading(&conn, &digest));
+        if let Err(why) = unmarked {
+            say(&why);
+        }
     }
     let dropped = state
         .library
@@ -657,6 +733,10 @@ struct Queue {
     units: VecDeque<Unit>,
     /// Workers started and not yet stopped.
     workers: usize,
+    /// A listing queued a unit whose digest has a death counted: no worker
+    /// beyond the one is started for the rest of the reading, and any others
+    /// stop once their file is done (O638).
+    one: bool,
 }
 
 impl Reading<'_> {
@@ -684,7 +764,9 @@ impl Reading<'_> {
             return;
         }
         tried.extend(units.iter().map(key));
+        let one = self.holds_a_death(&units);
         let mut queue = locked(&self.queue);
+        queue.one |= one;
         {
             let mut counts = locked(self.counts);
             counts.of += units.len() as u64;
@@ -694,7 +776,12 @@ impl Reading<'_> {
         for unit in units.into_iter().rev() {
             queue.units.push_front(unit);
         }
-        while queue.workers < self.settings.workers.max(1) {
+        let workers = if queue.one {
+            1
+        } else {
+            self.settings.workers.max(1)
+        };
+        while queue.workers < workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("fingerprint-{}", queue.workers))
                 .spawn_scoped(scope, || self.work());
@@ -748,6 +835,30 @@ impl Reading<'_> {
         }
     }
 
+    /// Whether any of `units` has a digest whose read a death has ended
+    /// ([`fingerprints::read_records`]), so the reading runs on one worker
+    /// and the next death names that file alone (O638). A refused read says
+    /// so and answers yes, the side that costs only time.
+    fn holds_a_death(&self, units: &[Unit]) -> bool {
+        let records = self
+            .state
+            .library
+            .working()
+            .and_then(|conn| fingerprints::read_records(&conn));
+        match records {
+            Ok(records) => records.iter().any(|record| {
+                record.deaths > 0
+                    && units
+                        .iter()
+                        .any(|unit| unit.sha256.as_ref() == Some(&record.sha256))
+            }),
+            Err(why) => {
+                say(&why);
+                true
+            }
+        }
+    }
+
     /// List again and queue first what this pass has not tried.
     fn relist<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, tried: &mut HashSet<Key>) {
         let units = untried(self.state, self.build, tried, self.passed_over);
@@ -769,6 +880,14 @@ impl Reading<'_> {
         loop {
             let unit = {
                 let mut queue = locked(&self.queue);
+                // A relisting queued a file with a death counted while others
+                // read: the extra workers stop between files, so it is read
+                // with one left (O638).
+                if queue.one && queue.workers > 1 {
+                    queue.workers -= 1;
+                    stopping.counted_out = true;
+                    return;
+                }
                 let Some(unit) = queue.units.pop_front() else {
                     // Under the lock that queues, so a unit queued after this
                     // look finds the worker gone and starts another.
@@ -837,6 +956,22 @@ impl Reading<'_> {
                 None => return,
             },
         };
+        // Marked once the job lock is free, as a row is stored, and before any
+        // page is read; unmarked however `one` returns from here (O638).
+        if !self.waited(|| self.state.library_job.is_held()) {
+            return;
+        }
+        let mut marked = Marked {
+            reading: self,
+            digest: digest.clone(),
+            ended: false,
+        };
+        if let Err(why) = library
+            .working()
+            .and_then(|conn| fingerprints::mark_reading(&conn, &digest, &unit.path))
+        {
+            say(&why);
+        }
         let mut between = |phase, index| {
             if phase == Phase::Walk {
                 self.settings.walked_page(&unit.path, index);
@@ -844,7 +979,9 @@ impl Reading<'_> {
             !self.job.cancelling()
         };
         // A decoder bug, or a page crafted to find one, ends this file, never
-        // the pass: it is stored unreadable for this build.
+        // the pass: it is stored unreadable for this build. A native crash or
+        // a kill ends the process, and the mark above is what the next start
+        // counts (O638).
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             read::read_unit(&unit, &digest, self.build, self.large, &mut between)
         }));
@@ -889,6 +1026,9 @@ impl Reading<'_> {
         };
         self.settings.read_ended(&unit.path);
         self.until_the_lock_is_free();
+        // Before the row, so an end between the two counts no death of a
+        // file whose read ended.
+        marked.end();
         if let Err(why) = library
             .working()
             .and_then(|conn| fingerprints::store(&conn, &row))
@@ -996,6 +1136,53 @@ impl Reading<'_> {
     fn pass_over(&self, unit: &Unit) {
         self.settings.passing_over(&unit.path);
         locked(self.passed_over).push(key(unit));
+    }
+}
+
+/// A digest marked as read ([`fingerprints::mark_reading`]), unmarked once
+/// the read ends: by [`Marked::end`] before its row is stored, else as `one`
+/// returns, once the job lock is free (O638). A cancel ends that wait, and
+/// with the lock still held leaves the record to the coordinator
+/// ([`Pass::unmark_later`]), since a write beside a library job waits on the
+/// store or fails: a death before then counts it once.
+struct Marked<'r, 'a> {
+    reading: &'r Reading<'a>,
+    digest: String,
+    ended: bool,
+}
+
+impl Marked<'_, '_> {
+    /// Unmark the read, once.
+    fn end(&mut self) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        if let Err(why) = self
+            .reading
+            .state
+            .library
+            .working()
+            .and_then(|conn| fingerprints::unmark_reading(&conn, &self.digest))
+        {
+            say(&why);
+        }
+    }
+}
+
+impl Drop for Marked<'_, '_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let reading = self.reading;
+        if reading.waited(|| reading.state.library_job.is_held())
+            || !reading.state.library_job.is_held()
+        {
+            self.end();
+        } else {
+            self.ended = true;
+            locked(&reading.state.fingerprints.unmark_later).push(std::mem::take(&mut self.digest));
+        }
     }
 }
 

@@ -894,6 +894,87 @@ async fn each_reading_route_marks_a_reader() {
     assert_eq!(mark.load(SeqCst), 0, "the series list marks no reader");
 }
 
+/// A download's body is sent after its handler has returned, so each chunk the
+/// client takes marks a reader: the handler's mark, cleared here, is not what
+/// holds the pass back while an edition or a member is still being sent. The
+/// edition route's generated zip comes in many frames, so more than its first
+/// is held to it.
+#[tokio::test]
+async fn a_download_marks_a_reader_with_each_chunk_it_sends() {
+    use futures_core::Stream as _;
+    let tmp = Fixture::new("pass-download-chunks");
+    let state = Arc::new(test_support::state(&tmp));
+    let router = test_support::authenticating(
+        crate::routes::build_router(Arc::clone(&state)),
+        &state.library,
+    );
+    let mark = &state.fingerprints.reader;
+    for (route, at_least) in [
+        ("/api/works/t/raw/download", 2),
+        ("/api/works/t/raw/members/1/download", 1),
+    ] {
+        let response = test_support::get(&router, route).await;
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        let mut body = std::pin::pin!(response.into_body().into_data_stream());
+        let mut frames = 0usize;
+        loop {
+            mark.store(0, SeqCst);
+            match std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => panic!("{route} failed at frame {frames}: {why}"),
+                None => break,
+            }
+            assert_ne!(
+                mark.load(SeqCst),
+                0,
+                "{route}'s frame {frames} marked no reader"
+            );
+            frames += 1;
+        }
+        assert!(
+            frames >= at_least,
+            "{route} sent {frames} frames, fewer than {at_least}"
+        );
+    }
+}
+
+/// The quiet here is 300 ms, and the body is read from 400 ms after its
+/// handler marked a reader, so only the chunk it sends can hold the pass back.
+#[tokio::test]
+async fn a_download_still_sending_after_the_quiet_holds_the_pass_back() {
+    use futures_core::Stream as _;
+    let tmp = Fixture::new("pass-download-quiet");
+    let state = state_of(
+        test_support::library(),
+        &tmp,
+        PassSettings {
+            quiet: Duration::from_millis(300),
+            ..PassSettings::default()
+        },
+    );
+    let router = test_support::authenticating(
+        crate::routes::build_router(Arc::clone(&state)),
+        &state.library,
+    );
+
+    let response = test_support::get(&router, "/api/works/t/raw/download").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        waits(&state.fingerprints, false, Instant::now()),
+        None,
+        "the handler's own mark has lapsed"
+    );
+    let mut body = std::pin::pin!(response.into_body().into_data_stream());
+    let frame = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await;
+    assert!(matches!(frame, Some(Ok(_))), "a first frame: {frame:?}");
+
+    assert_eq!(
+        waits(&state.fingerprints, false, Instant::now()),
+        Some(Wait::Reader)
+    );
+}
+
 /// One worker, so the second volume is taken once the first is stored, and a
 /// reader is served as the first volume's last page is asked about. A worker
 /// that waited once, before its first unit, and then read the queue through
@@ -3862,5 +3943,645 @@ fn startup_resumes_matching_after_fingerprinting() {
         looked_up(&library),
         digests_of(&library, &root, &VOLUMES[..2]),
         "both volumes are looked up"
+    );
+}
+
+/// A read record as `(digest, deaths, reading)` (O638).
+type Record = (String, i64, bool);
+
+/// The read records each first walked page found, in the order found.
+type Seen = Arc<Mutex<Vec<Vec<Record>>>>;
+
+/// Each read record's `(digest, deaths, reading)` (O638).
+fn read_records(library: &Library) -> Vec<Record> {
+    fingerprints::read_records(&library.conn())
+        .expect("reads the records")
+        .into_iter()
+        .map(|record| (record.sha256, record.deaths, record.reading))
+        .collect()
+}
+
+/// `settings` recording the read records at each file's first walked page,
+/// then asking `then` with the file.
+fn records_at_first_page(
+    library: &Arc<Library>,
+    settings: PassSettings,
+    then: impl Fn(&Path) + Send + Sync + 'static,
+) -> (PassSettings, Seen) {
+    let seen: Seen = Arc::default();
+    let settings = hooked(settings, {
+        let (seen, library) = (Arc::clone(&seen), Arc::clone(library));
+        move |path, index| {
+            if index == 0 {
+                seen.lock()
+                    .expect("one recorder")
+                    .push(read_records(&library));
+                then(path);
+            }
+        }
+    });
+    (settings, seen)
+}
+
+/// O638: a file is recorded as read, by its digest, before its first page,
+/// with no death counted, and its record is gone once a whole read is stored.
+#[test]
+fn a_read_is_recorded_before_its_pages_and_forgotten_once_it_is_stored() {
+    let (fixture, library, root) = scanned("pass-records-a-read", &VOLUMES[..1]);
+    let digest = digest_at(&library, root.id, VOLUMES[0]).expect("a volume's digest");
+    let (settings, seen) = records_at_first_page(&library, one_worker(), |_| {});
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    assert_eq!(
+        *seen.lock().expect("one recorder"),
+        [vec![(digest, 0, true)]],
+        "the record at the first page"
+    );
+    assert_eq!(
+        outcome_of(&library, &root, VOLUMES[0]),
+        Some(Outcome::Whole)
+    );
+    assert_eq!(read_records(&library), [], "none left");
+}
+
+/// O638: a read whose panic is caught and stored unreadable leaves no
+/// record, so no start counts it.
+#[test]
+fn a_read_that_panics_leaves_no_record() {
+    let (fixture, library, root) = scanned("pass-panic-no-record", &VOLUMES[..1]);
+    let digest = digest_at(&library, root.id, VOLUMES[0]).expect("a volume's digest");
+    let (settings, seen) = records_at_first_page(&library, one_worker(), |_| {
+        panic!("a decoder bug");
+    });
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    assert_eq!(
+        *seen.lock().expect("one recorder"),
+        [vec![(digest, 0, true)]]
+    );
+    assert_eq!(
+        outcome_of(&library, &root, VOLUMES[0]),
+        Some(Outcome::Unreadable),
+        "the panic's row"
+    );
+    assert_eq!(read_records(&library), [], "none left");
+}
+
+/// O638: a read a cancel stops mid-read stores nothing and leaves no record,
+/// deleted as the read ends, before its worker stops, rather than left for the
+/// coordinator, and the pass ends cancelled.
+#[test]
+fn a_read_a_cancel_stops_leaves_no_record() {
+    let (fixture, library, root) = scanned("pass-cancel-no-record", &VOLUMES[..1]);
+    let digest = digest_at(&library, root.id, VOLUMES[0]).expect("a volume's digest");
+    let served: Arc<OnceLock<Weak<ServeState>>> = Arc::default();
+    let (settings, seen) = records_at_first_page(&library, one_worker(), {
+        let served = Arc::clone(&served);
+        move |_| {
+            let state = served.get().and_then(Weak::upgrade).expect("the state");
+            the_job(&state).request_cancel();
+        }
+    });
+    let at_stop: Seen = Arc::default();
+    let settings = PassSettings {
+        after_stopping: Some(Arc::new({
+            let (at_stop, library) = (Arc::clone(&at_stop), Arc::clone(&library));
+            move || {
+                at_stop
+                    .lock()
+                    .expect("one recorder")
+                    .push(read_records(&library));
+            }
+        })),
+        ..settings
+    };
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+    served.set(Arc::downgrade(&state)).expect("set once");
+
+    kicked(&state);
+
+    assert_eq!(
+        the_job(&state).ended(),
+        Some(JobEnded::Cancelled(Step::Fingerprinting))
+    );
+    assert_eq!(
+        *seen.lock().expect("one recorder"),
+        [vec![(digest, 0, true)]]
+    );
+    assert_eq!(
+        *at_stop.lock().expect("one recorder"),
+        [Vec::new()],
+        "none at the worker's stop"
+    );
+    assert_eq!(
+        outcome_of(&library, &root, VOLUMES[0]),
+        None,
+        "nothing stored"
+    );
+    assert_eq!(read_records(&library), [], "none left");
+}
+
+/// Whether `rel_path` is listed due under this build.
+fn listed_due(library: &Library, rel_path: &str) -> bool {
+    fingerprints::due(
+        &library.conn(),
+        fingerprint::VERSION,
+        crate::about::this_build().as_deref(),
+    )
+    .expect("lists what is due")
+    .iter()
+    .any(|unit| unit.rel_path == rel_path)
+}
+
+/// O638, through the real pass: each life is a server whose pass is held at
+/// the volume's first page until the end, as a process that died there, and
+/// each start counts it, before the next life, as `serve` does before its
+/// bind. After two deaths the volume is still due, with no row; the start
+/// after the third stores it unreadable for this build, and `due` leaves it
+/// out. Every life's release is kept until the asserts are done: a dropped
+/// one makes its hold panic, which `one` stores as a panic's row.
+#[test]
+fn a_file_whose_read_ends_the_server_three_times_is_stored_unreadable() {
+    let (fixture, library, root) = scanned("pass-three-deaths", &VOLUMES[..1]);
+    let digest = digest_at(&library, root.id, VOLUMES[0]).expect("a volume's digest");
+    let mut releases = Vec::new();
+    let mut lives = Vec::new();
+    count_last_end(&library, false);
+    for life in 1..=schedule::CUT_READS {
+        let (hold, arrived, release) = gate();
+        let settings = hooked(one_worker(), move |_, index| {
+            if index == 0 {
+                hold();
+            }
+        });
+        let state = state_of(Arc::clone(&library), &fixture, settings);
+        kick(&state);
+        arrived
+            .recv_timeout(SETTLE)
+            .unwrap_or_else(|_| panic!("life {life} reaches the volume"));
+        assert_eq!(
+            read_records(&library),
+            [(digest.clone(), life - 1, true)],
+            "life {life} reads it, its earlier deaths kept"
+        );
+        releases.push(release);
+        lives.push(state);
+
+        count_last_end(&library, false);
+
+        if life < schedule::CUT_READS {
+            assert_eq!(
+                read_records(&library),
+                [(digest.clone(), life, false)],
+                "the start after life {life}"
+            );
+            assert!(listed_due(&library, VOLUMES[0]), "due after life {life}");
+            assert_eq!(
+                row_of(&library, &root, VOLUMES[0]),
+                None,
+                "no row after {life}"
+            );
+        }
+    }
+
+    let row = row_of(&library, &root, VOLUMES[0]).expect("a row at the third death");
+    assert_eq!(
+        (row.outcome, row.reason.as_deref(), row.build, row.version),
+        (
+            Outcome::Unreadable,
+            Some("reading it ended the server 3 times"),
+            crate::about::this_build(),
+            fingerprint::VERSION,
+        )
+    );
+    assert_eq!(read_records(&library), [], "the record gone");
+    assert!(!listed_due(&library, VOLUMES[0]), "left out for this build");
+    drop(releases);
+    drop(lives);
+}
+
+/// A death counted for `digest`, read from `path`, through the mark and the
+/// start step.
+fn a_death(library: &Library, digest: &str, path: &Path) {
+    fingerprints::mark_reading(&library.conn(), digest, path).expect("marks the read");
+    count_last_end(library, false);
+}
+
+/// How many workers a default pass over `files` stops, each file read whole,
+/// once `ready` has had the store and the directory; and the store.
+fn workers_stopped(
+    tag: &str,
+    files: &[&str],
+    ready: impl FnOnce(&Library, &scan::Root),
+) -> (usize, Arc<Library>) {
+    let (fixture, library, root) = scanned(tag, files);
+    ready(&library, &root);
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let settings = PassSettings {
+        after_stopping: Some(Arc::new({
+            let stopped = Arc::clone(&stopped);
+            move || {
+                stopped.fetch_add(1, SeqCst);
+            }
+        })),
+        ..polling()
+    };
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    for rel_path in files {
+        assert_eq!(
+            outcome_of(&library, &root, rel_path),
+            Some(Outcome::Whole),
+            "{rel_path}"
+        );
+    }
+    (stopped.load(SeqCst), library)
+}
+
+/// O638: a listing holding a file with a death counted is read on one
+/// worker, so the next death names that file alone; with none, or with one
+/// only on a digest no listed file holds, as a file changed since its read
+/// leaves one, the default starts all four, whatever the units.
+#[test]
+fn a_listing_holding_a_file_with_a_death_counted_runs_on_one_worker() {
+    let (with_none, library) = workers_stopped("pass-cap-none", &VOLUMES, |_, _| {});
+    assert_eq!(
+        (with_none, read_records(&library)),
+        (4, Vec::new()),
+        "with none"
+    );
+
+    let elsewhere = "f".repeat(64);
+    let (with_one_elsewhere, library) = workers_stopped("pass-cap-elsewhere", &VOLUMES, {
+        let elsewhere = elsewhere.clone();
+        move |library, root| a_death(library, &elsewhere, &root.path.join("Gone v01.cbz"))
+    });
+    assert_eq!(with_one_elsewhere, 4, "with a death no listed file holds");
+    assert_eq!(
+        read_records(&library),
+        [(elsewhere, 1, false)],
+        "its record kept"
+    );
+
+    let (with_a_death, library) = workers_stopped("pass-cap-death", &VOLUMES, |library, root| {
+        let digest = digest_at(library, root.id, VOLUMES[0]).expect("a volume's digest");
+        a_death(library, &digest, &root.path.join(VOLUMES[0]));
+        let planted = read_records(library);
+        assert!(
+            matches!(planted.as_slice(), [(_, 1, false)]),
+            "the fixture: one death, {planted:?}"
+        );
+    });
+    assert_eq!(with_a_death, 1, "with a death");
+    assert_eq!(read_records(&library), [], "the read cleared the death");
+}
+
+/// The stderr of a child run of the test `name`, with `child` set so that
+/// the child runs the test's body: `say` writes to the process's own stderr,
+/// which the harness does not capture. The child must pass.
+fn stderr_of_child(name: &str, child: &str) -> String {
+    let ran =
+        std::process::Command::new(std::env::current_exe().expect("the test binary's own path"))
+            .arg("--exact")
+            .arg(format!("fingerprint_pass::tests::{name}"))
+            .args(["--nocapture", "--test-threads=1"])
+            .env(child, "1")
+            .output()
+            .expect("runs the test as a child");
+    let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert!(ran.status.success(), "the child passes: {stderr}");
+    stderr
+}
+
+/// O638: a pass the store refuses the read records says so and reads on one
+/// worker, the side that costs only time. The line is read from a child run.
+#[test]
+fn a_pass_refused_the_read_records_runs_on_one_worker() {
+    const CHILD: &str = "TAIYAKU_TEST_PASS_SAYS_READS_REFUSED";
+    if std::env::var_os(CHILD).is_some() {
+        let (refused, _) = workers_stopped("pass-cap-refused", &VOLUMES, |library, _| {
+            library
+                .conn()
+                .execute_batch("ALTER TABLE fingerprint_reading RENAME TO hidden_reading;")
+                .expect("hides the records");
+        });
+        assert_eq!(refused, 1, "on one worker");
+        return;
+    }
+    let stderr = stderr_of_child("a_pass_refused_the_read_records_runs_on_one_worker", CHILD);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| *line
+                == "taiyaku: the fingerprint pass: reading what the fingerprint pass was \
+                    reading: no such table: fingerprint_reading")
+            .count(),
+        1,
+        "said once, for the one listing; the child's stderr: {stderr}"
+    );
+}
+
+/// O638: a read's record is deleted before its row is stored, so an end
+/// between the two counts no death of a file whose read ended. A trigger
+/// refuses a row while its digest's record stands.
+#[test]
+fn a_reads_record_is_deleted_before_its_row_is_stored() {
+    let (fixture, library, root) = scanned("pass-unmark-first", &VOLUMES[..1]);
+    library
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER refuse_a_row_still_read BEFORE INSERT ON fingerprint
+             WHEN EXISTS (SELECT 1 FROM fingerprint_reading WHERE sha256 = NEW.sha256)
+             BEGIN SELECT RAISE(ABORT, 'its read is still recorded'); END;",
+        )
+        .expect("refuses a row whose read is recorded");
+    let state = state_of(Arc::clone(&library), &fixture, one_worker());
+
+    kicked(&state);
+
+    assert_eq!(
+        outcome_of(&library, &root, VOLUMES[0]),
+        Some(Outcome::Whole),
+        "stored once the record went"
+    );
+    assert_eq!(read_records(&library), [], "none left");
+}
+
+/// O638: a start says each read it counted, against the limit, and each file
+/// it stored at the limit, in the words the owner reads on stderr.
+#[test]
+fn a_start_says_each_read_it_counted_and_each_file_it_stored() {
+    let path = PathBuf::from("/srv/Alpha v01.cbz");
+    assert_eq!(
+        said(&fingerprints::CutRead {
+            path: path.clone(),
+            deaths: 1,
+            stored: false,
+        }),
+        [
+            "taiyaku: the server ended while the fingerprint pass read /srv/Alpha v01.cbz: \
+             1 time(s) counted; at 3 it is stored unreadable for this build"
+        ]
+    );
+    assert_eq!(
+        said(&fingerprints::CutRead {
+            path,
+            deaths: 3,
+            stored: true,
+        }),
+        [
+            "taiyaku: the server ended while the fingerprint pass read /srv/Alpha v01.cbz: \
+             3 time(s) counted; at 3 it is stored unreadable for this build",
+            "taiyaku: stored /srv/Alpha v01.cbz unreadable for this build: the server ended \
+             3 times while the fingerprint pass read it",
+        ]
+    );
+}
+
+/// O638: a relisting that queues a file with a death counted stops the other
+/// workers between files, so the file is read alone and the next death names
+/// it. Two workers are held at the first listing's volumes when a kick queues
+/// a third, whose death was counted before the pass marked anything; the
+/// worker let go first stops rather than take it, so it is read only once the
+/// other's file has ended.
+#[test]
+fn a_relisting_that_queues_a_file_with_a_death_counted_stops_the_other_workers() {
+    let (fixture, library, root) = scanned("pass-relist-cap", &VOLUMES[..2]);
+    let added = "Delta/Delta v01.cbz";
+    write_volumes(&root.path, &[added], 3);
+    let added_path = root.path.join(added);
+    let digest = taiyaku_read::member_digest(&added_path).expect("hashes the new volume");
+    fingerprints::mark_reading(&library.conn(), &digest, &added_path).expect("marks its read");
+    count_last_end(&library, false);
+    assert_eq!(
+        read_records(&library),
+        [(digest.clone(), 1, false)],
+        "the fixture: one death"
+    );
+    let (hold_first, first_held, release_first) = gate();
+    let (hold_second, second_held, release_second) = gate();
+    let (first, second) = (root.path.join(VOLUMES[0]), root.path.join(VOLUMES[1]));
+    let reading: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+    let beside: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::default();
+    let (event, events) = mpsc::channel::<&'static str>();
+    let stop = event.clone();
+    let ended = Arc::clone(&reading);
+    let settings = PassSettings {
+        after_read: Some(Arc::new(move |path: &Path| {
+            ended.lock().expect("one tracker").remove(path);
+        })),
+        after_stopping: Some(Arc::new(move || {
+            let _ = stop.send("stopped");
+        })),
+        ..hooked(
+            PassSettings {
+                workers: 2,
+                ..polling()
+            },
+            {
+                let (reading, beside, added_path) = (
+                    Arc::clone(&reading),
+                    Arc::clone(&beside),
+                    added_path.clone(),
+                );
+                move |path, index| {
+                    if index != 0 {
+                        return;
+                    }
+                    if path == added_path {
+                        let others = reading
+                            .lock()
+                            .expect("one tracker")
+                            .iter()
+                            .cloned()
+                            .collect();
+                        beside.lock().expect("one recorder").push(others);
+                        let _ = event.send("added");
+                        return;
+                    }
+                    reading
+                        .lock()
+                        .expect("one tracker")
+                        .insert(path.to_path_buf());
+                    if path == first {
+                        hold_first();
+                    } else if path == second {
+                        hold_second();
+                    }
+                }
+            },
+        )
+    };
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+
+    kick(&state);
+    first_held
+        .recv_timeout(SETTLE)
+        .expect("a worker reaches the first volume");
+    second_held
+        .recv_timeout(SETTLE)
+        .expect("the other reaches the second");
+    {
+        let conn = library.conn();
+        scan::scan_root(&conn, &root).expect("walks the new volume");
+        derive::derive(&conn).expect("derives");
+    }
+    assert_eq!(
+        digest_at(&library, root.id, added),
+        Some(digest),
+        "the fixture: the death is the new volume's"
+    );
+    kick(&state);
+    let job = the_job(&state);
+    until("the job counts the new volume", || {
+        counts(&job).1 == Some(3)
+    });
+    release_first
+        .send(())
+        .expect("the first worker waits for the word");
+    let next = events
+        .recv_timeout(SETTLE)
+        .expect("the worker let go stops or reads on");
+    release_second
+        .send(())
+        .expect("the second worker waits for the word");
+    assert!(state.fingerprints.settle(SETTLE), "the pass ends");
+
+    assert_eq!(next, "stopped", "the worker let go first stops");
+    assert_eq!(
+        *beside.lock().expect("one recorder"),
+        [Vec::<PathBuf>::new()],
+        "no file read beside the new volume"
+    );
+    for rel_path in [VOLUMES[0], VOLUMES[1], added] {
+        assert_eq!(
+            outcome_of(&library, &root, rel_path),
+            Some(Outcome::Whole),
+            "{rel_path}"
+        );
+    }
+    assert_eq!(read_records(&library), [], "the read cleared the death");
+}
+
+/// O638: a read a cancel stops while a library job holds the job lock ends at
+/// once, writing nothing beside the job: its record is left for a coordinator
+/// to delete once the lock is free, which the next pass's does. A row stored
+/// before that pass leaves it nothing to read, so no read of its own marks and
+/// unmarks the digest in the coordinator's place.
+#[test]
+fn a_read_a_cancel_stops_under_a_library_job_leaves_its_record_to_the_next_pass() {
+    let (fixture, library, root) = scanned("pass-cancel-under-a-job", &VOLUMES[..1]);
+    let digest = digest_at(&library, root.id, VOLUMES[0]).expect("a volume's digest");
+    let served: Arc<OnceLock<Weak<ServeState>>> = Arc::default();
+    let held: Arc<Mutex<Option<test_support::HeldJob>>> = Arc::default();
+    let armed = Arc::new(AtomicBool::new(true));
+    let settings = hooked(one_worker(), {
+        let (served, held, armed) = (Arc::clone(&served), Arc::clone(&held), Arc::clone(&armed));
+        move |_, index| {
+            if index == 0 && armed.swap(false, SeqCst) {
+                let state = served.get().and_then(Weak::upgrade).expect("the state");
+                *held.lock().expect("one holder") = Some(test_support::holding_the_job(&state));
+                the_job(&state).request_cancel();
+            }
+        }
+    });
+    let state = state_of(Arc::clone(&library), &fixture, settings);
+    served.set(Arc::downgrade(&state)).expect("set once");
+
+    kicked(&state);
+
+    assert_eq!(
+        the_job(&state).ended(),
+        Some(JobEnded::Cancelled(Step::Fingerprinting))
+    );
+    assert!(
+        state.library_job.is_held(),
+        "the fixture: the job still holds"
+    );
+    assert_eq!(
+        read_records(&library),
+        [(digest.clone(), 0, true)],
+        "nothing written beside the job"
+    );
+    assert_eq!(
+        *locked(&state.fingerprints.unmark_later),
+        [digest.as_str()],
+        "left for the pass"
+    );
+
+    drop(held.lock().expect("one holder").take());
+    fingerprints::store(
+        &library.conn(),
+        &Row {
+            sha256: digest,
+            version: fingerprint::VERSION,
+            outcome: Outcome::Unreadable,
+            reason: Some("stored before the next pass".to_owned()),
+            build: crate::about::this_build(),
+            pages: 0,
+            prints: Vec::new(),
+        },
+    )
+    .expect("stores a row");
+    assert!(
+        !listed_due(&library, VOLUMES[0]),
+        "the fixture: nothing for the next pass to read"
+    );
+    kicked(&state);
+
+    assert_eq!(
+        read_records(&library),
+        [],
+        "deleted by the next pass's coordinator"
+    );
+    assert!(
+        locked(&state.fingerprints.unmark_later).is_empty(),
+        "nothing left for later"
+    );
+}
+
+/// O638: a store that refuses the read's mark has it said, and the read goes
+/// on to its row. The line is read from a child run.
+#[test]
+fn a_refused_mark_is_said_and_the_read_goes_on() {
+    const CHILD: &str = "TAIYAKU_TEST_PASS_SAYS_MARK_REFUSED";
+    if std::env::var_os(CHILD).is_some() {
+        let (fixture, library, root) = scanned("pass-mark-refused", &VOLUMES[..1]);
+        library
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_marks BEFORE INSERT ON fingerprint_reading
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("refuses every mark");
+        let (settings, seen) = records_at_first_page(&library, one_worker(), |_| {});
+        let state = state_of(Arc::clone(&library), &fixture, settings);
+
+        kicked(&state);
+
+        assert_eq!(*seen.lock().expect("one recorder"), [Vec::new()], "no mark");
+        assert_eq!(
+            outcome_of(&library, &root, VOLUMES[0]),
+            Some(Outcome::Whole)
+        );
+        return;
+    }
+    let stderr = stderr_of_child("a_refused_mark_is_said_and_the_read_goes_on", CHILD);
+    let refused = format!("{}: refused", VOLUMES[0]);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line
+                .starts_with("taiyaku: the fingerprint pass: recording that the pass reads /")
+                && line.ends_with(&refused))
+            .count(),
+        1,
+        "said once, for the one read; the child's stderr: {stderr}"
     );
 }

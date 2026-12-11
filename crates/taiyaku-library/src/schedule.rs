@@ -20,15 +20,15 @@ use crate::scan;
 /// shorter one already in the store is read as this.
 pub const MIN_INTERVAL_SECS: i64 = 300;
 
-/// How many starts find the server's last process ended while its scan read
-/// a directory's files ([`scan::count_cut_reads`]) before the start pauses
-/// that directory alone, for a pressed Scan (O456).
+/// How many starts find the last process ended while its scan read a
+/// directory ([`scan::count_cut_reads`]) before the start pauses it (O456),
+/// or while the fingerprint pass read a file
+/// ([`crate::fingerprints::count_last_end`]) before it stores the file
+/// unreadable for its build (O638).
 ///
-/// **More than one**, so one end that is not a recorded clean stop, a
-/// one-off kill for memory or a stop whose record the store refused
-/// ([`scan::record_stop`]), does not leave the directory waiting for Scan
-/// (Design O314 §5, ruling 9); **few**, since a file that kills the process
-/// each time it is read costs one restart per read.
+/// **More than one**, so one end that is not a recorded clean stop
+/// ([`scan::record_stop`]) stops nothing (Design O314 §5, ruling 9);
+/// **few**, since each read of a file that kills the process costs a restart.
 pub const CUT_READS: i64 = 3;
 
 /// How many times a start takes up a scan an earlier process cut,
