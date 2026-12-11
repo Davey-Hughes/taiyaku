@@ -7,7 +7,7 @@ to `.github/workflows/`; using the Forgejo path keeps the intent unambiguous.
 
 | Job | Runs |
 | --- | ---- |
-| `lint` | `cargo fmt --check`, then installs `libarchive-dev` by apt for `cargo clippy -D warnings` and `cargo doc -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" |
+| `lint` | `cargo fmt --check`, then installs `libarchive-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" |
 | `test` | installs `strace` and `libarchive-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the comment guard, `scripts/check-comments.mjs` |
 | `default-features` | the build a plain `cargo build` makes, with no libarchive installed: fails if the default dependency graph reaches `compress-tools`, then `cargo clippy -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR is a feature" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
@@ -37,10 +37,11 @@ point the offending dependency is load-bearing.
 
 ### The doc-link check, and why it denies one lint rather than warnings
 
-**`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --workspace
---no-deps --all-features`**, in the `lint` job and in `check-all.sh` beside it.
-The `default-features` job runs it again without `--all-features`, for a link
-that resolves only when a feature is on.
+**`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -A
+rustdoc::private_intra_doc_links" cargo doc --workspace --no-deps
+--all-features --document-private-items`**, in the `lint` job and in
+`check-all.sh` beside it. The `default-features` job runs it again without
+`--all-features`, for a link that resolves only when a feature is on.
 
 An unresolved `[`name`]` sends the reader to a symbol that does not exist, and
 **a rename is how it happens**. One shipped: #92 renamed `missing_members` to
@@ -51,6 +52,14 @@ unresolved links and two ambiguous ones — `[`derive`]`, which is both this
 module's function and the built-in attribute macro, and so resolved to neither
 until it was written `[`fn@derive`]`.
 
+**It documents private items, because in a library a link in their docs is
+otherwise never read.** Without `--document-private-items`, `cargo doc`
+documents a library crate's public items alone, so a link in a private
+function's or a private module's doc is never resolved, and a rename that
+breaks it passes. Documenting them turned up 30 broken links in their docs
+(O852; `notes.md`, "O852: the doc-link check reads private items' docs
+(2026-12-10)").
+
 **`-D warnings` here would be wrong and would not survive.** The other rustdoc
 lint that fires in this workspace is `private_intra_doc_links`, and linking a
 public item's doc to the private helper it delegates to is this codebase's own
@@ -58,7 +67,9 @@ convention: `browse::missing_by_edition` names `member_clause`, `home` names
 `LIST_CAP`, `search` names `TRIGRAM_MIN`. There were **79** of those against
 the **4** genuine link errors when this was added, so denying warnings
 wholesale would have failed on the first run and been deleted by the end of the
-week. One rule, denied precisely.
+week. With private items documented, such a link resolves to the helper's own
+entry, but the lint fires on it all the same, so the check allows it and the
+convention stays. One rule, denied precisely.
 
 **It is cheap because `--no-deps` is doing the work**: documenting the
 workspace's own crates and nothing they depend on.

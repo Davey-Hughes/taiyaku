@@ -60,21 +60,21 @@
 //! to read one of them back would undo the edit.
 //!
 //! **Titles are written once, directly onto the id the URL named — never
-//! through [`librarydoc::apply_series`]'s resolve-by-title matching, and the
+//! through `librarydoc::apply_series`'s resolve-by-title matching, and the
 //! per-work loop below does not reach that matching either.**
 //! [`librarydoc::set_series_titles`]'s own doc comment has the reason
 //! matching exists at all: `patch_work`'s own `series` field and import, where
 //! the caller has a title and not yet an id to attach it to. A PATCH to
 //! `/series/{id}` already has the id, and matching its edited text anyway can
 //! resolve onto a *different* series than the one the URL named.
-//! [`set_series_titles`] refuses outright a title text another series already
-//! holds — an error, not a write — which is what closes the door the collision
-//! needs to exist at all; **and** the loop below applies each work's document
-//! through [`librarydoc::apply_with_series_id`], not [`librarydoc::apply`],
-//! which does not call [`librarydoc::apply_series`] — so even should the
-//! ambiguous state ever exist regardless (stale data predating the refusal,
-//! say), this loop cannot re-resolve a work onto the wrong series by matching
-//! its title text. `reading`, `tags` and `external` flow through
+//! [`librarydoc::set_series_titles`] refuses outright a title text another
+//! series already holds — an error, not a write — which is what closes the door
+//! the collision needs to exist at all; **and** the loop below applies each
+//! work's document through [`librarydoc::apply_with_series_id`], not
+//! [`librarydoc::apply`], which does not call `librarydoc::apply_series` — so
+//! even should the ambiguous state ever exist regardless (stale data predating
+//! the refusal, say), this loop cannot re-resolve a work onto the wrong series
+//! by matching its title text. `reading`, `tags` and `external` flow through
 //! [`apply_series_edit`] — its own doc comment has the detail — since none of
 //! them can mint or orphan a series row the way matching a title can.
 //!
@@ -439,8 +439,8 @@ fn edition_owner(
 /// whose directories is one of `access`'s (I8). A member is under every
 /// directory it has a `member_root` row for, so a copy held in two libraries
 /// resolves through either grant. An imported member has no row —
-/// [`browse::unfiled`]'s own doc comment states the identical rule for the
-/// read side: a restricted grant sees none of them.
+/// [`taiyaku_library::browse::unfiled`]'s own doc comment states the
+/// identical rule for the read side: a restricted grant sees none of them.
 fn member_owner(
     conn: &rusqlite::Connection,
     access: &Access,
@@ -736,7 +736,7 @@ pub(crate) async fn patch_edition(
 ///
 /// **The URL addresses one member row; the write it produces can land on
 /// two.** [`member_owner`] resolves `id` to a `(work_id, sha256)` pair, and
-/// [`librarydoc::apply_members`] then writes `chapter_declared`/
+/// `librarydoc::apply_members` then writes `chapter_declared`/
 /// `chapter_source` onto every member of `work_id` sharing that `sha256` —
 /// the document's own model is content-keyed, per `librarydoc.rs`'s own doc
 /// comment ("Members are keyed by `sha256`, never by path"), and this route
@@ -843,7 +843,7 @@ fn apply_series_edit(doc: &mut LibraryDoc, edit: &SeriesEdit) {
 ///
 /// **Titles are written once, directly onto `id`, before anything else
 /// here runs** — [`librarydoc::set_series_titles`], not
-/// [`librarydoc::apply_series`]'s resolve-by-title matching. This module's
+/// `librarydoc::apply_series`'s resolve-by-title matching. This module's
 /// own doc comment on this section has the reason. `set_series_titles`
 /// refuses outright if any of the corrected titles names text a *different*
 /// series already holds — its own doc comment has the reason — so a refusal

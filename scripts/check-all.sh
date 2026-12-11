@@ -148,15 +148,15 @@ if command -v cargo-llvm-cov >/dev/null 2>&1 && command -v cargo-nextest >/dev/n
 run cargo fmt --all -- --check
 run cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# **`broken_intra_doc_links` specifically, not `-D warnings` — the difference is
-# the whole reason this can be a gate.** A `[`name`]` that resolves to nothing
-# is always a defect: the reader is sent to a symbol that does not exist, and a
-# rename is how it happens. `private_intra_doc_links` is a different thing
-# entirely and must stay a warning: linking a public item's doc to the private
-# helper it delegates to is this workspace's own convention, so `-D warnings`
-# here would fail on day one and be deleted by the end of the week.
-run env RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
-  cargo doc --workspace --no-deps --all-features
+# **`broken_intra_doc_links` specifically, not `-D warnings`.** A `[`name`]`
+# that resolves to nothing is always a defect, and a rename is how it happens.
+# Without `--document-private-items` a link in a private item's doc in a library
+# is never read, so a rename that breaks it passes. With private items
+# documented, a public item's link to its private helper, this workspace's
+# convention, resolves, but `private_intra_doc_links` still fires on it, so it
+# is allowed. One rule, denied precisely: docs/ci.md, "The doc-link check".
+run env RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links" \
+  cargo doc --workspace --no-deps --all-features --document-private-items
 
 # --- the check at the declared Rust version ---
 # Every other command here compiles with rust-toolchain.toml's pin, and clippy's `incompatible_msrv`
@@ -377,8 +377,8 @@ case "$tree" in
     ;;
 esac
 run cargo clippy --workspace --all-targets -- -D warnings
-run env RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
-  cargo doc --workspace --no-deps
+run env RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links" \
+  cargo doc --workspace --no-deps --document-private-items
 if ! command -v cargo-nextest >/dev/null 2>&1; then
   note_skip "the per-test timeout bound on the default-features job (cargo-nextest not on PATH — the fallback is a plain cargo test)"
   run env -u TAIYAKU_CORPUS cargo test --workspace

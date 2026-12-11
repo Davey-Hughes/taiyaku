@@ -234,11 +234,11 @@ fn percentile(values: &mut [f32], fraction: f32) -> f32 {
 /// Which predecessor a cell's score came from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// Pair A[i] with B[j].
+    /// Pair `A[i]` with `B[j]`.
     Pair,
-    /// A[i] has no counterpart.
+    /// `A[i]` has no counterpart.
     SkipA,
-    /// B[j] has no counterpart.
+    /// `B[j]` has no counterpart.
     SkipB,
 }
 
