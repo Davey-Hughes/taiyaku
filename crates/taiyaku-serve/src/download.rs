@@ -146,6 +146,7 @@ use axum::{
 use bytes::Bytes;
 use taiyaku_library::import::volume_text;
 
+use crate::fingerprint_pass::Pass;
 use crate::{ServeState, cbz};
 
 /// The registered type for a comic archive, and what an OPDS client matches
@@ -433,7 +434,13 @@ static DOWNLOAD_LIMIT: tokio::sync::Semaphore =
 /// Hand-written rather than pulling in `tokio-stream`: the workspace's
 /// dependency set is deliberately short enough to quote in `docs/status.md`,
 /// and this is the whole of what that crate would be used for here.
-struct ChannelStream(tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>);
+///
+/// Each chunk it hands the body marks a reader: the handler's own mark lapses
+/// while the body is still sent (O342), and a stalled client stops marking.
+struct ChannelStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    pass: Arc<Pass>,
+}
 
 impl futures_core::Stream for ChannelStream {
     type Item = Result<Bytes, std::io::Error>;
@@ -442,7 +449,11 @@ impl futures_core::Stream for ChannelStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        let polled = self.rx.poll_recv(cx);
+        if let std::task::Poll::Ready(Some(_)) = &polled {
+            self.pass.reader_seen();
+        }
+        polled
     }
 }
 
@@ -561,6 +572,7 @@ pub(crate) async fn edition(
 
     streamed(
         rx,
+        Arc::clone(&state.fingerprints),
         Sent {
             from,
             upto,
@@ -591,9 +603,10 @@ struct Sent {
 /// `Content-Range` off-by-one to be fixed in one of.
 fn streamed(
     rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    pass: Arc<Pass>,
     sent: Sent,
 ) -> Response {
-    let mut response = axum::body::Body::from_stream(ChannelStream(rx)).into_response();
+    let mut response = axum::body::Body::from_stream(ChannelStream { rx, pass }).into_response();
     *response.status_mut() = if sent.partial {
         StatusCode::PARTIAL_CONTENT
     } else {
@@ -1174,6 +1187,9 @@ pub(crate) async fn member(
         ));
     };
 
+    // Taken before the closure below moves `state`: the body marks the pass
+    // with each chunk it sends, as `ChannelStream` says.
+    let pass = Arc::clone(&state.fingerprints);
     let prepared =
         tokio::task::spawn_blocking(move || prepare_member(&state.library, &slug, &view, ordinal))
             .await;
@@ -1227,6 +1243,7 @@ pub(crate) async fn member(
 
     streamed(
         rx,
+        pass,
         Sent {
             from,
             upto,

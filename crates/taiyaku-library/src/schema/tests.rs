@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty() {
-    assert_eq!(SCHEMA_VERSION, 40);
+fn the_schema_version_is_forty_one() {
+    assert_eq!(SCHEMA_VERSION, 41);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4200,6 +4200,68 @@ fn migration_36_adds_automatic_and_nothing_else() {
     adds_one_edition_column(36, "automatic");
 }
 
+/// **Migration 41 adds the fingerprint pass's read records** (O638), empty,
+/// and every table already stored stands as it was, the fingerprints
+/// included. A record names a digest once, and holds its path; its deaths
+/// start at none, and it is reading only while it says so.
+#[test]
+fn migration_41_adds_the_fingerprint_read_records_and_nothing_else() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..40]).expect("migrates to 40");
+    conn.execute_batch(
+        "INSERT INTO fingerprint (sha256, version, outcome, reason, build, pages, prints)
+         VALUES ('d-a', 1, 'whole', NULL, 'b1', 3, x'00');",
+    )
+    .expect("seeds a schema-40 store's fingerprint");
+    let rest = "SELECT type, name, tbl_name, sql FROM sqlite_master
+                 WHERE tbl_name <> 'fingerprint_reading'
+                 ORDER BY type, name";
+    let schema = rows_of(&conn, rest);
+    let stored = rows_of(&conn, "SELECT * FROM fingerprint");
+
+    migrate_with(&conn, &MIGRATIONS[..41]).expect("migrates to 41");
+
+    assert_eq!(version(&conn).expect("reads the version"), 41);
+    assert_eq!(rows_of(&conn, rest), schema, "every other table as it was");
+    assert_eq!(
+        rows_of(&conn, "SELECT * FROM fingerprint"),
+        stored,
+        "the fingerprint kept"
+    );
+    assert_eq!(
+        rows_of(&conn, "SELECT COUNT(*) FROM fingerprint_reading"),
+        [["Integer(0)"]],
+        "no read recorded"
+    );
+    conn.execute(
+        "INSERT INTO fingerprint_reading (sha256, path) VALUES ('d-a', '/srv/a.cbz')",
+        [],
+    )
+    .expect("records a read");
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT sha256, path, deaths, reading_at FROM fingerprint_reading"
+        ),
+        [[
+            "Text(\"d-a\")",
+            "Text(\"/srv/a.cbz\")",
+            "Integer(0)",
+            "Null"
+        ]],
+        "no death counted, and not reading until it says so"
+    );
+    for refused in [
+        "INSERT INTO fingerprint_reading (sha256, path) VALUES ('d-a', '/srv/b.cbz')",
+        "INSERT INTO fingerprint_reading (sha256, path) VALUES (NULL, '/srv/c.cbz')",
+        "INSERT INTO fingerprint_reading (sha256, path) VALUES ('d-c', NULL)",
+    ] {
+        assert!(conn.execute(refused, []).is_err(), "refused: {refused}");
+    }
+}
+
 /// **Migration 37 adds the chapter store** beside the pairs derive reads, and
 /// every table already stored stands as it was. A `same_number` row names
 /// two chapters, the smaller digest first, and no volume pages; a volume's
@@ -4708,7 +4770,7 @@ fn migration_40_deletes_attach_chapters_proposals() {
     );
     assert_eq!(unrelated.len(), 2);
 
-    migrate(&conn).expect("migrates from 38 through 39 to 40");
+    migrate_with(&conn, &MIGRATIONS[..40]).expect("migrates from 38 through 39 to 40");
     assert_eq!(version(&conn).expect("reads the version"), 40);
 
     assert_eq!(

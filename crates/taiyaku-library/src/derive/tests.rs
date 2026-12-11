@@ -13834,7 +13834,8 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP INDEX work_chapter_entry;
+        "DROP TABLE fingerprint_reading;
+         DROP INDEX work_chapter_entry;
          ALTER TABLE work DROP COLUMN chapter_entry;
          ALTER TABLE member DROP COLUMN copy_chapter;
          ALTER TABLE progress DROP COLUMN end_observation;

@@ -1034,3 +1034,228 @@ fn a_row_under_a_count_another_reader_took_stays_settled() {
         "it is settled as the pass reaches it"
     );
 }
+
+/// A volume walked and derived, with its digest: what a pass reads.
+fn one_volume(tag: &str) -> (crate::tests::TempDir, Library, String) {
+    let tree = crate::tests::tempdir(tag);
+    write_archive(&tree.path().join("Alpha").join("Alpha v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let digest = {
+        let conn = library.conn();
+        let root = scanned(&conn, tree.path());
+        derive::derive(&conn).expect("derives");
+        digest_at(&conn, root.id, "Alpha/Alpha v01.cbz").expect("the derive took its digest")
+    };
+    (tree, library, digest)
+}
+
+/// Each record's `(deaths, reading)`.
+fn records(conn: &Connection) -> Vec<(String, i64, bool)> {
+    read_records(conn)
+        .expect("reads the records")
+        .into_iter()
+        .map(|record| (record.sha256, record.deaths, record.reading))
+        .collect()
+}
+
+/// O638: a mark keeps the deaths a start counted, reads again and takes the
+/// path it is read from, and an unmark deletes the record, deaths and all.
+#[test]
+fn marking_a_read_keeps_its_deaths_and_unmarking_it_deletes_the_record() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let path = Path::new("/srv/a/Alpha v01.cbz");
+
+    mark_reading(&conn, "d-a", path).expect("marks the read");
+    assert_eq!(
+        read_records(&conn).expect("reads the records"),
+        [ReadRecord {
+            sha256: "d-a".to_string(),
+            path: path.to_path_buf(),
+            deaths: 0,
+            reading: true,
+        }]
+    );
+    count_last_end(&conn, false, VERSION, Some("b1")).expect("counts the end");
+    assert_eq!(records(&conn), [("d-a".to_string(), 1, false)]);
+
+    let moved = Path::new("/srv/b/Alpha v01.cbz");
+    mark_reading(&conn, "d-a", moved).expect("marks the read again, from where it is now");
+    assert_eq!(
+        read_records(&conn).expect("reads the records"),
+        [ReadRecord {
+            sha256: "d-a".to_string(),
+            path: moved.to_path_buf(),
+            deaths: 1,
+            reading: true,
+        }],
+        "the death kept, the path the new read's"
+    );
+
+    unmark_reading(&conn, "d-a").expect("unmarks the read");
+    assert_eq!(records(&conn), [], "the record and its deaths gone");
+}
+
+/// O638, the start step: after an end that was not a recorded clean stop,
+/// each read still marked gains a death and stops reading; a record not
+/// reading is left as it is; nothing is stored below the limit.
+#[test]
+fn a_start_after_a_death_counts_each_read_marked_and_leaves_the_others() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    mark_reading(&conn, "d-a", Path::new("/srv/a.cbz")).expect("marks a");
+    mark_reading(&conn, "d-b", Path::new("/srv/b.cbz")).expect("marks b");
+    count_last_end(&conn, false, VERSION, Some("b1")).expect("counts b's death");
+    mark_reading(&conn, "d-a", Path::new("/srv/a.cbz")).expect("marks a again");
+    assert_eq!(
+        records(&conn),
+        [("d-a".to_string(), 1, true), ("d-b".to_string(), 1, false)],
+        "the fixture: a reading, b at one death and not reading"
+    );
+
+    let cut = count_last_end(&conn, false, VERSION, Some("b1")).expect("counts the end");
+
+    assert_eq!(
+        cut,
+        [CutRead {
+            path: PathBuf::from("/srv/a.cbz"),
+            deaths: 2,
+            stored: false,
+        }]
+    );
+    assert_eq!(
+        records(&conn),
+        [("d-a".to_string(), 2, false), ("d-b".to_string(), 1, false)],
+        "a counted, b as it was"
+    );
+    for digest in ["d-a", "d-b"] {
+        assert_eq!(read(&conn, digest).expect("reads the store"), None);
+    }
+}
+
+/// O638 and O456's reset: after a recorded clean stop the start counts no
+/// read, deletes every record, reading or not, at whatever deaths, and stores
+/// nothing.
+#[test]
+fn a_start_after_a_clean_stop_counts_nothing_and_deletes_every_record() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    mark_reading(&conn, "d-a", Path::new("/srv/a.cbz")).expect("marks a");
+    mark_reading(&conn, "d-b", Path::new("/srv/b.cbz")).expect("marks b");
+    count_last_end(&conn, false, VERSION, Some("b1")).expect("one death");
+    count_last_end(&conn, false, VERSION, Some("b1")).expect("counts nothing more");
+    mark_reading(&conn, "d-a", Path::new("/srv/a.cbz")).expect("marks a again");
+    count_last_end(&conn, false, VERSION, Some("b1")).expect("a second death of a");
+    mark_reading(&conn, "d-a", Path::new("/srv/a.cbz")).expect("marks a a third time");
+    assert_eq!(
+        records(&conn),
+        [("d-a".to_string(), 2, true), ("d-b".to_string(), 1, false)],
+        "the fixture: a reading at two deaths"
+    );
+
+    let cut = count_last_end(&conn, true, VERSION, Some("b1")).expect("counts the stop");
+
+    assert_eq!(cut, [], "nothing counted");
+    assert_eq!(records(&conn), [], "every record gone");
+    for digest in ["d-a", "d-b"] {
+        assert_eq!(read(&conn, digest).expect("reads the store"), None);
+    }
+}
+
+/// O638: a start whose row at the limit is refused keeps none of what it
+/// counted, all or none, so the next start counts the same end again.
+#[test]
+fn a_start_refused_its_row_at_the_limit_counts_nothing() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    for _ in 1..schedule::CUT_READS {
+        mark_reading(&conn, "d-a", Path::new("/srv/a.cbz")).expect("marks a");
+        count_last_end(&conn, false, VERSION, Some("b1")).expect("counts a death of a");
+    }
+    mark_reading(&conn, "d-a", Path::new("/srv/a.cbz")).expect("marks a at the limit");
+    mark_reading(&conn, "d-b", Path::new("/srv/b.cbz")).expect("marks b");
+    let before = records(&conn);
+    assert_eq!(
+        before,
+        [
+            ("d-a".to_string(), schedule::CUT_READS - 1, true),
+            ("d-b".to_string(), 0, true)
+        ],
+        "the fixture: a one death short of the limit"
+    );
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_rows BEFORE INSERT ON fingerprint
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .expect("refuses every row");
+
+    let counted = count_last_end(&conn, false, VERSION, Some("b1"));
+
+    assert!(counted.is_err(), "the refusal is answered: {counted:?}");
+    assert_eq!(records(&conn), before, "no count kept");
+    assert_eq!(read(&conn, "d-a").expect("reads the store"), None, "no row");
+}
+
+/// O638: the start that counts a read's third death stores its digest
+/// unreadable under the layout and the build given, as a panic's row is
+/// stored, and deletes the record; `due` then leaves the volume out for that
+/// build and lists it for another.
+#[test]
+fn the_third_death_stores_the_file_unreadable_for_this_build() {
+    let (tree, library, digest) = one_volume("fingerprints-third-death");
+    let conn = library.conn();
+    let path = tree.path().join("Alpha").join("Alpha v01.cbz");
+    for death in 1..schedule::CUT_READS {
+        mark_reading(&conn, &digest, &path).expect("marks the read");
+        let cut = count_last_end(&conn, false, VERSION, Some("b1")).expect("counts the end");
+        assert_eq!(
+            cut,
+            [CutRead {
+                path: path.clone(),
+                deaths: death,
+                stored: false,
+            }],
+            "death {death}"
+        );
+        assert!(
+            due_by_path(&conn, Some("b1")).contains_key("Alpha/Alpha v01.cbz"),
+            "due after death {death}"
+        );
+    }
+    mark_reading(&conn, &digest, &path).expect("marks the last read");
+
+    let cut = count_last_end(&conn, false, VERSION, Some("b1")).expect("counts the end");
+
+    assert_eq!(
+        cut,
+        [CutRead {
+            path,
+            deaths: schedule::CUT_READS,
+            stored: true,
+        }]
+    );
+    let row = read(&conn, &digest)
+        .expect("reads the store")
+        .expect("a row stored");
+    assert_eq!(
+        row,
+        Row {
+            sha256: digest,
+            version: VERSION,
+            outcome: Outcome::Unreadable,
+            reason: Some("reading it ended the server 3 times".to_string()),
+            build: Some("b1".to_string()),
+            pages: 0,
+            prints: Vec::new(),
+        }
+    );
+    assert_eq!(records(&conn), [], "the record gone");
+    assert!(
+        !due_by_path(&conn, Some("b1")).contains_key("Alpha/Alpha v01.cbz"),
+        "left out for this build"
+    );
+    assert!(
+        due_by_path(&conn, Some("b2")).contains_key("Alpha/Alpha v01.cbz"),
+        "due again for another"
+    );
+}
