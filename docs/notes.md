@@ -36877,6 +36877,201 @@ historical catch still had a valid witness, so no mutant needed rerunning
 there. The strict full gate passed on the branch as stacked on `4adaddff`,
 with the standing corpus unmeasured.
 
+## One chapter entry per set of reaching libraries: O835 to O837 and O848 (2026-12-09 and 2026-12-10)
+
+**What the corpus check caught.** Once #391 (content matching PR 5c-1)
+merged, `corpus::scanning_and_deriving_the_corpus_produces_real_structure`
+failed on main. 5c-1's gates ran without `TAIYAKU_CORPUS`, and CI never sets
+it. The check adds each corpus directory in a library of its own, with
+matching on, and asserted that no work holds members from two directories.
+5c-1 filed every loose chapter of a series into one entry across the store,
+`vN cM` names included where matching is on, so Kaguya's entry held 35
+chapters from three directories (12, 12 and 11) and Kobayashi's 30 (10 from
+each). Neither held a volume. A bisect put the change at the 5c-1 commit that
+made a file naming a volume and a chapter a chapter. The same store showed
+the title leak O835 records: Kaguya's entry was titled "Chapters 1–80.5" from
+all 35 members, so the library holding chapters 21 to 30.5 alone would list
+it under that title (the title read from the store; the listing read, not run
+through browse).
+
+**The rulings.** Asked whether a chapter entry should stay within one library
+or span libraries, the owner answered "a" (2026-12-09, about 21:22Z): chapter
+entries are per library, not one per series across the store (O837). At about
+21:45Z the owner settled the two cases that left open. A loose chapter
+belonged to the lowest-id library linked to the directory its member is filed
+under. A byte-identical chapter in two libraries' directories stays one
+member, filed by its primary directory (overlapping-libraries decision 12), so
+O835 stays open for that shape. Under the lowest-id rule a directory shared by
+two libraries put its chapters in the older library's entry, and a nested
+directory's went to the nested library's, so the other library's page listed
+that entry beside its own, narrowed, under a title naming chapters it could
+not see where the owning library held chapters elsewhere; the branch's first
+tests ran both. The owner then said a shared directory should show on both
+libraries' pages and chose "b" (2026-12-10, about 02:25Z): an entry is keyed
+by the set of libraries reaching its directory. At about 03:23Z the owner
+accepted what that costs: more actions re-file chapters, an exclude edit
+re-keys only at the next derive, a page can list several entries of one series
+that no tile tells apart (O848, opened at the owner's word), a deleted
+library's row is found only by its files, and migration 42 becomes a Rust
+pass.
+
+For chapter entries alone, this reverses overlapping-libraries decision 4 and
+two sentences of that design's §1: a library "no longer decides what a work or
+a series is", and "Moving a directory ... changes who sees it and nothing
+else". Derive reads the set afresh on each derive, so any action that changes
+it re-files a directory's chapters: a Move, a link or an unlink of the
+directory, removing a library that reaches it, adding or removing a directory
+nested inside another library's directory, and an edit of an outer directory's
+excludes that changes what it reaches. The chapters design records them under
+"Conflicts with earlier rulings".
+
+**The set.** The libraries reaching a directory are those holding it, or
+holding a directory it sits inside whose own excludes admit it, at any depth
+(`reach::libraries_reaching`): the reach a library's page and a grant already
+list by. Derive reads it once for every directory
+(`reach::libraries_reaching_each`, which inverts each library's reach), and
+the early pass and placement key from that one map. So every member of an
+entry sits in a directory with one set, and a page or a grant that reaches one
+of an entry's directories reaches all and lists the entry whole, but for a
+copy filed by its primary (O835), what a re-filing leaves (O243, O801), and
+the time between an exclude edit and the next derive: the edit writes the
+globs and runs no derive, while browse reads reach afresh on every call.
+`a_nested_directorys_chapters_form_one_entry_for_every_library_reaching_it`
+runs a nested directory, one its outer directory excludes, and an exclude edit
+after which the entry keeps its row under its new set; it failed with own
+links only, with reach ignoring the outer directory's excludes, and with
+`unchanged` blind to the address, each applied by hand.
+`an_early_pass_holds_back_a_nested_directorys_shared_entry` failed with the
+early pass keyed by own links while placement used reach; its variant whose
+unhashed file names a volume and a chapter, matching off in both libraries,
+failed with the entry that file would join noted under the directory's own
+links.
+
+**Migration 42.** `work.entry_libraries` holds an entry's address, the ids of
+the libraries it is keyed by, ascending, joined by commas (`"3"`, `"1,3"`),
+written by the one encoder derive also uses (`chapter_entry::address`); NULL
+off an entry. Equal text is an equal address, so nothing parses it. It has no
+foreign key, since no one reference can hold a set. The index on `(series_id,
+entry_libraries)` replaces 040's and is not unique. The backfill needs reach,
+which nesting and an outer directory's excludes decide and SQL cannot compute,
+so 42 is a Rust pass (`schema/entry_libraries.rs`) calling the reach function
+derive calls. A later migration changing `root` or `library_root` must keep
+that pass working, and its tests, which plant a store at 41 and migrate it,
+are what would catch one that does not. Each existing entry takes the set
+reaching most of its members, a member counting once, for the directory it is
+filed under rather than a copy's; a tie goes to the lowest set in id order,
+not text order, where `"10"` sorts before `"2"`; an entry with no member stays
+NULL. The test numbers its libraries 2 and 10 so the two orders differ, and
+failed with each of own links only, the outer directory's excludes ignored,
+ties to the highest, ties by text order and counting a copy's directory,
+applied by hand. No row is deleted, and a build at 41 refuses a store at 42.
+
+**Derive.** An entry's key holds its series and the set, and `held_work` finds
+an entry's row by its series and address. An entry group takes another entry's
+row by its files only where no group stands at that row's address in the same
+derive (`Placed::left_to_its_address`), and where its content key names such a
+row, the group standing there is written first (`waits_for`). That still
+happens under the set: a directory holding the hub edition of A's entry,
+linked to B as well, gives a group for A and one for A and B, and the second's
+content hashes to A's row. In `held_work`'s probe over a row's files in any
+edition, the address rule above is held by
+`an_entry_row_stays_with_the_group_at_its_address_though_another_holds_all_its_files`,
+which failed with it taken out of that probe alone: a directory linked to a
+second library grows a chapter, so no content key names its old row, and only
+that row's files lead the shared entry to it. A round that writes nothing lets
+the next one write every group still waiting
+(`entries_waiting_on_each_other_are_still_written`).
+
+**A deleted library's row.** Under the lowest-id rule a deleted library's
+entries lost their address, and such a row went to whichever library's entry
+was written first. Under the set, the deleted id stays in the address, and ids
+are never reused (migration 15), so no group stands there again and the row is
+found only by its files, as after any change of set. Where every chapter it
+held also changed in the same derive, nothing finds it: the entries its
+chapters joined take new rows, and the old one keeps its id, slug and reader's
+place (`an_entry_row_whose_library_was_deleted_is_found_only_by_its_files`,
+which failed with a fallback handing such a row to any entry of the series).
+That never hands readers to an unrelated library's chapters. A Move or a link
+of the only directory holding an entry's chapters keeps the row, restamped
+with the new set
+(`a_moved_directory_that_held_its_librarys_only_chapters_keeps_its_entrys_row`,
+`a_link_to_a_second_library_files_the_directorys_chapters_in_their_shared_entry`).
+Where a chapter arrives with it, only the row's files find the row, and that
+variant is the one that failed with the address guard made absolute; with
+nothing arriving, the content key finds the row before any file is probed, so
+that variant does not test the guard.
+
+**An entry from 5c-1 spanning sets** splits on its first derive at 42. The set
+42 addresses it by keeps the row, with its id, slug, hand title and readers,
+and the other sets' chapters form new entries. A place anchored on a chapter
+that left stays on the row with its anchor (O801). Where the chapters that
+left sit under another edition key, their edition stays on the row as a kept
+edition, O243's shape (c). From records and a name listing of the NAS, the
+live layout has no route to a spanning entry; the live store itself was not
+read.
+
+**A re-filing under an edition key of its own** reaches shape (c), as under
+the lowest-id rule. Where every chapter of an edition key on an entry goes to
+another entry, the old entry's group writes its row without that edition,
+which stays on it, and every derive counts it in `kept_editions`. So a grant
+of a library the chapters' new set adds lists the old row beside the new
+entry, titled by a chapter it cannot see (O835). Two tests run it with that
+edition the row's hub, which it stays: a Move
+(`a_move_under_another_edition_key_leaves_the_departed_key_stale_o243`) and a
+link of the directory into a second library
+(`a_link_under_another_edition_key_leaves_the_departed_key_stale_o243`), which
+failed with the stale edition dropped by hand. The lowest-id rule's re-reviews
+ran the other routes in probes, not committed; under the set they are by
+reading. O243's per-edition supersede would fix them all; this PR leaves them
+open.
+
+**A library's removal.** Under the lowest-id rule, a probe of the branch's
+second re-review, not committed, left a removed library's row addressed to no
+library and unfolded beside the entry that took its chapters. The same probe,
+adapted to the set and run, not committed, over its one fixture: a directory
+the removed library shared with another, beside a directory of the removed
+library's own, the shared directory under the same edition key and under
+others, with and without the other library holding a chapter elsewhere. In
+every variant each derive reported no kept edition and no unfolded work.
+Without the other library's chapter elsewhere, the shared entry's row was
+restamped to that library with its id, slug and reader's place; with it, the
+row was gone, its chapters in that library's entry, and the place followed
+them there. The removed library's own row went with its directory. Under the
+set, the shared directory's chapters were never in the removed library's own
+entry, so no edition of its was left on their row. That is one fixture's
+result, not a general claim.
+
+**The corpus check** asserts again that no work holds members from two
+directories, entries included. It also asserts that an entry holds chapters
+only, never a volume, that each entry's members sit in directories reached by
+one set of libraries, read by the reach function derive keys by, and that the
+entry's row is addressed by that set. The set, address and chapters-only
+checks each failed with a defect applied by hand. Every corpus directory is a
+library of its own, so every set there is one library: a temporary print found
+seven entries, each reached by one library and addressed by it. So the corpus
+cannot tell the set from the lowest-id rule, and the unit tests carry the set.
+
+**What a library sees.** `browse/tests.rs` holds, for two libraries of one
+directory each, that an account granted one library lists only that library's
+entry, titled by its chapters; that a library's page lists only its own; and
+that with both libraries, the two entries list after every volume and neither
+is the cover. For a directory linked to two libraries, each library's page and
+a grant of each list that directory's entry whole, titled by its chapters
+alone, beside the library's own entry where it holds the series' chapters
+elsewhere
+(`a_shared_directorys_entry_is_listed_whole_on_each_sharing_librarys_page`,
+which failed under the lowest-id rule); likewise for a directory nested in
+another library's, on the outer and the nested library's pages
+(`a_nested_directorys_entry_is_listed_whole_on_the_outer_and_nested_librarys_pages`,
+which failed with own links only). The cost is O848's: a library's page can
+list two entries of one series, and by reading an account granted both
+libraries three, with nothing on a tile to tell them apart.
+
+**O836** came out of the same investigation. The real names "No Game No Life
+Chapter 2 - Eastern Union Arc - v01" to "v03", run through a scratch derive
+test under the seeded rules, read as chapter 2 and went to one chapter entry
+titled "Chapter 2", with matching on and with it off.
+
 ## The reader hot path: O42, O122, O298 and O332 (2026-12-05)
 
 Track #1 of the reader speed work

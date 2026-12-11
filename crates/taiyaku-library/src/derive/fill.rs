@@ -110,6 +110,7 @@ pub fn derive_filling_at(
         roots,
         frozen,
         matched,
+        reaching,
     } = &setup;
     let input = match read_input(conn, engine, roots, frozen, watch, &mut scratch, true)? {
         Outcome::Done(input) => input,
@@ -123,7 +124,7 @@ pub fn derive_filling_at(
             kept.into_iter().filter_map(move |(seen, bytes)| {
                 let bytes = bytes?;
                 Some(Queued {
-                    key: own_key_of(&seen, root, matched),
+                    key: own_key_of(&seen, root, matched, reaching),
                     root,
                     entry: seen.entry,
                     bytes,
