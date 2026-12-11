@@ -38079,3 +38079,22 @@ requirement, `"0.2.2"`, already admits it.
   which `taiyaku-library` turns off. The 0.2.2 and 0.2.3 sources differ in
   the version, the commit `.cargo_vcs_info.json` records, and the
   `Cargo.lock` haiyaku ships, which Cargo does not read for a dependency.
+
+## O852: the doc-link check reads private items' docs (2026-12-10)
+
+The doc-link check ran `cargo doc` without `--document-private-items`, so it
+read the docs of a library crate's public items alone; cargo documents a
+binary's private items either way. Two measurements set its new flags.
+
+- **30 broken links in the docs it skipped.** On main at #397, the check's
+  command with `--document-private-items` and
+  `-A rustdoc::private_intra_doc_links` added, run with `--keep-going`,
+  failed on 26 unresolved links and on 4 `[`derive`]` links that name both a
+  function and an attribute macro. The check as it stood passed there. This
+  PR fixes all 30; O852's row says how.
+- **`private_intra_doc_links` fires 191 times either way.** With
+  `-D rustdoc::broken_intra_doc_links` alone, the check's command printed 191
+  of its warnings on this PR's tree, with `--document-private-items` and
+  without: documenting the private item a public doc links to makes the link
+  resolve but does not silence the lint. Hence `-A` for it, and not
+  `-D warnings`.

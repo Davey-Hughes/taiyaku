@@ -1,4 +1,8 @@
-//! The `/api/library/rules*` handlers — spec C4 §6, task 8 of the branch plan.
+//! Spec C4 §6's rule-editor routes, the `/api/library/rules*` handlers (task 8
+//! of the branch plan): the admin-only CRUD, preview and import over
+//! [`taiyaku_library::rules`] and [`taiyaku_library::preview`]. Private, for
+//! the reason `curation`'s own doc comment gives: every handler here is
+//! reached through [`crate::build_router`] and nothing else.
 //!
 //! Thin by design, like `curation.rs`: parse, call [`taiyaku_library::rules`]
 //! or [`taiyaku_library::preview`], serialise. Every decision about what a
@@ -185,7 +189,7 @@ fn root_exists(conn: &rusqlite::Connection, id: i64) -> Result<bool, String> {
 /// **[`create_rule`] and [`patch_rule`] refuse a stale or removed root this way
 /// for one rule at a time; [`preview_rules`] and [`save_rules`] propose a whole
 /// list at once**; without this check a rule scoped to a root deleted since
-/// would answer with [`crate::rules::replace_all`]'s own
+/// would answer with `rules::replace_all`'s own
 /// `FOREIGN KEY constraint failed`, surfaced verbatim, the exact fold
 /// [`root_exists`]'s own doc comment spends a paragraph refusing. Shared rather
 /// than duplicated into both routes' `spawn_blocking` closures, for the reason
@@ -1659,7 +1663,7 @@ fn kept_seed_rule_json(kept: &rules::KeptSeedRule) -> serde_json::Value {
 }
 
 /// What one root's finished scan produced — [`crate::scan_jobs::run`]'s
-/// success body, and [`ScanProgress::report`]'s shape once `done` is true.
+/// success body, and [`crate::ScanProgress::report`]'s shape once `done` is true.
 ///
 /// **Two nested objects, `"scan"` and `"derive"`, not one flat merge of both
 /// structs' fields.** The two reports are two different passes over the
@@ -2112,7 +2116,7 @@ pub(crate) struct DryRunQuery {
 /// every other request for as long as it takes.
 ///
 /// **The body also carries a `"derive"` key, [`derive_report_json`] over
-/// whichever [`crate::derive::DeriveReport`] `removal_cost`/`remove_root`
+/// whichever [`derive::DeriveReport`] `removal_cost`/`remove_root`
 /// returned alongside their `Removal`.** A removal's own re-derive can find
 /// things — an unreadable hand document among them — and this key is how they
 /// reach a caller. The shape matches [`finished_scan_json`]'s own

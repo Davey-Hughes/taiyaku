@@ -16,21 +16,13 @@ mod chapter_match;
 mod characters;
 mod cli_watch;
 mod composite;
-/// Spec C4 §6's rule-editor routes: the admin-only CRUD, preview and import
-/// over [`taiyaku_library::rules`] and [`taiyaku_library::preview`].
-///
-/// Private, for the reason `curation`'s own doc comment gives: every handler
-/// here is reached through [`build_router`] and nothing else.
+// Documented in config_api.rs alone: a `///` here makes rustdoc resolve that
+// file's `//!` links from the crate root, which cannot reach its private items.
 mod config_api;
 #[cfg(test)]
 mod corpus;
 mod cover;
-/// Spec C3 §7's proposals inbox: the admin-only routes over
-/// [`taiyaku_library::proposals`].
-///
-/// Private, because every handler in it is reached through
-/// [`build_router`] and nothing else — a `pub` here would be surface with no
-/// caller.
+// Documented in curation.rs alone, for the reason given at `mod config_api`.
 mod curation;
 mod dictionary;
 mod dirs_api;

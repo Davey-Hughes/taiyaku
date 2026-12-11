@@ -1,8 +1,11 @@
-//! The `/api/library/proposals/*` handlers (spec C3 §7), content matching's
-//! Split and Undo on `/api/library/matches/{id}/split` (spec
-//! 2026-11-19-content-matching-volume-joins §5), and the admin's pick of the
-//! copy an edition shows on `/api/library/copies/{sha256}/pick` (spec
-//! 2026-11-22-content-matching-copies §7).
+//! The admin-only routes: spec C3 §7's proposals inbox, the
+//! `/api/library/proposals/*` handlers over [`taiyaku_library::proposals`];
+//! content matching's Split and Undo on `/api/library/matches/{id}/split`
+//! (spec 2026-11-19-content-matching-volume-joins §5); and the admin's pick of
+//! the copy an edition shows on `/api/library/copies/{sha256}/pick` (spec
+//! 2026-11-22-content-matching-copies §7). Private, because every handler in
+//! this module is reached through [`crate::build_router`] and nothing else — a
+//! `pub` here would be surface with no caller.
 //!
 //! Thin by design, like `library_api`: parse, call
 //! [`taiyaku_library::proposals`], serialise. Every decision about what an
