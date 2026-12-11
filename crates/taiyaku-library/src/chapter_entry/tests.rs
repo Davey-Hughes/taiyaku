@@ -228,3 +228,11 @@ fn one_digest_declared_twice_takes_the_hand_number_then_the_oldest_member() {
         ])
     );
 }
+
+#[test]
+fn an_address_is_its_libraries_ascending_joined_by_commas() {
+    assert_eq!(
+        [address(&[3]), address(&[2, 10])],
+        ["3".to_string(), "2,10".to_string()]
+    );
+}

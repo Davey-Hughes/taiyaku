@@ -5005,13 +5005,17 @@ fn an_entry_written_before_three_volumes() -> (Library, crate::tests::TempDir) {
     (library, dir)
 }
 
+/// Every chapter entry a fixture holds, oldest row first.
+fn entry_ids(conn: &Connection) -> Vec<i64> {
+    conn.prepare("SELECT id FROM work WHERE chapter_entry = 1 ORDER BY id")
+        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+        .expect("reads the chapter entries")
+}
+
 /// The one chapter entry a fixture holds: the index on `chapter_entry` is
 /// partial, not unique, so a second entry row would otherwise go unseen.
 fn the_entry(conn: &Connection) -> i64 {
-    let entries: Vec<i64> = conn
-        .prepare("SELECT id FROM work WHERE chapter_entry = 1 ORDER BY id")
-        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
-        .expect("reads the chapter entries");
+    let entries = entry_ids(conn);
     let [entry] = entries.as_slice() else {
         panic!("the fixture holds one chapter entry: {entries:?}");
     };
@@ -5138,4 +5142,321 @@ fn a_hand_set_cover_on_the_entry_stands() {
     hand_set_cover(&conn, series_id, entry);
 
     assert_grid_covers(&conn, &Access::Every, &[(series_id, Some((entry, "raw")))]);
+}
+
+/// Series `S` in library `A` (70), chapters 1 to 3 and volumes 1 and 2, and
+/// in library `B` (80), chapters 10 to 12 and volume 3, one directory each.
+/// The chapters were derived before the volumes were written, so both entries
+/// hold lower ids than every volume. The libraries are numbered apart from
+/// the directories.
+struct ChaptersInTwoLibraries {
+    library: Library,
+    a: i64,
+    b: i64,
+    b_root: i64,
+    _dirs: [crate::tests::TempDir; 2],
+}
+
+fn chapters_in_two_libraries() -> ChaptersInTwoLibraries {
+    let a = crate::tests::tempdir("browse-entries-a");
+    let b = crate::tests::tempdir("browse-entries-b");
+    let write = |files: &[(&crate::tests::TempDir, &str)]| {
+        for (dir, name) in files {
+            write_archive(&dir.path().join("S").join(name), 2);
+        }
+    };
+    write(&[
+        (&a, "S - c001.cbz"),
+        (&a, "S - c002.cbz"),
+        (&a, "S - c003.cbz"),
+        (&b, "S - c010.cbz"),
+        (&b, "S - c011.cbz"),
+        (&b, "S - c012.cbz"),
+    ]);
+    let library = Library::open_in_memory().expect("in-memory");
+    let b_root = {
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO library (id, name) VALUES (70, 'A'), (80, 'B')",
+            [],
+        )
+        .expect("two libraries, numbered apart from their directories");
+        scan::add_root_in(&conn, a.path(), scan::InLibrary::Named("A"))
+            .expect("adds A's directory");
+        let b_root = scan::add_root_in(&conn, b.path(), scan::InLibrary::Named("B"))
+            .expect("adds B's directory")
+            .id;
+        let scan_and_derive = || {
+            for root in scan::roots(&conn).expect("reads the roots") {
+                scan::scan_root(&conn, &root).expect("scans");
+            }
+            derive::derive(&conn).expect("derives");
+        };
+        scan_and_derive();
+        write(&[
+            (&a, "S - v01.cbz"),
+            (&a, "S - v02.cbz"),
+            (&b, "S - v03.cbz"),
+        ]);
+        scan_and_derive();
+        b_root
+    };
+    ChaptersInTwoLibraries {
+        library,
+        a: 70,
+        b: 80,
+        b_root,
+        _dirs: [a, b],
+    }
+}
+
+/// Each listed work's title, with the names of the libraries its row is
+/// addressed by ([`crate::tests::libraries_named`]): `None` off a chapter
+/// entry.
+fn titled_and_addressed(conn: &Connection, works: &[WorkCard]) -> Vec<(String, Option<String>)> {
+    works
+        .iter()
+        .map(|work| {
+            let address: Option<String> = conn
+                .query_row(
+                    "SELECT entry_libraries FROM work WHERE id = ?1",
+                    [work.id],
+                    |row| row.get(0),
+                )
+                .expect("reads the work's address");
+            let libraries = crate::tests::libraries_named(conn, address.as_deref());
+            (work.title.clone(), libraries)
+        })
+        .collect()
+}
+
+fn listed(works: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    works
+        .iter()
+        .map(|(title, library)| ((*title).to_string(), library.map(str::to_string)))
+        .collect()
+}
+
+/// O837's ruling at a grant's edge, where no directory is shared by, or nested
+/// across, the two libraries: an account granted `B` alone sees `B`'s chapter
+/// entry, titled by `B`'s chapters, and no title naming `A`'s.
+#[test]
+fn an_account_granted_one_library_sees_only_its_entry_titled_by_its_chapters() {
+    let s = chapters_in_two_libraries();
+    let conn = s.library.conn();
+    let b_only = Access::Only {
+        roots: vec![s.b_root],
+        libraries: vec![s.b],
+    };
+
+    let (_card, works) = one_series(&conn, &b_only, 1, the_series(&conn), None)
+        .expect("reads the series")
+        .expect("B's grant sees S");
+
+    assert_eq!(
+        titled_and_addressed(&conn, &works),
+        listed(&[("S - v03", None), ("Chapters 10–12", Some("B"))]),
+        "volume 3, then B's entry, titled by chapters 10 to 12 alone"
+    );
+}
+
+/// O837's ruling on a library's page, where no directory is shared by, or
+/// nested across, the two libraries: an admin narrowed to one library sees
+/// that library's entry alone, titled by its own chapters.
+#[test]
+fn a_library_page_lists_only_that_librarys_entry() {
+    let s = chapters_in_two_libraries();
+    let conn = s.library.conn();
+    let series = the_series(&conn);
+
+    for (library, want) in [
+        (
+            s.a,
+            listed(&[
+                ("S - v01", None),
+                ("S - v02", None),
+                ("Chapters 1–3", Some("A")),
+            ]),
+        ),
+        (
+            s.b,
+            listed(&[("S - v03", None), ("Chapters 10–12", Some("B"))]),
+        ),
+    ] {
+        let (_card, works) = one_series(&conn, &Access::Every, 1, series, Some(library))
+            .expect("reads the series")
+            .unwrap_or_else(|| panic!("S is in library {library}"));
+        assert_eq!(
+            titled_and_addressed(&conn, &works),
+            want,
+            "library {library}'s page: its volumes, then its own entry"
+        );
+    }
+}
+
+/// O837's ruling of 2026-12-10: a directory linked to A and B files its
+/// chapters under one entry for both, so A's page, B's page and a grant of
+/// either list it whole, titled by that directory's chapters alone, beside
+/// the library's own entry where it holds chapters elsewhere.
+#[test]
+fn a_shared_directorys_entry_is_listed_whole_on_each_sharing_librarys_page() {
+    for a_elsewhere in [false, true] {
+        let d = crate::tests::tempdir("browse-shared-d");
+        let f = crate::tests::tempdir("browse-shared-f");
+        let e = crate::tests::tempdir("browse-shared-e");
+        for (dir, name) in [
+            (&d, "S - c001.cbz"),
+            (&d, "S - c002.cbz"),
+            (&f, "S - c010.cbz"),
+            (&e, "S - c020.cbz"),
+        ] {
+            write_archive(&dir.path().join("S").join(name), 2);
+        }
+        let library = Library::open_in_memory().expect("in-memory");
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO library (id, name) VALUES (70, 'A'), (80, 'B')",
+            [],
+        )
+        .expect("two libraries, numbered apart from their directories");
+        scan::add_root_checked_in(&conn, d.path(), scan::InLibrary::Named("A"))
+            .expect("adds d to A");
+        scan::add_root_checked_in(&conn, d.path(), scan::InLibrary::Named("B"))
+            .expect("links d to B");
+        scan::add_root_checked_in(&conn, f.path(), scan::InLibrary::Named("B"))
+            .expect("adds f to B");
+        if a_elsewhere {
+            scan::add_root_checked_in(&conn, e.path(), scan::InLibrary::Named("A"))
+                .expect("adds e to A");
+        }
+        let roots = scan::roots(&conn).expect("reads the roots");
+        for root in &roots {
+            scan::scan_root(&conn, root).expect("scans");
+        }
+        derive::derive(&conn).expect("derives");
+        let series = the_series(&conn);
+        let seen = |access: &Access, library: Option<i64>| {
+            let (_card, works) = one_series(&conn, access, 1, series, library)
+                .expect("reads the series")
+                .expect("S is listed");
+            titled_and_addressed(&conn, &works)
+        };
+        let granted = |library: i64| Access::Only {
+            roots: crate::reach::of_libraries(&roots, &[library]),
+            libraries: vec![library],
+        };
+        let shared = ("Chapters 1–2", Some("A+B"));
+        let mut on_a = Vec::new();
+        if a_elsewhere {
+            on_a.push(("Chapter 20", Some("A")));
+        }
+        on_a.push(shared);
+        let on_b = [shared, ("Chapter 10", Some("B"))];
+
+        assert_eq!(
+            (
+                seen(&Access::Every, Some(70)),
+                seen(&granted(70), None),
+                seen(&Access::Every, Some(80)),
+                seen(&granted(80), None),
+            ),
+            (listed(&on_a), listed(&on_a), listed(&on_b), listed(&on_b)),
+            "A holds a chapter elsewhere: {a_elsewhere}: A's page and grant, then B's page \
+             and grant, each listing d's entry whole beside the library's own"
+        );
+    }
+}
+
+/// O837's ruling of 2026-12-10 through a nested library: B's directory nested
+/// in A's is reached by both, so its chapters form one entry that A's page,
+/// B's page and a grant of either list whole, titled by that directory's
+/// chapters alone, beside the library's own entry where it holds chapters
+/// elsewhere.
+#[test]
+fn a_nested_directorys_entry_is_listed_whole_on_the_outer_and_nested_librarys_pages() {
+    for b_elsewhere in [false, true] {
+        let a = crate::tests::tempdir("browse-nested-a");
+        let e = crate::tests::tempdir("browse-nested-e");
+        for path in [
+            a.path().join("S").join("S - c001.cbz"),
+            a.path().join("n").join("S").join("S - c002.cbz"),
+            e.path().join("S").join("S - c020.cbz"),
+        ] {
+            write_archive(&path, 2);
+        }
+        let library = Library::open_in_memory().expect("in-memory");
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO library (id, name) VALUES (70, 'A'), (80, 'B')",
+            [],
+        )
+        .expect("two libraries, numbered apart from their directories");
+        scan::add_root_checked_in(&conn, a.path(), scan::InLibrary::Named("A"))
+            .expect("adds a to A");
+        scan::add_root_checked_in(&conn, &a.path().join("n"), scan::InLibrary::Named("B"))
+            .expect("adds a/n to B");
+        if b_elsewhere {
+            scan::add_root_checked_in(&conn, e.path(), scan::InLibrary::Named("B"))
+                .expect("adds e to B");
+        }
+        let roots = scan::roots(&conn).expect("reads the roots");
+        for root in &roots {
+            scan::scan_root(&conn, root).expect("scans");
+        }
+        derive::derive(&conn).expect("derives");
+        let series = the_series(&conn);
+        let seen = |access: &Access, library: Option<i64>| {
+            let (_card, works) = one_series(&conn, access, 1, series, library)
+                .expect("reads the series")
+                .expect("S is listed");
+            titled_and_addressed(&conn, &works)
+        };
+        let granted = |library: i64| Access::Only {
+            roots: crate::reach::of_libraries(&roots, &[library]),
+            libraries: vec![library],
+        };
+        let nested = ("Chapter 2", Some("A+B"));
+        let on_a = [("Chapter 1", Some("A")), nested];
+        let mut on_b = vec![nested];
+        if b_elsewhere {
+            on_b.push(("Chapter 20", Some("B")));
+        }
+
+        assert_eq!(
+            (
+                seen(&Access::Every, Some(70)),
+                seen(&granted(70), None),
+                seen(&Access::Every, Some(80)),
+                seen(&granted(80), None),
+            ),
+            (listed(&on_a), listed(&on_a), listed(&on_b), listed(&on_b)),
+            "B holds a chapter outside A: {b_elsewhere}: A's page and grant, then B's page \
+             and grant, each listing a/n's entry whole beside the library's own"
+        );
+    }
+}
+
+/// Both entries list after every volume, oldest row first, and neither is the
+/// cover while a volume can be, though both hold lower ids than every volume.
+#[test]
+fn two_entries_list_after_every_volume_and_neither_is_the_cover() {
+    let s = chapters_in_two_libraries();
+    let conn = s.library.conn();
+    let series = the_series(&conn);
+    let entries = entry_ids(&conn);
+    let &[first, second] = entries.as_slice() else {
+        panic!("the fixture holds one entry in each library: {entries:?}");
+    };
+    let [v1, v2, v3] = volumes_after(&conn, second);
+
+    let (_card, works) = one_series(&conn, &Access::Every, 1, series, None)
+        .expect("reads the series")
+        .expect("the series is listed");
+
+    assert_eq!(
+        card_ids(&works),
+        [v1, v2, v3, first, second],
+        "volumes 1 to 3, then both entries"
+    );
+    assert_grid_covers(&conn, &Access::Every, &[(series, Some((v1, "raw")))]);
 }

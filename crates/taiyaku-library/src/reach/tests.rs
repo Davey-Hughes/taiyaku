@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::*;
@@ -201,6 +202,67 @@ fn reach_is_ascending_and_deduplicated() {
         reach(&roots, &[5, 2, 5]),
         vec![2, 5, 9],
         "tiny is reached through both, and named once"
+    );
+}
+
+/// Each directory's set is what [`libraries_reaching`] answers for it alone:
+/// over [`nested_libraries`], `m/kids` is Manga's by reach as well as Kids',
+/// a directory linked to Manga and Tiny is both's, and one nested in `m` that
+/// `m`'s own patterns exclude is Tiny's alone.
+#[test]
+fn each_directorys_reaching_libraries_are_the_libraries_reaching_it() {
+    let nested = nested_libraries(false);
+    let conn = nested.library.conn();
+    let m = scan::roots(&conn)
+        .expect("lists the roots")
+        .into_iter()
+        .find(|root| root.id == nested.m)
+        .expect("m is a root")
+        .path;
+    let added = |path: &std::path::Path, libraries: &[i64]| -> i64 {
+        conn.execute(
+            "INSERT INTO root (path) VALUES (?1)",
+            [path.to_string_lossy()],
+        )
+        .expect("adds a directory");
+        let id = conn.last_insert_rowid();
+        for &library in libraries {
+            crate::test_support::link(&conn, library, id);
+        }
+        id
+    };
+    let shared = added(&m.with_file_name("shared"), &[nested.manga, 90]);
+    let excluded = added(&m.join("private"), &[90]);
+    scan::update_root(
+        &conn,
+        nested.m,
+        &scan::RootPatch {
+            exclude_globs: Some(Some("private/".to_string())),
+            ..Default::default()
+        },
+    )
+    .expect("m excludes private");
+    let roots = scan::roots(&conn).expect("lists the roots");
+
+    let each: BTreeMap<i64, Vec<i64>> = libraries_reaching_each(&roots).into_iter().collect();
+
+    let asked: BTreeMap<i64, Vec<i64>> = roots
+        .iter()
+        .map(|root| (root.id, libraries_reaching(&roots, &[root.id])))
+        .collect();
+    assert_eq!(
+        asked,
+        BTreeMap::from([
+            (nested.m, vec![nested.manga]),
+            (nested.m_kids, vec![nested.manga, nested.kids]),
+            (shared, vec![nested.manga, 90]),
+            (excluded, vec![90]),
+        ]),
+        "the fixture: reach, two links and an exclude each decide a set"
+    );
+    assert_eq!(
+        each, asked,
+        "each directory's set, read once for all of them"
     );
 }
 

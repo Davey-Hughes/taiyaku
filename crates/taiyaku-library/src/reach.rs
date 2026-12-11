@@ -8,7 +8,7 @@
 //! call, so an exclude pattern edited at the outer directory changes reach at
 //! once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::scan;
@@ -76,6 +76,26 @@ pub fn libraries_reaching(all: &[scan::Root], dirs: &[i64]) -> Vec<i64> {
                 .any(|dir| dirs.contains(dir))
         })
         .collect()
+}
+
+/// [`libraries_reaching`] of each directory alone, by directory id: every root
+/// of `roots` once, its libraries ascending, none where no library reaches it.
+/// Each library's [`of_libraries`] is read once and inverted, so a derive keys
+/// every directory's loose chapters by its set without a pass over the
+/// libraries per directory.
+pub fn libraries_reaching_each(roots: &[scan::Root]) -> HashMap<i64, Vec<i64>> {
+    let mut reaching: HashMap<i64, Vec<i64>> =
+        roots.iter().map(|root| (root.id, Vec::new())).collect();
+    let libraries: BTreeSet<i64> = roots
+        .iter()
+        .flat_map(|root| root.libraries.iter().copied())
+        .collect();
+    for library in libraries {
+        for dir in of_libraries(roots, &[library]) {
+            reaching.entry(dir).or_default().push(library);
+        }
+    }
+    reaching
 }
 
 /// The directories a scan of `library` walks: every one it shows

@@ -101,6 +101,22 @@ pub(crate) fn entry_title<'p>(places: impl IntoIterator<Item = &'p Place>) -> St
     }
 }
 
+/// A chapter entry's address, `work.entry_libraries`: the ids of the
+/// libraries it is keyed by, ascending, joined by `,` (`[2, 10]` is
+/// `"2,10"`). The one encoder, so equal text is an equal address and nothing
+/// parses it: a caller handing ids out of order or twice would give one set
+/// two addresses, and its rows would no longer find each other.
+pub(crate) fn address(libraries: &[i64]) -> String {
+    debug_assert!(
+        libraries.windows(2).all(|pair| pair[0] < pair[1]),
+        "an address is written from ascending, distinct ids: {libraries:?}"
+    );
+    (libraries.iter())
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Each member's declared chapter number by digest, the number [`place_of`]
 /// takes over the name. `filename` is not declared, being the derive's own
 /// reading of the name, nor is a number with no source, which

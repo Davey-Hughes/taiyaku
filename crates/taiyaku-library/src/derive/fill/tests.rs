@@ -295,6 +295,156 @@ fn matching_off_an_early_pass_does_not_write_an_entry_that_can_gain_or_lose_a_ch
     }
 }
 
+/// O837's rulings, one entry per series per reaching set: an unhashed chapter
+/// in B holds back B's entry alone, so A's, whose chapter is hashed, is written.
+/// So does B's unhashed file naming a volume and a chapter, matching off there,
+/// whose volume no file holds: it would join B's entry.
+#[test]
+fn an_early_pass_holds_back_only_the_entry_of_its_unhashed_chapters_library() {
+    for waiting in ["S/S - c011.cbz", "S/S - v01 c011.cbz"] {
+        let a = crate::tests::tempdir("fill-entry-library-a");
+        let b = crate::tests::tempdir("fill-entry-library-b");
+        write_archive(&a.path().join("S/S - c001.cbz"), 2);
+        write_archive(&b.path().join("S/S - c010.cbz"), 2);
+        write_archive(&b.path().join(waiting), 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let a_root = scanned_root(&conn, a.path(), None);
+        let b_root = scanned_root(&conn, b.path(), None);
+        let by_name = waiting.contains(" v01 ");
+        crate::libraries::set_match_by_content(&conn, b_root.libraries[0], !by_name)
+            .expect("switches matching");
+        hash_now(&conn, &a_root, "S/S - c001.cbz");
+        hash_now(&conn, &b_root, "S/S - c010.cbz");
+
+        let outcome = pass(&conn);
+
+        let written: Vec<(Option<String>, bool, String)> = conn
+            .prepare(
+                "SELECT w.entry_libraries, w.chapter_entry, m.path FROM work w
+                   JOIN edition e ON e.work_id = w.id JOIN member m ON m.edition_id = e.id
+                  ORDER BY m.path",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
+            })
+            .expect("reads the works");
+        let written: Vec<(Option<String>, bool, Option<String>)> = written
+            .into_iter()
+            .map(|(library, entry, path)| {
+                let name = std::path::Path::new(&path).file_name();
+                (
+                    library,
+                    entry,
+                    name.map(|name| name.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            (outcome, written),
+            (
+                Outcome::Done(1),
+                vec![(
+                    Some(a_root.libraries[0].to_string()),
+                    true,
+                    Some("S - c001.cbz".to_string())
+                )]
+            ),
+            "{waiting} waits: A's entry is written and B's is not"
+        );
+    }
+}
+
+/// O837's ruling of 2026-12-10 in an early pass: Kids' directory, nested in
+/// Outer's, keys its chapters by both libraries, so its unhashed chapter holds
+/// back that entry alone, and Outer's own, whose chapter is hashed, is written.
+/// So does Kids' unhashed file naming a volume and a chapter, matching off in
+/// both, whose volume no file holds: it would join that entry. The full derive
+/// then writes the held entry under both.
+#[test]
+fn an_early_pass_holds_back_a_nested_directorys_shared_entry() {
+    for waiting in ["S - c011.cbz", "S - v01 c011.cbz"] {
+        let tree = crate::tests::tempdir("fill-entry-nested");
+        let a = tree.path().join("a");
+        write_archive(&a.join("S/S - c001.cbz"), 2);
+        write_archive(&a.join("Kids/S/S - c010.cbz"), 2);
+        write_archive(&a.join("Kids/S").join(waiting), 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let added = |path: &std::path::Path, name: &str| -> scan::Root {
+            let root = scan::add_root_checked_in(&conn, path, scan::InLibrary::Named(name))
+                .unwrap_or_else(|e| panic!("adds {name}'s directory: {e:?}"))
+                .root;
+            scan::scan_root(&conn, &root)
+                .unwrap_or_else(|e| panic!("walks {name}'s directory: {e}"));
+            root
+        };
+        let outer = added(&a, "Outer");
+        let kids = added(&a.join("Kids"), "Kids");
+        let by_name = waiting.contains(" v01 ");
+        for root in [&outer, &kids] {
+            crate::libraries::set_match_by_content(&conn, root.libraries[0], !by_name)
+                .expect("switches matching");
+        }
+        hash_now(&conn, &outer, "S/S - c001.cbz");
+        hash_now(&conn, &kids, "S/S - c010.cbz");
+        let id = |name: &str| -> String {
+            crate::libraries::id_of(&conn, name)
+                .expect("looks the library up")
+                .unwrap_or_else(|| panic!("a library {name}"))
+                .to_string()
+        };
+        let entries = || -> Vec<(Option<String>, Vec<String>)> {
+            let rows: Vec<(i64, Option<String>, String)> = conn
+                .prepare(
+                    "SELECT w.id, w.entry_libraries, m.path FROM work w
+                       JOIN edition e ON e.work_id = w.id JOIN member m ON m.edition_id = e.id
+                      WHERE w.chapter_entry = 1 ORDER BY w.id, e.key, m.ordinal",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect()
+                })
+                .expect("reads the entries");
+            let mut by_work: BTreeMap<i64, (Option<String>, Vec<String>)> = BTreeMap::new();
+            for (work, address, path) in rows {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                by_work
+                    .entry(work)
+                    .or_insert_with(|| (address, Vec::new()))
+                    .1
+                    .push(name);
+            }
+            by_work.into_values().collect()
+        };
+        let outer_entry = (Some(id("Outer")), vec!["S - c001.cbz".to_string()]);
+
+        let outcome = pass(&conn);
+
+        assert_eq!(
+            (outcome, entries()),
+            (Outcome::Done(1), vec![outer_entry.clone()]),
+            "{waiting} waits: Outer's entry is written, and the entry it joins waits"
+        );
+        derive::derive(&conn).expect("derives");
+        assert_eq!(
+            entries(),
+            [
+                outer_entry,
+                (
+                    Some(format!("{},{}", id("Outer"), id("Kids"))),
+                    vec!["S - c010.cbz".to_string(), waiting.to_string()]
+                ),
+            ],
+            "{waiting}: the entry the pass held back is Outer's and Kids'"
+        );
+    }
+}
+
 #[test]
 fn matching_off_an_unhashed_extra_or_range_waits_on_the_entry_not_its_held_volume() {
     for special in [

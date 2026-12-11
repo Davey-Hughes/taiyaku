@@ -25,21 +25,23 @@
 
 use rusqlite::Connection;
 
+mod entry_libraries;
 mod remake;
 
 /// The schema version this build expects.
-pub const SCHEMA_VERSION: u32 = 41;
+pub const SCHEMA_VERSION: u32 = 42;
 
 /// One step of [`MIGRATIONS`]: SQL, or a Rust pass where the rule it applies
-/// lives in Rust and SQL cannot call it (O282's slugs).
+/// lives in Rust and SQL cannot call it (O282's slugs, O837's entry addresses).
 #[derive(Clone, Copy)]
 enum Migration {
     Sql(&'static str),
     /// **A pass calls live code**, so it runs the rule as the upgrading build
     /// has it, against the schema of its own version. A later migration that
     /// changes a column a pass reads must keep the pass working on a store at
-    /// the version before it: `schema/remake/tests.rs`, which plants rows at
-    /// 22 and then migrates, is what catches that.
+    /// the version before it: each pass's tests plant rows at that version
+    /// and then migrate (`schema/remake/tests.rs` at 22, the migration-42
+    /// tests in `schema/tests.rs` at 41), which is what catches that.
     Pass(fn(&Connection) -> Result<(), String>),
 }
 
@@ -50,7 +52,7 @@ enum Migration {
 /// the two diverge silently. `002` adds one column to `migrated_document`
 /// rather than changing the table `001` creates, for exactly that reason.
 /// A pass is held to the same rule; see [`Migration::Pass`] for what it costs.
-const MIGRATIONS: [Migration; 41] = [
+const MIGRATIONS: [Migration; 42] = [
     Migration::Sql(include_str!("schema/001_initial.sql")),
     Migration::Sql(include_str!("schema/002_absorbed.sql")),
     Migration::Sql(include_str!("schema/003_scanner.sql")),
@@ -92,6 +94,7 @@ const MIGRATIONS: [Migration; 41] = [
     Migration::Sql(include_str!("schema/039_progress_end.sql")),
     Migration::Sql(include_str!("schema/040_chapter_entry.sql")),
     Migration::Sql(include_str!("schema/041_fingerprint_reading.sql")),
+    Migration::Pass(entry_libraries::address_each_entry),
 ];
 
 /// The version a database reaches is the number of migrations applied to it,
