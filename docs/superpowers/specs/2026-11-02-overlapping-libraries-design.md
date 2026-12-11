@@ -730,6 +730,19 @@ rather than ruled (`docs/superpowers/plans/2026-11-05-overlapping-libraries-pr3.
   by §3.8.
 - **Amended:** §1's "what an account sees", as first written, served a merged
   edition whole (O239); decision 6 narrows it (§3.8).
+- **Narrowed (2026-12-09 and 2026-12-10):** decision 4, §1's first bullet ("It
+  no longer decides what a work or a series is") and §1's "Moving a directory
+  ... changes who sees it and nothing else" no longer hold for a series' loose
+  chapters, which form one chapter entry per set of libraries reaching their
+  directory by the owner's rulings of those days. So any action that changes
+  that set re-files them: a Move, a link or an unlink of their directory, by
+  "Remove from this library" or by removing a library that reaches it (§5),
+  adding or removing a directory nested inside another library's directory
+  (decision 2, §4's hand-back), and an edit of an outer directory's excludes
+  that changes what it reaches. Series, volumes, editions and copies are still
+  joined across libraries. See the chapters design
+  (`2026-12-02-content-matching-chapters-design.md`), §6 and its "Conflicts with
+  earlier rulings", item 3.
 - **Fixed on the way:** O204 (PR 2).
 
 ## 7. Testing

@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_one() {
-    assert_eq!(SCHEMA_VERSION, 41);
+fn the_schema_version_is_forty_two() {
+    assert_eq!(SCHEMA_VERSION, 42);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4777,6 +4777,250 @@ fn migration_40_deletes_attach_chapters_proposals() {
         rows_of(&conn, "SELECT * FROM proposal ORDER BY id"),
         unrelated,
         "only the unrelated proposals should survive"
+    );
+}
+
+/// Each table's rows, by name, but `meta`'s, whose version a migration
+/// moves, and those of the tables `skip` names.
+fn every_table_but(
+    conn: &Connection,
+    skip: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<Vec<String>>)> {
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'meta' ORDER BY name",
+        )
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("lists the tables");
+    names
+        .into_iter()
+        .filter(|name| !skip(name))
+        .map(|name| {
+            let rows = rows_of(conn, &format!("SELECT * FROM \"{name}\""));
+            (name, rows)
+        })
+        .collect()
+}
+
+/// Every schema object but `work`'s table and its chapter-entry index.
+const ALL_BUT_THE_ENTRY_ADDRESS: &str = "SELECT type, name, tbl_name, sql FROM sqlite_master
+     WHERE NOT (type = 'table' AND name = 'work')
+       AND name NOT IN ('work_chapter_entry', 'work_entry_address')
+     ORDER BY type, name";
+
+/// Each row split into every column but its last, and the last.
+fn and_the_last_column(rows: Vec<Vec<String>>) -> (Vec<Vec<String>>, Vec<String>) {
+    rows.into_iter()
+        .map(|mut row| {
+            let last = row.pop().expect("a column");
+            (row, last)
+        })
+        .unzip()
+}
+
+/// **Migration 42 addresses each chapter entry by the libraries reaching most
+/// of its members' directories** (O837's rulings, the set by the owner's
+/// ruling of 2026-12-10), the set derive keys it by: a nested directory is
+/// reached by the outer library unless the outer's excludes keep it out. A
+/// member counts once, for the directory it is filed under, not each holding a
+/// copy; a tie goes to the lower set by id, never by text.
+#[test]
+fn migration_42_addresses_each_entry_by_the_libraries_reaching_most_of_its_chapters() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..41]).expect("migrates to 41");
+    conn.execute_batch(
+        "INSERT INTO library (id, name) VALUES (2, 'Two'), (10, 'Ten');
+         INSERT INTO root (id, path, exclude_globs)
+         VALUES (21, '/o', 'x/'), (22, '/t', NULL), (23, '/s', NULL),
+                (24, '/o/n', NULL), (25, '/o/x', NULL);
+         INSERT INTO library_root (library_id, root_id)
+         VALUES (2, 21), (10, 22), (2, 23), (10, 23), (10, 24), (10, 25);
+         INSERT INTO series (id, sort_title)
+         VALUES (1, 'Shared'), (2, 'Nested'), (3, 'Excluded'), (4, 'Tie'), (5, 'Copied'),
+                (6, 'Empty');
+         INSERT INTO work (id, content_key, slug, title, reading, hub, series_id, volume,
+                           chapter_entry)
+         VALUES (1, 'k1', 'shared-chapters', 'Chapters 1–3', 'rtl', 'raw', 1, NULL, 1),
+                (2, 'k2', 'nested-chapters', 'Chapters 1–2', 'rtl', 'raw', 2, NULL, 1),
+                (3, 'k3', 'excluded-chapters', 'Chapter 1', 'rtl', 'raw', 3, NULL, 1),
+                (4, 'k4', 'tie-chapters', 'Chapters 1–2', 'rtl', 'raw', 4, NULL, 1),
+                (5, 'k5', 'copied-chapters', 'Chapters 1–3', 'rtl', 'raw', 5, NULL, 1),
+                (6, 'k6', 'empty-chapters', 'Chapters', 'rtl', 'raw', 6, NULL, 1),
+                (7, 'k7', 'shared-v01', 'Shared v01', 'rtl', 'raw', 1, 1.0, 0);
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (10, 1, 'raw', 'Raw'), (20, 2, 'raw', 'Raw'), (30, 3, 'raw', 'Raw'),
+                (40, 4, 'raw', 'Raw'), (50, 5, 'raw', 'Raw'), (60, 6, 'raw', 'Raw'),
+                (70, 7, 'raw', 'Raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 10, 0, '/s/Shared/c001.cbz', 's1', 20, 23),
+                (2, 10, 1, '/s/Shared/c002.cbz', 's2', 20, 23),
+                (3, 10, 2, '/o/Shared/c003.cbz', 's3', 20, 21),
+                (4, 20, 0, '/o/n/Nested/c001.cbz', 'n1', 20, 24),
+                (5, 20, 1, '/o/n/Nested/c002.cbz', 'n2', 20, 24),
+                (6, 30, 0, '/o/x/Excluded/c001.cbz', 'x1', 20, 25),
+                (7, 40, 0, '/o/Tie/c001.cbz', 't1', 20, 21),
+                (8, 40, 1, '/t/Tie/c002.cbz', 't2', 20, 22),
+                (9, 50, 0, '/t/Copied/c001.cbz', 'c1', 20, 22),
+                (10, 50, 1, '/t/Copied/c002.cbz', 'c2', 20, 22),
+                (11, 50, 2, '/o/Copied/c003.cbz', 'c3', 20, 21),
+                (12, 70, 0, '/o/Shared/v01.cbz', 'v1', 90, 21);
+         INSERT INTO member_root (member_id, root_id) VALUES (9, 21), (9, 23), (10, 21);",
+    )
+    .expect("seeds a schema-41 store's entries");
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT root_id, count(*) FROM member_root WHERE member_id IN (9, 10, 11)
+              GROUP BY root_id ORDER BY root_id"
+        ),
+        [
+            ["Integer(21)", "Integer(3)"],
+            ["Integer(22)", "Integer(2)"],
+            ["Integer(23)", "Integer(1)"],
+        ],
+        "the fixture: two of Copied's chapters filed in `t` are also held in `o`, so by \
+         copies `o` has more"
+    );
+    let works = "SELECT * FROM work ORDER BY id";
+    let before = rows_of(&conn, works);
+    let columns = columns_of(&conn, "work");
+    let not_work =
+        |name: &str| name == "work" || name.starts_with("work_fts") || name == "structure_version";
+    let rest = every_table_but(&conn, not_work);
+    let schema = rows_of(&conn, ALL_BUT_THE_ENTRY_ADDRESS);
+
+    migrate_with(&conn, &MIGRATIONS[..42]).expect("migrates to 42");
+
+    assert_eq!(version(&conn).expect("reads the version"), 42);
+    let mut with = columns;
+    with.push("entry_libraries".to_owned());
+    assert_eq!(columns_of(&conn, "work"), with, "one column more");
+    let (kept, filed) = and_the_last_column(rows_of(&conn, works));
+    assert_eq!(kept, before, "every other column of every work as it was");
+    assert_eq!(
+        filed,
+        [
+            "Text(\"2,10\")",
+            "Text(\"2,10\")",
+            "Text(\"10\")",
+            "Text(\"2\")",
+            "Text(\"10\")",
+            "Null",
+            "Null"
+        ],
+        "Shared where two of its three chapters are, `s`, in both libraries; Nested \
+         in `o/n`, Ten's and reached by Two's `o`; Excluded in `o/x`, which `o`'s \
+         excludes keep from Two; Tie in Two, the lower of two even sets; Copied in \
+         Ten, where two of its chapters are filed, whatever holds their copies; no \
+         member, and the volume, in none"
+    );
+    assert_eq!(
+        every_table_but(&conn, not_work),
+        rest,
+        "every other table's rows"
+    );
+    assert_eq!(
+        rows_of(&conn, ALL_BUT_THE_ENTRY_ADDRESS),
+        schema,
+        "and its schema"
+    );
+}
+
+/// A store holding no chapter entry gains the column, text with no foreign
+/// key, NULL on every work, and the address index, and nothing else changes:
+/// no row, no trigger's. A build at 41 then refuses the store.
+#[test]
+fn migration_42_leaves_a_store_with_no_entry_unchanged_but_the_column() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..41]).expect("migrates to 41");
+    conn.execute_batch(
+        "INSERT INTO library (id, name) VALUES (1, 'One');
+         INSERT INTO root (id, path) VALUES (10, '/one');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 10);
+         INSERT INTO series (id, sort_title) VALUES (1, 'Alpha');
+         INSERT INTO work (id, content_key, slug, title, reading, hub, series_id, volume)
+         VALUES (1, 'k1', 'alpha-v01', 'Alpha v01', 'rtl', 'raw', 1, 1.0),
+                (2, 'k2', 'alpha-c001', 'Alpha - c001', 'rtl', 'raw', 1, NULL),
+                (3, 'k3', 'a-book', 'A Book', 'ltr', 'raw', NULL, NULL);
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (10, 1, 'raw', 'Raw'), (20, 2, 'raw', 'Raw'), (30, 3, 'raw', 'Raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 10, 0, '/one/Alpha/v01.cbz', 'v1', 90, 10),
+                (2, 20, 0, '/one/Alpha/c001.cbz', 'c1', 20, 10),
+                (3, 30, 0, '/one/A Book.cbz', 'b1', 120, 10);
+         INSERT INTO progress (user_id, work_id, edition, slot) VALUES (1, 2, 'raw', 3);",
+    )
+    .expect("seeds a schema-41 store with no entry");
+    let works = "SELECT * FROM work ORDER BY id";
+    let before = rows_of(&conn, works);
+    let rest = every_table_but(&conn, |name| name == "work");
+    let schema = rows_of(&conn, ALL_BUT_THE_ENTRY_ADDRESS);
+
+    migrate_with(&conn, &MIGRATIONS[..42]).expect("migrates to 42");
+
+    assert_eq!(version(&conn).expect("reads the version"), 42);
+    let (kept, filed) = and_the_last_column(rows_of(&conn, works));
+    assert_eq!(kept, before, "every work as it was");
+    assert_eq!(filed, ["Null", "Null", "Null"], "and in no entry's library");
+    assert_eq!(
+        every_table_but(&conn, |name| name == "work"),
+        rest,
+        "every other table's rows, those triggers on `work` write included"
+    );
+    assert_eq!(
+        rows_of(&conn, ALL_BUT_THE_ENTRY_ADDRESS),
+        schema,
+        "every other object"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT il.name, il.\"unique\", il.partial, m.sql LIKE '%WHERE chapter_entry = 1'
+               FROM pragma_index_list('work') il
+               JOIN sqlite_master m ON m.name = il.name
+              WHERE il.name IN ('work_chapter_entry', 'work_entry_address')"
+        ),
+        [[
+            "Text(\"work_entry_address\")",
+            "Integer(0)",
+            "Integer(1)",
+            "Integer(1)"
+        ]],
+        "the series-only index replaced by one over entries, not UNIQUE"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT name FROM pragma_index_info('work_entry_address') ORDER BY seqno"
+        ),
+        [["Text(\"series_id\")"], ["Text(\"entry_libraries\")"]],
+        "on the address"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT type FROM pragma_table_info('work') WHERE name = 'entry_libraries'"
+        ),
+        [["Text(\"TEXT\")"]],
+        "the address is text, a set's ids joined"
+    );
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT \"table\" FROM pragma_foreign_key_list('work')
+              WHERE \"from\" = 'entry_libraries'"
+        ),
+        Vec::<Vec<String>>::new(),
+        "no foreign key: a set is no one reference, and a deleted library's id stays in it"
+    );
+    let refused = migrate_with(&conn, &MIGRATIONS[..41]).expect_err("a build at 41 refuses it");
+    assert!(
+        refused.contains("version 42") && refused.contains("newer taiyaku"),
+        "as written by a newer build: {refused}"
     );
 }
 

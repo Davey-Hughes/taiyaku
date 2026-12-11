@@ -537,9 +537,28 @@ What a placement does:
 
 ### 6. The chapter entry
 
-- One per series, listed after the last volume (owner, 2026-11-15 and
-  2026-12-02). It holds every chapter §4 put in no volume, except an extra or
-  range listed between volumes (below), in number order, each number once (§5).
+- One per series per set of libraries reaching its directories, listed after
+  the last volume (owner, 2026-11-15 and 2026-12-02; per library, owner,
+  2026-12-09, "a"; per reaching set, owner, 2026-12-10, "b"), so a viewer of
+  two libraries that hold a series' chapters in directories of their own sees
+  two entries for one series. It holds every chapter §4 put in no volume,
+  except an extra or range listed between volumes (below), in number order,
+  each number once (§5).
+- **A loose chapter belongs to the entry of the libraries reaching the
+  directory its member is filed under** (owner, 2026-12-10, "b", replacing
+  2026-12-09's lowest-id library): each library holding that directory, or
+  holding a directory it sits inside whose excludes admit it
+  (overlapping-libraries decision 2; `reach::libraries_reaching`). So a
+  directory linked to two libraries, or nested inside another library's
+  directory, puts its chapters in one entry, which each of those libraries'
+  pages and a grant of each list whole, titled only by the chapters it
+  holds; each library's chapters elsewhere stay in its own entry. A library's
+  page lists one entry for the series per set among the directories it
+  reaches that hold the series' chapters, and no tile yet says which
+  libraries an entry belongs to (O848). A byte-identical chapter in two
+  libraries' directories stays one member, filed by its primary directory
+  (overlapping-libraries decisions 12 and 14; owner, 2026-12-09); the other
+  library sees that entry narrowed to the copy (O835).
 - It grows as chapters arrive, shrinks as a volume collects them, and goes when
   it is empty (parent `:182-184`).
 - **It lists after the last volume and never stands as the series cover while a
@@ -548,7 +567,16 @@ What a placement does:
 - **It keeps its work row** however its chapters change, so positions and notes
   stay on it. Found by a path in its hub edition, an entry whose chapters all
   changed in one derive would get a new row; it needs an address of its own, as
-  a volume has (Constraints).
+  a volume has (Constraints). The address is its series and its set of
+  libraries (`work.entry_libraries`, the ids ascending, joined by commas;
+  migration 42). An entry takes another entry's row by its files only where no
+  entry stands at that row's address in the same derive, as after a Move or a
+  link gave every chapter the row held another set. A deleted library's id
+  stays in the address, and ids are never reused, so no entry stands there
+  again and the row is found only by its files; where every chapter it held
+  also changed, nothing finds it, and the entries its chapters joined take new
+  rows while it keeps its slug and readers (owner, 2026-12-10, accepting
+  that).
 - **Its title names its range**, as in the owner's sketch, "Chapters after
   volume 3, up to 51". Chapters from a stretch whose volume is not held land
   here too (parent `:211-216`), so the range can have a gap. The wording is the
@@ -876,6 +904,36 @@ For the owner to check:
    derive's `Chaptered - v03 - c9` fixtures change (`derive/tests.rs:41-42`).
    The copies PR should merge as designed; 5c then changes this behaviour, and a
    series with no volume held shows one chapter entry (§6).
+3. **Overlapping-libraries design, decision 4, and §1's first bullet and Move
+   sentence** (`2026-11-02-overlapping-libraries-design.md:30-35`,
+   `:280-282`, `:302-303`): series and editions are joined across all
+   libraries, a library "no longer decides what a work or a series is", and
+   moving a directory to another library "changes who sees it and nothing
+   else". The owner's ruling of 2026-12-09 ("a") gives each library its own
+   chapter entry for a series, and that of 2026-12-10 ("b") keys an entry by
+   the set of libraries reaching its directories, so for chapter entries alone
+   none of the three holds. Derive files a loose chapter under the set of
+   libraries reaching the directory its member is filed under, read afresh on
+   each derive, so any action that changes that set re-files the chapter into
+   another entry on the derive after it. Such actions include a Move; a link
+   or an unlink of the directory, by "Remove from this library" or by removing
+   a library that reaches it; adding or removing a directory nested inside
+   another library's directory, which takes the files under it and, when
+   removed, hands them back to the outer directory (overlapping-libraries §4's
+   hand-back); and an edit of an outer directory's excludes that changes what
+   it reaches. An exclude edit runs no derive, so its re-filing waits for the
+   next derive, and meanwhile a library can see an entry narrowed (O835). Any
+   such re-filing can leave two things on the old entry: places anchored on
+   the chapters that leave (O801), and, where those chapters are all of one
+   edition key there, that edition, kept on the row, so a library of their new
+   set can list the row under a title naming chapters it cannot see (O243's
+   shape (c); O835). Where a library is deleted, its id stays in its entries'
+   addresses, which no entry stands at again, so such a row is found only by
+   its files (O801). Series, volumes, editions and copies are still joined
+   across libraries. The same rulings turned §6's "one per series" into one
+   per series per set of reaching libraries; on 2026-12-10 the owner replaced
+   2026-12-09's answer, the lowest-id library linked to the directory, with
+   the set.
 
 Checked, with no conflict: scanner spec §7
 (`2026-08-14-library-scanner-design.md:282-291`) was already reversed by the

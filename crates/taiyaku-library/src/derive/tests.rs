@@ -2259,7 +2259,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
             Some(2.0),
             None,
             Some("Ignored"),
-            false,
+            None,
             1,
             "a/x.cbz"
         ),
@@ -2273,7 +2273,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
     // With no volume, the captured title comes before the path, so two
     // translations a rule titles alike are one work.
     assert_eq!(
-        derive::own_key(Some("Alpha"), None, None, Some("Book"), false, 1, "a/y.cbz"),
+        derive::own_key(Some("Alpha"), None, None, Some("Book"), None, 1, "a/y.cbz"),
         (
             Some("Alpha".to_string()),
             None,
@@ -2282,7 +2282,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
         ),
     );
     assert_eq!(
-        derive::own_key(Some("Alpha"), None, None, None, false, 1, "a/z.cbz"),
+        derive::own_key(Some("Alpha"), None, None, None, None, 1, "a/z.cbz"),
         (
             Some("Alpha".to_string()),
             None,
@@ -2294,7 +2294,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
     // paths in unrelated roots stay apart, while an explicit title capture
     // under the same parent scope still groups across roots.
     assert_eq!(
-        derive::own_key(None, None, None, None, false, 1, "raw-mono"),
+        derive::own_key(None, None, None, None, None, 1, "raw-mono"),
         (
             None,
             None,
@@ -2306,7 +2306,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
         ),
     );
     assert_eq!(
-        derive::own_key(None, None, None, None, false, 2, "raw-mono"),
+        derive::own_key(None, None, None, None, None, 2, "raw-mono"),
         (
             None,
             None,
@@ -2318,7 +2318,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
         ),
     );
     assert_eq!(
-        derive::own_key(None, None, None, None, false, 1, ""),
+        derive::own_key(None, None, None, None, None, 1, ""),
         (
             None,
             None,
@@ -2330,8 +2330,8 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
         ),
     );
     assert_ne!(
-        derive::own_key(None, None, None, None, false, 1, ""),
-        derive::own_key(None, None, None, None, false, 2, ""),
+        derive::own_key(None, None, None, None, None, 1, ""),
+        derive::own_key(None, None, None, None, None, 2, ""),
     );
     assert_eq!(
         derive::own_key(
@@ -2339,7 +2339,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
             None,
             None,
             Some("Stone"),
-            false,
+            None,
             1,
             "Author/Stone [en]/a.cbz"
         ),
@@ -2348,7 +2348,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
             None,
             None,
             Some("Stone"),
-            false,
+            None,
             2,
             "Author/Stone [ko]/b.cbz"
         ),
@@ -2362,7 +2362,7 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
             None,
             None,
             Some("Book"),
-            true,
+            Some(&[1]),
             1,
             "a/c001.cbz"
         ),
@@ -2370,11 +2370,11 @@ fn an_entrys_own_key_takes_its_volume_else_its_captured_title_else_its_path() {
             Some("Alpha".to_string()),
             None,
             None,
-            Some(derive::Alone::Chapters),
+            Some(derive::Alone::Chapters { libraries: vec![1] }),
         ),
     );
     assert_eq!(
-        derive::own_key(None, None, None, None, true, 1, "c001.cbz"),
+        derive::own_key(None, None, None, None, Some(&[1]), 1, "c001.cbz"),
         (
             None,
             None,
@@ -2398,7 +2398,7 @@ fn own_keys_sort_volume_less_first_then_by_volume_and_keep_half_volumes_apart() 
         .iter()
         .map(|&volume| {
             (
-                derive::own_key(Some("Alpha"), volume, None, None, false, 1, "a/x.cbz"),
+                derive::own_key(Some("Alpha"), volume, None, None, None, 1, "a/x.cbz"),
                 volume,
             )
         })
@@ -2409,8 +2409,8 @@ fn own_keys_sort_volume_less_first_then_by_volume_and_keep_half_volumes_apart() 
     // A half-volume is a volume of its own ("omnibus and half-volumes exist"),
     // not more pages of the whole one below it.
     assert_ne!(
-        derive::own_key(Some("Alpha"), Some(1.0), None, None, false, 1, "a/x.cbz"),
-        derive::own_key(Some("Alpha"), Some(1.5), None, None, false, 1, "a/x.cbz"),
+        derive::own_key(Some("Alpha"), Some(1.0), None, None, None, 1, "a/x.cbz"),
+        derive::own_key(Some("Alpha"), Some(1.5), None, None, None, 1, "a/x.cbz"),
     );
 }
 
@@ -2452,14 +2452,14 @@ fn every_candidate_place_files_sits_under_its_own_key() {
     else {
         panic!("nothing cancels the read");
     };
-    let matched = &setup.matched;
+    let (matched, reaching) = (&setup.matched, &setup.reaching);
     let own: BTreeMap<(i64, String), derive::GroupKey> = input
         .iter()
         .flat_map(|(root, kept)| {
             kept.iter().map(move |(seen, _)| {
                 (
                     (root.id, seen.entry.rel_path.clone()),
-                    derive::own_key_of(seen, root, matched),
+                    derive::own_key_of(seen, root, matched, reaching),
                 )
             })
         })
@@ -7857,6 +7857,7 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
         volume: Some(1.0),
         through: None,
         entry: false,
+        entry_address: None,
         editions: std::collections::BTreeMap::new(),
         shown_by: BTreeMap::new(),
         copy_of: BTreeMap::new(),
@@ -7971,6 +7972,7 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
         volume: Some(1.0),
         through: None,
         entry: false,
+        entry_address: None,
         editions: std::collections::BTreeMap::new(),
         shown_by: BTreeMap::new(),
         copy_of: BTreeMap::new(),
@@ -10843,6 +10845,7 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
         volume: Some(1.0),
         through: None,
         entry: false,
+        entry_address: None,
         editions: BTreeMap::new(),
         shown_by: BTreeMap::new(),
         copy_of: BTreeMap::new(),
@@ -13834,8 +13837,9 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP TABLE fingerprint_reading;
-         DROP INDEX work_chapter_entry;
+        "DROP INDEX work_entry_address;
+         ALTER TABLE work DROP COLUMN entry_libraries;
+         DROP TABLE fingerprint_reading;
          ALTER TABLE work DROP COLUMN chapter_entry;
          ALTER TABLE member DROP COLUMN copy_chapter;
          ALTER TABLE progress DROP COLUMN end_observation;

@@ -64,6 +64,25 @@ pub(crate) fn member_root_ids(conn: &Connection) -> Vec<i64> {
         .expect("rows")
 }
 
+/// A chapter entry's address (`work.entry_libraries`) by its libraries'
+/// names joined by `+`, an id no library holds as `#<id>`, so an assertion
+/// reads which libraries an entry is keyed by; `None` off an entry.
+pub(crate) fn libraries_named(conn: &Connection, address: Option<&str>) -> Option<String> {
+    let names: Vec<String> = (address?.split(','))
+        .map(|id| {
+            let id: i64 = id.parse().expect("an address holds library ids");
+            rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT name FROM library WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            ))
+            .expect("reads a library's name")
+            .unwrap_or_else(|| format!("#{id}"))
+        })
+        .collect();
+    Some(names.join("+"))
+}
+
 /// The one member's `(root_id, path)`.
 pub(crate) fn the_member(conn: &Connection) -> (Option<i64>, String) {
     conn.query_row("SELECT root_id, path FROM member", [], |r| {
