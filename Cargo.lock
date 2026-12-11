@@ -1012,9 +1012,9 @@ dependencies = [
 
 [[package]]
 name = "haiyaku"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7eac0a2c898189684d917990a5b7d292361957f779d1a9e86872b2592a787c38"
+checksum = "d35e516b09fe202a036f35b3bd0ada671b355b17cbbbd97812f3648a6675838b"
 dependencies = [
  "rusqlite",
  "sha2",

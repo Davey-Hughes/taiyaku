@@ -235,8 +235,9 @@ measured and nothing is inferred from it about the ten-minute budget — and
 `haiyaku` 0.2 in it too since the character cards PR, with no default
 features, which added one package to `Cargo.lock`, haiyaku 0.2.0 from
 crates.io, the `rusqlite` and `sha2` it depends on being the versions already
-locked, and haiyaku 0.2.1 since O653 and 0.2.2 since O676, neither of which
-moved another package in the lock —
+locked, and haiyaku 0.2.1 since O653, 0.2.2 since O676 and 0.2.3, 0.2.2's
+code under a new number, since haiyaku's crate was recreated on crates.io on
+2026-12-10, none of which moved another package in the lock —
 `wasm-bindgen` in the binding, `react`, `react-router` and `vite` in `web/` —
 `react-router` (8.3.0) **the first runtime dependency beyond React since the
 project began**, kept over a fifty-line hand-rolled router that spec C1 §13
