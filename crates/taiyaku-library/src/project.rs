@@ -207,9 +207,10 @@ fn alignments_for(conn: &Connection, work_id: i64) -> Result<Vec<Alignment>, Str
         let solver = match solver_hash {
             Some(hash) => Some(SolverInfo {
                 hash,
-                floor: solver_floor
-                    .ok_or_else(|| format!("alignment {id} has a solver hash but no floor"))?
-                    as f32,
+                floor: stored_f32(
+                    solver_floor
+                        .ok_or_else(|| format!("alignment {id} has a solver hash but no floor"))?,
+                ),
             }),
             None => None,
         };
@@ -331,10 +332,19 @@ fn run_entry(columns: RunColumns) -> Result<RunEntry, String> {
     Ok(RunEntry {
         a,
         b,
-        margin: margin.map(|m| m as f32),
+        margin: margin.map(stored_f32),
         by: by.as_deref().map(parse_source).transpose()?,
         note,
     })
+}
+
+/// A `REAL` column the import writes from an `f32`, read back at that width.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the import widens an f32 into the column, so narrowing gives it back exactly"
+)]
+fn stored_f32(stored: f64) -> f32 {
+    stored as f32
 }
 
 pub(crate) fn parse_direction(text: &str) -> Result<Direction, String> {

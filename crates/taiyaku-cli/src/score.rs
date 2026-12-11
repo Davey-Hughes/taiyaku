@@ -1,6 +1,6 @@
 //! What a detector found, against what a person drew.
 //!
-//! **Five outcomes per truth box, not an IoU pass or fail** — one-to-one,
+//! **Five outcomes per truth box, not an `IoU` pass or fail** — one-to-one,
 //! merged, split, fragment, missed — and the reason is recorded rather than
 //! assumed. The detector's two known failure modes both
 //! score as a flat miss under IoU@0.5 and it cannot tell them apart:
@@ -14,6 +14,8 @@
 //!
 //! Native-only, and not in `taiyaku-core`: nothing in the browser scores
 //! anything, and putting it there would be speculative.
+
+use std::fmt::Write as _;
 
 use taiyaku_core::{Kind, Region, TruthRegion};
 
@@ -287,9 +289,10 @@ impl Report {
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!(
+        let _ = writeln!(
+            out,
             "pages={} 1:1={} merged={} split={} fragment={} missed={} spurious={} ({:.2}/page) \
-             ignored={}\n",
+             ignored={}",
             self.pages,
             self.one_to_one,
             self.merged,
@@ -299,7 +302,7 @@ impl Report {
             self.spurious,
             self.spurious_per_page(),
             self.ignored,
-        ));
+        );
         for (kind, tally) in &self.by_kind {
             let recall = if tally.total == 0 {
                 0.0
@@ -312,10 +315,11 @@ impl Report {
                     tally.found as f64 / tally.total as f64
                 }
             };
-            out.push_str(&format!(
-                "  {kind:?} recall={recall:.2} ({}/{})\n",
+            let _ = writeln!(
+                out,
+                "  {kind:?} recall={recall:.2} ({}/{})",
                 tally.found, tally.total
-            ));
+            );
         }
         out
     }

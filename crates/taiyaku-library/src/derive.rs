@@ -2297,7 +2297,7 @@ impl Seen {
     /// unmounted share reports one missing volume rather than a missing volume
     /// and every chapter directory inside it.
     fn produces(&self, beneath: &BTreeSet<String>) -> Produces {
-        if !self.entry.pages.is_some_and(|pages| pages > 0) {
+        if self.entry.pages.is_none_or(|pages| pages == 0) {
             return Produces::Nothing;
         }
         // A volume-less directory holding another root's directory contains it:
@@ -2445,7 +2445,7 @@ fn hashes(seen: &Seen) -> bool {
 /// entry makes no structure: [`admit`] or [`classify`] counts it, nothing
 /// hashes or writes it, and it claims nothing beneath it.
 fn holds_no_pages(entry: &Entry) -> bool {
-    !entry.pages.is_some_and(|pages| pages > 0)
+    entry.pages.is_none_or(|pages| pages == 0)
 }
 
 /// A loose chapter by its reading: a chapter with no volume, or with one where
@@ -2987,13 +2987,12 @@ pub(crate) fn parent_of(rel_path: &str) -> &str {
 /// one exists.
 fn reconcile_series(conn: &Connection, sort_title: &str) -> Result<i64, String> {
     let held = series_id_of(conn, sort_title)?;
-    let series_id = match held {
-        Some(id) => id,
-        None => {
-            conn.execute("INSERT INTO series (sort_title) VALUES (?1)", [sort_title])
-                .map_err(|e| format!("inserting the series `{sort_title}`: {e}"))?;
-            conn.last_insert_rowid()
-        }
+    let series_id = if let Some(id) = held {
+        id
+    } else {
+        conn.execute("INSERT INTO series (sort_title) VALUES (?1)", [sort_title])
+            .map_err(|e| format!("inserting the series `{sort_title}`: {e}"))?;
+        conn.last_insert_rowid()
     };
     // **Only onto a series holding no title — O114.** A correction through
     // `librarydoc::set_series_titles` replaces the whole set and may drop this
@@ -4253,12 +4252,13 @@ fn retire(
     documents: Documents,
     report: &mut DeriveReport,
 ) -> Result<BTreeMap<i64, Vec<String>>, String> {
+    type Row = (i64, i64, String, String, bool, String, String, Option<i64>);
+    type Held = (i64, bool, bool, Vec<(String, String, Option<i64>)>);
     let mut retired: BTreeMap<i64, Vec<String>> = BTreeMap::new();
     if !may_retire(conn, wrote, hubs)? {
         return Ok(retired);
     }
     let failed = |e: rusqlite::Error| format!("reading which editions hold spares: {e}");
-    type Row = (i64, i64, String, String, bool, String, String, Option<i64>);
     let rows: Vec<Row> = conn
         .prepare(
             "SELECT e.id, e.work_id, e.key, w.hub, e.copy_of IS NOT NULL,
@@ -4286,7 +4286,6 @@ fn retire(
     // Each edition this derive did not write, by `(work, key)`: its id,
     // whether it is its work's hub, whether it was stored as a copy shown as
     // an edition of its own, and its members' paths, digests and directories.
-    type Held = (i64, bool, bool, Vec<(String, String, Option<i64>)>);
     let mut editions: BTreeMap<(i64, String), Held> = BTreeMap::new();
     for (id, work, key, hub, is_copy, sha256, path, root_id) in rows {
         if written_editions.contains(&(work, key.clone())) {
@@ -5916,6 +5915,10 @@ fn write_spares(conn: &Connection, work_id: i64, group: &Group) -> Result<(), St
 /// it goes, and `taiyaku align` or `taiyaku credits --write` measures the
 /// shown copy again. A page both files show alike, as the first copy of a
 /// stitched edition does, keeps its flags (copies spec §6).
+#[expect(
+    clippy::similar_names,
+    reason = "spared holds what the spares statement reads, as held does for members"
+)]
 fn drop_flags_off_old_copies(
     conn: &Connection,
     work_id: i64,

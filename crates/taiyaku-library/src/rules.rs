@@ -298,6 +298,7 @@ impl Resolved {
     /// The last volume of a range (`v01-03` is volume 1 through 3), read by
     /// the built-in volume rule with `volume`. Any later rule that sets the
     /// volume clears it, since a range belongs to the volume read with it.
+    #[must_use]
     pub fn through(&self) -> Option<f64> {
         self.through
     }
@@ -1136,14 +1137,13 @@ pub struct RulePatch {
 /// Returns an error if SQLite refuses reading the current maximum ordinal or
 /// refuses the insert — a foreign key violation on `root_id` among them.
 pub fn create(conn: &Connection, new: &NewRule) -> Result<i64, String> {
-    let ordinal = match new.ordinal {
-        Some(ordinal) => ordinal,
-        None => {
-            let max: Option<i64> = conn
-                .query_row("SELECT MAX(ordinal) FROM rule", [], |r| r.get(0))
-                .map_err(|e| format!("reading the current maximum ordinal: {e}"))?;
-            max.map_or(0, |m| m.saturating_add(1))
-        }
+    let ordinal = if let Some(ordinal) = new.ordinal {
+        ordinal
+    } else {
+        let max: Option<i64> = conn
+            .query_row("SELECT MAX(ordinal) FROM rule", [], |r| r.get(0))
+            .map_err(|e| format!("reading the current maximum ordinal: {e}"))?;
+        max.map_or(0, |m| m.saturating_add(1))
     };
     conn.execute(
         "INSERT INTO rule (ordinal, enabled, root_id, kind, pattern, match_on, \

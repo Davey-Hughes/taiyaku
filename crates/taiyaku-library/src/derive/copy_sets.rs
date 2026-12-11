@@ -292,6 +292,10 @@ fn folded(series: &str) -> String {
 /// group never moves, though it may host; no set holds both files of a split
 /// pair. Pairs go best first, then by their files, so the order they were
 /// stored in decides nothing; each mover's edition joins its host's set.
+#[expect(
+    clippy::similar_names,
+    reason = "seats and sets are two of this module's domain words"
+)]
 fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Result<Linked, String> {
     let failed = |e: rusqlite::Error| format!("reading which copies pairs find: {e}");
     let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
@@ -463,12 +467,12 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
         {
             continue;
         }
-        let lost = std::mem::take(&mut sets[lose]);
-        for side in &lost.sides {
+        let losing = std::mem::take(&mut sets[lose]);
+        for side in &losing.sides {
             of.insert(side.clone(), win);
         }
-        sets[win].sides.extend(lost.sides);
-        sets[win].applied.extend(lost.applied);
+        sets[win].sides.extend(losing.sides);
+        sets[win].applied.extend(losing.applied);
         sets[win].applied.push(at);
     }
 
@@ -983,6 +987,10 @@ fn separated_by(
 /// hold one copy's bytes too, and the copy it shows is not the one the set's
 /// work shows. Of two holding as much, the lower edition id, so the hold
 /// names one copy on every derive while the pause stands.
+#[expect(
+    clippy::similar_names,
+    reason = "spared holds what the spares statement reads, as held does for members"
+)]
 fn shown_now(
     conn: &Connection,
     key: &str,

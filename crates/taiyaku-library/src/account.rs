@@ -10,6 +10,8 @@
 //!
 //! Spec A2 is the design; `docs/superpowers/specs/2026-08-14-library-auth-design.md`.
 
+use std::fmt::Write as _;
+
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::credential;
@@ -145,6 +147,7 @@ pub enum Access {
 impl Access {
     /// Whether a directory is inside this access: one the granted libraries
     /// reach.
+    #[must_use]
     pub fn allows(&self, root_id: i64) -> bool {
         match self {
             Access::Every => true,
@@ -155,6 +158,7 @@ impl Access {
     /// Whether this access was granted `library`, which is what lists it and
     /// opens its page. Reaching one of its directories through another library
     /// does not.
+    #[must_use]
     pub fn grants(&self, library: i64) -> bool {
         match self {
             Access::Every => true,
@@ -165,6 +169,7 @@ impl Access {
     /// `roots` alone, granting no library: for a test that asks only which
     /// books a set of directories shows.
     #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
     pub fn roots(roots: Vec<i64>) -> Self {
         Access::Only {
             roots,
@@ -192,6 +197,7 @@ impl Access {
     }
 
     /// The values one [`Access::grant_clause`] binds, in hole order.
+    #[must_use]
     pub fn bound(&self) -> &[i64] {
         match self {
             Access::Every => &[],
@@ -1281,10 +1287,10 @@ pub fn update(
             }
             let mut named = format!("updating account {id}");
             if let Some(role) = &patch.role {
-                named.push_str(&format!(", role `{role}`"));
+                let _ = write!(named, ", role `{role}`");
             }
             if let Some(name) = &patch.name {
-                named.push_str(&format!(", name `{name}`"));
+                let _ = write!(named, ", name `{name}`");
             }
             // **`Unusable`, not `Failed`.** Everything this statement can
             // refuse is the caller's own input — the `CHECK` on `role`, the
@@ -1670,13 +1676,18 @@ fn count_for(conn: &Connection, id: i64, name: String) -> Result<Removal, String
                 (SELECT COUNT(*) FROM user_library WHERE user_id = ?1)",
         params![id],
         |row| {
+            let count = |at: usize| {
+                let n = row.get::<_, i64>(at)?;
+                usize::try_from(n.unsigned_abs())
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(at, n))
+            };
             Ok(Removal {
                 name,
-                positions: row.get::<_, i64>(0)?.unsigned_abs() as usize,
-                notes: row.get::<_, i64>(1)?.unsigned_abs() as usize,
-                sessions: row.get::<_, i64>(2)?.unsigned_abs() as usize,
-                keys: row.get::<_, i64>(3)?.unsigned_abs() as usize,
-                grants: row.get::<_, i64>(4)?.unsigned_abs() as usize,
+                positions: count(0)?,
+                notes: count(1)?,
+                sessions: count(2)?,
+                keys: count(3)?,
+                grants: count(4)?,
             })
         },
     )
