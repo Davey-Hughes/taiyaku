@@ -2353,7 +2353,7 @@ fn any_beneath(claims: &BTreeSet<String>, rel_path: &str) -> bool {
 ///
 /// The answer is the same when [`Seen::produces`] is asked again over the
 /// finished set — every descendant of an entry is decided before that entry
-/// is, and nothing is ever removed — which is why [`derive`]'s second pass
+/// is, and nothing is ever removed — which is why [`derive()`]'s second pass
 /// re-asks rather than carrying a second structure of outcomes alongside.
 fn claims_of(seen: &[Seen]) -> BTreeSet<String> {
     let mut claims: BTreeSet<String> = BTreeSet::new();
@@ -6069,7 +6069,7 @@ pub struct Loose {
 ///
 /// **The match pass uses the same claim rules as derive.** This function reuses
 /// [`entries`], [`admit`], [`Seen::claims_subtree`] and [`nested_in_claim`],
-/// the same primitives [`derive`] itself walks with, rather than restating
+/// the same primitives [`derive()`] itself walks with, rather than restating
 /// their judgement: the suppression in particular is the part a second
 /// implementation would have to get identically right to avoid matching a
 /// volume's own chapter subdirectories as loose chapters.
@@ -6080,7 +6080,7 @@ pub struct Loose {
 ///
 /// # Errors
 ///
-/// Returns an error under the same conditions [`derive`] does: the rules or
+/// Returns an error under the same conditions [`derive()`] does: the rules or
 /// roots cannot be read, or a `scan_entry` row will not project.
 pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
     let (engine, _complaints) = Engine::load(conn)?;
@@ -6219,7 +6219,7 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
 ///
 /// # Errors
 ///
-/// Returns an error under the same conditions [`derive`] does: the rules or
+/// Returns an error under the same conditions [`derive()`] does: the rules or
 /// roots cannot be read, or a `scan_entry` row will not project.
 pub(crate) fn rel_paths_for_series(
     conn: &Connection,

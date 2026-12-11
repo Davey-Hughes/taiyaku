@@ -803,7 +803,7 @@ fn slugify(title: &str) -> String {
 ///
 /// One rule for a work's slug ([`slugify`]) and an edition key (O262), so
 /// neither loses a letter outside ASCII. As an edition key, the suffix
-/// `"Full Color Edition"` that [`crate::proposals::raise_edition_of`]'s
+/// `"Full Color Edition"` that `crate::proposals::raise_edition_of`'s
 /// `reason` quotes becomes `"full-color-edition"`, so the key an accept writes
 /// names the edition the proposal named.
 pub(crate) fn slug_token(s: &str) -> String {

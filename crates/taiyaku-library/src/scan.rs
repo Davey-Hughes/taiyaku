@@ -526,8 +526,8 @@ pub fn add_root_checked_in(
 /// [`vetted`] refuses it, or if the library it would join cannot be named (an
 /// [`InLibrary::Id`] no library holds is one) — every one of those is this
 /// caller's own mistake, an `error` a person can act on. A path the library
-/// already holds is refused as one, `<path> is already a directory of the
-/// library `<name>``, and not as inside itself, which is what the nesting
+/// already holds is refused as one, `` <path> is already a directory of the
+/// library `<name>` ``, and not as inside itself, which is what the nesting
 /// check alone would say of an equal path; so is a path another library
 /// holds, sent as [`InLibrary::Own`], naming every library that holds it.
 ///
