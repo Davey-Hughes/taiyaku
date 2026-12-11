@@ -440,6 +440,7 @@ pub(crate) fn record_absorbed(
 /// object, lacks `key`, or holds anything but a non-negative integer there:
 /// none of those declares a newer version, and each writer already has its
 /// own answer for such a file.
+#[must_use]
 pub fn declared_version(path: &Path, key: &str) -> Option<u64> {
     declared_in(&std::fs::read(path).ok()?, key)
 }

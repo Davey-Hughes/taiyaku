@@ -1283,6 +1283,10 @@ fn serve(args: &[String]) -> Result<(), String> {
     // path was read is a sidecar that landed in the wrong place. Trying to
     // tell a flag's *value* from a stray positional would need a table of
     // which flags take one, and would be wrong the next time a flag is added.
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "a case-blind match would refuse more command lines"
+    )]
     if paths.is_empty()
         && let Some(stray) = args.iter().find(|a| a.ends_with(".json"))
     {

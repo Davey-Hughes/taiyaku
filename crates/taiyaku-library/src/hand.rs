@@ -200,6 +200,11 @@ pub struct Saved {
 /// Returns an error if `work_id` names no work, if projecting the document
 /// fails, or if recording the marker fails. **Not** if the write fails: that
 /// is `persisted: false`.
+///
+/// # Panics
+///
+/// Panics if an address [`path_for`] answers has no parent directory. It
+/// cannot: each is a file name joined onto the root's `DIR`.
 pub fn save(conn: &Connection, work_id: i64) -> Result<Saved, String> {
     let keeps_documents = root_keeps_documents(conn, work_id)?;
     let doc = crate::librarydoc::of(conn, work_id)?;

@@ -230,6 +230,10 @@ impl Linking {
     /// joining the winner's host, unless that would move a held group, put
     /// two files under one key or a split pair's two files in one component,
     /// or part a group's editions left behind.
+    #[expect(
+        clippy::similar_names,
+        reason = "won and lost hold the sides of the components win and lose index"
+    )]
     fn link(&mut self, ground: &Ground<'_>, at: usize) {
         let edge = &ground.edges[at];
         let (ca, cb) = (self.of[&edge.at[0]], self.of[&edge.at[1]]);

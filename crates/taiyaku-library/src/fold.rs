@@ -322,6 +322,10 @@ const DISCARDED: [(&str, &str); 6] = [
 /// A `BTreeMap` rather than a `HashMap` so [`absorb`]'s loop runs the same
 /// statements in the same order on every run, for `derive::superseded`'s own
 /// stated reason.
+#[expect(
+    clippy::similar_names,
+    reason = "spares and spared are the domain's word for spare copies, in two forms"
+)]
 fn edition_map(conn: &Connection, from_work: i64, into_work: i64) -> Result<Mapped, String> {
     let source = digests_by_edition(conn, from_work)?;
     let target = digests_by_edition(conn, into_work)?;
@@ -1813,6 +1817,10 @@ fn hand_clashes(
     {
         clashes.push(against("title", format!("`{ours}`"), format!("`{theirs}`")));
     }
+    #[expect(
+        clippy::float_cmp,
+        reason = "two hand-set volumes clash unless they are the same stored value"
+    )]
     if let (Some(ours), Some(theirs)) = (from.volume, into.volume)
         && ours != theirs
     {

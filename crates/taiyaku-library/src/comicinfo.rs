@@ -195,13 +195,14 @@ fn escape(text: &str) -> String {
 /// this function's `else` branch as `"inf"`, unchanged.
 fn number_text(volume: f64) -> String {
     if volume.fract() == 0.0 && volume.abs() < 1e15 {
-        format!("{:.0}", volume)
+        format!("{volume:.0}")
     } else {
         format!("{volume}")
     }
 }
 
 /// The document, as the bytes that go into the archive.
+#[must_use]
 pub fn xml(info: &ComicInfo) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n");
     let mut element = |name: &str, value: &str| {

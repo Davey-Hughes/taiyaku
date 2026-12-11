@@ -1865,6 +1865,7 @@ fn carry_documents(
 /// `removed` go: those directories, each directory nested in one and each
 /// directory around one. [`hand_back`] gives files to the nested ones and to
 /// the deepest directory around only; refusing the others is conservative.
+#[must_use]
 pub fn removal_touches(all: &[Root], removed: &[i64]) -> Vec<Root> {
     let gone: Vec<&Root> = all
         .iter()

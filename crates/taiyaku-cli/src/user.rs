@@ -384,9 +384,9 @@ fn key_list(args: &[String]) -> Result<(), String> {
     let user_id =
         account::id_of(&conn, user)?.ok_or_else(|| format!("no account named `{user}`"))?;
     for key in account::keys_of(&conn, user_id)? {
-        let used = key.last_used.unwrap_or_else(|| "never used".to_string());
+        let last_used = key.last_used.unwrap_or_else(|| "never used".to_string());
         println!(
-            "{} {}  created {}  last used {used}",
+            "{} {}  created {}  last used {last_used}",
             key.id, key.name, key.created
         );
     }

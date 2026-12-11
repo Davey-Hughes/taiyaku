@@ -38098,3 +38098,19 @@ binary's private items either way. Two measurements set its new flags.
   without: documenting the private item a public doc links to makes the link
   resolve but does not silence the lint. Hence `-A` for it, and not
   `-D warnings`.
+
+## O851: pedantic sites before and after library and cli (2026-12-10)
+
+The advisory pedantic step fails on nothing, so sites came back after #45 had
+taken it to 0. Each count here is `scripts/pedantic-sites.mjs`'s, over
+`cargo clippy --workspace --all-targets --all-features --message-format=json
+-- -W clippy::pedantic`: one site per file, line, column and lint, primary
+spans under `crates/` only. A site is in production code when the same
+command with `--lib --bins` in place of `--all-targets` reports it too.
+
+- **907 at #396, 226 in production code.** Measured for the plan of the
+  lint-warnings PRs. On main at #399 the production count was still 226.
+- **837 after this PR, 154 in production code.** The PR removes every
+  production site in `taiyaku-library` and `taiyaku-cli` but
+  `too_many_lines`, which the owner's rulings allow; `taiyaku-core` had none
+  at #399. The sites only test targets report are as many as at #399.

@@ -72,6 +72,7 @@ pub struct Planned {
 /// member that cannot be read, or is held under more than one directory, is
 /// skipped.
 pub fn plan(conn: &Connection, work_id: i64) -> Result<Vec<Planned>, String> {
+    type Row = (i64, String, u32, String, String, Option<String>);
     // A member held under more than one directory is left out, as an
     // unreadable one is: a stamp rewrites the file at `member.path` only, so
     // the copies would differ and the next derive would split the one member
@@ -89,7 +90,6 @@ pub fn plan(conn: &Connection, work_id: i64) -> Result<Vec<Planned>, String> {
         )
         .map_err(|e| format!("preparing this work's members: {e}"))?;
 
-    type Row = (i64, String, u32, String, String, Option<String>);
     let rows: Vec<Row> = stmt
         .query_map([work_id], |row| {
             Ok((

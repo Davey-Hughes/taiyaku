@@ -131,6 +131,10 @@ pub struct SeriesTitle {
     pub primary: bool,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "skip_serializing_if hands the field by reference"
+)]
 fn is_false(b: &bool) -> bool {
     !b
 }
@@ -513,7 +517,7 @@ fn credits_of(conn: &Connection, edition_id: i64) -> Result<Vec<Credit>, String>
 /// Only members with a chapter on record — listing every member would make
 /// this document as large as the archive list itself. The chapter is not
 /// always a person's: its `chapter_source`, written out with it, says whether
-/// it was set by hand or read from ComicInfo or the filename.
+/// it was set by hand or read from `ComicInfo` or the filename.
 fn members_meta_of(conn: &Connection, work_id: i64) -> Result<Vec<MemberMeta>, String> {
     let mut stmt = conn
         .prepare(
@@ -843,31 +847,28 @@ fn apply_series(
         .as_str();
     let reading = series.reading.map(direction_text);
 
-    let series_id = match find_series_by_title(conn, &series.titles)? {
-        Some(id) => {
-            // **Not `sort_title` — O114.** A series this document found by one
-            // of its titles keeps its `sort_title`, the key
-            // `derive::reconcile_series` finds it by. A series minted below has
-            // no scanned name, so it takes the primary title.
-            conn.execute(
-                "UPDATE series
+    let series_id = if let Some(id) = find_series_by_title(conn, &series.titles)? {
+        // **Not `sort_title` — O114.** A series this document found by one
+        // of its titles keeps its `sort_title`, the key
+        // `derive::reconcile_series` finds it by. A series minted below has
+        // no scanned name, so it takes the primary title.
+        conn.execute(
+            "UPDATE series
                     SET reading_hand = ?1,
                         reading      = COALESCE(?1, reading)
                   WHERE id = ?2",
-                params![reading, id],
-            )
-            .map_err(|e| format!("updating series {id}: {e}"))?;
-            id
-        }
-        None => {
-            conn.execute(
-                "INSERT INTO series (sort_title, reading, reading_hand)
+            params![reading, id],
+        )
+        .map_err(|e| format!("updating series {id}: {e}"))?;
+        id
+    } else {
+        conn.execute(
+            "INSERT INTO series (sort_title, reading, reading_hand)
                  VALUES (?1, ?2, ?2)",
-                params![sort_title, reading],
-            )
-            .map_err(|e| format!("inserting series: {e}"))?;
-            conn.last_insert_rowid()
-        }
+            params![sort_title, reading],
+        )
+        .map_err(|e| format!("inserting series: {e}"))?;
+        conn.last_insert_rowid()
     };
 
     for title in &series.titles {
@@ -973,7 +974,7 @@ fn series_of(conn: &Connection, work_id: i64) -> Result<Option<i64>, String> {
 /// rows with the rest. **Not** the same dependency `apply_series`' own
 /// `INSERT OR REPLACE` carries (see its comment): that one needs
 /// `recursive_triggers` because an `INSERT OR REPLACE` conflict is resolved by
-/// an *implicit* delete, which recursive_triggers is what gates — this
+/// an *implicit* delete, which `recursive_triggers` is what gates — this
 /// `DELETE` is explicit and needs no such gate.
 ///
 /// **Reached with a series to forget through `patch_work`'s own `series`

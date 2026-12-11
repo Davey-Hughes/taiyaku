@@ -924,6 +924,10 @@ fn position_resolves(
 }
 
 /// [`resolve_note`]'s rule: the page and half the note was written on.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "resolved takes it as a Resolves, whose position rule can fail"
+)]
 fn note_resolves(
     _: &Connection,
     _: (i64, &str),

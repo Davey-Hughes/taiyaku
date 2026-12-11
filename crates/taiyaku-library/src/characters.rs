@@ -167,6 +167,10 @@ impl Answer {
     }
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "skip_serializing_if hands the field by reference"
+)]
 fn is_zero(start: &isize) -> bool {
     *start == 0
 }
