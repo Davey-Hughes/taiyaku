@@ -37861,3 +37861,26 @@ chance, which is what the gate is for, in the server as here
   0.49565584854631506 for pack.
 - **Two rows:** O804, the Mangakakalot pages the join leaves apart, and
   O805, C′'s stated costs.
+
+## haiyaku 0.2.3 in the lock (2026-12-10)
+
+haiyaku's crate was deleted and recreated on crates.io, and the new crate
+holds only 0.2.3: 0.2.2's code under a new number, published on 2026-12-10
+from haiyaku's commit `03fdab8`. crates.io no longer has 0.2.2, so
+`Cargo.lock` moves haiyaku's entry to 0.2.3; `taiyaku-library`'s
+requirement, `"0.2.2"`, already admits it.
+
+- **Only haiyaku's two lines.** `cargo update -p haiyaku --precise 0.2.3`
+  moved haiyaku's version and checksum, and also tempfile 3.27.0's
+  `getrandom` edge, from 0.4.3 to 0.3.4. Both versions were already locked,
+  and both declare a rust-version within the 1.91 floor. That edge went
+  back, so the change is haiyaku's `version` and `checksum` lines alone.
+  `cargo metadata --locked` takes the lock as it stands, and
+  `cargo fetch --locked` downloaded 0.2.3 and checked it against the new
+  checksum, `d35e516b…`, which is the one crates.io gives for 0.2.3.
+- **The same dependencies.** 0.2.3 requires `rusqlite` ^0.43 and `sha2`
+  ^0.11, locked at 0.43.0 and 0.11.0 as before; each of its other
+  dependencies is optional and reached only through its default features,
+  which `taiyaku-library` turns off. The 0.2.2 and 0.2.3 sources differ in
+  the version, the commit `.cargo_vcs_info.json` records, and the
+  `Cargo.lock` haiyaku ships, which Cargo does not read for a dependency.
