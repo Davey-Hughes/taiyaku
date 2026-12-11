@@ -715,6 +715,9 @@ pub async fn serve(
     // O456, before the bind for the same reason: no scan of this server's
     // own has marked a directory it reads yet.
     let stopped = scheduler::count_last_end(&state.library);
+    // O638, before the bind for the same reason: no pass of this server's own
+    // has marked a file it reads yet.
+    fingerprint_pass::count_last_end(&state.library, stopped);
     // Before the bind, so the `listening` line below is never printed while a
     // signal would still kill the process outright.
     let stop = shutdown_signal();

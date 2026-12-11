@@ -6,6 +6,12 @@
 //! matching by content reaches. Rows are keyed by digest, so a copy or a
 //! rename of a file already read costs nothing. Design:
 //! `docs/superpowers/specs/2026-11-17-content-matching-fingerprints-design.md`.
+//!
+//! A pass records each digest it reads before its pages are read
+//! ([`mark_reading`]) and deletes the record once the read ends
+//! ([`unmark_reading`]), so a read the process's end cut is found by the next
+//! start ([`count_last_end`]), which stores the file unreadable for its build
+//! at [`schedule::CUT_READS`] (O638), as a scan's cut reads pause a directory.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +19,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 use taiyaku_read::Format;
 
-use crate::{derive, reach, scan};
+use crate::{derive, reach, scan, schedule};
 
 /// How much of a file's content a pass read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +429,158 @@ pub fn read(conn: &Connection, sha256: &str) -> Result<Option<Row>, String> {
         pages,
         prints,
     }))
+}
+
+/// A digest the pass is reading, or whose read a death has ended: one
+/// `fingerprint_reading` row (O638).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRecord {
+    pub sha256: String,
+    /// The file read.
+    pub path: PathBuf,
+    /// How many starts have counted its read cut by the server's end.
+    pub deaths: i64,
+    /// Marked by a read not yet ended, nor counted by a start since.
+    pub reading: bool,
+}
+
+/// Record that the pass is reading `sha256` from `path`, before any of its
+/// pages are read, keeping the deaths already counted, so a start finds it
+/// if the process ends before [`unmark_reading`] (O638).
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn mark_reading(conn: &Connection, sha256: &str, path: &Path) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO fingerprint_reading (sha256, path, deaths, reading_at)
+         VALUES (?1, ?2, 0, datetime('now'))
+         ON CONFLICT (sha256) DO UPDATE SET
+           path = excluded.path, reading_at = excluded.reading_at",
+        rusqlite::params![sha256, path.to_string_lossy()],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("recording that the pass reads {}: {e}", path.display()))
+}
+
+/// Delete `sha256`'s record, deaths and all, once the pass's read of it has
+/// ended, however it ended: an end that did not end the server resets the
+/// count (O638).
+///
+/// # Errors
+///
+/// If the store refuses the write.
+pub fn unmark_reading(conn: &Connection, sha256: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM fingerprint_reading WHERE sha256 = ?1",
+        [sha256],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("recording that the pass's read of {sha256} ended: {e}"))
+}
+
+/// Every read record, by digest.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub fn read_records(conn: &Connection) -> Result<Vec<ReadRecord>, String> {
+    conn.prepare(
+        "SELECT sha256, path, deaths, reading_at IS NOT NULL
+           FROM fingerprint_reading ORDER BY sha256",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| {
+            Ok(ReadRecord {
+                sha256: r.get(0)?,
+                path: PathBuf::from(r.get::<_, String>(1)?),
+                deaths: r.get(2)?,
+                reading: r.get(3)?,
+            })
+        })?
+        .collect()
+    })
+    .map_err(|e| format!("reading what the fingerprint pass was reading: {e}"))
+}
+
+/// A read the server's end cut, as a start counts it ([`count_last_end`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutRead {
+    pub path: PathBuf,
+    /// The deaths counted, this one included.
+    pub deaths: i64,
+    /// Stored unreadable for the build, the count at [`schedule::CUT_READS`].
+    pub stored: bool,
+}
+
+/// The reason a row stored at [`schedule::CUT_READS`] deaths gives.
+#[must_use]
+pub fn ended_the_server() -> String {
+    format!("reading it ended the server {} times", schedule::CUT_READS)
+}
+
+/// Count the reads the last server process's end cut, at the start, as
+/// [`scan::count_last_end`] counts a scan's (O638). After a clean stop
+/// (`stopped`), delete every record, so the limit counts deaths since it.
+/// Otherwise each record reading gains a death and stops reading; at
+/// [`schedule::CUT_READS`] its digest is stored unreadable under `version`
+/// for `build`, as a panic's read is, so [`due`] leaves it out, and the
+/// record goes. Sorted by path. All or none.
+///
+/// # Errors
+///
+/// If the store refuses a write.
+pub fn count_last_end(
+    conn: &Connection,
+    stopped: bool,
+    version: u32,
+    build: Option<&str>,
+) -> Result<Vec<CutRead>, String> {
+    let refused = |e: rusqlite::Error| format!("counting the fingerprint reads cut: {e}");
+    let tx = crate::Nested::open(conn, "count_fingerprint_reads").map_err(refused)?;
+    if stopped {
+        tx.execute("DELETE FROM fingerprint_reading", [])
+            .map_err(refused)?;
+        tx.commit().map_err(refused)?;
+        return Ok(Vec::new());
+    }
+    let counted: Vec<(String, String, i64)> = tx
+        .prepare(
+            "UPDATE fingerprint_reading SET deaths = deaths + 1, reading_at = NULL
+              WHERE reading_at IS NOT NULL RETURNING sha256, path, deaths",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .map_err(refused)?;
+    let mut cut = Vec::with_capacity(counted.len());
+    for (sha256, path, deaths) in counted {
+        let stored = deaths >= schedule::CUT_READS;
+        if stored {
+            store(
+                &tx,
+                &Row {
+                    sha256: sha256.clone(),
+                    version,
+                    outcome: Outcome::Unreadable,
+                    reason: Some(ended_the_server()),
+                    build: build.map(str::to_owned),
+                    pages: 0,
+                    prints: Vec::new(),
+                },
+            )?;
+            unmark_reading(&tx, &sha256)?;
+        }
+        cut.push(CutRead {
+            path: PathBuf::from(path),
+            deaths,
+            stored,
+        });
+    }
+    tx.commit().map_err(refused)?;
+    cut.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(cut)
 }
 
 /// Drop every row whose digest no claimed entry holds, in any directory, and

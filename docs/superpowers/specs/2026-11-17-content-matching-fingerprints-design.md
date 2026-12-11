@@ -170,6 +170,20 @@ pressed for it.
    new build. Neither a partial nor an unreadable file stops the pass, and the
    feed's count includes them.
 
+   *Added 2026-12-06 (O638):* a file whose read ends the server process, by a
+   native crash in a decoder or a kill for memory, stores no row, so every
+   start would read it again. The pass records each file it decodes, by
+   digest, before its pages are read (`fingerprint_reading`, migration 041)
+   and deletes the record once the read ends, however it ends. The server's
+   start, before the bind, counts each record it finds still reading as a
+   death of that file and says so on stderr; at three (`schedule::CUT_READS`,
+   O456's limit) it stores the file unreadable for this build, as a panic's
+   read is stored, so no later pass of the build reads it. A recorded clean
+   stop counts nothing and clears every count, as O456's does. A listing
+   holding a file with a death counted is read on one worker, so the next
+   death names that file alone. A death while the pass hashes a file listed
+   with no digest leaves no record.
+
 ## Left to the builder
 
 - The table's and columns' names, the blob layout and the migration number.
