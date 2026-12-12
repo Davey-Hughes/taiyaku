@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { PAGED_WORDS } from '../src/layouts'
 import type { ReaderModule } from '../src/module'
 import { bookLayoutModule } from '../src/modules/bookLayout'
+import { bookTextModule } from '../src/modules/bookText'
 import { fitModule } from '../src/modules/fit'
 import { layoutModule } from '../src/modules/layout'
 import { Settings } from '../src/Settings'
@@ -275,7 +276,7 @@ describe('Settings', () => {
     ])
   })
 
-  it("draws Page turning and two pages in the book's Layout section, unchecked by default", () => {
+  it("draws Page turning, two pages and Start chapters on a new page in the book's Layout section, each at its default", () => {
     const host = mount(
       <Settings
         visible
@@ -298,8 +299,64 @@ describe('Settings', () => {
     ).toEqual([
       ['Page turning', false],
       ['two pages', false],
+      ['Start chapters on a new page', true],
       ['hide translation', false],
     ])
+  })
+
+  it('a slice saved before the setting shows it on', () => {
+    const onChange = vi.fn()
+    const host = mount(
+      <Settings
+        visible
+        modules={[bookLayoutModule] as ReaderModule<unknown>[]}
+        prefs={{
+          'book-layout': {
+            mode: 'scroll',
+            paged: true,
+            twoPages: false,
+            hideTranslation: false,
+          },
+        }}
+        onChange={onChange}
+        onReset={vi.fn()}
+        onClose={vi.fn()}
+        onAccount={vi.fn()}
+      />,
+    )
+    const boxes = [
+      ...host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ]
+    expect(
+      boxes.map((box) => [box.closest('label')?.textContent, box.checked]),
+    ).toEqual([
+      ['Page turning', true],
+      ['two pages', false],
+      ['Start chapters on a new page', true],
+      ['hide translation', false],
+    ])
+    act(() => boxes[2].click())
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(onChange).toHaveBeenCalledWith('book-layout', 'chapterBreaks', false)
+  })
+
+  it('draws a declared number range as the box’s min and max', () => {
+    const host = mount(
+      <Settings
+        visible
+        modules={[bookTextModule] as ReaderModule<unknown>[]}
+        prefs={{}}
+        onChange={vi.fn()}
+        onReset={vi.fn()}
+        onClose={vi.fn()}
+        onAccount={vi.fn()}
+      />,
+    )
+    const size = [...host.querySelectorAll('label')]
+      .find((label) => label.textContent === 'text size')
+      ?.querySelector<HTMLInputElement>('input[type="number"]')
+    if (!size) throw new Error('no text size box')
+    expect([size.min, size.max]).toEqual(['12', '40'])
   })
 
   it('names the book’s paged switch by the top bar’s word for it, keeping a saved setting and storing a change under paged', () => {

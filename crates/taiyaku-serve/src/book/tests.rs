@@ -1403,8 +1403,14 @@ async fn a_books_marks_and_figures_are_sent_in_utf16() {
     );
     assert_eq!(
         en["figures"],
-        serde_json::json!([{"before": 1, "image": 1, "alt": "Map", "width": 1, "height": 1}]),
+        serde_json::json!([{"before": 1, "image": 1, "alt": "Map", "width": 1, "height": 1,
+            "document": 0}]),
         "the figure whose file is gone is left out"
+    );
+    assert_eq!(
+        en["document_starts"],
+        serde_json::json!([0]),
+        "a book of one document starts it at its first block"
     );
 }
 
@@ -1435,9 +1441,9 @@ async fn an_image_set_in_a_link_is_sent_with_the_link() {
     assert_eq!(
         en["figures"],
         serde_json::json!([
-            {"before": 1, "image": 1, "alt": "Ad", "width": 1, "height": 1,
+            {"before": 1, "image": 1, "alt": "Ad", "width": 1, "height": 1, "document": 0,
              "link": {"url": "https://example.com/", "note": false}},
-            {"before": 1, "image": 0, "alt": "Plain", "width": 1, "height": 1},
+            {"before": 1, "image": 0, "alt": "Plain", "width": 1, "height": 1, "document": 0},
         ])
     );
 }
@@ -1455,8 +1461,61 @@ async fn a_figure_that_is_its_documents_whole_content_is_sent_as_a_page() {
     assert_eq!(
         book["editions"]["en"]["figures"],
         serde_json::json!([{"before": 0, "image": 0, "alt": "Cover", "page": true,
-            "width": 1, "height": 1}]),
+            "width": 1, "height": 1, "document": 0}]),
         "an image that is its document's whole content is sent with \"page\": true"
+    );
+}
+
+#[tokio::test]
+async fn the_book_marks_where_each_document_starts() {
+    let tmp = crate::test_support::Fixture::new("book-document-starts");
+    epub_of(
+        &tmp,
+        "en.epub",
+        ("", ""),
+        &[
+            ("cover.xhtml", r#"<img src="cover.png" alt="Cover"/>"#),
+            (
+                "one.xhtml",
+                r#"<p>One.</p><p>Two.</p><img src="one.png" alt="One"/>"#,
+            ),
+            ("gone.xhtml", r#"<img src="gone.png" alt="Gone"/>"#),
+            (
+                "two.xhtml",
+                r#"<img src="two.png" alt="Two"/><p>Three.</p>"#,
+            ),
+            ("three.xhtml", "<p>Four.</p>"),
+        ],
+        &[
+            ("cover.png", &png(10)),
+            ("one.png", &png(100)),
+            ("two.png", &png(200)),
+        ],
+    );
+    let book = json_of(get(&one_book(&tmp, "en.epub"), reader()).await).await;
+    let en = &book["editions"]["en"];
+    assert_eq!(
+        en["document_starts"],
+        serde_json::json!([0, 0, 2, 3]),
+        "the cover and one.xhtml both start at block 0, two.xhtml with its image before \
+         block 2, three.xhtml, after the last figure, at its block 3; gone.xhtml, of nothing \
+         sent, is not numbered"
+    );
+    let figures: Vec<serde_json::Value> = en["figures"]
+        .as_array()
+        .expect("figures are sent")
+        .iter()
+        .map(|figure| serde_json::json!([figure["before"], figure["document"]]))
+        .collect();
+    assert_eq!(
+        figures,
+        [
+            serde_json::json!([0, 0]),
+            serde_json::json!([2, 1]),
+            serde_json::json!([2, 2]),
+        ],
+        "each figure, as (before, document), names the document it was read from, not the \
+         block it is set before"
     );
 }
 
@@ -1817,7 +1876,8 @@ async fn an_image_filed_in_a_folder_of_its_own_and_named_with_a_space_is_found_a
     let book = json_of(get(&state, reader()).await).await;
     assert_eq!(
         book["editions"]["en"]["figures"],
-        serde_json::json!([{"before": 1, "image": 1, "alt": "Map", "width": 1, "height": 1}]),
+        serde_json::json!([{"before": 1, "image": 1, "alt": "Map", "width": 1, "height": 1,
+            "document": 0}]),
         "the src, resolved against its document's folder and decoded, names the entry"
     );
     let response = image(&state, reader(), ("en", "1"), None).await;
@@ -1869,8 +1929,9 @@ async fn an_image_whose_src_differs_from_its_entry_only_by_case_is_sent_and_serv
     assert_eq!(
         en["figures"],
         serde_json::json!([
-            {"before": 1, "image": 1, "alt": "Map", "width": 40, "height": 70},
-            {"before": 2, "image": 1, "alt": "Map again", "width": 40, "height": 70}
+            {"before": 1, "image": 1, "alt": "Map", "width": 40, "height": 70, "document": 0},
+            {"before": 2, "image": 1, "alt": "Map again", "width": 40, "height": 70,
+             "document": 0}
         ]),
         "both spellings give the dimensions of the same served image"
     );
@@ -1922,9 +1983,10 @@ async fn figure_sizes_are_restored_from_disk_with_the_jpeg_orientation_applied()
     assert_eq!(
         book["editions"]["en"]["figures"],
         serde_json::json!([
-            {"before": 1, "image": 1, "alt": "Rotated", "width": 160, "height": 96},
-            {"before": 2, "image": 2, "alt": "Uncertain"},
-            {"before": 2, "image": 0, "alt": "Conflicting"}
+            {"before": 1, "image": 1, "alt": "Rotated", "width": 160, "height": 96,
+             "document": 0},
+            {"before": 2, "image": 2, "alt": "Uncertain", "document": 0},
+            {"before": 2, "image": 0, "alt": "Conflicting", "document": 0}
         ])
     );
 }
@@ -2160,7 +2222,8 @@ async fn an_image_the_archive_lists_twice_is_one_name_to_a_src_in_another_case()
     let book = json_of(get(&state, reader()).await).await;
     assert_eq!(
         book["editions"]["en"]["figures"],
-        serde_json::json!([{"before": 1, "image": 0, "alt": "E", "width": 1, "height": 1}]),
+        serde_json::json!([{"before": 1, "image": 0, "alt": "E", "width": 1, "height": 1,
+            "document": 0}]),
         "a name the archive lists twice is one name to fold, not two alike"
     );
     assert_eq!(served_bytes(&state, "0").await, png(200));
@@ -3941,8 +4004,8 @@ async fn a_book_images_tag_carries_its_format_version() {
 /// The digest [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
 /// expects of its fixture under [`BOOK_CACHE_VERSION`].
 const KEPT_OUTPUT: (u32, &str) = (
-    4,
-    "866dff261c1d84ecbbe4e8f52dbd26212c48dceb3316c81e107e50a59b0e02cf",
+    5,
+    "51d2ec816676701147c83400837cf2d4707366e2c24dec34f26c6c9689ca0808",
 );
 
 /// The aligner-only pair [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]

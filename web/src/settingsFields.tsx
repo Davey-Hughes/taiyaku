@@ -79,6 +79,8 @@ export function FieldControl({
         <span>{label}</span>
         <input
           type="number"
+          min={field.range?.[0]}
+          max={field.range?.[1]}
           value={typeof value === 'number' ? value : ''}
           onChange={(e) => onChange(e.target.value)}
           style={{ width: 72 }}

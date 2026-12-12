@@ -9,7 +9,7 @@
  */
 import type { Block, CharacterCard } from './book'
 import { rangeOf } from './bookNotes'
-import { topBlock } from './bookPages'
+import { itemAfter, itemBefore, topBlock } from './bookPages'
 import type { TextRange } from './notes'
 
 /** The highlights' names, which `::highlight()` in `book.css` styles. */
@@ -135,9 +135,8 @@ export function mentionsIn(text: string, names: RegExp): TextRange[] {
  * marks already there.
  */
 export function blocksNear(text: HTMLElement): HTMLElement[] {
-  const top = text.querySelector<HTMLElement>(
-    `:scope > [data-block="${topBlock(text)}"]`,
-  )
+  const block = `[data-block="${topBlock(text)}"]`
+  const top = text.querySelector<HTMLElement>(`:scope > .book-flow > ${block}`)
   if (!top) return []
   const screen = text.getBoundingClientRect()
   const near = (block: Element) => {
@@ -149,10 +148,15 @@ export function blocksNear(text: HTMLElement): HTMLElement[] {
       box.top < screen.bottom + screen.height
     )
   }
-  // A figure between two blocks is passed over, as it names no block.
-  const run = (from: Element | null, way: 'next' | 'previous') => {
+  // A figure between two blocks is passed over, as it names no block, and
+  // the run goes on across a flow's end.
+  const run = (from: Element | undefined, way: 'next' | 'previous') => {
     const out: HTMLElement[] = []
-    for (let at = from; at; at = at[`${way}ElementSibling`]) {
+    for (
+      let at = from;
+      at;
+      at = way === 'next' ? itemAfter(at) : itemBefore(at)
+    ) {
       if (!(at instanceof HTMLElement) || at.dataset.block === undefined) {
         continue
       }
@@ -161,10 +165,7 @@ export function blocksNear(text: HTMLElement): HTMLElement[] {
     }
     return out
   }
-  return [
-    ...run(top.previousElementSibling, 'previous').reverse(),
-    ...run(top, 'next'),
-  ]
+  return [...run(itemBefore(top), 'previous').reverse(), ...run(top, 'next')]
 }
 
 /**

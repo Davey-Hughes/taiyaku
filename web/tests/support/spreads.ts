@@ -15,10 +15,12 @@ export interface Line {
 /**
  * The two pages' content boxes on screen. A spread is `text`'s
  * `clientWidth` and a page's pitch half of it; each page starts from the
- * box's start edge (left horizontally, right when vertical) and its padding
- * there, a pitch further for the second, and is a pitch less a gutter of
- * twice that padding. The first page is the left one horizontally and the
- * right one when vertical. `spine` is the middle of the gutter.
+ * box's start edge (left horizontally, right when vertical) and a page's
+ * padding there, a pitch further for the second, and is a pitch less a
+ * gutter of twice that padding. The padding is the first flow's, each flow
+ * being a page wide.
+ * The first page is the left one horizontally and the right one when
+ * vertical. `spine` is the middle of the gutter.
  */
 export function pageBoxes(text: HTMLElement): {
   first: DOMRect
@@ -26,8 +28,9 @@ export function pageBoxes(text: HTMLElement): {
   spine: number
 } {
   const box = text.getBoundingClientRect()
-  const style = getComputedStyle(text)
-  const vertical = style.writingMode.startsWith('vertical')
+  const vertical = getComputedStyle(text).writingMode.startsWith('vertical')
+  const padded = text.querySelector<HTMLElement>(':scope > .book-flow') ?? text
+  const style = getComputedStyle(padded)
   const pad = Number.parseFloat(
     vertical ? style.paddingRight : style.paddingLeft,
   )
@@ -51,6 +54,27 @@ export function pageBoxes(text: HTMLElement): {
     ? (second.right + first.left) / 2
     : (first.right + second.left) / 2
   return { first, second, spine }
+}
+
+/**
+ * The page, from 0, that `rect` starts on: how far its start lies from the
+ * start of `text`'s box along the axis the pages follow one another on,
+ * plus how far the text is scrolled along it, in pages. A page is the box's
+ * width, or its height where vertical pages run down, and on a spread half
+ * the box's width; a vertical spread's pages run leftward from its right
+ * edge. Read off the screen alone, never from `bookPages.ts`.
+ */
+export function rectPage(text: HTMLElement, rect: DOMRect): number {
+  const box = text.getBoundingClientRect()
+  const vertical = getComputedStyle(text).writingMode.startsWith('vertical')
+  const spread = text.dataset.spread !== undefined
+  if (vertical && !spread) {
+    return Math.floor((rect.top - box.top + text.scrollTop) / text.clientHeight)
+  }
+  const along = vertical
+    ? box.right - rect.right + Math.abs(text.scrollLeft)
+    : rect.left - box.left + text.scrollLeft
+  return Math.floor(along / (spread ? text.clientWidth / 2 : text.clientWidth))
 }
 
 /** Whether boxes `a` and `b` overlap, more than by a shared edge. */
@@ -146,12 +170,17 @@ export function facing(text: HTMLElement, textPage: number): [string, string] {
   return [on(text, textPage, first), on(text, textPage, second)]
 }
 
+/** The reader's items in reading order: every flow's children, blocks and figures. */
+export const itemsOf = (text: HTMLElement): HTMLElement[] => [
+  ...text.querySelectorAll<HTMLElement>(':scope > .book-flow > *'),
+]
+
 /**
  * What `box` shows of a book `pageImages` makes, named as `facing` names
  * it, or '' for nothing.
  */
 export function on(text: HTMLElement, textPage: number, box: DOMRect): string {
-  return [...text.children]
+  return itemsOf(text)
     .flatMap((child) => {
       const label = child.matches('[data-page-image]')
         ? child.querySelector('img')?.alt

@@ -8,9 +8,12 @@ import {
   onTestFinished,
   vi,
 } from 'vitest'
+import { entryAt } from '../src/book'
 import { BookReader } from '../src/BookReader'
 import {
   type Anchor,
+  addProgress,
+  anchorOf,
   canSpreadVertically,
   kept,
   onPage,
@@ -21,11 +24,13 @@ import {
   show,
   shows,
   showsBookEnd,
+  sizeFlows,
   topBlock,
   topOf,
   turn,
   wordNodes,
 } from '../src/bookPages'
+import { blocksNear } from '../src/bookMentions'
 import '../src/index.css'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
@@ -50,8 +55,13 @@ const WORDS = Array.from(
   (_, i) => `word${i} the quick brown fox jumps over the lazy dog.`,
 ).join(' ')
 
-/** A paged text, `book.css`'s columns at a fixed size, of one long paragraph between two short ones. */
+/**
+ * A paged text, `book.css`'s columns at a fixed size, of one long paragraph
+ * between two short ones. Paged, the columns and the page's padding are the
+ * flow's, as `book.css` sets them one page at a time.
+ */
 function text(paged: boolean): HTMLElement {
+  const page: CSSProperties = { padding: 24 }
   const host = mount(
     <div
       className="book-text"
@@ -60,26 +70,35 @@ function text(paged: boolean): HTMLElement {
         boxSizing: 'border-box',
         width: 320,
         height: 240,
-        padding: 24,
         fontSize: 16,
         lineHeight: 1.5,
         overflow: paged ? 'hidden' : 'auto',
-        ...(paged ? { columnCount: 1, columnFill: 'auto', columnGap: 48 } : {}),
+        ...(paged ? {} : page),
       }}
     >
-      <p data-block={0}>
-        <span data-text>A short opening.</span>
-      </p>
-      <p data-block={1}>
-        <span data-text>
-          {WORDS.slice(0, 900)}
-          <mark>{WORDS.slice(900, 1200)}</mark>
-          {WORDS.slice(1200)}
-        </span>
-      </p>
-      <p data-block={2}>
-        <span data-text>A short close.</span>
-      </p>
+      <div
+        className="book-flow"
+        data-flow={0}
+        style={
+          paged
+            ? { ...page, columnCount: 1, columnFill: 'auto', columnGap: 48 }
+            : undefined
+        }
+      >
+        <p data-block={0}>
+          <span data-text>A short opening.</span>
+        </p>
+        <p data-block={1}>
+          <span data-text>
+            {WORDS.slice(0, 900)}
+            <mark>{WORDS.slice(900, 1200)}</mark>
+            {WORDS.slice(1200)}
+          </span>
+        </p>
+        <p data-block={2}>
+          <span data-text>A short close.</span>
+        </p>
+      </div>
     </div>,
   )
   return host.firstElementChild as HTMLElement
@@ -159,15 +178,50 @@ const named = ({ vertical, paged }: (typeof FLOWS)[number]) =>
   `${vertical ? 'vertical' : 'horizontal'}, ${paged ? 'paged' : 'scrolled'}`
 
 /**
- * `.book-text` as `book.css` sets it in a 400 by 300 reader, of `blocks`.
- * Paged, each block opens a page, so a block shown alone tops its page,
- * unless `breaks` is false.
+ * In `flowing`'s blocks, a figure in place of one: paged, a page of its own,
+ * as a book's own page is (`data-page-image`), and scrolled, 200 px long.
+ */
+const FIGURE = Symbol('figure')
+
+/**
+ * `.book-text` as `book.css` sets it in a 400 by 300 reader, of `blocks`,
+ * numbered past the figures among them. Paged, each block opens a page, so a
+ * block shown alone tops its page, unless `breaks` is false. The blocks are
+ * drawn in one `.book-flow`, or with `flows` in that many of those sizes,
+ * sized as the reader sizes them (`sizeFlows`).
  */
 function flowing(
   { vertical, paged }: (typeof FLOWS)[number],
-  blocks: string[],
-  breaks = true,
+  blocks: (string | typeof FIGURE)[],
+  { breaks = true, flows }: { breaks?: boolean; flows?: number[] } = {},
 ): HTMLElement {
+  let block = 0
+  const items = blocks.map((words, i) =>
+    words === FIGURE ? (
+      <figure key={i} className="book-figure" data-figure data-page-image>
+        <div style={{ blockSize: 200, inlineSize: 100 }} />
+      </figure>
+    ) : (
+      <p
+        key={i}
+        data-block={block++}
+        style={
+          breaks && paged && blocks.length > 1 ? { breakBefore: 'column' } : {}
+        }
+      >
+        <span data-text>{words}</span>
+      </p>
+    ),
+  )
+  const sizes = flows ?? [items.length]
+  const drawn = sizes.map((size, k) => {
+    const from = sizes.slice(0, k).reduce((sum, n) => sum + n, 0)
+    return (
+      <div key={k} className="book-flow" data-flow={k}>
+        {items.slice(from, from + size)}
+      </div>
+    )
+  })
   const host = mount(
     <div
       className="reader"
@@ -191,23 +245,13 @@ function flowing(
           } as CSSProperties
         }
       >
-        {blocks.map((words, i) => (
-          <p
-            key={i}
-            data-block={i}
-            style={
-              breaks && paged && blocks.length > 1
-                ? { breakBefore: 'column' }
-                : {}
-            }
-          >
-            <span data-text>{words}</span>
-          </p>
-        ))}
+        {drawn}
       </div>
     </div>,
   )
-  return host.querySelector('.book-text') as HTMLElement
+  const text = host.querySelector('.book-text') as HTMLElement
+  sizeFlows(text)
+  return text
 }
 
 const forty = Array.from({ length: 40 }, () => SAID.repeat(2))
@@ -346,23 +390,25 @@ describe('the rendered book end', () => {
         data-compared
         style={{ width: 540, height: 180, fontSize: 16, lineHeight: 1.5 }}
       >
-        <div className="book-row" data-block={0}>
-          <div className="book-cell" data-column="en">
-            <p data-pick="left:0">{WORDS.slice(0, 1250)}</p>
+        <div className="book-flow" data-flow={0}>
+          <div className="book-row" data-block={0}>
+            <div className="book-cell" data-column="en">
+              <p data-pick="left:0">{WORDS.slice(0, 1250)}</p>
+            </div>
+            <div className="book-cell" data-column="ja">
+              <p data-pick="right:0">
+                {SAID.repeat(10)}
+                <strong>終</strong>
+                <span data-aside>{SAID.repeat(3)}</span>
+              </p>
+            </div>
           </div>
-          <div className="book-cell" data-column="ja">
-            <p data-pick="right:0">
-              {SAID.repeat(10)}
-              <strong>終</strong>
-              <span data-aside>{SAID.repeat(3)}</span>
-            </p>
+          <div className="book-row" data-block={1}>
+            <div className="book-cell" data-column="en">
+              <p data-pick="left:1">{WORDS.slice(0, 1700)}</p>
+            </div>
+            <div className="book-cell" data-column="ja" />
           </div>
-        </div>
-        <div className="book-row" data-block={1}>
-          <div className="book-cell" data-column="en">
-            <p data-pick="left:1">{WORDS.slice(0, 1700)}</p>
-          </div>
-          <div className="book-cell" data-column="ja" />
         </div>
       </div>,
     )
@@ -408,24 +454,29 @@ describe('the rendered book end', () => {
                   } as CSSProperties
                 }
               >
-                <p data-block={0}>
-                  <span data-text>Cover</span>
-                </p>
-                {second && (
-                  <p data-block={1} style={{ breakBefore: 'column' }}>
-                    <span data-text>First half</span>
+                <div className="book-flow" data-flow={0}>
+                  <p data-block={0}>
+                    <span data-text>Cover</span>
                   </p>
-                )}
-                <p
-                  data-block={second ? 2 : 1}
-                  style={{ breakBefore: 'column' }}
-                >
-                  <span data-text>End</span>
-                </p>
+                  {second && (
+                    <p data-block={1} style={{ breakBefore: 'column' }}>
+                      <span data-text>First half</span>
+                    </p>
+                  )}
+                  <p
+                    data-block={second ? 2 : 1}
+                    style={{ breakBefore: 'column' }}
+                  >
+                    <span data-text>End</span>
+                  </p>
+                </div>
               </div>
             </div>,
           )
           const root = textOf(host)
+          // Its flow sized as the reader sizes it, so the room after its last
+          // page follows that page.
+          sizeFlows(root)
           const tail = () => charAt(root, { block: second ? 2 : 1, at: 2 })
           const screen = root.getBoundingClientRect()
           const middle = (screen.left + screen.right) / 2
@@ -452,9 +503,11 @@ describe('the rendered book end', () => {
         style={{ position: 'relative' }}
       >
         <div className="book-text" style={{ width: 400, height: 220 }}>
-          <p data-block={0}>
-            <span data-text>End.</span>
-          </p>
+          <div className="book-flow" data-flow={0}>
+            <p data-block={0}>
+              <span data-text>End.</span>
+            </p>
+          </div>
         </div>
         <div
           className="docked-panel"
@@ -484,67 +537,232 @@ describe('the rendered book end', () => {
   })
 })
 
+/** `forty` in three flows, so block 20 is the second's and 39 the last's. */
+const THREE = { flows: [13, 14, 13] }
+
 describe('bookPages, in each of the four flows', () => {
   for (const flow of FLOWS) {
+    for (const three of [false, true]) {
+      describe(`${named(flow)}, ${three ? 'three flows' : 'one flow'}`, () => {
+        const flowingForty = () => flowing(flow, forty, three ? THREE : {})
+
+        it('shows a block at the top', () => {
+          const el = flowingForty()
+          show(el, 20)
+          expect(topBlock(el)).toBe(20)
+          expect(topOf(el)).toEqual({ block: 20, at: 0 })
+        })
+
+        it('shows a character inside a block', () => {
+          const el = flowingForty()
+          show(el, 20, 37)
+          expect(shows(el, { block: 20, at: 37 })).toBe(true)
+          expect(shows(el, { block: 19, at: 0 })).toBe(false)
+        })
+
+        it('turns on, and back', () => {
+          const el = flowingForty()
+          show(el, 20)
+          const page = pagesOf(el, [], 20)?.at
+          turn(el, 1)
+          const on = topBlock(el)
+          expect(on).toBeGreaterThan(20)
+          if (flow.paged) expect(pagesOf(el, [], on)?.at).toBe((page ?? 0) + 1)
+          turn(el, -1)
+          expect(topBlock(el)).toBeLessThan(on)
+          if (flow.paged) expect(pagesOf(el, [], 20)?.at).toBe(page)
+        })
+
+        it(`counts pages ${flow.paged ? 'paged' : 'not at all, scrolled'}`, () => {
+          const pages = pagesOf(flowingForty(), [], 0)
+          if (flow.paged) expect(pages?.of).toBeGreaterThanOrEqual(2)
+          else expect(pages).toBeUndefined()
+        })
+
+        it('finds the character a screen starts on inside a paragraph', () => {
+          // In three flows, the paragraph is the last's, after two of a block each.
+          const opening = three ? [SAID, SAID] : []
+          const el = flowing(
+            flow,
+            [...opening, SAID.repeat(60)],
+            three ? { flows: [1, 1, 1] } : {},
+          )
+          show(el, opening.length)
+          turn(el, 1)
+          turn(el, 1)
+          const top = topOf(el)
+          expect(top.block).toBe(opening.length)
+          expect(top.at).toBeGreaterThan(0)
+          expect(shows(el, top)).toBe(true)
+          expect(shows(el, { block: top.block, at: top.at - 1 })).toBe(false)
+          show(el, 0)
+          show(el, top.block, top.at)
+          expect(topOf(el)).toEqual(top)
+        })
+
+        if (flow.paged) {
+          it(`turns ${flow.vertical ? 'on at the left third and back at the right' : 'back at the left third and on at the right'}`, () => {
+            const el = flowingForty()
+            const box = el.getBoundingClientRect()
+            const at = (part: number) => box.left + part * box.width
+            const left = flow.vertical ? 1 : -1
+            expect(pageTurnedBy(el, at(0.1))).toBe(left)
+            expect(pageTurnedBy(el, at(0.5))).toBe(0)
+            expect(pageTurnedBy(el, at(0.9))).toBe(-left)
+          })
+        }
+      })
+    }
+  }
+})
+
+/**
+ * Whether `el` overlaps the screen `text` shows, by more than a pixel along
+ * either axis.
+ */
+function onTextScreen(text: HTMLElement, el: Element): boolean {
+  const box = el.getBoundingClientRect()
+  const screen = text.getBoundingClientRect()
+  return (
+    box.right > screen.left + 1 &&
+    box.left < screen.right - 1 &&
+    box.bottom > screen.top + 1 &&
+    box.top < screen.bottom - 1
+  )
+}
+
+describe('bookPages, across three flows', () => {
+  for (const flow of FLOWS) {
     describe(named(flow), () => {
-      it('shows a block at the top', () => {
-        const el = flowing(flow, forty)
-        show(el, 20)
-        expect(topBlock(el)).toBe(20)
-        expect(topOf(el)).toEqual({ block: 20, at: 0 })
+      it('finds the block at the top in a later flow', () => {
+        const el = flowing(flow, forty, THREE)
+        show(el, 14)
+        expect(topBlock(el)).toBe(14)
+        show(el, 27)
+        expect(topBlock(el)).toBe(27)
       })
 
-      it('shows a character inside a block', () => {
-        const el = flowing(flow, forty)
-        show(el, 20, 37)
-        expect(shows(el, { block: 20, at: 37 })).toBe(true)
-        expect(shows(el, { block: 19, at: 0 })).toBe(false)
+      it('shows a block of the last flow', () => {
+        const el = flowing(flow, forty, THREE)
+        show(el, 39, 5)
+        expect(shows(el, { block: 39, at: 5 })).toBe(true)
       })
 
-      it('turns on, and back', () => {
-        const el = flowing(flow, forty)
-        show(el, 20)
-        const page = pagesOf(el, [], 20)?.at
-        turn(el, 1)
-        const on = topBlock(el)
-        expect(on).toBeGreaterThan(20)
-        if (flow.paged) expect(pagesOf(el, [], on)?.at).toBe((page ?? 0) + 1)
-        turn(el, -1)
-        expect(topBlock(el)).toBeLessThan(on)
-        if (flow.paged) expect(pagesOf(el, [], 20)?.at).toBe(page)
-      })
-
-      it(`counts pages ${flow.paged ? 'paged' : 'not at all, scrolled'}`, () => {
-        const pages = pagesOf(flowing(flow, forty), [], 0)
-        if (flow.paged) expect(pages?.of).toBeGreaterThanOrEqual(2)
-        else expect(pages).toBeUndefined()
-      })
-
-      it('finds the character a screen starts on inside a paragraph', () => {
-        const el = flowing(flow, [SAID.repeat(60)])
-        turn(el, 1)
-        turn(el, 1)
-        const top = topOf(el)
-        expect(top.block).toBe(0)
-        expect(top.at).toBeGreaterThan(0)
-        expect(shows(el, top)).toBe(true)
-        expect(shows(el, { block: 0, at: top.at - 1 })).toBe(false)
-        show(el, 0)
-        show(el, top.block, top.at)
-        expect(topOf(el)).toEqual(top)
+      it('names a page of a figure-only flow by that figure', () => {
+        const twenty = forty.slice(0, 20)
+        const el = flowing(
+          flow,
+          [...twenty.slice(0, 10), FIGURE, ...twenty.slice(10)],
+          { flows: [10, 1, 10] },
+        )
+        const figure = el.querySelector('[data-figure]') as HTMLElement
+        show(el, 10)
+        if (flow.paged) {
+          // A page tall, the figure has the page between block 9's and 10's.
+          turn(el, -1)
+        } else {
+          // Scrolled, the screen starts halfway into it.
+          const start = (rect: DOMRect) =>
+            flow.vertical ? -rect.right : rect.top
+          const box = figure.getBoundingClientRect()
+          const length = flow.vertical ? box.width : box.height
+          addProgress(
+            el,
+            start(box) - start(el.getBoundingClientRect()) + length / 2,
+          )
+        }
+        const anchor = anchorOf(el)
+        expect(anchor).toEqual({
+          block: 10,
+          at: 0,
+          figure: -1,
+          ...(!flow.paged && { into: expect.closeTo(0.5, 1) }),
+        })
+        turn(el, 2)
+        expect(onTextScreen(el, figure)).toBe(false)
+        show(el, anchor.block, anchor.at, anchor)
+        expect(onTextScreen(el, figure)).toBe(true)
       })
 
       if (flow.paged) {
-        it(`turns ${flow.vertical ? 'on at the left third and back at the right' : 'back at the left third and on at the right'}`, () => {
-          const el = flowing(flow, forty)
-          const box = el.getBoundingClientRect()
-          const at = (part: number) => box.left + part * box.width
-          const left = flow.vertical ? 1 : -1
-          expect(pageTurnedBy(el, at(0.1))).toBe(left)
-          expect(pageTurnedBy(el, at(0.5))).toBe(0)
-          expect(pageTurnedBy(el, at(0.9))).toBe(-left)
+        it('reads a chapter’s closing figure, on a page of its own, as that chapter’s last page', () => {
+          // Chapters at blocks 0, 10 and 20, a flow each, one block a page;
+          // chapter one's flow ends with a figure a page tall.
+          const thirty = forty.slice(0, 30)
+          const el = flowing(
+            flow,
+            [...thirty.slice(0, 10), FIGURE, ...thirty.slice(10)],
+            { flows: [11, 10, 10] },
+          )
+          const entries = [0, 10, 20].map((block) => ({
+            block,
+            lines: [String(block)],
+          }))
+          const figure = el.querySelector('[data-figure]') as HTMLElement
+          const nine = el.querySelector('[data-block="9"]') as HTMLElement
+          const ten = el.querySelector('[data-block="10"]') as HTMLElement
+          // The chapter and its pages as the reader reads them off the top block.
+          const readout = () => {
+            const top = topBlock(el)
+            return {
+              chapter: entryAt(entries, top),
+              pages: pagesOf(el, entries, top)?.chapter,
+            }
+          }
+          show(el, 10)
+          expect(readout()).toEqual({ chapter: 1, pages: { at: 1, of: 10 } })
+          show(el, 9)
+          expect(readout()).toEqual({ chapter: 0, pages: { at: 10, of: 11 } })
+          turn(el, 1)
+          expect(onTextScreen(el, figure)).toBe(true)
+          expect(onTextScreen(el, nine)).toBe(false)
+          expect(onTextScreen(el, ten)).toBe(false)
+          expect(readout()).toEqual({ chapter: 0, pages: { at: 11, of: 11 } })
+        })
+
+        it('counts a figure the budget cut into a flow of its own toward the chapter after it', () => {
+          // One file, one block a page: blocks 0 to 9, a figure a page tall,
+          // blocks 10 to 19, chapters at 0 and 10, and the budget cutting
+          // before the figure and after it.
+          const twenty = forty.slice(0, 20)
+          const el = flowing(
+            flow,
+            [...twenty.slice(0, 10), FIGURE, ...twenty.slice(10)],
+            { flows: [10, 1, 10] },
+          )
+          const entries = [0, 10].map((block) => ({
+            block,
+            lines: [String(block)],
+          }))
+          show(el, 10)
+          expect(pagesOf(el, entries, 10)?.chapter).toEqual({ at: 2, of: 11 })
         })
       }
+
+      it('places the book’s end at the last flow’s last item, a figure', () => {
+        const el = flowing(flow, [...forty.slice(0, 26), FIGURE], {
+          flows: [13, 13, 1],
+        })
+        const figure = el.querySelector('[data-figure]') as HTMLElement
+        expect(onTextScreen(el, figure)).toBe(false)
+        expect(placeBookEnd(el, 'ja')).toBe(true)
+        expect(onTextScreen(el, figure)).toBe(true)
+      })
+
+      it('looks for the mentions near the screen across a flow’s end', () => {
+        const el = flowing(flow, forty, THREE)
+        // Scrolled, a screen back from block 14 reaches 12, so the run back
+        // crosses the flow's start at a step, past where it starts.
+        for (const top of flow.paged ? [12, 13] : [12, 13, 14]) {
+          show(el, top)
+          const near = blocksNear(el).map((block) =>
+            Number(block.dataset.block),
+          )
+          const twelve = near.indexOf(12)
+          expect(twelve).toBeGreaterThanOrEqual(0)
+          expect(near[twelve + 1]).toBe(13)
+        }
+      })
     })
   }
 })
@@ -570,9 +788,11 @@ function narrow(beside = 0): HTMLElement {
         data-paged
         style={{ width: 300, marginRight: beside }}
       >
-        <p data-block={0}>
-          <span data-text>{WORDS.slice(0, 3000)}</span>
-        </p>
+        <div className="book-flow" data-flow={0}>
+          <p data-block={0}>
+            <span data-text>{WORDS.slice(0, 3000)}</span>
+          </p>
+        </div>
       </div>
     </div>,
   )
@@ -624,7 +844,9 @@ describe('bookPages, vertical paged, several short blocks a page', () => {
     const short = Array.from({ length: 40 }, (_, i) =>
       SAID.slice(0, 10 + (i % 4) * 7),
     )
-    const el = flowing({ vertical: true, paged: true }, short, false)
+    const el = flowing({ vertical: true, paged: true }, short, {
+      breaks: false,
+    })
     const between = [...Array(40).keys()].filter((b) => drawnOnPage(el, b))
     // A page holds several blocks, or this tests no more than one a page does.
     expect(between.length).toBeGreaterThan(3)
@@ -920,7 +1142,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
   // Paged, each block opens a page, so the block placed is the page's top.
   const breaks = document.createElement('style')
   breaks.textContent =
-    '.book-text[data-paged] > [data-block] { break-before: column }'
+    '.book-text[data-paged] > .book-flow > [data-block] { break-before: column }'
   beforeAll(() => {
     document.head.append(breaks)
   })

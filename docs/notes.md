@@ -38404,3 +38404,137 @@ its record and its continuation records, so those are what that run will read
 from a store this server filled; PR 1 kept the pack line's bar under C′. No
 Kobayashi file was in any sample of this PR: not among Task 1's dev readers,
 Task 10's twelve files or Task 11's two NAS samples.
+
+## Paged books in chapter flows: O831 (2026-12-11)
+
+The design is `docs/superpowers/specs/2026-12-09-paged-chapter-flows-design.md`
+and the plan `docs/superpowers/plans/2026-12-09-paged-chapter-flows-pr1.md`.
+WebKit stops painting a paged book where a page's index times the column
+height passes about 2^20 px (O831): at 393 by 659, Bleak House was blank from
+page 1763 on. The PR draws a paged book as several flows, closes O831 and
+opens O849 and O850; `status.md` has each row. The lane's evidence is under
+`~/.local/state/agents/taiyaku/webkit-paged-paint-limit/`: `budget/` for the
+budget, and `pr1/rig-report.md` for paint, speed and the Chromium turn.
+
+- **What the reader is sent.** `/book` gives each edition `document_starts`,
+  where each document shown starts, by block index, and each figure its
+  `document`, an index into it; `taiyaku_read::Figure` keeps the path of
+  the spine document it was read from. An edition sent without them is read
+  as one document, so only the budget cuts it.
+- **How a flow is cut** (`bookFlows.ts`'s `cuts`, over pieces: a block, a
+  figure, or compared a row). With Start chapters on a new page, a flow
+  starts at every piece that opens a document. With it off, whole documents
+  run together, and a flow closes before the document that would take it
+  past the budget. A document longer than the budget starts a flow and is
+  cut inside, at the first piece that would pass the budget: before the last
+  heading at least half the budget in, else before that piece. A block is
+  never split, so a piece longer than the budget is a flow of its own. A
+  figure goes with its document, so outside compared a chapter's closing
+  figure stays in its chapter, unless the budget cuts before it.
+  Interlinear cuts as the plain layout does, each block adding its
+  translation's units. Compared cuts between rows, a flow starting at the
+  row that holds the first block of a document of the edition read.
+- **The budget** (`FLOW_UNITS`, `FIGURE_UNITS`, `BLOCK_UNITS`, `budget`).
+  A wide character (CJK, kana, Hangul, fullwidth) is 2 units and any other
+  UTF-16 code unit 1; a figure is 350 and each block 14 more. A flow holds
+  50,000 units, half that on two pages, and less in proportion where the
+  line spacing is above 1.6. The cuts read only the book's data, the
+  setting, the layout kind and the line spacing, so they do not move with
+  the window or the text size.
+
+The flow a unit takes was measured by `budget/measure.mjs` in headless
+Chromium and WebKit, at 40 px, the largest text size, and the default line
+spacing, 1.6, on a page styled after the reader's (`budget/out.json`). A CJK
+figure is the measured flow per character halved, as a wide character is 2
+units:
+
+| Case, at 40 px | WebKit, px a unit | Chromium |
+| --- | --- | --- |
+| Latin, one page 320 px wide | 7.32 | 5.95 |
+| CJK, one page 320 px wide | 6.34 | 6.46 |
+| CJK, one vertical page 320 px tall | 6.27 | 6.36 |
+| Latin, two pages 768 px wide | 4.99 | 4.04 |
+| CJK, two pages 320 px wide | 18.77 | 18.86 |
+
+- **What the figures give.** On one page the most is 7.32 px a unit, so
+  50,000 units is 366,000 px, under 2^19 (524,288) and 2.86 times under
+  2^20. On two pages the most is 18.86, so half the budget is about
+  471,500 px, under 2^19 too. A figure's 350 units is about a 2,560 px page
+  at 7.32 px a unit, and a block's 14 are a line and its margin at 40 px.
+  A text size above 40 px was outside the measured case, so the reader
+  applies at most 40 (`LARGEST`), and the field's range is 12 to 40
+  (`fieldRanges`).
+- **How flows sit.** Each flow is a `div.book-flow` in `.book-text`.
+  Scrolled, the one flow draws no box (`display: contents`). Paged,
+  `.book-text` lays its flows out in a row, and each flow is a box a page
+  in size whose columns run on past it; on two pages each is half the
+  text's width. On a vertical spread the flows run along their block axis,
+  with `-webkit-column-axis` in WebKit and `column-wrap` in Chromium,
+  `book.css`'s two `@supports` blocks. On two pages, the cover's blank page
+  and the end room are `.book-text`'s `::before` and `::after`, a page each.
+- **Whole pages** (`bookPages.ts`'s `sizeFlows`). Each flow gets an end
+  margin that takes it to the end of the last page what it holds reaches,
+  and that page count as `data-pages`, so the next flow starts on a page of
+  its own. It runs as the reader places the book, after an image loads or
+  fails, after a font loads, and after anything drawn in the text changes
+  with no new place, as a peek opened or shut does; where that last sizing
+  moves what the reader sees, as shutting a peek the reader has turned past
+  does, the reader goes back to the anchor. The plan's Decisions have `sizeFlows`
+  read a flow's end at its last item's last box; the code reads `itemEnd`
+  instead, the smaller of where the item's own boxes end and where the last
+  box of what it holds (its words, pictures and inner boxes) ends. The end
+  side of `pageHolding` reads the same end, and so does `topChild` for the
+  one item across the screen's start, judging the others by their boxes,
+  which answer the same for them; so a last box that runs on, empty, onto
+  the next flow's first page leaves that page the next flow's. The rig
+  found why: WebKit draws an interlinear translation, a block inside the
+  paragraph's inline text box, higher past a column break than that box's
+  layout places it, so the paragraph's own box ran on onto a page nothing
+  in it reached, and one flow ended on an empty page. The same shift is
+  O850. `bookFlows.engines.browser.test.tsx`'s cases "interlinear, a
+  paragraph that closes its flow" and "a flow closed by a word that runs on
+  past its page’s side" hold `itemEnd`.
+- **The setting.** Start chapters on a new page, in the book's Layout
+  settings, is on by default. `sliceFor` fills a stored slice's missing
+  keys from its module's defaults, and `Settings.tsx` reads each module
+  through it, so a browser that saved the layout before the setting existed
+  shows it on. `loadPrefs` already merged a stored slice over its
+  defaults, so the reader reads no differently.
+- **A heading that opens a flow** keeps its 2.5em top margin, as the
+  first chapter's heading does on main. Whether it should sit flush is the
+  owner's question for the device check.
+- **Paint** (`rig-report.md`, Step 1 and Task 10c). Both builds were driven
+  in Playwright's WebKit at phone, tablet and desktop sizes, one page and
+  two, vertical, compared, interlinear and at 40 px, and in Firefox on one
+  page. Main's WebKit went blank past the limit in every case whose text
+  passed it. On the branch every page probed drew but one: the last page of
+  a flow in the synthetic interlinear book, which held nothing. Counted
+  with `itemEnd`, that flow ends a page sooner, and a re-run of that case
+  and of 393 by 659 found no page probed empty.
+- **Speed** (`rig-report.md`, Step 2, before `itemEnd` and the `sizeFlows`
+  pass on a drawn-text change). Opening Bleak House at its saved place on
+  an iPhone-sized page, in Chromium and WebKit, eight runs a build: no open
+  was slower on the branch beyond the runs' spread.
+- **The Chromium turn** (`rig-report.md`, Step 3, measured with the speed
+  runs, so before both too). A turn took 236 ms on main and 33.3 ms on the
+  branch, medians of eight runs of 20 turns, almost all of main's in
+  PrePaint, so the slow turn the investigation measured is gone. The design
+  kept O839 for that turn if the PR left it; this measurement found it
+  removed, so O839 was released and has no row.
+- **What it costs.** Once: the server reads each book again on its first
+  open and aligns each edition pair again on its first request, and every
+  browser fetches each book's images once more (`BOOK_CACHE_VERSION` 5,
+  `BOOK_RESPONSE_VERSION` 7). Each document, with the setting on, and each
+  budget cut start a page, so a book has more pages.
+- **Tests.** `bookFlows.engines.browser.test.tsx`, run in Chromium, WebKit
+  and Firefox, holds each flow under 2^19 px at 40 px in each paged layout,
+  a book past 2^20 px laid out to its last block, and flows as boxes of
+  whole pages. With `FLOW_UNITS` four times as large, the two tablet
+  spreads and the vertical spread stay under the bound, and at eight times
+  they pass it; the bound stays 2^19, as the plan fixes it. The vertical
+  spread runs at 1024 by 400, since at 1024 by 768 its book did not pass
+  2^20. CI runs none of the browser files.
+- **Not in this PR.** Scrolled mode is unchanged, and so is O830. Each
+  block keeps its own layer; the design's second PR removes them. A chapter
+  is not set on a right-hand page, and a heading inside a file starts no
+  page of its own except where the budget cuts before it.

@@ -51,6 +51,20 @@ export function mount(ui: React.ReactNode): HTMLElement {
 }
 
 /**
+ * Unmount and remove the mount `mount()` handed back as `host` now, rather
+ * than after the test: for a test that measures one reader and then opens
+ * another, as both would hear a key sent on the window.
+ */
+export function unmount(host: HTMLElement): void {
+  const at = mounted.findIndex((one) => one.host === host)
+  if (at < 0) throw new Error('unmount() given a host mount() did not make')
+  const [one] = mounted.splice(at, 1)
+  act(() => one.root.unmount())
+  one.host.remove()
+  if (root === one.root) root = mounted.at(-1)?.root
+}
+
+/**
  * Render new UI onto the current mount's own root, rather than creating a
  * fresh one — for a test that needs the *same* component instance to see a
  * prop change, the way a real page turn changes `PageView`'s `src` under an

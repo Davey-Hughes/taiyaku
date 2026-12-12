@@ -1,6 +1,6 @@
 import { useRef, type CSSProperties } from 'react'
 import { usePanelFocus } from './focus'
-import type { ReaderModule } from './module'
+import { type ReaderModule, sliceFor } from './module'
 import { fieldsOf } from './settingsPanel'
 import { FieldControl } from './settingsFields'
 
@@ -23,15 +23,14 @@ export interface SettingsProps {
   modules: ReaderModule<unknown>[]
   /**
    * Each module's current preference slice, keyed by `ReaderModule.id`. A
-   * module with no entry here (nothing loaded yet) renders its `defaults`.
+   * module with no entry here (nothing loaded yet) renders its `defaults`,
+   * and a slice without a key that key's default (`module.ts`'s `sliceFor`).
    *
-   * Typed `object` rather than `Record<string, unknown>`: every module's own
-   * prefs type (`DirectionPrefs`, `MotionPrefs`, …) is a plain interface with
-   * no index signature, so it structurally satisfies `object` but not
-   * `Record<string, unknown>` — TypeScript requires an explicit index
-   * signature for the latter, which no module declares and none should have
-   * to just to be handed to this panel. `Settings`'s own `modulePrefs` read
-   * narrows with a cast at the one place a key is actually looked up by name.
+   * Typed `object` rather than `Record<string, unknown>`: each module's own
+   * prefs type (`DirectionPrefs`, …) is a plain interface with no index
+   * signature, which the latter requires and no module should declare just to
+   * be handed to this panel. `Settings`'s own `modulePrefs` read narrows with
+   * a cast where a key is looked up by name.
    */
   prefs: Record<string, object>
   /**
@@ -173,10 +172,12 @@ export function Settings({
             mod.fieldLabels,
           )
           if (fields.length === 0) return null
-          const modulePrefs = (prefs[mod.id] ?? mod.defaults) as Record<
-            string,
-            unknown
-          >
+          const modulePrefs = sliceFor(
+            prefs,
+            mod as ReaderModule<object>,
+          ) as Record<string, unknown>
+          const ranges: Record<string, readonly [number, number]> =
+            mod.fieldRanges ?? {}
           const note = notes?.[mod.id]
           return (
             <section key={mod.id} className="reader-section">
@@ -193,7 +194,11 @@ export function Settings({
               {fields.map((field) => (
                 <FieldControl
                   key={field.key}
-                  field={field}
+                  field={
+                    field.kind === 'number' && Object.hasOwn(ranges, field.key)
+                      ? { ...field, range: ranges[field.key] }
+                      : field
+                  }
                   value={modulePrefs[field.key]}
                   onChange={(raw) => onChange(mod.id, field.key, raw)}
                   rowStyle={rowStyle}

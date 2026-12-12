@@ -74,6 +74,8 @@ export interface Figure {
   link?: LinkTo
   /** Whether it is its EPUB document's whole content, no text beside it; none sent where it is not. */
   page?: boolean
+  /** The index into its edition's `document_starts` of the EPUB document it was read from; absent from older bodies. */
+  document?: number
 }
 
 /**
@@ -111,6 +113,8 @@ export interface Edition {
   blocks: Block[]
   /** Its images between blocks, in order; none sent where it has none. */
   figures?: Figure[]
+  /** Where each EPUB document starts, in reading order: the index of the block its first item, a block or a sent figure, is or is set before; absent from older bodies. */
+  document_starts?: number[]
   /** Sent only where the server holds character data for this edition's book, which a look-up then asks for. */
   characters?: true
   /**
