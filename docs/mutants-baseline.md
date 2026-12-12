@@ -267,6 +267,11 @@ it mutates only changed code and takes minutes.
   and prints the total on every run for exactly that reason. Triaging one means
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
+- `crates/taiyaku-cli/src/main.rs:1978:17: replace < with <= in entry_runs`
+  Equivalent. The outer loop's extra pass at `k == run.a.len()` reads no
+  slot, since the inner loop still tests `k < run.a.len()`: `k > start` is
+  false, so nothing is pushed, and the `else` arm's step ends the loop. `k`
+  is a `u32` and a run's length a page count, so that step cannot overflow.
 - `crates/taiyaku-cli/src/main.rs:1983:5: replace print_alignment_detail with ()`
   UNTRIAGED: recorded by the first workspace-wide sweep, 2026-08-19, and not
   examined. Nothing is known about this mutant beyond the fact that it survived.

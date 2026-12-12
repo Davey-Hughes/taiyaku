@@ -29,7 +29,7 @@ mod entry_libraries;
 mod remake;
 
 /// The schema version this build expects.
-pub const SCHEMA_VERSION: u32 = 42;
+pub const SCHEMA_VERSION: u32 = 43;
 
 /// One step of [`MIGRATIONS`]: SQL, or a Rust pass where the rule it applies
 /// lives in Rust and SQL cannot call it (O282's slugs, O837's entry addresses).
@@ -52,7 +52,7 @@ enum Migration {
 /// the two diverge silently. `002` adds one column to `migrated_document`
 /// rather than changing the table `001` creates, for exactly that reason.
 /// A pass is held to the same rule; see [`Migration::Pass`] for what it costs.
-const MIGRATIONS: [Migration; 42] = [
+const MIGRATIONS: [Migration; 43] = [
     Migration::Sql(include_str!("schema/001_initial.sql")),
     Migration::Sql(include_str!("schema/002_absorbed.sql")),
     Migration::Sql(include_str!("schema/003_scanner.sql")),
@@ -95,6 +95,7 @@ const MIGRATIONS: [Migration; 42] = [
     Migration::Sql(include_str!("schema/040_chapter_entry.sql")),
     Migration::Sql(include_str!("schema/041_fingerprint_reading.sql")),
     Migration::Pass(entry_libraries::address_each_entry),
+    Migration::Sql(include_str!("schema/043_match_versions.sql")),
 ];
 
 /// The version a database reaches is the number of migrations applied to it,

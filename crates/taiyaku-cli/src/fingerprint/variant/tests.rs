@@ -1,11 +1,16 @@
 use std::ops::Range;
 
 use image::{GrayImage, Luma};
-use taiyaku_read::test_support::{print_fixture_pages, print_page};
-use taiyaku_serve::fingerprint::{border_sample, fingerprint};
+use taiyaku_core::PageHash;
+use taiyaku_read::test_support::{
+    STRIP_FIXTURE, print_fixture_pages, print_page, strip_fixture_pages,
+};
+use taiyaku_serve::fingerprint::{crop, fingerprint};
 
 use super::*;
-use crate::fingerprint::tests::{assert_describes_the_print_fixture, encoded};
+use crate::fingerprint::tests::{
+    assert_describes_the_print_fixture, assert_describes_the_strip_fixture, encoded,
+};
 
 /// A print-fixture page as encoded PNG: `print_page`'s art is about half
 /// below 128 in every line, so its ink box is its art box.
@@ -70,114 +75,6 @@ fn a_and_b_keep_the_rule_they_were_measured_with() {
         vec![1..3]
     );
     assert_eq!(strip_runs(&[(1568, 1145), (1568, 563)]), vec![0..2]);
-}
-
-/// A near-equal height is two pages printed apart, not one cut into strips,
-/// whether or not the band repeats and whatever drops near-equal elsewhere.
-#[test]
-fn two_whole_spreads_the_second_a_few_rows_shorter_do_not_join() {
-    let none: Vec<Range<usize>> = vec![];
-    let (portrait, spread, shorter) = ((3000, 4500), (6038, 4500), (6038, 4488));
-    assert_eq!(
-        tight_strip_runs(&[portrait, spread, shorter, portrait]),
-        none,
-        "HxH v26"
-    );
-    assert_eq!(
-        tight_strip_runs(&[portrait, (3000, 4490), spread, shorter, portrait]),
-        none,
-        "a near-equal drop at 4500 elsewhere"
-    );
-    assert_eq!(
-        tight_strip_runs(&[spread, spread, shorter]),
-        none,
-        "the band repeated"
-    );
-}
-
-#[test]
-fn a_band_its_repeat_and_a_markedly_shorter_tail_join() {
-    assert_eq!(
-        tight_strip_runs(&[(2228, 1500), (2228, 1500), (2228, 200)]),
-        vec![0..3]
-    );
-    let none: Vec<Range<usize>> = vec![];
-    let band = (2000, 1500);
-    assert_eq!(
-        tight_strip_runs(&[band, band, (2000, 1350)]),
-        vec![0..3],
-        "nine tenths as tall is markedly shorter"
-    );
-    assert_eq!(
-        tight_strip_runs(&[band, band, (2000, 1351)]),
-        none,
-        "a row more is not"
-    );
-    assert_eq!(
-        tight_strip_runs(&[(2228, 1500), (2228, 1500), (1000, 200)]),
-        none,
-        "a tail of another width"
-    );
-}
-
-/// A source that cuts at a fixed height cuts other images at it too, so a
-/// band with no repeat is vouched for by its height being cut elsewhere, by
-/// an image of any width or shape.
-#[test]
-fn a_band_with_no_repeat_joins_when_its_height_is_cut_elsewhere() {
-    assert_eq!(
-        tight_strip_runs(&[(1067, 1500), (1067, 100), (2133, 1500), (2133, 100)]),
-        vec![2..4],
-        "a portrait cut at 1500 vouches for a spread cut at 1500"
-    );
-    let (band, tail) = ((2228, 1500), (2228, 200));
-    assert_eq!(
-        tight_strip_runs(&[band, band, tail, (2507, 1500), (2507, 1293)]),
-        vec![0..3, 3..5],
-        "an illustration's tail at 1293 of 1500"
-    );
-}
-
-/// Without a repeat or a cut elsewhere, a shorter image after a landscape one
-/// is as likely a banner after a page as the tail of one.
-#[test]
-fn a_band_with_no_repeat_whose_height_is_cut_nowhere_else_does_not_join() {
-    let none: Vec<Range<usize>> = vec![];
-    assert_eq!(
-        tight_strip_runs(&[(1568, 1145), (1568, 563)]),
-        none,
-        "a spread, then a banner"
-    );
-    assert_eq!(
-        tight_strip_runs(&[(1125, 1500), (1125, 500), (1125, 404)]),
-        none,
-        "an ad's tail, then a banner"
-    );
-    assert_eq!(
-        tight_strip_runs(&[(1000, 1145), (1000, 1140), (1568, 1145), (1568, 563)]),
-        none,
-        "a near-equal drop at 1145 elsewhere is no cut"
-    );
-    assert_eq!(
-        tight_strip_runs(&[(1000, 1500), (900, 100), (2133, 1500), (2133, 100)]),
-        none,
-        "a drop to another width is no cut"
-    );
-}
-
-#[test]
-fn a_joined_strip_stacks_its_parts_in_order() {
-    let flat = |height, value| GrayImage::from_fn(4, height, |_, _| Luma([value]));
-    let joined = join_strip(&[flat(3, 10), flat(3, 20), flat(1, 30)]);
-    assert_eq!(joined.dimensions(), (4, 7));
-    assert_eq!(
-        [
-            joined.get_pixel(0, 2).0[0],
-            joined.get_pixel(0, 3).0[0],
-            joined.get_pixel(3, 6).0[0]
-        ],
-        [10, 20, 30]
-    );
 }
 
 #[test]
@@ -255,22 +152,6 @@ fn the_file_ink_box_is_each_sides_median_and_stays_off_centre() {
 }
 
 #[test]
-fn a_sampled_entry_inside_a_run_measures_the_joined_page_once() {
-    assert_eq!(
-        sampled_pages(26, &[]),
-        border_sample(26).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        sampled_pages(26, std::slice::from_ref(&(1..4))),
-        vec![0, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
-    );
-    assert_eq!(
-        sampled_pages(24, std::slice::from_ref(&(2..5))),
-        vec![0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20]
-    );
-}
-
-#[test]
 fn each_print_is_chosen_by_its_name_and_an_unset_name_is_todays() {
     let names: Vec<&str> = Variant::ALL.iter().map(|v| v.name()).collect();
     assert_eq!(names, ["today", "a", "b", "c2"]);
@@ -299,22 +180,54 @@ fn todays_print_and_the_join_alone_describe_the_print_fixture_as_pinned() {
     }
 }
 
+/// C′ as measured, held to the strip fixture page by page, so that every copy
+/// of the join is held to the same records. The pinned hashes are pairwise
+/// distinct, so two pages swapped cannot pass.
+#[test]
+fn the_measured_join_describes_the_strip_fixture_as_pinned() {
+    for (i, a) in STRIP_FIXTURE.iter().enumerate() {
+        for (j, b) in STRIP_FIXTURE.iter().enumerate().skip(i + 1) {
+            assert_ne!(a.print.hash, b.print.hash, "pages {i} and {j} hash alike");
+        }
+    }
+    let pages: Vec<Page> = strip_fixture_pages()
+        .into_iter()
+        .map(|(name, bytes)| Page { name, bytes })
+        .collect();
+    assert_describes_the_strip_fixture(
+        "the measured JoinOnly",
+        &describe_pages_as(&pages, Variant::JoinOnly).expect("every page decodes"),
+    );
+}
+
 /// The print fixture cannot tell a flat border from an ink box: its bars are
 /// flat white and its art about half ink, so both measure the bars. A flat
 /// black bar is flat and ink at once, so the two part here.
 #[test]
-fn the_join_alone_takes_a_flat_black_bar_off_as_todays_print_does() {
-    let pages: Vec<Page> = (0..3)
+fn a_flat_black_bar_comes_off_under_the_flat_border_and_stays_under_an_ink_box() {
+    let barred: Vec<GrayImage> = (0..3)
         .map(|seed: u32| {
             let art = |x: u32, y: u32| {
                 let level = (x * 7 + y * 31 + seed * 53) % 180;
                 40 + u8::try_from(level).expect("under 180 fits u8")
             };
-            let barred = GrayImage::from_fn(200, 300, |x, y| {
+            GrayImage::from_fn(200, 300, |x, y| {
                 Luma([if (20..180).contains(&x) { art(x, y) } else { 0 }])
-            });
-            encoded(&format!("p{seed:02}.png"), &barred)
+            })
         })
+        .collect();
+    let pages: Vec<Page> = (barred.iter().zip(0u32..))
+        .map(|(page, seed)| encoded(&format!("p{seed:02}.png"), page))
+        .collect();
+    let bars = Border {
+        left: 20,
+        right: 20,
+        top: 0,
+        bottom: 0,
+    };
+    let art: Vec<(u32, u32, PageHash)> = barred
+        .iter()
+        .map(|page| (160, 300, fingerprint(&crop(page, bars))))
         .collect();
     let print = |variant| {
         describe_pages_as(&pages, variant)
@@ -323,14 +236,14 @@ fn the_join_alone_takes_a_flat_black_bar_off_as_todays_print_does() {
             .map(|page| (page.width, page.height, page.hash))
             .collect::<Vec<_>>()
     };
-    let today = print(Variant::Today);
-    let sizes: Vec<(u32, u32)> = today.iter().map(|&(w, h, _)| (w, h)).collect();
-    assert_eq!(sizes, [(160, 300); 3], "today takes the black bars off");
-    assert_eq!(
-        print(Variant::JoinOnly),
-        today,
-        "with no strip run, the join alone is today's print"
-    );
+    for variant in [Variant::Today, Variant::JoinOnly] {
+        assert_eq!(
+            print(variant),
+            art,
+            "{} takes the black bars off and hashes the art",
+            variant.name()
+        );
+    }
     for variant in [Variant::InkPage, Variant::InkFile] {
         let widths: Vec<u32> = print(variant).iter().map(|&(w, _, _)| w).collect();
         assert_eq!(
@@ -343,7 +256,7 @@ fn the_join_alone_takes_a_flat_black_bar_off_as_todays_print_does() {
 }
 
 #[test]
-fn a_strip_run_becomes_one_page_under_every_variant_but_today() {
+fn a_strip_run_becomes_one_page_under_every_variant() {
     let mut pages = vec![
         page(0, (300, 200), [0; 4], 1),
         page(1, (300, 200), [0; 4], 2),
@@ -351,11 +264,7 @@ fn a_strip_run_becomes_one_page_under_every_variant_but_today() {
     ];
     pages.extend((3..8).map(|i| page(i, (200, 300), [0; 4], i + 1)));
 
-    let today = describe_pages_as(&pages, Variant::Today).expect("every page decodes");
-    let entries: Vec<u32> = today.iter().map(|page| page.entries).collect();
-    assert_eq!(entries, [1; 8]);
-
-    for variant in [Variant::InkPage, Variant::InkFile, Variant::JoinOnly] {
+    for variant in Variant::ALL {
         let described = describe_pages_as(&pages, variant).expect("every page decodes");
         let entries: Vec<u32> = described.iter().map(|page| page.entries).collect();
         assert_eq!(entries, [3, 1, 1, 1, 1, 1], "under {}", variant.name());
@@ -452,4 +361,50 @@ fn a_page_whose_pixels_differ_from_its_header_size_fails() {
     let pages = [page(0, (200, 300), [0; 4], 0)];
     let error = decode_unit(&pages, &[(200, 299)]).expect_err("the sizes differ");
     assert!(error.contains("p00.png"), "{error}");
+}
+
+/// A unit described alone goes back in its place, since slots, runs and the
+/// whole alignment are read from page order. The run's smallest part is the
+/// threshold, so its unit alone is large and the units around it are not.
+#[test]
+fn a_large_unit_keeps_its_place_in_reading_order() {
+    let mut pages = vec![page(0, (60, 90), [0; 4], 1)];
+    pages.extend(
+        [(300, 200), (300, 200), (300, 60)]
+            .into_iter()
+            .zip(1..)
+            .map(|(size, i)| page(i, size, [0; 4], i + 1)),
+    );
+    pages.extend((4..6).map(|i| page(i, (60, 90), [0; 4], i + 1)));
+    let large = (pages[1..4].iter().map(|page| page.bytes.len()).min()).expect("a run");
+    let small = pages.iter().filter(|page| page.bytes.len() < large).count();
+    assert_eq!(small, 3, "the fixture: only the run's parts are large");
+
+    let in_order =
+        describe_at(&pages, Variant::JoinOnly, LARGE_PAGE_BYTES).expect("every page decodes");
+    let one_alone = describe_at(&pages, Variant::JoinOnly, large).expect("every page decodes");
+    let entries: Vec<u32> = one_alone.iter().map(|page| page.entries).collect();
+    assert_eq!(entries, [1, 3, 1, 1], "the joined unit in its place");
+    let print = |pages: &[CachedPage]| -> Vec<(u32, u32, PageHash)> {
+        pages
+            .iter()
+            .map(|page| (page.width, page.height, page.hash))
+            .collect()
+    };
+    assert_eq!(
+        print(&one_alone),
+        print(&in_order),
+        "each page prints alike whether its unit is described alone or in order"
+    );
+}
+
+/// A JPEG XL page is read only through the decoding hooks, so a page sized
+/// by another route than `decode_page`'s guess would fail the member.
+#[test]
+fn a_jpeg_xl_page_is_sized_from_its_header() {
+    taiyaku_serve::jxl::register();
+    let band: &[u8] = include_bytes!("../../../../taiyaku-serve/fixtures/jxl/band.jxl");
+    assert_eq!(page_size(band), Ok((128, 96)), "band.jxl's header");
+    let decoded = decode_luma(band).expect("the fixture decodes");
+    assert_eq!(decoded.dimensions(), (128, 96), "the size it decodes to");
 }

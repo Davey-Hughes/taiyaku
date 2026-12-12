@@ -230,16 +230,35 @@ pub struct ChapterMark {
     pub reading: Option<String>,
     /// A digest of the volume files sharing a library with it.
     pub volumes: String,
+    /// The libraries with matching on that reach its loose paths, as
+    /// [`libraries_mark`] writes them: its candidates of one number are the
+    /// chapters sharing one, so a change in them can bring a chapter it was
+    /// never scored against while the volume files it shares a library with
+    /// stay the same (O778). `None` where the mark was stored before the
+    /// store kept them, which says nothing of them: such a chapter is due.
+    pub libraries: Option<String>,
     pub fingerprint_version: u32,
     pub scorer_version: u32,
 }
 
-/// Store chapter `looked_up`'s lookup in one transaction: delete every row
-/// naming it, on either side, scored under versions other than `mark`'s,
-/// since those were read from prints or by a scorer this lookup replaces;
-/// store `pairs` under `mark`'s versions, a [`Kind::SameNumber`] pair
-/// turned to put its smaller digest first, a pair already stored updated in
-/// place; and mark `looked_up` with `mark`.
+/// The text a chapter's mark keeps of its libraries with matching on: their
+/// ids ascending, joined by `,` (`{2, 10}` is `"2,10"`), so equal text is an
+/// equal set. `chapter_entry::address`, the encoder of a chapter entry's
+/// libraries, writes it, so one set has one text in both places.
+#[must_use]
+pub fn libraries_mark(libraries: &BTreeSet<i64>) -> String {
+    let ascending: Vec<i64> = libraries.iter().copied().collect();
+    crate::chapter_entry::address(&ascending)
+}
+
+/// Store chapter `looked_up`'s lookup, which scored it against the volume
+/// files `volumes`, in one transaction: delete every row naming it, on
+/// either side, scored under versions other than `mark`'s, since those were
+/// read from prints or by a scorer this lookup replaces, except a
+/// [`Kind::Volume`] row whose volume is none of `volumes` and a volume's
+/// member holds; store `pairs` under `mark`'s versions, a
+/// [`Kind::SameNumber`] pair turned to put its smaller digest first, a pair
+/// already stored updated in place; and mark `looked_up` with `mark`.
 ///
 /// # Errors
 ///
@@ -249,12 +268,19 @@ pub fn store(
     conn: &Connection,
     looked_up: &str,
     pairs: &[NewChapterPair],
+    volumes: &[&str],
     mark: &ChapterMark,
 ) -> Result<(), String> {
     debug_assert!(
         (pairs.iter()).all(|pair| pair.chapter == looked_up
             || (pair.kind == Kind::SameNumber && pair.other == looked_up)),
         "each pair stored with a chapter's lookup names that chapter as a chapter"
+    );
+    debug_assert!(
+        (pairs.iter())
+            .filter(|pair| pair.kind == Kind::Volume)
+            .all(|pair| volumes.contains(&pair.other.as_str())),
+        "each volume pair stored with a chapter's lookup is of a volume it scored"
     );
     let kept = |pair: &NewChapterPair| pair.c >= FLOOR;
     if let Some(under) = pairs.iter().find(|&pair| !kept(pair)) {
@@ -265,11 +291,11 @@ pub fn store(
     }
     let failed = |e: rusqlite::Error| format!("storing chapter {looked_up}'s lookup: {e}");
     let tx = Nested::open(conn, "chapter_matches_store").map_err(failed)?;
-    tx.execute(
-        "DELETE FROM chapter_match
-          WHERE (chapter = ?1 OR other = ?1)
-            AND (fingerprint_version <> ?2 OR scorer_version <> ?3)",
-        rusqlite::params![looked_up, mark.fingerprint_version, mark.scorer_version],
+    replaced(
+        &tx,
+        looked_up,
+        volumes,
+        (mark.fingerprint_version, mark.scorer_version),
     )
     .map_err(failed)?;
     for pair in pairs {
@@ -322,22 +348,73 @@ pub fn store(
     }
     tx.execute(
         "INSERT INTO chapter_lookup
-           (sha256, reading, volumes, fingerprint_version, scorer_version)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+           (sha256, reading, volumes, libraries, fingerprint_version, scorer_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (sha256) DO UPDATE SET
            reading = excluded.reading, volumes = excluded.volumes,
+           libraries = excluded.libraries,
            fingerprint_version = excluded.fingerprint_version,
            scorer_version = excluded.scorer_version, looked_at = datetime('now')",
         rusqlite::params![
             looked_up,
             mark.reading,
             mark.volumes,
+            mark.libraries,
             mark.fingerprint_version,
             mark.scorer_version,
         ],
     )
     .map_err(failed)?;
     tx.commit().map_err(failed)
+}
+
+/// Delete the rows naming chapter `looked_up`, on either side, scored under
+/// other versions than `fingerprint_version` and `scorer_version`, as
+/// [`store`] does for a lookup that scored it against the volume files
+/// `volumes`.
+fn replaced(
+    conn: &Connection,
+    looked_up: &str,
+    volumes: &[&str],
+    (fingerprint_version, scorer_version): (u32, u32),
+) -> rusqlite::Result<()> {
+    let mut scored_again = conn.prepare(
+        "DELETE FROM chapter_match
+          WHERE chapter = ?1 AND other = ?2
+            AND (fingerprint_version <> ?3 OR scorer_version <> ?4)",
+    )?;
+    for volume in volumes {
+        scored_again.execute(rusqlite::params![
+            looked_up,
+            volume,
+            fingerprint_version,
+            scorer_version
+        ])?;
+    }
+    // A volume this lookup did not score, as one not printed again yet, keeps
+    // its row of other versions while a volume's member holds it: no volume's
+    // lookup scores a chapter, so the row is how the chapter's next lookup
+    // knows to score the pair once the volume takes part beside it, anchored
+    // or not. A row whose volume is no volume's any more goes, as one no
+    // lookup can score while no volume holds it.
+    conn.execute(
+        "DELETE FROM chapter_match
+          WHERE (chapter = ?1 OR other = ?1)
+            AND (fingerprint_version <> ?2 OR scorer_version <> ?3)
+            AND NOT (kind = ?4
+                     AND EXISTS (SELECT 1 FROM member m
+                                   JOIN edition e ON e.id = m.edition_id
+                                   JOIN work w ON w.id = e.work_id
+                                  WHERE m.sha256 = chapter_match.other
+                                    AND w.volume IS NOT NULL AND w.chapter_entry = 0))",
+        rusqlite::params![
+            looked_up,
+            fingerprint_version,
+            scorer_version,
+            Kind::Volume.as_str()
+        ],
+    )?;
+    Ok(())
 }
 
 /// Each chapter pair stored under these versions, as its kind, its two
@@ -353,16 +430,42 @@ pub fn current(
     fingerprint_version: u32,
     scorer_version: u32,
 ) -> Result<Vec<(Kind, String, String, f64)>, String> {
+    under_versions(conn, (fingerprint_version, scorer_version), true)
+}
+
+/// Each chapter pair stored under versions other than these, as its kind,
+/// its two digests and its C, by id: the pairs a lookup under them scores
+/// again where it can.
+///
+/// # Errors
+///
+/// If the store refuses the read, or a row holds a kind this build does not
+/// read.
+pub fn stale(
+    conn: &Connection,
+    fingerprint_version: u32,
+    scorer_version: u32,
+) -> Result<Vec<(Kind, String, String, f64)>, String> {
+    under_versions(conn, (fingerprint_version, scorer_version), false)
+}
+
+/// The chapter pairs stored under `versions` where `under` holds, or under
+/// any others where it does not, as [`current`] lists them.
+fn under_versions(
+    conn: &Connection,
+    (fingerprint_version, scorer_version): (u32, u32),
+    under: bool,
+) -> Result<Vec<(Kind, String, String, f64)>, String> {
     let failed = |e: rusqlite::Error| format!("listing the chapter pairs scored: {e}");
     let rows: Vec<(i64, String, String, String, f64)> = conn
         .prepare(
             "SELECT id, kind, chapter, other, c FROM chapter_match
-              WHERE fingerprint_version = ?1 AND scorer_version = ?2
+              WHERE (fingerprint_version = ?1 AND scorer_version = ?2) = ?3
               ORDER BY id",
         )
         .and_then(|mut stmt| {
             stmt.query_map(
-                rusqlite::params![fingerprint_version, scorer_version],
+                rusqlite::params![fingerprint_version, scorer_version, under],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?
             .collect()
@@ -438,7 +541,7 @@ pub fn pairs(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
 /// If the store refuses the read.
 pub fn marks(conn: &Connection) -> Result<HashMap<String, ChapterMark>, String> {
     conn.prepare(
-        "SELECT sha256, reading, volumes, fingerprint_version, scorer_version
+        "SELECT sha256, reading, volumes, libraries, fingerprint_version, scorer_version
            FROM chapter_lookup",
     )
     .and_then(|mut stmt| {
@@ -448,8 +551,9 @@ pub fn marks(conn: &Connection) -> Result<HashMap<String, ChapterMark>, String> 
                 ChapterMark {
                     reading: r.get(1)?,
                     volumes: r.get(2)?,
-                    fingerprint_version: r.get(3)?,
-                    scorer_version: r.get(4)?,
+                    libraries: r.get(3)?,
+                    fingerprint_version: r.get(4)?,
+                    scorer_version: r.get(5)?,
                 },
             ))
         })?

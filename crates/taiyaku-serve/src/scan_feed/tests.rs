@@ -1082,7 +1082,12 @@ async fn the_feed_shows_the_match_pass_and_its_cancel_stops_it() {
     release.send(()).expect("the worker waits for the word");
     assert!(state.matches.settle(SETTLE), "the pass ends");
     let answered = cancelled(&state, an_administrator(), crate::auth::By::Cookie, job.id).await;
-    let looked_up = matches::looked_up(&state.library.conn()).expect("reads the lookups");
+    let looked_up = matches::looked_up(
+        &state.library.conn(),
+        fingerprint::VERSION,
+        crate::volume_match::SCORER_VERSION,
+    )
+    .expect("reads the lookups");
 
     assert_eq!(
         before["libraries"],

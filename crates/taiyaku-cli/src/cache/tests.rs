@@ -60,35 +60,56 @@ fn a_second_run_over_unchanged_bytes_is_answered_from_the_cache() {
     assert_ne!(cold[0].hash, cold[1].hash);
 }
 
-/// An entry written before the hash changed is not comparable with one
-/// written after it, which is what `version` is for. Accepting it would
-/// align a volume against hashes from a different fingerprint.
-#[test]
-fn an_entry_from_another_cache_version_is_ignored_rather_than_trusted() {
-    let root = scratch("version");
+/// Whether an entry of today's print, rewritten with everything intact but
+/// its version, is read back as a hit.
+fn read_at_version(name: &str, version: u32) -> bool {
+    let root = scratch(name);
     let member = root.join("v01");
     member_of_three_pages(&member);
     let cache = root.join("cache");
 
     let (pages, _) = member_pages_as(&cache, &member, Variant::Today).expect("decodes");
-    // Rewrite the entry with everything intact except the version.
     let digest = taiyaku_read::member_digest(&member).unwrap();
-    let stale = CachedMember {
-        version: CACHE_VERSION + 1,
+    let entry = CachedMember {
+        version,
         sha256: digest.clone(),
         print: None,
         pages,
     };
     std::fs::write(
         entry_path(&cache, &digest, Variant::Today),
-        serde_json::to_string(&stale).unwrap(),
+        serde_json::to_string(&entry).unwrap(),
     )
     .unwrap();
 
     let (_, was_cached) = member_pages_as(&cache, &member, Variant::Today).expect("decodes again");
+    was_cached
+}
 
-    let _ = std::fs::remove_dir_all(&root);
-    assert!(!was_cached, "an entry of another version is not a hit");
+/// An entry written before the hash changed is not comparable with one
+/// written after it, which is what `version` is for. Accepting it would
+/// align a volume against hashes from a different fingerprint.
+#[test]
+fn an_entry_from_another_cache_version_is_ignored_rather_than_trusted() {
+    assert!(
+        read_at_version("version-now", CACHE_VERSION),
+        "the rewrite alone does not stop a hit"
+    );
+    assert!(
+        !read_at_version("version", CACHE_VERSION + 1),
+        "an entry of another version is not a hit"
+    );
+}
+
+/// An entry of today's print at version 1 was made by the print before the
+/// strip join, so its hashes are not comparable with today's: read as a hit,
+/// a strip member would be aligned by pages the server no longer makes.
+#[test]
+fn an_old_todays_entry_is_not_read() {
+    assert!(
+        !read_at_version("old-today", 1),
+        "an entry of version 1 is decoded again"
+    );
 }
 
 /// The entry names the bytes it describes, and the file it sits in is named
@@ -215,9 +236,9 @@ fn an_entry_whose_print_disagrees_with_its_name_is_ignored() {
     );
 }
 
-/// Today's entry is the bytes an entry was before a print had a name: no
-/// `print` key and no `entries` key. The fp-caches the recorded runs left are
-/// the control's, so they must stay today's entries and read back as hits.
+/// Today's entry has no `print` key, and no `entries` key on a page of one
+/// entry, as entries had before either key: only the version tells it from an
+/// entry of the print before the strip join, and keeps that one from being read.
 #[test]
 fn todays_entry_is_written_as_before() {
     #[derive(Serialize)]

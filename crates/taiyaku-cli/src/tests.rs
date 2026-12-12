@@ -1,5 +1,5 @@
 use super::*;
-use taiyaku_read::test_support::{TempDir, cbz_pages};
+use taiyaku_read::test_support::{TempDir, cbz_pages, strip_fixture_cbz, strip_fixture_folder};
 
 /// A bare flag is on when it is there and off when it is not, and that is
 /// the whole of it — but it is the whole of it at every call site, so the
@@ -533,12 +533,12 @@ fn a_warm_edition_reports_every_member_as_a_cache_hit() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
-    let (cold_hashes, _, cold_hits) = cold.expect("decodes");
-    let (warm_hashes, _, warm_hits) = warm.expect("reads the cache");
-    assert_eq!(cold_hits, 0, "nothing is cached on the first run");
-    assert_eq!(warm_hits, members.len(), "both members on the second");
-    assert_eq!(cold_hashes.len(), 4, "two members of two pages each");
-    assert_eq!(cold_hashes, warm_hashes);
+    let cold = cold.expect("decodes");
+    let warm = warm.expect("reads the cache");
+    assert_eq!(cold.hits, 0, "nothing is cached on the first run");
+    assert_eq!(warm.hits, members.len(), "both members on the second");
+    assert_eq!(cold.hashes.len(), 4, "two members of two pages each");
+    assert_eq!(cold.hashes, warm.hashes);
 }
 
 /// The summary under a report: a line per run, then the figures.
@@ -1921,21 +1921,21 @@ fn align_runs_the_default_diagnostic_against_real_pages() {
     let b = cbz_pages(&scratch, "main-split-b.cbz", 2, 50);
 
     let probe_cache = scratch.join("cache-expected");
-    let (a_hashes, _, _) = cached_edition(
+    let a_print = cached_edition(
         &probe_cache,
         std::slice::from_ref(&a),
         Direction::LeftToRight,
         Variant::Today,
     )
     .expect("a fingerprints");
-    let (b_hashes, _, _) = cached_edition(
+    let b_print = cached_edition(
         &probe_cache,
         std::slice::from_ref(&b),
         Direction::LeftToRight,
         Variant::Today,
     )
     .expect("b fingerprints");
-    let runs = solve(&a_hashes, &b_hashes);
+    let runs = solve(&a_print.hashes, &b_print.hashes);
     assert_eq!(
         counterpart(&runs, 0),
         None,
@@ -2314,6 +2314,323 @@ fn verify_reports_confidence_through_a_stored_sidecar() {
 
     assert_eq!(verify(&args), Ok(()));
     assert!(out.exists(), "report written through the sidecar path");
+}
+
+/// The strip fixture's archive aligned with `--write` against its pages as a
+/// directory, an entry-for-entry partner that joins the same runs: the
+/// archive, the directory, the cache and the sidecar written.
+fn strip_sidecar(scratch: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let strip = strip_fixture_cbz(scratch);
+    let partner = strip_fixture_folder(scratch);
+    let cache = scratch.join("cache");
+    let out = scratch.join("taiyaku.json");
+    let args = argv(&[
+        strip.to_str().unwrap(),
+        "--",
+        partner.to_str().unwrap(),
+        "--cache",
+        cache.to_str().unwrap(),
+        "--write",
+        out.to_str().unwrap(),
+        "--name-a",
+        "strip",
+        "--name-b",
+        "partner",
+    ]);
+    assert_eq!(align(&args), Ok(()));
+    (strip, partner, cache, out)
+}
+
+/// The sidecar numbers pages by archive entry, so a page joined from a strip
+/// run is named by its first entry and takes part in no run: a run naming it
+/// would pair its entries one for one, and no one entry holds the other side's
+/// page. The fixture's runs are entries 1-12, 19-21 and 22-23, and its spreads
+/// the three pages after the first run.
+#[test]
+fn align_writes_an_edition_with_a_strip_run_numbered_by_entry() {
+    let scratch = TempDir::new("main-strip-align");
+    let (strip, _, cache, out) = strip_sidecar(&scratch);
+
+    let print = cached_edition(
+        &cache,
+        std::slice::from_ref(&strip),
+        Direction::RightToLeft,
+        Variant::Today,
+    )
+    .expect("the fixture fingerprints");
+    assert_eq!(print.entries, 24);
+    let pages: Vec<u32> = print.table.iter().map(|slot| slot.page).collect();
+    assert_eq!(
+        pages,
+        [0, 1, 13, 13, 14, 14, 15, 15, 16, 17, 18, 19, 22],
+        "a slot names its page's first entry"
+    );
+
+    let text = std::fs::read_to_string(&out).expect("sidecar written");
+    let doc = Sidecar::from_json(&text).expect("written sidecar parses");
+    let edition = &doc.editions["strip"];
+    assert_eq!(edition.total_pages(), 24, "a page per entry");
+    assert_eq!(
+        edition.spreads,
+        [13, 14, 15],
+        "the spreads at their entries"
+    );
+    let runs: Vec<(String, Option<String>)> = (doc.alignments[0].runs.iter())
+        .map(|run| (run.a.to_string(), run.b.map(|b| b.to_string())))
+        .collect();
+    let span = |text: &str| (text.to_owned(), Some(text.to_owned()));
+    assert_eq!(
+        runs,
+        [span("0"), span("13R-18")],
+        "the runs leave out every joined page"
+    );
+    assert_eq!(
+        doc.quality_of("strip", "partner"),
+        doc.alignments[0].quality,
+        "the stored figures are the document's own"
+    );
+    assert_eq!(
+        document_slots(&print),
+        edition.slots(doc.work.reading).len(),
+        "the slots align's printed verdict counts are the document's"
+    );
+}
+
+/// What `align` prints of the runs is what the sidecar stores, in its
+/// notation, and the verdict under them is the one its quality records.
+#[test]
+fn align_prints_the_runs_the_sidecar_stores() {
+    let scratch = TempDir::new("main-strip-detail");
+    let (strip, partner, cache, out) = strip_sidecar(&scratch);
+    let print = |member: &PathBuf| {
+        cached_edition(
+            &cache,
+            std::slice::from_ref(member),
+            Direction::RightToLeft,
+            Variant::Today,
+        )
+        .expect("the fixture fingerprints")
+    };
+    let (a, b) = (print(&strip), print(&partner));
+    let runs = entry_runs(&solve(&a.hashes, &b.hashes), &a, &b);
+
+    let (_, notes) = alignment_detail(&a, &b, &runs);
+
+    let text = std::fs::read_to_string(&out).expect("sidecar written");
+    let doc = Sidecar::from_json(&text).expect("written sidecar parses");
+    let stored = &doc.alignments[0];
+    for run in &stored.runs {
+        let to = run.b.map_or_else(|| "gap".to_owned(), |b| b.to_string());
+        let line = format!(" {} -> {to}\n", run.a);
+        assert!(notes.contains(&line), "{line:?} in {notes}");
+    }
+    let lines = notes.lines().filter(|line| line.contains(" -> ")).count();
+    assert_eq!(lines, stored.runs.len(), "a line per stored run: {notes}");
+    let verdict = stored.quality.expect("a quality recorded").verdict;
+    assert!(
+        notes.contains(stats::verdict_word(verdict)),
+        "the stored verdict, {verdict:?}: {notes}"
+    );
+}
+
+/// An edition of `pages`, each its first entry, every slot whole, its hashes
+/// numbered by slot; `entries` closes the last page.
+fn printed(pages: &[u32], entries: u32) -> CachedEdition {
+    CachedEdition {
+        hashes: (0..pages.len() as u64)
+            .map(|n| taiyaku_core::PageHash([n, 0, 0, 0]))
+            .collect(),
+        table: (pages.iter())
+            .map(|&page| Slot { page, half: None })
+            .collect(),
+        entries,
+        hits: 0,
+    }
+}
+
+/// A paired run is cut where either side's page spans several entries, and a
+/// gap where its own side's does: the strip fixture's pair is symmetric, so
+/// only this tells the two sides apart.
+#[test]
+fn a_run_is_cut_where_either_side_holds_a_joined_page() {
+    let range = taiyaku_core::PageRange::new;
+    let whole = printed(&[0, 1, 2, 3, 4], 5);
+    let joined = printed(&[0, 1, 3, 4, 5], 6);
+
+    assert_eq!(
+        entry_runs(&[run_between((0, 4), (0, 4))], &whole, &joined),
+        [run_between((0, 0), (0, 0)), run_between((2, 4), (2, 4))],
+        "the b side's slot 1 is entries 1 and 2"
+    );
+    assert_eq!(
+        entry_runs(&[run_between((0, 4), (0, 4))], &joined, &whole),
+        [run_between((0, 0), (0, 0)), run_between((2, 4), (2, 4))],
+        "the a side's"
+    );
+    assert_eq!(
+        entry_runs(&[Run::gap(range(0, 4))], &joined, &whole),
+        [Run::gap(range(0, 0)), Run::gap(range(2, 4))],
+        "a gap on the joined side"
+    );
+    assert_eq!(
+        entry_runs(&[Run::gap(range(0, 4))], &whole, &joined),
+        [Run::gap(range(0, 4))],
+        "a gap has no other side to cut"
+    );
+    let last = printed(&[0, 1, 2], 4);
+    assert_eq!(
+        entry_runs(&[run_between((0, 2), (0, 2))], &last, &whole),
+        [run_between((0, 1), (0, 1))],
+        "the last page runs to the edition's last entry"
+    );
+}
+
+/// A spread is recorded at its entry, and a page of several entries is no
+/// spread whatever its slots, as it takes part in no run.
+#[test]
+fn a_page_of_several_entries_is_recorded_as_no_spread() {
+    let mut edition = printed(&[0, 1, 1, 2, 2, 4], 5);
+    for (at, half) in [
+        (1, Half::Right),
+        (2, Half::Left),
+        (3, Half::Right),
+        (4, Half::Left),
+    ] {
+        edition.table[at].half = Some(half);
+    }
+
+    assert_eq!(document_spreads(&edition), [1], "page 2 is entries 2 and 3");
+}
+
+/// `verify` scores a document's slot by the edition's slot of the same entry
+/// and half, an entry inside a joined page by that page, and refuses an entry
+/// the archives do not hold rather than score another page.
+#[test]
+fn a_documents_slot_is_scored_by_the_page_holding_its_entry() {
+    let mut edition = printed(&[0, 1, 1, 4], 5);
+    edition.table[1].half = Some(Half::Right);
+    edition.table[2].half = Some(Half::Left);
+    let hash = |n: u64| taiyaku_core::PageHash([n, 0, 0, 0]);
+    let slot = |page, half| Slot { page, half };
+
+    assert_eq!(
+        document_hashes(
+            &[
+                slot(1, Some(Half::Left)),
+                slot(1, Some(Half::Right)),
+                slot(3, None),
+                slot(4, None),
+                slot(1, None),
+            ],
+            &edition
+        ),
+        Ok(vec![hash(2), hash(1), hash(1), hash(3), hash(1)]),
+        "each half by its own, entry 3 by the page joining 1-3, and a page \
+         read whole by its first slot"
+    );
+    assert_eq!(
+        document_hashes(&[slot(5, None)], &edition),
+        Err("the sidecar names page 5 of an edition whose archives hold 5".to_owned())
+    );
+}
+
+/// Each pairing the report draws: edition A's page, edition B's where it has
+/// one, and the similarity it prints beside it.
+fn report_pairings(html: &str) -> Vec<(u32, Option<u32>, Option<f32>)> {
+    let number = |text: &str, after: &str| -> Option<u32> {
+        let rest = &text[text.find(after)? + after.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    (html.split("<article class=\"pair ").skip(1))
+        .map(|article| {
+            let page = number(article, "id=\"p").expect("an article names its page");
+            let readout = (article.split_once("<span class=\"readout\">"))
+                .and_then(|(_, rest)| rest.split_once("<i>sim</i>"));
+            let similarity = readout.map(|(figure, _)| {
+                (figure.trim().parse())
+                    .unwrap_or_else(|e| panic!("page {page}'s similarity {figure:?}: {e}"))
+            });
+            (page, number(article, "class=\"num b\">"), similarity)
+        })
+        .collect()
+}
+
+/// `verify` scores the runs a sidecar stores in the document's own slots, a
+/// slot per entry, so against an entry-for-entry partner every entry has its
+/// row and every pairing is the entry with itself.
+#[test]
+fn verify_reads_a_strip_edition_by_entry() {
+    let scratch = TempDir::new("main-strip-verify");
+    let (strip, partner, cache, out) = strip_sidecar(&scratch);
+    let report = scratch.join("report.html");
+    let args = argv(&[
+        strip.to_str().unwrap(),
+        "--",
+        partner.to_str().unwrap(),
+        "--sidecar",
+        out.to_str().unwrap(),
+        "--cache",
+        cache.to_str().unwrap(),
+        "--out",
+        report.to_str().unwrap(),
+    ]);
+
+    assert_eq!(verify(&args), Ok(()));
+
+    let pairings = report_pairings(&std::fs::read_to_string(&report).expect("report written"));
+    let rows: std::collections::BTreeSet<u32> = pairings.iter().map(|p| p.0).collect();
+    assert_eq!(rows, (0..24).collect(), "a row for every entry");
+    for (page, counterpart, similarity) in &pairings {
+        if counterpart.is_some() {
+            assert_eq!(*counterpart, Some(*page), "entry {page} pairs with itself");
+            assert_eq!(*similarity, Some(1.0), "entry {page}'s similarity");
+        }
+    }
+    let paired: std::collections::BTreeSet<u32> = (pairings.iter())
+        .filter(|p| p.1.is_some())
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(
+        paired,
+        [0, 13, 14, 15, 16, 17, 18].into(),
+        "the entries the stored runs pair"
+    );
+}
+
+/// `credits` reads a member's pages by entry, as the sidecar records them, so
+/// a member joining strip runs is read rather than refused, and the runs it
+/// reports are at entries.
+#[test]
+fn credits_reads_a_member_with_a_strip_run() {
+    let scratch = TempDir::new("main-strip-credits");
+    let (strip, _, cache, out) = strip_sidecar(&scratch);
+    let fixture = scratch.join("fixture.json");
+    let args = argv(&[
+        strip.to_str().unwrap(),
+        "--sidecar",
+        out.to_str().unwrap(),
+        "--against",
+        "partner",
+        "--cache",
+        cache.to_str().unwrap(),
+        "--emit-fixture",
+        fixture.to_str().unwrap(),
+    ]);
+
+    assert_eq!(credits::command(&args), Ok(()));
+
+    let text = std::fs::read_to_string(&fixture).expect("fixture written");
+    let emitted: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+    assert_eq!(emitted["pages"], 24, "{text}");
+    let runs: Vec<&serde_json::Value> = (emitted["runs"].as_array().expect("runs listed").iter())
+        .map(|run| &run["pages"])
+        .collect();
+    assert_eq!(
+        runs,
+        [&serde_json::json!([1, 13]), &serde_json::json!([19, 24])],
+        "the joined pages' entries, unpaired"
+    );
 }
 
 /// The whole star: hub-to-spoke and spoke-to-spoke, direct against

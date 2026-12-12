@@ -406,20 +406,24 @@ struct Listing {
     entries: Vec<Entry>,
     /// Each entry's slot table, in the same order.
     tables: Vec<Vec<Slot>>,
-    /// Each entry's page count, in the same order.
+    /// Each entry's archive entries, its page count ([`entries_in`]), in the
+    /// same order.
     pages: Vec<u32>,
     /// Each entry's other copies, the entries of its work whose editions go
     /// by its set's key (`edition.copy_of`), in the same order.
     copies: Vec<Vec<usize>>,
-    /// Each entry's partners in the pairs stored as it was listed, in the
-    /// same order: read once, so which files a lookup is offered turns on no
-    /// other lookup of the same listing, whichever worker ends first.
+    /// Each entry's partners in the pairs stored as it was listed, of any
+    /// versions, in the same order: read once, so which files a lookup is
+    /// offered turns on no other lookup of the same listing, whichever worker
+    /// ends first. A pair of another print still links its files, so a file
+    /// is offered what it and its set were paired with, and scores it again.
     partners: Vec<Vec<usize>>,
-    /// The entries no lookup has marked under the set and shape they list
-    /// under now, in order.
+    /// The entries no lookup has marked under the pass's versions and the set
+    /// and shape they list under now, in order.
     due: Vec<usize>,
-    /// Each pair stored, the smaller digest first, and each this pass has
-    /// scored since, so that no pair is scored twice.
+    /// Each pair stored under the pass's versions, the smaller digest first,
+    /// and each this pass has scored since, so that no pair is scored twice
+    /// and a pair of other versions is scored again.
     scored: Mutex<HashSet<(String, String)>>,
     /// The loose chapters taking part, looked up once the entries due are.
     chapters: chapters::Chapters,
@@ -444,7 +448,8 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
         }
         Ok(Some((
             matches::participants(&conn, fingerprint::VERSION)?,
-            matches::looked_up(&conn)?,
+            matches::looked_up(&conn, fingerprint::VERSION, SCORER_VERSION)?,
+            matches::current(&conn, fingerprint::VERSION, SCORER_VERSION)?,
             matches::scored(&conn)?,
             // No volume's lookup reads a chapter, so a chapter read the store
             // refuses is said and lists no chapter, and the volumes are still
@@ -455,7 +460,7 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
             }),
         )))
     });
-    let (taking_part, mut looked_up, scored, chapters) =
+    let (taking_part, mut looked_up, current, stored, chapters) =
         read.map_err(|why| say(&why)).ok().flatten()?;
     let mut listing = Listing {
         entries: Vec::with_capacity(taking_part.len()),
@@ -464,7 +469,7 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
         copies: Vec::new(),
         partners: Vec::new(),
         due: Vec::new(),
-        scored: Mutex::new(scored),
+        scored: Mutex::new(current),
         chapters: chapters::Chapters::default(),
     };
     let mut sets = Vec::with_capacity(taking_part.len());
@@ -475,9 +480,7 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
         let Slots { hashes, table } = volume_match::slots(&prints, participant.reading);
         listing.tables.push(table);
         sets.push((participant.work_id, participant.set_key));
-        listing
-            .pages
-            .push(u32::try_from(prints.len()).unwrap_or(u32::MAX));
+        listing.pages.push(entries_in(&prints));
         listing.entries.push(Entry {
             key: participant.sha256,
             slots: hashes,
@@ -489,7 +492,7 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
     }
     listing.chapters = chapters::listed(chapters, &listing.entries);
     listing.copies = copies_of(&sets);
-    listing.partners = partners_of(&listing.entries, &locked(&listing.scored));
+    listing.partners = partners_of(&listing.entries, &stored);
     for at in 0..listing.entries.len() {
         // Taken out, so what is left names the files this listing lacks. A
         // mark from another set or shape is none: its lookup was offered
@@ -610,6 +613,13 @@ fn prints_of(digest: &str, prints: &[u8]) -> Option<Vec<PagePrint>> {
         ));
     }
     prints
+}
+
+/// The archive entries `prints` span, which a pair's page counts, runs and
+/// spans are in, as the file's page count is: a print claiming no entry
+/// counts one, as [`fingerprint::encode`] still writes its record.
+fn entries_in(prints: &[PagePrint]) -> u32 {
+    (prints.iter()).fold(0u32, |sum, print| sum.saturating_add(print.entries.max(1)))
 }
 
 /// The pass's job, made once something is due, so a pass with nothing to look
@@ -827,15 +837,18 @@ impl Looking<'_> {
     /// A translation from one copy's scans takes every vote that copy casts,
     /// so by votes alone a set's pairs would turn on which copy was looked up
     /// while the other was a spare, which a pick decides. With the copies
-    /// switch off a set has one copy taking part: the leaders alone remain.
+    /// switch off a set has one copy taking part: the leaders remain, and the
+    /// files `query`'s own stored pairs name, so a pair of another print is
+    /// scored again whatever the votes.
     fn offered(&self, query: usize) -> Vec<usize> {
         let leaders = volume_match::leaders(&self.listing.entries, query);
         self.widened(query, leaders, &self.listing.partners)
     }
 
     /// `first`, then, whatever their votes, the other copies of `query`'s
-    /// set, the files `partners` links to those copies, and the other copies
-    /// of each file so offered, each where it [`Self::fits`]; each once.
+    /// set, the files `partners` links to those copies, the other copies of
+    /// each file so offered, and the files `partners` links to `query`
+    /// itself, each where it [`Self::fits`]; each once.
     fn widened(&self, query: usize, first: Vec<usize>, partners: &[Vec<usize>]) -> Vec<usize> {
         let listing = self.listing;
         let fits = |at: &usize| self.fits(query, *at);
@@ -854,6 +867,11 @@ impl Looking<'_> {
             .filter(fits)
             .collect();
         offered.extend(theirs);
+        // A partner by a pair of another print, whatever its votes: where the
+        // partner was looked up while `query` took no part, this lookup alone
+        // can score their pair, whose row goes once both are marked. A pair
+        // under the pass's versions is not scored again (`Self::pair`).
+        offered.extend(partners[query].iter().copied().filter(fits));
         let mut once = HashSet::new();
         offered.retain(|&at| once.insert(at));
         offered
@@ -867,9 +885,9 @@ impl Looking<'_> {
     }
 
     /// `query` and `leader` scored, as [`matches::store`] takes them, where
-    /// no stored pair and no pair this pass has scored is the two and they
-    /// reach the floor. Named by the side that went first, the shorter, which
-    /// is the side the solver's runs start from.
+    /// no pair stored under the pass's versions and none this pass has scored
+    /// is the two and they reach the floor. Named by the side that went first,
+    /// the shorter, which is the side the solver's runs start from.
     fn pair(&self, query: usize, leader: usize) -> Option<NewPair> {
         let listing = self.listing;
         let (q, l) = (&listing.entries[query], &listing.entries[leader]);
@@ -901,7 +919,11 @@ impl Looking<'_> {
             a_pages: listing.pages[a],
             b_pages: listing.pages[b],
             floor: scored.floor,
-            runs: volume_match::page_runs(&scored.runs, &listing.tables[a], &listing.tables[b]),
+            runs: volume_match::page_runs(
+                &scored.runs,
+                (&listing.tables[a], listing.pages[a]),
+                (&listing.tables[b], listing.pages[b]),
+            ),
         })
     }
 

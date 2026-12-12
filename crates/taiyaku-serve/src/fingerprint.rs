@@ -7,6 +7,7 @@
 //! changes what they mean, and raises [`VERSION`].
 
 use std::io::Cursor;
+use std::ops::Range;
 
 use image::GrayImage;
 use taiyaku_core::PageHash;
@@ -14,8 +15,10 @@ use taiyaku_core::PageHash;
 use taiyaku_read::{MAX_DECODE_ALLOC, Page};
 
 /// The algorithm and [`encode`]'s layout together: raised by a change to
-/// either, so a row stored another way is read again.
-pub const VERSION: u32 = 1;
+/// either, so a row stored another way is read again. At 2 the algorithm
+/// joins a strip run into one page ([`tight_strip_runs`]) and the layout
+/// gains the `CONTINUED` record that keeps a record per entry.
+pub const VERSION: u32 = 2;
 
 /// Hash grid edge. 16 gives the 256 bits `PageHash` carries.
 const GRID: u32 = 16;
@@ -92,6 +95,9 @@ pub struct PagePrint {
     pub height: u32,
     pub hash: PageHash,
     pub halves: Option<(PageHash, PageHash)>,
+    /// The archive entries the page spans, at least one: a strip run's
+    /// length where its parts are joined into this page.
+    pub entries: u32,
 }
 
 /// The pages [`common_border`] measures: the first, then every
@@ -219,7 +225,8 @@ pub fn flat_border(page: &GrayImage) -> Border {
 
 /// What the pass stores for one page: `raw` less `border`, hashed, with each
 /// half hashed too when the page is wider than tall, as a joined spread is
-/// matched half by half against two single pages.
+/// matched half by half against two single pages. It spans one entry; the
+/// caller that joined a run into `raw` gives it the run's length.
 pub fn describe_page(raw: &GrayImage, border: Border) -> PagePrint {
     let luma = &crop(raw, border);
     let (width, height) = luma.dimensions();
@@ -235,6 +242,7 @@ pub fn describe_page(raw: &GrayImage, border: Border) -> PagePrint {
         height,
         hash: fingerprint(luma),
         halves,
+        entries: 1,
     }
 }
 
@@ -264,17 +272,130 @@ pub fn fingerprint(page: &GrayImage) -> PageHash {
     PageHash(words)
 }
 
+/// The strip join's runs, as ranges of entries, each at least two long: a
+/// band, an image wider than tall, with its exact repeats, then a last image
+/// cut from it (`is_cut`); a band that does not repeat joins only when some
+/// other image of the file, of any width or shape, is cut at the band's height.
+///
+/// Two whole pages printed apart can differ by a few rows, which is no cut;
+/// and a lone landscape page followed by a shorter banner looks like a band
+/// and its tail. A source that cuts at a fixed height cuts other images at it
+/// too, so a cut elsewhere vouches for a band that does not repeat (O776).
+#[must_use]
+pub fn tight_strip_runs(sizes: &[(u32, u32)]) -> Vec<Range<usize>> {
+    runs_joining(sizes, |run| {
+        let (band, tail) = (sizes[run.start], sizes[run.end - 1]);
+        let repeated = run.len() > 2;
+        is_cut(band, tail) && (repeated || height_cut_outside(sizes, band.1, run))
+    })
+}
+
+/// The runs `sizes` holds: each band, an image wider than tall, takes its
+/// exact repeats, then the next image when `joins` accepts the run from the
+/// band to that image. When it does not, scanning resumes after the repeats.
+/// Public because the CLI's looser rule, which its ink-box prints were
+/// measured with, is this scan with another test, and holds only while the
+/// scan is unchanged.
+pub fn runs_joining(
+    sizes: &[(u32, u32)],
+    joins: impl Fn(&Range<usize>) -> bool,
+) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < sizes.len() {
+        let (width, height) = sizes[start];
+        let mut end = start + 1;
+        if width > height {
+            while sizes.get(end) == Some(&(width, height)) {
+                end += 1;
+            }
+            let run = start..end + 1;
+            if run.end <= sizes.len() && joins(&run) {
+                runs.push(run);
+                end += 1;
+            }
+        }
+        start = end;
+    }
+    runs
+}
+
+/// Whether `below` is cut from `above`: as wide, and at most nine tenths as
+/// tall, so that two whole pages a few rows apart in height are no cut. The
+/// heights are widened so the products cannot overflow.
+fn is_cut(above: (u32, u32), below: (u32, u32)) -> bool {
+    below.0 == above.0 && u64::from(below.1) * 10 <= u64::from(above.1) * 9
+}
+
+/// Whether an image `height` tall, at an index outside `run`, has the image
+/// after it cut from it ([`is_cut`]). Outside, so a candidate never vouches
+/// for itself.
+fn height_cut_outside(sizes: &[(u32, u32)], height: u32, run: &Range<usize>) -> bool {
+    (sizes.windows(2).enumerate())
+        .any(|(i, pair)| !run.contains(&i) && pair[0].1 == height && is_cut(pair[0], pair[1]))
+}
+
+/// A run's parts stacked top to bottom in order, as wide as the first; a run's
+/// parts are all that wide. Some sources slice each page into bands, each of
+/// which reads as a spread and is split in half, so none of their pages
+/// matches a whole page until its bands are joined again.
+pub fn join_strip(parts: &[GrayImage]) -> GrayImage {
+    let width = parts.first().map_or(0, GrayImage::width);
+    let mut joined = GrayImage::new(width, parts.iter().map(GrayImage::height).sum());
+    let mut top = 0;
+    for part in parts {
+        image::imageops::replace(&mut joined, part, 0, i64::from(top));
+        top += part.height();
+    }
+    joined
+}
+
+/// Every entry of a file in one unit, in order: a run's entries together,
+/// every other entry alone. A unit is one page of the joined file.
+#[must_use]
+pub fn units(entries: usize, runs: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut units = Vec::new();
+    let mut next = 0;
+    for run in runs {
+        units.extend((next..run.start).map(|entry| entry..entry + 1));
+        units.push(run.clone());
+        next = run.end;
+    }
+    units.extend((next..entries).map(|entry| entry..entry + 1));
+    units
+}
+
+/// The pages a file's border is measured on: [`border_sample`]'s entries,
+/// each read as the page holding it after the join. An entry inside a run
+/// measures the joined page, and a page sampled twice is measured once: a
+/// part has the page's bar above only when first and below only when last,
+/// so parts measured alone would pull the median off the bars.
+#[must_use]
+pub fn sampled_pages(entries: usize, runs: &[Range<usize>]) -> Vec<usize> {
+    let units = units(entries, runs);
+    let mut pages: Vec<usize> = border_sample(entries)
+        .map(|entry| units.partition_point(|unit| unit.end <= entry))
+        .collect();
+    pages.dedup();
+    pages
+}
+
 /// A record's tag: the page did not decode.
 const NOT_DECODED: u8 = 0;
 /// A record's tag: the page is hashed.
 const HASHED: u8 = 1;
 /// A record's tag: the page is hashed, and so are its halves.
 const WITH_HALVES: u8 = 2;
+/// A record's tag: the entry is a further part of the page before it, whose
+/// record holds the print. It has no payload.
+const CONTINUED: u8 = 3;
 
 /// A file's pages as the blob the pass stores: one record per page in
 /// reading order, a tag byte, then for a hashed page its width and height as
 /// `u32` and its hash as four `u64`, then for a page with halves the left
-/// and right halves' hashes the same way, all little-endian.
+/// and right halves' hashes the same way, all little-endian. A joined page's
+/// record is followed by a `CONTINUED` record per further entry, so the
+/// blob keeps one record per archive entry, as the file's page count does.
 pub fn encode(pages: &[Option<PagePrint>]) -> Vec<u8> {
     let mut blob = Vec::new();
     for page in pages {
@@ -294,8 +415,21 @@ pub fn encode(pages: &[Option<PagePrint>]) -> Vec<u8> {
             put_hash(&mut blob, left);
             put_hash(&mut blob, right);
         }
+        let further = print.entries.saturating_sub(1) as usize;
+        blob.extend(std::iter::repeat_n(CONTINUED, further));
     }
     blob
+}
+
+/// The archive entries `pages` spans: each page's entries, and one for a
+/// page not decoded, as [`encode`] writes a record for each. A print
+/// claiming no entry counts one, as [`encode`] still writes its record.
+#[must_use]
+pub fn entry_count(pages: &[Option<PagePrint>]) -> usize {
+    pages
+        .iter()
+        .map(|page| page.map_or(1, |print| print.entries.max(1) as usize))
+        .sum()
 }
 
 fn put_hash(blob: &mut Vec<u8>, hash: PageHash) {
@@ -304,57 +438,66 @@ fn put_hash(blob: &mut Vec<u8>, hash: PageHash) {
     }
 }
 
-/// The pages a blob [`encode`] wrote holds.
+/// The pages a blob [`encode`] wrote holds, each `CONTINUED` record one
+/// more entry of the page before it.
 ///
 /// # Errors
 ///
-/// A tag none of the three, or a blob that ends inside a record: a short read
-/// taken as fewer pages would misplace every page after it.
+/// A tag none of the four, a blob that ends inside a record, or a
+/// continuation with no print before it: a short read taken as fewer pages
+/// would misplace every page after it, and a stray continuation would give a
+/// page an entry it does not span. Each names the record, counted from 0.
 pub fn decode(blob: &[u8]) -> Result<Vec<Option<PagePrint>>, String> {
     let mut rest = blob;
-    let mut pages = Vec::new();
+    let mut pages: Vec<Option<PagePrint>> = Vec::new();
+    let mut record = 0;
     while let Some((&tag, after)) = rest.split_first() {
         rest = after;
-        let page = pages.len();
-        pages.push(match tag {
-            NOT_DECODED => None,
+        match tag {
+            NOT_DECODED => pages.push(None),
             HASHED | WITH_HALVES => {
-                let width = u32::from_le_bytes(take(&mut rest, page)?);
-                let height = u32::from_le_bytes(take(&mut rest, page)?);
-                let hash = take_hash(&mut rest, page)?;
+                let width = u32::from_le_bytes(take(&mut rest, record)?);
+                let height = u32::from_le_bytes(take(&mut rest, record)?);
+                let hash = take_hash(&mut rest, record)?;
                 let halves = if tag == WITH_HALVES {
-                    Some((take_hash(&mut rest, page)?, take_hash(&mut rest, page)?))
+                    Some((take_hash(&mut rest, record)?, take_hash(&mut rest, record)?))
                 } else {
                     None
                 };
-                Some(PagePrint {
+                pages.push(Some(PagePrint {
                     width,
                     height,
                     hash,
                     halves,
-                })
+                    entries: 1,
+                }));
             }
-            other => return Err(format!("page {page}: unknown record tag {other}")),
-        });
+            CONTINUED => match pages.last_mut() {
+                Some(Some(print)) => print.entries += 1,
+                _ => return Err(format!("record {record}: a continuation follows no print")),
+            },
+            other => return Err(format!("record {record}: unknown record tag {other}")),
+        }
+        record += 1;
     }
     Ok(pages)
 }
 
-fn take<const N: usize>(rest: &mut &[u8], page: usize) -> Result<[u8; N], String> {
+fn take<const N: usize>(rest: &mut &[u8], record: usize) -> Result<[u8; N], String> {
     let (head, tail) = rest
         .split_first_chunk::<N>()
-        .ok_or_else(|| format!("page {page}: the blob ends inside its record"))?;
+        .ok_or_else(|| format!("record {record}: the blob ends inside it"))?;
     *rest = tail;
     Ok(*head)
 }
 
-fn take_hash(rest: &mut &[u8], page: usize) -> Result<PageHash, String> {
+fn take_hash(rest: &mut &[u8], record: usize) -> Result<PageHash, String> {
     let mut words = [0u64; 4];
     for word in &mut words {
-        *word = u64::from_le_bytes(take(rest, page)?);
+        *word = u64::from_le_bytes(take(rest, record)?);
     }
     Ok(PageHash(words))
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

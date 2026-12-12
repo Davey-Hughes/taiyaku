@@ -517,6 +517,47 @@ fn pr1_describes_the_print_fixture_as_pinned() {
     );
 }
 
+/// Today's print is the server's, strip join and all, so it gives the strip
+/// fixture's pinned records, entries included, read from an archive.
+#[test]
+fn todays_print_describes_the_strip_fixture_as_pinned() {
+    use taiyaku_read::test_support::{TempDir, strip_fixture_cbz};
+
+    let dir = TempDir::new("strip-fixture");
+    let pages = taiyaku_read::read_edition(&[strip_fixture_cbz(&dir)]).expect("the fixture reads");
+    assert_describes_the_strip_fixture(
+        "describe_pages",
+        &describe_pages(&pages).expect("every page decodes"),
+    );
+}
+
+/// `page`'s print as the fixtures pin it, each hash as its four words.
+pub(crate) fn pinned(page: &crate::cache::CachedPage) -> taiyaku_read::test_support::PinnedPrint {
+    taiyaku_read::test_support::PinnedPrint {
+        width: page.width,
+        height: page.height,
+        hash: page.hash.0,
+        halves: page.halves.map(|(left, right)| (left.0, right.0)),
+    }
+}
+
+/// Holds `described` to `STRIP_FIXTURE` page by page, entries included.
+pub(crate) fn assert_describes_the_strip_fixture(
+    what: &str,
+    described: &[crate::cache::CachedPage],
+) {
+    use taiyaku_read::test_support::{PinnedJoin, assert_strip_fixture};
+
+    let actual: Vec<PinnedJoin> = described
+        .iter()
+        .map(|page| PinnedJoin {
+            entries: page.entries,
+            print: pinned(page),
+        })
+        .collect();
+    assert_strip_fixture(what, &actual);
+}
+
 /// Holds `described` to `PRINT_FIXTURE` page by page; a failure prints what
 /// `what` gave as a literal to re-pin from, should the print change on purpose.
 pub(crate) fn assert_describes_the_print_fixture(
@@ -537,15 +578,7 @@ pub(crate) fn assert_describes_the_print_fixture(
         format!("[{}]", hex.join(", "))
     }
 
-    let actual: Vec<PinnedPrint> = described
-        .iter()
-        .map(|page| PinnedPrint {
-            width: page.width,
-            height: page.height,
-            hash: page.hash.0,
-            halves: page.halves.map(|(left, right)| (left.0, right.0)),
-        })
-        .collect();
+    let actual: Vec<PinnedPrint> = described.iter().map(pinned).collect();
     assert_eq!(actual.len(), PRINT_FIXTURE.len(), "one record per page");
     for (i, a) in actual.iter().enumerate() {
         for (j, b) in actual.iter().enumerate().skip(i + 1) {

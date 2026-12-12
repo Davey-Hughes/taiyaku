@@ -90,6 +90,17 @@ djxl --quiet "$tmp/p3.jxl" "$tmp/p3.png" --icc_out="$tmp/p3.icc"
 magick "$tmp/icc-page.png" -profile "$tmp/p3.icc" -define png:exclude-chunk=date,time PNG24:"$tmp/icc.png"
 enc -d 0 "$tmp/icc.png" "$out/icc.jxl"
 
+# A band, wider than tall, and a tail as wide and under nine tenths as tall:
+# the fingerprint read joins band, band, tail into one page, and must join
+# them as it joins their PNG twins, the djxl references. Lossless, so each
+# twin holds its page's pixels.
+page 9 "$tmp/band-page.png"
+magick "$tmp/band-page.png" -rotate 90 "${png[@]}" PNG24:"$tmp/band.png"
+enc -d 0 "$tmp/band.png" "$out/band.jxl"
+page 10 "$tmp/tail-page.png"
+magick "$tmp/tail-page.png" -rotate 90 -crop 128x40+0+0 +repage "${png[@]}" PNG24:"$tmp/tail.png"
+enc -d 0 "$tmp/tail.png" "$out/tail.jxl"
+
 # A metadata bomb: recompressed.jxl with a brob box of Exif after ftyp, whose
 # short brotli stream inflates to 64 MiB of zeros, far past the decoder's cap.
 # Small enough that a test watched without the cap still runs.
@@ -127,7 +138,7 @@ zeros_box Exif 16777216 | on_lossy >"$out/metadata-at-cap.jxl"
 zeros_box Exif 16777217 | on_lossy >"$out/metadata-past-cap.jxl"
 { zeros_box Exif 9437184; zeros_box 'xml ' 9437184; } | on_lossy >"$out/metadata-two-9mib.jxl"
 
-for f in lossy lossless grey alpha large recompressed icc; do ref "$f"; done
+for f in lossy lossless grey alpha large recompressed icc band tail; do ref "$f"; done
 # djxl writes every frame of an animation to a PNG; a PPM takes the first.
 djxl --quiet --num_threads=0 "$out/animated.jxl" "$tmp/animated.ppm"
 magick "$tmp/animated.ppm" "${png[@]}" PNG24:"$out/animated.djxl.png"
@@ -156,6 +167,10 @@ same "$out/grey.djxl.png" "$tmp/grey.png" || fail "grey.jxl is not lossless"
 same "$out/alpha.djxl.png" "$tmp/alpha.png" || fail "alpha.jxl is not lossless"
 same "$out/large.djxl.png" "$tmp/large.png" || fail "large.jxl is not lossless"
 same "$out/icc.djxl.png" "$tmp/icc.png" || fail "icc.jxl is not lossless"
+same "$out/band.djxl.png" "$tmp/band.png" || fail "band.jxl is not lossless"
+same "$out/tail.djxl.png" "$tmp/tail.png" || fail "tail.jxl is not lossless"
+[ "$(magick identify -format '%wx%h' "$out/band.djxl.png")" = 128x96 ] || fail "band.jxl is not 128x96, a band"
+[ "$(magick identify -format '%wx%h' "$out/tail.djxl.png")" = 128x40 ] || fail "tail.jxl is not 128x40, cut from the band"
 [ "$(magick "$out/alpha.djxl.png" -crop 48x64+0+0 +repage -channel RGBA -separate -format '%[max] ' info:)" = "0 0 0 0 " ] ||
   fail "alpha.djxl.png's transparent quarter is not black at alpha 0"
 djxl --quiet --num_threads=0 --output_frames "$out/animated.jxl" "$tmp/frame.ppm"

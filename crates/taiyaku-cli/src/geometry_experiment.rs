@@ -655,13 +655,13 @@ fn measure(root: &Path, name: &'static str, cache: &Path) -> Result<Volume, Stri
         .map(PathBuf::from)
         .collect();
 
-    // Today's print, one page per entry: the picks below index `read_edition`'s
-    // pages, which a strip join would shift.
-    let (a_hashes, a_slots, _) = cached_edition(cache, &a_members, READING, Variant::Today)?;
-    let (b_hashes, b_slots, _) = cached_edition(cache, &b_members, READING, Variant::Today)?;
-    let runs = solve(&a_hashes, &b_hashes);
+    // The picks below index `read_edition`'s pages, one per entry, as the
+    // slot table names a page by its first entry.
+    let a = cached_edition(cache, &a_members, READING, Variant::Today)?;
+    let b = cached_edition(cache, &b_members, READING, Variant::Today)?;
+    let runs = solve(&a.hashes, &b.hashes);
     let (found, paired, mismatched, blank) =
-        eligible(&runs, &a_slots, &b_slots, &a_hashes, &b_hashes);
+        eligible(&runs, &a.table, &b.table, &a.hashes, &b.hashes);
     let chosen = spread_sample(&found, SAMPLE);
 
     let a_pages = taiyaku_read::read_edition(&a_members)?;
