@@ -343,6 +343,8 @@ this design:
   with matching off, where names place chapters as on main (§4). This ends R1's
   case (b), where `Vol.18 Ch.170.5` made an edition of volume 18 out of one
   chapter.
+- A chapter phrase inside the series' own title can be the title's (O836,
+  `2026-12-11-chapter-in-series-title-design.md`).
 - A chapter inside a folder the rules read as a volume (`Series - v01/c001/`)
   stays part of that volume's member, as today (`derive.rs:1820-1856`).
 - **An extra** is a chapter whose number has a fractional part (`100.5`, `0.1`)

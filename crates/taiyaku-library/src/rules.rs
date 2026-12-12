@@ -43,6 +43,25 @@
 //! read a volume, the entry resolves again without that row. A rule 4 the user
 //! edited is theirs and always applies.
 //!
+//! **A third exception: a chapter phrase in the series' title** (O836,
+//! `docs/superpowers/specs/2026-12-11-chapter-in-series-title-design.md`). The
+//! built-in chapter rule reads the first marker in its string, so `No Game No
+//! Life Chapter 2 - Eastern Union Arc - v01 (2024).cbz` would be chapter 2.
+//! Where that rule decided the chapter, the series' title reads a chapter of
+//! its own, and the rule's string begins with that title, in any case and
+//! ending where a word does, the chapter is read again from after the title,
+//! and is none where nothing after it marks one; any other title is read
+//! whole (Goal 3). A series a regex captured from that same string is a
+//! prefix of it by construction, so there it is the title only where a volume
+//! follows it: seeded rule 4 stops at the first `v` after a space, `_` or
+//! `-`, and from `Bufo Bufo Scans_Vol.15 Ch.61 - Fox vs Raccoon Dog` it
+//! captures a series that holds the chapter. This runs after every rule,
+//! since seeded rule 4 gives a flat root's series after the chapter rule has
+//! run, and before O89's reconcile, which can restore a directory's series
+//! the name does not begin with (`… (Digital)`): the title to skip is the one
+//! the name was written with. A capture's chapter is the user's own and is
+//! kept.
+//!
 //! # Six kinds
 //!
 //! - [`RuleKind::Prefix`] — the one-click case, "this whole directory is
@@ -514,8 +533,9 @@ impl Engine {
     /// fields it provides — and fall back to `root`'s own defaults for
     /// whatever no rule decided.
     ///
-    /// **Two exceptions, both in the module doc:** O89's restored qualifier,
-    /// and seeded rule 4 on a lone book, which needs a volume.
+    /// **Three exceptions, all in the module doc:** O89's restored qualifier,
+    /// seeded rule 4 on a lone book, which needs a volume, and a chapter
+    /// phrase in the series' title, which is no chapter.
     #[must_use]
     pub fn resolve(&self, root: &Root, shape: &Shape, rel_path: &str) -> Resolved {
         let mut skipped = Vec::new();
@@ -541,9 +561,14 @@ impl Engine {
         }
     }
 
-    /// The chapter reading, a number or the layout's mark, needs only the path
-    /// and the rule's directory scope. Shape and the lone-book exception affect
-    /// series and the thumbnails, and neither makes a chapter.
+    /// The chapter reading, a number or the layout's mark, from the path and
+    /// the rule's directory scope, with no [`Shape`] and no lone-book rerun.
+    /// The series whose title it skips (O836) is the one the rules give from
+    /// the path alone: with no shape the directory rule gives none, so a title
+    /// only that rule gives is not skipped here and its chapter phrase still
+    /// reads as a chapter. That is enough for the one caller,
+    /// `copies::chapters_of`, which falls back to it only for a row with no
+    /// chapter declared and no `copy_chapter` the derive recorded.
     pub(crate) fn reads_chapter(&self, root_id: Option<i64>, rel_path: &str) -> bool {
         self.resolve_without(root_id, &Shape::default(), rel_path, &[])
             .is_chapter()
@@ -678,6 +703,9 @@ impl Engine {
                 }
             }
         }
+        // Before O89's reconcile, so the title is the one the name was written
+        // with: see the module doc's third exception.
+        self.read_chapter_after_title(rel_path, series_was_captured, &mut resolved);
         // O89: restore a qualifier a capture discarded.
         //
         // The directory rule (or seeded rule 1) reads `[Oshi no Ko] - Fan
@@ -699,6 +727,78 @@ impl Engine {
         }
         resolved.series_was_captured = series_was_captured;
         resolved
+    }
+
+    /// The module doc's third exception (O836): the built-in chapter rule's
+    /// reading again, from after the series' title its string begins with.
+    /// `series_was_captured` says whether the rule holding the series captured
+    /// it.
+    fn read_chapter_after_title(
+        &self,
+        rel_path: &str,
+        series_was_captured: bool,
+        resolved: &mut Resolved,
+    ) {
+        let rule_of = |id: &i64| {
+            self.rules
+                .iter()
+                .map(|compiled| &compiled.rule)
+                .find(|rule| rule.id == *id)
+        };
+        let Some(rule) = resolved
+            .provenance
+            .get(&Field::Chapter)
+            .and_then(rule_of)
+            .filter(|rule| rule.kind == RuleKind::BuiltinChapter)
+        else {
+            return;
+        };
+        let target = match_target(rule.match_on, rel_path);
+        // Only a title that reads a chapter of its own has one to skip; any
+        // other is read whole (the design's Goal 3). A marker the title ends
+        // on (`… The Last Chapter`, then `01`) or a counter after it (`第7`,
+        // then `話`) marks the name's own chapter. `derive::classify` places
+        // by the same test.
+        let Some(from) = resolved
+            .series
+            .as_deref()
+            .filter(|series| taiyaku_read::chapter_number(series).is_some())
+            .and_then(|series| taiyaku_read::title_end(target, series))
+        else {
+            return;
+        };
+        // A regex's capture from this same string is a prefix of it by
+        // construction, so it is the title only where a volume follows it:
+        // seeded rule 4 stops at the first `v` after a space, `_` or `-`, and
+        // in `Ch.61 - Fox vs …` the capture would take the chapter with it.
+        // `title_end` ends a title where a word does, so a marker after it
+        // starts a word read alone as it does in place.
+        let captured_here = series_was_captured
+            && resolved
+                .provenance
+                .get(&Field::Series)
+                .and_then(rule_of)
+                .is_some_and(|series_rule| {
+                    series_rule.kind == RuleKind::Regex
+                        && match_target(series_rule.match_on, rel_path) == target
+                });
+        if captured_here {
+            let after_title = target
+                .char_indices()
+                .nth(from)
+                .map_or("", |(at, _)| &target[at..]);
+            if taiyaku_read::volume_number_marked(after_title).is_none() {
+                return;
+            }
+        }
+        // Cleared first, so a name with no chapter after its title credits the
+        // chapter rule with nothing: `preview` counts a rule's matched files
+        // by the fields it decided.
+        resolved.chapter = None;
+        resolved.provenance.remove(&Field::Chapter);
+        if let Some(chapter) = taiyaku_read::chapter_number_from(target, from) {
+            resolved.set_number(Field::Chapter, rule.id, chapter);
+        }
     }
 }
 

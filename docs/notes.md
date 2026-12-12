@@ -38849,3 +38849,100 @@ kills and fails.
 ### Not claimed
 
 No resident-memory figure was measured on this branch.
+
+## O836: a chapter phrase in a series title (2026-12-11)
+
+Where a `builtin-chapter` rule read a chapter from a name that begins with
+its series' title, and that title reads a chapter of its own, the chapter is
+now read again from the text after the title, so the "Chapter 2" in
+`No Game No Life Chapter 2 - Eastern Union Arc` is no chapter of that series'
+files. A series a regex captured from that same name counts as its title only
+where a volume follows it (the owner, 2026-12-11), and a loose chapter is
+placed after the title only where the rules read its chapter there. A regex
+rule's own `chapter` capture, and a name that does not begin with its series'
+title, read as before.
+
+**Prediction, written before the run:** across every listing, only the three
+`No Game No Life Chapter 2 - Eastern Union Arc - vNN` files change, each from
+chapter 2, placed as 2, to no chapter and numberless; no other entry changes
+its series, volume, chapter or place.
+
+**What ran.** Every name in the NAS listings of Books/Light Novels and of
+Manga's Chapters, Ecchi, Extras, Raw, Volumes and Web, the Tachidesk names
+from 5c-2, each top-level directory of the corpus but its hidden cache
+(`incoming` included) and manga-test's Books, Chapters, Comics, Raw,
+Tachidesk and Volumes, read by name alone. A path ending in an archive, EPUB
+or PDF extension is one entry, and a directory holding images is one. Each
+listing's entries give its shape, and the seeded rules of a fresh store
+resolve them on a root with nothing configured. A scratch test, never
+committed, wrote each entry's series, volume, chapter and place, on the
+branch's base and on the branch.
+
+**Result.** 11468 entries resolved. The prediction was committed before any
+run. The first three branch runs came before content matching PR 5c-2 (#404)
+merged. The first changed one entry beyond the prediction, a chapter of The
+Apothecary Diaries named `Bufo Bufo Scans_Vol.15 Ch.61 - Fox vs Raccoon Dog_
+A Game of Wits`: seeded rule 4 captured its series up to " vs", the name
+begins with that series by construction, and its chapter went with the
+title. The owner then narrowed the check: a series captured from the name is
+a title only where a volume follows it. Placing was made to follow the
+rules' reading, and the second run changed exactly the three predicted
+entries. The prediction's text stays as committed. A third branch run, after
+the check was held to a title that reads a chapter of its own, changed the
+same three entries. A fourth, rebased onto #404, changed the same three
+against #404's main, where the Tachidesk rule gives every listed
+`Bufo Bufo Scans_…` chapter its title directory's series.
+
+Seeded rule 4 capturing a series at a " vs" word is a separate, pre-existing
+behaviour that O836 leaves as it is. Outside Tachidesk's layout it still
+captures `Bufo Bufo Scans_Vol.15 Ch.61 - Fox` from that name
+(`a_series_captured_from_the_name_before_a_word_starting_with_v_keeps_the_chapter`).
+
+**Limits, not fixed here.** They go to O867, open. The volume-and-chapter,
+chapter-only, run-on, chapter-word and layout cases below were each run in a
+scratch probe under the seeded rules, not committed, the layout case also
+with rule 3 disabled and with it scoped to another root; the others are by
+reading. None
+meets the real-name listings: on #404's main, under the seeded rules, only
+two series titles there read a chapter of their own
+(`taiyaku_read::chapter_number`), the NGNL title and the directory `ch01-15`
+in both Raw listings, whose names, such as `Zelda- 01.cbz`, do not begin with
+it.
+
+- `derive::is_loose` reads an extra or range mark from the whole name;
+  content matching PR 5c-2 (#404) changed it for O800 and kept that read.
+- `chapter_matches::chapters` reads a loose chapter's name whole for the
+  match pass.
+- Placing uses the series after O89's restore, so a loose chapter in a
+  directory that qualifies the title is placed by its whole name.
+- A volume-and-chapter name in such a directory (`… (Digital)/… - v01 c005`)
+  is read as chapter 5 by the rules but placed by its whole name as 2, since
+  O89 restores the directory's series after the rules.
+- A chapter-only name in such a directory (`… Eastern Union Arc (Digital)/…
+  Eastern Union Arc - c005`) still reads the title's chapter in the rules:
+  seeded rule 4 needs a `v` after a space, `_` or `-`, so the series stays
+  the directory's.
+- A title followed by a decimal run-on (`X Chapter 2.5` under `X Chapter 2`)
+  is matched as the title, so it reads no chapter where the whole name read
+  2.5.
+- A title that holds a chapter phrase and also ends in a chapter word
+  (`X Chapter 2 The Last Chapter/X Chapter 2 The Last Chapter 01`) is read as
+  chapter 1 by the rules, which keep the title's last `Chapter` in view, but
+  placed with no number, since placing looks for a marker only after the
+  title; the base read and placed it as 2.
+- A layout chapter the rules give no number, with seeded rule 3 disabled or
+  scoped to another root, is placed by its whole name:
+  `Kaguya Chapter 2 - c005` and `- c006` under
+  `mangas/MangaDex (EN)/Kaguya Chapter 2` both sit at 2, the title's own
+  phrase, since placing reads after the title only where the rules' chapter
+  equals the number read there; with rule 3 on they sit at 5 and 6.
+- `rules::Engine::reads_chapter` resolves with no shape, so a title only the
+  directory gives is not skipped there; copies ask it only where a copy's
+  chapter is unrecorded and nothing is declared.
+
+The listings, each version of the scratch test and each run's output are
+local-only. The NAS listings and the Tachidesk names stay where 5c's and 5c-2's
+lanes keep them, in
+`~/.local/state/agents/taiyaku/content-chapters-5c/corpus-regression/` and
+`content-chapters-5c2/evidence/real/`; the rest are under
+`~/.local/state/agents/taiyaku/o836-chapter-in-title/`.

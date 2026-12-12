@@ -47,9 +47,23 @@ impl ChapterName {
 /// number: in `(1r0n)` or `(2020)` they name a scanlator or a year.
 #[must_use]
 pub fn read_chapter_name(file_name: &str) -> ChapterName {
+    read_chapter_name_from(file_name, 0)
+}
+
+/// [`read_chapter_name`] with the chapter marker sought only where it starts
+/// at or after the `from`th char, past a series title with a chapter phrase
+/// of its own (O836). The volume hint is still read from the whole name.
+///
+/// `from` counts chars of `file_name`, and it is the same char of the text
+/// read: `stem` cuts only at the end and `without_parens` maps char for
+/// char. The byte before the marker stays in view, so `Fooc5` read from 3 is
+/// no chapter.
+#[must_use]
+pub fn read_chapter_name_from(file_name: &str, from: usize) -> ChapterName {
     let text = without_parens(stem(file_name));
     let b = text.as_bytes();
-    let chapter = (0..b.len()).find_map(|i| chapter_at(b, i));
+    let start = text.char_indices().nth(from).map_or(b.len(), |(at, _)| at);
+    let chapter = (start..b.len()).find_map(|i| chapter_at(b, i));
     let volume = (0..b.len()).find_map(|i| volume_at(b, i));
     let (number, extra, range) = match chapter {
         Some(Marked::One(n, word)) => {

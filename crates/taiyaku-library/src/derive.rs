@@ -2611,12 +2611,22 @@ fn classify(
         .next()
         .and_then(taiyaku_read::part_number);
     // By the name on disk, the root's own where the root is the chapter, as
-    // `title_of` reads it; a number its member declares wins.
+    // `title_of` reads it; a number its member declares wins. Read after the
+    // series' title only where that title reads a chapter of its own (any
+    // other name is placed whole, the design's Goal 3) and the rules read the
+    // chapter after it: they keep the whole name's chapter after a title
+    // captured from the name with no volume after it. This series is the one
+    // after O89's restore, which a name in a directory qualifying its title
+    // does not begin with, so such a name is placed whole (O867).
     let entry_place = (loose || unless_held).then(|| {
-        chapter_entry::place_of(
-            &chapter_name(&entry.rel_path, root),
-            into.declared.get(&sha256).copied(),
-        )
+        let name = chapter_name(&entry.rel_path, root);
+        let after_title = series.as_deref().filter(|series| {
+            taiyaku_read::chapter_number(series).is_some()
+                && taiyaku_read::title_end(&name, series).is_some_and(|from| {
+                    taiyaku_read::chapter_number_from(&name, from) == resolved.chapter
+                })
+        });
+        chapter_entry::place_in(&name, after_title, into.declared.get(&sha256).copied())
     });
     let (place, unless_held) = if loose {
         (entry_place, None)

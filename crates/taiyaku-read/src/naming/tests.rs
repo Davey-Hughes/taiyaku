@@ -158,6 +158,55 @@ fn a_marker_must_start_a_word_rather_than_end_one() {
     assert_eq!(chapter_number("Sonic 3"), None);
 }
 
+/// A series title with a chapter phrase of its own (O836); 45 chars.
+const NGNL: &str = "No Game No Life Chapter 2 - Eastern Union Arc";
+
+#[test]
+fn a_title_ends_at_a_char_count_ignoring_case() {
+    assert_eq!(
+        title_end(&format!("{NGNL} - v01 (2024).cbz"), NGNL),
+        Some(45)
+    );
+    let lower = format!("{} - v01 (2024).cbz", NGNL.to_lowercase());
+    assert_eq!(title_end(&lower, NGNL), Some(45));
+    assert_eq!(title_end("Ōkami c5.cbz", "ōKAMI"), Some(5));
+    assert_eq!(title_end("No Game No Life - v01 (2014).cbz", NGNL), None);
+    assert_eq!(title_end("Foo", "Foobar"), None);
+}
+
+#[test]
+fn a_title_ends_only_where_a_word_does() {
+    assert_eq!(title_end("X Chapter 25.cbz", "X Chapter 2"), None);
+    assert_eq!(title_end("Fooc5.cbz", "Foo"), None);
+    assert_eq!(title_end("Foo c5.cbz", "Foo"), Some(3));
+    assert_eq!(title_end("Foo!c5.cbz", "Foo!"), Some(4));
+    assert_eq!(title_end("Foo", "Foo"), Some(3));
+}
+
+#[test]
+fn a_chapter_read_from_an_index_keeps_what_precedes_it_in_view() {
+    assert_eq!(
+        chapter_number_from(&format!("{NGNL} - c005.cbz"), 45),
+        Some(5.0)
+    );
+    assert_eq!(
+        chapter_number_from(&format!("{NGNL} - v01 (2024).cbz"), 45),
+        None
+    );
+    assert_eq!(chapter_number("Fooc5.cbz"), None);
+    assert_eq!(chapter_number_from("Fooc5.cbz", 3), None);
+    assert_eq!(chapter_number_from("Foo c5.cbz", 3), Some(5.0));
+    assert_eq!(chapter_number_from(&format!("{NGNL}.cbz"), 45), None);
+    for name in [
+        "Kaguya-sama wo Kataritai - v02 c029.cbz",
+        "Vol. 3 Ch. 21.cbz",
+        "Chapter 15 - Volume 2.cbz",
+        "単行本第7話.cbz",
+    ] {
+        assert_eq!(chapter_number_from(name, 0), chapter_number(name), "{name}");
+    }
+}
+
 #[test]
 fn a_marker_after_a_kanji_still_counts() {
     // The boundary test is ASCII-only for this: every kanji is alphanumeric

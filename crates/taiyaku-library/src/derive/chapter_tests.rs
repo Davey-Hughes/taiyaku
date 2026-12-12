@@ -1596,6 +1596,129 @@ fn with_matching_off_it_goes_to_the_entry_where_its_volume_is_not_held() {
     );
 }
 
+/// A series title with a chapter phrase of its own (O836).
+const NGNL: &str = "No Game No Life Chapter 2 - Eastern Union Arc";
+
+/// The chapter phrase in its title is no chapter, so its volumes are volumes
+/// whether matching by content is on or off.
+#[test]
+fn the_volumes_of_a_series_with_a_chapter_in_its_title_are_volumes() {
+    let names = ["v01 (2024)", "v02 (2024)", "v03 (2026)"].map(|v| format!("{NGNL} - {v}.cbz"));
+    let paths = names.each_ref().map(|name| format!("{NGNL}/{name}"));
+    for matching in [true, false] {
+        let tree = crate::tests::tempdir("chapters-titled-volumes");
+        archives(tree.path(), &paths.each_ref().map(String::as_str), 2);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        crate::libraries::set_match_by_content(&conn, root.libraries[0], matching)
+            .expect("switches matching");
+
+        derive::derive(&conn).expect("derives");
+
+        assert_eq!(
+            held_files(&conn),
+            [
+                held(&names[0], "member", "raw", Some(1.0), false),
+                held(&names[1], "member", "raw", Some(2.0), false),
+                held(&names[2], "member", "raw", Some(3.0), false),
+            ],
+            "matching {matching}"
+        );
+        assert!(entry_of(&conn, NGNL).is_empty(), "matching {matching}");
+    }
+}
+
+/// A loose chapter of that series is placed by the number after its title,
+/// not by the chapter phrase in it.
+#[test]
+fn a_loose_chapter_of_a_series_with_a_chapter_in_its_title_is_placed_by_its_own_number() {
+    let names = ["c004", "c005"].map(|c| format!("{NGNL} - {c}.cbz"));
+    let paths = names.each_ref().map(|name| format!("{NGNL}/{name}"));
+    let tree = crate::tests::tempdir("chapters-titled-loose");
+    archives(tree.path(), &paths.each_ref().map(String::as_str), 2);
+    let (library, _root) = derived(tree.path());
+    let conn = library.conn();
+
+    assert_eq!(entry_of(&conn, NGNL), names);
+    assert_eq!(
+        chapter_of(&conn, &names[0]),
+        (Some(4.0), Some("filename".to_string()))
+    );
+    assert_eq!(
+        chapter_of(&conn, &names[1]),
+        (Some(5.0), Some("filename".to_string()))
+    );
+}
+
+/// Seeded rule 4 captures a series stopping at the ` vs`, and with no volume
+/// after that title the rules keep the whole name's chapter 61; placing takes
+/// the same reading, not the numberless one after the title. Both files are
+/// loose in an entry, matching being on.
+#[test]
+fn a_captured_title_that_declines_the_skip_places_by_the_whole_name() {
+    const DIRECTORY: &str = "The Apothecary Diaries_ Maomao's Notes from the Inner Palace";
+    let names = [
+        "Bufo Bufo Scans_Vol.15 Ch.61 - Fox vs Raccoon Dog_ A Game of Wits.cbz",
+        "Bufo Bufo Scans_Vol.15 Ch.60 - The Maomao Hunt.cbz",
+    ];
+    let paths = names.map(|name| format!("{DIRECTORY}/{name}"));
+    let tree = crate::tests::tempdir("chapters-captured-title");
+    archives(tree.path(), &paths.each_ref().map(String::as_str), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    crate::libraries::set_match_by_content(&conn, root.libraries[0], true)
+        .expect("switches matching on");
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held_files(&conn),
+        [
+            held(names[1], "member", "raw", None, true),
+            held(names[0], "member", "raw", None, true),
+        ]
+    );
+    assert_eq!(
+        chapter_of(&conn, names[0]),
+        (Some(61.0), Some("filename".to_string()))
+    );
+    assert_eq!(
+        chapter_of(&conn, names[1]),
+        (Some(60.0), Some("filename".to_string()))
+    );
+}
+
+/// A title ending in a chapter word holds no chapter phrase of its own, so its
+/// chapters are read and placed by the whole name, matching on or off.
+#[test]
+fn a_title_ending_in_a_chapter_word_reads_as_before() {
+    const SERIES: &str = "Foo The Last Chapter";
+    let names = ["01", "02"].map(|n| format!("{SERIES} {n}.cbz"));
+    let paths = names.each_ref().map(|name| format!("{SERIES}/{name}"));
+    for matching in [true, false] {
+        let tree = crate::tests::tempdir("chapters-title-chapter-word");
+        archives(tree.path(), &paths.each_ref().map(String::as_str), 2);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        crate::libraries::set_match_by_content(&conn, root.libraries[0], matching)
+            .expect("switches matching");
+
+        derive::derive(&conn).expect("derives");
+
+        assert_eq!(entry_of(&conn, SERIES), names, "matching {matching}");
+        for (name, chapter) in names.iter().zip([1.0, 2.0]) {
+            assert_eq!(
+                chapter_of(&conn, name),
+                (Some(chapter), Some("filename".to_string())),
+                "{name}, matching {matching}"
+            );
+        }
+    }
+}
+
 /// A directory Manga, matching by content, and Off, not, both reach: matching
 /// applies, so its file naming a volume and a chapter goes to the entry though
 /// its volume holds a file of its own.

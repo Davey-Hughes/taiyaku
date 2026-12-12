@@ -500,6 +500,38 @@ pub fn chapter_number(name: &str) -> Option<f64> {
     marked_number(name, &CHAPTER_MARKERS)
 }
 
+/// How many chars of `name` its series `title` covers when the name begins
+/// with it in any case, so a reader can start after a title that has a
+/// chapter phrase of its own (O836). A char count, not a byte length: the
+/// index is handed to readers that count chars.
+///
+/// The title is read as words, so it must end where a word of the name does:
+/// `X Chapter 25` does not begin with `X Chapter 2`, and a reader started
+/// inside `25` would lose the chapter 25 the whole name reads. The boundary
+/// is the ASCII word rule a marker's start is held to.
+#[must_use]
+pub fn title_end(name: &str, title: &str) -> Option<usize> {
+    let mut chars = name.chars();
+    let matched = title.chars().all(|t| {
+        chars
+            .next()
+            .is_some_and(|c| c.to_lowercase().eq(t.to_lowercase()))
+    });
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let ends_word = !(in_word(title.chars().next_back()) && in_word(chars.next()));
+    (matched && ends_word).then(|| title.chars().count())
+}
+
+/// [`chapter_number`] read from the `from`th char on, past a title that
+/// [`title_end`] measured (O836). The chars before `from` stay in view, so a
+/// marker still has to start a word: `Fooc5` read from 3 reads no chapter,
+/// as the whole name reads none.
+#[must_use]
+pub fn chapter_number_from(name: &str, from: usize) -> Option<f64> {
+    let chars: Vec<char> = name.chars().collect();
+    marked_at(&chars, &CHAPTER_MARKERS, from).map(|(number, _)| number)
+}
+
 /// Compare two names in natural order.
 ///
 /// Fractional chapters belong after their whole-number chapter.

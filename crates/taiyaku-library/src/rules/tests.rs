@@ -2479,6 +2479,237 @@ fn rule_four_with_any_deciding_column_edited_gives_a_lone_book_its_series() {
     }
 }
 
+/// A series title with a chapter phrase of its own (O836).
+const NGNL: &str = "No Game No Life Chapter 2 - Eastern Union Arc";
+/// Two volumes in [`NGNL`]'s own directory, each name beginning with it.
+const NGNL_V01: &str = "No Game No Life Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - v01 (2024).cbz";
+const NGNL_V02: &str = "No Game No Life Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - v02 (2024).cbz";
+
+/// The directory rule and seeded rules 2 and 3: the directory alone gives the
+/// series, with no rule 4 to read one from a name.
+fn the_directory_rule_without_rule_four() -> Vec<Rule> {
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.truncate(3);
+    rules
+}
+
+#[test]
+fn a_chapter_phrase_in_the_directorys_series_title_is_no_chapter() {
+    let engine = engine_of(&the_directory_rule_without_rule_four());
+    let resolved = engine.resolve(&root(), &shape_of(&[NGNL_V01, NGNL_V02]), NGNL_V01);
+    assert_eq!(resolved.series.as_deref(), Some(NGNL));
+    assert_eq!(resolved.provenance[&Field::Series], 1);
+    assert_eq!(resolved.volume, Some(1.0));
+    assert_eq!(resolved.chapter, None);
+    assert_eq!(resolved.provenance.get(&Field::Chapter), None);
+}
+
+/// Rule 4 gives the series after the chapter rule has run, so the title is
+/// known only once every rule has.
+#[test]
+fn a_chapter_phrase_in_the_title_rule_four_reads_is_no_chapter() {
+    const FLAT: &str = "No Game No Life Chapter 2 - Eastern Union Arc - v01 (2024).cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &Shape::default(), FLAT);
+    assert_eq!(resolved.series.as_deref(), Some(NGNL));
+    assert_eq!(resolved.provenance[&Field::Series], 4);
+    assert_eq!(resolved.volume, Some(1.0));
+    assert_eq!(resolved.chapter, None);
+    assert_eq!(resolved.provenance.get(&Field::Chapter), None);
+}
+
+#[test]
+fn a_chapter_after_the_series_title_is_the_chapter() {
+    const C004: &str = "No Game No Life Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - c004.cbz";
+    const C005: &str = "No Game No Life Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - c005.cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &shape_of(&[C004, C005]), C005);
+    assert_eq!(resolved.series.as_deref(), Some(NGNL));
+    assert_eq!(resolved.provenance[&Field::Series], 1);
+    assert_eq!(resolved.chapter, Some(5.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+    assert_eq!(resolved.volume, None);
+}
+
+#[test]
+fn a_volume_and_chapter_after_the_series_title_read_as_before() {
+    const C029: &str = "Kaguya-sama wo Kataritai/Kaguya-sama wo Kataritai - v02 c029.cbz";
+    const C030: &str = "Kaguya-sama wo Kataritai/Kaguya-sama wo Kataritai - v02 c030.cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &shape_of(&[C029, C030]), C029);
+    assert_eq!(resolved.volume, Some(2.0));
+    assert_eq!(resolved.chapter, Some(29.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+}
+
+/// The title must begin the name: one found later in it is not skipped, though
+/// it holds a chapter phrase.
+#[test]
+fn a_name_not_beginning_with_its_series_title_reads_as_before() {
+    const V01: &str = "Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - v01 (2024).cbz";
+    const V02: &str = "Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - v02 (2024).cbz";
+    let engine = engine_of(&the_directory_rule_without_rule_four());
+    let resolved = engine.resolve(&root(), &shape_of(&[V01, V02]), V01);
+    assert_eq!(
+        resolved.series.as_deref(),
+        Some("Chapter 2 - Eastern Union Arc")
+    );
+    assert_eq!(resolved.chapter, Some(2.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+}
+
+/// Only the built-in chapter rule is re-read: a capture is the admin's own.
+#[test]
+fn a_regex_chapter_capture_inside_the_title_is_kept() {
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.push(rule(5, "regex", r"Chapter (?<chapter>\d+)", "name"));
+    let engine = engine_of(&rules);
+    let resolved = engine.resolve(&root(), &shape_of(&[NGNL_V01, NGNL_V02]), NGNL_V01);
+    assert_eq!(resolved.chapter, Some(2.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 5);
+}
+
+#[test]
+fn the_series_title_is_matched_ignoring_case() {
+    const V01: &str = "No Game No Life Chapter 2 - Eastern Union Arc/no game no life chapter 2 - eastern union arc - v01 (2024).cbz";
+    const V02: &str = "No Game No Life Chapter 2 - Eastern Union Arc/no game no life chapter 2 - eastern union arc - v02 (2024).cbz";
+    let engine = engine_of(&the_directory_rule_without_rule_four());
+    let resolved = engine.resolve(&root(), &shape_of(&[V01, V02]), V01);
+    assert_eq!(resolved.series.as_deref(), Some(NGNL));
+    assert_eq!(resolved.chapter, None);
+}
+
+/// Read past the title, a marker still has to start a word of the whole name:
+/// `Foo Ch.1c5` does not begin with `Foo Ch.1`, so it reads the 1 the whole
+/// name reads, not the `c5` inside its word.
+#[test]
+fn a_marker_inside_a_word_after_the_title_stays_no_marker() {
+    const C5: &str = "Foo Ch.1/Foo Ch.1c5 - Chapter 2.cbz";
+    const C6: &str = "Foo Ch.1/Foo Ch.1c6 - Chapter 3.cbz";
+    let engine = engine_of(&the_directory_rule_without_rule_four());
+    let resolved = engine.resolve(&root(), &shape_of(&[C5, C6]), C5);
+    assert_eq!(resolved.series.as_deref(), Some("Foo Ch.1"));
+    assert_eq!(resolved.chapter, Some(1.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+}
+
+/// A title is whole words: `X Chapter 25` does not begin with `X Chapter 2`.
+#[test]
+fn a_title_that_runs_on_into_a_longer_number_is_not_the_title() {
+    const C25: &str = "X Chapter 2/X Chapter 25.cbz";
+    const C26: &str = "X Chapter 2/X Chapter 26.cbz";
+    let engine = engine_of(&the_directory_rule_without_rule_four());
+    let resolved = engine.resolve(&root(), &shape_of(&[C25, C26]), C25);
+    assert_eq!(resolved.series.as_deref(), Some("X Chapter 2"));
+    assert_eq!(resolved.provenance[&Field::Series], 1);
+    assert_eq!(resolved.chapter, Some(25.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+}
+
+/// O89 restores the directory's series, which the name does not begin with;
+/// the title the name was read with is rule 4's, so the check runs first.
+#[test]
+fn a_qualifying_directory_does_not_hide_the_title_the_name_begins_with() {
+    const V01: &str = "No Game No Life Chapter 2 - Eastern Union Arc (Digital)/No Game No Life Chapter 2 - Eastern Union Arc - v01 (2024).cbz";
+    const V02: &str = "No Game No Life Chapter 2 - Eastern Union Arc (Digital)/No Game No Life Chapter 2 - Eastern Union Arc - v02 (2024).cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &shape_of(&[V01, V02]), V01);
+    assert_eq!(resolved.series, Some(format!("{NGNL} (Digital)")));
+    assert_eq!(resolved.provenance[&Field::Series], 1);
+    assert_eq!(resolved.volume, Some(1.0));
+    assert_eq!(resolved.chapter, None);
+}
+
+/// Seeded rule 4 stops at the first `v` after a space, `_` or `-`, here the
+/// ` vs`, so the series it captures carries the chapter; with no volume after
+/// it, it is no title to skip. The sibling's capital `_Vol` gives rule 4
+/// nothing.
+#[test]
+fn a_series_captured_from_the_name_before_a_word_starting_with_v_keeps_the_chapter() {
+    const FOX: &str = "The Apothecary Diaries_ Maomao's Notes from the Inner Palace/Bufo Bufo Scans_Vol.15 Ch.61 - Fox vs Raccoon Dog_ A Game of Wits.cbz";
+    const HUNT: &str = "The Apothecary Diaries_ Maomao's Notes from the Inner Palace/Bufo Bufo Scans_Vol.15 Ch.62 - The Maomao Hunt.cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &shape_of(&[FOX, HUNT]), FOX);
+    assert_eq!(
+        resolved.series.as_deref(),
+        Some("Bufo Bufo Scans_Vol.15 Ch.61 - Fox")
+    );
+    assert_eq!(resolved.provenance[&Field::Series], 4);
+    assert_eq!(resolved.chapter, Some(61.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+}
+
+/// `resolve` drops rule 4's series from a lone name with no volume, so a
+/// title wrongly skipped shows only through `reads_chapter`, which keeps it.
+#[test]
+fn a_chapter_before_a_vs_in_its_name_keeps_its_number() {
+    const FLAT: &str = "Series Ch.12 - Hero vs Villain.cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &Shape::default(), FLAT);
+    assert_eq!(resolved.series, None);
+    assert_eq!(resolved.chapter, Some(12.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+    assert!(engine.reads_chapter(Some(root().id), FLAT));
+}
+
+/// A series a regex rule sets literally is the user's decision, not a capture,
+/// so it is the title to skip with no volume after it.
+#[test]
+fn a_literal_series_a_regex_rule_sets_is_the_title_without_a_volume() {
+    const FLAT: &str = "No Game No Life Chapter 2 - Eastern Union Arc.cbz";
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.push(rule(5, "regex", "^No Game", "name").sets_series(NGNL));
+    let resolved = engine_of(&rules).resolve(&root(), &Shape::default(), FLAT);
+    assert_eq!(resolved.series.as_deref(), Some(NGNL));
+    assert_eq!(resolved.provenance[&Field::Series], 5);
+    assert_eq!(resolved.chapter, None);
+}
+
+/// A title holding no chapter phrase of its own is read whole (the design's
+/// Goal 3): `Foo The Last Chapter 01` keeps the 1 its title's last word marks,
+/// and `Foo 第7話 - c5` the 7 whose counter falls after its title `Foo 第7`.
+#[test]
+fn a_title_with_no_chapter_phrase_of_its_own_reads_as_before() {
+    let cases = [
+        (
+            "Foo The Last Chapter",
+            [
+                "Foo The Last Chapter/Foo The Last Chapter 01.cbz",
+                "Foo The Last Chapter/Foo The Last Chapter 02.cbz",
+            ],
+            1.0,
+        ),
+        (
+            "Foo 第7",
+            ["Foo 第7/Foo 第7話 - c5.cbz", "Foo 第7/Foo 第7話 - c6.cbz"],
+            7.0,
+        ),
+    ];
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    for (series, paths, chapter) in cases {
+        let resolved = engine.resolve(&root(), &shape_of(&paths), paths[0]);
+        assert_eq!(resolved.series.as_deref(), Some(series), "{series}");
+        assert_eq!(resolved.provenance[&Field::Series], 1, "{series}");
+        assert_eq!(resolved.chapter, Some(chapter), "{series}");
+        assert_eq!(resolved.provenance[&Field::Chapter], 3, "{series}");
+    }
+}
+
+/// A regex that captures the series from the directory reads another string
+/// than the chapter rule's, so its title is skipped with no volume after it.
+#[test]
+fn a_series_a_regex_captures_from_the_directory_is_a_title_without_a_volume() {
+    const C005: &str = "No Game No Life Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - c005.cbz";
+    const C006: &str = "No Game No Life Chapter 2 - Eastern Union Arc/No Game No Life Chapter 2 - Eastern Union Arc - c006.cbz";
+    let mut rules = the_directory_rule_without_rule_four();
+    rules.push(rule(5, "regex", "^(?<series>.+)$", "parent"));
+    let resolved = engine_of(&rules).resolve(&root(), &shape_of(&[C005, C006]), C005);
+    assert_eq!(resolved.series.as_deref(), Some(NGNL));
+    assert_eq!(resolved.provenance[&Field::Series], 5);
+    assert_eq!(resolved.chapter, Some(5.0));
+    assert_eq!(resolved.provenance[&Field::Chapter], 3);
+}
+
 /// A fresh store holds the directory rule in seeded rule 1's place, so no rule
 /// is kept.
 #[test]
@@ -2770,4 +3001,50 @@ fn reads_chapter_counts_a_layout_chapter() {
     assert!(engine_of(&rules).reads_chapter(Some(root().id), DANDADAN));
     // Control: no rule reads a number from its name.
     assert!(!engine_of(&rules[..4]).reads_chapter(Some(root().id), DANDADAN));
+}
+
+/// O836 under the layout: its title reads a chapter of its own, so a name
+/// beginning with it reads its chapter after it, and a name that is the title
+/// alone reads none and stays a chapter by the layout's mark. On every
+/// `match_on`: the layout's rule reads the whole path whatever it names, and
+/// on `name` it names the chapter rule's string, so only the rule's kind says
+/// its title is no capture from the name.
+#[test]
+fn a_chapter_phrase_in_the_layouts_title_is_no_chapter() {
+    const C005: &str = "mangas/MangaDex (EN)/Kaguya Chapter 2/Kaguya Chapter 2 - c005.cbz";
+    const TITLE_ONLY: &str = "mangas/MangaDex (EN)/Kaguya Chapter 2/Kaguya Chapter 2.cbz";
+    let shape = shape_of(&[C005, TITLE_ONLY]);
+    for match_on in ["path", "name", "parent"] {
+        let engine = engine_of(&the_directory_rule_defaults_and_the_layout(match_on));
+
+        let c005 = engine.resolve(&root(), &shape, C005);
+        assert_eq!(
+            c005.series.as_deref(),
+            Some("Kaguya Chapter 2"),
+            "{match_on}"
+        );
+        assert_eq!(c005.provenance.get(&Field::Series), Some(&5), "{match_on}");
+        assert_eq!(c005.chapter, Some(5.0), "{match_on}");
+        assert_eq!(c005.provenance.get(&Field::Chapter), Some(&3), "{match_on}");
+        assert!(c005.is_chapter(), "{match_on}");
+
+        let title_only = engine.resolve(&root(), &shape, TITLE_ONLY);
+        assert_eq!(
+            title_only.series.as_deref(),
+            Some("Kaguya Chapter 2"),
+            "{match_on}"
+        );
+        assert_eq!(
+            title_only.provenance.get(&Field::Series),
+            Some(&5),
+            "{match_on}"
+        );
+        assert_eq!(title_only.chapter, None, "{match_on}");
+        assert_eq!(
+            title_only.provenance.get(&Field::Chapter),
+            None,
+            "{match_on}"
+        );
+        assert!(title_only.is_chapter(), "{match_on}: the layout's mark");
+    }
 }
