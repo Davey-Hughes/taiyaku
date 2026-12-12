@@ -483,3 +483,75 @@ fn read_takes_the_roots_nested_in_its_own() {
 
     assert_eq!(shape.series_of("S/A.epub"), None);
 }
+
+/// Titletree's directories as the scan records them, at a root's top and
+/// below it: the chapters' directories, two chapters, and `thumbnails` as one
+/// directory of images.
+#[test]
+fn a_root_holding_mangas_knows_it() {
+    let at_top = Shape::of(
+        [
+            dir("mangas", 0),
+            dir("mangas/Cuvra (EN)", 0),
+            dir("mangas/Cuvra (EN)/RuriDragon", 0),
+            file("mangas/Cuvra (EN)/RuriDragon/c1.cbz", "zip"),
+            file("mangas/Cuvra (EN)/RuriDragon/c2.cbz", "zip"),
+            dir("thumbnails", 9),
+        ],
+        &[],
+    );
+    let below = Shape::of(
+        [
+            dir("Chapters", 9),
+            dir("Chapters/Titletree", 9),
+            dir("Chapters/Titletree/mangas", 0),
+            dir("Chapters/Titletree/mangas/Cuvra (EN)", 0),
+            dir("Chapters/Titletree/mangas/Cuvra (EN)/RuriDragon", 0),
+            file(
+                "Chapters/Titletree/mangas/Cuvra (EN)/RuriDragon/c1.cbz",
+                "zip",
+            ),
+            file(
+                "Chapters/Titletree/mangas/Cuvra (EN)/RuriDragon/c2.cbz",
+                "zip",
+            ),
+            dir("Chapters/Titletree/thumbnails", 9),
+        ],
+        &[],
+    );
+    assert_eq!(
+        ["", "thumbnails"].map(|dir| (dir, at_top.holds_mangas(dir))),
+        [("", true), ("thumbnails", false)]
+    );
+    assert_eq!(
+        ["Chapters/Titletree", "Chapters", ""].map(|dir| (dir, below.holds_mangas(dir))),
+        [
+            ("Chapters/Titletree", true),
+            ("Chapters", false),
+            ("", false)
+        ]
+    );
+}
+
+/// A paused root's frozen entries may lack the directories' rows, so a
+/// chapter's own path tells the shape where `mangas` is.
+#[test]
+fn a_chapter_alone_tells_the_shape_its_mangas() {
+    let shape = Shape::of([file("mangas/Cuvra (EN)/RuriDragon/c.cbz", "zip")], &[]);
+    assert!(shape.holds_mangas(""));
+}
+
+/// Only a name that is exactly `mangas` is Titletree's directory.
+#[test]
+fn a_root_without_mangas_does_not_know_it() {
+    let shape = Shape::of(
+        [
+            dir("Mangas", 0),
+            file("Mangas/S (EN)/T/x.cbz", "zip"),
+            file("mangas.cbz", "zip"),
+            dir("thumbnails", 9),
+        ],
+        &[],
+    );
+    assert!(!shape.holds_mangas(""));
+}

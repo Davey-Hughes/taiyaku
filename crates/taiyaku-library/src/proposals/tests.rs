@@ -442,7 +442,7 @@ fn accept_with_refuses_a_proposal_preview_would_never_have_offered() {
         .expect("state");
     assert_eq!(state, "dismissed", "a refused accept_with decides nothing");
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -554,7 +554,7 @@ fn the_vocabulary_ranks_and_never_decides() {
     assert_eq!(raised.len(), 1);
     assert_eq!(raised[0].state, "open", "proposed, never applied");
     let structure: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -871,7 +871,7 @@ fn accept_refuses_when_the_directory_also_holds_another_series() {
     assert!(err.contains("Chainsaw Man"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -971,7 +971,7 @@ fn accept_refuses_an_edition_of_proposal_whose_suffix_has_no_edition_key_to_give
     assert!(err.contains("no letters or digits"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1000,7 +1000,7 @@ fn accept_refuses_an_edition_of_proposal_whose_target_no_longer_matches_its_pref
     assert!(err.contains("renamed"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1042,7 +1042,7 @@ fn accept_refuses_when_the_subjects_files_sit_directly_in_the_root() {
     assert!(err.contains("sit directly in the root"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1095,7 +1095,7 @@ fn accept_refuses_when_the_subjects_entries_span_more_than_one_directory() {
     assert!(err.contains("PublisherB"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1118,7 +1118,7 @@ fn double_accept_is_refused_rather_than_orphaning_the_first_rule() {
     assert!(err.contains("not open"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1469,7 +1469,7 @@ fn a_failure_between_the_insert_and_the_update_leaves_no_orphaned_rule() {
     assert!(err.contains("simulated failure"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1620,7 +1620,7 @@ fn accept_refuses_when_the_subjects_own_directory_is_spelled_the_same_in_two_roo
     );
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -2115,7 +2115,7 @@ fn accept_refuses_by_name_when_the_only_other_series_under_the_pattern_is_the_ta
     );
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -2425,7 +2425,7 @@ fn a_container_only_rule_is_refused(pattern: &str) {
         .expect("state");
     assert_eq!(state, "open", "the question is still in the inbox");
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -2750,7 +2750,7 @@ fn steal_a_proposal_when_the_rule_lands(conn: &rusqlite::Connection, id: i64) {
 }
 
 fn accepted_rules(conn: &rusqlite::Connection) -> i64 {
-    conn.query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+    conn.query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
         r.get(0)
     })
     .expect("count")
