@@ -39019,3 +39019,235 @@ doc changes, before the step was added.
   `taiyaku-cli`. `cargo clippy --workspace --all-targets --all-features --
   -D warnings` fails with `unused_must_use` at each, and without
   `--all-features` finds no other. Each now begins `let _ =`.
+
+## O844: Vitest 5 and the coverage offset (2026-12-12)
+
+This section's plan, whose Task 1 it names, is
+`docs/superpowers/plans/2026-12-12-vitest5-upgrade.md`. Every log this
+section cites is under
+`~/.local/state/agents/taiyaku/o844-coverage-offset/evidence/`: this plan's
+runs in `plan-run/`, the trial's in `vitest5-trial/`, and the offset replay
+and `coverage/` at its top.
+
+The Vitest family is pinned to exactly 5.0.5 (`vitest`, `@vitest/browser`,
+`@vitest/browser-playwright` and `@vitest/coverage-v8`), with Playwright at
+main's `^1.62.1`. On 5.1.2 with Playwright 1.62.1, Firefox's page crashed at
+startup, before any test file reported
+(`vitest5-trial/v5-browser-firefox-only.log`). With Playwright 1.66.0 the
+Firefox instance passed on 5.1.2, and it passed with 1.65.2, 1.64.1 and
+1.63.0 too. But on all four Playwright will not launch WebKit on the
+development machine that runs the local gate, which is Arch-based, with
+ICU 78 and no `libicu74` (`plan-run/fixwave/host-icu.log`): their WebKit
+build needs the system's `libicu74`, while 1.62.1's WebKit carries its own
+copy. Installing that package needs root on the machine, outside the
+repository, so it is ruled out, and the pair is 5.0.5 with 1.62.1. Its
+Firefox instance passed twice, `Test Files  4 passed (4)` and
+`101 passed | 47 skipped (148)`, the same tally as in the trial. 5.0.5
+sizes the test frame from `--viewport-width` and `--viewport-height` on
+`document.body`, and its Playwright `viewport` command calls
+`page.setViewportSize`, as 5.1.2 does. Every later figure in this section
+is on 5.0.5, unless it names another version.
+
+5.x sizes the test frame from `--viewport-width` and `--viewport-height`,
+which its orchestrator writes on the page's `document.body` each time
+`page.viewport` is called, even at the size it set last, when it sends
+nothing to Playwright. The trial's `frameBox()` wrote a drag's size on the
+frame's own style, which overrides the variables, so once a test had
+dragged, a later `page.viewport` left the frame at the drag's last size.
+The six glide tests each run two drives in one test, and their second
+drive started where the first drag had left the frame (`no frame at 1280
+px then 1200 px: 1200, 1200, …`). The harness's `sizeFrame()` now writes
+the two variables where `page.viewport` writes them, so the next
+`page.viewport` sizes the frame again; it still sizes the frame and never
+the window (ruling 3). A harness test drags, then calls `page.viewport` at
+the size it set last and at a new one, and reseat's two-drive cases now
+check that each opening starts at the width it asks for. One of the six,
+Library.continue's phone-layout drive that "rests where it rests", then
+failed on a second cause: its reduced-motion drive's page arrived at the
+scroll the glide drive's page had rested at, which the scroll keeper had
+kept under the router's first entry, the same entry for both pages, so the
+wheel never turned it. Each drive now forgets the kept scrolls before it
+draws its page, as `browser-setup.ts` does between tests.
+
+A density or a screen orientation sent over the DevTools session lasts only
+until the next `page.viewport` to a new size. In a Chromium probe
+(`plan-run/t3/s1-probe-2.log`), density 2 read 1 after a `page.viewport` to
+a new size, and density 3 held through one to the size set last. A screen
+turned to portrait-primary read landscape-primary after a `page.viewport` to
+a new size, and held through one to the size set last; one turned to
+landscape-primary reads the same either way, since that is the orientation
+Playwright sends for any page that is not mobile. At a new size
+`page.viewport` calls Playwright's `page.setViewportSize`, which reaches
+`FrameSession._updateViewport` in playwright-core's `lib/coreBundle.js`.
+That sends `Emulation.setDeviceMetricsOverride` with the context's density,
+1 here, and that orientation, over whatever the test sent before. An
+override the test's session sends again, the same as its last, changes
+nothing even then: density 2 sent twice read 1 the second time. Cover's 2×
+and 3× cases set their density before `homePage` sized the page, and
+scrollKeeper's `phoneAt` turned the screen before `app()` did. Both now send
+theirs from a `sized` hook, which `homePage` and `app()` run after
+`page.viewport` and before the mount, and each case checks the density or
+the screen the page reports after the draw or the turn. The turn check also
+failed two scrollKeeper cases that had passed with an upright page reporting
+landscape-primary.
+
+`screenTurns` sends the page's size with every turn, and read after
+`page.viewport` that is the size before the turn, while `turned` sizes the
+frame to the turned one. The frame sits unscaled at the page's top left, so
+a wheel sent at the turned frame's middle fell outside the page and scrolled
+nothing, where one inside the upright width, or with the page sized to the
+turn, scrolled (`plan-run/t3/s4-debug-probe-wheel.log`). A turn now takes
+the size the page turns to, the frame's, as a phone's window turns with its
+screen, and `turned` and reseat's `sideways` check the window around the
+frame after the turn. The screen checks in reseat's `upright` and
+`sideways` and in `turned` were each seen failing with their message,
+`upright`'s with its turn sent before `homeGrid` sized the page and the
+other two with their turn dropped
+(`plan-run/fixwave/m1-reseat-upright-turn-before-homegrid.log`,
+`m2-reseat-sideways-no-turn.log`, `m3-scrollkeeper-turned-no-turn.log`).
+
+Licence's "at 1280 px with a coarse pointer" failed in a run of its file on
+5.0.5 and passed in one on the base tree (`plan-run/t3/licence-branch.log`,
+`licence-base.log`), for a reason of its own. The test before it, Licence's
+entries, ends with the document scrolled to the licence Back lands on. On
+5.0.5 the next test's `page.viewport`, at the size set last, waits for no
+frame, so the emptied document is not laid out before the page is mounted
+again, and the new page opens at that scroll with its way up above the view.
+The case passed with a frame awaited after its `page.viewport`, and with the
+entries test scrolling back to the top (`plan-run/t3/diag-licence-*.log`).
+The browser project's setup now scrolls the document to the top before every
+test, and the links case checks that the page is at its top before it
+measures.
+
+In the trial, on 5.1.2 and under heavy load, a whole-project run failed
+Account's "keeps focus on Change password, clicked, through its wait…" and
+Libraries.shell's "draws a save still out after a while as waiting… at 1280"
+(`vitest5-trial/v5-browser-final-no-firefox.log`). In a run of those two
+files alone, Account passed and Libraries.shell failed again
+(`vitest5-trial/v5-alone-account-libshell.log`). In an earlier whole-project
+run, back failed 3 tests, among them "in Firefox, opened cold, walks back to
+the series page …" (`vitest5-trial/v5-browser-no-firefox.log`), and it
+passed in the later one (`vitest5-trial/v5-browser-final-no-firefox.log`).
+The trial's logs record no load, and the only record of it is the trial's
+report:
+`~/.local/state/agents/taiyaku/o844-coverage-offset/vitest5-trial-report.md`.
+On 5.0.5 that case failed again in Task 1's whole-project run, started at
+load 8.88 (`plan-run/t1/b-browser-all.log`). Run alone in Chromium three
+times each, every run starting at a load between 6.90 and 14.30, Account
+passed 94 of 94, Libraries.shell 101 of 101 and back 59 of 59 each time, and
+the opened-cold case passed 3 runs of 3 on its own as well
+(`plan-run/t4/account-*.log`, `libshell-*.log` and `back-*.log`). The whole
+browser project, started at load 8.09, passed all three files: 88 files,
+3502 tests passed and 56 skipped (`plan-run/t3/fix1-browser-all.log`). So
+nothing here needed a change. Both of the opened-cold case's failures came
+in round 2, with every `history.length` step read as 0. In a probe in
+Chromium, the test page's history stopped growing at 50 entries, and with
+files run one at a time the second file opened with the history the first
+had left (`plan-run/t4/probe-history-*.log`). A whole-project run can so
+hand the case a history so near its cap that round 1 fits under it and
+round 2 does not, which would give both failures; these runs do not show
+that it did.
+
+The offset replay is kept at the top of the evidence directory: the script
+`replay-merge.mjs`, its input `raw-filmstrip-1.json` (Filmstrip's recorded
+V8 records) and a log per provider. It drives each provider's own merge with
+those records, one of them with its offset forced to 0. On 5.0.5, "209 then
+0" and "209, 209, 0" both merge to `[209]` (`replay-5.0.5.log`); on main's
+4.1.10 both merge to `[0]` (`replay-4.1.10.log`). "0 only" merges to `[0]`
+on both, which is what either provider does with a file no record carries an
+offset for.
+
+The node and jsdom projects' coverage ran at low load on the base tree, main
+on 4.1.10, and on the branch
+(`plan-run/t6/cov-base-177ba81a.log`, `cov-branch-177ba81a.log`). Both
+passed 218 files and 6996 tests and reported 245 files, and Filmstrip.tsx
+read 198 of 219 branches on both. Seven files' figures move
+(`plan-run/t6/tabulate-177ba81a.log`, from the two runs'
+`coverage-summary.json` and `coverage-final.json`, kept in
+`coverage/`). Each cell is covered/total, main then branch, and a
+dash is a figure that does not move. The margin is the branch's percentage
+less `scripts/coverage-floor.mjs`'s floor, in points, for each figure that
+moves (`plan-run/t6/margins-177ba81a.log`).
+
+| File | Statements | Branches | Functions | Lines | Margin after |
+| --- | --- | --- | --- | --- | --- |
+| `App.tsx` | 949/987 → 878/916 | – | 180/187 → 181/188 | 866/875 → 795/804 | S 4.85, F 5.27, L 6.88 |
+| `BookReader.tsx` | – | 1179/1320 → 1182/1324 | – | – | B 11.27 |
+| `Library.tsx` | – | 302/310 → 304/312 | – | – | B 19.43 |
+| `bookMentions.ts` | – | 70/75 → 72/77 | – | – | B 15.5 |
+| `scanFeed.ts` | 149/149 → 150/150 | – | 55/55 → 56/56 | 128/128 → 129/129 | S 9, F 9, L 8 |
+| `RootRow.tsx` | 447/447 → 446/446 | – | – | 393/393 → 392/392 | S 9, L 8 |
+| `documentPreferences.ts` | 12/12 → 11/11 | – | – | 12/12 → 11/11 | S 9, L 8 |
+| total | 14683/14996 → 14611/14924 | 10434/11018 → 10441/11026 | 3778/3818 → 3780/3820 | 12903/13036 → 12831/12964 | |
+
+Why each row moves, from the two `coverage-final.json` maps
+(`plan-run/t6/mapdiff-177ba81a.log`):
+
+- `App.tsx`: its 72 import declarations leave the statements and lines, and
+  the arrow `(part, i) => part === last.scope[i]` at line 660, inside a
+  chain, joins as a statement, a function and a line. A comment in the file
+  names `vi.mock('../src/resolver')`, which passes the text test
+  `@vitest/mocker` runs before it hoists. 4.1.10's mocker then rewrote each
+  import as `const __vi_import_N__ = await import(…)`, a declaration the
+  provider counts, since it ignores only Vite's `__vite_ssr_import_` ones;
+  5.0.5's leaves a file with no mock call in its code as it is
+  (`plan-run/t6/hoist-check.log`, `mocker-hoistMocks-4.1.10-5.0.5.diff`).
+- `BookReader.tsx`: `sight && heldMatch.current` at line 3034 and the
+  ternary at line 3943, each inside a chain, join; no test takes the first
+  one's second arm.
+- `Library.tsx`: the ternary at line 370, inside a chain, joins.
+- `bookMentions.ts`: `surname !== '' && holds(name, surname)` at line 96,
+  inside a chain, joins.
+- `scanFeed.ts`: the arrow `(library) => library.id === libraryId` at line
+  449, inside a chain, joins as a statement, a function and a line.
+- `RootRow.tsx`: `const DEFAULT_EVERY_SECS = SCAN_INTERVAL_UNIT_SECS.days` at
+  line 360 leaves the count. Vite's SSR transform writes its value as
+  `__vite_ssr_import_3__.SCAN_INTERVAL_UNIT_SECS.days`
+  (`plan-run/t6/ssr-binding-check.log`), and 5.0.5's provider ignores a
+  declaration whose value has that shape (`plan-run/t6/provider-ignore.log`).
+- `documentPreferences.ts`: the same rule drops
+  `const defaults = browseModule.defaults` at line 31.
+
+The rows that say "inside a chain" come from the mapper,
+`ast-v8-to-istanbul`: 1.0.5 under 4.1.10 and 1.0.8 under 5.0.5
+(`plan-run/t6/why-ast-v8-to-istanbul-base.log`, `-branch.log`). It counts a
+chain of `&&` and `||` as one branch with an arm per operand, folding each
+inner `&&` or `||` into it. 1.0.5 then ignored each folded expression with
+everything inside it, so a branch, function or statement nested in one went
+uncounted; 1.0.8 skips only the folded expression's own branch and walks on
+into it (`plan-run/t6/ast-v8-to-istanbul-1.0.5-1.0.8.diff`, the `isSkipped`
+test in `getWalker`). No statement, function or branch arm that both runs
+place at the same start changes between covered and uncovered
+(`plan-run/t6/flips-177ba81a.log`), so no row shows a figure 4.1.10 had
+counted falsely high. `BookReader.tsx`'s branch figure falls only because a
+branch counted for the first time has an arm no test takes. Neither
+`Labeller.tsx` nor `api.ts` moves, so the "derived from" figures in
+`coverage-floor.mjs` and `docs/ci.md` stand. `coverage-floor.mjs` on the
+branch's summary exits 0 (`plan-run/t6/floor-branch-177ba81a.log`), and the
+branch's run exits 0 with `web/vite.config.ts`'s aggregate thresholds in
+force.
+
+The node project passed 2381 tests and the jsdom project 4615 on the branch
+(`plan-run/t7/node.log`, `jsdom.log`), the figures `docs/status.md` gives.
+The whole browser project, started at load 14.32, passed 88 files, with 3508
+tests passed and 56 skipped (`plan-run/t7/browser-all.log`). That is one
+more than the 3507 `status.md` gave before this PR, which now gives 3508:
+the branch adds one browser test, the harness test in
+`tests/support/motion.browser.test.tsx`
+(`plan-run/t7/added-browser-tests.log`), and that run ran it in Chromium
+alone. In that run back's opened-cold case passed. On 5.x it has failed in
+2 of the 6 whole-project runs that ran it: it failed in
+`vitest5-trial/v5-browser-no-firefox.log` and
+`plan-run/t1/b-browser-all.log`, and passed in
+`vitest5-trial/v5-browser-final-no-firefox.log`,
+`plan-run/t1/browser-all.log`, `plan-run/t3/fix1-browser-all.log` and
+`plan-run/t7/browser-all.log`. Two of the six, the trial's two, ran without
+the Firefox instance. It failed in none of the 8 runs of back's
+file or the case alone (`plan-run/t1/b-alone-back-firefox-cold.log`,
+`plan-run/t3/fix1-back.log`, `plan-run/t4/back-1.log` to `back-3.log` and
+`back-ffcold-1.log` to `back-ffcold-3.log`). It passed in the trial's
+whole-project run on main's 4.1.10 (`vitest5-trial/base-browser.log`).
+4.1.10's `@vitest/browser` runs the files as 5.0.5's does, one at a time,
+each in a new frame appended to the same page
+(`plan-run/t7/orchestrator-per-file.log`). O873 records the case, and O874
+the pin.
