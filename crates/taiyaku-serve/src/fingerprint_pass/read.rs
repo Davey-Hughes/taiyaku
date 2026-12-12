@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 
 use sha2::{Digest, Sha256};
 use taiyaku_library::fingerprints::{self, Outcome, Row, Unit};
@@ -92,7 +93,7 @@ pub(crate) fn read_unit(
         Ok((names, unread)) => {
             let count = names.len();
             let sampled = fingerprint::border_sample(count).map(|entry| (entry, entry..entry + 1));
-            let Some(border) = sample(path, sampled, Phase::Sample, large, between) else {
+            let Some(border) = sample(path, sampled, &[], Phase::Sample, large, between) else {
                 return Read::Stopped;
             };
             let Some(walk) = walk(path, count, border, large, between, running.as_mut()) else {
@@ -156,12 +157,16 @@ fn listing(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
 }
 
 /// The border `path`'s sampled `pages` agree on, each an index and the
-/// entries it spans, joined where they are more than one; `between` is asked
-/// under `phase` before each, and `None` is its stop. A page with an entry
-/// that cannot be read or decoded is left out, as `common_border` leaves one.
+/// entries it spans, joined where they are more than one: a run under a hold
+/// on `large` by what it decodes to ([`fingerprint::strip_run_bytes`]) as the
+/// first walk's `sizes` give it, taken before its first part decodes; a
+/// sample of single entries needs no `sizes`. `between` is asked under
+/// `phase` before each, and `None` is its stop. A page with an entry that
+/// cannot be read or decoded is left out, as `common_border` leaves one.
 fn sample(
     path: &Path,
     pages: impl Iterator<Item = (usize, Range<usize>)>,
+    sizes: &[(u32, u32)],
     phase: Phase,
     large: &LargePages,
     between: &mut dyn FnMut(Phase, usize) -> bool,
@@ -179,16 +184,19 @@ fn sample(
                 })
             })
         } else {
-            let mut largest = 0;
-            (entries.map(|entry| {
-                let page = entry_of(path, entry)?;
-                largest = largest.max(page.bytes.len());
-                large.run(page.bytes.len(), || {
-                    fingerprint::decode_luma(&page.bytes).ok()
-                })
-            }))
-            .collect::<Option<Vec<_>>>()
-            .map(|parts| with_joined(large, largest, &parts, fingerprint::flat_border))
+            let decoded = fingerprint::strip_run_bytes(&sizes[entries.clone()]);
+            large.run(decoded, || {
+                let mut largest = 0;
+                (entries.map(|entry| {
+                    let page = entry_of(path, entry)?;
+                    largest = largest.max(page.bytes.len());
+                    large.run(page.bytes.len(), || {
+                        fingerprint::decode_luma(&page.bytes).ok()
+                    })
+                }))
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| with_joined(large, largest, &parts, fingerprint::flat_border))
+            })
         };
         seen.extend(measured);
     }
@@ -332,14 +340,16 @@ fn joined(
     let units = fingerprint::units(count, runs);
     let sampled = (fingerprint::sampled_pages(count, runs).into_iter())
         .map(|page| (page, units[page].clone()));
-    let border = sample(path, sampled, Phase::Join, large, between).ok_or(Read::Stopped)?;
+    let border =
+        sample(path, sampled, &first.sizes, Phase::Join, large, between).ok_or(Read::Stopped)?;
     walk_joined(path, first, &units, border, digest, large, between)
 }
 
 /// A page per unit of `units`, each less `border`: an entry alone as it
-/// streams past, a run's parts held until its last, then joined. It reads the
-/// entries `first` read, so never a read error that ended `first`, and an
-/// entry `first` did not hash stays not hashed.
+/// streams past, a run's parts held until its last, then joined, under a hold
+/// on `large` by what the run decodes to, taken before its first part decodes.
+/// It reads the entries `first` read, so never a read error that ended
+/// `first`, and an entry `first` did not hash stays not hashed.
 ///
 /// `Err(Read::Gone)` when an entry `first` hashed does not decode, decodes to
 /// another size or is not read, or the bytes do not hash to `digest`, given
@@ -358,6 +368,9 @@ fn walk_joined(
         return Err(Read::Stopped);
     }
     let mut prints = Vec::with_capacity(units.len());
+    // Before `parts`, so it drops after them: a walk that ends inside a run
+    // frees the run's parts before the lock goes.
+    let mut held: Option<Held<'_>> = None;
     let mut parts = Vec::new();
     let mut largest = 0;
     let mut next = 0;
@@ -392,6 +405,9 @@ fn walk_joined(
             };
             prints.push(Some(print));
         } else {
+            if entry == unit.start {
+                held = Some(large.hold(fingerprint::strip_run_bytes(&first.sizes[unit.clone()])));
+            }
             let part = large.run(bytes.len(), || {
                 fingerprint::decode_luma(bytes).ok().filter(sized_as_first)
             });
@@ -410,6 +426,9 @@ fn walk_joined(
                 parts.clear();
                 largest = 0;
                 prints.push(Some(print));
+                // What the run held is gone, so its hold goes before the next
+                // entry is asked about.
+                held = None;
             }
         }
         if next >= first.read {
@@ -434,8 +453,10 @@ fn walk_joined(
 }
 
 /// `f` of a run's `parts` joined, under `large` at `largest`, its largest
-/// part's size: the joined page is a buffer at least that part's decode, so
-/// it is held to the lock that decode is.
+/// part's encoded size: the joined page is a buffer at least that part's
+/// decode, so it is held to the lock that decode is. A run that holds the
+/// lock by what it decodes to passes through; one under the threshold still
+/// joins under its largest part's lock.
 fn with_joined<T>(
     large: &LargePages,
     largest: usize,
@@ -471,19 +492,28 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// One at a time, across every worker sharing this, for work holding bytes at
-/// or above the threshold: a page's decode, a file's hash, or the hash of one
-/// of a folder's pages; smaller work runs side by side.
+/// or above the threshold: a page's decode, a file's hash, the hash of one of
+/// a folder's pages, or a strip run, by its parts and joined page in greyscale
+/// ([`fingerprint::strip_run_bytes`]); smaller work runs side by side.
 ///
 /// A page that large decodes to a buffer far past an ordinary page's, and a
 /// file or page that large is held whole while it is hashed, so several at
-/// once could take memory that one at a time does not. The CLI's
-/// `partition_by_size` keeps the same rule for its decodes.
+/// once could take memory that one at a time does not. The CLI keeps the same
+/// rule for its decodes, a strip run's by `variant::unit_bytes`.
 pub(crate) struct LargePages {
     threshold: usize,
     lock: Mutex<()>,
+    /// The thread holding `lock` through a [`Held`]. Its own holds pass: a
+    /// strip run's parts decode through `run` on that thread while the run
+    /// holds the lock, which is not reentrant, so they would wait on the run.
+    holder: Mutex<Option<ThreadId>>,
     /// Counted up while a caller waits for the lock, and down once it holds it.
     #[cfg(test)]
     waiting: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Counted up for each call, of any size, on the thread holding the lock,
+    /// which runs under that hold.
+    #[cfg(test)]
+    passing: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl LargePages {
@@ -491,8 +521,11 @@ impl LargePages {
         Self {
             threshold,
             lock: Mutex::new(()),
+            holder: Mutex::new(None),
             #[cfg(test)]
             waiting: None,
+            #[cfg(test)]
+            passing: None,
         }
     }
 
@@ -505,24 +538,79 @@ impl LargePages {
         Self { waiting, ..self }
     }
 
-    /// `f`, under the lock when `size` is at or above the threshold.
-    ///
-    /// A panic in `f` poisons the lock, which guards no data, so the next
-    /// large page takes it all the same rather than every one after failing.
+    /// These pages, counting on `passing` the calls their holder makes.
+    #[cfg(test)]
+    pub(crate) fn counting_passes(
+        self,
+        passing: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
+        Self { passing, ..self }
+    }
+
+    /// `f`, under [`LargePages::hold`] at `size`.
     pub(crate) fn run<T>(&self, size: usize, f: impl FnOnce() -> T) -> T {
-        if size < self.threshold {
-            return f();
+        let _held = self.hold(size);
+        f()
+    }
+
+    /// The lock until the [`Held`] drops, when `size` is at or above the
+    /// threshold and this thread does not hold it already; else nothing.
+    ///
+    /// A panic while it is held poisons the lock, which guards no data, so the
+    /// next large page takes it all the same rather than every one after failing.
+    pub(crate) fn hold(&self, size: usize) -> Held<'_> {
+        let here = thread::current().id();
+        #[cfg(test)]
+        if let Some(passing) = &self.passing
+            && *self.holder() == Some(here)
+        {
+            passing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        // The size first, so a page under the threshold, as nearly every page
+        // is, takes no lock: `holder` is shared by every worker.
+        if size < self.threshold || *self.holder() == Some(here) {
+            return Held {
+                pages: self,
+                alone: None,
+            };
         }
         #[cfg(test)]
         if let Some(waiting) = &self.waiting {
             waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let _alone = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let alone = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
         if let Some(waiting) = &self.waiting {
             waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
-        f()
+        *self.holder() = Some(here);
+        Held {
+            pages: self,
+            alone: Some(alone),
+        }
+    }
+
+    fn holder(&self) -> MutexGuard<'_, Option<ThreadId>> {
+        self.holder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// [`LargePages`]'s lock as [`LargePages::hold`] took it, or nothing;
+/// dropping it lets the lock go.
+#[must_use]
+pub(crate) struct Held<'a> {
+    pages: &'a LargePages,
+    alone: Option<MutexGuard<'a, ()>>,
+}
+
+impl Drop for Held<'_> {
+    /// Clears the holder while `alone`, which drops after this, still holds
+    /// the lock: cleared after it, it could wipe the next holder's mark, and
+    /// that thread's own runs would wait on it.
+    fn drop(&mut self) {
+        if self.alone.is_some() {
+            *self.pages.holder() = None;
+        }
     }
 }
 

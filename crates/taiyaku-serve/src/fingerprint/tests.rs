@@ -265,6 +265,60 @@ fn a_band_with_no_repeat_whose_height_is_cut_nowhere_else_does_not_join() {
     );
 }
 
+/// At the cap a run joins, and a pixel over it, it does not: the same shape
+/// a band shorter joins, so only the cap refuses it.
+#[test]
+fn a_run_joins_at_the_pixel_cap_and_not_a_pixel_over() {
+    assert_eq!(STRIP_RUN_PIXELS, 67_108_864);
+    let none: Vec<Range<usize>> = vec![];
+    let at_cap = [vec![(4096, 2000); 8], vec![(4096, 384)]].concat();
+    assert_eq!(tight_strip_runs(&at_cap), vec![0..9], "at the cap");
+    let over = [vec![(1613, 1600); 26], vec![(1613, 5)]].concat();
+    assert_eq!(tight_strip_runs(&over), none, "a pixel over the cap");
+    let under = [vec![(1613, 1600); 25], vec![(1613, 5)]].concat();
+    assert_eq!(tight_strip_runs(&under), vec![0..26], "a band shorter");
+}
+
+/// A run over the cap is refused as any run the rule refuses: each entry
+/// stays a page of its own, and the scan goes on after the band's repeats.
+#[test]
+fn a_run_far_over_the_cap_leaves_each_entry_a_page_and_the_scan_goes_on() {
+    let sizes = [
+        vec![(100, 50); 20_000],
+        vec![(100, 10), (96, 128)],
+        vec![(2228, 1500); 2],
+        vec![(2228, 200)],
+    ]
+    .concat();
+    assert_eq!(tight_strip_runs(&sizes), vec![20_002..20_005]);
+}
+
+/// Summed in `u32`, these pixels would wrap to under the cap.
+#[test]
+fn a_runs_pixels_are_summed_past_u32() {
+    let none: Vec<Range<usize>> = vec![];
+    assert_eq!(
+        tight_strip_runs(&[(65_536, 65_535), (65_536, 65_535), (65_536, 100)]),
+        none
+    );
+}
+
+/// A run's parts and its joined page are held at once, a byte a pixel each.
+#[test]
+fn a_runs_decoded_bytes_are_twice_its_pixels() {
+    let at_cap = [vec![(4096, 2000); 8], vec![(4096, 384)]].concat();
+    assert_eq!(strip_run_bytes(&at_cap), 1 << 27, "the run at the cap");
+    assert_eq!(
+        strip_run_bytes(&[(400, 200), (400, 200), (400, 80)]),
+        384_000
+    );
+    assert_eq!(
+        strip_run_bytes(&[(u32::MAX, u32::MAX); 3]),
+        usize::MAX,
+        "a run past usize"
+    );
+}
+
 #[test]
 fn a_joined_strip_stacks_its_parts_in_order() {
     let flat = |height, value| GrayImage::from_fn(4, height, |_, _| Luma([value]));

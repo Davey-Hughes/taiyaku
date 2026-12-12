@@ -2,15 +2,15 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::{Arc, Barrier, TryLockError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use taiyaku_library::fingerprints::{Outcome, Row, Unit, stamp_of};
 use taiyaku_library::scan;
 use taiyaku_read::test_support::{
-    PRINT_FIXTURE, PinnedJoin, STRIP_FIXTURE, TempDir, assert_strip_fixture, print_fixture_cbz,
-    print_fixture_folder, print_fixture_pages, print_page, strip_fixture_cbz, strip_fixture_folder,
-    strip_fixture_pages,
+    PRINT_FIXTURE, PinnedJoin, STRIP_FIXTURE, TempDir, assert_strip_fixture, jpeg_page,
+    print_fixture_cbz, print_fixture_folder, print_fixture_pages, print_page, strip_fixture_cbz,
+    strip_fixture_folder, strip_fixture_pages,
 };
 
 use super::*;
@@ -113,6 +113,122 @@ fn a_panic_under_the_lock_leaves_it_open() {
     let panicked = std::panic::catch_unwind(|| pages.run(1000, || panic!("a decoder bug")));
     assert!(panicked.is_err());
     assert_eq!(pages.run(1000, || 7), 7);
+}
+
+/// A strip run holds the lock across its parts, whose decodes go through
+/// `run` on the same thread, so the holding thread passes through its own
+/// lock while any other waits for it at the threshold and not a byte under it;
+/// a hold that panics leaves its thread to wait like any other. Without the
+/// holder check the first part fails; a check that passes any thread while one
+/// holds, or a `>` for `>=`, the second; a lock at every size the third; a
+/// holder left set once its hold drops, the fourth.
+#[test]
+fn a_hold_lets_its_own_thread_through_and_no_other() {
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new(LargePages::new(1000).counting(Some(Arc::clone(&waiting))));
+    let pages = &*shared;
+    let one_waits = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waiting.load(SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waiting.load(SeqCst)
+    };
+
+    // Not scoped: a holder that waits on itself never ends, and a scope would
+    // wait for it.
+    let (sent, got) = mpsc::channel();
+    let through = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let _held = through.hold(1000);
+        let _ = sent.send(through.run(1000, || through.run(1000, || 7)));
+    });
+    assert_eq!(
+        got.recv_timeout(Duration::from_secs(10)).ok(),
+        Some(7),
+        "the holding thread runs through its own lock"
+    );
+
+    std::thread::scope(|scope| {
+        let (held, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (ran, has_run) = mpsc::channel();
+        scope.spawn(move || {
+            let _held = pages.hold(1000);
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        holding
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first thread holds the lock");
+        scope.spawn(move || pages.run(1000, || ran.send(()).unwrap()));
+        assert_eq!(one_waits(), 1, "another thread waits for the hold");
+        assert!(
+            has_run.recv_timeout(Duration::from_millis(300)).is_err(),
+            "nor has it run"
+        );
+        release.send(()).unwrap();
+        assert!(
+            has_run.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "it runs once the hold drops"
+        );
+    });
+
+    std::thread::scope(|scope| {
+        let (held, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (ran, has_run) = mpsc::channel();
+        scope.spawn(move || {
+            let _held = pages.hold(999);
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        holding
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first thread holds a byte under the threshold");
+        scope.spawn(move || pages.run(1000, || ran.send(()).unwrap()));
+        let passed = has_run.recv_timeout(Duration::from_secs(10));
+        release.send(()).unwrap();
+        assert!(
+            passed.is_ok(),
+            "a hold under the threshold keeps no other thread waiting"
+        );
+    });
+
+    std::thread::scope(|scope| {
+        let (caught, has_caught) = mpsc::channel();
+        let (go, gone) = mpsc::channel::<()>();
+        let (sent, got) = mpsc::channel();
+        scope.spawn(move || {
+            let panicked = std::panic::catch_unwind(|| {
+                let _held = pages.hold(1000);
+                panic!("a decoder bug");
+            });
+            caught.send(panicked.is_err()).unwrap();
+            if gone.recv().is_ok() {
+                let _ = sent.send(pages.run(1000, || 7));
+            }
+        });
+        assert_eq!(
+            has_caught.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(true),
+            "the hold panicked"
+        );
+        let held = pages.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        go.send(()).unwrap();
+        assert_eq!(
+            one_waits(),
+            1,
+            "after its panic, the thread waits like any other"
+        );
+        assert_eq!(got.try_recv().ok(), None, "nor has its run returned");
+        drop(held);
+        assert_eq!(
+            got.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(7),
+            "it runs once the lock is let go"
+        );
+    });
 }
 
 /// The build the reads below are stamped with.
@@ -837,6 +953,46 @@ fn a_file_with_a_run_is_walked_again_under_join() {
     }
 }
 
+/// A run over the pixel cap is read as a file with no run: each entry a page
+/// of its own, and no second walk.
+#[test]
+fn a_run_over_the_pixel_cap_is_read_a_page_an_entry() {
+    let a_band_fewer = [vec![(1024, 512); 127], vec![(1024, 64)]].concat();
+    assert_eq!(
+        fingerprint::tight_strip_runs(&a_band_fewer),
+        vec![0..128],
+        "sanity: the shape joins under the cap"
+    );
+    let band = jpeg_page(1024, 512);
+    let entries: Vec<(String, Vec<u8>)> = (0..128)
+        .map(|i| (format!("p{i:03}.jpg"), band.clone()))
+        .chain([("p128.jpg".to_owned(), jpeg_page(1024, 64))])
+        .collect();
+    let tree = TempDir::new("read-unit-over-the-cap");
+    let rel_path = plant(&tree, false, entries);
+    let (unit, digest) = scanned(&tree, rel_path);
+    let mut asked = Vec::new();
+    let row = stored(read(&unit, &digest, &mut |phase, i| {
+        asked.push((phase, i));
+        true
+    }));
+    assert_eq!(
+        (row.outcome, row.pages),
+        (Outcome::Whole, 129),
+        "{:?}",
+        row.reason
+    );
+    let entries: Vec<Option<u32>> = (decode(&row.prints).expect("the prints read back"))
+        .into_iter()
+        .map(|print| print.map(|print| print.entries))
+        .collect();
+    assert_eq!(entries, vec![Some(1); 129], "each entry a page of its own");
+    let joins: Vec<&(Phase, usize)> = (asked.iter())
+        .filter(|&&(phase, _)| phase == Phase::Join)
+        .collect();
+    assert!(joins.is_empty(), "no second walk: {joins:?}");
+}
+
 /// A `false` under `Phase::Join` ends the read with nothing stored and
 /// nothing asked after it: at the second walk's first entry, the first
 /// `Join` after the joined file's sampled pages; at its entry 5, inside the
@@ -1190,15 +1346,15 @@ fn a_jpeg_xl_run_is_joined() {
     assert_eq!(prints_of(false), twin, "the JPEG XL file joins as its twin");
 }
 
-/// A run's joined page is a buffer at least its largest part's decode, so its
-/// join takes the lock that decode takes. The largest part, p02, the middle
-/// of p01-p03, is the threshold, and the lock is taken in the second walk
-/// before the tail, p03, which is under it: the tail decodes beside the lock,
-/// then the join waits for it and nothing is asked about p04. A join outside
-/// the lock, or at its first or last part's size, never waits.
-#[test]
-fn a_run_holding_a_large_entry_is_joined_under_the_lock() {
-    let tree = TempDir::new("read-unit-large-run");
+/// What the run p01-p03 of [`run_of_small_parts`] decodes to: its parts and its
+/// joined page.
+const SMALL_RUN_BYTES: usize = 384_000;
+
+/// Five entries, the middle three a run, p01-p03, of 400×200, 400×200 and
+/// 400×80, whose decoded bytes are [`SMALL_RUN_BYTES`] while each entry's
+/// encoded size is under a quarter of them: a lock at a threshold near the
+/// run's bytes is the run's hold, never one entry's decode.
+fn run_of_small_parts() -> Vec<(String, Vec<u8>)> {
     let pages: Vec<(String, Vec<u8>)> = [
         (96, 128, [6, 6, 5, 5]),
         (400, 200, [6, 6, 5, 0]),
@@ -1210,24 +1366,109 @@ fn a_run_holding_a_large_entry_is_joined_under_the_lock() {
     .zip(0u32..)
     .map(|((width, height, bars), i)| (format!("p{i:02}.png"), print_page(width, height, bars, i)))
     .collect();
-    let threshold = pages[2].1.len();
+    assert_eq!(
+        fingerprint::strip_run_bytes(&[(400, 200), (400, 200), (400, 80)]),
+        SMALL_RUN_BYTES,
+        "sanity: what the run decodes to"
+    );
     for (i, (_, bytes)) in pages.iter().enumerate() {
         assert!(
-            i == 2 || bytes.len() < threshold,
-            "sanity: entry {i} is under p02's size"
+            bytes.len() < SMALL_RUN_BYTES / 4,
+            "sanity: entry {i} is under a quarter of the run's bytes"
         );
     }
-    cbz_of(&tree.join("run.cbz"), pages);
-    let (unit, digest) = scanned(&tree, "run.cbz");
+    pages
+}
+
+/// A run holds the lock by what it decodes to, from before its first part
+/// decodes until its page is described: at the threshold the run decodes to,
+/// the second walk's asks before p02 and p03 see the lock held and its ask
+/// before p04 sees it let go, and in each read the three parts and the join
+/// run on the holder's thread, eight calls; a byte over, none of this. A hold
+/// let go after the next ask is seen at p04; one at a part's encoded size
+/// passes no call; one let go before a join, or one around the join alone,
+/// passes fewer than eight.
+#[test]
+fn a_run_of_small_parts_holds_the_lock_from_its_first_part_through_its_join() {
+    let tree = TempDir::new("read-unit-small-run");
+    let rel_path = plant(&tree, false, run_of_small_parts());
+    let (unit, digest) = scanned(&tree, rel_path);
+    for (threshold, held, calls) in [(SMALL_RUN_BYTES, true, 8), (SMALL_RUN_BYTES + 1, false, 0)] {
+        let passing = Arc::new(AtomicUsize::new(0));
+        let large = LargePages::new(threshold).counting_passes(Some(Arc::clone(&passing)));
+        let (tell, asked) = mpsc::channel();
+        let (go, gone_on) = mpsc::channel::<()>();
+        let mut between = move |phase: Phase, i: usize| {
+            let _ = tell.send((phase, i));
+            if phase == Phase::Join {
+                let _ = gone_on.recv();
+            }
+            true
+        };
+        let seen = std::thread::scope(|scope| {
+            // Owned in here so a failed assertion drops it before the scope
+            // joins the reader waiting on it.
+            let go = go;
+            let reader = scope.spawn(|| read_unit(&unit, &digest, None, &large, &mut between));
+            let mut seen = Vec::new();
+            while seen.len() < 8 {
+                let (phase, i) = asked
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the read asks before each page");
+                if phase == Phase::Join {
+                    let locked = matches!(large.lock.try_lock(), Err(TryLockError::WouldBlock));
+                    seen.push((i, locked));
+                    go.send(()).expect("the reader waits for its go");
+                }
+            }
+            let read = reader.join().expect("the read ends");
+            assert!(
+                matches!(read, Read::Stored(_)),
+                "threshold {threshold}: {read:?}"
+            );
+            seen
+        });
+        assert_eq!(
+            seen,
+            [
+                (0, false),
+                (1, false),
+                (2, false),
+                (0, false),
+                (1, false),
+                (2, held),
+                (3, held),
+                (4, false),
+            ],
+            "threshold {threshold}: the lock at each Join ask, the re-sample's pages \
+             then the second walk's entries"
+        );
+        assert_eq!(
+            passing.load(SeqCst),
+            calls,
+            "threshold {threshold}: the calls on the holder's thread, the re-sample's \
+             three parts and join then the second walk's"
+        );
+    }
+}
+
+/// The re-sample holds the lock for a run's page too: with the lock taken at
+/// its ask, page 1, the joined p01-p03, waits for it, and nothing more is
+/// asked until it is let go.
+#[test]
+fn a_sampled_run_of_small_parts_waits_for_the_lock() {
+    let tree = TempDir::new("read-unit-sampled-run");
+    let rel_path = plant(&tree, false, run_of_small_parts());
+    let (unit, digest) = scanned(&tree, rel_path);
     let waiting = Arc::new(AtomicUsize::new(0));
-    let large = LargePages::new(threshold).counting(Some(Arc::clone(&waiting)));
+    let large = LargePages::new(SMALL_RUN_BYTES).counting(Some(Arc::clone(&waiting)));
     let (tell, asked) = mpsc::channel();
     let (go, gone_on) = mpsc::channel::<()>();
-    // The joined file is three pages, so the re-sample asks about pages 0 to
-    // 2 and only the second walk asks about entries 3 and 4.
+    let mut waited = false;
     let mut between = move |phase: Phase, i: usize| {
         let _ = tell.send((phase, i));
-        if (phase, i) == (Phase::Join, 3) {
+        if (phase, i) == (Phase::Join, 1) && !waited {
+            waited = true;
             let _ = gone_on.recv();
         }
         true
@@ -1239,18 +1480,157 @@ fn a_run_holding_a_large_entry_is_joined_under_the_lock() {
         let reader = scope.spawn(|| read_unit(&unit, &digest, None, &large, &mut between));
         while asked
             .recv_timeout(Duration::from_secs(10))
-            .expect("the second walk reaches p03")
-            != (Phase::Join, 3)
+            .expect("the re-sample reaches page 1")
+            != (Phase::Join, 1)
         {}
         let held = large.lock.lock().expect("the lock is free");
-        go.send(()).expect("the reader waits at p03");
+        go.send(()).expect("the reader waits at page 1");
         let deadline = Instant::now() + Duration::from_secs(10);
         while waiting.load(SeqCst) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(waiting.load(SeqCst), 1, "the join waits for the lock");
-        assert_eq!(asked.try_recv().ok(), None, "nothing asked about p04 yet");
+        assert_eq!(waiting.load(SeqCst), 1, "the run's page waits for the lock");
+        assert!(
+            asked.recv_timeout(Duration::from_millis(300)).is_err(),
+            "nothing asked about page 2 yet"
+        );
         drop(held);
+        let read = reader.join().expect("the read ends");
+        assert!(matches!(read, Read::Stored(_)), "{read:?}");
+    });
+}
+
+/// At a threshold every page meets, a run's hold, its parts' decodes and its
+/// join each take the lock on one thread, so the run would wait for itself
+/// but for the holder passing through: the five entries, and the strip
+/// fixture, whose runs follow one another, are read whole and joined as at
+/// the server's threshold. Each read is on a thread of its own, so one that
+/// waits for itself fails the wait rather than hanging the run.
+#[test]
+fn a_run_whose_parts_each_take_the_lock_does_not_wait_for_itself() {
+    let read_at = |threshold: usize, unit: &Unit, digest: &str| {
+        let (unit, digest) = (unit.clone(), digest.to_owned());
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || {
+            let large = LargePages::new(threshold);
+            let _ = tell.send(read_unit(&unit, &digest, None, &large, &mut |_, _| true));
+        });
+        stored(
+            told.recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|e| panic!("at {threshold}, the read ends: {e}")),
+        )
+    };
+    let tree = TempDir::new("read-unit-run-at-one");
+    let rel_path = plant(&tree, false, run_of_small_parts());
+    let (unit, digest) = scanned(&tree, rel_path);
+    let entries: Vec<Option<u32>> = (decode(&read_at(1, &unit, &digest).prints))
+        .expect("the prints read back")
+        .into_iter()
+        .map(|print| print.map(|print| print.entries))
+        .collect();
+    assert_eq!(entries, [Some(1), Some(3), Some(1)], "p01-p03 joins");
+    let tree = TempDir::new("read-unit-strip-at-one");
+    let planted = strip_fixture_cbz(&tree);
+    let (unit, digest) = scanned(&tree, rel_path_of(&planted));
+    assert_eq!(
+        read_at(1, &unit, &digest).prints,
+        read_at(LARGE_PAGE_BYTES, &unit, &digest).prints,
+        "the strip fixture reads at 1 as at the server's threshold"
+    );
+}
+
+/// A read stopped inside a run, after its hold is taken, lets the lock go:
+/// the lock is free once the read ends, and the next read through the same
+/// pages is stored.
+#[test]
+fn a_run_stopped_mid_way_lets_the_lock_go() {
+    let tree = TempDir::new("read-unit-run-stopped");
+    let rel_path = plant(&tree, false, run_of_small_parts());
+    let (unit, digest) = scanned(&tree, rel_path);
+    let large = LargePages::new(SMALL_RUN_BYTES);
+    let read = read_unit(&unit, &digest, None, &large, &mut |phase, i| {
+        (phase, i) != (Phase::Join, 3)
+    });
+    assert!(matches!(read, Read::Stopped), "stopped at p03: {read:?}");
+    assert!(
+        large.lock.try_lock().is_ok(),
+        "the stopped run let the lock go"
+    );
+    let read = read_unit(&unit, &digest, None, &large, &mut |_, _| true);
+    assert!(matches!(read, Read::Stored(_)), "the next read: {read:?}");
+}
+
+/// A part's encoded size still locks that part's decode and the join, where
+/// the run's hold does not: p02, padded to a byte over what the run decodes
+/// to, is the threshold, so the run takes no hold, while p02's decode, then
+/// the join, each wait for the lock and nothing is asked about the entry
+/// after either until it is let go. The joined page is a buffer at least its
+/// largest part's decode, so the join takes that decode's lock. A part decoded
+/// outside the lock never waits, nor does a join outside it.
+#[test]
+fn a_run_holding_a_large_entry_is_joined_under_the_lock() {
+    let tree = TempDir::new("read-unit-large-run");
+    let mut pages = run_of_small_parts();
+    let threshold = SMALL_RUN_BYTES + 1;
+    pages[2].1.resize(threshold, 0);
+    assert_eq!(
+        fingerprint::decode_luma(&pages[2].1).map(|raw| raw.dimensions()),
+        Ok((400, 200)),
+        "sanity: p02 decodes as it did, padded"
+    );
+    let rel_path = plant(&tree, false, pages);
+    let (unit, digest) = scanned(&tree, rel_path);
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let large = LargePages::new(threshold).counting(Some(Arc::clone(&waiting)));
+    let (tell, asked) = mpsc::channel();
+    let (go, gone_on) = mpsc::channel::<()>();
+    // The re-sample asks about the joined file's pages 0 to 2, then the second
+    // walk about entries 0 to 4: so its asks follow the second (Join, 0).
+    let mut walks = 0;
+    let mut between = move |phase: Phase, i: usize| {
+        let _ = tell.send((phase, i));
+        if (phase, i) == (Phase::Join, 0) {
+            walks += 1;
+        }
+        if phase == Phase::Join && walks == 2 && (i == 2 || i == 3) {
+            let _ = gone_on.recv();
+        }
+        true
+    };
+    std::thread::scope(|scope| {
+        // Owned in here, as `held` is, so a failed assertion drops both
+        // before the scope joins the reader they hold.
+        let go = go;
+        let reader = scope.spawn(|| read_unit(&unit, &digest, None, &large, &mut between));
+        let reach = |ask: (Phase, usize), what: &str| {
+            while asked
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("the read reaches {what}: {e}"))
+                != ask
+            {}
+        };
+        reach((Phase::Join, 0), "the re-sample");
+        reach((Phase::Join, 0), "the second walk");
+        for (entry, what) in [(2, "p02's decode"), (3, "the join")] {
+            reach((Phase::Join, entry), what);
+            let held = large
+                .lock
+                .try_lock()
+                .expect("a run under the threshold holds no lock");
+            go.send(()).expect("the reader waits for its go");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while waiting.load(SeqCst) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(waiting.load(SeqCst), 1, "{what} waits for the lock");
+            assert_eq!(
+                asked.try_recv().ok(),
+                None,
+                "{what}: nothing asked about entry {} yet",
+                entry + 1
+            );
+            drop(held);
+        }
         let read = reader.join().expect("the read ends");
         assert!(matches!(read, Read::Stored(_)), "{read:?}");
     });
