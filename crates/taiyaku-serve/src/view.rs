@@ -467,7 +467,7 @@ pub(crate) fn flags_or_refuse(
         // (O387).
         Err(why) => Err(crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("work `{slug}` could not be read"),
+            &format!("work `{slug}` could not be read"),
             &why,
         )),
     }

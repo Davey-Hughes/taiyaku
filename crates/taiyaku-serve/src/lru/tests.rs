@@ -53,10 +53,10 @@ fn get_or_insert_with_never_evicts_and_makes_the_entry_newest() {
     let mut cache = LruCache::new(2);
     cache.insert("a", 1);
     cache.insert("b", 2);
-    assert_eq!(*cache.get_or_insert_with("c", || 3), 3);
+    assert_eq!(*cache.get_or_insert_with(&"c", || 3), 3);
     assert_eq!(cache.len(), 3, "a put past capacity evicts nothing");
     assert_eq!(
-        *cache.get_or_insert_with("a", || 9),
+        *cache.get_or_insert_with(&"a", || 9),
         1,
         "an entry there is handed back, not made again"
     );

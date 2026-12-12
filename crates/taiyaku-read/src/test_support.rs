@@ -352,12 +352,20 @@ impl std::io::Read for OneByteAtATime<'_> {
 
 /// A minimal reflowable EPUB at `dir/name`: one spine document holding each
 /// of `paragraphs` as a `<p>`.
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a test that scans the directory wants the fixture written, not its path"
+)]
 pub fn epub(dir: &Path, name: &str, paragraphs: &[&str]) -> PathBuf {
     epub_with(dir, name, "", paragraphs)
 }
 
 /// [`epub`], its package's metadata holding `dc`, Dublin Core elements written
 /// as `<dc:title>…</dc:title>`.
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a test that scans the directory wants the fixture written, not its path"
+)]
 pub fn epub_with(dir: &Path, name: &str, dc: &str, paragraphs: &[&str]) -> PathBuf {
     let files = [
         ("mimetype", "application/epub+zip".to_string()),
@@ -380,6 +388,7 @@ pub fn epub_with(dir: &Path, name: &str, dc: &str, paragraphs: &[&str]) -> PathB
 ///
 /// If a document's path does not start `OEBPS/`, the package's directory its
 /// manifest href is read against.
+#[must_use]
 pub fn epub_documents(dir: &Path, name: &str, dc: &str, documents: &[(&str, &[&str])]) -> PathBuf {
     let ids: Vec<String> = (0..documents.len())
         .map(|index| format!("d{index}"))
@@ -422,16 +431,20 @@ fn container(package: &str) -> String {
 /// A package holding `dc` in its metadata and `items`, each an id and an
 /// href, as its manifest and, in the order given, its spine.
 fn package(dc: &str, items: &[(&str, &str)]) -> String {
-    let manifest: String = items
+    use std::fmt::Write as _;
+    let manifest = items
         .iter()
-        .map(|(id, href)| {
-            format!(r#"<item id="{id}" href="{href}" media-type="application/xhtml+xml"/>"#)
-        })
-        .collect();
-    let spine: String = items
-        .iter()
-        .map(|(id, _)| format!(r#"<itemref idref="{id}"/>"#))
-        .collect();
+        .fold(String::new(), |mut manifest, (id, href)| {
+            let _ = write!(
+                manifest,
+                r#"<item id="{id}" href="{href}" media-type="application/xhtml+xml"/>"#
+            );
+            manifest
+        });
+    let spine = items.iter().fold(String::new(), |mut spine, (id, _)| {
+        let _ = write!(spine, r#"<itemref idref="{id}"/>"#);
+        spine
+    });
     format!(
         r#"<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">{dc}</metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"#
     )
@@ -439,7 +452,11 @@ fn package(dc: &str, items: &[(&str, &str)]) -> String {
 
 /// A spine document holding each of `paragraphs` as a `<p>`.
 fn xhtml(paragraphs: &[&str]) -> String {
-    let body: String = paragraphs.iter().map(|p| format!("<p>{p}</p>")).collect();
+    use std::fmt::Write as _;
+    let body = paragraphs.iter().fold(String::new(), |mut body, p| {
+        let _ = write!(body, "<p>{p}</p>");
+        body
+    });
     format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#)
 }
 
@@ -517,6 +534,10 @@ fn png(image: &image::GrayImage) -> Vec<u8> {
 /// by accident. The pattern varies along both axes, by page and by `seed`.
 // Gated on the feature because `image` encodes PNG only with it.
 #[cfg(feature = "test-support")]
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a test that scans the directory wants the fixture written, not its path"
+)]
 pub fn cbz_pages(dir: &Path, name: &str, count: u32, seed: u32) -> PathBuf {
     let path = dir.join(name);
     write_zip(
@@ -605,6 +626,10 @@ pub fn print_fixture_pages() -> Vec<(String, Vec<u8>)> {
 
 /// `dir/print-fixture.cbz`, holding [`print_fixture_pages`] in order.
 #[cfg(feature = "test-support")]
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a test that scans the directory wants the fixture written, not its path"
+)]
 pub fn print_fixture_cbz(dir: &Path) -> PathBuf {
     let path = dir.join("print-fixture.cbz");
     write_zip(&path, print_fixture_pages());
@@ -613,6 +638,10 @@ pub fn print_fixture_cbz(dir: &Path) -> PathBuf {
 
 /// `dir/print-fixture/`, holding [`print_fixture_pages`] as files.
 #[cfg(feature = "test-support")]
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a test that scans the directory wants the fixture written, not its path"
+)]
 pub fn print_fixture_folder(dir: &Path) -> PathBuf {
     let path = dir.join("print-fixture");
     std::fs::create_dir(&path).expect("create the fixture folder");

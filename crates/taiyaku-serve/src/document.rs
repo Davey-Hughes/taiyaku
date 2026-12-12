@@ -219,6 +219,10 @@ enum PageStart {
     ConfigLibraries { libraries: Vec<Value>, scans: Value },
 }
 
+#[expect(
+    clippy::similar_names,
+    reason = "rendered is what the renderer rendered"
+)]
 pub(crate) async fn render(
     renderer: &Arc<WebRenderer>,
     state: Arc<ServeState>,

@@ -221,7 +221,7 @@ fn answer(joined: Result<Result<serde_json::Value, NoAnswer>, tokio::task::JoinE
         // The panic's own message in the log alone (O387).
         Err(e) => crate::routes::answered_and_logged(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "the stamp did not run".to_string(),
+            "the stamp did not run",
             &e.to_string(),
         ),
     }

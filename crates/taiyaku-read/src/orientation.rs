@@ -131,6 +131,7 @@ pub(crate) fn turns_a_quarter(orientation: Orientation) -> bool {
 }
 
 /// How far a walk of a JPEG's headers got through the bytes it was given.
+#[derive(Clone, Copy)]
 enum Walk<'a> {
     /// To its first scan, the headers ending at `end` past that scan's own
     /// header, or to its EOI, `end` past it, with `exif_segments` before.

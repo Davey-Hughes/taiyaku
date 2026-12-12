@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -346,8 +347,10 @@ fn unicode_range(range: &str) -> Option<(u32, u32)> {
 fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 fn read_artifact(path: &Path, max: u64) -> Option<Vec<u8>> {
@@ -476,7 +479,7 @@ impl WebRenderer {
         let mut html = String::with_capacity(self.pair.template.len());
         html.push_str(before);
         for file in title_css {
-            html.push_str(&format!(r#"<link rel="stylesheet" href="/{file}">"#));
+            let _ = write!(html, r#"<link rel="stylesheet" href="/{file}">"#);
         }
         html.push_str(after);
         Cow::Owned(html)

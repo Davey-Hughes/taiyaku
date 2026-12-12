@@ -957,6 +957,10 @@ type Reserved = (std::time::Duration, Option<i64>);
 /// [`library_scan_status`]'s body for library `id`.
 ///
 /// The shared connection is never held while the registry is locked.
+#[expect(
+    clippy::similar_names,
+    reason = "`named` is the set of library ids, `names` their names"
+)]
 fn scan_status_json(state: &ServeState, id: i64) -> Result<serde_json::Value, AdminAnswer> {
     let all = roots_if_held(&state.library.conn(), id)?;
     let roots = taiyaku_library::reach::walked_by(&all, id);
@@ -1295,14 +1299,11 @@ pub(crate) async fn move_dir(
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
-    let id = match id.parse::<i64>() {
-        Ok(id) => id,
-        Err(_) => {
-            return AdminAnswer::Unusable(format!(
-                "`{id}` is not a directory id; an id is a whole number"
-            ))
-            .into_response();
-        }
+    let Ok(id) = id.parse::<i64>() else {
+        return AdminAnswer::Unusable(format!(
+            "`{id}` is not a directory id; an id is a whole number"
+        ))
+        .into_response();
     };
     let dry_run = match query {
         Ok(Query(query)) => query.dry_run,

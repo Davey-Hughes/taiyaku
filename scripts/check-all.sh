@@ -196,40 +196,14 @@ else
   esac
 fi
 
-# Advisory and non-blocking — the `|| true` is the point, not an oversight, and
-# it mirrors `continue-on-error: true` on the same step in ci.yml. See
-# docs/ci.md, "The pedantic lints, and why they are advisory": pedantic stays
-# out of [workspace.lints] so a new clippy's lints cannot hold red the pull
-# request that moves rust-toolchain.toml's pin, while the blocking gate above
-# still enforces each per-site #[expect], a stale one being a rustc lint.
-#
-# The two halves of that mirror are not equally proven. `|| true` is a shell
-# operator — this script runs it, on this machine, every time, so it is
-# verified rather than assumed. `continue-on-error: true` in ci.yml is
-# Forgejo Actions' own key for the same job, and nothing local can exercise
-# it: it only does anything when the step it guards fails.
-# `-W clippy::pedantic` exits 0 no matter how many warnings it prints, only
-# `-D warnings` sets a non-zero exit, so the step has no reason to fail on
-# lints — and it cannot fail on lints at all, since its only possible failure
-# is a compile error the blocking step above would already have caught. Both
-# guards are belt-and-braces for a failure lints cannot produce today; the
-# key stays untriggered rather than untested.
-#
-# Written out rather than passed to `run`, because `run` inherits this script's
-# `set -e` and would abort the whole gate on a warning — the opposite of what
-# "advisory" means here.
-#
-# Not quite empty at baseline, and that is expected rather than a leak: every
-# `assert_eq!` on a float literal in this workspace's tests prints a
-# `clippy::float_cmp` warning here, always, because clippy's JSON marks that
-# lint's primary span inside `assert_eq!`'s own expansion in rustc's
-# `core/src/macros/mod.rs`, never a file in this repository.
-# `scripts/pedantic-sites.mjs` drops paths outside `crates/`, so it reports no
-# site for them even though this unfiltered, plain-text run still prints all of
-# them. See docs/ci.md, "The pedantic lints, and why they are advisory".
-# Anything *else* here is a new unguarded cast or a lint a newer clippy added.
-echo; echo "==> cargo clippy --workspace --all-targets --all-features -- -W clippy::pedantic (advisory)"
-cargo clippy --workspace --all-targets --all-features -- -W clippy::pedantic || true
+# --- clippy's pedantic lints, on production code ---
+# `--lib --bins` leaves tests to the default lints of the clippy run above, and
+# `too_many_lines` is allowed: splitting a function for length is a refactor
+# that finds no defect. A clippy that adds pedantic lints arrives only with the
+# pull request that moves rust-toolchain.toml's pin, which fixes their sites or
+# adds one `-A clippy::<lint>` here and in ci.yml's Clippy (pedantic) step.
+# docs/ci.md, "The pedantic lints, and why they block", says why it blocks.
+run cargo clippy --workspace --lib --bins --all-features -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
 
 # --- the `test` job ---
 # **`TAIYAKU_CORPUS` is removed from this one's environment**, which is the difference between a
