@@ -615,7 +615,7 @@ async fn a_one_block_book_finishes_only_with_current_end_evidence() {
     }
 
     let tree = tmp.join("tree");
-    taiyaku_read::test_support::epub(
+    let _ = taiyaku_read::test_support::epub(
         &tree.join("Book"),
         "Book v01.epub",
         &["A replacement block."],

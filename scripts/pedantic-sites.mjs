@@ -20,10 +20,10 @@
 //     --message-format=json -- -W clippy::pedantic -A clippy::too_many_lines \
 //     2>/dev/null | node scripts/pedantic-sites.mjs
 //
-// The flags are ci.yml's Clippy (pedantic) step's but `-D warnings`, which
-// would stop cargo at the first crate with a site and leave the rest uncounted.
-// Exits 0 always. This is an instrument, not a gate; the gate is that step
-// (docs/ci.md, "The pedantic lints, and why they block").
+// The flags are the `lint` job's Clippy (pedantic) step's but `-D warnings`,
+// which would stop cargo at the first crate with a site. Drop `--all-features`
+// for the `default-features` job's step. Exits 0 always: an instrument, not a
+// gate (docs/ci.md, "The pedantic lints, and why they block").
 
 import { createInterface } from "node:readline";
 

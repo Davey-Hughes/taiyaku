@@ -2028,7 +2028,7 @@ async fn a_finished_scan_starts_a_pass_and_a_cancelled_one_does_not() {
         let fixture = test_support::Fixture::new("scan-kicks-a-pass");
         let top = fixture.join("lib").join("Alpha");
         std::fs::create_dir_all(&top).expect("makes the series");
-        taiyaku_read::test_support::cbz_pages(&top, "Alpha v01.cbz", 3, 0);
+        let _ = taiyaku_read::test_support::cbz_pages(&top, "Alpha v01.cbz", 3, 0);
         let library = test_support::library();
         let root = {
             let conn = library.conn();

@@ -599,12 +599,10 @@ struct Stored {
 /// Resolve `verify`'s runs and the slots they address from a `--sidecar`
 /// document, rather than solving `a` against `b` directly.
 ///
-/// Split out of `verify`, which otherwise reaches `too_many_lines` on this
-/// branch alone: which two editions `path` names is asked of the archives
-/// (`named`, below) rather than assumed, and that check — plus the route
-/// lookup and the `by`/`how` diagnostic line — is a single self-contained
-/// question with its own doc comments, not a piece of the render-and-write
-/// flow around it.
+/// Split out of `verify` because this is one self-contained question, not a
+/// piece of the render-and-write flow around it: which two editions `path`
+/// names is asked of the archives (`named`, below) rather than assumed, and
+/// that check comes with the route lookup and the `by`/`how` diagnostic line.
 fn runs_from_sidecar(
     path: &str,
     a_members: &[PathBuf],
@@ -1750,8 +1748,7 @@ fn web_root(dir: Option<&str>) -> Result<Option<PathBuf>, String> {
 ///
 /// Split out of `serve` itself so this — the part that touches a real
 /// filesystem and a real database — is directly testable without ever
-/// reaching `tokio::runtime::Runtime::new()` and binding a port, the same
-/// reason `align_flags` is split out of `align`.
+/// reaching `tokio::runtime::Runtime::new()` and binding a port.
 ///
 /// Every path is validated first — canonicalised, which requires it to exist
 /// — before the library is touched at all, so a mistyped path fails at that
@@ -2080,10 +2077,9 @@ fn slot_hashes(
 /// The parsed and validated flags `align` runs on, resolved once before
 /// either edition is read.
 ///
-/// Split out of `align` itself so that the argument checking — none of which
-/// touches an archive or a solver — is not counted as part of the function
-/// that does. `align_flags` reads only `args`; `align` reads only an
-/// already-validated `AlignFlags`.
+/// Split out of `align` to keep the flag checks apart from the reading, so a
+/// mistyped or retired flag fails before either edition is read:
+/// `align_flags` takes only `args` and opens no archive.
 struct AlignFlags<'a> {
     a_members: Vec<PathBuf>,
     b_members: Vec<PathBuf>,
@@ -2269,10 +2265,9 @@ fn slot_index(i: usize) -> u32 {
 /// page-to-page pairing table, for stdout, and the runs as the sidecar stores
 /// them with the figures under them, for stderr.
 ///
-/// Split out of `align` for the same reason as `write_aligned_sidecar` below:
-/// this is pure output over the two editions and `runs`, and computes nothing
-/// the `--write` branch after it needs. Returned rather than printed, as
-/// `report_summary` is, so both can be asserted.
+/// Split out of `align` because this is pure output over the two editions and
+/// `runs`, and computes nothing the `--write` branch after it needs. Returned
+/// rather than printed, as `report_summary` is, so both can be asserted.
 fn alignment_detail(a: &CachedEdition, b: &CachedEdition, runs: &[Run]) -> (String, String) {
     let (a_slots, b_slots) = (&a.table, &b.table);
     let paired: Vec<(&Slot, Option<&Slot>)> = a_slots
@@ -2394,11 +2389,9 @@ fn built_alignment(
 /// Build or merge into the sidecar `align --write` names, from the runs
 /// `align` just solved.
 ///
-/// Split out of `align` itself, which otherwise reaches `too_many_lines` on
-/// this block alone — the merge-or-create decision below cannot shrink
-/// without either hiding a case `docs/sidecar.md` distinguishes, or naming it
-/// a second time in a doc comment where a reader has to trust it still
-/// matches the code below it.
+/// Split out of `align` because writing is a stage of its own: it starts once
+/// solving is done, takes only what `AlignWrite` carries, and hands `align`
+/// back nothing but success or the error to report.
 fn write_aligned_sidecar(w: &AlignWrite<'_>) -> Result<(), String> {
     // Read before writing, so a document that may hold other editions is merged
     // into rather than discarded.

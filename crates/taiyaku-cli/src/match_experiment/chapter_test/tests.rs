@@ -595,8 +595,8 @@ fn truth_library(tag: &str) -> (TempDir, PathBuf, PathBuf) {
     let dir = TempDir::new(tag);
     let volumes = dir.join("library/Volumes");
     std::fs::create_dir_all(&volumes).expect("create the fixture library");
-    cbz_pages(&volumes, "A v01.cbz", 3, 0);
-    cbz_pages(&volumes, "B v01.cbz", 2, 50);
+    let _ = cbz_pages(&volumes, "A v01.cbz", 3, 0);
+    let _ = cbz_pages(&volumes, "B v01.cbz", 2, 50);
     let (library, out) = (dir.join("library"), dir.join("truth"));
     (dir, library, out)
 }
@@ -683,7 +683,7 @@ fn a_volume_that_failed_is_extracted_again() {
         "{lines:#?}"
     );
 
-    cbz_pages(&library.join("Volumes"), "C v01.cbz", 4, 90);
+    let _ = cbz_pages(&library.join("Volumes"), "C v01.cbz", 4, 90);
     assert_eq!(extract_missing(&library, &out, &[A, C], 12, "# two"), Ok(1));
     assert_eq!(index_lines(&out)[2..], [index_row(A, 3), index_row(C, 4)]);
 }
@@ -2951,7 +2951,7 @@ impl HeldOutWorld {
         for (sub, name, pages, seed) in archives {
             let at = library.join(sub);
             std::fs::create_dir_all(&at).expect("a library directory");
-            cbz_pages(&at, name, pages, seed);
+            let _ = cbz_pages(&at, name, pages, seed);
         }
         let mut c001 = at_path("s", Kind::Chapter, "s/c001.cbz", Split::Dev);
         c001.in_volume = Some(1);
@@ -3339,10 +3339,10 @@ fn a_dev_round_shows_the_pairs_the_standing_bars_leave_unjudged() {
     let library = dir.path().join("library");
     let s = library.join("s");
     std::fs::create_dir_all(&s).expect("the series directory");
-    cbz_pages(&s, "v01.cbz", 10, 0);
-    cbz_pages(&s, "v02.cbz", 10, 100);
-    cbz_pages(&s, "c001.cbz", 4, 3);
-    cbz_pages(&s, "c002.cbz", 4, 200);
+    let _ = cbz_pages(&s, "v01.cbz", 10, 0);
+    let _ = cbz_pages(&s, "v02.cbz", 10, 100);
+    let _ = cbz_pages(&s, "c001.cbz", 4, 3);
+    let _ = cbz_pages(&s, "c002.cbz", 4, 200);
     let dev = |kind, path: &str| at_path("s", kind, path, Split::Dev);
     let mut c002 = dev(Kind::Chapter, "s/c002.cbz");
     c002.in_volume = Some(2);

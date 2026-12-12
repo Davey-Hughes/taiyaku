@@ -438,7 +438,7 @@ fn a_directory_of_archives_prints_as_its_archives_in_name_order() {
     let beside = |n: u32, extra: &str| {
         let dir = library.join(format!("s/v{n:02}"));
         std::fs::create_dir_all(dir.join("sub")).expect("make the directory");
-        cbz_pages(&dir, &format!("v{n:02}.cbz"), 2, 1);
+        let _ = cbz_pages(&dir, &format!("v{n:02}.cbz"), 2, 1);
         std::fs::write(dir.join(extra), b"never decoded").expect("write beside the archive");
         print_member(
             &cache,
@@ -1093,10 +1093,10 @@ fn a_run_writes_its_evidence_and_counts_its_cache_hits() {
     let pack_dir = library.join("s/v02-03");
     std::fs::create_dir_all(library.join("s/empty")).expect("make the empty directory");
     std::fs::create_dir_all(&pack_dir).expect("make the pack directory");
-    cbz_pages(&library.join("s"), "good.cbz", 2, 1);
+    let _ = cbz_pages(&library.join("s"), "good.cbz", 2, 1);
     std::fs::write(library.join("s/bad.cbz"), b"Rar!\x1a\x07\x00").expect("write bad.cbz");
-    cbz_pages(&pack_dir, "v02.cbz", 2, 20);
-    cbz_pages(&pack_dir, "v03.cbz", 3, 40);
+    let _ = cbz_pages(&pack_dir, "v02.cbz", 2, 20);
+    let _ = cbz_pages(&pack_dir, "v03.cbz", 3, 40);
     let own_log = "../ev/logs/fingerprint.log";
     let m = manifest_of(vec![
         volume("s/bad.cbz", "s", 9),

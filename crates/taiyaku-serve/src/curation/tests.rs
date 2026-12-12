@@ -2091,7 +2091,7 @@ fn shelved_with(
                     tall_pages(&path, pages, seed);
                     continue;
                 }
-                taiyaku_read::test_support::cbz_pages(
+                let _ = taiyaku_read::test_support::cbz_pages(
                     dir,
                     &path.file_name().expect("a file name").to_string_lossy(),
                     3,

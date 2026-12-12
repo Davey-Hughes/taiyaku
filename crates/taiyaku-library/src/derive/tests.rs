@@ -3624,7 +3624,7 @@ pub(crate) fn a_book(tree: &std::path::Path, rel: &str, title: Option<&str>) {
     std::fs::create_dir_all(dir).expect("mkdir");
     let name = path.file_name().expect("a name").to_string_lossy();
     let dc = title.map_or_else(String::new, |title| format!("<dc:title>{title}</dc:title>"));
-    taiyaku_read::test_support::epub_with(dir, &name, &dc, &[rel]);
+    let _ = taiyaku_read::test_support::epub_with(dir, &name, &dc, &[rel]);
 }
 
 /// One work as [`works_under`] lists it: its series, its volume, and each
@@ -19199,7 +19199,7 @@ fn a_standalone_numbered_book_whose_bytes_change_keeps_its_work() {
     );
     read_on(&conn, work);
     let was = key_of(&conn, work);
-    taiyaku_read::test_support::epub_with(tree.path(), rel, "", &[rel, "a chapter more"]);
+    let _ = taiyaku_read::test_support::epub_with(tree.path(), rel, "", &[rel, "a chapter more"]);
     scan::scan_root(&conn, &root).expect("rescans");
 
     derive::derive(&conn).expect("derives");
@@ -19245,7 +19245,12 @@ fn standalone_numbered_books_keep_their_own_works_when_one_changes() {
         "the fixture: A's work is the older, {first:?} {second:?}"
     );
     let was = key_of(&conn, second[0]);
-    taiyaku_read::test_support::epub_with(&b, "1 - B.epub", "", &["1 - B.epub", "a chapter more"]);
+    let _ = taiyaku_read::test_support::epub_with(
+        &b,
+        "1 - B.epub",
+        "",
+        &["1 - B.epub", "a chapter more"],
+    );
     scan::scan_root(&conn, &b_root).expect("rescans B");
 
     let report = derive::derive(&conn).expect("derives");
@@ -19296,7 +19301,7 @@ fn a_numbered_book_joining_a_series_while_its_bytes_change_keeps_its_work() {
         [],
     )
     .expect("a rule naming its series");
-    taiyaku_read::test_support::epub_with(tree.path(), rel, "", &[rel, "a chapter more"]);
+    let _ = taiyaku_read::test_support::epub_with(tree.path(), rel, "", &[rel, "a chapter more"]);
     scan::scan_root(&conn, &root).expect("rescans");
 
     derive::derive(&conn).expect("derives");
@@ -19343,7 +19348,7 @@ fn a_book_joining_a_series_leaves_its_row_to_the_volume_holding_its_bytes() {
     )
     .expect("a rule naming its series");
     std::fs::rename(tree.path().join(one), tree.path().join(two)).expect("renames the book");
-    taiyaku_read::test_support::epub_with(tree.path(), one, "", &["another book"]);
+    let _ = taiyaku_read::test_support::epub_with(tree.path(), one, "", &["another book"]);
     scan::scan_root(&conn, &root).expect("rescans");
 
     derive::derive(&conn).expect("derives");
@@ -19408,7 +19413,7 @@ fn a_standalone_numbered_book_renamed_as_a_new_file_takes_its_name_keeps_its_wor
     read_on(&conn, work);
     let was = key_of(&conn, work);
     std::fs::rename(tree.path().join(one), tree.path().join(two)).expect("renames the book");
-    taiyaku_read::test_support::epub_with(tree.path(), one, "", &["another book"]);
+    let _ = taiyaku_read::test_support::epub_with(tree.path(), one, "", &["another book"]);
     scan::scan_root(&conn, &root).expect("rescans");
 
     derive::derive(&conn).expect("derives");
@@ -19647,7 +19652,7 @@ fn a_directory_of_one_book_and_files_beside_it_is_that_books_own() {
     let tree = crate::tests::tempdir("derive-one-book-beside");
     a_book(tree.path(), "Klara/Klara.epub", None);
     std::fs::write(tree.path().join("Klara/Klara.pdf"), b"%PDF-1.7\n").expect("writes the PDF");
-    taiyaku_read::test_support::epub_with(
+    let _ = taiyaku_read::test_support::epub_with(
         &tree.path().join("Klara"),
         "Klara (fixed).epub",
         r#"<meta property="rendition:layout">pre-paginated</meta>"#,

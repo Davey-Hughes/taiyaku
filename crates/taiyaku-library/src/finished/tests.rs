@@ -409,7 +409,7 @@ fn a_position_past_the_end_the_grant_now_shows_is_not_finished() {
 
 fn scanned_book() -> (Library, scan::Root, crate::tests::TempDir) {
     let dir = crate::tests::tempdir("finished-book");
-    taiyaku_read::test_support::epub(dir.path(), "Story.epub", &["First.", "Last."]);
+    let _ = taiyaku_read::test_support::epub(dir.path(), "Story.epub", &["First.", "Last."]);
     let library = Library::open_in_memory().expect("in-memory");
     let root = {
         let conn = library.conn();
@@ -564,7 +564,7 @@ fn reader_progress_keeps_its_place_when_a_scan_makes_end_evidence_stale() {
         "current evidence accompanies the saved slot"
     );
 
-    taiyaku_read::test_support::epub(
+    let _ = taiyaku_read::test_support::epub(
         dir.path(),
         "Story.epub",
         &["A different opening paragraph.", "A different ending."],

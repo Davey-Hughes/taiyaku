@@ -18,7 +18,7 @@ fn the_probe_removes_the_file_it_wrote() {
     // §10: the scanner does not write to the library. The probe is the one
     // exception, and it is only an exception while it cleans up after itself.
     let dir = crate::tests::tempdir("probe");
-    probe(dir.path(), Duration::from_secs(2));
+    let _ = probe(dir.path(), Duration::from_secs(2));
     let left: Vec<_> = std::fs::read_dir(dir.path())
         .expect("read_dir")
         .filter_map(Result::ok)

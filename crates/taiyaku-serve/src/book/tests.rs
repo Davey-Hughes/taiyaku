@@ -43,18 +43,18 @@ fn books_in(
     library: Arc<taiyaku_library::Library>,
 ) -> crate::ServeState {
     let shelf = dir.to_string_lossy().into_owned();
-    taiyaku_read::test_support::epub(
+    let _ = taiyaku_read::test_support::epub(
         dir,
         "en.epub",
         &["CHAPTER ONE", "“Who?” he asked.", "Nobody."],
     );
-    taiyaku_read::test_support::epub_with(
+    let _ = taiyaku_read::test_support::epub_with(
         dir,
         "ko.epub",
         "<dc:language>ko</dc:language>",
         &["1장", "“누구?”", "그가 물었다.", "아무도."],
     );
-    taiyaku_read::test_support::cbz_pages(dir, "raw.cbz", 2, 0);
+    let _ = taiyaku_read::test_support::cbz_pages(dir, "raw.cbz", 2, 0);
     let digest = |file: &str| crate::test_support::sha256_of(&dir.join(file));
     let (en, ko, raw) = (digest("en.epub"), digest("ko.epub"), digest("raw.cbz"));
     let json = format!(
@@ -618,7 +618,7 @@ async fn a_book_is_read_once_for_its_file_identity_and_again_after_a_change() {
     }
     assert_eq!(reads.reads(), 1);
 
-    taiyaku_read::test_support::epub(&tmp, "en.epub", &["As changed."]);
+    let _ = taiyaku_read::test_support::epub(&tmp, "en.epub", &["As changed."]);
     assert_eq!(
         first_block(json_of(get(&state, reader()).await).await),
         "As changed.",
@@ -792,7 +792,7 @@ fn hub_gone(dir: &std::path::Path, keys: &[&str]) -> (Arc<crate::ServeState>, St
             "ja" => ["第一章", "「誰？」", "誰も。"],
             _ => ["CHAPTER ONE", "“Who?”", "Nobody."],
         };
-        taiyaku_read::test_support::epub(&folder, &format!("Stone [{key}].epub"), &blocks);
+        let _ = taiyaku_read::test_support::epub(&folder, &format!("Stone [{key}].epub"), &blocks);
     }
     let library = crate::test_support::library();
     let slug = {
@@ -1307,8 +1307,8 @@ fn illustrated(dir: &std::path::Path) -> Arc<crate::ServeState> {
         ILLUSTRATED,
         &[("map.png", &png(200)), ("g.png", &png(10))],
     );
-    taiyaku_read::test_support::epub(dir, "ko.epub", &["하나.", "둘.", "셋."]);
-    taiyaku_read::test_support::cbz_pages(dir, "raw.cbz", 2, 0);
+    let _ = taiyaku_read::test_support::epub(dir, "ko.epub", &["하나.", "둘.", "셋."]);
+    let _ = taiyaku_read::test_support::cbz_pages(dir, "raw.cbz", 2, 0);
     let digest = |file: &str| crate::test_support::sha256_of(&dir.join(file));
     let json = format!(
         r#"{{
@@ -2410,7 +2410,7 @@ fn a_read_that_fails_hands_its_error_to_the_requests_waiting_and_the_next_reques
     );
 
     // The scan's hash is kept, as after a file repaired under it.
-    taiyaku_read::test_support::epub(&tmp, "en.epub", &["Read again after it failed."]);
+    let _ = taiyaku_read::test_support::epub(&tmp, "en.epub", &["Read again after it failed."]);
     let again = read(&tmp.join("books"), &sha256, &path)
         .expect("a failed read is not kept, so the file reads again");
     assert_eq!(again.book.blocks[0].text, "Read again after it failed.");
@@ -2449,7 +2449,7 @@ fn a_request_late_to_take_out_its_failed_read_leaves_a_newer_read_in_the_cache()
             1,
             "this request is handed the held slot's error"
         );
-        taiyaku_read::test_support::epub(&tmp, "en.epub", &["Read into a newer slot."]);
+        let _ = taiyaku_read::test_support::epub(&tmp, "en.epub", &["Read into a newer slot."]);
         let newer = read(&tmp.join("books"), &sha256, &path)
             .expect("the next request reads the file again");
         held.release();

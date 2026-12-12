@@ -1662,7 +1662,7 @@ fn scratch(dir: &TempDir) -> (PathBuf, Tables) {
             panic!("{path}: a library path names a file in a directory");
         };
         std::fs::create_dir_all(parent).expect("the scratch library");
-        cbz_pages(parent, &name.to_string_lossy(), 9, seed);
+        let _ = cbz_pages(parent, &name.to_string_lossy(), 9, seed);
     }
     let pair = |line, a: &str, b: &str| LinePair {
         line,

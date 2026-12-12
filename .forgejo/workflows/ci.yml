@@ -140,10 +140,10 @@ jobs:
       # is allowed: splitting a function for length is a refactor that finds
       # no defect. rust-toolchain.toml's pin means a clippy that adds pedantic
       # lints arrives only with the pull request that moves the pin, which
-      # fixes their sites or adds one `-A clippy::<lint>` here and in
-      # scripts/check-all.sh. An allow in [workspace.lints] would not do: cargo
-      # passes it before this `-W`, which turns the lint back on. See
-      # docs/ci.md, "The pedantic lints, and why they block".
+      # fixes their sites or adds one `-A clippy::<lint>` to each pedantic run
+      # in this file and in scripts/check-all.sh. An allow in [workspace.lints]
+      # would not do: cargo passes it before this `-W`, which turns the lint
+      # back on. See docs/ci.md, "The pedantic lints, and why they block".
       - name: Clippy (pedantic)
         run: cargo clippy --workspace --lib --bins --all-features -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
 
@@ -460,6 +460,11 @@ jobs:
           fi
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (pedantic)
+        # The `lint` job's pedantic step without `--all-features`, which
+        # compiles out the code a feature turns off, such as taiyaku-read's
+        # `cfg(not(rar))` arms. That step's comment gives its flags' reasons.
+        run: cargo clippy --workspace --lib --bins -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
       - name: Doc links
         run: cargo doc --workspace --no-deps --document-private-items
         env:

@@ -567,8 +567,9 @@ pub(crate) fn misnamed(dir: &std::path::Path) -> (std::sync::Arc<ServeState>, St
     for series in ["Story", "Comic"] {
         std::fs::create_dir_all(tree.join(series)).expect("creates a series directory");
     }
-    taiyaku_read::test_support::epub(&tree.join("Story"), "Story v01.zip", &["One.", "Two."]);
-    taiyaku_read::test_support::cbz_pages(&tree.join("Comic"), "Comic v01.epub", 2, 0);
+    let _ =
+        taiyaku_read::test_support::epub(&tree.join("Story"), "Story v01.zip", &["One.", "Two."]);
+    let _ = taiyaku_read::test_support::cbz_pages(&tree.join("Comic"), "Comic v01.epub", 2, 0);
     let library = library();
     let slugs = {
         let conn = library.conn();
@@ -607,7 +608,7 @@ pub(crate) fn one_book(
 ) -> (std::sync::Arc<ServeState>, String) {
     let tree = dir.join("tree");
     std::fs::create_dir_all(tree.join("Book")).expect("creates the series directory");
-    taiyaku_read::test_support::epub(&tree.join("Book"), "Book v01.epub", paragraphs);
+    let _ = taiyaku_read::test_support::epub(&tree.join("Book"), "Book v01.epub", paragraphs);
     let library = library();
     let slug = {
         let conn = library.conn();
