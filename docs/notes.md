@@ -38946,3 +38946,50 @@ lanes keep them, in
 `~/.local/state/agents/taiyaku/content-chapters-5c/corpus-regression/` and
 `content-chapters-5c2/evidence/real/`; the rest are under
 `~/.local/state/agents/taiyaku/o836-chapter-in-title/`.
+
+## PDF reading PR 1: the backend (2026-12-11)
+
+PR 1 draws PDF pages through hayro 0.10.0 in `taiyaku-read`, behind the
+`pdf-hayro` feature: off by default, on in the container image, and passed
+through `taiyaku-library`, `taiyaku-serve` and `taiyaku-cli` as
+`rar-libarchive` is. hayro raises the Rust floor from 1.91 to 1.92.
+`serve --pdf-memory`, or else `TAIYAKU_PDF_MEMORY`, sets the document
+cache's budget, 1 GiB by default. The licence page and the README's Licence
+section credit hayro, the Foxit fonts and the Adobe CMaps.
+
+- **The owner's rulings it carries.** The container image builds with
+  `pdf-hayro` from this PR. The pixel cap keeps its strict rule: a page that
+  draws through a tiling pattern, a soft mask or a Type 3 glyph is refused
+  when the file's largest image is over 256 megapixels, even if that image
+  is on another page. As built, not ruled on: an image whose size only
+  decoding would find is left out of the file's largest and counts as over
+  the cap only where a page draws it; and a page whose content drawn
+  through those three comes within reach of hayro's nesting limit of fifty
+  levels is refused with a sentence of its own, since the limit may cut
+  that content short where `measure` first meets it. The pixel cap is a
+  count of what a page's images declare, not a bound on memory or time:
+  that bound needs rendering out of process with memory and time limits
+  (O862), which must land before or with PR 2, the PR that lets a PDF
+  reach the server; as built, `measure` runs in process too, so that step
+  must take it. No memory mapping: a PDF is read into
+  memory under the budget. A page is sized from its densest image covering
+  at least a quarter of the page box, not its largest, and the spec now
+  says so.
+- **The sample check.** All 26 of the owner's sample PDFs opened and drew
+  every page with no refusal or error, and page 1 drawn twice gave the same
+  bytes in each. Peak memory reached about 350 MiB, on a JPEG 2000 comic; no
+  sample is larger than the budget, so the check never reached its
+  over-budget path. A second read of a page took about as long as the
+  first, since the cache keeps a PDF's parse and not its pages (O862).
+- **What PR 2 needs to know.** Nothing admits a PDF yet: `Format::PAGED`,
+  the scan and derive are PR 2's. `Signature::of`
+  (`taiyaku-cli/src/signature.rs`) passes `member_page_sizes`' refusal of
+  every PDF up with `?`, and `duplicates::resolve_with` and
+  `inventory`'s `rows` collect it the same way, so once PR 2 admits PDFs
+  a PDF copy would fail a whole duplicates or inventory run; PR 2 must skip
+  such a copy.
+  `reader_signature("pdf")` gives
+  `pdf:hayro-0.10.0:r1:jpeg90:1024-2400-4096:q256mp` in a build with the
+  feature and nothing without it. The owner's deployment is to run with
+  `TAIYAKU_PDF_MEMORY=4G` (spec §4.1), set in the container's environment
+  outside the repository. The README's Licence section is done here.

@@ -524,8 +524,9 @@ shows the commit
 (linked into the repository when the build has one), the source link, the OPDS
 catalog's address and each format taiyaku writes, with its version and a line
 saying what it is, and links on to `/about/licence`, which gives taiyaku's
-licence, the fonts' and libarchive's, each above its full text, under a list of
-contents linking to each. A page's **View** button holds the browse preferences
+licence, the fonts', hayro's and the two works it carries, and libarchive's,
+each above its full text, under a list of contents linking to each. A page's
+**View** button holds the browse preferences
 that act there — layout, edition selector, panel and density on a series page,
 the continue strip and density on the library. The reader's own chrome has a
 `Library` button for the way back out. The binding is generated and gitignored,
@@ -713,6 +714,20 @@ followed by `K`, `M`, `G` or `T` (powers of 1024), or `0` for no cap. The cap
 holds at each sweep, so between two sweeps the cache can grow past it by what a
 day's reading writes. Each sweep prints one line saying what it deleted and what
 is left, or why it could not sweep.
+
+A build with the `pdf-hayro` feature reads a PDF whole into memory to draw its
+pages, and keeps the documents it has open under a budget: 1 GiB unless
+`TAIYAKU_PDF_MEMORY`, or `serve --pdf-memory`, which wins over it, sets
+another, in the same form as the cache's cap but above 0. A PDF that would
+overrun the budget waits for the documents in use to be let go, and one larger
+than the whole budget is held alone. The budget bounds the files held, not
+their pages, so set it above the largest PDF read often: a file larger than the
+budget is let go once no page of it is being read, so each later page read
+loads and parses the whole file again, and first clears every other PDF not in
+use out of memory. A server with memory to spare can raise it, as
+`TAIYAKU_PDF_MEMORY=4G`. Every command takes the variable, and a value that is
+not a size, or is 0, refuses to start. A build without the feature accepts both
+and reads no PDF.
 
 Each library database needs a cache root of its own. Every server started
 without `--cache` uses the default, `$XDG_CACHE_HOME/taiyaku`, and every one
@@ -1084,5 +1099,8 @@ taiyaku is GPL-3.0-or-later. See [LICENSE](LICENSE).
 The fonts it ships are OFL-1.1: Shippori Mincho B1, Zen Kaku Gothic New, and
 the marks subset cut from Zen Kaku Gothic New. A build with the `rar-libarchive`
 feature (the container image is one) links libarchive, which is BSD-2-Clause,
-with the exceptions its notice lists. The app's `/about/licence` shows each
-licence with its full text.
+with the exceptions its notice lists. A build with the `pdf-hayro` feature
+(the container image is one too) compiles in hayro, which is MIT or
+Apache-2.0 and which taiyaku takes under MIT, and two works hayro carries,
+both BSD-3-Clause: the Foxit fonts, from PDFium, and Adobe's CMaps. The app's
+`/about/licence` shows each licence with its full text.

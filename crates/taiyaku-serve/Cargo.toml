@@ -123,6 +123,8 @@ tokio = { version = "1", features = ["test-util"] }
 [features]
 # Passes `taiyaku-read`'s RAR backend through, so the binary turns it on by one name; off by default, so a plain build needs no libarchive.
 rar-libarchive = ["taiyaku-library/rar-libarchive"]
+# Passes `taiyaku-read`'s PDF backend through as `rar-libarchive` is passed; off by default.
+pdf-hayro = ["taiyaku-library/pdf-hayro"]
 
 [lints]
 workspace = true

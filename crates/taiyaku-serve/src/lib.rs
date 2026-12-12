@@ -444,6 +444,11 @@ pub struct ServeOptions {
     /// deletes the least recently used renderings until the cache is at or
     /// under it; between sweeps the cache may grow past it.
     pub cache_max: u64,
+    /// The bytes of PDF held open at once, handed to `taiyaku_read` before the
+    /// listener binds. `taiyaku` reads it from `--pdf-memory` or
+    /// `TAIYAKU_PDF_MEMORY` and never passes 0; 0, as `Default` gives it, leaves
+    /// the process's budget as it stands.
+    pub pdf_memory: u64,
     /// `--dictionaries`: where `taiyaku dictionary import` wrote each
     /// language's dictionary; none and no word is looked up.
     pub dictionaries: Option<std::path::PathBuf>,
@@ -523,6 +528,7 @@ pub async fn serve(
         web,
         dirs,
         cache_max,
+        pdf_memory,
         dictionaries,
         #[cfg(test)]
         pass,
@@ -533,6 +539,11 @@ pub async fn serve(
         #[cfg(test)]
             stop: stop_now,
     } = options;
+    // Before the listener binds, so no request opens a PDF under another
+    // budget.
+    if pdf_memory > 0 {
+        taiyaku_read::set_pdf_memory(pdf_memory);
+    }
     #[cfg(test)]
     let fingerprints = pass.unwrap_or_else(|| Arc::new(fingerprint_pass::Pass::live()));
     #[cfg(not(test))]

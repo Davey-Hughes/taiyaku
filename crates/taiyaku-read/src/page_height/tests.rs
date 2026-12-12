@@ -399,7 +399,7 @@ fn a_member_that_does_not_open_is_an_error() {
     );
     let pages = cbz(&dir, "v02.cbz", &[png(1600)]);
     assert!(
-        median_page_height(&pages, Format::Pdf).is_err(),
+        median_page_height(&pages, Format::Tar).is_err(),
         "a format with no page listing, whatever the file holds"
     );
 }

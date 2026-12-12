@@ -338,10 +338,11 @@ fi
 
 # --- the `default-features` job ---
 # Every build above turns every feature on, so this is the only one of what a plain `cargo build`
-# makes: no RAR backend, where taiyaku-read refuses a RAR by name. CI runs it with no libarchive
+# makes: no RAR or PDF backend, where taiyaku-read refuses each by name. CI runs it with no libarchive
 # installed; here libarchive is installed, so the guard is what proves the default graph does without it.
+# hayro's crates need nothing installed, so in CI too the guard is the only check that keeps them out.
 # After the status.md test-count check, because `nextest run` rewrites the JUnit report it reads.
-echo; echo "==> no libarchive in the default build"
+echo; echo "==> no RAR or PDF backend in the default build"
 tree=$(cargo tree --workspace -e normal,build,dev --prefix none)
 case "$tree" in
   *"compress-tools v"*)
@@ -350,6 +351,15 @@ case "$tree" in
     exit 1
     ;;
 esac
+# The crate names that start a line, so no workspace crate's path counts.
+crates=$(printf '%s\n' "$tree" | sed -n 's/^\(hayro[^ ]*\) v.*/\1/p' | sort -u)
+if [ -n "$crates" ]; then
+  echo "error: the default build depends on hayro's crates, the PDF backend; only a PDF feature may bring them in:" >&2
+  for crate in $crates; do
+    cargo tree --workspace -e normal,build,dev -i "$crate" >&2
+  done
+  exit 1
+fi
 run cargo clippy --workspace --all-targets -- -D warnings
 run env RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links" \
   cargo doc --workspace --no-deps --document-private-items

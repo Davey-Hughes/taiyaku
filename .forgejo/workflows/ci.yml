@@ -391,12 +391,13 @@ jobs:
           node scripts/check-comments.mjs --base "$base"
 
   # The jobs above turn every feature on, so this is the one that builds and
-  # tests what a plain `cargo build` makes: no RAR backend, where
-  # `taiyaku-read` refuses a RAR by name. It installs no libarchive, and that
+  # tests what a plain `cargo build` makes: no RAR or PDF backend, where
+  # `taiyaku-read` refuses each by name. It installs no libarchive, and that
   # is the point: the guard step fails if the default graph reaches
   # `compress-tools`, and the build after it would fail if the guard missed.
-  # `scripts/check-all.sh` mirrors it. See docs/ci.md, "The default-features
-  # job, and why RAR is a feature".
+  # It fails too on any hayro crate, which needs nothing installed, so no
+  # build would notice. `scripts/check-all.sh` mirrors it. See docs/ci.md,
+  # "The default-features job, and why RAR and PDF are features".
   default-features:
     runs-on: docker
     timeout-minutes: 20
@@ -436,7 +437,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends strace
           strace -V
-      - name: No libarchive in the default build
+      - name: No RAR or PDF backend in the default build
         # Every edge a default build or its tests compile, with no feature on.
         # `scripts/check-all.sh` holds the same lines.
         run: |
@@ -448,6 +449,15 @@ jobs:
               exit 1
               ;;
           esac
+          # The crate names that start a line, so no workspace crate's path counts.
+          crates=$(printf '%s\n' "$tree" | sed -n 's/^\(hayro[^ ]*\) v.*/\1/p' | sort -u)
+          if [ -n "$crates" ]; then
+            echo "error: the default build depends on hayro's crates, the PDF backend; only a PDF feature may bring them in:" >&2
+            for crate in $crates; do
+              cargo tree --workspace -e normal,build,dev -i "$crate" >&2
+            done
+            exit 1
+          fi
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Doc links
