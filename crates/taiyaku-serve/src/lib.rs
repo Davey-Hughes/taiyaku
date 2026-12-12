@@ -500,6 +500,10 @@ pub(crate) fn announce_dirs(dirs: &[std::path::PathBuf], say: &mut dyn FnMut(&st
 /// which one failed.
 /// Everything but the library and the works arrives as [`ServeOptions`]; the
 /// next option belongs there too.
+#[expect(
+    clippy::similar_names,
+    reason = "served is how the server's serving ended"
+)]
 pub async fn serve(
     library: Arc<taiyaku_library::Library>,
     works: Works,

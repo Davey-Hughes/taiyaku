@@ -67,7 +67,7 @@ fn backup_json(entry: &Backup) -> serde_json::Value {
 fn failed(what: &str, why: &str) -> Response {
     crate::routes::answered_and_logged_as_json(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{what} failed"),
+        &format!("{what} failed"),
         why,
     )
 }

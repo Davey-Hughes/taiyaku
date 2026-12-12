@@ -113,6 +113,10 @@ pub type BlockUnits<'a> = dyn FnMut(&str, u32) -> Result<Option<usize>, String> 
 /// already present, unmoved, in `stored` is exempt from that edition/slot
 /// check, which is what keeps a re-solve that invalidates an untouched
 /// note's anchor from refusing every write on the work thereafter.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "the set goes on to `book::is_book`, which takes the default hasher"
+)]
 pub fn validate_against(
     notes: &Notes,
     work: &str,

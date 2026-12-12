@@ -16,12 +16,14 @@
 // fixed here.
 //
 // Usage:
-//   env -u TAIYAKU_CORPUS cargo clippy --workspace --all-targets --all-features \
-//     --message-format=json -- -W clippy::pedantic 2>/dev/null \
-//     | node scripts/pedantic-sites.mjs
+//   env -u TAIYAKU_CORPUS cargo clippy --workspace --lib --bins --all-features \
+//     --message-format=json -- -W clippy::pedantic -A clippy::too_many_lines \
+//     2>/dev/null | node scripts/pedantic-sites.mjs
 //
-// Exits 0 always. This is an instrument, not a gate — the gate is the advisory
-// step in ci.yml, which is non-blocking by design (see docs/ci.md).
+// The flags are ci.yml's Clippy (pedantic) step's but `-D warnings`, which
+// would stop cargo at the first crate with a site and leave the rest uncounted.
+// Exits 0 always. This is an instrument, not a gate; the gate is that step
+// (docs/ci.md, "The pedantic lints, and why they block").
 
 import { createInterface } from "node:readline";
 

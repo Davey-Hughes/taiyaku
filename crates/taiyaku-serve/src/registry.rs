@@ -494,6 +494,10 @@ fn read_one(conn: &Connection, project: &Project<'_>, id: i64) -> Result<Sidecar
 /// What a refresh's outcome says: `None` when it read nothing, so it can
 /// neither raise a complaint nor clear one; `Some(None)` when it read every
 /// work cleanly; `Some(Some(why))` otherwise.
+#[expect(
+    clippy::option_option,
+    reason = "`None` leaves the standing complaint alone, where `Some(None)` clears it"
+)]
 fn complaint(outcome: &Result<Refresh, String>) -> Option<Option<String>> {
     match outcome {
         Ok(Refresh::Unmoved) => None,

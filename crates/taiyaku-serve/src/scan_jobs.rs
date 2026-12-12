@@ -227,6 +227,10 @@ pub(crate) struct Running<'a> {
     stopped: Cell<Option<Step>>,
     /// The directory this job last marked reading in the store
     /// ([`Watch::reading`]), once it has marked one or none.
+    #[expect(
+        clippy::option_option,
+        reason = "`None` has marked nothing yet, so a first mark of no directory is still written"
+    )]
     marked: Cell<Option<Option<i64>>>,
     /// Every directory this job has marked reading, whose cut reads its end
     /// clears ([`scan::end_reads`]).

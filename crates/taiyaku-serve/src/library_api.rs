@@ -43,7 +43,7 @@ use taiyaku_library::{copies, matches};
 pub(crate) fn failed(what: &str, why: &str) -> Response {
     crate::routes::answered_and_logged(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("reading {what} failed"),
+        &format!("reading {what} failed"),
         why,
     )
 }

@@ -514,6 +514,10 @@ fn patch_string(body: &serde_json::Value, field: &str) -> Result<Option<String>,
 /// from [`rule_patch_from_json`]'s `root_id`, `"directory"` from
 /// [`root_patch_from_json`]'s `scan_interval_secs` — shared for the same
 /// reason [`required_str`] takes the same parameter.
+#[expect(
+    clippy::option_option,
+    reason = "an absent field leaves the column alone and a null clears it"
+)]
 fn patch_nullable_i64(
     body: &serde_json::Value,
     field: &str,
@@ -532,6 +536,10 @@ fn patch_nullable_i64(
 /// siblings from [`rule_patch_from_json`], and all four of
 /// [`root_patch_from_json`]'s text columns. `noun` is the same shared
 /// parameter, for the same reason.
+#[expect(
+    clippy::option_option,
+    reason = "an absent field leaves the column alone and a null clears it"
+)]
 fn patch_nullable_text(
     body: &serde_json::Value,
     field: &str,
@@ -1224,7 +1232,7 @@ impl IntoResponse for AdminAnswer {
             Self::Panicked { what, why } => {
                 return crate::routes::answered_and_logged_as_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("{what} panicked"),
+                    &format!("{what} panicked"),
                     &why,
                 );
             }
@@ -1365,6 +1373,10 @@ fn root_patch_from_json(body: &serde_json::Value) -> Result<scan::RootPatch, Str
 ///
 /// **One check for the patch and both adds** (O275), so an add cannot store a
 /// schedule the patch would refuse, and each refuses it in the same words.
+#[expect(
+    clippy::option_option,
+    reason = "an absent field leaves the column alone and a null clears it"
+)]
 pub(crate) fn scan_interval_from_json(
     body: &serde_json::Value,
 ) -> Result<Option<Option<i64>>, String> {

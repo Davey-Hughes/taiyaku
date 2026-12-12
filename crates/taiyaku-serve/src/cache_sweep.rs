@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use crate::ServeState;
 
 /// How often a running server sweeps, after the sweep at its start.
-pub(crate) const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const EVERY: Duration = Duration::from_hours(24);
 
 /// Sweeps `state`'s caches at once and then every [`EVERY`], each sweep's line
 /// on stderr; `None` for a fixed registry, not swept: the fixtures and

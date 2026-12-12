@@ -135,18 +135,6 @@ fn slot_index(i: usize) -> u32 {
 /// hub-and-spoke carried, and it must be zero. Loss is expected and safe: the
 /// reader sees "no counterpart" rather than the wrong page.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one measurement in three necessary parts — build the five-edition document \
-              through align's own hub-and-spoke merge path, fingerprint every spoke, then \
-              compare every spoke-to-spoke composed lookup against a direct solve — and the \
-              claim this test makes (`disagree == 0`) is only true of all three run together. \
-              Splitting the comparison loop out would need `sidecar`, `fingerprints`, `spokes` \
-              and the four running counters passed across the boundary for no reduction in \
-              what a reader has to hold at once; the doc comments on the blank-page skip and \
-              the half-slot skip inside the loop explain choices specific to this comparison, \
-              not general-purpose helpers worth naming on their own."
-)]
 fn composing_through_the_hub_agrees_with_a_direct_solve() {
     let Some(root) = corpus() else {
         eprintln!("TAIYAKU_CORPUS unset; skipping");

@@ -54,9 +54,9 @@ const LOCAL_HEADER_FIXED: u64 = 30;
 const CENTRAL_HEADER_FIXED: u64 = 46;
 const END_RECORD: u64 = 22;
 /// Header id + size + uncompressed + compressed, on a local header.
-const ZIP64_LOCAL_EXTRA: u64 = 4 + 8 + 8;
+const ZIP64_LOCAL_EXTRA: u16 = 4 + 8 + 8;
 /// The same plus the local header's offset, on a central-directory record.
-const ZIP64_CENTRAL_EXTRA: u64 = 4 + 8 + 8 + 8;
+const ZIP64_CENTRAL_EXTRA: u16 = 4 + 8 + 8 + 8;
 const ZIP64_END_RECORD: u64 = 56;
 const ZIP64_LOCATOR: u64 = 20;
 
@@ -131,8 +131,8 @@ impl Plan {
 
     /// `(local header offsets, where the directory starts, total length)`.
     fn lay_out(entries: &[PlannedEntry], zip64: bool) -> (Vec<u64>, u64, u64) {
-        let local_extra = if zip64 { ZIP64_LOCAL_EXTRA } else { 0 };
-        let central_extra = if zip64 { ZIP64_CENTRAL_EXTRA } else { 0 };
+        let local_extra = u64::from(if zip64 { ZIP64_LOCAL_EXTRA } else { 0 });
+        let central_extra = u64::from(if zip64 { ZIP64_CENTRAL_EXTRA } else { 0 });
         let mut offsets = Vec::with_capacity(entries.len());
         let mut at = 0u64;
         for entry in entries {
@@ -191,7 +191,7 @@ impl Plan {
     )]
     pub(crate) fn payload_span(&self, index: usize) -> (u64, u64) {
         let entry = &self.entries[index];
-        let local_extra = if self.zip64 { ZIP64_LOCAL_EXTRA } else { 0 };
+        let local_extra = u64::from(if self.zip64 { ZIP64_LOCAL_EXTRA } else { 0 });
         let start =
             self.offsets[index] + LOCAL_HEADER_FIXED + entry.name.len() as u64 + local_extra;
         (start, start + entry.size)
@@ -218,24 +218,10 @@ impl Plan {
         out.extend_from_slice(&entry.crc32.to_le_bytes());
         let stated = if self.zip64 { U32_MAX } else { entry.size };
         // Compressed and uncompressed are the same number: this is STORE.
-        out.extend_from_slice(&(stated as u32).to_le_bytes());
-        out.extend_from_slice(&(stated as u32).to_le_bytes());
-        // Bounded by the caller, not by this line: `download.rs` numbers every
-        // entry itself (`0001.jpg`, and `ComicInfo.xml`), so a name here is a
-        // few bytes and cannot approach `u16::MAX`. Said because the two casts
-        // above state their bound, and an unbounded name would state a length
-        // the header does not have, while `len()` and `payload_span` stayed
-        // right, so the file would be wrong in exactly the place nothing
-        // here checks.
-        out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
-        out.extend_from_slice(
-            &(if self.zip64 {
-                ZIP64_LOCAL_EXTRA as u16
-            } else {
-                0
-            })
-            .to_le_bytes(),
-        );
+        out.extend_from_slice(&classic_u32(stated).to_le_bytes());
+        out.extend_from_slice(&classic_u32(stated).to_le_bytes());
+        out.extend_from_slice(&name_length(&entry.name).to_le_bytes());
+        out.extend_from_slice(&(if self.zip64 { ZIP64_LOCAL_EXTRA } else { 0 }).to_le_bytes());
         out.extend_from_slice(entry.name.as_bytes());
         if self.zip64 {
             out.extend_from_slice(&0x0001u16.to_le_bytes());
@@ -247,8 +233,15 @@ impl Plan {
     }
 
     /// Every central-directory record, then the end record(s).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a classic plan holds more than `u16::MAX` entries. It cannot:
+    /// [`Plan::of`] lays out classic only up to that many.
     pub(crate) fn trailer(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity((self.total - self.directory_at) as usize);
+        // Only a hint, so a length past `usize` reserves nothing up front.
+        let mut out =
+            Vec::with_capacity(usize::try_from(self.total - self.directory_at).unwrap_or(0));
         for (index, entry) in self.entries.iter().enumerate() {
             out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
             // Made by: 0x031E — Unix, zip 3.0. Needed: as the local header.
@@ -260,17 +253,11 @@ impl Plan {
             out.extend_from_slice(&DOS_DATE.to_le_bytes());
             out.extend_from_slice(&entry.crc32.to_le_bytes());
             let stated = if self.zip64 { U32_MAX } else { entry.size };
-            out.extend_from_slice(&(stated as u32).to_le_bytes());
-            out.extend_from_slice(&(stated as u32).to_le_bytes());
-            // Bounded by the caller — see `local_header`.
-            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&classic_u32(stated).to_le_bytes());
+            out.extend_from_slice(&classic_u32(stated).to_le_bytes());
+            out.extend_from_slice(&name_length(&entry.name).to_le_bytes());
             out.extend_from_slice(
-                &(if self.zip64 {
-                    ZIP64_CENTRAL_EXTRA as u16
-                } else {
-                    0
-                })
-                .to_le_bytes(),
+                &(if self.zip64 { ZIP64_CENTRAL_EXTRA } else { 0 }).to_le_bytes(),
             );
             out.extend_from_slice(&0u16.to_le_bytes()); // comment length
             out.extend_from_slice(&0u16.to_le_bytes()); // disk number
@@ -282,7 +269,7 @@ impl Plan {
             } else {
                 self.offsets[index]
             };
-            out.extend_from_slice(&(offset as u32).to_le_bytes());
+            out.extend_from_slice(&classic_u32(offset).to_le_bytes());
             out.extend_from_slice(entry.name.as_bytes());
             if self.zip64 {
                 out.extend_from_slice(&0x0001u16.to_le_bytes());
@@ -324,20 +311,46 @@ impl Plan {
         out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // this disk
         out.extend_from_slice(&0u16.to_le_bytes()); // disk with the directory
-        let stated_count = if self.zip64 { u16::MAX } else { count as u16 };
+        let stated_count = if self.zip64 {
+            u16::MAX
+        } else {
+            u16::try_from(count).expect("a classic plan's entry count fits u16")
+        };
         out.extend_from_slice(&stated_count.to_le_bytes());
         out.extend_from_slice(&stated_count.to_le_bytes());
         let stated_size = if self.zip64 { U32_MAX } else { directory_size };
-        out.extend_from_slice(&(stated_size as u32).to_le_bytes());
+        out.extend_from_slice(&classic_u32(stated_size).to_le_bytes());
         let stated_at = if self.zip64 {
             U32_MAX
         } else {
             self.directory_at
         };
-        out.extend_from_slice(&(stated_at as u32).to_le_bytes());
+        out.extend_from_slice(&classic_u32(stated_at).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // comment length
         out
     }
+}
+
+/// `value` in a classic record's 32-bit size or offset field.
+///
+/// # Panics
+///
+/// Panics if `value` exceeds `u32::MAX`. It cannot: a caller passes `U32_MAX`
+/// itself or a size or offset of a plan [`Plan::of`] laid out classic, which
+/// it does only for a total of at most `U32_MAX`.
+fn classic_u32(value: u64) -> u32 {
+    u32::try_from(value).expect("a classic plan's sizes and offsets fit u32")
+}
+
+/// `name`'s length, in a header's 16-bit name length field.
+///
+/// # Panics
+///
+/// Panics if `name` is longer than `u16::MAX` bytes. It cannot: `download.rs`
+/// names every entry itself, `ComicInfo.xml` or a page's number and one of
+/// `taiyaku_read`'s page extensions.
+fn name_length(name: &str) -> u16 {
+    u16::try_from(name.len()).expect("an entry name download.rs made fits u16")
 }
 
 /// The part of one run of output bytes that falls inside `[from, upto)`.
@@ -358,13 +371,18 @@ impl Plan {
 /// change when it lands. Spec §5 and §12.
 ///
 /// `region_start` is where `bytes` begins in the output. `upto` is exclusive.
+///
+/// # Panics
+///
+/// Panics if an offset into `bytes` exceeds `usize::MAX`. It cannot: past the
+/// early return both lie within `bytes`.
 pub(crate) fn clipped(bytes: &[u8], region_start: u64, from: u64, upto: u64) -> &[u8] {
     let region_end = region_start + bytes.len() as u64;
     if region_end <= from || region_start >= upto || from >= upto {
         return &[];
     }
-    let start = from.saturating_sub(region_start) as usize;
-    let end = (upto.min(region_end) - region_start) as usize;
+    let start = usize::try_from(from.saturating_sub(region_start)).expect("an offset within bytes");
+    let end = usize::try_from(upto.min(region_end) - region_start).expect("an offset within bytes");
     &bytes[start..end]
 }
 

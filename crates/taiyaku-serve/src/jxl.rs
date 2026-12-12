@@ -60,6 +60,11 @@ fn render_pool() -> JxlThreadPool {
 /// Once per process however often it is called: `image` refuses a second
 /// decoding hook but appends every detection hook it is given, so a repeated
 /// registration would grow the list each guess walks.
+///
+/// # Panics
+///
+/// Panics if a decoder for `"jxl"` was registered before this one, since
+/// JPEG XL pages would then decode without its caps.
 pub fn register() {
     static REGISTERED: Once = Once::new();
     REGISTERED.call_once(|| {

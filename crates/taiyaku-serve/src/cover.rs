@@ -603,7 +603,7 @@ fn whole_jpeg(bytes: &[u8]) -> bool {
 ///
 /// A day, so a warm read becomes a write at most once a day per file; the
 /// sweep then sees a use up to a day late.
-const USE_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const USE_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_hours(24);
 
 /// Sets `path`'s mtime to now when it is more than [`USE_REFRESH_AFTER`] old.
 /// An mtime ahead of now, as a clock set back leaves, is young.

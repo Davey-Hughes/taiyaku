@@ -38101,7 +38101,7 @@ binary's private items either way. Two measurements set its new flags.
 
 ## O851: pedantic sites before and after library and cli (2026-12-10)
 
-The advisory pedantic step fails on nothing, so sites came back after #45 had
+The advisory pedantic step failed on nothing, so sites came back after #45 had
 taken it to 0. Each count here is `scripts/pedantic-sites.mjs`'s, over
 `cargo clippy --workspace --all-targets --all-features --message-format=json
 -- -W clippy::pedantic`: one site per file, line, column and lint, primary
@@ -38114,6 +38114,11 @@ command with `--lib --bins` in place of `--all-targets` reports it too.
   production site in `taiyaku-library` and `taiyaku-cli` but
   `too_many_lines`, which the owner's rulings allow; `taiyaku-core` had none
   at #399. The sites only test targets report are as many as at #399.
+- **36 in production code after the PR that closes O851, every one
+  `too_many_lines`.** That PR removes every other production site, those in
+  `taiyaku-serve` and `taiyaku-read`. With `-A clippy::too_many_lines` added,
+  as the step that PR makes blocking has it, the count is 0, and the step's
+  command exits 0.
 
 ## Print fix PR 2: the server change (2026-12-11)
 

@@ -352,7 +352,7 @@ async fn visible_editions_by_work(
             .map_err(|why| {
                 crate::routes::answered_and_logged(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "the works could not be listed".to_string(),
+                    "the works could not be listed",
                     &why,
                 )
             })
@@ -720,7 +720,7 @@ async fn advertised_types(
     })
     .await;
     match typed {
-        Ok(Ok(types)) => Ok(types),
+        Ok(Ok(advertised)) => Ok(advertised),
         Ok(Err(message)) => Err(missing(message)),
         Err(e) => Err(crate::routes::panicked("typing the editions", &e)),
     }

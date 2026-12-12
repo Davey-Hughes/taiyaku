@@ -58,12 +58,12 @@ pub(crate) async fn read_books(
         Ok(Ok(books)) => Ok(books),
         Ok(Err(why)) => Err(crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("work `{id}`'s books could not be read"),
+            &format!("work `{id}`'s books could not be read"),
             &why,
         )),
         Err(why) => Err(crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("work `{id}`'s books could not be read"),
+            &format!("work `{id}`'s books could not be read"),
             &why.to_string(),
         )),
     }
@@ -143,7 +143,7 @@ pub(crate) async fn get_book(
         Ok(Err(why)) => crate::routes::unreadable(&format!("work `{id}`'s book"), &why),
         Err(why) => crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("work `{id}`'s book could not be read"),
+            &format!("work `{id}`'s book could not be read"),
             &why.to_string(),
         ),
     }
@@ -263,7 +263,7 @@ pub(crate) async fn get_book_image(
         Ok(Err(why)) => crate::routes::unreadable(&what, &why),
         Err(why) => crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{what} could not be read"),
+            &format!("{what} could not be read"),
             &why.to_string(),
         ),
     }
@@ -454,7 +454,7 @@ fn sent_projection(
     } else {
         let kept = sent
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&tag)
             .cloned();
         kept.map(|kept| {
@@ -504,7 +504,7 @@ fn sent_projection(
     let coding = coding_of(&body, headers);
     let kept = Arc::new(Kept::new(body));
     sent.lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(tag.clone(), Arc::clone(&kept));
     Ok(SentBook::Document {
         body: kept.in_coding(coding),
@@ -1232,6 +1232,9 @@ impl ReadBook {
     /// can omit unresolved references. Numbering identifies the image; the
     /// reader still has to load it.
     fn end_images_numbered(&self) -> bool {
+        // Match web/src/bookPages.ts: JavaScript's \s includes Unicode
+        // separators, TAB through CR, and BOM (already default-ignorable).
+        static TRAILING_IGNORABLE: OnceLock<regex::Regex> = OnceLock::new();
         let count = self.book.blocks.len();
         let Some(index) = count.checked_sub(1) else {
             return false;
@@ -1240,9 +1243,6 @@ impl ReadBook {
             return false;
         };
         let last = &self.book.blocks[index];
-        // Match web/src/bookPages.ts: JavaScript's \s includes Unicode
-        // separators, TAB through CR, and BOM (already default-ignorable).
-        static TRAILING_IGNORABLE: OnceLock<regex::Regex> = OnceLock::new();
         let ignored = TRAILING_IGNORABLE.get_or_init(|| {
             regex::Regex::new(r"[\p{Default_Ignorable_Code_Point}\p{Separator}\t-\r]")
                 .expect("valid trailing-ignorable character class")
@@ -1438,8 +1438,8 @@ fn read_in(
     let slot = Arc::clone(
         cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(key.clone(), Slot::default),
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(&key, Slot::default),
     );
     if slot.get().is_none() {
         missed(sha256);
@@ -1494,7 +1494,9 @@ fn read_in(
         // Waiters share the result but the next request can retry a read
         // failure or lost verification. Take only this slot out: one such
         // retry may already have inserted a newer slot under the same key.
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if held.get(&key).is_some_and(|kept| Arc::ptr_eq(kept, &slot)) {
             held.remove(&key);
         }
@@ -1503,7 +1505,7 @@ fn read_in(
         // that fails evicts nothing.
         cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_oldest_where(KEPT, read_spared);
     }
     read
@@ -1919,8 +1921,8 @@ fn aligned_in(
     let slot = Arc::clone(
         cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(key, AlignedSlot::default),
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(&key, AlignedSlot::default),
     );
     if slot.get().is_none() {
         missed_alignment(a_sha);
@@ -1948,7 +1950,7 @@ fn aligned_in(
         // an alignment that panicked, is not.
         cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_oldest_where(KEPT, |kept| {
                 kept.get().is_none() && Arc::strong_count(kept) > 1
             });
@@ -2203,12 +2205,12 @@ pub(crate) async fn put_pin(
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(why)) => crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("work `{id}`'s pin could not be written"),
+            &format!("work `{id}`'s pin could not be written"),
             &why,
         ),
         Err(why) => crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("work `{id}`'s pin could not be written"),
+            &format!("work `{id}`'s pin could not be written"),
             &why.to_string(),
         ),
     }

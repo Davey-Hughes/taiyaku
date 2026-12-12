@@ -81,7 +81,7 @@ pub(in crate::rar) struct Header {
     /// entry's is not of the whole file, and a reference, link or directory
     /// has no bytes of its own.
     pub(in crate::rar) crc: Option<u32>,
-    /// The BLAKE2sp hash of the entry's bytes that a RAR5 made with
+    /// The `BLAKE2sp` hash of the entry's bytes that a RAR5 made with
     /// `rar -htb` declares in place of the CRC32, by the CRC32's rule. Boxed,
     /// as most entries have none and a walk holds up to `MAX_BLOCKS` headers.
     pub(in crate::rar) blake2: Option<Box<[u8; 32]>>,
@@ -460,7 +460,7 @@ fn rar5_file<'a>(fields: &mut Fields<'a>, block_flags: u64, extra: u64) -> Optio
 #[derive(Default)]
 struct Extra<'a> {
     encrypted: bool,
-    /// The BLAKE2sp hash a file hash record gives.
+    /// The `BLAKE2sp` hash a file hash record gives.
     blake2: Option<[u8; 32]>,
     /// The redirection record's type and the name it gives: the entry's bytes
     /// are another entry's, or it is a link.
@@ -468,7 +468,7 @@ struct Extra<'a> {
 }
 
 /// `None` where a record does not fit the area, or its fields do not fit it,
-/// and where a file hash record gives a hash of a type other than BLAKE2sp,
+/// and where a file hash record gives a hash of a type other than `BLAKE2sp`,
 /// which libarchive refuses as it lists the entry, or holds more than its
 /// hash.
 fn rar5_extra(mut area: &[u8]) -> Option<Extra<'_>> {

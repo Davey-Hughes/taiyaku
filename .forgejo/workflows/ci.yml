@@ -135,42 +135,17 @@ jobs:
           fi
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" check --workspace --all-targets --all-features --locked
-      # Advisory and non-blocking, deliberately. `clippy::pedantic` is not in
-      # [workspace.lints] and must not be. rust-toolchain.toml pins the
-      # toolchain whatever this floating `rust:1-trixie` image ships, so a
-      # clippy that adds lints to `pedantic` arrives only with the pull request
-      # that moves the pin; in the blocking gate above, those lints would hold
-      # that bump red in files its author never touched.
-      #
-      # `continue-on-error: true` is what makes this step advisory rather than
-      # blocking, and it is the only place in this file that uses the key.
-      # `-W clippy::pedantic` exits 0 regardless of how many warnings it prints
-      # (only `-D warnings` sets a non-zero exit), so this step cannot fail on a
-      # lint at all, and the key is never exercised by one — its only possible
-      # failure is a compile error, which the blocking step above would already
-      # have caught. So this key and `scripts/check-all.sh`'s shell-level
-      # `|| true` (which *is* verified, on every local run) are both
-      # belt-and-braces for a failure lints cannot produce today. The key is
-      # untriggered rather than untested.
-      #
-      # This step's own output is not quite empty, and that is expected rather
-      # than a leak: every `assert_eq!` on a float literal in this workspace's
-      # tests prints a `clippy::float_cmp` warning here, always, because
-      # clippy's JSON marks that lint's primary span inside `assert_eq!`'s own
-      # expansion in rustc's `core/src/macros/mod.rs`, never a file in this
-      # repository. That is why `scripts/pedantic-sites.mjs` reports 0 unique
-      # sites under `crates/` even though this unfiltered, plain-text step still
-      # prints all of them. See docs/ci.md,
-      # "The pedantic lints, and why they are advisory".
-      #
-      # Anything *else* that appears here is either a cast written without a
-      # stated bound or a lint a new rustc added — and the per-site #[expect]
-      # attributes are still enforced by the blocking step above, because a
-      # stale one is `unfulfilled_lint_expectations`, an ordinary rustc lint
-      # that `-D warnings` already denies.
-      - name: Clippy (pedantic, advisory)
-        continue-on-error: true
-        run: cargo clippy --workspace --all-targets --all-features -- -W clippy::pedantic
+      # Blocks on a pedantic site in production code only (`--lib --bins`):
+      # tests keep the default lints of the Clippy step above. `too_many_lines`
+      # is allowed: splitting a function for length is a refactor that finds
+      # no defect. rust-toolchain.toml's pin means a clippy that adds pedantic
+      # lints arrives only with the pull request that moves the pin, which
+      # fixes their sites or adds one `-A clippy::<lint>` here and in
+      # scripts/check-all.sh. An allow in [workspace.lints] would not do: cargo
+      # passes it before this `-W`, which turns the lint back on. See
+      # docs/ci.md, "The pedantic lints, and why they block".
+      - name: Clippy (pedantic)
+        run: cargo clippy --workspace --lib --bins --all-features -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
 
   test:
     runs-on: docker

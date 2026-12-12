@@ -506,7 +506,7 @@ fn document_styles<R: Read + Seek>(
     for style in parsed.descendants().filter(|n| is_named(n, "style")) {
         let css: String = style
             .descendants()
-            .filter(|n| n.is_text())
+            .filter(roxmltree::Node::is_text)
             .filter_map(|n| n.text())
             .collect();
         styles.extend(Styles::parse(&css));
@@ -541,6 +541,7 @@ fn parse_xml(text: &str) -> Result<roxmltree::Document<'_>, String> {
 /// since it reads no DTD. A name no XHTML DTD declares is left for the parser
 /// to refuse, as it refuses anything else not well-formed.
 fn numbered_references(text: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
@@ -553,7 +554,7 @@ fn numbered_references(text: &str) -> String {
         let ends = rest[1 + name_len..].starts_with(';');
         match entities::NAMED.binary_search_by(|(known, _)| known.cmp(&name)) {
             Ok(i) if ends => {
-                out.push_str(&format!("&#{};", entities::NAMED[i].1));
+                let _ = write!(out, "&#{};", entities::NAMED[i].1);
                 rest = &rest[name_len + 2..];
             }
             _ => {
@@ -719,7 +720,10 @@ fn numbered(blocks: Vec<Walked>) -> (Vec<(Walked, Option<u32>)>, Vec<usize>) {
     }
     let agree = |a: &Candidate, b: &Candidate| {
         let numbers = i64::from(b.n) - i64::from(a.n);
-        let between = b.line as i64 - a.line as i64;
+        let (Ok(later), Ok(earlier)) = (i64::try_from(b.line), i64::try_from(a.line)) else {
+            return false;
+        };
+        let between = later - earlier;
         (numbers == 0 && between == 0)
             || (between > 0 && numbers > 0 && (numbers - between).abs() <= LINE_SLACK)
     };
@@ -1047,7 +1051,7 @@ impl Walk {
             if is_named(&child, "rt") {
                 let raw: String = child
                     .descendants()
-                    .filter(|n| n.is_text())
+                    .filter(roxmltree::Node::is_text)
                     .filter_map(|n| n.text())
                     .collect();
                 let (reading, _) = collapse_mapped(&raw);

@@ -737,31 +737,13 @@ impl Sidecar {
     ///
     /// # Panics
     ///
-    /// Does not panic in practice, though the body carries an `.expect("just
-    /// inserted")` and four indexing operations that would if their
-    /// invariants broke. The `.expect` follows
-    /// `self.editions.insert(name.to_string(), edition)` on the same key, so
-    /// the entry is always there. The two `members[i]` lookups in the
-    /// content check take `i` from a `zip` position, so it is within both
-    /// member lists. The other two (`self.editions[&start]`,
-    /// `self.editions[name]`) are reached only when `carried > 0`, by which
-    /// point `start`'s presence was confirmed earlier in this function and
-    /// `name` was just inserted; the self-pairing check above already rules
-    /// out `name == start`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "six sequential guards (reading order, hub anchor, the from-side edition's \
-                  presence and content match, self-pairing, the stored-edge orientation check \
-                  O13 exists for, and the spoke-replaced hand-run check C1 exists for) each \
-                  refuse a distinct way this merge could silently corrupt the document, and a \
-                  seventh check counts the credits a replaced spoke loses so the answer can \
-                  report them; after them comes the one mutation the guards were clearing the \
-                  way for. The Panics doc comment above ties two indexing operations and one \
-                  .expect() to the exact order these guards run in — moving a guard into a \
-                  helper would separate its refusal from the invariant it establishes for the \
-                  mutation below, which is the thing a reader of this function most needs kept \
-                  in view."
-    )]
+    /// Does not panic in practice, though the body has an `.expect("just
+    /// inserted")` and four indexing operations. The `.expect` follows
+    /// `self.editions.insert(name.to_string(), edition)` on the same key; the
+    /// two `members[i]` in the content check take `i` from a `zip` over both
+    /// member lists; and `self.editions[&start]` and `self.editions[name]` run
+    /// only when `carried > 0`, once `start` is confirmed present and `name`
+    /// inserted, the self-pairing check having refused `name == start`.
     pub fn merge_spoke(
         &mut self,
         reading: Direction,

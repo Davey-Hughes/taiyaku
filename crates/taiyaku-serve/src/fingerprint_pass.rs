@@ -148,6 +148,13 @@ impl Default for PassSettings {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::unused_self,
+        reason = "only the test build's hooks read `self`"
+    )
+)]
 impl PassSettings {
     #[cfg(test)]
     fn walked_page(&self, path: &Path, index: usize) {

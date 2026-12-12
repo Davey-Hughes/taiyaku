@@ -2291,12 +2291,9 @@ fn alignment_detail(a: &CachedEdition, b: &CachedEdition, runs: &[Run]) -> (Stri
 /// The `Alignment` a `--write`'d merge or create records: the solver's floor,
 /// the quality summary, and the per-run entries with their margins filled in.
 ///
-/// Split out of `write_aligned_sidecar`, which reaches `too_many_lines` with
-/// this construction inlined — reformatting elsewhere in that function is
-/// enough to push it over on its own, since this literal's fields do not
-/// shrink. `a_name`/`b_name` are taken apart from `w` because they are
-/// computed just before this is called, from `w.name_a`/`w.name_b` and
-/// `existing`, and are not otherwise part of `AlignWrite`.
+/// `a_name`/`b_name` are taken apart from `w` because they are computed just
+/// before this is called, from `w.name_a`/`w.name_b` and `existing`, and are
+/// not otherwise part of `AlignWrite`.
 fn built_alignment(
     a_name: &str,
     b_name: &str,

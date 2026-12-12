@@ -107,6 +107,13 @@ impl Default for PassSettings {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::unused_self,
+        reason = "only the test build's hooks read `self`"
+    )
+)]
 impl PassSettings {
     #[cfg(test)]
     fn looked_up(&self, digest: &str) {
@@ -504,8 +511,8 @@ fn listed(state: &ServeState, poll: Duration, job: Option<&Job>) -> Option<Listi
     }
     let absent: Vec<String> = looked_up.into_keys().collect();
     let chapters_absent = std::mem::take(&mut listing.chapters.absent);
-    if !(absent.is_empty() && chapters_absent.is_empty())
-        && !forgotten(state, poll, job, &absent, &chapters_absent)
+    if !((absent.is_empty() && chapters_absent.is_empty())
+        || forgotten(state, poll, job, &absent, &chapters_absent))
     {
         return None;
     }
@@ -603,7 +610,7 @@ fn prints_of(digest: &str, prints: &[u8]) -> Option<Vec<PagePrint>> {
         .map_err(|why| {
             say(&format!(
                 "{digest}'s prints do not decode, so it takes no part: {why}"
-            ))
+            ));
         })
         .ok()?;
     let prints: Option<Vec<PagePrint>> = pages.into_iter().collect();

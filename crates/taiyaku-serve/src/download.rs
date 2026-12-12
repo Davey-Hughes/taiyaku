@@ -358,7 +358,7 @@ const CHUNK_SIZE: usize = 64 * 1024;
 /// locking, a handoff between cell towers — by a wide margin, while still
 /// being short enough that a handful of stalled clients cannot wedge the
 /// server for an unbounded time.
-const IDLE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const IDLE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 
 /// How many downloads — each an open archive and, for a generated download,
 /// one page fully in memory while it streams — may run at once.
@@ -535,16 +535,13 @@ pub(crate) async fn edition(
         Shape::Generated { .. } => CBZ_TYPE,
     };
 
-    let (from, upto, partial) = match requested_range(&headers, total) {
-        Ok(triple) => triple,
-        Err(()) => {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-                "that range is not inside this file",
-            )
-                .into_response();
-        }
+    let Ok((from, upto, partial)) = requested_range(&headers, total) else {
+        return (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+            "that range is not inside this file",
+        )
+            .into_response();
     };
 
     // Awaited here, before the producer thread exists at all — see
@@ -573,7 +570,7 @@ pub(crate) async fn edition(
     streamed(
         rx,
         Arc::clone(&state.fingerprints),
-        Sent {
+        &Sent {
             from,
             upto,
             total,
@@ -604,7 +601,7 @@ struct Sent {
 fn streamed(
     rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     pass: Arc<Pass>,
-    sent: Sent,
+    sent: &Sent,
 ) -> Response {
     let mut response = axum::body::Body::from_stream(ChannelStream { rx, pass }).into_response();
     *response.status_mut() = if sent.partial {
@@ -751,9 +748,8 @@ fn prepare(
     let page_count = u32::try_from(described.len()).unwrap_or(u32::MAX);
     let comic_info = {
         let conn = state.library.conn();
-        taiyaku_library::comicinfo::read(&conn, slug, edition_key, page_count)
-            .map(|info| taiyaku_library::comicinfo::xml(&info).into_bytes())
-            .unwrap_or_else(|_| {
+        taiyaku_library::comicinfo::read(&conn, slug, edition_key, page_count).map_or_else(
+            |_| {
                 // No rows for this work — a document-only library. The
                 // document still states what the sidecar knows.
                 taiyaku_library::comicinfo::xml(&taiyaku_library::comicinfo::ComicInfo {
@@ -766,7 +762,9 @@ fn prepare(
                     notes: Some(found.label.clone()),
                 })
                 .into_bytes()
-            })
+            },
+            |info| taiyaku_library::comicinfo::xml(&info).into_bytes(),
+        )
     };
 
     // Zero-padded and sequential across the whole edition, width from the
@@ -1201,16 +1199,13 @@ pub(crate) async fn member(
         }
     };
 
-    let (from, upto, partial) = match requested_range(&headers, length) {
-        Ok(triple) => triple,
-        Err(()) => {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_RANGE, format!("bytes */{length}"))],
-                "that range is not inside this file",
-            )
-                .into_response();
-        }
+    let Ok((from, upto, partial)) = requested_range(&headers, length) else {
+        return (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{length}"))],
+            "that range is not inside this file",
+        )
+            .into_response();
     };
 
     // See the identical wait in `edition` above, and `DOWNLOAD_LIMIT`'s own
@@ -1244,7 +1239,7 @@ pub(crate) async fn member(
     streamed(
         rx,
         pass,
-        Sent {
+        &Sent {
             from,
             upto,
             total: length,

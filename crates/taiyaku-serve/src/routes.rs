@@ -37,15 +37,15 @@ pub(crate) fn not_found(message: String) -> Response {
 /// answer a non-administrator can be sent may carry. Nor may a 500 carry the
 /// store's own text (O387): rusqlite words a prepare SQLite refuses at a
 /// position as the message, the whole statement and the offset.
-pub(crate) fn answered_and_logged(status: StatusCode, said: String, why: &str) -> Response {
-    logged_to(&mut std::io::stderr(), status, &said, why, Told::Text)
+pub(crate) fn answered_and_logged(status: StatusCode, said: &str, why: &str) -> Response {
+    logged_to(&mut std::io::stderr(), status, said, why, Told::Text)
 }
 
 /// [`answered_and_logged`] as JSON, the sentence in `error`, for the routes
 /// whose every refusal is JSON: `config_api::AdminAnswer`,
 /// `users_api::UserAnswer`, `backup_api` and `dirs_api`.
-pub(crate) fn answered_and_logged_as_json(status: StatusCode, said: String, why: &str) -> Response {
-    logged_to(&mut std::io::stderr(), status, &said, why, Told::Json)
+pub(crate) fn answered_and_logged_as_json(status: StatusCode, said: &str, why: &str) -> Response {
+    logged_to(&mut std::io::stderr(), status, said, why, Told::Json)
 }
 
 /// Where a logged answer's sentence goes: the whole body, or a JSON body's
@@ -83,20 +83,12 @@ pub(crate) const COULD_NOT_ANSWER: &str = "the library could not answer this req
 /// A store fault with nothing more to say than [`COULD_NOT_ANSWER`]: a 500,
 /// and `why` in the log alone.
 pub(crate) fn store_failed(why: &str) -> Response {
-    answered_and_logged(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        COULD_NOT_ANSWER.to_string(),
-        why,
-    )
+    answered_and_logged(StatusCode::INTERNAL_SERVER_ERROR, COULD_NOT_ANSWER, why)
 }
 
 /// [`store_failed`] as JSON.
 pub(crate) fn store_failed_as_json(why: &str) -> Response {
-    answered_and_logged_as_json(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        COULD_NOT_ANSWER.to_string(),
-        why,
-    )
+    answered_and_logged_as_json(StatusCode::INTERNAL_SERVER_ERROR, COULD_NOT_ANSWER, why)
 }
 
 /// A blocking task that panicked: a 500 naming what was running, and the
@@ -106,7 +98,7 @@ pub(crate) fn store_failed_as_json(why: &str) -> Response {
 pub(crate) fn panicked(what: &str, why: &tokio::task::JoinError) -> Response {
     answered_and_logged(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{what} panicked"),
+        &format!("{what} panicked"),
         &why.to_string(),
     )
 }
@@ -115,7 +107,7 @@ pub(crate) fn panicked(what: &str, why: &tokio::task::JoinError) -> Response {
 pub(crate) fn panicked_as_json(what: &str, why: &tokio::task::JoinError) -> Response {
     answered_and_logged_as_json(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{what} panicked"),
+        &format!("{what} panicked"),
         &why.to_string(),
     )
 }
@@ -131,7 +123,7 @@ pub(crate) fn log_line(out: &mut impl std::io::Write, said: &str, why: &str) {
 pub(crate) fn unreadable(what: &str, why: &str) -> Response {
     answered_and_logged(
         StatusCode::NOT_FOUND,
-        format!("{what} could not be read"),
+        &format!("{what} could not be read"),
         why,
     )
 }
@@ -641,7 +633,7 @@ async fn list_works(
         Ok(Ok(list)) => axum::Json(list).into_response(),
         Ok(Err(e)) => answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "the works could not be listed".to_string(),
+            "the works could not be listed",
             &e,
         ),
         Err(e) => panicked("listing works", &e),
@@ -1337,15 +1329,15 @@ pub(crate) async fn get_copy_thumb(
     extensions: axum::http::Extensions,
     AxPath(sha256): AxPath<String>,
 ) -> Response {
-    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
-        return refusal;
-    }
     /// Why no copy was found.
     enum NoCopy {
         /// No member or spare holds the digest.
         Absent,
         /// The store refused the read.
         Store(String),
+    }
+    if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
+        return refusal;
     }
     // The lookup blocks on the store, so it runs on the blocking pool; the
     // read and the decode then wait in the tile's queue, as `get_thumb`'s do.
@@ -2467,7 +2459,7 @@ async fn patch_alignments(
         // Every 500 below is this route's own sentence, and the error, which
         // can name a path or a statement, goes to the log alone (O387).
         let failed = |said: &str, why: &str| {
-            answered_and_logged(StatusCode::INTERNAL_SERVER_ERROR, said.to_string(), why)
+            answered_and_logged(StatusCode::INTERNAL_SERVER_ERROR, said, why)
         };
         // **The save's connection, then the store's write lock, then the
         // work's document, never the other way round.** In memory the save's
