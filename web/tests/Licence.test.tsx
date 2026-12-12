@@ -36,10 +36,16 @@ const GPL = local('../../LICENSE')
 const SHIPPORI = read(resolve('@fontsource/shippori-mincho-b1/LICENSE'))
 const ZEN = read(resolve('@fontsource/zen-kaku-gothic-new/LICENSE'))
 const MARKS = local('../src/styles/fonts/OFL.txt')
+const HAYRO = local('../src/licences/hayro-LICENSE-MIT.txt')
+const FOXIT = local('../src/licences/foxit-fonts-LICENSE.txt')
+const CMAPS = local('../src/licences/adobe-cmaps-LICENSE.txt')
 const LIBARCHIVE = local('../src/licences/libarchive-COPYING.txt')
 
 /** What the page draws after its header and contents: a section per work. */
 const WORKS_DRAWN = [
+  'settings-section',
+  'settings-section',
+  'settings-section',
   'settings-section',
   'settings-section',
   'settings-section',
@@ -182,7 +188,7 @@ function parts(section: HTMLElement) {
 }
 
 describe('Licence', () => {
-  it('draws taiyaku’s licence first, then each font’s, then libarchive’s', async () => {
+  it('draws taiyaku’s licence first, then each font’s, then hayro’s and the two works it carries, then libarchive’s', async () => {
     const host = await settle()
     expect(
       [...host.querySelectorAll('.settings-section h2')].map(
@@ -193,6 +199,9 @@ describe('Licence', () => {
       'Shippori Mincho B1',
       'Zen Kaku Gothic New',
       'taiyaku marks',
+      'hayro',
+      'Foxit fonts',
+      'Adobe CMaps',
       'libarchive',
     ])
   })
@@ -256,6 +265,40 @@ describe('Licence', () => {
   })
 
   /**
+   * **What a build with PDF support carries**: hayro, which draws the pages,
+   * and the two works inside it, each in a sentence saying it is there only
+   * in such a build, above the text copied from the crate `Cargo.lock` pins.
+   */
+  it.each([
+    [
+      'hayro',
+      "The library that draws PDF pages in a build with PDF support (the container image is one), licensed under the MIT License or the Apache License, version 2.0, at the licensee's option (MIT OR Apache-2.0); taiyaku takes it under the MIT License, whose text this is.",
+      'Copyright (c) The Hayro Authors',
+      HAYRO,
+    ],
+    [
+      'Foxit fonts',
+      "The faces hayro draws a PDF's standard fonts in when the PDF does not carry them, in a build with PDF support, taken from PDFium and licensed under the BSD 3-Clause License (BSD-3-Clause).",
+      'Copyright 2014 PDFium Authors',
+      FOXIT,
+    ],
+    [
+      'Adobe CMaps',
+      "The character maps hayro reads a PDF's Chinese, Japanese and Korean text through, in a build with PDF support, licensed under the BSD 3-Clause License (BSD-3-Clause).",
+      'Copyright 1990-2023 Adobe',
+      CMAPS,
+    ],
+  ])(
+    'says %s comes in a build with PDF support, above its licence’s full text',
+    async (name, sentence, holder, file) => {
+      const { terms, text } = parts(section(await settle(), name))
+      expect(terms).toBe(sentence)
+      expect(text).toContain(holder)
+      expect(text).toBe(file)
+    },
+  )
+
+  /**
    * **The contents, between the header and the first licence**: a link per
    * licence, in the order the licences are drawn, each naming the work and
    * its licence and leading by its fragment to that section's own heading,
@@ -284,6 +327,9 @@ describe('Licence', () => {
       ['Shippori Mincho B1 (OFL-1.1)', '#shippori-mincho-b1'],
       ['Zen Kaku Gothic New (OFL-1.1)', '#zen-kaku-gothic-new'],
       ['taiyaku marks (OFL-1.1)', '#taiyaku-marks'],
+      ['hayro (MIT OR Apache-2.0)', '#hayro'],
+      ['Foxit fonts (BSD-3-Clause)', '#foxit-fonts'],
+      ['Adobe CMaps (BSD-3-Clause)', '#adobe-cmaps'],
       ['libarchive (BSD-2-Clause)', '#libarchive'],
     ])
     expect(
@@ -301,6 +347,9 @@ describe('Licence', () => {
       [1, true, 'Shippori Mincho B1'],
       [1, true, 'Zen Kaku Gothic New'],
       [1, true, 'taiyaku marks'],
+      [1, true, 'hayro'],
+      [1, true, 'Foxit fonts'],
+      [1, true, 'Adobe CMaps'],
       [1, true, 'libarchive'],
     ])
   })
@@ -375,6 +424,9 @@ describe('Licence', () => {
     ['#shippori-mincho-b1', 'Shippori Mincho B1'],
     ['#zen-kaku-gothic-new', 'Zen Kaku Gothic New'],
     ['#taiyaku-marks', 'taiyaku marks'],
+    ['#hayro', 'hayro'],
+    ['#foxit-fonts', 'Foxit fonts'],
+    ['#adobe-cmaps', 'Adobe CMaps'],
     ['#libarchive', 'libarchive'],
   ])(
     'loaded with %s, puts focus on the heading of %s, on a first visit and on a return',
@@ -506,6 +558,9 @@ describe('Licence', () => {
         ['Shippori Mincho B1', 'shippori-mincho-b1'],
         ['Zen Kaku Gothic New', 'zen-kaku-gothic-new'],
         ['taiyaku marks', 'taiyaku-marks'],
+        ['hayro', 'hayro'],
+        ['Foxit fonts', 'foxit-fonts'],
+        ['Adobe CMaps', 'adobe-cmaps'],
         ['libarchive', 'libarchive'],
       ].map((heading) => ({
         heading,
@@ -668,7 +723,9 @@ describe('Licence', () => {
       await licenceTextsLanded()
       expect(host.querySelector('[role="alert"]')).toBeNull()
       expect(host.querySelector('nav.licence-contents')).not.toBeNull()
-      expect(host.querySelectorAll('.settings-section')).toHaveLength(5)
+      expect(host.querySelectorAll('.settings-section')).toHaveLength(
+        WORKS_DRAWN.length,
+      )
     } finally {
       vi.doUnmock('../src/licenceTexts')
     }
@@ -738,7 +795,9 @@ describe('Licence', () => {
       }
       expect(host.querySelector('.page-title')?.textContent).toBe('Licence')
       expect(host.querySelector('nav.licence-contents')).not.toBeNull()
-      expect(host.querySelectorAll('.settings-section')).toHaveLength(5)
+      expect(host.querySelectorAll('.settings-section')).toHaveLength(
+        WORKS_DRAWN.length,
+      )
     } finally {
       root.unmount()
       host.remove()

@@ -68,6 +68,8 @@ taiyaku-wasm = { path = "../taiyaku-wasm" }
 [features]
 # RAR reading in the `taiyaku` binary, through `taiyaku-read`'s libarchive backend; off by default, so a plain `cargo build` needs no libarchive.
 rar-libarchive = ["taiyaku-serve/rar-libarchive"]
+# PDF reading in the `taiyaku` binary, through `taiyaku-read`'s hayro backend; off by default.
+pdf-hayro = ["taiyaku-serve/pdf-hayro"]
 
 [lints]
 workspace = true

@@ -1436,3 +1436,126 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     }
     hex
 }
+
+/// A PDF in `fixtures/pdf/` and what its manifest says of it.
+#[derive(Debug, Clone, Default)]
+pub struct PdfFixture {
+    /// The PDF's file name.
+    pub file: String,
+    /// The PDF itself, in `fixtures/pdf/` beside its manifest.
+    pub path: PathBuf,
+    /// The PDF's own sha256, which a test holds the file to.
+    pub sha256: String,
+    /// The page tree's count, where the file opens.
+    pub pages: Option<usize>,
+    /// A flat page's colour, by its number from 1.
+    pub colours: Vec<(usize, [u8; 3])>,
+    /// A page's served width and height, by its number from 1.
+    pub sizes: Vec<(usize, u32, u32)>,
+    /// The pixels a page's images count against the cap, by its number from 1.
+    pub pixels: Vec<(usize, u64)>,
+    /// A page refused alone, by its number from 1, with what follows
+    /// `"{path}: "` in its refusal.
+    pub refused_pages: Vec<(usize, String)>,
+    /// What follows `"{path}: "` in the file's refusal, where it is refused.
+    pub refused: Option<String>,
+}
+
+/// Every fixture in `fixtures/pdf/`, by file name, from its `<file>.manifest`.
+///
+/// `make.py` writes the manifests: tab-separated, one fact a line, each
+/// `sha256 <hex>`, `pages <count>`, `colour <page> <rrggbb>`,
+/// `size <page> <width> <height>`, `pixels <page> <count>`,
+/// `refused page <page> <text>` or `refused file <text>`.
+///
+/// # Panics
+///
+/// Naming the manifest and the line, on a line it cannot read.
+#[must_use]
+pub fn pdf_fixtures() -> Vec<PdfFixture> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/pdf");
+    let mut manifests: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+        .collect();
+    manifests.sort();
+    manifests
+        .iter()
+        .map(|manifest| pdf_fixture_from(manifest))
+        .collect()
+}
+
+/// The fixture `fixtures/pdf/<file>`.
+///
+/// # Panics
+///
+/// If there is none, or its manifest does not read.
+#[must_use]
+pub fn pdf_fixture(file: &str) -> PdfFixture {
+    pdf_fixtures()
+        .into_iter()
+        .find(|fixture| fixture.file == file)
+        .unwrap_or_else(|| panic!("no PDF fixture {file}"))
+}
+
+fn pdf_fixture_from(manifest: &Path) -> PdfFixture {
+    let text = std::fs::read_to_string(manifest)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", manifest.display()));
+    let path = manifest.with_extension("");
+    let mut fixture = PdfFixture {
+        file: path
+            .file_name()
+            .expect("a manifest names its PDF")
+            .to_string_lossy()
+            .into_owned(),
+        path,
+        ..PdfFixture::default()
+    };
+    for (index, line) in text.lines().enumerate() {
+        let malformed = || -> String { format!("{}:{}: {line:?}", manifest.display(), index + 1) };
+        let number = |text: &str| -> usize {
+            text.parse()
+                .unwrap_or_else(|_| panic!("{}: not a number", malformed()))
+        };
+        let pixels = |text: &str| -> u32 {
+            text.parse()
+                .unwrap_or_else(|_| panic!("{}: not a size", malformed()))
+        };
+        match line.split('\t').collect::<Vec<_>>()[..] {
+            ["sha256", sha] if is_sha256(sha) => sha.clone_into(&mut fixture.sha256),
+            ["pages", count] => fixture.pages = Some(number(count)),
+            ["colour", page, hex] if hex.len() == 6 => {
+                let channel = |at: usize| {
+                    u8::from_str_radix(&hex[at..at + 2], 16)
+                        .unwrap_or_else(|_| panic!("{}: not a colour", malformed()))
+                };
+                fixture
+                    .colours
+                    .push((number(page), [channel(0), channel(2), channel(4)]));
+            }
+            ["size", page, width, height] => {
+                fixture
+                    .sizes
+                    .push((number(page), pixels(width), pixels(height)));
+            }
+            ["pixels", page, count] => {
+                let count = count
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{}: not a count", malformed()));
+                fixture.pixels.push((number(page), count));
+            }
+            ["refused", "page", page, text] => {
+                fixture.refused_pages.push((number(page), text.to_owned()));
+            }
+            ["refused", "file", text] => fixture.refused = Some(text.to_owned()),
+            _ => panic!("{}: not a manifest line", malformed()),
+        }
+    }
+    assert!(
+        !fixture.sha256.is_empty(),
+        "{}: no sha256 line",
+        manifest.display()
+    );
+    fixture
+}

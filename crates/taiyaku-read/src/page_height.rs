@@ -33,6 +33,8 @@ pub fn median_page_height(path: &Path, format: Format) -> Result<Option<u32>, St
     let mut heights = match format {
         Format::Dir => directory_heights(path)?,
         Format::Zip | Format::Rar => archive_heights(path)?,
+        #[cfg(pdf)]
+        Format::Pdf => archive_heights(path)?,
         Format::EpubReflow => return Ok(None),
         other => {
             return Err(format!(
@@ -90,6 +92,12 @@ fn archive_heights(path: &Path) -> Result<Vec<u32>, String> {
             })?;
             Ok(heights)
         }
+        // Measured by the size rule each page is drawn by, with nothing drawn;
+        // a page the rule cannot measure is skipped, as an unreadable header is.
+        #[cfg(pdf)]
+        Archive::Pdf(held) => Ok((0..held.page_count())
+            .filter_map(|page| crate::pdf::page_height(&held, page))
+            .collect()),
     }
 }
 

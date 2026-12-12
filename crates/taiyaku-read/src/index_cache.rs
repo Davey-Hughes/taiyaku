@@ -26,6 +26,12 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    /// The file's size in bytes when it was stamped.
+    #[cfg(pdf)]
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
     pub(crate) fn from_metadata(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;

@@ -13,7 +13,7 @@ edition = "2024"
 # The lowest rustc that checks every target with every feature, so a
 # dev-dependency's floor counts too: `cargo +<version> check --workspace
 # --all-targets --all-features --locked`. Clippy's MSRV-gated lints read it.
-rust-version = "1.91"
+rust-version = "1.92"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Davey-Hughes/taiyaku"
 authors = ["Davey Hughes"]

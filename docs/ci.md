@@ -9,7 +9,7 @@ to `.github/workflows/`; using the Forgejo path keeps the intent unambiguous.
 | --- | ---- |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
 | `test` | installs `strace` and `libarchive-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the comment guard, `scripts/check-comments.mjs` |
-| `default-features` | the build a plain `cargo build` makes, with no libarchive installed: fails if the default dependency graph reaches `compress-tools`, then `cargo clippy -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR is a feature" |
+| `default-features` | the build a plain `cargo build` makes, with no libarchive installed: fails if the default dependency graph reaches `compress-tools` or any `hayro` crate, then `cargo clippy -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
 | `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after the five above pass**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when its commit is main's tip (a refresh re-pushes, with patched packages, the `sha-<7>` of the commit it built and, at the tip, `:latest`) — see "The image job" |
@@ -74,23 +74,36 @@ convention stays. One rule, denied precisely.
 **It is cheap because `--no-deps` is doing the work**: documenting the
 workspace's own crates and nothing they depend on.
 
-### The default-features job, and why RAR is a feature
+### The default-features job, and why RAR and PDF are features
 
 `taiyaku-read` reads RAR through libarchive, a C library, behind its
-`rar-libarchive` feature. `taiyaku-library`, `taiyaku-serve` and
-`taiyaku-cli` each pass the feature down, and it is off by default, so a
-plain `cargo build` needs neither libarchive nor its headers. `lint` and
-`test` build with `--all-features`, installing `libarchive-dev` from Debian's
-archive for it, and `wasm` builds two crates that never reach `taiyaku-read`,
-so without this job nothing would compile the default build, or run the tests
-that pin how it refuses a RAR: by name, saying this build of taiyaku reads no
-RAR.
+`rar-libarchive` feature, and draws PDF pages through hayro, which is pure
+Rust, behind its `pdf-hayro` feature. `taiyaku-library`, `taiyaku-serve` and
+`taiyaku-cli` each pass both features down, and both are off by default, so a
+plain `cargo build` needs neither libarchive nor its headers, and reads no RAR
+and no PDF. `lint` and `test` build with `--all-features`, installing
+`libarchive-dev` from Debian's archive for it, and `wasm` builds two crates
+that never reach `taiyaku-read`, so without this job nothing would compile the
+default build, or run the tests that pin how it refuses a RAR or a PDF: by
+name, saying this build of taiyaku reads no RAR, or no PDF.
+
+hayro needs nothing installed, so PDF is a feature for another reason: on by
+default, every crate that depends on `taiyaku-read` would have to declare
+`default-features = false` for a build to leave it out, and this job would no
+longer prove the refusal (decision D1 of
+`docs/superpowers/specs/2026-12-09-pdf-reading-design.md`).
 
 `default-features` installs no libarchive, and that is the point. Its first
-step after the tools fails when `cargo tree --workspace -e normal,build,dev`,
-with no features, lists `compress-tools`, and prints the crates that pulled
-it in. The `dev` edges are there because a dev-dependency that turned the
-feature on would link libarchive into every default test build. Then clippy,
+step after the tools fails when `cargo tree --workspace -e normal,build,dev
+--prefix none`, with no features, holds `compress-tools v`, or starts a line
+with a crate whose name starts `hayro` (`hayro`, `hayro-jbig2`,
+`hayro-jpeg2000` and the rest), so a checkout whose path holds `hayro` does
+not trip it, and prints the crates that pulled them in. The `dev` edges are there because a
+dev-dependency that turned either feature on would reach every default test
+build: it would link
+libarchive into it, or compile the PDF backend in and so stop the tests that
+pin a build without one (`cfg(not(pdf))`) from running, without a word. No
+build fails for hayro, so for PDF the guard is the only check. Then clippy,
 the doc-link check and `cargo nextest run --workspace`, all without
 features. `check-all.sh` runs the same steps after the test job's, on a
 machine that has libarchive, so there the guard is what shows the default

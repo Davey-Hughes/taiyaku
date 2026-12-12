@@ -173,6 +173,11 @@ fn run(args: &[String]) -> Result<(), String> {
         print_usage();
         return Ok(());
     }
+    // Every command that reads a PDF holds its documents under this budget;
+    // `serve` reads it with its flag, in `serve_options`.
+    if args.first().is_some_and(|command| command != "serve") {
+        taiyaku_read::set_pdf_memory(pdf_memory(None, &|name| std::env::var(name).ok())?);
+    }
     match args.first().map(String::as_str) {
         Some("align") => align(&args[1..]),
         Some("verify") => verify(&args[1..]),
@@ -205,7 +210,7 @@ fn print_usage() {
     println!(
         "       taiyaku serve  <taiyaku.json>... [--addr HOST:PORT] [--db PATH] [--dictionaries DIR] \
          [--stump-url URL] [--stump-key KEY] [--log-requests FILE] [--refresh-stump] \
-         [--cache DIR] [--cache-max SIZE] [--trusted-proxy CIDR]... [--secure-cookies] \
+         [--cache DIR] [--cache-max SIZE] [--pdf-memory SIZE] [--trusted-proxy CIDR]... [--secure-cookies] \
          [--insecure-cookies] [--allow-web-setup] [--web DIR] [--dirs DIR]..."
     );
     println!("       taiyaku library import <taiyaku.json> [--db PATH]");
@@ -1327,6 +1332,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             "--dirs",
             "--insecure-cookies",
             "--log-requests",
+            "--pdf-memory",
             "--refresh-stump",
             "--secure-cookies",
             "--stump-key",
@@ -1367,6 +1373,8 @@ fn serve(args: &[String]) -> Result<(), String> {
     // What `ServeOptions` carries is read here, before the library is opened,
     // so a mistyped flag or variable is refused for what is actually wrong.
     let options = serve_options(args, &|name| std::env::var(name).ok())?;
+    // Before the imports below, which read the sidecars' members under it.
+    taiyaku_read::set_pdf_memory(options.pdf_memory);
 
     // `taiyaku serve <sidecar>...` imports every path it is handed into the
     // real, on-disk library — through `library::import_canonical`, the same
@@ -1505,6 +1513,7 @@ fn serve_options(
             None => DEFAULT_CACHE_MAX,
         },
     };
+    let pdf_memory = pdf_memory(option_value(args, "--pdf-memory", "a size")?, environment)?;
     // Throws away every work's remembered Stump resolutions before this start
     // resolves them again. The escape hatch for a book added to Stump after a
     // work first resolved, which nothing here notices on its own.
@@ -1522,8 +1531,40 @@ fn serve_options(
         web,
         dirs,
         cache_max,
+        pdf_memory,
         dictionaries: option_value(args, "--dictionaries", "a directory")?.map(PathBuf::from),
     })
+}
+
+/// The bytes of PDF held open at once (PDF spec §4.1): `flag`, the value
+/// given to `serve --pdf-memory`, or else `TAIYAKU_PDF_MEMORY`, which is not
+/// read beside the flag, or else `taiyaku_read::DEFAULT_PDF_MEMORY`. Read as
+/// `--cache-max` is, and refused as it is, naming its source, so a budget
+/// nobody set is never used in place of one that was meant. `0` is refused
+/// too: a budget of nothing would hold one document at a time and say
+/// nothing about it. Accepted in a build that reads no PDF, where it changes
+/// nothing, so one deployment's settings work with either build.
+fn pdf_memory(
+    flag: Option<&str>,
+    environment: &dyn Fn(&str) -> Option<String>,
+) -> Result<u64, String> {
+    let (source, value) = match flag {
+        Some(value) => ("--pdf-memory", value.to_owned()),
+        None => match environment("TAIYAKU_PDF_MEMORY") {
+            Some(value) => ("TAIYAKU_PDF_MEMORY", value),
+            None => return Ok(taiyaku_read::DEFAULT_PDF_MEMORY),
+        },
+    };
+    match cache_size(&value) {
+        Some(0) => Err(format!(
+            "{source} `{value}` is not a budget: give a size above 0"
+        )),
+        Some(bytes) => Ok(bytes),
+        None => Err(format!(
+            "{source} `{value}` is not a size: give a byte count, optionally followed by \
+             K, M, G or T"
+        )),
+    }
 }
 
 /// The cache's cap when neither `--cache-max` nor `TAIYAKU_CACHE_MAX` sets
