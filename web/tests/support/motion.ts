@@ -53,25 +53,41 @@ export const ramp = (from: number, to: number, count: number) =>
     Math.round(from + ((to - from) * (i + 1)) / count),
   )
 
-/** The box around the test's frame, which a drag sizes. */
-export function frameBox(): HTMLElement {
-  const box = window.frameElement?.parentElement
-  if (!box) throw new Error('this file is not running in a frame')
-  return box
+/**
+ * Sizes the test's frame, not the browser window; a side left out keeps its
+ * size. The frame's box reads `--viewport-width` and `--viewport-height`
+ * from the page around it, and `page.viewport` writes them there each time
+ * it is called, even at the size it set last, when it sends nothing to the
+ * browser. So a size written there gives way to the next `page.viewport`.
+ * A size on the frame's own style, or these properties set on the frame
+ * itself, would override them and outlast it.
+ */
+export function sizeFrame(size: { width?: number; height?: number }): void {
+  if (window.parent === window) {
+    throw new Error('this file is not running in a frame')
+  }
+  const sizes = window.parent.document.body.style
+  if (size.width !== undefined) {
+    sizes.setProperty('--viewport-width', `${size.width}px`)
+  }
+  if (size.height !== undefined) {
+    sizes.setProperty('--viewport-height', `${size.height}px`)
+  }
 }
 
 /**
- * Drags the window through `sizes` as a drag's sizes arrive: each is set
- * on the test frame's box from the page around it, in a task between two
+ * Drags the test's frame through `sizes` as a drag's sizes arrive: each
+ * sizes it (`sizeFrame`) from the page around it, in a task between two
  * frames, so each frame lays a new size, and a step that leaves out a side
- * keeps it. `page.viewport` waits for a frame before it answers, so it
- * cannot pace a size a frame. Gives the size each frame was drawn at, from
- * the first to the one that drew the last.
+ * keeps it. Not `page.viewport`: at a new size it goes to Playwright, which
+ * resizes the browser's window as well as the frame and answers when that
+ * is done, not a frame at a time, so it cannot pace one size a frame. Gives
+ * the size each frame was drawn at, from the first to the one that drew
+ * the last.
  */
 export async function dragged(
   sizes: readonly { width?: number; height?: number }[],
 ): Promise<{ width: number; height: number }[]> {
-  const box = frameBox()
   const outer = window.parent
   const seen: { width: number; height: number }[] = []
   let done = false
@@ -85,11 +101,10 @@ export async function dragged(
     let i = 0
     const step = () => {
       if (i === sizes.length) return resolve()
-      const { width, height } = sizes[i]
+      const size = sizes[i]
       i += 1
       outer.setTimeout(() => {
-        if (width !== undefined) box.style.width = `${width}px`
-        if (height !== undefined) box.style.height = `${height}px`
+        sizeFrame(size)
         requestAnimationFrame(step)
       }, 0)
     }
@@ -148,18 +163,25 @@ const SESSION_ORIENTATION = {
 } as const
 
 /**
- * Turns the screen the page reports (`screen.orientation`) over the
- * DevTools session, at the page's size and screen as they are, and puts it
- * back once the test ends. The override is the page's, and stays, for the
- * reason `Cover.browser.test.tsx`'s `atDensity` gives; this frame's view,
- * and its `(orientation: …)`, follow the frame's box instead.
+ * Turns the screen the page reports (`screen.orientation`) over the DevTools
+ * session and puts it back when the test ends, for the reason
+ * `Cover.browser.test.tsx`'s `atDensity` gives. The frame's view and
+ * `(orientation: …)` follow its box instead. Call it once the page has its
+ * size, which a turn sends unless given a `size`: a `page.viewport` to a new
+ * size sends the browser's own metrics over a turn. Give a turn that sizes
+ * the frame past the page's edge that `size`, as a phone's window turns with
+ * its screen: the unscaled frame takes no pointer past the page's edge.
  */
 export async function screenTurns() {
   const { cssLayoutViewport } = await cdp().send('Page.getLayoutMetrics')
-  const as = (type: OrientationType, angle: number) =>
+  const read = {
+    width: cssLayoutViewport.clientWidth,
+    height: cssLayoutViewport.clientHeight,
+  }
+  const as = (type: OrientationType, angle: number, size = read) =>
     cdp().send('Emulation.setDeviceMetricsOverride', {
-      width: cssLayoutViewport.clientWidth,
-      height: cssLayoutViewport.clientHeight,
+      width: size.width,
+      height: size.height,
       screenWidth: screen.width,
       screenHeight: screen.height,
       deviceScaleFactor: devicePixelRatio,
@@ -170,8 +192,10 @@ export async function screenTurns() {
   onTestFinished(async () => {
     await as(type, angle)
   })
-  return (to: 'portrait-primary' | 'landscape-primary') =>
-    as(to, to === 'portrait-primary' ? 0 : 90)
+  return (
+    to: 'portrait-primary' | 'landscape-primary',
+    size?: { width: number; height: number },
+  ) => as(to, to === 'portrait-primary' ? 0 : 90, size)
 }
 
 /** Asks for reduced motion where `on`, and for no preference where not. */

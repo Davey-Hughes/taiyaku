@@ -144,7 +144,7 @@ export default defineConfig(({ isSsrBuild }) => ({
           setupFiles: ['./tests/support/browser-setup.ts'],
           browser: {
             enabled: true,
-            // A factory, not a string: Vitest 4.1 refuses the string form of
+            // A factory, not a string: Vitest refuses the string form of
             // `browser.provider` outright.
             provider: playwright(),
             headless: true,

@@ -22,11 +22,11 @@ import { inProgress } from './support/continueRow'
 import { BROWSE_KEY } from './support/homePage'
 import {
   dragged,
-  frameBox,
   frames,
   ramp,
   screenTurns,
   scrollNeverEnds,
+  sizeFrame,
 } from './support/motion'
 import { beforeUnmount, mount } from './support/mount'
 import { mouse } from './support/mouse'
@@ -279,12 +279,15 @@ async function aFrame() {
 /**
  * The app's routes, signed in as an administrator, under `BrowserRouter`
  * at `path` in this frame's own history, which is put back when the test
- * ends, at a window `width` wide and `height` tall.
+ * ends, at a window `width` wide and `height` tall. `sized`, where given,
+ * runs once the page has that size and before the mount, for the reason
+ * `homePage`'s gives.
  */
 async function app(
   width: number,
   path: string,
   height = 844,
+  sized?: () => Promise<void>,
 ): Promise<HTMLElement> {
   const before = location.href
   onTestFinished(() => {
@@ -293,6 +296,7 @@ async function app(
   })
   history.replaceState(null, '', path)
   await page.viewport(width, height)
+  await sized?.()
   // Declared here for the reason `Gate.test.tsx`'s `probe` gives.
   function Probe() {
     go = useNavigate()
@@ -1400,11 +1404,25 @@ async function phoneAt(
     BROWSE_KEY,
     JSON.stringify({ coverSize, panel, showFullGridTitles }),
   )
-  // The screen first, as a phone's faces one way from the start: the
-  // keeper counts a turn by it.
-  const turn = await screenTurns()
-  await turn(upright ? 'portrait-primary' : 'landscape-primary')
-  const host = await app(upright ? 440 : 956, path, upright ? 956 : 440)
+  // The screen turned before the mount, as a phone's faces one way from
+  // the start: the keeper counts a turn by it. Turned once the page has its
+  // size, the size `screenTurns` reads to turn it at and put back.
+  let turns: Awaited<ReturnType<typeof screenTurns>> | undefined
+  const host = await app(
+    upright ? 440 : 956,
+    path,
+    upright ? 956 : 440,
+    async () => {
+      turns = await screenTurns()
+      await turns(upright ? 'portrait-primary' : 'landscape-primary')
+    },
+  )
+  const turn = turns
+  if (turn === undefined) throw new Error('the screen was not turned')
+  expect(
+    screen.orientation.type,
+    'the screen the page reports after the turn',
+  ).toBe(upright ? 'portrait-primary' : 'landscape-primary')
   const roots = [document.documentElement, document.body]
   for (const root of roots) root.style.overflowAnchor = anchors ? '' : 'none'
   onTestFinished(() => {
@@ -1417,14 +1435,14 @@ async function phoneAt(
   await idle()
   let held = upright
   /**
-   * Turns the phone: `orientationchange` `lead` ms ahead where given, as
-   * iOS sends it, then the screen and the frame's box in one task. iOS sets
-   * its own scroll with the new size (`lands`: the page's top, the same
-   * share of its height, or the same offset as far as the page allows) and
-   * sends the resize event ahead of the frame's observers, where Chromium
-   * sends its own after them: the test does both here, and `afterResize`
-   * runs right after. Gives the size laid, whether the scroll landed, if
-   * the page's end clamped it, and `kept`'s anchor in the first frame laid.
+   * Turns the phone: `orientationchange` `lead` ms ahead where given, as iOS
+   * sends it, then the screen and the window around the frame. Then, in one
+   * task, the frame's box and what iOS does with the new size: it sets its own
+   * scroll (`lands`: the page's top, the same share of its height, or the same
+   * offset as far as the page allows) and sends the resize event ahead of the
+   * frame's observers, where Chromium sends its own after them; `afterResize`
+   * runs right after. Gives the size laid, whether the scroll landed, if the
+   * page's end clamped it, and `kept`'s anchor in the first frame laid.
    */
   const turned = async (
     lands: 'top' | 'share' | 'offset',
@@ -1438,11 +1456,10 @@ async function phoneAt(
       dispatchEvent(new Event('orientationchange'))
       await new Promise((resolve) => setTimeout(resolve, lead))
     }
-    await turn(held ? 'portrait-primary' : 'landscape-primary')
+    const size = { width: held ? 440 : 956, height: held ? 956 : 440 }
+    await turn(held ? 'portrait-primary' : 'landscape-primary', size)
     const first = firstFrame(host, kept)
-    const box = frameBox()
-    box.style.width = `${held ? 440 : 956}px`
-    box.style.height = `${held ? 956 : 440}px`
+    sizeFrame(size)
     const target = {
       top: 0,
       share: Math.round((was.y * root.scrollHeight) / was.height),
@@ -1459,6 +1476,14 @@ async function phoneAt(
     afterResize?.()
     await idle()
     const { off, atEnd } = await first
+    expect(
+      screen.orientation.type,
+      'the screen the page reports after the turn',
+    ).toBe(held ? 'portrait-primary' : 'landscape-primary')
+    expect(
+      `${window.parent.innerWidth} × ${window.parent.innerHeight}`,
+      'the window around the frame after the turn',
+    ).toBe(landed.size)
     return { ...landed, first: { off, atEnd } }
   }
   return { host, turned }
@@ -2229,7 +2254,7 @@ describe.each([
   it('keeps tracking through a height-only resize', async () => {
     const { host } = await upright()
     const fixture = await shownMidPage(host, 0)
-    frameBox().style.height = '900px'
+    sizeFrame({ height: 900 })
     await frames(2)
     const size = `${innerWidth} × ${innerHeight}`
     const moved = await wheelBy(host, 100)

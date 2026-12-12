@@ -22,14 +22,14 @@ export function storedBrowse(): Record<string, unknown> {
 }
 
 /**
- * The home page at `entry` (`/` unless given) inside the shell, in a `width`
- * by `height` window (844 unless given) until the test ends. `coverSize` and
- * the other browse preferences in `browse`, where given, are stored in the
+ * The home page at `entry` inside the shell, in a `width` by `height` window
+ * until the test ends. `browse` and `coverSize`, where given, go into the
  * real `localStorage` before the shell reads them; the shell stores its
- * preferences as it mounts and on every change, so the entry is removed
- * when the test ends either way. `onCommit`, where given, is called for
- * each commit inside `Library`, from a `Profiler` around it; `who` is the
- * account signed in, where given.
+ * preferences as it mounts, so the entry is removed when the test ends either
+ * way. `onCommit` is called for each commit inside `Library`, from a
+ * `Profiler` around it; `who` is the account signed in. `sized` runs after
+ * `page.viewport` and before the mount: a DevTools override goes there, as a
+ * `page.viewport` to a new size sends the browser's own metrics over it.
  */
 export async function homePage({
   width,
@@ -40,6 +40,7 @@ export async function homePage({
   onCommit,
   who,
   routes,
+  sized,
 }: {
   width: number
   height?: number
@@ -50,6 +51,7 @@ export async function homePage({
   who?: Me
   /** Routes beside the home page's, such as the reader's. */
   routes?: ReactNode
+  sized?: () => Promise<void>
 }): Promise<HTMLElement> {
   onTestFinished(() => localStorage.removeItem(BROWSE_KEY))
   const stored = coverSize === undefined ? browse : { ...browse, coverSize }
@@ -58,6 +60,7 @@ export async function homePage({
   const was = [window.innerWidth, window.innerHeight] as const
   onTestFinished(() => page.viewport(...was))
   await page.viewport(width, height)
+  await sized?.()
   let host: HTMLElement | undefined
   await act(async () => {
     host = mount(

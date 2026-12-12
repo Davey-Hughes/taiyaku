@@ -12,6 +12,7 @@ import { Library } from '../src/Library'
 import { homeRead } from '../src/pageReads'
 import { invalidate } from '../src/reads'
 import { NEAR_PX } from '../src/reseatTiming'
+import { forgetScroll } from '../src/scrollKeeper'
 import { Shell } from '../src/Shell'
 import { ABOUT } from './support/about'
 import { deferred, flush, settleUntil } from './support/async'
@@ -963,6 +964,10 @@ async function scrolledThrough({
     })
     await reducedMotion(true)
   }
+  // Each drive's page arrives on the router's first entry, as the drive
+  // before's did: with that page's scroll still kept under it, it would land
+  // there, not at the top the wheel turns it from.
+  forgetScroll()
   const { host, row } = await drawn({
     width: from,
     size: 144,

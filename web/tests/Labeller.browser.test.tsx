@@ -1,5 +1,5 @@
 import { act } from 'react'
-import { userEvent } from '@vitest/browser/context'
+import { userEvent } from 'vitest/browser'
 import { describe, expect, it } from 'vitest'
 // The real stylesheet, which the entry points import and a mounted component
 // otherwise never sees. Without it `getComputedStyle` reports the browser's

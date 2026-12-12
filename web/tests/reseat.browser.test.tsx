@@ -20,7 +20,6 @@ import {
   afterMotion,
   dragged,
   eachFrame,
-  frameBox,
   frames,
   ramp,
   reducedMotion,
@@ -28,6 +27,7 @@ import {
   scripted,
   scriptedIn,
   scrollerOf,
+  sizeFrame,
   wheeledTo,
 } from './support/motion'
 import { beforeUnmount, mount, rerender } from './support/mount'
@@ -737,10 +737,12 @@ describe.each(Object.entries(PAGES))('on %s', (_, { edges, open }) => {
     '%s: each cover starts where it was drawn, and the glide ends clean',
     async (_, drive) => {
       const { legs, interrupted, scroll } = drive(edges)
+      const started: boolean[] = []
       const scrolled: boolean[] = []
       const opened = async () => {
         const drawn = await open(legs[0][0] - 2)
         await wheeledTo(drawn.host, scroll)
+        started.push(innerWidth === legs[0][0] - 2)
         scrolled.push(scrollerOf(drawn.host).scrollTop >= scroll - 1)
         return drawn
       }
@@ -750,16 +752,24 @@ describe.each(Object.entries(PAGES))('on %s', (_, { edges, open }) => {
       await dragging(legs)
       await afterMotion()
       const changes = changesIn(record.frames)
-      // The fixture tells: scrolled down, two changes, the second mid-glide
-      // where asked and needing the browser to scroll the page.
+      // The fixture tells: opened at the width asked and scrolled down, two
+      // changes, the second mid-glide where asked and needing the browser to
+      // scroll the page.
       expect({
+        started,
         scrolled,
         changes: changes.length,
         interrupted: startsOff(record, changes[1]).some(
           (each) => each.gliding && each.glides,
         ),
         moved: movesRow(record, changes[1], lineOf(glided.host)),
-      }).toEqual({ scrolled: [true], changes: 2, interrupted, moved: true })
+      }).toEqual({
+        started: [true],
+        scrolled: [true],
+        changes: 2,
+        interrupted,
+        moved: true,
+      })
       // The browser scrolls the page in the frame the second change lands,
       // the frame S1 reads where each cover starts.
       const [before, at] = record.frames.slice(changes[1] - 1)
@@ -769,7 +779,10 @@ describe.each(Object.entries(PAGES))('on %s', (_, { edges, open }) => {
       expect(landings(record, changes[1], rest.boxes)).toEqual([])
       glided.host.hidden = true
       const still = await stillAfter(opened, () => dragging(legs))
-      expect(scrolled).toEqual([true, true])
+      expect({ started, scrolled }).toEqual({
+        started: [true, true],
+        scrolled: [true, true],
+      })
       expectEndsClean(rest, still)
     },
   )
@@ -1250,7 +1263,7 @@ describe('what snaps', () => {
         // which then lays both.
         const filtered = new MutationObserver(() => {
           filtered.disconnect()
-          frameBox().style.width = `${edge + past}px`
+          sizeFrame({ width: edge + past })
         })
         filtered.observe(list, { childList: true })
         onTestFinished(() => filtered.disconnect())
@@ -1301,6 +1314,10 @@ async function upright() {
   const host = await homeGrid({ width: 440, height: 956, coverSize: 121 })
   const turn = await screenTurns()
   await turn('portrait-primary')
+  expect(
+    screen.orientation.type,
+    'the screen the page reports after the turn',
+  ).toBe('portrait-primary')
   await expect
     .poll(() => host.querySelectorAll('.continue ul > li').length)
     .toBe(12)
@@ -1309,17 +1326,24 @@ async function upright() {
 }
 
 /**
- * Turns the phone on its side: the screen the page reports, and the frame's
- * box to 956 × 440, changed in one task.
+ * Turns the phone on its side: the screen the page reports and the window
+ * around the frame, and the frame's box to 956 × 440, changed in one task.
  */
 async function sideways(turn: Awaited<ReturnType<typeof upright>>['turn']) {
-  const box = frameBox()
+  const size = { width: 956, height: 440 }
   await act(async () => {
-    const turning = turn('landscape-primary')
-    box.style.width = '956px'
-    box.style.height = '440px'
+    const turning = turn('landscape-primary', size)
+    sizeFrame(size)
     await turning
   })
+  expect(
+    screen.orientation.type,
+    'the screen the page reports after the turn',
+  ).toBe('landscape-primary')
+  expect(
+    `${window.parent.innerWidth} × ${window.parent.innerHeight}`,
+    'the window around the frame after the turn',
+  ).toBe('956 × 440')
 }
 
 /**
@@ -1527,12 +1551,13 @@ describe('what a frame reads', () => {
     "reads as much per frame at the fixture's covers as at about 500, %s",
     async (_, from, widths, changes) => {
       const most: number[] = []
-      const drawn: [number, boolean, boolean][] = []
+      const drawn: [number, boolean, boolean, boolean][] = []
       for (const count of [60, 500]) {
         const host = await gridOf(count, from)
         const list = need(host, 'main .grid')
         await frames(2)
         const columns = columnsOfList(list)
+        const wide = innerWidth === from
         const seen = list.getBoundingClientRect().top < innerHeight
         const reads = readsByFrame()
         await act(async () => {
@@ -1541,16 +1566,17 @@ describe('what a frame reads', () => {
         most.push(Math.max(...reads()))
         drawn.push([
           list.children.length,
+          wide,
           seen,
           columnsOfList(list) !== columns,
         ])
         gone(host)
       }
-      // The fixture tells: each page drew its covers, its list started in
-      // view, and its drag changed the columns where asked.
+      // The fixture tells: each page drew its covers at the width asked, its
+      // list started in view, and its drag changed the columns where asked.
       expect(drawn).toEqual([
-        [60, true, changes],
-        [500, true, changes],
+        [60, true, true, changes],
+        [500, true, true, changes],
       ])
       expect(most[0]).toBeGreaterThan(0)
       expect(most[1]).toBe(most[0])

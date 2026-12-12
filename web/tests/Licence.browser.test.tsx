@@ -624,6 +624,9 @@ describe('Licence’s links', () => {
     await page.viewport(width, 844)
     const host = await settle(inShell(<Licence />))
     await document.fonts.ready
+    // The fixture tells: the page is at its top, where its links are drawn,
+    // so the middle of each is in view to press.
+    expect(scrollY, 'the page’s scroll when its links are measured').toBe(0)
     const links = [
       ...host.querySelectorAll('.back a, nav[aria-label="Contents"] a'),
     ]
