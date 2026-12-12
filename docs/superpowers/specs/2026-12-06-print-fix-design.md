@@ -72,6 +72,10 @@ a library for the first time makes neither due, so their pair is never scored.
   whenever the run's largest part is a large page; a page in no run is still decoded
   alone (`docs/notes.md`, "Print fix PR 2: the server change (2026-12-11)", "What
   ships").*
+  *Corrected 2026-12-12 again, for O857: a run joins only up to 2^26 px
+  (`fingerprint::STRIP_RUN_PIXELS`), and holds the large-page lock by what its parts
+  and joined page decode to, from before its first part decodes until the joined page
+  is described (`docs/notes.md`, "O857: a strip run's bound (2026-12-12)").*
 - **History.** Per-page cropping was measured twice and made pairs worse
   (`notes.md:872-879`, `:1444-1450`), which is why `common_border`'s comment
   rejects it. Those were slot and run counts, not V or C, under a crop rule the notes

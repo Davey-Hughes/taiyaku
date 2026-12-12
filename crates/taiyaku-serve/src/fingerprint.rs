@@ -18,6 +18,11 @@ use taiyaku_read::{MAX_DECODE_ALLOC, Page};
 /// either, so a row stored another way is read again. At 2 the algorithm
 /// joins a strip run into one page ([`tight_strip_runs`]) and the layout
 /// gains the `CONTINUED` record that keeps a record per entry.
+///
+/// The cap ([`STRIP_RUN_PIXELS`]) left it at 2: no run the join keeps in the
+/// material it was measured on comes near the cap, and a file whose reads
+/// died for memory is stored unreadable for its build alone, so the next
+/// build reads it again (O638; `docs/notes.md`, "O857: a strip run's bound").
 pub const VERSION: u32 = 2;
 
 /// Hash grid edge. 16 gives the 256 bits `PageHash` carries.
@@ -26,7 +31,8 @@ const GRID: u32 = 16;
 /// At or above this encoded size, a page's decode, a file's hash or a folder
 /// page's hash runs on its own: in the server one at a time across the store,
 /// every fingerprint worker sharing one lock (`fingerprint_pass`'s
-/// `LargePages`), and in the CLI, for a decode, outside its parallel batch.
+/// `LargePages`), as does a strip run at or above it in what it decodes to
+/// ([`strip_run_bytes`]); in the CLI, for a decode, outside its parallel batch.
 ///
 /// Archival scans exist whose pages decode to hundreds of megabytes each
 /// (`docs/notes.md`, "Art books cannot be aligned, and the solver does not say
@@ -287,10 +293,10 @@ pub fn fingerprint(page: &GrayImage) -> PageHash {
     PageHash(words)
 }
 
-/// The strip join's runs, as ranges of entries, each at least two long: a
-/// band, an image wider than tall, with its exact repeats, then a last image
-/// cut from it (`is_cut`); a band that does not repeat joins only when some
-/// other image of the file, of any width or shape, is cut at the band's height.
+/// The strip join's runs, as ranges of entries, each at least two long and at
+/// most [`STRIP_RUN_PIXELS`] in pixels: a band, an image wider than tall, with
+/// its exact repeats, then a last image cut from it (`is_cut`); a lone band
+/// joins only when another image, of any width, is cut at the band's height.
 ///
 /// Two whole pages printed apart can differ by a few rows, which is no cut;
 /// and a lone landscape page followed by a shorter banner looks like a band
@@ -301,8 +307,34 @@ pub fn tight_strip_runs(sizes: &[(u32, u32)]) -> Vec<Range<usize>> {
     runs_joining(sizes, |run| {
         let (band, tail) = (sizes[run.start], sizes[run.end - 1]);
         let repeated = run.len() > 2;
-        is_cut(band, tail) && (repeated || height_cut_outside(sizes, band.1, run))
+        is_cut(band, tail)
+            && (repeated || height_cut_outside(sizes, band.1, run))
+            && run_pixels(&sizes[run.clone()]) <= STRIP_RUN_PIXELS
     })
+}
+
+/// The most pixels a strip run joins at. A run's decoded parts and its joined
+/// page are held at once, and a band takes every repeat that follows it, so
+/// without a cap a file of many small bands has no bound on what its join
+/// holds (O857). A run over it does not join: each of its entries is a page
+/// of its own.
+pub const STRIP_RUN_PIXELS: u64 = 1 << 26;
+
+/// A run's pixels, its parts' width × height summed in `u64` and saturating,
+/// so that no run of `u32` sizes wraps under the cap.
+fn run_pixels(run: &[(u32, u32)]) -> u64 {
+    (run.iter()).fold(0, |sum, &(width, height)| {
+        sum.saturating_add(u64::from(width) * u64::from(height))
+    })
+}
+
+/// The bytes `run`'s sizes decode to while it joins: its parts and its joined
+/// page, a byte a pixel each in greyscale, so twice its pixels, and
+/// `usize::MAX` where that does not fit. The read takes the large-page lock
+/// by it, so a run of many small parts locks as one large page does.
+#[must_use]
+pub fn strip_run_bytes(run: &[(u32, u32)]) -> usize {
+    usize::try_from(run_pixels(run).saturating_mul(2)).unwrap_or(usize::MAX)
 }
 
 /// The runs `sizes` holds: each band, an image wider than tall, takes its

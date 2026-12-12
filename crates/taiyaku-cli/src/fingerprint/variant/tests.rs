@@ -77,6 +77,16 @@ fn a_and_b_keep_the_rule_they_were_measured_with() {
     assert_eq!(strip_runs(&[(1568, 1145), (1568, 563)]), vec![0..2]);
 }
 
+/// The pixel cap is the tightened rule's alone: A and B join a run far over
+/// it, as the rule they were measured with does.
+#[test]
+fn the_measured_rule_keeps_no_cap() {
+    let sizes = [vec![(100, 50); 20_000], vec![(100, 10)]].concat();
+    assert_eq!(strip_runs(&sizes), vec![0..20_001]);
+    let none: Vec<Range<usize>> = vec![];
+    assert_eq!(tight_strip_runs(&sizes), none);
+}
+
 #[test]
 fn the_ink_box_is_the_rows_and_columns_with_one_percent_of_pixels_below_128() {
     assert_eq!(
@@ -395,6 +405,53 @@ fn a_large_unit_keeps_its_place_in_reading_order() {
         print(&one_alone),
         print(&in_order),
         "each page prints alike whether its unit is described alone or in order"
+    );
+}
+
+/// A unit goes alone by the bytes it holds at its largest, as the server's
+/// read takes its lock: a page by its encoded bytes, and a strip run by what
+/// its parts and joined page decode to, or its largest part where that is
+/// more. A run's smallest form is two entries.
+#[test]
+fn a_unit_is_sized_by_its_largest_page_and_a_run_by_what_it_decodes_to() {
+    let mut pages: Vec<Page> = [(300, 200), (300, 200), (300, 200), (300, 60)]
+        .into_iter()
+        .zip(0..)
+        .map(|(size, i)| page(i, size, [0; 4], i + 1))
+        .collect();
+    let sizes: Vec<(u32, u32)> = (pages.iter())
+        .map(|page| page_size(&page.bytes).expect("a header"))
+        .collect();
+    assert_eq!(sizes, [(300, 200), (300, 200), (300, 200), (300, 60)]);
+    let encoded: Vec<usize> = pages.iter().map(|page| page.bytes.len()).collect();
+    for (entry, bytes) in encoded.iter().enumerate() {
+        assert!(
+            *bytes < 120_000,
+            "the fixture: entry {entry} encodes to {bytes}, under a 300x200 page's pixels doubled"
+        );
+    }
+
+    assert_eq!(
+        unit_bytes(&pages, &sizes, &(0..1)),
+        encoded[0],
+        "a page by its encoded bytes"
+    );
+    assert_eq!(
+        unit_bytes(&pages, &sizes, &(2..4)),
+        156_000,
+        "a run of two by what it decodes to"
+    );
+    assert_eq!(
+        unit_bytes(&pages, &sizes, &(1..4)),
+        276_000,
+        "a run of three by what it decodes to"
+    );
+
+    pages[2].bytes.resize(300_000, 0);
+    assert_eq!(
+        unit_bytes(&pages, &sizes, &(1..4)),
+        300_000,
+        "a run by its largest part where that is more"
     );
 }
 
