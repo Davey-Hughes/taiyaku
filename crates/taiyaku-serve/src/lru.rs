@@ -40,7 +40,7 @@ where
     /// newest either way. Never evicts, so a cache of slots filled after they
     /// are put, which a request waits on, evicts with
     /// [`Self::evict_oldest_where`] once one is filled.
-    pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &V {
+    pub(crate) fn get_or_insert_with(&mut self, key: &K, make: impl FnOnce() -> V) -> &V {
         let tick = self.next_tick();
         self.map
             .entry(key.clone())
@@ -48,7 +48,7 @@ where
             .or_insert_with(|| (make(), tick));
         self.order.push_back((key.clone(), tick));
         self.compact_if_needed();
-        &self.map[&key].0
+        &self.map[key].0
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V) {

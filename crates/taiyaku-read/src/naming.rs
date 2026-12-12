@@ -80,6 +80,7 @@ fn tokenize(name: &str, numbers: NumberMode) -> Vec<Token> {
 /// (`[2015] ONE PIECE v077`) must not be read as the volume. Re-expressing it
 /// as a default regex would be a second implementation of this behaviour, and
 /// it would drift.
+#[must_use]
 pub fn volume_number(name: &str) -> Option<u32> {
     const MARKERS: [&str; 4] = ["vol.", "vol", "v", "第"];
 
@@ -298,6 +299,7 @@ fn marked_at(chars: &[char], markers: &[Marker], from: usize) -> Option<(f64, us
 ///
 /// Any other layout whose volumes carry no marker is served by a `regex`
 /// rule, which is what the rule layer's escape hatch is for.
+#[must_use]
 pub fn volume_number_marked(name: &str) -> Option<f64> {
     marked_number(name, &VOLUME_MARKERS).or_else(|| leading_number(name))
 }
@@ -370,6 +372,7 @@ const PART_MARKERS: [Marker; 3] = [
 /// volume, so a part this misses hides its pages behind another copy. The
 /// markers must start a word, as every [`marked_number`] marker does:
 /// `Rampart3` ends in `part` and `Concept2` in `pt`, and neither is a part.
+#[must_use]
 pub fn part_number(name: &str) -> Option<f64> {
     let chars: Vec<char> = name.chars().collect();
     let Some((_, end)) = marked_at(&chars, &VOLUME_MARKERS, 0) else {
@@ -472,6 +475,7 @@ fn part_of_parts(chars: &[char], opens: std::ops::Range<usize>) -> Option<f64> {
 /// The boundary test is ASCII-only on purpose: `第7話` must keep working when
 /// it follows a kanji, and `char::is_alphanumeric` would reject that, since
 /// every kanji is alphanumeric to Unicode.
+#[must_use]
 pub fn chapter_number(name: &str) -> Option<f64> {
     marked_number(name, &CHAPTER_MARKERS)
 }

@@ -557,6 +557,10 @@ pub(crate) struct WorkEdit {
     series: Option<librarydoc::SeriesInfo>,
 }
 
+#[expect(
+    clippy::similar_names,
+    reason = "saved is one save's outcome and saves holds every one"
+)]
 pub(crate) async fn patch_work(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -728,7 +732,7 @@ pub(crate) async fn patch_edition(
 /// and rewrites from the filename — and `write_chapters`'s own doc comment is
 /// where the protected values (`hand`, `comicinfo`) are named. A client that
 /// could send `chapter_source: "comicinfo"` alongside a number a person typed
-/// would be able to launder the one into the other, and spec G's AniList sync
+/// would be able to launder the one into the other, and spec G's `AniList` sync
 /// will need to know which claim it actually has.
 ///
 /// Touches exactly one document, so `why` in the answer is [`edit_work`]'s
@@ -831,7 +835,7 @@ fn apply_series_edit(doc: &mut LibraryDoc, edit: &SeriesEdit) {
         doc.series.reading = Some(reading);
     }
     if let Some(tags) = &edit.tags {
-        doc.tags = tags.clone();
+        doc.tags.clone_from(tags);
     }
     if let Some(external) = &edit.external {
         doc.external = external.clone();
@@ -873,6 +877,10 @@ fn apply_series_edit(doc: &mut LibraryDoc, edit: &SeriesEdit) {
 /// **`why` in the answer is always a JSON array** — [`merge_worst_case`]'s own
 /// doc comment has the shape — carrying as many reasons as occurred across
 /// every work in the series, never collapsed to the last one.
+#[expect(
+    clippy::similar_names,
+    reason = "saved is one save's outcome and saves holds every one"
+)]
 pub(crate) async fn patch_series(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,

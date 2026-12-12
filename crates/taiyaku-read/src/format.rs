@@ -105,7 +105,7 @@ impl Format {
     /// `Unknown`, which is no container at all. **RAR is refused on licence,
     /// not on difficulty**, so only a build with the `rar-libarchive` feature
     /// admits it, through libarchive's own BSD-2-Clause RAR readers: taiyaku is
-    /// GPL-3.0-or-later, and RARLAB's UnRAR source, which `unrar` builds and
+    /// GPL-3.0-or-later, and RARLAB's `UnRAR` source, which `unrar` builds and
     /// `unrar-rs` incorporates, carries a restriction the GPL does not allow a
     /// distributor to add.
     /// `docs/superpowers/specs/2026-09-15-o90-unreadable-attribution-design.md`

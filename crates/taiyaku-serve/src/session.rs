@@ -918,6 +918,16 @@ pub(crate) async fn claim(
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<LoginBody>,
 ) -> Response {
+    /// What the claim's blocking half came to.
+    enum Claimed {
+        /// Claimed, and signed in with this session token.
+        Token(String),
+        /// The caller's own mistake, in the store's sentence.
+        Unusable(String),
+        /// Anything else, answered as a claimed server is.
+        Shut,
+    }
+
     if !state.auth.allow_web_setup {
         return shut();
     }
@@ -942,16 +952,6 @@ pub(crate) async fn claim(
         "WARNING: --allow-web-setup served a claim attempt. Anyone who can reach this \
          server can claim it until an admin exists."
     );
-
-    /// What the claim's blocking half came to.
-    enum Claimed {
-        /// Claimed, and signed in with this session token.
-        Token(String),
-        /// The caller's own mistake, in the store's sentence.
-        Unusable(String),
-        /// Anything else, answered as a claimed server is.
-        Shut,
-    }
 
     let secure_cookies = state.auth.secure_cookies;
     let claimed = tokio::task::spawn_blocking(move || {
@@ -1058,7 +1058,7 @@ pub(crate) fn refuse_a_device_credential(extensions: &axum::http::Extensions) ->
 /// rides every page request, reach the rule editor, the roots API,
 /// `DELETE /api/library/roots/{id}` — which spec C4 §2 calls the most
 /// destructive action in the product — the proposals inbox, and the four
-/// metadata PATCHes. [`refuse_a_device_credential`] closes the same shape for
+/// metadata `PATCH`es. [`refuse_a_device_credential`] closes the same shape for
 /// the self-service account routes, and this gate closes it for the
 /// administrative ones (O93).
 ///

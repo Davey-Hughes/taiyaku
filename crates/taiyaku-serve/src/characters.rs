@@ -74,7 +74,7 @@ pub(crate) async fn get_characters(
             .into_response(),
         Err(why) => crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the characters of {what} could not be read"),
+            &format!("the characters of {what} could not be read"),
             &why,
         ),
     }

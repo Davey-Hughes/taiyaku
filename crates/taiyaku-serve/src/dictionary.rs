@@ -71,7 +71,7 @@ fn entries_json(found: Vec<taiyaku_library::dictionary::Found>) -> Vec<serde_jso
 fn unreadable(why: &str) -> Response {
     crate::routes::answered_and_logged(
         StatusCode::INTERNAL_SERVER_ERROR,
-        "the dictionary could not be read".into(),
+        "the dictionary could not be read",
         why,
     )
 }

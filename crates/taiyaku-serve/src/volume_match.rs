@@ -28,6 +28,7 @@ pub const LONG_RUN: u32 = 4;
 pub const SCORER_VERSION: u32 = 1;
 
 /// Bits differing between two hashes, 0 to 256.
+#[must_use]
 pub fn hamming(a: PageHash, b: PageHash) -> u32 {
     a.0.iter()
         .zip(b.0.iter())
@@ -37,6 +38,7 @@ pub fn hamming(a: PageHash, b: PageHash) -> u32 {
 
 /// Whether a slot can say anything: a blank or solid page hashes to nearly
 /// all zeros or all ones and sits near every other blank page.
+#[must_use]
 pub fn informative(h: PageHash) -> bool {
     let ones: u32 = h.0.iter().map(|word| word.count_ones()).sum();
     (8..=248).contains(&ones)
@@ -55,6 +57,7 @@ pub struct Slots {
 /// without halves keeps its whole hash rather than giving nothing. A slot
 /// names its page by the page's first archive entry, so the runs and spans
 /// stored from it name what a reader opens, as the file's page count does.
+#[must_use]
 pub fn slots(prints: &[PagePrint], direction: Direction) -> Slots {
     let dimensions: Vec<(u32, u32)> = prints.iter().map(|p| (p.width, p.height)).collect();
     let flags = taiyaku_core::spread_flags(&dimensions);
@@ -133,6 +136,13 @@ pub struct Scored {
 /// file names it first; equal lengths put the smaller key first. Both lookups
 /// score with this, so a change to what it gives must raise both
 /// [`SCORER_VERSION`] and `chapter_match::CHAPTER_SCORER_VERSION`.
+///
+/// # Panics
+///
+/// Panics if either side holds more than `u32::MAX` slots. In the match pass
+/// it cannot: its slots come from a stored fingerprint blob
+/// (`match_pass::prints_of`), at least 41 bytes a page and at most two slots a
+/// page, and SQLite holds no blob of 2^31 bytes.
 pub fn score(x: (&str, &Slots), y: (&str, &Slots)) -> Scored {
     let swapped = (y.1.hashes.len(), y.0) < (x.1.hashes.len(), x.0);
     let (a, b) = if swapped {
@@ -216,6 +226,7 @@ pub struct Entry {
 /// digest and then position. Files tied on votes go to the query's series,
 /// then its volume, then the smaller digest, so names order candidates but
 /// never change a count.
+#[must_use]
 pub fn leaders(entries: &[Entry], query: usize) -> Vec<usize> {
     let q = &entries[query];
     let others = (entries.iter().enumerate())
@@ -269,6 +280,7 @@ pub(crate) fn votes<'a>(
 /// own pages, nearer than a translation's on each, so offered to a volume it
 /// takes the votes the volume's partner needs, while its V against one volume
 /// is only that volume's share of its pages (copies spec §2).
+#[must_use]
 pub fn same_shape(candidate: &Entry, query: &Entry) -> bool {
     candidate.volume_end == query.volume_end
         && (query.volume_end.is_none() || candidate.volume == query.volume)
@@ -276,7 +288,7 @@ pub fn same_shape(candidate: &Entry, query: &Entry) -> bool {
 
 /// Whether a candidate shares the query's series or volume. A query without
 /// one shares it with no file, though the file lacks it too.
-pub(crate) fn same<T: PartialEq>(candidate: Option<T>, query: Option<T>) -> bool {
+pub(crate) fn same<T: PartialEq + Copy>(candidate: Option<T>, query: Option<T>) -> bool {
     query.is_some() && candidate == query
 }
 

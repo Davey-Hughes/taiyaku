@@ -156,11 +156,10 @@ impl IntoResponse for NoAnswer {
             Self::Missing(id) => {
                 (StatusCode::NOT_FOUND, format!("there is no proposal {id}")).into_response()
             }
-            Self::Refused(why) => (StatusCode::CONFLICT, why).into_response(),
+            Self::Refused(why) | Self::Busy(why) => (StatusCode::CONFLICT, why).into_response(),
             Self::Failed(why) => crate::routes::store_failed(&why),
             Self::Unusable(why) => (StatusCode::BAD_REQUEST, why).into_response(),
             Self::Absent(why) => (StatusCode::NOT_FOUND, why).into_response(),
-            Self::Busy(why) => (StatusCode::CONFLICT, why).into_response(),
         }
     }
 }

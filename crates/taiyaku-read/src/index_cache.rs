@@ -86,9 +86,9 @@ struct DirStamp {
 
 impl DirStamp {
     fn capture(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
         Some(Self {
             path: path.to_path_buf(),
             modified: meta.modified().ok(),
@@ -98,11 +98,11 @@ impl DirStamp {
     }
 
     fn matches(&self) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         let Ok(meta) = fs::metadata(&self.path) else {
             return false;
         };
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
         let mod_ok = meta.modified().ok() == self.modified;
         #[cfg(unix)]
         {

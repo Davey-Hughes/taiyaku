@@ -983,36 +983,19 @@ fn a_hand_run_whose_target_precedes_a_piece_does_not_evict_it() {
 }
 
 /// `carry_hand_runs` splits solved runs around a hand run's **source**
-/// span, and must also deal with a solved piece's **target** landing on a
-/// slot a hand run already claims. The unchanged-spoke fixture used
-/// everywhere else in this file hides the collision, because `correct`
-/// also hand-marks the slot it displaced, and that mark carries across and
-/// neutralises the old owner — but only while the fresh solve agrees with
-/// the old one about where everything goes. Re-solving with a genuinely
-/// different run shape (as a newer solver or a different `floor` would)
-/// does not agree: here, a fresh solve shifted by one slot from the run
-/// the hand corrections were made against.
+/// span, and must also handle a solved piece's **target** landing on a slot
+/// a hand run already claims. The unchanged-spoke fixture used elsewhere in
+/// this file hides that collision: the hand mark `correct` puts on the slot
+/// it displaced carries across and neutralises the old owner, but only
+/// while the fresh solve agrees with the old one. Here the fresh solve is
+/// shifted by one slot, as a newer solver or a different `floor` could make it.
 ///
-/// Without that handling, slot `a` 10 would keep the counterpart (`b` 9)
-/// the fresh solve's own offset gives it, even though the hand run at `a` 5
-/// already claims `b` 9 — the exact collision `correct_runs` exists to
-/// prevent. `b` 9 would then answer `a` 5 one way and `a` 10 the other,
-/// which is the silent page move `notes.md`'s "swapping must not
-/// round-trip through the alignment" is about.
+/// Unhandled, slot `a` 10 would keep `b` 9 from the fresh solve's offset
+/// though the hand run at `a` 5 claims it, the collision `correct_runs`
+/// exists to prevent, and `b` 9 would answer `a` 5 one way and `a` 10 the
+/// other: the silent page move of `notes.md`'s "swapping must not
+/// round-trip through the alignment".
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "reproduces one specific collision (C2) end to end: hand-correct a slot, \
-                  build a fresh solve shaped differently enough to disagree with the hand \
-                  runs, merge it in, then check five separate resolve() outcomes — the \
-                  corrected slot, the slot it displaced, the slot the fresh solve's own offset \
-                  would have collided on, the fresh solve's own gap, and two ordinary \
-                  untouched slots. Every assertion reads against the same `fresh` fixture \
-                  built earlier in the function; splitting the checks into a second function \
-                  would need that fixture and the merge result passed across the boundary \
-                  without shrinking what a reader has to hold to see the collision the test \
-                  exists to catch."
-)]
 fn carrying_hand_runs_across_a_reshaped_solve_evicts_the_collision() {
     let mut s = two_edition();
     s.correct(

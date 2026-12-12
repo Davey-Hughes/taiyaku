@@ -37,6 +37,10 @@ pub const LARGE_PAGE_BYTES: usize = 32 * 1024 * 1024;
 /// `MAX_DECODE_ALLOC`. Guessing through `ImageReader` is what reaches the
 /// JPEG XL hooks `crate::jxl::register` installs; `image::load_from_memory`
 /// neither reaches them nor takes limits.
+///
+/// # Errors
+///
+/// A page that does not decode within `MAX_DECODE_ALLOC`, in the decoder's words.
 pub fn decode_page(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
@@ -48,6 +52,10 @@ pub fn decode_page(bytes: &[u8]) -> Result<image::DynamicImage, String> {
 }
 
 /// Decode an encoded page to greyscale.
+///
+/// # Errors
+///
+/// As [`decode_page`].
 pub fn decode_luma(bytes: &[u8]) -> Result<GrayImage, String> {
     Ok(decode_page(bytes)?.to_luma8())
 }
@@ -75,6 +83,7 @@ impl Border {
     /// The larger rather than the smaller: the smaller is the mismeasurement. The
     /// exposure is a page with a genuine one-sided margin, where this over-crops
     /// the other side. Capped at a quarter per side by `flat_border`.
+    #[must_use]
     pub fn symmetric(self) -> Self {
         let horizontal = self.left.max(self.right);
         let vertical = self.top.max(self.bottom);
@@ -110,6 +119,7 @@ pub fn border_sample(page_count: usize) -> impl Iterator<Item = usize> {
 /// The border a file's measured pages agree on: each side's median, the upper
 /// of the two middles when the count is even, evened up by
 /// [`Border::symmetric`]. No measurement gives no border.
+#[must_use]
 pub fn median_border(seen: &[Border]) -> Border {
     if seen.is_empty() {
         return Border::default();
@@ -152,6 +162,7 @@ pub fn median_border(seen: &[Border]) -> Border {
 /// single full-bleed page — a cover, typically the first thing sampled — has no
 /// border at all and drops the minimum to zero, cancelling the trim for the
 /// entire member. A median survives a handful of such pages.
+#[must_use]
 pub fn common_border(pages: &[Page]) -> Border {
     let seen: Vec<Border> = border_sample(pages.len())
         .filter_map(|i| decode_luma(&pages[i].bytes).ok())
@@ -162,6 +173,7 @@ pub fn common_border(pages: &[Page]) -> Border {
 
 /// `page` less `border`; the page whole when the border is zero or would
 /// leave it no width or no height.
+#[must_use]
 pub fn crop(page: &GrayImage, border: Border) -> GrayImage {
     let (w, h) = page.dimensions();
     let width = w.saturating_sub(border.left + border.right);
@@ -174,6 +186,7 @@ pub fn crop(page: &GrayImage, border: Border) -> GrayImage {
 }
 
 /// How many flat lines sit at each edge of one page.
+#[must_use]
 pub fn flat_border(page: &GrayImage) -> Border {
     /// How much a line may vary and still count as flat.
     const FLAT: u8 = 2;
@@ -227,6 +240,7 @@ pub fn flat_border(page: &GrayImage) -> Border {
 /// half hashed too when the page is wider than tall, as a joined spread is
 /// matched half by half against two single pages. It spans one entry; the
 /// caller that joined a run into `raw` gives it the run's length.
+#[must_use]
 pub fn describe_page(raw: &GrayImage, border: Border) -> PagePrint {
     let luma = &crop(raw, border);
     let (width, height) = luma.dimensions();
@@ -255,6 +269,7 @@ pub fn describe_page(raw: &GrayImage, border: Border) -> PagePrint {
 /// Chosen over a DCT-based perceptual hash because at equal width the two
 /// scored within noise of each other on the corpus, and this one needs
 /// no transform.
+#[must_use]
 pub fn fingerprint(page: &GrayImage) -> PageHash {
     let small =
         image::imageops::resize(page, GRID + 1, GRID, image::imageops::FilterType::Lanczos3);
@@ -396,6 +411,7 @@ const CONTINUED: u8 = 3;
 /// and right halves' hashes the same way, all little-endian. A joined page's
 /// record is followed by a `CONTINUED` record per further entry, so the
 /// blob keeps one record per archive entry, as the file's page count does.
+#[must_use]
 pub fn encode(pages: &[Option<PagePrint>]) -> Vec<u8> {
     let mut blob = Vec::new();
     for page in pages {
