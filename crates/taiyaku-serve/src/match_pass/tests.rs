@@ -996,7 +996,7 @@ fn planted_beside_a_document_gap(fixture: &Fixture, files: &[File]) -> (Arc<Libr
         let top = fixture.join("documented");
         let series = top.join("Documented");
         std::fs::create_dir_all(&series).expect("makes the series directory");
-        cbz_pages(&series, "Documented v01.cbz", 3, 0);
+        let _ = cbz_pages(&series, "Documented v01.cbz", 3, 0);
         let root = scan::add_root(&conn, &top).expect("adds the directory");
         scan::scan_root(&conn, &root).expect("walks it");
         conn.execute(
@@ -1103,7 +1103,7 @@ fn an_english_volume_and_its_raw(fixture: &Fixture) -> (Arc<Library>, String, St
             let at = fixture.join(name);
             let (dir, archive) = file.rsplit_once('/').expect("a file in a directory");
             std::fs::create_dir_all(at.join(dir)).expect("makes the volume's directory");
-            cbz_pages(&at.join(dir), archive, 3, seed);
+            let _ = cbz_pages(&at.join(dir), archive, 3, seed);
             let root = scan::add_root_in(&conn, &at, scan::InLibrary::Named("Manga"))
                 .expect("adds the directory");
             conn.execute(
@@ -1607,7 +1607,7 @@ pub(super) fn scanned_with_prints_in(
             let at = fixture.join(name);
             let (dir, archive) = file.rsplit_once('/').expect("a file in a directory");
             std::fs::create_dir_all(at.join(dir)).expect("makes the series' directory");
-            cbz_pages(&at.join(dir), archive, entries(prints), seed);
+            let _ = cbz_pages(&at.join(dir), archive, entries(prints), seed);
             if roots.contains_key(name) {
                 continue;
             }

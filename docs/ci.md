@@ -9,7 +9,7 @@ to `.github/workflows/`; using the Forgejo path keeps the intent unambiguous.
 | --- | ---- |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
 | `test` | installs `strace` and `libarchive-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the comment guard, `scripts/check-comments.mjs` |
-| `default-features` | the build a plain `cargo build` makes, with no libarchive installed: fails if the default dependency graph reaches `compress-tools` or any `hayro` crate, then `cargo clippy -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" |
+| `default-features` | the build a plain `cargo build` makes, with no libarchive installed: fails if the default dependency graph reaches `compress-tools` or any `hayro` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
 | `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after the five above pass**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when its commit is main's tip (a refresh re-pushes, with patched packages, the `sha-<7>` of the commit it built and, at the tip, `:latest`) — see "The image job" |
@@ -104,12 +104,15 @@ build: it would link
 libarchive into it, or compile the PDF backend in and so stop the tests that
 pin a build without one (`cfg(not(pdf))`) from running, without a word. No
 build fails for hayro, so for PDF the guard is the only check. Then clippy,
-the doc-link check and `cargo nextest run --workspace`, all without
-features. `check-all.sh` runs the same steps after the test job's, on a
-machine that has libarchive, so there the guard is what shows the default
-graph does without it; and it refuses to start at all without libarchive's
-development files (`pkg-config libarchive`), naming the packages to install,
-because the lint and test jobs need them.
+clippy's pedantic lints on production code, the doc-link check and
+`cargo nextest run --workspace`, all without features. Of the two pedantic
+steps, only this job's compiles the production code under `taiyaku-read`'s
+`#[cfg(not(rar))]` and `#[cfg(not(pdf))]`, since the `lint` job's builds with
+every feature on, which compiles that code out. `check-all.sh` runs the same steps after the test
+job's, on a machine that has libarchive, so there the guard is what shows the
+default graph does without it; and it refuses to start at all without
+libarchive's development files (`pkg-config libarchive`), naming the packages
+to install, because the lint and test jobs need them.
 
 `compress-tools` comes from the owner's fork on GitHub, pinned by commit in
 the workspace's `[patch.crates-io]` until a release carries its fixes (O382).
@@ -2667,7 +2670,11 @@ The `lint` job's last step, Clippy (pedantic), and its mirror at the end of
 cargo clippy --workspace --lib --bins --all-features -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
 ```
 
-and fail on a pedantic site in production code.
+and fail on a pedantic site in production code. The `default-features` job's
+Clippy (pedantic) step, and its mirror in `check-all.sh`'s block for that job,
+run the same command without `--all-features`, because a build with every
+feature on compiles out the code a feature turns off, such as `taiyaku-read`'s
+`#[cfg(not(rar))]` arms (O872).
 
 **It blocks because an advisory step drifted.** #45 took the workspace to 0
 pedantic sites, and under the advisory step it left, which printed its
@@ -2677,7 +2684,7 @@ warnings and failed on none, the workspace had 907 four months later, at #396
 
 **Production code only.** `--lib --bins` checks no test target and no
 `#[cfg(test)]` module, so tests keep the default lints, which the blocking
-Clippy step applies to every target. That is also why the group stays out of
+Clippy steps apply to every target. That is also why the group stays out of
 `[workspace.lints]`: the table reaches tests too.
 
 **`too_many_lines` is allowed**, because splitting a function for length is a
@@ -2690,11 +2697,14 @@ sites still fired.
 
 **A new clippy's lints arrive with the pin.** `rust-toolchain.toml` pins the
 toolchain (see "Why the Rust floor is 91, and the toolchain is pinned"), so a
-lint clippy adds to `pedantic` reaches this step only through the pull request
-that moves the pin. That pull request fixes the lint's sites, or adds one
-`-A clippy::<lint>` beside `-A clippy::too_many_lines` in both `ci.yml` and
-`check-all.sh`. `scripts/pedantic-sites.mjs` sizes the work: it counts one
-site per file, line, column and lint.
+lint clippy adds to `pedantic` reaches these steps only through the pull
+request that moves the pin. That pull request fixes the lint's sites, or adds
+one `-A clippy::<lint>` beside `-A clippy::too_many_lines` in each of its four
+runs, two in `ci.yml` and two in `check-all.sh`. `scripts/pedantic-sites.mjs`
+sizes the work. It counts one site per file, line, column and lint in the
+build that the `cargo clippy` piped into it compiles, so the command in its
+usage counts the `lint` job's sites, and the same command without
+`--all-features` counts the `default-features` job's.
 
 **How a new site is fixed.** A cast that can truncate, lose its sign or wrap
 becomes `T::try_from(x)`, followed by `.expect("…")` only where the code
@@ -2711,8 +2721,8 @@ import writes from an `f32`. Every other site is fixed, or carries a per-site
 together, so their `#[expect]` sits on the `fn`, not on a `let`.
 
 **A stale `#[expect]` fails too.** `unfulfilled_lint_expectations` is a plain
-rustc lint, which `-D warnings` denies in this step and in the blocking Clippy
-step, where the pedantic group is off. Measured, on this workspace:
+rustc lint, which `-D warnings` denies in both pedantic steps and in both
+Clippy steps, where the pedantic group is off. Measured, on this workspace:
 
 | pedantic | the lint would fire | result under `-D warnings` |
 | -------- | ------------------- | -------------------------- |

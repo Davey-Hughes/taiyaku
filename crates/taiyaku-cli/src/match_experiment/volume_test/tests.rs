@@ -717,7 +717,7 @@ fn the_control_sample_must_hold_the_pair_that_sets_the_bar() {
 fn the_control_refuses_a_fingerprint_it_did_not_take_itself() {
     let library = TempDir::new("volume-test-control-library");
     let cache = TempDir::new("volume-test-control-cache");
-    cbz_pages(library.path(), "v01.cbz", 2, 1);
+    let _ = cbz_pages(library.path(), "v01.cbz", 2, 1);
     let m = manifest_of(&[("v01.cbz", Kind::Volume)]);
 
     let prints = fresh_prints(cache.path(), library.path(), &m, &[0]).expect("a cold cache");
@@ -1610,7 +1610,7 @@ fn archive(library: &Path, path: &str, pages: u32, seed: u32) {
     let (dir, name) = path.rsplit_once('/').expect("a path with a directory");
     let dir = library.join(dir);
     std::fs::create_dir_all(&dir).expect("the member's directory");
-    cbz_pages(&dir, name, pages, seed);
+    let _ = cbz_pages(&dir, name, pages, seed);
 }
 
 fn run_log(ev: &Path) -> Log {

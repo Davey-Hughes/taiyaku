@@ -876,7 +876,7 @@ fn library_scan_root_of_another_directory_leaves_a_pause() {
 fn a_volume_in(dir: &str, series: &str, seed: u32) {
     let at = Path::new(dir).join(series);
     std::fs::create_dir_all(&at).expect("mkdir");
-    cbz_pages(&at, &format!("{series} v01.cbz"), 3, seed);
+    let _ = cbz_pages(&at, &format!("{series} v01.cbz"), 3, seed);
 }
 
 /// The entries under the directory at `dir` that hold a digest, and the works

@@ -38993,3 +38993,29 @@ section credit hayro, the Foxit fonts and the Adobe CMaps.
   feature and nothing without it. The owner's deployment is to run with
   `TAIYAKU_PDF_MEMORY=4G` (spec §4.1), set in the container's environment
   outside the repository. The README's Licence section is done here.
+
+## O872: the pedantic lints in the build without features (2026-12-11)
+
+The `lint` job's pedantic step passes `--all-features`, and
+`taiyaku-read`'s build script sets the `rar` cfg when a RAR feature is on,
+so that step never compiles the code under `#[cfg(not(rar))]`: in
+`pages.rs`, the arm of `unsupported_container` that names a RAR and the arm
+of `refuse_unsupported_container` that blames the build. The commands in
+the first two bullets ran on this PR's branch after its `#[must_use]` and
+doc changes, before the step was added.
+
+- **0 sites in the build without features.** `cargo clippy --workspace --lib
+  --bins -- -W clippy::pedantic -A clippy::too_many_lines -D warnings`
+  exited 0 and printed no warning.
+- **A planted site fails it.** With `&& (read as u8) > 0` added to the guard
+  of `refuse_unsupported_container`'s `#[cfg(not(rar))]` arm, that command
+  exited 101 on `clippy::cast_possible_truncation` at the cast. The `lint`
+  job's pedantic command, the same with `--all-features`, exited 0, and so
+  did the `default-features` job's Clippy command, `cargo clippy --workspace
+  --all-targets -- -D warnings`. With the guard restored, the new command
+  exited 0.
+- **64 test calls dropped what one of the six newly `#[must_use]` functions
+  returns**: 30 in `taiyaku-serve`, 18 in `taiyaku-library` and 16 in
+  `taiyaku-cli`. `cargo clippy --workspace --all-targets --all-features --
+  -D warnings` fails with `unused_must_use` at each, and without
+  `--all-features` finds no other. Each now begins `let _ =`.

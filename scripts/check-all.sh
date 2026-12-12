@@ -201,7 +201,7 @@ fi
 # `too_many_lines` is allowed: splitting a function for length is a refactor
 # that finds no defect. A clippy that adds pedantic lints arrives only with the
 # pull request that moves rust-toolchain.toml's pin, which fixes their sites or
-# adds one `-A clippy::<lint>` here and in ci.yml's Clippy (pedantic) step.
+# adds one `-A clippy::<lint>` to each pedantic run in this file and in ci.yml.
 # docs/ci.md, "The pedantic lints, and why they block", says why it blocks.
 run cargo clippy --workspace --lib --bins --all-features -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
 
@@ -361,6 +361,7 @@ if [ -n "$crates" ]; then
   exit 1
 fi
 run cargo clippy --workspace --all-targets -- -D warnings
+run cargo clippy --workspace --lib --bins -- -W clippy::pedantic -A clippy::too_many_lines -D warnings
 run env RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links" \
   cargo doc --workspace --no-deps --document-private-items
 if ! command -v cargo-nextest >/dev/null 2>&1; then

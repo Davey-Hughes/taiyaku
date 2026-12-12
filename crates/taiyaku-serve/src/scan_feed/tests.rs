@@ -765,7 +765,7 @@ fn matched(tag: &str) -> Matched {
             let top = fixture.join(name.to_lowercase());
             let series = top.join(name);
             std::fs::create_dir_all(&series).expect("makes the series directory");
-            cbz_pages(&series, &format!("{name} v01.cbz"), 3, seed);
+            let _ = cbz_pages(&series, &format!("{name} v01.cbz"), 3, seed);
             add_root_checked_in(&conn, &top, InLibrary::Named(name)).expect("adds the directory");
         }
         let roots = scan::roots(&conn).expect("the directories");

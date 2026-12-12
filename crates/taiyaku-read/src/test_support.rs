@@ -352,20 +352,14 @@ impl std::io::Read for OneByteAtATime<'_> {
 
 /// A minimal reflowable EPUB at `dir/name`: one spine document holding each
 /// of `paragraphs` as a `<p>`.
-#[expect(
-    clippy::must_use_candidate,
-    reason = "a test that scans the directory wants the fixture written, not its path"
-)]
+#[must_use]
 pub fn epub(dir: &Path, name: &str, paragraphs: &[&str]) -> PathBuf {
     epub_with(dir, name, "", paragraphs)
 }
 
 /// [`epub`], its package's metadata holding `dc`, Dublin Core elements written
 /// as `<dc:title>…</dc:title>`.
-#[expect(
-    clippy::must_use_candidate,
-    reason = "a test that scans the directory wants the fixture written, not its path"
-)]
+#[must_use]
 pub fn epub_with(dir: &Path, name: &str, dc: &str, paragraphs: &[&str]) -> PathBuf {
     let files = [
         ("mimetype", "application/epub+zip".to_string()),
@@ -534,10 +528,7 @@ fn png(image: &image::GrayImage) -> Vec<u8> {
 /// by accident. The pattern varies along both axes, by page and by `seed`.
 // Gated on the feature because `image` encodes PNG only with it.
 #[cfg(feature = "test-support")]
-#[expect(
-    clippy::must_use_candidate,
-    reason = "a test that scans the directory wants the fixture written, not its path"
-)]
+#[must_use]
 pub fn cbz_pages(dir: &Path, name: &str, count: u32, seed: u32) -> PathBuf {
     let path = dir.join(name);
     write_zip(
@@ -626,10 +617,7 @@ pub fn print_fixture_pages() -> Vec<(String, Vec<u8>)> {
 
 /// `dir/print-fixture.cbz`, holding [`print_fixture_pages`] in order.
 #[cfg(feature = "test-support")]
-#[expect(
-    clippy::must_use_candidate,
-    reason = "a test that scans the directory wants the fixture written, not its path"
-)]
+#[must_use]
 pub fn print_fixture_cbz(dir: &Path) -> PathBuf {
     let path = dir.join("print-fixture.cbz");
     write_zip(&path, print_fixture_pages());
@@ -638,10 +626,7 @@ pub fn print_fixture_cbz(dir: &Path) -> PathBuf {
 
 /// `dir/print-fixture/`, holding [`print_fixture_pages`] as files.
 #[cfg(feature = "test-support")]
-#[expect(
-    clippy::must_use_candidate,
-    reason = "a test that scans the directory wants the fixture written, not its path"
-)]
+#[must_use]
 pub fn print_fixture_folder(dir: &Path) -> PathBuf {
     let path = dir.join("print-fixture");
     std::fs::create_dir(&path).expect("create the fixture folder");

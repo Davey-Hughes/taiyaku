@@ -55,10 +55,7 @@ pub(crate) const UNWATCHED_INTERVAL: Duration = Duration::from_mins(15);
 /// cannot be started, all come back `watching: false` with the OS error as
 /// `reason`, because a root that cannot be probed is a root that gets
 /// scanned on the short interval, not a scan that refuses to run at all.
-#[expect(
-    clippy::must_use_candidate,
-    reason = "a caller may want only the side effect, as the cleanup test does"
-)]
+#[must_use]
 pub fn probe(root: &Path, timeout: Duration) -> Probe {
     let probe_path = root.join(format!(".taiyaku-watch-probe-{}", std::process::id()));
 
