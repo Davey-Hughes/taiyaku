@@ -365,8 +365,9 @@ const PART_MARKERS: [Marker; 3] = [
 ];
 
 /// The part of one volume a name marks: `part1`, `part 1`, `pt1`, `pt. 1`
-/// or `(1 of 3)`, right after the volume's number, with nothing but
-/// separators between, when the name has one.
+/// or `(1 of 3)`, right after the volume with only separators
+/// between, when the name has one. The marker may follow a `(` or `[` there,
+/// whose pair closes after the number or a count [`of_parts`] allows.
 ///
 /// A part is merged in order like a chapter, never kept as a copy of its
 /// volume, so a part this misses hides its pages behind another copy. The
@@ -386,14 +387,27 @@ pub fn part_number(name: &str) -> Option<f64> {
     // A `第N巻`'s counter ends the volume's marker.
     let end = end + usize::from(chars.get(end) == Some(&'巻'));
     let from = (end..chars.len()).find(|&at| !SEPARATORS.contains(&chars[at]))?;
-    marked_at(&chars, &PART_MARKERS, from)
-        .filter(|&(_, after)| is_marked_part(&chars[from..after]))
+    let close = match chars[from] {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        _ => None,
+    };
+    let marker = from + usize::from(close.is_some());
+    marked_at(&chars, &PART_MARKERS, marker)
+        .filter(|&(_, after)| is_marked_part(&chars[marker..after]))
+        .filter(|&(part, after)| {
+            close.is_none_or(|close| {
+                let after = of_parts(&chars, part, after).unwrap_or(after);
+                chars.get(after) == Some(&close)
+            })
+        })
         .map(|(part, _)| part)
         .or_else(|| part_of_parts(&chars, from..from + 1))
 }
 
 /// What a name joins its words with, which alone may stand between a
-/// volume's number and its part's marker.
+/// volume and its part's marker, or the `(` or `[` that opens
+/// before the marker.
 const SEPARATORS: [char; 5] = [' ', '-', '_', '.', ','];
 
 /// Whether `chars` is a part marker, one separator at most and a number,
@@ -412,22 +426,28 @@ fn is_marked_part(chars: &[char]) -> bool {
     })
 }
 
-/// The N of the first `(N of M)` opening at one of `opens`, when M is at
-/// least 2 and N at most M: `(1 of 1)` is a whole volume, and `(3 of 2)` no
-/// part.
+/// The N of the first `(N of M)` opening at one of `opens`, as [`of_parts`]
+/// bounds it.
 fn part_of_parts(chars: &[char], opens: std::ops::Range<usize>) -> Option<f64> {
     opens
         .filter(|&open| chars.get(open) == Some(&'('))
         .find_map(|open| {
             let (part, end) = number_at(chars, open + 1)?;
-            let of: String = chars.get(end..end + 4)?.iter().collect();
-            if !of.eq_ignore_ascii_case(" of ") {
-                return None;
-            }
-            let (count, close) = number_at(chars, end + 4)?;
-            let within = count >= 2.0 && part <= count;
-            (within && chars.get(close) == Some(&')')).then_some(part)
+            let close = of_parts(chars, part, end)?;
+            (chars.get(close) == Some(&')')).then_some(part)
         })
+}
+
+/// The index just past ` of M` (any case) at `chars[at]`, when M is at least
+/// 2 and `part` at most M: `(1 of 1)` is a whole volume, and `(3 of 2)` no
+/// part.
+fn of_parts(chars: &[char], part: f64, at: usize) -> Option<usize> {
+    let of: String = chars.get(at..at + 4)?.iter().collect();
+    if !of.eq_ignore_ascii_case(" of ") {
+        return None;
+    }
+    let (count, end) = number_at(chars, at + 4)?;
+    (count >= 2.0 && part <= count).then_some(end)
 }
 
 /// The chapter number in a name.

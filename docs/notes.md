@@ -36397,7 +36397,11 @@ run 5's 11 are run 4's. Run 5 ran at the head fix rounds 14 to 16 left.
   drawn; two EXIF segments, or an orientation outside 1 to 8, measure as
   stored.
 - A part is spelled `part1`, `part 1`, `pt1`, `pt. 1` or `(1 of 3)`, the
-  last only where its total is 2 or more and its number no larger.
+  last only where its total is 2 or more and its number no larger. After
+  the volume, with only separators between, a bracket may open before the
+  marker, `(Part 1)`, `[Pt. 2]` or `(Part 1 of 2)`, when the bracket's own
+  pair closes after the number or after a count of parts held to the same
+  bounds (O762).
 - A range book is titled "Volumes 1–3", an en dash and no leading zeros, and
   its slug is `<series>-v01-03`.
 - Two series names agree for a content copy once each is folded to its

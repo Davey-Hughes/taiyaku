@@ -452,7 +452,9 @@ fn a_part_follows_its_volume() {
 
 /// A part follows its volume's number across separators alone: a space,
 /// `-`, `_`, `.` and `,`, and a `第N巻`'s counter closes the volume's
-/// marker. One separator may stand between the marker and its number.
+/// marker. One separator may stand between the marker and its number. The
+/// marker may follow a `(` or `[` there; see
+/// `a_part_in_brackets_closes_its_own_pair`.
 #[test]
 fn a_part_follows_its_volume_across_separators() {
     for (name, part) in [
@@ -465,6 +467,41 @@ fn a_part_follows_its_volume_across_separators() {
         ("第1巻 part 2", 2.0),
     ] {
         assert_eq!(part_number(name), Some(part), "{name}");
+    }
+}
+
+/// O762: a part's marker may follow a `(` or `[` that opens after the volume
+/// with only separators between, when that bracket's own pair closes right
+/// after the number or after ` of M` within its bounds. A bracket after a
+/// title, a pair that does not match, a count out of bounds and a marker
+/// inside a word stay no part, as do a marker not right after that bracket,
+/// `(2019) (Part 1)` and `( Part 1)`, and `[1 of 2]`, since a count with no
+/// marker is read only as `(N of M)`.
+#[test]
+fn a_part_in_brackets_closes_its_own_pair() {
+    for (name, part) in [
+        ("Foo v01 (Part 1).cbz", Some(1.0)),
+        ("Foo v01 [Part 1].cbz", Some(1.0)),
+        ("Foo v01 (Part 1 of 2).cbz", Some(1.0)),
+        ("Foo v01 (Part 2 of 2).cbz", Some(2.0)),
+        ("Foo v01 [Pt. 3].cbz", Some(3.0)),
+        ("Foo v01 [Part 2 OF 3]", Some(2.0)),
+        ("Foo v01 (pt2)", Some(2.0)),
+        ("Foo v01 - (Part 2)", Some(2.0)),
+        ("第1巻 (Part 2)", Some(2.0)),
+        ("Foo v01 (Part 1 - Bar)", None),
+        ("Foo v01 (Part 1]", None),
+        ("Foo v01 (Part 1 of 1)", None),
+        ("Foo v01 (Part 3 of 2)", None),
+        ("Foo v01 - Bar (Part 1)", None),
+        ("Foo v01 (Rampart 3)", None),
+        ("Foo v01 (2019) (Part 1).cbz", None),
+        ("Foo v01 [1 of 2].cbz", None),
+        ("Foo v01 ( Part 1).cbz", None),
+        ("Foo v01 (Part 1.5).cbz", Some(1.5)),
+        ("Foo v01 (Part1).cbz", Some(1.0)),
+    ] {
+        assert_eq!(part_number(name), part, "{name}");
     }
 }
 
