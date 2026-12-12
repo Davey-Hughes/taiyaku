@@ -60,8 +60,8 @@ afterEach(() => {
 })
 
 describe('the wire vocabularies', () => {
-  it('spells the five rule kinds the store parses', () => {
-    // `rules.rs`'s own `FromStr` — a sixth value here is a 400 the editor
+  it('spells the six rule kinds the store parses', () => {
+    // `rules.rs`'s own `FromStr` — a seventh value here is a 400 the editor
     // would offer in a dropdown.
     expect([...RULE_KINDS]).toEqual([
       'prefix',
@@ -69,6 +69,7 @@ describe('the wire vocabularies', () => {
       'builtin-volume',
       'builtin-chapter',
       'builtin-series',
+      'builtin-tachidesk',
     ])
   })
 
@@ -420,6 +421,9 @@ describe('ruleMechanism', () => {
     expect(
       ruleMechanism(aRule({ kind: 'builtin-series', match_on: 'parent' })),
     ).toBe('builtin on parent → series')
+    expect(
+      ruleMechanism(aRule({ kind: 'builtin-tachidesk', match_on: 'path' })),
+    ).toBe('builtin on path → series, chapter, language')
   })
 
   it('names the fields a rule sets outright, in field order', () => {

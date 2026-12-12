@@ -238,6 +238,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   members: 1883,
   chapters_in_entries: 0,
   chapters_by_name: 0,
+  tachidesk_thumbnails: 0,
   unreadable: {
     total: 0,
     refused_format: 0,

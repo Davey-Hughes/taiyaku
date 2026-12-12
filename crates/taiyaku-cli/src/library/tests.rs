@@ -1823,6 +1823,20 @@ fn derive_summary_prints_each_chapter_count_only_when_nonzero() {
 }
 
 #[test]
+fn derive_summary_prints_the_tachidesk_thumbnails_only_when_nonzero() {
+    let mut report = derive_report();
+    let quiet = derive_summary(&report, 0);
+    assert!(!quiet.contains("Tachidesk"), "{quiet}");
+
+    report.tachidesk_thumbnails = 1;
+    let line = derive_summary(&report, 0);
+    assert!(
+        line.contains(", 1 Tachidesk thumbnail(s) left unread"),
+        "{line}"
+    );
+}
+
+#[test]
 fn derive_summary_prints_unreadable_when_nonzero() {
     let mut report = derive_report();
     report.unreadable.no_pages = 7;
@@ -3444,7 +3458,7 @@ fn rules_import_replaces_the_existing_rule_set() {
     )
     .expect("write fixture");
 
-    // Opening once seeds the four defaults through the migration, so the
+    // Opening once seeds the defaults through the migrations, so the
     // import below has something real to replace.
     drop(Library::open(&db).expect("opens and seeds the defaults"));
 
@@ -3463,7 +3477,7 @@ fn rules_import_replaces_the_existing_rule_set() {
         .expect("count");
     assert_eq!(
         count, 1,
-        "the import replaced the four seeded defaults with the one imported rule"
+        "the import replaced the seeded defaults with the one imported rule"
     );
     let series: String = conn
         .query_row("SELECT set_series FROM rule", [], |r| r.get(0))
@@ -3673,7 +3687,7 @@ fn proposals_accept_writes_a_rule_and_the_cli_surface_reaches_it() {
     let library = Library::open(&db).expect("reopens");
     let conn = library.conn();
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
             r.get(0)
         })
         .expect("count");

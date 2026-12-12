@@ -1850,7 +1850,7 @@ fn library_proposals_lists_and_accepts_over_real_stdout() {
     // actually invoking `accept` through this command.
     let conn = rusqlite::Connection::open(&db).expect("open the same database taiyaku wrote");
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 4", [], |row| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |row| {
             row.get(0)
         })
         .expect("count");
@@ -2650,12 +2650,12 @@ fn library_proposals_refusals_exit_one_with_the_librarys_own_sentence() {
 ///
 /// Builds the same one-proposal fixture
 /// `library_proposals_lists_and_accepts_over_real_stdout` does, accepts it —
-/// which writes a fifth rule, ordinal 5, beside the four seeded defaults —
-/// then re-imports a rule document with that fifth rule stripped back out,
-/// exactly as replacing the whole set with something that no longer mentions
-/// it would leave behind. `import_json`'s own `reopen_orphaned_accepts` must
-/// then find the accepted proposal's `created_rule_id` pointing at a row
-/// that no longer exists and reopen it — and the CLI must print that it did.
+/// which writes a rule after the five seeded defaults — then re-imports a
+/// rule document with that rule stripped back out, exactly as replacing the
+/// whole set with something that no longer mentions it would leave behind.
+/// `import_json`'s own `reopen_orphaned_accepts` must then find the accepted
+/// proposal's `created_rule_id` pointing at a row that no longer exists and
+/// reopen it — and the CLI must print that it did.
 #[test]
 fn library_rules_import_reports_a_proposal_that_lost_its_accepted_rule() {
     let dir = TempDir::new("cli-rules-reopen");
@@ -2708,10 +2708,10 @@ fn library_rules_import_reports_a_proposal_that_lost_its_accepted_rule() {
     let mut rules: Vec<serde_json::Value> =
         serde_json::from_str(&exported).expect("a JSON array of rules");
     let before = rules.len();
-    rules.retain(|rule| rule["ordinal"].as_i64().is_some_and(|o| o <= 4));
+    rules.retain(|rule| rule["ordinal"].as_i64().is_some_and(|o| o <= 5));
     assert!(
         rules.len() < before,
-        "the accept above must have added a fifth rule for this filter to drop: {exported}"
+        "the accept above must have added a sixth rule for this filter to drop: {exported}"
     );
     let path = db_dir.join("rules.json");
     std::fs::write(&path, serde_json::to_string(&rules).expect("serialises"))

@@ -324,7 +324,7 @@ fn a_save_writes_the_library_tree_a_preview_would_have_left_alone() {
 /// send.
 ///
 /// **A vacuous version of this test is the trap.** Dropping the last of this
-/// fixture's four seeded default rules — the version of "delete a rule" that
+/// fixture's five seeded default rules — the version of "delete a rule" that
 /// does not first save a merge — is a structural no-op here: nothing in this
 /// fixture's derivation depends on those seeded rules at all, so its `Impact`
 /// would read `series_before: 3` and `series_after: 3` with every other field
@@ -1134,6 +1134,50 @@ fn matched_files_include_the_entries_the_rule_missed_and_nothing_else_caught() {
     );
 }
 
+/// The layout's rule decides no field of the `thumbnails` it leaves unread,
+/// which is still its decision: the row is a match, not a near-miss.
+#[test]
+fn the_preview_lists_an_entry_the_layout_leaves_unread_as_matched() {
+    let tree = crate::tests::tempdir("preview-tachidesk-thumbnails");
+    crate::scan::tests::write_archive(
+        &tree
+            .path()
+            .join("mangas/Comix (EN)/RuriDragon/MangaPlus_Chapter 10_ Put It to Use.cbz"),
+        2,
+    );
+    crate::scan::tests::write_pages(&tree.path().join("thumbnails"), 2);
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, tree.path()).expect("add");
+    crate::scan::scan_root(&conn, &root).expect("scan");
+    let mut proposed = crate::rules::read(&conn).unwrap().0;
+    proposed.push(crate::rules::Rule {
+        id: 0,
+        ordinal: 9_000,
+        enabled: true,
+        root_id: None,
+        kind: crate::rules::RuleKind::BuiltinTachidesk,
+        pattern: String::new(),
+        match_on: crate::rules::MatchOn::Path,
+        set_edition_key: None,
+        set_kind: None,
+        set_language: None,
+        set_series: None,
+        note: None,
+    });
+    let layout = proposed.len() - 1;
+
+    let (_impact, rows) = preview_with_rows(&conn, &proposed, Some(layout), 500).unwrap();
+
+    let thumbnails: Vec<bool> = rows
+        .rows
+        .iter()
+        .filter(|row| row.rel_path == "thumbnails")
+        .map(|row| row.matched)
+        .collect();
+    assert_eq!(thumbnails, [true], "{:?}", rows.rows);
+}
+
 /// For a rule that sets one field, `.all()` and `.any()` are
 /// indistinguishable. The two only diverge for a rule that sets *two* fields,
 /// over an entry where one of those two is already decided by some other rule
@@ -1382,7 +1426,7 @@ fn no_rule_selected_builds_no_rows_at_all() {
 /// brand-new rule against a root that sets `edition_key` would silently
 /// report that field as decided by the unsaved rule. `library_with_two_roots`
 /// gives every one of its three roots an `edition_key` default and none of
-/// its four seeded rules ever sets that field, so `EditionKey` is root-decided
+/// its five seeded rules ever sets that field, so `EditionKey` is root-decided
 /// on every entry this fixture has — the fixture the collision needs to have
 /// anything to mis-attribute in the first place.
 #[test]

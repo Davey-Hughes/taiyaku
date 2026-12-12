@@ -323,7 +323,7 @@ pub(crate) fn library_with_two_roots() -> FixtureLibrary {
         // `edition_key` column actually decides something — the one case
         // `rules::ROOT_FALLBACK` exists for, and the one a mapping bug
         // (`Decided::Rule(0)` where `Decided::RootDefault` belongs) cannot
-        // fake by accident, since no rule in this fixture's seeded four ever
+        // fake by accident, since none of this fixture's seeded rules ever
         // touches `edition_key` at all. All three roots get it, not just
         // whichever one a row-sort tie happens to favour — `rows_for` sorts
         // ties on `rel_path` by `root_id`, and pinning that ordering here
@@ -526,7 +526,7 @@ pub(crate) fn a_volume_across_two_directories() -> VolumeAcrossTwoDirectories {
 /// [`crate::rules::replace_all`] would sit in the `rule` table where
 /// [`crate::proposals::accept_with`]'s `COALESCE(MAX(ordinal), 4) + 1`
 /// reaches it and overflows. `1_000_000_000` is far above any ordinal this
-/// crate ever assigns by hand (the seeded defaults are 1-4, an accepted rule
+/// crate ever assigns by hand (the seeded defaults are 1-5, an accepted rule
 /// is one past whatever `MAX(ordinal)` was) while leaving `i64`'s range
 /// untouched for every `+ 1` downstream code takes for granted.
 const LAST_WORD_ORDINAL: i64 = 1_000_000_000;
@@ -548,19 +548,19 @@ pub(crate) fn a_rule_setting_series(series: &str) -> crate::rules::Rule {
     }
 }
 
-/// A library on disk holding migration 3's own four seeded rules, plus the
-/// exact pair C4 §1's own worked example describes: one rule setting
+/// A library on disk holding the five seeded rules, plus the exact pair
+/// C4 §1's own worked example describes: one rule setting
 /// `edition_key = "raw"` for everything under `Manga (RAW)/`, and a later one
 /// setting `edition_key = "en-color"` for anything ending "Full Color" — both
 /// matching `Manga (RAW)/Go-Toubun no Hanayome - Full Color`, the later
 /// winning, a Japanese colour edition reading as English. For
 /// `crate::preview::tests`'s override-detection tests.
 ///
-/// **The seeded four never touch `edition_key` at all** (migration 3 seeds
-/// only series/volume/chapter rules), so the pair added here is the *only*
-/// source of the override — nothing about `library_with_two_roots`' own
-/// series-capturing rules (which two of the seeded four already are) is
-/// entangled with it.
+/// **The seeded five never touch `edition_key` at all** (each reads only a
+/// series, a volume, a chapter or a language), so the pair added here is the
+/// *only* source of the override — nothing about `library_with_two_roots`'
+/// own series-capturing rules (which three of the seeded five already are)
+/// is entangled with it.
 ///
 /// **A directory row, not the archive itself, is where the override lands.**
 /// `scan_root` writes a `scan_entry` for every directory level, not only
@@ -596,7 +596,7 @@ pub(crate) fn library_with_the_seeded_defaults() -> FixtureLibrary {
             .0;
         rules.push(crate::rules::Rule {
             id: 0,
-            ordinal: 5,
+            ordinal: 6,
             enabled: true,
             root_id: None,
             kind: crate::rules::RuleKind::Prefix,
@@ -610,7 +610,7 @@ pub(crate) fn library_with_the_seeded_defaults() -> FixtureLibrary {
         });
         rules.push(crate::rules::Rule {
             id: 0,
-            ordinal: 6,
+            ordinal: 7,
             enabled: true,
             root_id: None,
             kind: crate::rules::RuleKind::Regex,
@@ -633,7 +633,7 @@ pub(crate) fn library_with_the_seeded_defaults() -> FixtureLibrary {
 /// do not — `Death Note (Colored Council)/Death Note v01.cbz` and
 /// `Chainsaw Man - Digital Colored Comics/Chainsaw Man v01.cbz`.
 ///
-/// **Nothing is added to the seeded four.** That is the point: the directory
+/// **Nothing is added to the seeded rules.** That is the point: the directory
 /// rule reads the series from the directory, seeded rule 4 from the filename
 /// "where it repeats it", and rule 4 wins on ordinal — the fold of a colour
 /// edition into its main series that `docs/status.md`'s O95 defends.
@@ -777,7 +777,7 @@ pub(crate) fn library_with_a_name_that_parses_as_not_a_number() -> FixtureLibrar
 /// this exact pair as its own worked example —
 /// `Yu Yu Hakusho - Colored (Colored Council)` failing to match a
 /// colour-edition regex anchored on `"- Full Color"`. Neither entry's
-/// `edition_key` is decided by anything else: none of the four seeded
+/// `edition_key` is decided by anything else: none of the five seeded
 /// default rules touch `edition_key` at all, and this fixture's root carries
 /// no `edition_key` default of its own — so the miss is total, undecided
 /// rather than merely outvoted, which is what makes it the near-miss
@@ -840,7 +840,7 @@ pub(crate) fn a_colour_edition_rule() -> crate::rules::Rule {
 /// disagree about what `edition_key` should read, and only their relative
 /// `ordinal` decides which one wins.
 ///
-/// **The seeded four are dropped, not kept alongside these two.**
+/// **The seeded rules are dropped, not kept alongside these two.**
 /// [`crate::rules::replace_all`] deletes whatever a proposed list omits, and
 /// this fixture hands it a list of exactly two brand-new rules (`id: 0`
 /// both), so the table ends up holding only them. Kept, the seeded

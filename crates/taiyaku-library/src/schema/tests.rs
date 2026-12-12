@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_three() {
-    assert_eq!(SCHEMA_VERSION, 43);
+fn the_schema_version_is_forty_four() {
+    assert_eq!(SCHEMA_VERSION, 44);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -4470,13 +4470,14 @@ fn rules_after_38(edit: &str) -> Vec<Vec<String>> {
     conn.execute_batch(edit).expect("edits the seeded rules");
     migrate_with(&conn, &MIGRATIONS[..38]).expect("migrates to 38");
     assert_eq!(version(&conn).expect("reads the version"), 38);
-    rows_of(
-        &conn,
-        "SELECT id, ordinal, enabled, root_id, kind, pattern, match_on, set_edition_key,
-                set_kind, set_language, set_series, note, kept_seed
-           FROM rule ORDER BY ordinal, id",
-    )
+    rows_of(&conn, RULE_ROWS)
 }
+
+/// Every rule row, in `(ordinal, id)` order, as [`rule_row`] builds one.
+const RULE_ROWS: &str =
+    "SELECT id, ordinal, enabled, root_id, kind, pattern, match_on, set_edition_key,
+            set_kind, set_language, set_series, note, kept_seed
+       FROM rule ORDER BY ordinal, id";
 
 /// A rule row as [`rules_after_38`] reads it: `(id, ordinal, enabled,
 /// root_id, kind, pattern, match_on)`, every `set_*` NULL, then its note and
@@ -5022,6 +5023,150 @@ fn migration_42_leaves_a_store_with_no_entry_unchanged_but_the_column() {
         refused.contains("version 42") && refused.contains("newer taiyaku"),
         "as written by a newer build: {refused}"
     );
+}
+
+/// The rules as the Tachidesk rule's migration leaves them, in `(ordinal,
+/// id)` order, over a store at the version before it whose rules `edit`
+/// changed first.
+fn rules_after_44(edit: &str) -> Vec<Vec<String>> {
+    rows_of(&migrated_through_44(edit), RULE_ROWS)
+}
+
+/// A store at the version before the Tachidesk rule's migration whose rules
+/// `edit` changed first, migrated through it.
+fn migrated_through_44(edit: &str) -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..43]).expect("migrates to the version before");
+    conn.execute_batch(edit).expect("edits the rules");
+    migrate_with(&conn, &MIGRATIONS[..44]).expect("migrates through the Tachidesk rule");
+    assert_eq!(version(&conn).expect("reads the version"), 44);
+    conn
+}
+
+/// The Tachidesk rule's note, as its migration writes it.
+const TACHIDESK_NOTE: &str = "Tachidesk's layout: each file under mangas/<source (LANG)>/<title>/ \
+                              is a chapter of <title>, in LANG where no other rule sets a \
+                              language; thumbnails/ beside mangas/ is not read";
+
+/// The Tachidesk rule as its migration seeds it, at `ordinal` under `id`.
+fn tachidesk_rule(id: i64, ordinal: i64) -> Vec<String> {
+    rule_row(
+        (id, ordinal, 1, None, "builtin-tachidesk", "", "path"),
+        TACHIDESK_NOTE,
+        0,
+    )
+}
+
+/// **The Tachidesk rule's migration seeds it after every rule**, enabled, on
+/// every root, setting no column and not marked a kept seed. Control: the
+/// row the next two vary.
+#[test]
+fn migration_44_seeds_the_tachidesk_rule_after_every_rule() {
+    let mut expected = vec![directory_rule(5, 1)];
+    expected.extend(seeded_two_to_four());
+    expected.push(tachidesk_rule(6, 5));
+    assert_eq!(rules_after_44(""), expected);
+}
+
+/// After the rule a drag put last, wherever that is, so no rule before it,
+/// seeded or a person's own, has the last word on a series the layout names.
+#[test]
+fn migration_44_seeds_it_after_a_rule_dragged_last() {
+    let [mut two, three, four] = seeded_two_to_four();
+    two[1] = "Integer(900)".to_owned();
+    assert_eq!(
+        rules_after_44(
+            "UPDATE rule SET ordinal = 900 WHERE id = 2;
+             INSERT INTO rule (ordinal, kind, pattern, match_on, note)
+             VALUES (500, 'regex', '^(?<series>.+?) - ', 'name', 'mine');"
+        ),
+        [
+            directory_rule(5, 1),
+            three,
+            four,
+            rule_row(
+                (6, 500, 1, None, "regex", "^(?<series>.+?) - ", "name"),
+                "mine",
+                0
+            ),
+            two,
+            tachidesk_rule(7, 901),
+        ]
+    );
+}
+
+/// Where every rule is gone, it is the only one.
+#[test]
+fn migration_44_seeds_it_into_a_store_with_no_rules() {
+    assert_eq!(rules_after_44("DELETE FROM rule;"), [tachidesk_rule(1, 1)]);
+}
+
+/// Beside a rule at the largest ordinal, it ties that rule: one past it would
+/// be a REAL, which `rules::read` refuses as an ordinal, so none of the
+/// store's rules would read. The tie sorts by id, so it is still last.
+#[test]
+fn migration_44_seeds_it_at_the_largest_ordinal_beside_a_rule_there() {
+    let conn = migrated_through_44(&format!(
+        "UPDATE rule SET ordinal = {} WHERE id = 4;",
+        i64::MAX
+    ));
+
+    let (rules, complaints) = crate::rules::read(&conn).expect("the rules still read");
+    assert!(complaints.is_empty(), "{complaints:?}");
+    assert_eq!(
+        rules.last().map(|rule| (rule.kind, rule.ordinal)),
+        Some((crate::rules::RuleKind::BuiltinTachidesk, i64::MAX))
+    );
+    let [two, three, mut four] = seeded_two_to_four();
+    four[1] = format!("Integer({})", i64::MAX);
+    assert_eq!(
+        rows_of(&conn, RULE_ROWS),
+        [
+            directory_rule(5, 1),
+            two,
+            three,
+            four,
+            tachidesk_rule(6, i64::MAX)
+        ]
+    );
+}
+
+/// A store made today reads the layout with no setting up: the rule is its
+/// last, and a chapter whose name reads no number is a chapter of the title.
+#[test]
+fn a_fresh_store_reads_the_layout() {
+    const DANDADAN: &str = "mangas/Mangakakalot (EN)/Dandadan/www.mangakakalot.gg_(1r0n).cbz";
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (rules, complaints) = crate::rules::read(&conn).expect("reads the rules");
+    assert!(complaints.is_empty(), "{complaints:?}");
+    assert_eq!(
+        rules.last().map(|rule| rule.kind),
+        Some(crate::rules::RuleKind::BuiltinTachidesk)
+    );
+
+    let (engine, complaints) = crate::rules::Engine::load(&conn).expect("loads the rules");
+    assert!(complaints.is_empty(), "{complaints:?}");
+    let root = crate::scan::Root {
+        id: 1,
+        path: "/library".into(),
+        edition_key: None,
+        default_kind: None,
+        default_language: None,
+        exclude_globs: None,
+        scan_interval_secs: None,
+        keeps_documents: false,
+        libraries: vec![1],
+    };
+    let shape = crate::rules::shape::Shape::of([(DANDADAN, Some("zip"), None)], &[]);
+    let dandadan = engine.resolve(&root, &shape, DANDADAN);
+    assert!(
+        dandadan.is_chapter(),
+        "every file the layout reads is a chapter"
+    );
+    assert_eq!(dandadan.series.as_deref(), Some("Dandadan"));
 }
 
 /// An editor save writes every rule back by id, so the kept rule's text

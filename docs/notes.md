@@ -37072,6 +37072,168 @@ Chapter 2 - Eastern Union Arc - v01" to "v03", run through a scratch derive
 test under the seeded rules, read as chapter 2 and went to one chapter entry
 titled "Chapter 2", with matching on and with it off.
 
+## Content matching PR 5c-2: Tachidesk's layout (2026-12-11)
+
+Tachidesk saves each chapter it downloads as
+`mangas/<source (LANG)>/<title>/<chapter>`, and the covers it fetched in a
+`thumbnails` directory beside `mangas`. This PR reads that layout with a
+rule kind of its own, `builtin-tachidesk` (`rules::tachidesk`), and closes
+O800. The Tachidesk rule's migration seeds it after every rule, enabled, on
+every root and with no `set_*` column, so a store reads the layout with no
+setting up; an admin can edit it, move it or turn it off as any seeded rule.
+Like `builtin-series`, it reads the whole path whatever its `match_on`
+says. The seed writes `path`, so the rule list reads "builtin on path →
+series, chapter, language".
+
+**What it reads.** A path is the layout where its fourth name from the end
+is exactly `mangas` and its third, the source, ends in a language tag in
+parentheses. The second name from the end is the title, and the last is the
+chapter: an archive, or a directory of images. The layout is read wherever
+it sits under a root.
+
+- The title directory's name, as written, is the series. The rule decides
+  it as a capture, so content may move it, and it counts as read from the
+  directory for O89. Seeded last, it decides the series of every layout file
+  over the directory rule and rule 4 while that order stands.
+- Every file is a chapter of its title's entry. `Resolved::is_chapter` is
+  true where a rule read a chapter number or the layout marked the file;
+  every site that asks whether an entry is a chapter asks it, and every site
+  that reads the number still reads `chapter`. A layout chapter no rule
+  numbers goes to the end of its title's entry, even where its name gives a
+  volume and no library matching by content reaches it. A numbered one
+  follows 5c-1's rule unchanged.
+- The tag, lower-cased, is the language where no other rule, before or
+  after this one in order, sets one, and it wins over the directory's
+  default. `ALL`, Tachidesk's tag for a source of several languages, names
+  none.
+- `thumbnails`, and anything under it, is left unread wherever the root's
+  shape knows a `mangas` beside it. Derive refuses the entry before
+  anything hashes or sizes it, counts it in
+  `DeriveReport::tachidesk_thumbnails`, and counts it as claimed, so no
+  directory above it, the root's own entry included, takes the covers for a
+  book. The shape learns `mangas` from the chapters' own paths too, so a
+  paused directory's frozen entries still give it. The rule preview lists
+  the entry as matched by this rule.
+
+**The calls.** The owner took the plan's calls on 2026-12-11 ("we can take
+your recommendations here"), with one change: the language comes from
+another rule first, then the source's tag, then the directory's default,
+where the outline had the default before the tag (owner ruling 1, after
+spec §2's "where no rule set one" and O315's help, "unless a rule says
+otherwise"). The ones a later reader is most likely to question:
+
+- The tag is the source's last parenthesised group, so the NAS's
+  `Comick (Unoriginal) (ALL)` is tagged `ALL`, which fills no language
+  (owner ruling 2).
+- A source with no tag is not the layout (owner ruling 2), so a person's own
+  `mangas/<genre>/<title>/` tree is read as before. Task 1's review
+  narrowed the tag further: it reads only where it looks like a language
+  tag, two or three ASCII letters and then any number of `-` and two to
+  eight letters or digits (`EN`, `PT-BR`, `ES-419`, `ZH-HANS`), so
+  `(1984)` and `(Digital)`, as in `mangas/Dragon Ball (1984)/`, are no
+  tag. `(HD-Color)` still reads as one.
+- The `thumbnails` entry is the directory itself. On the test library it
+  holds images and no directory, so the scan records one entry, a directory
+  of images, which the merge-base made a book titled `thumbnails` in no
+  series.
+- A layout chapter no rule numbers always goes to the entry. Without that, a
+  numberless `Vol.1.cbz` with matching off would be its own volume's
+  chapter-free primary and join itself by name.
+- The tag beats the directory's default per file. An edition's language is
+  still its first member's, as in 5c-1, so where a directory's default is
+  `ja` and an `(ALL)` chapter, which takes the default, comes before an
+  `(EN)` chapter of the same title, the edition reads `ja` (a probe in the
+  whole-branch review). It is left so: the owner's ruling is per file, and a
+  rule can set the edition's language.
+
+**Real material, 2026-12-11.** A copy of the kept test library's Tachidesk
+directory, eight titles under three sources in 636 chapter archives beside
+its `thumbnails`, was scanned into a scratch store as one library matching
+by content, the directory given the key `en-web`, the kind `fan` and no
+default language. A prediction of each title's members in order, each
+entry's title and the report's counts, for the branch and for the
+merge-base, was sealed before either release build read the copy. The
+branch's build matched it with no difference, with matching on and then
+off: eight series, each one chapter entry holding every file of its title in
+the predicted order, every edition `en` from the `(EN)` tags, Dandadan's two
+numberless files the last two members of its entry, no `thumbnails` work,
+and the report counting 636 chapters in their entries, none joined by name
+and one `thumbnails` left unread. The merge-base's build, as predicted, made
+11 works: the eight entries, Dandadan's without its two numberless files,
+which were works of their own in Dandadan, and a book titled `thumbnails`
+in no series; no edition had a language. The branch's build was the one
+before the whole-branch review's fix wave, which changed comments, tests,
+the README and the seed's ordinal where the largest is i64::MAX, so the run
+was not repeated.
+
+**The deploy inventory.** A copy of the live store taken on 2026-12-11
+holds no scan entry and no directory whose path
+contains `mangas` or `thumbnails`, so the layout reads nothing there. The
+migration on the copy wrote the rule one past the largest ordinal. A no-walk
+derive by the branch's build and by the merge-base's, each in a sandbox
+where no root was reachable, wrote, rekeyed and folded no work: the work,
+edition, member, series, series title and spare rows were the same before
+and after. The owner keeps the Tachidesk directory out of the live library
+until 5e, and sets its key, kind and language on its row when it is added
+(the plan suggests `en-web`, `fan` and `en`). The directory to add is
+the one holding `mangas`: the rule reads only the names below a root, so a
+root that is `mangas` itself is not read as the layout.
+
+**A store that derived a Tachidesk directory without the rule.** In a
+store that never derived the directory without the rule, the `thumbnails`
+book goes and Dandadan's numberless files stand only in its entry. Where a
+derive did, before the Tachidesk rule's migration or with the rule off, the
+next derive with the rule leaves the old works standing. The covers book
+keeps its member, since derive retires no work whose file is still scanned
+and placed nowhere, while the report counts the covers as unread. Each
+numberless file's own work stays beside the entry that now holds that file
+too, and every derive reports the fold it refuses, as in O243's shape (a).
+`a_paused_directorys_thumbnails_are_left_unread_from_its_chapters_paths`
+pins the book under a pause, and
+`a_directory_derived_without_the_rule_keeps_its_old_works_beside_the_entry`
+pins both on a directory that is not paused. O243 records the numberless
+works and O854 the book. No live library holds a Tachidesk directory, so
+nothing live shows either.
+
+**Words.** The owner chose "thumbnail(s)" on 2026-12-11: the scan report
+reads "Tachidesk thumbnail(s) left unread" and the CLI ", N Tachidesk
+thumbnail(s) left unread". The seed's note is provisional until the owner
+gives other words (the plan's Call 9). The rule list's line comes from the
+field names.
+
+**The reviews.** Task 1's narrowed the tag, as above. Task 4's found that
+where nothing readable is left under
+`mangas`, the directory holding `mangas` and `thumbnails`, or the root's
+own entry where that directory is the root, became a book of the covers,
+hashed and sized, while the report called them unread. The refused covers
+now count as claimed in derive, the match pass and the fingerprint pass
+alike, as
+`covers_beside_a_mangas_holding_nothing_readable_make_no_book_of_their_directory`,
+`covers_beside_a_mangas_holding_nothing_readable_make_no_book_of_the_root`
+and `a_layout_chapter_inside_the_covers_is_read_by_no_pass` hold. Task 3's
+found that the seed's ordinal, one past a largest of i64::MAX, overflows
+into a REAL, which `rules::read` refuses for the whole store; the seed keeps
+the largest ordinal there, as `rules::create` does, and a tie sorts by id,
+so it is still last. The whole-branch review found the old works above, the
+edition's language above, and counts of the seeded rules that the new rule
+made false in comments and the README, now written without a number. Its
+re-review found the same overflow in `proposals::accept_with`, on `main`
+before this PR: O855.
+
+**The sweep and the gate.** The mutation sweep over the code the branch
+changed since its base tested 96 mutants: 66 caught, 30 unviable, none
+missed or timed out, and no survivor outside `docs/mutants-baseline.md`. Of
+the functions whose every mutant was unviable, `read_input` and
+`fields_settable_by` are held by tests watched failing on a defect put in by
+hand: the unread set emptied before `claims_of` starts from it, and
+`fields_settable_by` without the language. `scripts/check-all.sh`, run with
+`TAIYAKU_CORPUS` set, passed on the PR's head, its corpus tests included.
+
+**Not in this PR.** O836, the No Game No Life volumes read as chapter 2,
+gets a PR of its own before the Manga import (owner ruling 3). Copies of a
+chapter still wait for 5e, so every copy shows in its entry and O768's
+Spy X Family extras stay extras there.
+
 ## The reader hot path: O42, O122, O298 and O332 (2026-12-05)
 
 Track #1 of the reader speed work

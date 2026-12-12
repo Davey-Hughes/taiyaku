@@ -234,7 +234,8 @@ pub struct Row {
     pub before: Option<Placement>,
     pub after: Option<Placement>,
     /// Whether the rule this table is for decided at least one field of this
-    /// entry — [`crate::rules::Resolved::provenance`] naming its id anywhere.
+    /// entry — [`crate::rules::Resolved::provenance`] naming its id anywhere —
+    /// or left it unread ([`crate::rules::Resolved::unread_by`]).
     /// A `false` row is a near-miss, not merely absent from the match — see
     /// [`rows_for`] for the definition.
     pub matched: bool,
@@ -318,35 +319,15 @@ fn rel_paths(
     ))
 }
 
-/// The matched-files table for `proposed[index]`, walked over every
-/// `scan_entry` its scope reaches — its own `root_id`, or every root when
-/// that is `None`.
+/// The matched-files table for `proposed[index]` over every `scan_entry` its
+/// scope reaches. `written_ids` holds the ids [`crate::rules::replace_all`]
+/// wrote `proposed` under ([`Decided`] says why).
 ///
-/// **A row is kept when it is a match or a near-miss, never otherwise.** C4
-/// §1: a regex's *failure* is the thing you cannot see by reading it — its
-/// own example is `Yu Yu Hakusho - Colored (Colored Council)` failing to
-/// match a colour-edition regex. The spec leaves the definition open; this is
-/// the one this crate implements:
-///
-/// - **matched** — [`crate::rules::Resolved::provenance`] names this rule's
-///   own written id (`written_ids[index]`) for at least one field of this
-///   entry.
-/// - **near-miss** — it does not, *and* every field this rule's own
-///   definition could set ([`crate::rules::fields_settable_by`]) is, on this
-///   entry, either undecided or decided by the root's own default
-///   ([`crate::rules::is_root_fallback`]). A field this rule sets that some
-///   *other* rule decided is not a near-miss — something else already caught
-///   it, so this rule missing it is not the failure worth showing.
-///
-/// Matches sort before near-misses; `rel_path` order (then `root_id`, for a
-/// path two roots happen to share) within each. At most `limit` rows;
-/// [`Rows::truncated`] says whether the real count ran past it.
-///
-/// `written_ids` is [`crate::rules::replace_all`]'s own return value for this
-/// same call's `replace_all(&tx, proposed)` — element `i` the id `proposed[i]`
-/// was actually written under. See [`Decided`]'s own doc comment for why this
-/// function never resolves against `proposed`'s own (possibly-`0`, possibly
-/// duplicated) ids directly.
+/// A row is a match or a near-miss, never otherwise: a regex's failure is what
+/// reading it cannot show (C4 §1). A near-miss is an entry this rule did not
+/// decide where every field it could set is undecided or the root's default; a
+/// field another rule decided is no near-miss, as that rule caught it. Matches
+/// sort first, each by `rel_path` then `root_id`, at most `limit` rows.
 ///
 /// # Errors
 ///
@@ -401,7 +382,10 @@ fn rows_for(
         let (rel_paths, shape) = rel_paths(conn, &roots, root, &paused)?;
         for rel_path in rel_paths {
             let resolved = engine.resolve(root, &shape, &rel_path);
-            let decided_here = resolved.provenance.values().any(|&id| id == rule_id);
+            // Leaving an entry unread decides no field, and is still this
+            // rule's decision about it.
+            let decided_here = resolved.provenance.values().any(|&id| id == rule_id)
+                || resolved.unread_by() == Some(rule_id);
             // **A rule that can set nothing near-misses nothing**, and the
             // emptiness has to be tested before the `all`, which is vacuously
             // true over an empty set. `fields_settable_by`'s own doc comment

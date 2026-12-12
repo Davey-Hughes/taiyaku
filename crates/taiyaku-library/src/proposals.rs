@@ -872,11 +872,10 @@ pub fn accept_with(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Of
         .unchecked_transaction()
         .map_err(|e| format!("starting the accept transaction for proposal {id}: {e}"))?;
 
-    // Above the seeded defaults (`003_scanner.sql`'s ordinals 1-4) and above
-    // every earlier accept, so an accepted rule always applies after the
-    // rules that decide a bare series name in the first place — the layering
-    // model's own ordering, applied to rules this module writes rather than
-    // ones a person typed.
+    // Above the seeded rules and above every earlier accept, so an accepted
+    // rule always applies after the rules that decide a bare series name in
+    // the first place — the layering model's own ordering, applied to rules
+    // this module writes rather than ones a person typed.
     let ordinal: i64 = tx
         .query_row("SELECT COALESCE(MAX(ordinal), 4) + 1 FROM rule", [], |r| {
             r.get(0)

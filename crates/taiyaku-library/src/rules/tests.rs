@@ -602,6 +602,19 @@ fn fields_settable_by_ignores_a_stray_set_column_a_builtin_rules_kind_can_never_
     );
 }
 
+/// The layout's rule decides a series and a language and no other field, a
+/// stray `set_*` column included; its chapter mark is no field.
+#[test]
+fn fields_settable_by_names_the_layouts_series_and_language() {
+    let mut layout = rule(5, "builtin-tachidesk", "", "path");
+    layout.set_edition_key = Some("stray".to_owned());
+
+    assert_eq!(
+        fields_settable_by(&layout),
+        std::collections::BTreeSet::from([Field::Series, Field::Language])
+    );
+}
+
 /// A `regex` rule's `edition` and `title` captures, and the rule that a
 /// capture which will not parse as a number sets nothing rather than
 /// erroring.
@@ -663,6 +676,23 @@ fn rule_kind_and_match_on_refuse_a_string_outside_their_fixed_vocabulary() {
     assert!("nowhere".parse::<MatchOn>().is_err());
 }
 
+/// [`replace_all`] writes a kind's `Display` to the column [`read`] parses it
+/// from, so each of the six must come back as itself.
+#[test]
+fn every_rule_kind_reads_back_from_the_string_it_writes() {
+    for (kind, column) in [
+        (RuleKind::Prefix, "prefix"),
+        (RuleKind::Regex, "regex"),
+        (RuleKind::BuiltinVolume, "builtin-volume"),
+        (RuleKind::BuiltinChapter, "builtin-chapter"),
+        (RuleKind::BuiltinSeries, "builtin-series"),
+        (RuleKind::BuiltinTachidesk, "builtin-tachidesk"),
+    ] {
+        assert_eq!(kind.to_string(), column);
+        assert_eq!(column.parse::<RuleKind>(), Ok(kind), "{column}");
+    }
+}
+
 /// A numeric capture that will not parse sets nothing rather than erroring —
 /// pinned above. String captures need the same guard against a different
 /// failure: `(?<series>x*)` matches successfully and captures the empty
@@ -689,7 +719,7 @@ fn an_empty_string_capture_does_not_overwrite_an_earlier_rules_value() {
 
 /// §4: "Rules export and import as JSON, so a layout scheme can be shared or
 /// moved between hosts." Two independently-migrated libraries seed the same
-/// four defaults with different row ids — SQLite hands out ids in insertion
+/// defaults with different row ids — SQLite hands out ids in insertion
 /// order regardless, but nothing here should rely on that — so this is the
 /// property that actually matters: importing one library's export into
 /// another and exporting *that* produces the identical document, `id` and
@@ -705,12 +735,12 @@ fn rules_export_and_import_round_trip() {
     assert_eq!(export_json(&second.conn()).expect("export"), json);
 }
 
-/// A fresh library's export is exactly the four seeded defaults, the
-/// directory rule in seeded rule 1's place — pinned so the round trip above is
-/// proven against real content and not against two empty tables agreeing
-/// with nothing.
+/// A fresh library's export is exactly the five seeded defaults, the
+/// directory rule in seeded rule 1's place and the Tachidesk rule last —
+/// pinned so the round trip above is proven against real content and not
+/// against two empty tables agreeing with nothing.
 #[test]
-fn a_fresh_librarys_export_names_the_four_seeded_defaults() {
+fn a_fresh_librarys_export_names_the_five_seeded_defaults() {
     let library = Library::open_in_memory().expect("open");
     let json = export_json(&library.conn()).expect("export");
     for pattern in [
@@ -718,6 +748,7 @@ fn a_fresh_librarys_export_names_the_four_seeded_defaults() {
         r#""kind": "builtin-volume""#,
         r#""kind": "builtin-chapter""#,
         r#""pattern": "^(?<series>.+?)[ _-]+v""#,
+        r#""kind": "builtin-tachidesk""#,
     ] {
         assert!(json.contains(pattern), "{pattern} missing from {json}");
     }
@@ -746,13 +777,13 @@ fn an_export_is_ordered_by_ordinal_so_a_reimport_layers_the_same_way() {
     let ordinals: Vec<i64> = exported.iter().map(|rule| rule.ordinal).collect();
     assert_eq!(
         ordinals,
-        vec![1, 2, 3, 4],
-        "the four seeded defaults, ascending — a descending export reimports inverted"
+        vec![1, 2, 3, 4, 5],
+        "the five seeded defaults, ascending — a descending export reimports inverted"
     );
 }
 
 /// **Replaces the rule set rather than appending to it.** An import that
-/// doubled the four seeded defaults would layer each one over itself, which
+/// doubled the seeded defaults would layer each one over itself, which
 /// is harmless today and is exactly the kind of thing that stops being
 /// harmless once someone edits a default — see this function's own doc
 /// comment.
@@ -828,7 +859,7 @@ fn importing_a_stale_document_with_root_id_refuses_rather_than_widening_scope() 
 }
 
 /// An edited rule set actually takes effect: importing a single narrow
-/// `prefix` rule replaces the four defaults with just that one, and the
+/// `prefix` rule replaces the seeded defaults with just that one, and the
 /// engine `Engine::load` builds from it resolves accordingly — the point of
 /// export/import existing at all, proven end to end rather than only at the
 /// JSON layer.
@@ -851,7 +882,7 @@ fn an_imported_rule_set_is_what_engine_load_builds_from() {
     assert_eq!(
         resolved.series.as_deref(),
         Some("Everything Is One Series"),
-        "the imported rule, not the four defaults it replaced, must be what resolves"
+        "the imported rule, not the defaults it replaced, must be what resolves"
     );
 }
 
@@ -1072,17 +1103,14 @@ fn replace_all_writes_a_kept_rules_changed_field_not_only_its_unchanged_id() {
     );
 }
 
-/// The id contract itself, over a real save rather than a hand-built
-/// `States` map: a rule carrying a real id keeps exactly that id, a rule
-/// carrying `0` is minted a fresh one, and a rule dropped from the list —
-/// present before, absent from `rules` — loses its row entirely.
-///
-/// **Also the exact interleaving [`replace_all`]'s own doc comment argues
-/// about**: two kept rules (the seeded first and last) sit either
-/// side of a brand new one in the proposed list, so a version of this function
-/// that minted ids by list position rather than by `id == 0` would still pass a
-/// version of this test that put every new rule at the end. Seeded rule `2` is
-/// dropped entirely, to also pin the third outcome — gone, not merely un-kept.
+/// The id contract over a real save, not a hand-built `States` map: a real id
+/// is kept, `0` is minted a fresh one, and a rule dropped from the list loses
+/// its row. A new rule sits between two kept ones, the seeded first and rule 4
+/// (the interleaving [`replace_all`]'s doc argues about), so minting by list
+/// position rather than by `id == 0` fails, as it would not with every new rule
+/// at the end. Dropping seeded rule `2` pins gone, not merely un-kept. Keeping
+/// the last seeded rule holds the highest id, so the minted id is one no row
+/// had and writing it under a dropped row's id fails.
 #[test]
 fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
     let library = Library::open_in_memory().expect("open");
@@ -1090,8 +1118,8 @@ fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
     let seeded = read(&conn).expect("reading the seeded rules").0;
     assert_eq!(
         seeded.iter().map(|r| r.id).collect::<Vec<_>>(),
-        vec![5, 2, 3, 4],
-        "the four seeded defaults, by id — the fixture this test's own reasoning depends on"
+        vec![5, 2, 3, 4, 6],
+        "the five seeded defaults, by id — the fixture this test's own reasoning depends on"
     );
 
     let first = seeded[0].clone();
@@ -1100,15 +1128,15 @@ fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
         id: 0,
         ..rule(50, "prefix", "brand-new", "path")
     };
-    let proposed = vec![first.clone(), new_rule, rule_4.clone()];
+    let proposed = vec![first.clone(), new_rule, rule_4.clone(), seeded[4].clone()];
 
     replace_all(&conn, &proposed).expect("replace_all over a valid list");
 
     let after = read(&conn).expect("reading after the replace").0;
     assert_eq!(
         after.iter().map(|r| r.id).collect::<Vec<_>>(),
-        vec![5, 4, 6],
-        "rule 5 and rule 4 must keep exactly the ids they came in with, the new rule must be \
+        vec![5, 4, 6, 7],
+        "rules 5, 4 and 6 must keep exactly the ids they came in with, the new rule must be \
          minted the next id after the highest one this call was told to keep, and rule 2, \
          dropped from the list entirely, must be gone rather than merely unmatched"
     );
@@ -1123,7 +1151,11 @@ fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
         "rule 4's own columns must be exactly what was proposed for it, not merely its id"
     );
     assert_eq!(
-        kept[&6].pattern, "brand-new",
+        kept[&6], &seeded[4],
+        "rule 6's own columns must be exactly what was proposed for it, not merely its id"
+    );
+    assert_eq!(
+        kept[&7].pattern, "brand-new",
         "the minted rule must hold the new rule's own content"
     );
 }
@@ -2495,4 +2527,247 @@ fn kept_seed_rule_names_the_kept_rule() {
             "note {note}: named by its pattern"
         );
     }
+}
+
+// --- Tachidesk's download layout --------------------------------------------
+
+/// A RuriDragon chapter as Tachidesk downloads it; its name reads chapter 10.
+const RURI: &str = "mangas/Comix (EN)/RuriDragon/MangaPlus_Chapter 10_ Put It to Use.cbz";
+
+/// A Dandadan chapter whose name reads no chapter number.
+const DANDADAN: &str = "mangas/Mangakakalot (EN)/Dandadan/www.mangakakalot.gg_(1r0n).cbz";
+
+/// A chapter of a source of several languages, tagged `ALL`.
+const ALL_SOURCE: &str = "mangas/Comick (Unoriginal) (ALL)/Kimetsu no Yaiba/Chapter 1.cbz";
+
+/// The directory rule and seeded rules 2 to 4, then the layout's rule, last as
+/// the seed puts it.
+fn the_directory_rule_defaults_and_the_layout(match_on: &str) -> Vec<Rule> {
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.push(rule(5, "builtin-tachidesk", "", match_on));
+    rules
+}
+
+#[test]
+fn the_layout_names_its_title_as_a_captured_series_and_marks_a_chapter() {
+    let engine = engine_of(&the_directory_rule_defaults_and_the_layout("path"));
+    let shape = shape_of(&[RURI, DANDADAN]);
+
+    let ruri = engine.resolve(&root(), &shape, RURI);
+    assert_eq!(
+        (ruri.series.as_deref(), ruri.provenance.get(&Field::Series)),
+        (Some("RuriDragon"), Some(&5))
+    );
+    assert!(
+        ruri.series_was_captured,
+        "content may move the layout's series"
+    );
+    assert!(ruri.is_chapter());
+    assert_eq!(
+        (ruri.chapter, ruri.provenance.get(&Field::Chapter)),
+        (Some(10.0), Some(&3)),
+        "the number is still the chapter rule's"
+    );
+
+    let dandadan = engine.resolve(&root(), &shape, DANDADAN);
+    assert!(
+        dandadan.is_chapter(),
+        "every file the layout reads is a chapter"
+    );
+    assert_eq!(dandadan.chapter, None, "its name reads no number");
+}
+
+#[test]
+fn the_title_wins_over_seeded_rule_four() {
+    const APOTHECARY: &str = "mangas/MangaDex (EN)/The Apothecary Diaries_ Maomao's Notes from \
+                              the Inner Palace/Bufo Bufo Scans_Vol.15 Ch.61 - Fox vs Raccoon Dog_ \
+                              A Game of Wits.cbz";
+    let shape = shape_of(&[
+        APOTHECARY,
+        "mangas/MangaDex (EN)/The Apothecary Diaries_ Maomao's Notes from the Inner Palace/\
+         Bufo Bufo Scans_Vol.15 Ch.62.cbz",
+    ]);
+
+    let layout = engine_of(&the_directory_rule_defaults_and_the_layout("path")).resolve(
+        &root(),
+        &shape,
+        APOTHECARY,
+    );
+    assert_eq!(
+        (
+            layout.series.as_deref(),
+            layout.provenance.get(&Field::Series)
+        ),
+        (
+            Some("The Apothecary Diaries_ Maomao's Notes from the Inner Palace"),
+            Some(&5)
+        )
+    );
+
+    // Control: without the layout's rule, rule 4 reads a series from the name.
+    let without =
+        engine_of(&the_directory_rule_then_defaults("parent")).resolve(&root(), &shape, APOTHECARY);
+    assert_eq!(
+        (
+            without.series.as_deref(),
+            without.provenance.get(&Field::Series)
+        ),
+        (Some("Bufo Bufo Scans_Vol.15 Ch.61 - Fox"), Some(&4))
+    );
+}
+
+#[test]
+fn the_tag_gives_the_language_unless_a_rule_did_and_beats_the_root_default() {
+    let shape = shape_of(&[RURI, ALL_SOURCE]);
+    let layout = the_directory_rule_defaults_and_the_layout("path");
+    let japanese = Root {
+        default_language: Some("ja".to_owned()),
+        ..root()
+    };
+    let language = |rules: &[Rule], root: &Root, rel_path: &str| {
+        let resolved = engine_of(rules).resolve(root, &shape, rel_path);
+        (
+            resolved.language,
+            resolved.provenance.get(&Field::Language).copied(),
+        )
+    };
+
+    assert_eq!(
+        language(&layout, &root(), RURI),
+        (Some("en".to_owned()), Some(5)),
+        "the tag"
+    );
+    let over_the_default = language(&layout, &japanese, RURI);
+    assert_eq!(
+        over_the_default,
+        (Some("en".to_owned()), Some(5)),
+        "the tag over the root's default"
+    );
+    assert!(!over_the_default.1.is_some_and(is_root_fallback));
+
+    let all_under_japanese = language(&layout, &japanese, ALL_SOURCE);
+    assert_eq!(
+        all_under_japanese.0.as_deref(),
+        Some("ja"),
+        "ALL names none"
+    );
+    assert!(all_under_japanese.1.is_some_and(is_root_fallback));
+    assert_eq!(
+        language(&layout, &root(), ALL_SOURCE),
+        (None, None),
+        "ALL fills none"
+    );
+
+    // Another rule's language wins on either side of the layout's rule. Id 9
+    // is no other row's, and not the root's 0.
+    for (case, ordinal) in [("before the layout's rule", 0), ("after it", 6)] {
+        let mut rules = layout.clone();
+        rules.push(Rule {
+            id: 9,
+            ordinal,
+            ..rule(0, "prefix", "mangas/", "path").sets_language("fr")
+        });
+        assert_eq!(
+            language(&rules, &root(), RURI),
+            (Some("fr".to_owned()), Some(9)),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn thumbnails_beside_mangas_are_left_unread_and_nothing_else_is() {
+    let engine = engine_of(&the_directory_rule_defaults_and_the_layout("path"));
+
+    let beside = shape_of(&[RURI, "thumbnails"]);
+    assert_eq!(
+        engine.resolve(&root(), &beside, "thumbnails").unread_by(),
+        Some(5)
+    );
+    assert_eq!(
+        engine.resolve(&root(), &beside, RURI).unread_by(),
+        None,
+        "a layout chapter is read"
+    );
+
+    let alone = shape_of(&["thumbnails", "Vagabond/Vagabond 01.cbz"]);
+    assert_eq!(
+        engine.resolve(&root(), &alone, "thumbnails").unread_by(),
+        None,
+        "with no mangas beside it, a book as any other"
+    );
+}
+
+#[test]
+fn a_disabled_layout_rule_reads_as_without_it() {
+    let mut rules = the_directory_rule_defaults_and_the_layout("path");
+    rules[4].enabled = false;
+    let engine = engine_of(&rules);
+    // Alone, Dandadan's directory holds one unnumbered book and is no series
+    // directory, so a numbered one beside it lets the directory rule name it.
+    let shape = shape_of(&[
+        DANDADAN,
+        "mangas/Mangakakalot (EN)/Dandadan/www.mangakakalot.gg_Chapter 1.cbz",
+        "thumbnails",
+    ]);
+
+    let dandadan = engine.resolve(&root(), &shape, DANDADAN);
+    assert!(!dandadan.is_chapter());
+    assert_eq!(
+        (
+            dandadan.series.as_deref(),
+            dandadan.provenance.get(&Field::Series)
+        ),
+        (Some("Dandadan"), Some(&1))
+    );
+    assert_eq!(dandadan.language, None);
+    assert_eq!(
+        engine.resolve(&root(), &shape, "thumbnails").unread_by(),
+        None
+    );
+}
+
+#[test]
+fn the_layout_is_read_whatever_its_match_on() {
+    let shape = shape_of(&[RURI, DANDADAN, "thumbnails"]);
+    let on_path = engine_of(&the_directory_rule_defaults_and_the_layout("path"));
+    for match_on in ["name", "parent"] {
+        let engine = engine_of(&the_directory_rule_defaults_and_the_layout(match_on));
+        for rel_path in [RURI, DANDADAN, "thumbnails"] {
+            assert_eq!(
+                engine.resolve(&root(), &shape, rel_path),
+                on_path.resolve(&root(), &shape, rel_path),
+                "{match_on}: {rel_path}"
+            );
+        }
+    }
+}
+
+/// O89 over the layout: a capture its title qualifies gives way to the title,
+/// with the rule on `name`, where only its kind makes it a directory-reading
+/// rule.
+#[test]
+fn a_later_capture_the_title_qualifies_is_restored() {
+    const SPY: &str = "mangas/S (EN)/Spy X Family/Spy - c1.cbz";
+    let mut rules = the_directory_rule_defaults_and_the_layout("name");
+    rules.push(rule(6, "regex", "^(?<series>.+?) - c", "name"));
+
+    let resolved = engine_of(&rules).resolve(&root(), &shape_of(&[SPY]), SPY);
+
+    assert_eq!(
+        (
+            resolved.series.as_deref(),
+            resolved.provenance.get(&Field::Series)
+        ),
+        (Some("Spy X Family"), Some(&5))
+    );
+    assert!(resolved.series_was_captured);
+}
+
+#[test]
+fn reads_chapter_counts_a_layout_chapter() {
+    let rules = the_directory_rule_defaults_and_the_layout("path");
+    assert!(engine_of(&rules).reads_chapter(Some(root().id), DANDADAN));
+    // Control: no rule reads a number from its name.
+    assert!(!engine_of(&rules[..4]).reads_chapter(Some(root().id), DANDADAN));
 }

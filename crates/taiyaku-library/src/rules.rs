@@ -43,7 +43,7 @@
 //! read a volume, the entry resolves again without that row. A rule 4 the user
 //! edited is theirs and always applies.
 //!
-//! # Five kinds
+//! # Six kinds
 //!
 //! - [`RuleKind::Prefix`] — the one-click case, "this whole directory is
 //!   raw": `pattern` is tested as a literal prefix of whichever string
@@ -67,6 +67,14 @@
 //!   for a lone book. It reads no `match_on` string; it counts as a capture and
 //!   as a directory-reading rule for O89, so a qualifier its directory carries
 //!   survives a filename capture.
+//! - [`RuleKind::BuiltinTachidesk`] — Tachidesk's download layout,
+//!   `mangas/<source (LANG)>/<title>/<chapter>` ([`tachidesk`]), read from the
+//!   whole `rel_path` whatever `match_on` names. The title is the series,
+//!   counted as a capture and as directory-reading as the directory rule's is;
+//!   every file is a chapter ([`Resolved::is_chapter`]); and `LANG` gives the
+//!   language where no other rule, before or after it, sets one, over the
+//!   root's default. The `thumbnails` beside `mangas` is left unread
+//!   ([`Resolved::unread_by`]).
 //!
 //! # A malformed pattern disables its own rule and nothing else
 //!
@@ -145,7 +153,7 @@ pub fn is_root_fallback(id: i64) -> bool {
     id == ROOT_FALLBACK
 }
 
-/// The five shapes a `rule` row's `kind` column takes.
+/// The six shapes a `rule` row's `kind` column takes.
 ///
 /// `Field` is a different enum — this one is the *kind of rule*, not a
 /// property it can set — and the two are kept apart on purpose: a rule whose
@@ -158,6 +166,7 @@ pub enum RuleKind {
     BuiltinVolume,
     BuiltinChapter,
     BuiltinSeries,
+    BuiltinTachidesk,
 }
 
 impl FromStr for RuleKind {
@@ -165,7 +174,7 @@ impl FromStr for RuleKind {
 
     /// # Errors
     ///
-    /// Returns an error naming `s` if it is none of the five values the
+    /// Returns an error naming `s` if it is none of the six values the
     /// `rule.kind` column holds.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
@@ -174,6 +183,7 @@ impl FromStr for RuleKind {
             "builtin-volume" => Ok(Self::BuiltinVolume),
             "builtin-chapter" => Ok(Self::BuiltinChapter),
             "builtin-series" => Ok(Self::BuiltinSeries),
+            "builtin-tachidesk" => Ok(Self::BuiltinTachidesk),
             other => Err(format!("unknown rule kind {other:?}")),
         }
     }
@@ -190,6 +200,7 @@ impl std::fmt::Display for RuleKind {
             Self::BuiltinVolume => "builtin-volume",
             Self::BuiltinChapter => "builtin-chapter",
             Self::BuiltinSeries => "builtin-series",
+            Self::BuiltinTachidesk => "builtin-tachidesk",
         })
     }
 }
@@ -292,6 +303,10 @@ pub struct Resolved {
     /// Private so only the engine writes it, keeping a range with the volume
     /// that read it; see [`Resolved::through`].
     through: Option<f64>,
+    /// Private so only the layout's rule marks it; see [`Resolved::is_chapter`].
+    layout_chapter: bool,
+    /// Private so only the layout's rule writes it; see [`Resolved::unread_by`].
+    unread_by: Option<i64>,
 }
 
 impl Resolved {
@@ -301,6 +316,22 @@ impl Resolved {
     #[must_use]
     pub fn through(&self) -> Option<f64> {
         self.through
+    }
+
+    /// Whether the entry is a chapter: a rule read a chapter number, or the
+    /// layout's rule ([`RuleKind::BuiltinTachidesk`]) read it, where every
+    /// file is a chapter whether its name gives a number or not.
+    #[must_use]
+    pub fn is_chapter(&self) -> bool {
+        self.chapter.is_some() || self.layout_chapter
+    }
+
+    /// The id of the rule that left the entry unread: the layout's, on a
+    /// `thumbnails` directory beside `mangas`, which holds Tachidesk's covers
+    /// and no book.
+    #[must_use]
+    pub fn unread_by(&self) -> Option<i64> {
+        self.unread_by
     }
 
     fn empty() -> Self {
@@ -315,6 +346,8 @@ impl Resolved {
             provenance: BTreeMap::new(),
             series_was_captured: false,
             through: None,
+            layout_chapter: false,
+            unread_by: None,
         }
     }
 
@@ -508,13 +541,12 @@ impl Engine {
         }
     }
 
-    /// The chapter reading needs only the path and the rule's directory scope.
-    /// Shape and the lone-book exception affect series, and neither gives a
-    /// chapter.
+    /// The chapter reading, a number or the layout's mark, needs only the path
+    /// and the rule's directory scope. Shape and the lone-book exception affect
+    /// series and the thumbnails, and neither makes a chapter.
     pub(crate) fn reads_chapter(&self, root_id: Option<i64>, rel_path: &str) -> bool {
         self.resolve_without(root_id, &Shape::default(), rel_path, &[])
-            .chapter
-            .is_some()
+            .is_chapter()
     }
 
     /// [`Engine::resolve`]'s one pass, every rule whose id `skipped` holds
@@ -590,6 +622,33 @@ impl Engine {
                     }
                     None => (false, None),
                 },
+                // The whole path, whatever `match_on` names, as the directory
+                // rule reads the shape: the layout spans four names, more than
+                // `name` or `parent` holds.
+                RuleKind::BuiltinTachidesk => {
+                    if let Some(layout) = tachidesk::chapter(rel_path) {
+                        resolved.set(Field::Series, rule.id, layout.title.to_owned());
+                        resolved.layout_chapter = true;
+                        // Every other rule's language wins over the tag: one
+                        // before this rule is kept here, and one after
+                        // overwrites it as any later rule does. The root's
+                        // default fills only after every rule, so the tag
+                        // beats it.
+                        if resolved.language.is_none()
+                            && let Some(language) = layout.language
+                        {
+                            resolved.set(Field::Language, rule.id, language);
+                        }
+                        (true, None)
+                    } else if let Some(dir) = tachidesk::thumbnails_dir(rel_path)
+                        && shape.holds_mangas(dir)
+                    {
+                        resolved.unread_by = Some(rule.id);
+                        (true, None)
+                    } else {
+                        (false, None)
+                    }
+                }
             };
             // The literal `set_*` columns first, so a `Regex` rule's own
             // named capture (applied next) still gets the final word on any
@@ -600,10 +659,12 @@ impl Engine {
             // O89: whether a capture, rather than one of this rule's literal
             // columns, is what decides the series. The capture applies after
             // the literals, so a capture carrying a series has the last word.
-            // The directory rule's series is read from the store as a capture
-            // is, never typed in as a decision.
-            let series_from_capture = rule.kind == RuleKind::BuiltinSeries
-                || captures.as_ref().and_then(captured_series).is_some();
+            // The directory rule's series and the layout's title are read from
+            // the store as a capture is, never typed in as a decision.
+            let series_from_capture = matches!(
+                rule.kind,
+                RuleKind::BuiltinSeries | RuleKind::BuiltinTachidesk
+            ) || captures.as_ref().and_then(captured_series).is_some();
             if let Some(caps) = captures {
                 apply_captures(rule, &caps, &mut resolved);
             }
@@ -642,11 +703,14 @@ impl Engine {
 }
 
 /// Whether `rule` reads its series from the entry's directory, for O89's
-/// reconcile: a `path` or `parent` rule, and the directory rule whatever its
-/// `match_on`, since it takes the series from the [`Shape`] and not from the
-/// string `match_on` names.
+/// reconcile: a `path` or `parent` rule, and the directory rule and the
+/// layout's whatever their `match_on`, since they take the series from the
+/// [`Shape`] or the title directory and not from the string `match_on` names.
 fn reads_the_directory(rule: &Rule) -> bool {
-    rule.kind == RuleKind::BuiltinSeries || matches!(rule.match_on, MatchOn::Path | MatchOn::Parent)
+    matches!(
+        rule.kind,
+        RuleKind::BuiltinSeries | RuleKind::BuiltinTachidesk
+    ) || matches!(rule.match_on, MatchOn::Path | MatchOn::Parent)
 }
 
 /// Seeded rule 4's pattern, as `schema/003_scanner.sql` writes it.
@@ -1007,6 +1071,10 @@ pub(crate) fn fields_settable_by(rule: &Rule) -> std::collections::BTreeSet<Fiel
         }
         RuleKind::BuiltinSeries => {
             fields.insert(Field::Series);
+        }
+        RuleKind::BuiltinTachidesk => {
+            fields.insert(Field::Series);
+            fields.insert(Field::Language);
         }
         RuleKind::Prefix => {}
     }
@@ -1745,6 +1813,7 @@ pub fn import_json(conn: &Connection, json: &str) -> Result<Vec<i64>, String> {
 }
 
 pub mod shape;
+pub(crate) mod tachidesk;
 
 #[cfg(test)]
 mod tests;

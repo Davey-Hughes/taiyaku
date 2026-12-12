@@ -193,6 +193,14 @@ pub struct DeriveReport {
     /// Chapters placed with their named volume, once per primary, even
     /// when kept as a spare of the whole volume.
     pub chapters_by_name: usize,
+    /// Entries left unread as Tachidesk's covers: a `thumbnails` directory
+    /// beside a `mangas` one, and each entry beneath it
+    /// ([`crate::rules::Resolved::unread_by`]). [`admit`] refuses them
+    /// before anything hashes or sizes them, so none is a book.
+    ///
+    /// Counted for [`Self::suppressed`]'s reason: a directory of images that
+    /// stops being a book with no number to say why reads as one lost.
+    pub tachidesk_thumbnails: usize,
     pub unreadable: Unreadable,
     /// Entries an ancestor spoke for — a volume split into chapter
     /// subdirectories contributes one member and three of these. See
@@ -1342,7 +1350,7 @@ fn grouped(
             // which opens no file, only notes the group it holds back.
             if mode == Mode::Early && hashes(&admitted) {
                 let key = own_key_of(&admitted, root, matched, reaching);
-                if key.1.is_some() && admitted.resolved.chapter.is_some() {
+                if key.1.is_some() && admitted.resolved.is_chapter() {
                     waiting_chapters.insert((key.clone(), reaching_of(reaching, root.id).to_vec()));
                 }
                 waiting.keys.insert(key);
@@ -1467,13 +1475,15 @@ fn read_input<'r>(
         // for Scan cannot move a frozen lone book into a series (O320).
         let shape = shape_of(&read, &within);
         let mut seen = Vec::new();
+        let mut unread = BTreeSet::new();
         for entry in read {
-            let Some(admitted) = admit(engine, root, &shape, &within, entry, report) else {
+            let Some(admitted) = admit(engine, root, &shape, &within, entry, report, &mut unread)
+            else {
                 continue;
             };
             seen.push(admitted);
         }
-        let claims = claims_of(&seen);
+        let claims = claims_of(&seen, unread);
         let mut kept = Vec::new();
         for admitted in seen {
             // A directory in no series that claims nothing is the root or one
@@ -2307,7 +2317,7 @@ impl Seen {
         // nested root among its chapters (O246), and a chapter directory
         // what it holds.
         if self.resolved.volume.is_none()
-            && self.resolved.chapter.is_none()
+            && !self.resolved.is_chapter()
             && (self.holds_a_root || any_beneath(beneath, &self.entry.rel_path))
         {
             return Produces::Deferred;
@@ -2346,17 +2356,17 @@ fn any_beneath(claims: &BTreeSet<String>, rel_path: &str) -> bool {
         .is_some_and(|first| first.starts_with(&prefix))
 }
 
-/// Which entries speak for their subtrees, decided **deepest first** so that
-/// [`Produces::Deferred`] can be answered at all: a container's outcome
-/// depends on its descendants' outcomes, and `rel_path` order puts every
-/// ancestor before its descendants, so this walks it backwards.
+/// Which entries speak for their subtrees, decided **deepest first**, backwards
+/// through `rel_path` order, because a container that defers
+/// ([`Produces::Deferred`]) depends on its descendants' outcomes. With each
+/// descendant decided first and nothing removed, [`Seen::produces`] re-asked
+/// over the finished set agrees, so [`derive()`]'s second pass re-asks.
 ///
-/// The answer is the same when [`Seen::produces`] is asked again over the
-/// finished set — every descendant of an entry is decided before that entry
-/// is, and nothing is ever removed — which is why [`derive()`]'s second pass
-/// re-asks rather than carrying a second structure of outcomes alongside.
-fn claims_of(seen: &[Seen]) -> BTreeSet<String> {
-    let mut claims: BTreeSet<String> = BTreeSet::new();
+/// It starts from `unread`, the paths [`admit`] left unread: each claims its
+/// subtree as a member would but never enters `seen`, so no deferring directory
+/// above it, the root's included, makes a book of its pages.
+fn claims_of(seen: &[Seen], unread: BTreeSet<String>) -> BTreeSet<String> {
+    let mut claims = unread;
     for admitted in seen.iter().rev() {
         if admitted.claims_subtree(&claims) {
             claims.insert(admitted.entry.rel_path.clone());
@@ -2365,9 +2375,12 @@ fn claims_of(seen: &[Seen]) -> BTreeSet<String> {
     claims
 }
 
-/// Resolve one entry, or refuse it: unreadable bytes are counted and refused.
-/// An entry no rule gave a series to is admitted in no series, so a readable
-/// file always reaches [`classify`], a member or counted.
+/// Resolve one entry, or refuse it: unreadable bytes are counted and refused,
+/// and so is an entry a rule left unread, Tachidesk's covers
+/// ([`DeriveReport::tachidesk_thumbnails`]), before anything hashes or sizes
+/// it; its path goes into `unread`, which [`claims_of`] starts from. An entry
+/// no rule gave a series to is admitted in no series, so any other readable
+/// file reaches [`classify`], a member or counted.
 fn admit(
     engine: &Engine,
     root: &Root,
@@ -2375,6 +2388,7 @@ fn admit(
     within: &[String],
     entry: Entry,
     report: &mut DeriveReport,
+    unread: &mut BTreeSet<String>,
 ) -> Option<Seen> {
     if !is_readable(entry.format.as_deref()) {
         let token = entry.format.unwrap_or_else(|| UNKNOWN_FORMAT.to_string());
@@ -2382,6 +2396,11 @@ fn admit(
         return None;
     }
     let mut resolved = engine.resolve(root, shape, &entry.rel_path);
+    if resolved.unread_by().is_some() {
+        report.tachidesk_thumbnails += 1;
+        unread.insert(entry.rel_path);
+        return None;
+    }
     let series = resolved.series.take();
     let holds_a_root = holds_a_root(within, &entry.rel_path);
     Some(Seen {
@@ -2448,15 +2467,18 @@ fn holds_no_pages(entry: &Entry) -> bool {
     entry.pages.is_none_or(|pages| pages == 0)
 }
 
-/// A loose chapter by its reading: a chapter with no volume, or with one where
-/// a library matching by content reaches its directory (`matched`), the
-/// volume then only a hint for matching. Even with matching off, extras and
-/// ranges stay in the entry because a name alone cannot join them to a volume
-/// (design §4 and Delivery 3). Other chapters with a volume may join by name
-/// if that volume holds a file of its own ([`join_by_name`]).
+/// A loose chapter by its reading: one with no volume, or with one whose
+/// directory a library matching by content reaches (`matched`), the volume then
+/// only a hint. Even with matching off, extras and ranges stay in the entry, as
+/// a name alone cannot join them to a volume (design §4, Delivery 3), and so
+/// does a Tachidesk chapter no rule numbers
+/// ([`crate::rules::Resolved::is_chapter`]): staged at its volume, unnumbered,
+/// it would be that volume's own file and join itself by name. Other chapters
+/// with a volume may join it by name ([`join_by_name`]).
 fn is_loose(resolved: &crate::rules::Resolved, matched: bool, name: &str) -> bool {
-    resolved.chapter.is_some()
-        && (resolved.volume.is_none()
+    resolved.is_chapter()
+        && (resolved.chapter.is_none()
+            || resolved.volume.is_none()
             || matched
             || matches!(
                 chapter_entry::place_of(name, None),
@@ -2521,7 +2543,7 @@ fn classify(
     // `nested_in_claim` dropped them, as pages of that volume. A loose one's
     // series gets a row whether or not it becomes a member, as
     // `proposals::raise` still asks about its directory.
-    let unless_held = !loose && resolved.chapter.is_some();
+    let unless_held = !loose && resolved.is_chapter();
     if loose && let Some(series) = &series {
         into.named_series.insert(series.clone());
     }
@@ -6050,9 +6072,10 @@ fn resolved_metadata(candidates: &[Candidate]) -> ResolvedMetadata {
     }
 }
 
-/// A loose chapter: an entry the rules give a chapter and no volume, which no
-/// entry above it claims. Derive makes it a member of its series' chapter
-/// entry; the match pass matches it by content.
+/// A loose chapter: an entry the rules read as a chapter, by a number or by
+/// Tachidesk's layout, that no volume holds and no entry above it claims.
+/// Derive makes it a member of its series' chapter entry; the match pass
+/// matches it by content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loose {
     pub root_id: i64,
@@ -6064,22 +6087,14 @@ pub struct Loose {
 }
 
 /// Every loose chapter across every root, by root and then path: each entry
-/// [`is_loose`] reads as one, including extras and ranges and chapters reached
-/// by matching libraries, even when their names give a volume. This walk
-/// cannot decide whether a chapter would join a volume by name: that needs
-/// the effective primaries [`place`] finds, and no match pass reads such a
-/// chapter.
+/// [`is_loose`] reads as one. Joining a volume by name needs the primaries
+/// [`place`] finds, which this walk lacks; no match pass reads such a chapter.
 ///
-/// **The match pass uses the same claim rules as derive.** This function reuses
-/// [`entries`], [`admit`], [`Seen::claims_subtree`] and [`nested_in_claim`],
-/// the same primitives [`derive()`] itself walks with, rather than restating
-/// their judgement: the suppression in particular is the part a second
-/// implementation would have to get identically right to avoid matching a
-/// volume's own chapter subdirectories as loose chapters.
-///
-/// **That sharing is why [`Seen::claims_subtree`] does not consult the
-/// digest.** Were the claim "became a member", this function could only
-/// answer by hashing, before the match pass has decided what to fingerprint.
+/// It walks with [`derive()`]'s own [`entries`], [`admit`],
+/// [`Seen::claims_subtree`] and [`nested_in_claim`]: a restated suppression
+/// that drifted would match a volume's chapter subdirectories as loose. Sharing
+/// them is why `claims_subtree` reads no digest: "became a member" would need
+/// hashing before the match pass picks what to fingerprint.
 ///
 /// # Errors
 ///
@@ -6098,13 +6113,22 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
         let shape = derived_shape(conn, &roots, root, &paused, &read)?;
         let within = roots_within(&roots, root);
         let mut seen = Vec::new();
+        let mut unread = BTreeSet::new();
         for entry in read {
-            let Some(admitted) = admit(&engine, root, &shape, &within, entry, &mut report) else {
+            let Some(admitted) = admit(
+                &engine,
+                root,
+                &shape,
+                &within,
+                entry,
+                &mut report,
+                &mut unread,
+            ) else {
                 continue;
             };
             seen.push(admitted);
         }
-        let claims = claims_of(&seen);
+        let claims = claims_of(&seen, unread);
         for admitted in seen {
             if nested_in_claim(&claims, &admitted.entry.rel_path) {
                 continue;
@@ -6161,12 +6185,21 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
         let shape = derived_shape(conn, &roots, root, &paused, &read)?;
         let within = roots_within(&roots, root);
         let mut seen = Vec::new();
+        let mut unread = BTreeSet::new();
         for entry in read {
-            if let Some(admitted) = admit(&engine, root, &shape, &within, entry, &mut report) {
+            if let Some(admitted) = admit(
+                &engine,
+                root,
+                &shape,
+                &within,
+                entry,
+                &mut report,
+                &mut unread,
+            ) {
                 seen.push(admitted);
             }
         }
-        let claims = claims_of(&seen);
+        let claims = claims_of(&seen, unread);
         for admitted in seen {
             if !admitted.claims_subtree(&claims)
                 || nested_in_claim(&claims, &admitted.entry.rel_path)
@@ -6300,8 +6333,18 @@ pub(crate) fn rel_paths_by_series(
         let read = entries(conn, root.id)?;
         let shape = derived_shape(conn, &roots, root, &paused, &read)?;
         let within = roots_within(&roots, root);
+        // Asks no claims, so the paths left unread are dropped.
+        let mut unread = BTreeSet::new();
         for entry in read {
-            let Some(admitted) = admit(&engine, root, &shape, &within, entry, &mut report) else {
+            let Some(admitted) = admit(
+                &engine,
+                root,
+                &shape,
+                &within,
+                entry,
+                &mut report,
+                &mut unread,
+            ) else {
                 continue;
             };
             if let Some(series) = &admitted.series
@@ -6325,5 +6368,7 @@ mod joins;
 
 #[cfg(test)]
 mod chapter_tests;
+#[cfg(test)]
+mod tachidesk_tests;
 #[cfg(test)]
 pub(crate) mod tests;

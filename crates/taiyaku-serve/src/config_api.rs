@@ -106,7 +106,7 @@ const MATCHED_FILES_LIMIT: usize = 500;
 /// module's own doc comment on what `preview_rules` costs.
 ///
 /// **200 is chosen, not measured** — nothing in spec C4 sets a ceiling, and
-/// the seeded default rule set is four rules, fifty times smaller than this.
+/// the seeded rules come nowhere near it.
 /// Extrapolating the measured curve, 200 rules costs on the order of 8 s in a
 /// debug build — generous enough to hold any rule set a person plausibly
 /// curates by hand, since a library with 200 active rules would already be
@@ -1554,6 +1554,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         members,
         chapters_in_entries,
         chapters_by_name,
+        tachidesk_thumbnails,
         unreadable,
         suppressed,
         rekeyed,
@@ -1651,6 +1652,8 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
     if let (Some(all), serde_json::Value::Object(more)) = (json.as_object_mut(), copies) {
         all.extend(more);
     }
+    // Not in the first object, which one more key takes past the same limit.
+    json["tachidesk_thumbnails"] = serde_json::json!(tachidesk_thumbnails);
     json["kept_seed_rule"] = kept_seed_rule
         .as_ref()
         .map_or(serde_json::Value::Null, kept_seed_rule_json);

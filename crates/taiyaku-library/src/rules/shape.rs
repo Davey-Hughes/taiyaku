@@ -24,6 +24,9 @@
 //! ([`taiyaku_read::chapter_number`]). The chapter counts so that every
 //! chapters directory stays a series and no manga series comes apart.
 //!
+//! A shape also knows which directories hold a `mangas` directory, so the
+//! `thumbnails` beside it is read as Tachidesk's ([`super::tachidesk`]).
+//!
 //! Like [`super::Engine`], a shape is read from the facts a scan already
 //! wrote and never from the disk, so a rule edit re-derives from the store
 //! alone.
@@ -32,14 +35,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use taiyaku_read::Format;
 
+use super::tachidesk::{MANGAS, dirs_holding};
 use crate::scan::Root;
 
-/// The series directories of one root, by `rel_path`.
+/// The series directories of one root, by `rel_path`, and the directories
+/// holding a `mangas` directory.
 ///
 /// [`Shape::default`] holds none, so under it every entry is lone.
 #[derive(Debug, Default)]
 pub struct Shape {
     series_dirs: BTreeSet<String>,
+    /// Each directory, by `rel_path`, that an entry's names show holds one
+    /// named exactly `mangas`, from any entry at or below it: a paused root's
+    /// frozen entries may lack the directory's own row.
+    mangas_holders: BTreeSet<String>,
 }
 
 impl Shape {
@@ -59,7 +68,9 @@ impl Shape {
         let mut held: HashMap<&'a str, Held> = HashMap::new();
         let mut containers: HashSet<&'a str> = HashSet::new();
         let mut with_pages = Vec::new();
+        let mut mangas_holders: HashSet<&'a str> = HashSet::new();
         for (rel_path, format, pages) in entries {
+            mangas_holders.extend(dirs_holding(rel_path, MANGAS));
             let format = format.and_then(Format::from_token);
             // A sidecar beside page images leaves them a directory of images;
             // `is_readable` answers yes for a directory, read as pages.
@@ -98,7 +109,10 @@ impl Shape {
             .filter(|(_, held)| held.books > 1 || held.numbered)
             .map(|(dir, _)| dir.to_owned())
             .collect();
-        Self { series_dirs }
+        Self {
+            series_dirs,
+            mangas_holders: mangas_holders.into_iter().map(str::to_owned).collect(),
+        }
     }
 
     /// The shape of root `root_id`, from every `scan_entry` row it has. For
@@ -128,6 +142,14 @@ impl Shape {
                 .map(|(rel_path, format, pages)| (rel_path.as_str(), format.as_deref(), *pages)),
             &nested,
         ))
+    }
+
+    /// Whether an entry this shape was read from is `<dir>/mangas` (`mangas`
+    /// where `dir` is `""`) or lies beneath it: whether `dir` holds
+    /// Tachidesk's layout, so the `thumbnails` beside it is the layout's.
+    #[must_use]
+    pub fn holds_mangas(&self, dir: &str) -> bool {
+        self.mangas_holders.contains(dir)
     }
 
     /// The name of the series directory holding `rel_path`, or `None` where
