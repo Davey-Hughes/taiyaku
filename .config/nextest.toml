@@ -132,3 +132,13 @@ slow-timeout = { period = "60s" }
 [[profile.default.overrides]]
 filter = "test(a_root_that_cannot_be_written) + test(an_unreadable_directory_is_skipped) + test(a_folder_the_walk_could_not_list_whole) + test(a_folder_a_nested_walk_could_not_list_whole) + test(one_work_that_cannot_be_forgotten) + test(a_hand_written_tar_is_one_gnu_tar_can_list) + test(lower_renices_and_idles_this_thread_alone) + test(a_worker_runs_niced_and_idle) + test(jxl::process_tests)"
 success-output = "final"
+
+# `a_run_over_the_pixel_cap_is_read_a_page_an_entry`
+# (`taiyaku-serve/src/fingerprint_pass/read/tests.rs`) reads a file of more
+# than `fingerprint::STRIP_RUN_PIXELS` (2^26) pixels, since a read past the cap
+# is its subject. At the dev profile's opt-level 0 that read cannot be cheap,
+# and CI's runner is slower than a developer's machine, so its kill sits past
+# the default's.
+[[profile.default.overrides]]
+filter = "test(a_run_over_the_pixel_cap_is_read_a_page_an_entry)"
+slow-timeout = { period = "60s", terminate-after = 3 }

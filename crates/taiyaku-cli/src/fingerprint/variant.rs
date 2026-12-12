@@ -21,7 +21,7 @@ use rayon::prelude::*;
 use taiyaku_read::Page;
 use taiyaku_serve::fingerprint::{
     Border, LARGE_PAGE_BYTES, decode_luma, describe_page, flat_border, join_strip, median_border,
-    runs_joining, sampled_pages, tight_strip_runs, units,
+    runs_joining, sampled_pages, strip_run_bytes, tight_strip_runs, units,
 };
 
 use crate::cache::CachedPage;
@@ -247,8 +247,9 @@ fn decode_unit(pages: &[Page], sizes: &[(u32, u32)]) -> Result<GrayImage, String
 /// strip join, each carrying the entries it spans.
 ///
 /// Sizes come from the headers, so the runs and the units are known before a
-/// page is decoded, and a worker holds one unit at a time. A unit
-/// holding a large page is described alone, by `partition_by_size`'s rule.
+/// page is decoded, and a worker holds one unit at a time. A unit holding a
+/// large page, or a strip run whose parts and joined page decode to that many
+/// bytes, is described alone, by `partition_by_size`'s rule.
 ///
 /// # Errors
 ///
@@ -299,17 +300,10 @@ fn describe_at(pages: &[Page], variant: Variant, large: usize) -> Result<Vec<Cac
             ..CachedPage::from(print)
         })
     };
-    let largest: Vec<usize> = units
-        .iter()
-        .map(|unit| {
-            pages[unit.clone()]
-                .iter()
-                .map(|page| page.bytes.len())
-                .max()
-                .unwrap_or(0)
-        })
+    let bytes: Vec<usize> = (units.iter())
+        .map(|unit| unit_bytes(pages, &sizes, unit))
         .collect();
-    let (parallel, alone) = super::partition_at(&largest, large);
+    let (parallel, alone) = super::partition_at(&bytes, large);
     let mut described = parallel
         .par_iter()
         .map(|&i| Ok((i, describe(&units[i])?)))
@@ -319,6 +313,21 @@ fn describe_at(pages: &[Page], variant: Variant, large: usize) -> Result<Vec<Cac
     }
     described.sort_unstable_by_key(|&(i, _)| i);
     Ok(described.into_iter().map(|(_, page)| page).collect())
+}
+
+/// The bytes `unit` holds at its largest, which decide whether it is described
+/// alone: its largest encoded page, and for a strip run at least what its parts
+/// and joined page decode to, the measure the server's read locks a run by.
+fn unit_bytes(pages: &[Page], sizes: &[(u32, u32)], unit: &Range<usize>) -> usize {
+    let encoded = (pages[unit.clone()].iter())
+        .map(|page| page.bytes.len())
+        .max()
+        .unwrap_or(0);
+    if unit.len() > 1 {
+        encoded.max(strip_run_bytes(&sizes[unit.clone()]))
+    } else {
+        encoded
+    }
 }
 
 #[cfg(test)]

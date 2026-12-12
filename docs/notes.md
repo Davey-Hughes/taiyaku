@@ -38342,6 +38342,9 @@ the branch's code does is that `chapter_matches::libraries_mark` calls
   decoded parts and the joined page are in memory together, and the join and
   the joined page's description run under the large-page lock whenever the
   run's largest part is a large page, as that part's decode did.
+  *O857 has since capped a run at 2^26 pixels, and a run holds the lock by
+  what its parts and joined page decode to: see "O857: a strip run's bound
+  (2026-12-12)" below.*
 - **Pages are numbered by entry.** `volume_match::slots` names each slot's
   page by the page's first archive entry, and `page_runs` keeps a page pair
   only where both pages span one entry: a strip archive pairs by content,
@@ -38709,3 +38712,140 @@ units:
   block keeps its own layer; the design's second PR removes them. A chapter
   is not set on a right-hand page, and a heading inside a file starts no
   page of its own except where the budget cuts before it.
+
+## O857: a strip run's bound (2026-12-12)
+
+Print fix PR 2's whole-branch review found that a strip run's decoded parts
+and its joined page were held together whatever the run's length, and that a
+long run of small bands joined without the large-page lock (O857). This PR
+caps a run and holds the lock by what a run decodes to. The plan is
+`docs/superpowers/plans/2026-12-11-o857-strip-run-bound.md`; its ledger, the
+task reports and reviews, and the logs of the defects below are under
+`~/.local/state/agents/taiyaku/o857-strip-run-bound/sdd/` (S below).
+
+### What ships
+
+- **A run joins up to 2^26 pixels.** `fingerprint::STRIP_RUN_PIXELS` is
+  2^26, 67,108,864, and the last clause of `tight_strip_runs`'s test holds
+  the sum of a run's parts' width × height, in `u64` and saturating, to it:
+  a run of exactly the cap joins, and one a pixel over it does not. The
+  clause is in `tight_strip_runs` alone, so the server's read and the CLI's
+  C′ print agree, and `runs_joining` and the CLI's looser rule,
+  `variant::strip_runs`, which variants A and B were measured with, keep no
+  cap.
+- **A run over the cap is read a page an entry.** The test refuses it as it
+  refuses a run that fails any other clause, so each of its entries is a
+  page of its own and the scan goes on after the band's repeats. Nothing is
+  split and no new outcome is stored: a file whose only run is over the cap
+  is read as a file with no run, in one walk.
+- **A run holds the lock by what it decodes to.**
+  `fingerprint::strip_run_bytes` is twice a run's pixels: its parts and its
+  joined page, a byte a pixel each in greyscale. The re-sample
+  (`fingerprint_pass::read`'s `sample`) and the second walk (`walk_joined`)
+  take `LargePages::hold` at that size, from the first walk's decoded
+  sizes, before a run's first part decodes, and let it go once the joined
+  page is described, before the next entry is asked about; a stop or a
+  changed file inside a run lets it go as the walk returns. The hold counts
+  what a run keeps, not the colour buffer a part passes through while it
+  decodes, which is one page's decode, locked by its encoded size as any
+  page's is.
+- **The encoded size is still a floor.** A run whose hold is under the
+  threshold takes nothing by it, and each part's decode and the join
+  (`with_joined`) take the lock by encoded size as before, so no run locks
+  less often than it did.
+- **The holder passes through.** `LargePages` records the thread holding
+  its lock through a `Held`; `hold`, and `run` through it, let that thread
+  through at once, and another thread waits. A run's parts and its join call
+  `run` inside the run's hold, and the lock is not reentrant, so without
+  this they would wait on their own run. `Held`'s drop clears the holder
+  before the lock goes.
+- **The CLI partitions a run by the same measure.** Its `describe_at`
+  describes a unit outside its parallel batch when `variant::unit_bytes` is
+  at or above `LARGE_PAGE_BYTES`: a unit's largest encoded page, and for a
+  strip run the larger of that and `strip_run_bytes` over its pages' header
+  sizes. The partition only orders the work, and the results are sorted
+  back, so no print changes, A's and B's included.
+
+### Why `fingerprint::VERSION` stays 2
+
+A cap changes the print of a file with a run over it, so the owner was asked
+whether to raise the version, which would re-print the NAS library a second
+time. The owner ruled that it stays 2, for two reasons.
+
+- **No run C′ joins in the census comes near the cap.** PR 1's census of
+  every run C joins in its development set, 3,140 members, found 435 runs:
+  425 genuine, which C′ keeps, and 10 false, which it refuses
+  (`~/.local/state/agents/taiyaku/o776-print-fix/c-prime-census-report.md`
+  and its table, `c-prime-census-runs.tsv`; "Print fix PR 1: the measurement
+  (2026-12-09)"). The largest of those C′ keeps is 14,259,200 px, Frieren
+  c132's and c135's two 4456 × 1500 bands and 4456 × 200 tail, 4.7 times
+  under the cap. The largest of the 435 is Hunter × Hunter v26's false join
+  of two whole spreads, 54,269,544 px, 1.24 times under it, which C′
+  refuses. The census is of development material, not of the NAS library.
+- **A file that died this way is read again by the next deploy.** Were a
+  run to take the server down for memory, O638's count would store its file
+  `unreadable` after `schedule::CUT_READS` such deaths, for that build
+  alone: `fingerprints::due` leaves such a row out only for the build that
+  stored it, and every merge to main deploys a new build.
+
+### The tests, and the defect each was watched failing against
+
+Each defect was applied by hand, `taiyaku-serve` and `taiyaku-cli` were
+run whole, the tests named here failed, and the defect was undone (S's
+`logs/task1-defects.log` to `logs/task4-defects.log` and
+`logs/fix-wave-defects.log`, which give each failing assertion).
+
+- `fingerprint/tests.rs`:
+  - `a_run_joins_at_the_pixel_cap_and_not_a_pixel_over`: the clause
+    removed, `<` for `<=`, and the cap a pixel higher.
+  - `a_run_far_over_the_cap_leaves_each_entry_a_page_and_the_scan_goes_on`:
+    the clause removed.
+  - `a_runs_pixels_are_summed_past_u32`: the clause removed, and the sum
+    taken in `u32`, wrapping.
+  - `a_runs_decoded_bytes_are_twice_its_pixels`: the sum taken in `u32`,
+    wrapping, and `strip_run_bytes` at once the pixels.
+- `fingerprint_pass/read/tests.rs`:
+  - `a_run_over_the_pixel_cap_is_read_a_page_an_entry`, 128 bands of
+    1024 × 512 and a 1024 × 64 tail: the clause removed.
+  - `a_hold_lets_its_own_thread_through_and_no_other`: no holder check; a
+    check that lets every thread through while any holds; a size at the
+    threshold let through; the lock taken at every size; the holder left
+    set on drop.
+  - `a_run_of_small_parts_holds_the_lock_from_its_first_part_through_its_join`:
+    the holds removed; the hold by the largest part's encoded size, at once
+    the pixels, and at three times them; let go after the next entry is
+    asked about; taken only around the join; leaked; and, by its count of
+    the calls made on the thread holding the lock, the hold let go before
+    the join, in the second walk and in the re-sample, and the re-sample's
+    taken around the join alone.
+  - `a_sampled_run_of_small_parts_waits_for_the_lock`: the holds removed;
+    the hold by the largest part's encoded size, and at once the pixels.
+  - `a_run_whose_parts_each_take_the_lock_does_not_wait_for_itself`: no
+    holder check, which it times out on.
+  - `a_run_stopped_mid_way_lets_the_lock_go`: the hold leaked.
+  - `a_run_holding_a_large_entry_is_joined_under_the_lock`, adapted to the
+    floor: a part decoded outside `run`, and the join outside it.
+- `taiyaku-cli`'s `fingerprint/variant/tests.rs`:
+  - `the_measured_rule_keeps_no_cap`: the clause removed, and the clause
+    moved into `runs_joining`.
+  - `a_unit_is_sized_by_its_largest_page_and_a_run_by_what_it_decodes_to`:
+    the largest encoded page alone; no encoded floor; a single page counted
+    as a run; a run of two counted as a page.
+
+The over-cap read reads more than 2^26 pixels, which is its subject. In a
+debug build it took from 9.4 to 19.3 s in five runs on the development
+desktop (S's `task-1-report.md` and `task-5-report.md`), so
+`.config/nextest.toml` gives it a kill at 180 s, where the default's is at
+90 s.
+
+The sweep `scripts/mutants.sh` makes, `--since origin/main` under the sweep
+lock, caught 36 mutants and missed none, and 21 did not compile
+(`~/.local/state/agents/taiyaku/o857-strip-run-bound/scratch/mutants.log`).
+The one that timed out puts `&&` for `||` in the check by which
+`LargePages::hold` lets a small page or its holder through, so a holder
+that asks again at the threshold waits on itself for good, a hang nextest
+kills and fails.
+
+### Not claimed
+
+No resident-memory figure was measured on this branch.
