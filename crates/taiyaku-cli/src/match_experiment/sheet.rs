@@ -146,8 +146,9 @@ pub(super) enum Question {
 }
 
 /// A pair for a person to judge: `a_pages[i]` is the A page the alignment
-/// paired with `b_pages[i]`, and `a_count` and `b_count` are the pages the
-/// alignment read from each member. Paths are relative to the library.
+/// paired with `b_pages[i]`, and `a_count` and `b_count` are the archive
+/// entries the alignment read from each member, by which its slots name
+/// pages. Paths are relative to the library.
 #[derive(Debug)]
 pub(super) struct SheetPair {
     pub a: String,

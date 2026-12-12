@@ -3,7 +3,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use taiyaku_core::PageHash;
-use taiyaku_read::test_support::{TempDir, cbz_pages, jpeg_page};
+use taiyaku_read::test_support::{TempDir, cbz_pages, jpeg_page, strip_fixture_cbz};
 
 use crate::cache::member_pages_as;
 use crate::fingerprint::variant::Variant;
@@ -1557,6 +1557,7 @@ fn print_of(slots: Vec<PageHash>) -> Print {
         slots,
         table: Vec::new(),
         pages,
+        entries: pages,
         bytes: 0,
         hits: 0,
         paths: 1,
@@ -1734,6 +1735,28 @@ fn print_dev_refuses_a_used_cache() {
     dev(&library, &fresh, &tables, Variant::InkPage, STAMP).expect("an unused cache runs");
     assert_eq!(listing(&fresh.join("fp-cache")).len(), 3);
     assert_eq!(listing(&fresh), ["fp-cache", "scores.tsv", "slots.tsv"]);
+}
+
+/// A strip member's row of `slots.tsv` counts its pages as the print makes
+/// them, a joined strip run one, under the entries its archive lists.
+#[test]
+fn a_strip_members_slots_row_counts_pages_under_entries() {
+    let dir = TempDir::new("print-dev-strip");
+    let (library, tables) = scratch(&dir);
+    let strip = strip_fixture_cbz(&dir);
+    std::fs::copy(&strip, library.join(EN_V2)).expect("the strip fixture as a volume");
+    let out = dir.join("out");
+
+    dev(&library, &out, &tables, Variant::JoinOnly, STAMP).expect("the run");
+
+    let slots = std::fs::read_to_string(out.join("slots.tsv")).expect("its slots");
+    let (_, rows) = read_slots(&slots).expect("its rows");
+    let row = (rows.iter().find(|row| row.path == EN_V2)).expect("the strip member's row");
+    assert_eq!(
+        (row.pages, row.entries, row.slots),
+        (10, 24, 13),
+        "ten pages over 24 entries, three of them spreads"
+    );
 }
 
 #[test]

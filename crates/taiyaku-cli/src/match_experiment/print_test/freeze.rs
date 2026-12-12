@@ -17,7 +17,7 @@ use super::rescore::{Rescored, read_scores};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FrozenPrint {
+pub(in crate::match_experiment) struct FrozenPrint {
     pub print: String,
     pub gap: f64,
     pub lines: BTreeMap<String, FrozenLine>,
@@ -27,11 +27,27 @@ pub(super) struct FrozenPrint {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FrozenLine {
+pub(in crate::match_experiment) struct FrozenLine {
     #[serde(deserialize_with = "exact_bar")]
     pub bar: f64,
     pub kept: bool,
     pub highest_wrong: Option<(String, String, f64)>,
+}
+
+/// `print_test/bars.json` as the checkout holds it, which the server's bars
+/// are held to.
+pub(in crate::match_experiment) fn frozen_print() -> FrozenPrint {
+    serde_json::from_str(include_str!("bars.json"))
+        .unwrap_or_else(|e| panic!("print_test/bars.json: {e}"))
+}
+
+impl FrozenPrint {
+    /// The bar frozen for `line`, a panic naming the line where none is.
+    pub(in crate::match_experiment) fn bar(&self, line: &str) -> f64 {
+        (self.lines.get(line))
+            .unwrap_or_else(|| panic!("print_test/bars.json has no {line} line"))
+            .bar
+    }
 }
 
 fn exact_bar<'de, D: Deserializer<'de>>(de: D) -> Result<f64, D::Error> {

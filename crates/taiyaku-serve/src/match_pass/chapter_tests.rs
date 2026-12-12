@@ -137,6 +137,71 @@ fn a_chapters_twin_does_not_take_its_volumes_votes() {
     assert!(twins.c >= COPY_BAR, "the twins are copies: C {}", twins.c);
 }
 
+/// Chapter 12 in whole pages, and a copy of it as a strip whose pages 5 and 12
+/// are each a run of three entries read as one page, hashed as the whole
+/// pages are: 20 pages over 24 entries. The two pair at the copy bar; the row
+/// keeps the strip's 24 entries, and its runs go round the joined pages, its
+/// entries 5 to 7 and 14 to 16.
+#[test]
+fn a_strip_copy_of_a_chapter_is_stored_with_its_entry_count_and_no_joined_page_in_its_runs() {
+    let fixture = Fixture::new("match-pass-chapter-strip");
+    let art = pool(36_000)[..20].to_vec();
+    let strip: Vec<PagePrint> = (art.iter().enumerate())
+        .map(|(at, &hash)| match at {
+            5 | 12 => PagePrint {
+                height: 4_500,
+                entries: 3,
+                ..page(hash)
+            },
+            _ => page(hash),
+        })
+        .collect();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Official", ("en", "official"), OFFICIAL_C012, pages(&art)),
+            ("Strip", ("en", "official"), VIZ_C012, strip),
+        ],
+    );
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+
+    kicked(&state);
+
+    let (whole, strip) = (&paths[OFFICIAL_C012], &paths[VIZ_C012]);
+    let pair = (chapter_pairs(&library).remove(&pair_of(whole, strip)))
+        .expect("the strip copy pairs with the chapter");
+    assert!(
+        pair.kind == Kind::SameNumber && pair.c >= COPY_BAR,
+        "the fixture: copies of one number, C {}",
+        pair.c
+    );
+    // A pair of one number is stored with its smaller digest first.
+    let strip_first = pair.chapter == *strip;
+    let (whole_pages, strip_pages) = if strip_first {
+        (pair.other_pages, pair.chapter_pages)
+    } else {
+        (pair.chapter_pages, pair.other_pages)
+    };
+    assert_eq!(
+        (whole_pages, strip_pages),
+        (20, 24),
+        "the strip's entries, not its 20 pages"
+    );
+    let runs: Vec<(PageRange, PageRange)> = (pair.runs.iter())
+        .map(|&(x, y)| if strip_first { (y, x) } else { (x, y) })
+        .collect();
+    let range = PageRange::new;
+    assert_eq!(
+        runs,
+        [
+            (range(0, 4), range(0, 4)),
+            (range(6, 11), range(8, 13)),
+            (range(13, 19), range(17, 23))
+        ],
+        "the chapter's pages to the strip's entries, round its joined pages"
+    );
+}
+
 /// Two directories hold the same pages in each pair: chapter 12 in both; 23.5
 /// in one and 55.5 in the other, extras of two numbers; a pack of chapters 10
 /// to 12 and chapter 10; 65 marked extra and 65. Only the chapter 12s are of
@@ -1109,8 +1174,14 @@ fn a_chapter_scored_under_another_version_is_looked_up_again() {
             c: 0.5,
             ..found.clone()
         };
-        chapter_matches::store(&library.conn(), &chapter, &[found.clone(), stale], &mark)
-            .expect("plants a lookup under other versions");
+        chapter_matches::store(
+            &library.conn(),
+            &chapter,
+            &[found.clone(), stale],
+            &[&inside, &decoy],
+            &mark,
+        )
+        .expect("plants a lookup under other versions");
         assert_eq!(
             rows(),
             [
@@ -1139,6 +1210,337 @@ fn a_chapter_scored_under_another_version_is_looked_up_again() {
             "{what}: marked under this build's versions"
         );
     }
+}
+
+/// Every stored chapter pair by its chapter and its other side, with the
+/// fingerprint and scorer versions it was scored under.
+fn versioned_pairs(library: &Library) -> BTreeMap<(String, String), (NewChapterPair, (u32, u32))> {
+    chapter_matches::pairs(&library.conn())
+        .expect("reads the chapter pairs")
+        .into_iter()
+        .map(|pair| {
+            let versions = (pair.fingerprint_version, pair.scorer_version);
+            (
+                (pair.new.chapter.clone(), pair.new.other.clone()),
+                (pair.new, versions),
+            )
+        })
+        .collect()
+}
+
+/// `digest`'s prints marked as read under `version`: under another than this
+/// build's, its file takes no part, as one not printed again yet.
+fn printed_under(library: &Library, digest: &str, version: u32) {
+    let marked = (library.conn())
+        .execute(
+            "UPDATE fingerprint SET version = ?2 WHERE sha256 = ?1",
+            rusqlite::params![digest, version],
+        )
+        .unwrap_or_else(|e| panic!("marks {digest}'s prints under version {version}: {e}"));
+    assert_eq!(marked, 1, "the fixture: {digest} has prints");
+}
+
+/// A pair of `chapter` and `other` planted with figures no scoring of this
+/// fixture gives, so a row that keeps any of them was not scored again.
+fn planted(chapter: &str, other: &str) -> NewChapterPair {
+    NewChapterPair {
+        kind: Kind::Volume,
+        chapter: chapter.to_owned(),
+        other: other.to_owned(),
+        c: 0.5,
+        long_paired: 1,
+        span: 2,
+        chapter_slots: 3,
+        other_slots: 4,
+        chapter_pages: 5,
+        other_pages: 6,
+        floor: None,
+        runs: Vec::new(),
+        volume_pages: Some((7, 8)),
+    }
+}
+
+/// The pair a lookup stores for a chapter of 20 whole pages, `chapter_pages`,
+/// inside a volume of whole pages, `volume_pages`, at its pages `first` to
+/// `first` + 19: every figure from the pass's scorer.
+fn inside_at(
+    (chapter, chapter_pages): (&str, &[PagePrint]),
+    (volume, volume_pages): (&str, &[PagePrint]),
+    first: u32,
+) -> NewChapterPair {
+    let at = scored((chapter, chapter_pages), (volume, volume_pages));
+    assert!(
+        !at.swapped && at.c >= IN_VOLUME_BAR,
+        "the fixture: the chapter, the shorter side, is inside the volume: C {}",
+        at.c
+    );
+    NewChapterPair {
+        kind: Kind::Volume,
+        chapter: chapter.to_owned(),
+        other: volume.to_owned(),
+        c: at.c,
+        long_paired: at.long_paired,
+        span: at.span_b,
+        chapter_slots: at.a_slots,
+        other_slots: at.b_slots,
+        chapter_pages: 20,
+        other_pages: u32::try_from(volume_pages.len()).expect("a page count fits u32"),
+        floor: at.floor,
+        runs: vec![(PageRange::new(0, 19), PageRange::new(first, first + 19))],
+        volume_pages: Some((first, first + 19)),
+    }
+}
+
+/// Chapter 1's pages sit in volume 1 as they are and in volume 2 4 bits off,
+/// so each votes for volume 1, and volume 2 is none of the chapter's leaders.
+/// A pair with volume 2 planted under the print before, with figures no
+/// scoring gives, beside the chapter's lookup and its pair with volume 1: the
+/// chapter's next lookup scores the pair with volume 2 again whatever its
+/// votes, and stores it under this build's versions with every figure of its
+/// new score.
+#[test]
+fn a_stale_pair_with_a_volume_outside_the_chapters_leaders_is_scored_again() {
+    let fixture = Fixture::new("match-pass-chapter-stale-outside");
+    let art = pool(130_000)[..20].to_vec();
+    let v01 = pages(&[&pool(131_000)[..20], &art[..], &pool(132_000)[..20]].concat());
+    let v02 = pages(
+        &[
+            &pool(133_000)[..10],
+            &nudged(&art, 0xF)[..],
+            &pool(134_000)[..10],
+        ]
+        .concat(),
+    );
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V01, v01),
+            ("Volumes", ("en", "official"), VOLUME_V02, v02.clone()),
+            ("Chapters", ("en", "official"), Y_C001, pages(&art)),
+        ],
+    );
+    let [chapter, leader, outside] =
+        [Y_C001, VOLUME_V01, VOLUME_V02].map(|path| paths[path].clone());
+    let scoring: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let settings = PassSettings {
+        after_scoring: Some(noting_pairs(&scoring)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+    let chapters_scored = || {
+        let scored: Vec<(String, String)> = (each_once(&scoring).into_iter())
+            .filter(|(a, b)| *a == chapter || *b == chapter)
+            .collect();
+        scoring.lock().expect("the pairs scored").clear();
+        scored
+    };
+
+    kicked(&state);
+
+    assert_eq!(
+        chapters_scored(),
+        [pair_of(&chapter, &leader)],
+        "the fixture: the chapter is scored against volume 1 alone, its one leader"
+    );
+    let found = chapter_pairs(&library)
+        .remove(&(chapter.clone(), leader.clone()))
+        .expect("the fixture: chapter 1 pairs with volume 1");
+    let before = (fingerprint::VERSION - 1, CHAPTER_SCORER_VERSION);
+    let mark = ChapterMark {
+        fingerprint_version: before.0,
+        scorer_version: before.1,
+        ..marks(&library)[&chapter].clone()
+    };
+    chapter_matches::store(
+        &library.conn(),
+        &chapter,
+        &[found.clone(), planted(&chapter, &outside)],
+        &[&leader, &outside],
+        &mark,
+    )
+    .expect("plants a lookup under the print before");
+    assert_eq!(
+        versioned_pairs(&library)
+            .into_iter()
+            .map(|(pair, (_, versions))| (pair, versions))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            ((chapter.clone(), leader.clone()), before),
+            ((chapter.clone(), outside.clone()), before),
+        ]),
+        "the fixture: both pairs under the print before"
+    );
+
+    kicked(&state);
+
+    let mut both = vec![pair_of(&chapter, &leader), pair_of(&chapter, &outside)];
+    both.sort();
+    assert_eq!(
+        chapters_scored(),
+        both,
+        "the chapter's lookup scores its leader and the volume of its stale pair"
+    );
+    let current = (fingerprint::VERSION, CHAPTER_SCORER_VERSION);
+    let pairs = versioned_pairs(&library);
+    assert_eq!(
+        pairs.get(&(chapter.clone(), outside.clone())),
+        Some(&(
+            inside_at((&chapter, &pages(&art)), (&outside, &v02), 10),
+            current
+        )),
+        "the pair with volume 2 is stored under this build's versions, every figure its new score's"
+    );
+    assert_eq!(
+        pairs.get(&(chapter.clone(), leader.clone())),
+        Some(&(found, current)),
+        "the pair with volume 1 is stored again as it scores"
+    );
+}
+
+/// Chapter 1 sits in volumes 1 and 2, two editions of its volume, each
+/// holding half its pages as they are and half 4 bits off, so each is a
+/// leader and an anchor. With its lookup and both pairs planted under the
+/// print before and volume 2 not printed again, its lookup keeps the pair
+/// with volume 2, and a pass while volume 2 waits looks nothing up. Volume 2
+/// printed again, the next pass looks up it and the chapter, anchored by
+/// volume 1, and stores the pair with its new score; the pass after looks
+/// nothing up.
+#[test]
+fn a_stale_pair_with_a_volume_printed_again_later_is_scored_again() {
+    let fixture = Fixture::new("match-pass-chapter-stale-later");
+    let art = pool(140_000)[..20].to_vec();
+    let off = nudged(&art, 0xF);
+    let v01 = pages(
+        &[
+            &pool(141_000)[..20],
+            &art[..10],
+            &off[10..],
+            &pool(142_000)[..20],
+        ]
+        .concat(),
+    );
+    let v02 = pages(
+        &[
+            &pool(143_000)[..10],
+            &off[..10],
+            &art[10..],
+            &pool(144_000)[..10],
+        ]
+        .concat(),
+    );
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V01, v01.clone()),
+            ("Volumes", ("en", "official"), VOLUME_V02, v02.clone()),
+            ("Chapters", ("en", "official"), Y_C001, pages(&art)),
+        ],
+    );
+    let [chapter, anchor, waiting] =
+        [Y_C001, VOLUME_V01, VOLUME_V02].map(|path| paths[path].clone());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+    let (before, current) = (
+        (fingerprint::VERSION - 1, CHAPTER_SCORER_VERSION),
+        (fingerprint::VERSION, CHAPTER_SCORER_VERSION),
+    );
+    let versions = || {
+        (versioned_pairs(&library).into_iter())
+            .map(|(pair, (_, versions))| (pair, versions))
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    kicked(&state);
+
+    taken(&seen);
+    let pairs = chapter_pairs(&library);
+    let in_anchor = inside_at((&chapter, &pages(&art)), (&anchor, &v01), 20);
+    assert_eq!(
+        (
+            pairs.get(&(chapter.clone(), anchor.clone())),
+            pairs.get(&(chapter.clone(), waiting.clone()))
+        ),
+        (
+            Some(&in_anchor),
+            Some(&inside_at((&chapter, &pages(&art)), (&waiting, &v02), 10))
+        ),
+        "the fixture: the chapter is inside both volumes, each a leader"
+    );
+    let mark = ChapterMark {
+        fingerprint_version: before.0,
+        scorer_version: before.1,
+        ..marks(&library)[&chapter].clone()
+    };
+    chapter_matches::store(
+        &library.conn(),
+        &chapter,
+        &[in_anchor.clone(), planted(&chapter, &waiting)],
+        &[&anchor, &waiting],
+        &mark,
+    )
+    .expect("plants a lookup under the print before");
+    printed_under(&library, &waiting, before.0);
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        std::slice::from_ref(&chapter),
+        "the fixture: the chapter, of the print before, is looked up"
+    );
+    assert_eq!(
+        versions(),
+        BTreeMap::from([
+            ((chapter.clone(), anchor.clone()), current),
+            ((chapter.clone(), waiting.clone()), before),
+        ]),
+        "the pair with volume 1 is scored again, and the one with volume 2 waits for it"
+    );
+    assert_eq!(
+        versioned_pairs(&library)[&(chapter.clone(), waiting.clone())].0,
+        planted(&chapter, &waiting),
+        "the waiting pair keeps its figures"
+    );
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        Vec::<String>::new(),
+        "while volume 2 is not printed again, nothing is looked up"
+    );
+
+    printed_under(&library, &waiting, current.0);
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        sorted([&chapter, &waiting]),
+        "volume 2 printed again, it and the chapter anchored by volume 1 are looked up"
+    );
+    let rescored = versioned_pairs(&library);
+    assert_eq!(
+        rescored.get(&(chapter.clone(), waiting.clone())),
+        Some(&(
+            inside_at((&chapter, &pages(&art)), (&waiting, &v02), 10),
+            current
+        )),
+        "the pair with volume 2 is stored under this build's versions, every figure its new score's"
+    );
+    assert_eq!(
+        rescored.get(&(chapter.clone(), anchor.clone())),
+        Some(&(in_anchor, current)),
+        "the pair with volume 1 stands"
+    );
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        Vec::<String>::new(),
+        "the stale pair scored again, nothing keeps the chapter due"
+    );
+    assert_eq!(versioned_pairs(&library), rescored, "and each pair stands");
 }
 
 /// With [`three_chapters_beside_volumes`]' volume 2 taking part from the
@@ -1606,10 +2008,12 @@ fn a_chapter_no_longer_than_its_volume_is_anchored_and_one_longer_is_not() {
 }
 
 /// Chapter 1 sits in volume 1 of Manga, chapter 2 in volume 2 of Comics, and
-/// the chapters' directory is in both libraries. Taken out of Comics, chapter
-/// 2 shares no library with volume 2, which no longer anchors it, and it is
-/// looked up again, chapter 1 not; once volume 1 takes no part, no listed
-/// volume anchors either chapter, and both are looked up again.
+/// the chapters' directory is in both libraries. With volume 2's directory
+/// moved from Comics to Third, which the chapters' directory is not in,
+/// chapter 2 shares no library with volume 2, which no longer anchors it, and
+/// it is looked up again, chapter 1 not: the volume moves, so neither
+/// chapter's libraries change. Once volume 1 takes no part, no listed volume
+/// anchors either chapter, and both are looked up again.
 #[test]
 fn a_chapter_is_looked_up_again_once_its_volume_leaves_its_libraries() {
     let fixture = Fixture::new("match-pass-chapter-anchor-leaves");
@@ -1633,21 +2037,8 @@ fn a_chapter_is_looked_up_again_once_its_volume_leaves_its_libraries() {
     );
     let [first, in_one, second, in_two] =
         [Y_C001, VOLUME_V01, Z_C002, VOLUME_V02].map(|path| paths[path].clone());
-    let link = |sql: &str| {
-        let conn = library.conn();
-        let chapters = (scan::roots(&conn)
-            .expect("lists the directories")
-            .into_iter())
-        .find(|root| root.path.ends_with("Chapters"))
-        .expect("the chapters' directory")
-        .id;
-        conn.execute(sql, rusqlite::params![chapters])
-            .expect("links the chapters' directory");
-    };
-    link(
-        "INSERT INTO library_root (library_id, root_id)
-         SELECT id, ?1 FROM library WHERE name = 'Comics'",
-    );
+    linked(&library, "Chapters", "Comics");
+    created(&library, "Third", true);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
 
@@ -1663,16 +2054,14 @@ fn a_chapter_is_looked_up_again_once_its_volume_leaves_its_libraries() {
         );
     }
 
-    link(
-        "DELETE FROM library_root
-          WHERE root_id = ?1 AND library_id = (SELECT id FROM library WHERE name = 'Comics')",
-    );
+    linked(&library, "Comics volumes", "Third");
+    unlinked(&library, "Comics volumes", "Comics");
     kicked(&state);
 
     assert_eq!(
         taken(&seen),
         std::slice::from_ref(&second),
-        "out of Comics, chapter 2 is looked up again, and chapter 1 is not"
+        "volume 2 out of Comics, chapter 2 is looked up again, and chapter 1 is not"
     );
 
     held_back(&library, &in_one);
@@ -1682,5 +2071,326 @@ fn a_chapter_is_looked_up_again_once_its_volume_leaves_its_libraries() {
         taken(&seen),
         sorted([&first, &second]),
         "with volume 1 taking no part, both chapters are looked up again"
+    );
+}
+
+/// `sql` changing one row of `library_root`, run with library `name` as ?1
+/// and directory `dir`, by its path's last part, as ?2.
+fn refiled(library: &Library, sql: &str, name: &str, dir: &str) {
+    let conn = library.conn();
+    let root = (scan::roots(&conn)
+        .expect("lists the directories")
+        .into_iter())
+    .find(|root| root.path.ends_with(dir))
+    .unwrap_or_else(|| panic!("the fixture: directory {dir}"))
+    .id;
+    let changed = conn
+        .execute(sql, rusqlite::params![name, root])
+        .unwrap_or_else(|e| panic!("refiles {dir} for {name}: {e}"));
+    assert_eq!(changed, 1, "the fixture: {dir} refiled for {name}");
+}
+
+/// Directory `dir` filed under library `name` too.
+fn linked(library: &Library, dir: &str, name: &str) {
+    refiled(
+        library,
+        "INSERT INTO library_root (library_id, root_id)
+         SELECT id, ?2 FROM library WHERE name = ?1",
+        name,
+        dir,
+    );
+}
+
+/// Directory `dir` taken out of library `name`.
+fn unlinked(library: &Library, dir: &str, name: &str) {
+    refiled(
+        library,
+        "DELETE FROM library_root
+          WHERE root_id = ?2 AND library_id = (SELECT id FROM library WHERE name = ?1)",
+        name,
+        dir,
+    );
+}
+
+/// Library `name`, created with matching by content on or off.
+fn created(library: &Library, name: &str, matching: bool) {
+    (library.conn())
+        .execute(
+            "INSERT INTO library (name, match_by_content) VALUES (?1, ?2)",
+            rusqlite::params![name, matching],
+        )
+        .unwrap_or_else(|e| panic!("creates library {name}: {e}"));
+}
+
+/// The id of library `name`, as a chapter's mark names it alone.
+fn alone(library: &Library, name: &str) -> String {
+    taiyaku_library::libraries::id_of(&library.conn(), name)
+        .expect("reads the libraries")
+        .unwrap_or_else(|| panic!("the fixture: library {name}"))
+        .to_string()
+}
+
+/// Chapter 12 of library Manga and a copy of it in library Comics share no
+/// library, so neither is scored against the other. With the copy's directory
+/// filed under Manga too, the next pass looks the copy up, and not the Manga
+/// chapter, whose libraries stand, and stores their pair (O778): no volume
+/// file is in either library, so the volume files each shares a library with
+/// stay the same.
+#[test]
+fn two_chapters_of_one_number_that_come_to_share_a_library_are_scored() {
+    let fixture = Fixture::new("match-pass-chapter-come-to-share");
+    let art = pool(160_000)[..20].to_vec();
+    let (library, paths) = scanned_with_prints_in(
+        &fixture,
+        &[
+            ("Official", ("en", "official"), OFFICIAL_C012, pages(&art)),
+            ("VIZ", ("en", "official"), VIZ_C012, pages(&art)),
+        ],
+        &[("VIZ", "Comics")],
+    );
+    let (official, viz) = (&paths[OFFICIAL_C012], &paths[VIZ_C012]);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        sorted([official, viz]),
+        "the fixture: each chapter is looked up"
+    );
+    assert_eq!(
+        chapter_pairs(&library),
+        BTreeMap::new(),
+        "the fixture: sharing no library, the two are not paired"
+    );
+
+    linked(&library, "VIZ", "Manga");
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        std::slice::from_ref(viz),
+        "the copy, in Manga too, is looked up again, and the Manga chapter is not"
+    );
+    let pair = (chapter_pairs(&library).remove(&pair_of(official, viz)))
+        .expect("the two chapters' pair is stored");
+    assert!(
+        pair.kind == Kind::SameNumber && pair.c >= COPY_BAR,
+        "they pair as copies: {pair:?}"
+    );
+}
+
+/// Chapter 12 sits whole in volume 2, both of library Manga, and a volume of
+/// library Comics holds none of its pages. With the chapter's directory filed
+/// under Comics too, the next pass looks the chapter up again though volume 2
+/// still anchors it: its candidates of one number are the chapters sharing a
+/// library with it, which no volume stands in for.
+#[test]
+fn an_anchored_chapter_is_due_when_its_libraries_change() {
+    let fixture = Fixture::new("match-pass-chapter-anchored-libraries");
+    let art = pool(161_000)[..20].to_vec();
+    let v02 = [&pool(162_000)[..20], &art[..], &pool(163_000)[..20]].concat();
+    let (library, paths) = scanned_with_prints_in(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
+            ("Chapters", ("en", "official"), OFFICIAL_C012, pages(&art)),
+            (
+                "Comics volumes",
+                ("en", "official"),
+                VOLUME_V01,
+                pages(&pool(164_000)),
+            ),
+        ],
+        &[("Comics volumes", "Comics")],
+    );
+    let (chapter, volume) = (&paths[OFFICIAL_C012], &paths[VOLUME_V02]);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+
+    kicked(&state);
+
+    taken(&seen);
+    assert!(
+        (chapter_pairs(&library).get(&(chapter.clone(), volume.clone())))
+            .is_some_and(|pair| pair.c >= IN_VOLUME_BAR),
+        "the fixture: the chapter is inside volume 2"
+    );
+
+    linked(&library, "Chapters", "Comics");
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        std::slice::from_ref(chapter),
+        "the chapter, anchored, is looked up again once Comics reaches it"
+    );
+}
+
+/// Chapter 12 of library Manga and a copy of it in library Comics, and library
+/// Third, with matching off, reaching both: they share no library with
+/// matching on, so neither is scored against the other. Third switched on,
+/// the next pass looks both up and stores their pair: the libraries with
+/// matching on reaching each gained Third, while those reaching it at all,
+/// Third among them from the start, stay the same.
+#[test]
+fn switching_matching_on_for_a_library_both_chapters_reach_makes_them_due() {
+    let fixture = Fixture::new("match-pass-chapter-switched-on");
+    let art = pool(165_000)[..20].to_vec();
+    let (library, paths) = scanned_with_prints_in(
+        &fixture,
+        &[
+            ("Official", ("en", "official"), OFFICIAL_C012, pages(&art)),
+            ("VIZ", ("en", "official"), VIZ_C012, pages(&art)),
+        ],
+        &[("VIZ", "Comics")],
+    );
+    created(&library, "Third", false);
+    linked(&library, "Official", "Third");
+    linked(&library, "VIZ", "Third");
+    let (official, viz) = (&paths[OFFICIAL_C012], &paths[VIZ_C012]);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        sorted([official, viz]),
+        "the fixture: each chapter is looked up"
+    );
+    assert_eq!(
+        chapter_pairs(&library),
+        BTreeMap::new(),
+        "the fixture: sharing no library with matching on, the two are not paired"
+    );
+
+    (library.conn())
+        .execute(
+            "UPDATE library SET match_by_content = 1 WHERE name = 'Third'",
+            [],
+        )
+        .expect("switches Third's matching on");
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        sorted([official, viz]),
+        "Third switched on, both chapters are looked up again"
+    );
+    let pair = (chapter_pairs(&library).remove(&pair_of(official, viz)))
+        .expect("the two chapters' pair is stored");
+    assert!(
+        pair.kind == Kind::SameNumber && pair.c >= COPY_BAR,
+        "they pair as copies: {pair:?}"
+    );
+}
+
+/// Chapter 12 of library Manga is looked up. With its directory filed under
+/// library Third too, which has matching off, its libraries with matching on
+/// stand, so the next pass looks nothing up.
+#[test]
+fn a_chapter_whose_libraries_are_unchanged_is_not_due() {
+    let fixture = Fixture::new("match-pass-chapter-libraries-stand");
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[(
+            "Official",
+            ("en", "official"),
+            OFFICIAL_C012,
+            pages(&pool(166_000)[..20]),
+        )],
+    );
+    created(&library, "Third", false);
+    let chapter = &paths[OFFICIAL_C012];
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        std::slice::from_ref(chapter),
+        "the fixture: the chapter is looked up"
+    );
+
+    linked(&library, "Official", "Third");
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        Vec::<String>::new(),
+        "in Third too, with matching off, the chapter is not looked up"
+    );
+}
+
+/// Chapter 12 of library Manga is looked up, then its mark is planted as the
+/// migration that added a mark's libraries leaves one: under this build's
+/// versions, reading its number and its volume files as they stand, with no
+/// libraries. The next pass looks it up again and marks Manga; the one after
+/// looks nothing up.
+#[test]
+fn a_mark_stored_without_libraries_is_due_once() {
+    let fixture = Fixture::new("match-pass-chapter-mark-without-libraries");
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[(
+            "Official",
+            ("en", "official"),
+            OFFICIAL_C012,
+            pages(&pool(167_000)[..20]),
+        )],
+    );
+    let chapter = &paths[OFFICIAL_C012];
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+    kicked(&state);
+    assert_eq!(
+        taken(&seen),
+        std::slice::from_ref(chapter),
+        "the fixture: the chapter is looked up"
+    );
+    let before = marks(&library)[chapter].clone();
+    let planted = (library.conn())
+        .execute(
+            "UPDATE chapter_lookup SET libraries = NULL WHERE sha256 = ?1",
+            [chapter],
+        )
+        .expect("plants a mark with no libraries");
+    assert_eq!(planted, 1, "the fixture: the chapter is marked");
+    assert_eq!(
+        marks(&library)[chapter],
+        ChapterMark {
+            libraries: None,
+            ..before
+        },
+        "the fixture: the mark stands but for its libraries"
+    );
+    assert_eq!(
+        (before.fingerprint_version, before.scorer_version),
+        (fingerprint::VERSION, CHAPTER_SCORER_VERSION),
+        "the fixture: marked under this build's versions"
+    );
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        std::slice::from_ref(chapter),
+        "a mark with no libraries is due"
+    );
+    assert_eq!(
+        marks(&library)[chapter].libraries,
+        Some(alone(&library, "Manga")),
+        "looked up, the chapter's mark names Manga"
+    );
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        Vec::<String>::new(),
+        "once marked with its libraries, it is not due again"
     );
 }

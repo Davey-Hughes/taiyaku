@@ -3828,9 +3828,14 @@ fn chained(library: Arc<Library>, fixture: &Fixture, settings: PassSettings) -> 
 
 /// Every digest the match pass has looked up.
 fn looked_up(library: &Library) -> HashSet<String> {
-    (matches::looked_up(&library.conn()).expect("reads the lookups"))
-        .into_keys()
-        .collect()
+    (matches::looked_up(
+        &library.conn(),
+        fingerprint::VERSION,
+        crate::volume_match::SCORER_VERSION,
+    )
+    .expect("reads the lookups"))
+    .into_keys()
+    .collect()
 }
 
 /// The digests of `rel_paths` in `root`.
@@ -4583,5 +4588,44 @@ fn a_refused_mark_is_said_and_the_read_goes_on() {
             .count(),
         1,
         "said once, for the one read; the child's stderr: {stderr}"
+    );
+}
+
+/// A strip archive's row keeps a record per entry, so its `pages` is the
+/// scan's count of entries, not of pages after the join: a row numbering
+/// other pages than the scan's is due again, so it would be read on every
+/// pass.
+#[test]
+fn a_strip_archive_read_once_is_not_due_again() {
+    let entries = taiyaku_read::test_support::strip_fixture_pages();
+    let pages: Vec<(&str, &[u8])> = (entries.iter())
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let (fixture, library, root) = scanned_volume("pass-strip", &pages);
+    let state = state_of(Arc::clone(&library), &fixture, PassSettings::default());
+
+    kicked(&state);
+
+    let row = row_of(&library, &root, VOLUMES[0]).expect("the volume has a row");
+    assert_eq!(row.outcome, Outcome::Whole, "its reason: {:?}", row.reason);
+    let prints = fingerprint::decode(&row.prints).expect("the row's prints decode");
+    assert_eq!(prints.len(), 10, "the fixture: its runs are joined");
+    assert_eq!(
+        still_listed(&library),
+        Vec::<String>::new(),
+        "nothing is left due"
+    );
+    let scanned: u32 = library
+        .conn()
+        .query_row(
+            "SELECT pages FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![root.id, VOLUMES[0]],
+            |r| r.get(0),
+        )
+        .expect("the scan counted its pages");
+    assert_eq!(
+        (row.pages, scanned),
+        (24, 24),
+        "a record per entry, as the scan counts"
     );
 }

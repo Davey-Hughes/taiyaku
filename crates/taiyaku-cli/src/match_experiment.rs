@@ -678,6 +678,7 @@ fn header(root: &Path) -> String {
 #[derive(Debug, Default)]
 struct Timing {
     bytes: u64,
+    /// Pages as the print makes them, a joined strip run one, not entries.
     pages: usize,
     digest: Duration,
     read: Duration,
@@ -686,8 +687,8 @@ struct Timing {
 
 /// Times an entry as `cached_edition` first meets each of its paths: the
 /// digest is the cold read, the re-read unpacks the pages again from the
-/// page cache, and the description decodes and hashes them. `None` when
-/// nothing is at `full`.
+/// page cache, and the description decodes and hashes them, counting the
+/// pages it prints. `None` when nothing is at `full`.
 fn time_entry(full: &Path) -> Result<Option<Timing>, String> {
     if !full.exists() {
         return Ok(None);

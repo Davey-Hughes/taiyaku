@@ -2158,7 +2158,14 @@ fn pair(state: &crate::ServeState, one: &str, two: &str, v: f64) -> i64 {
         floor: None,
         runs: Vec::new(),
     };
-    matches::store(&conn, &[scored], one, 1, 1).expect("stores the pair");
+    matches::store(
+        &conn,
+        &[scored],
+        one,
+        crate::fingerprint::VERSION,
+        crate::volume_match::SCORER_VERSION,
+    )
+    .expect("stores the pair");
     conn.query_row(
         "SELECT id FROM content_match WHERE ?1 IN (sha_a, sha_b) AND ?2 IN (sha_a, sha_b)",
         [one, two],

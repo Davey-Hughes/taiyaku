@@ -18,8 +18,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use taiyaku_core::{PageHash, Sidecar, UnpairedRun, unpaired_runs};
+use taiyaku_core::{PageHash, Sidecar, Slot, UnpairedRun, unpaired_runs};
+use taiyaku_serve::volume_match;
 
+use crate::cache::CachedPage;
 use crate::fingerprint::hamming;
 // One sidecar writer for the whole crate, shared with `align --write`. A second
 // copy of the call is a second place to forget it goes through `atomic::write`.
@@ -407,6 +409,24 @@ fn credits_line(
     )
 }
 
+/// One hash per archive entry, as the sidecar numbers a member's pages: a page
+/// joined from a strip run shows at each entry it spans, as `verify` scores
+/// such an entry by its page. The entries are counted by the server's rule.
+fn entry_hashes(pages: &[CachedPage]) -> Vec<PageHash> {
+    let whole = (0..pages.len()).map(|page| Slot {
+        page: page_index(page),
+        half: None,
+    });
+    let (table, entries) =
+        volume_match::numbered_by_entry(whole.collect(), pages.iter().map(|page| page.entries));
+    (pages.iter().enumerate())
+        .flat_map(|(at, page)| {
+            let (first, last) = volume_match::page_entries(&table, at, entries);
+            std::iter::repeat_n(page.hash, (last - first + 1) as usize)
+        })
+        .collect()
+}
+
 /// The post-fingerprint half of `command`: everything driven by the document
 /// and the members' hashes, with no filesystem or archive access, so it can be
 /// tested without either.
@@ -651,7 +671,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
     for member in &members {
         let digest = taiyaku_read::member_digest(member)?;
         let (pages, _hit) = crate::cache::member_pages(&cache_root, member)?;
-        fingerprinted.push((digest, pages.iter().map(|page| page.hash).collect()));
+        fingerprinted.push((digest, entry_hashes(&pages)));
         if let Some(bytes) = taiyaku_read::member_entry(member, "ComicInfo.xml")? {
             comic_infos.push(("ComicInfo.xml".to_string(), bytes));
         }

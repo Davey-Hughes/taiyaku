@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_two() {
-    assert_eq!(SCHEMA_VERSION, 42);
+fn the_schema_version_is_forty_three() {
+    assert_eq!(SCHEMA_VERSION, 43);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -5059,6 +5059,105 @@ fn an_editor_save_keeps_the_mark() {
             "Text(\"my first directory\")"
         ]],
         "the save took, and the kept rule, alone, is still marked"
+    );
+}
+
+/// **The match-versions migration versions every pair stored 1 and 1, and
+/// gives every chapter mark no libraries**: every pair stored before it was
+/// scored under version 1 of the print and the scorer, the only versions
+/// there have been, and a mark from before it says nothing of the libraries
+/// its lookup read, so each chapter is due once. Every other column, row,
+/// table and index stands as it was.
+#[test]
+fn migration_43_versions_every_pair_1_and_gives_every_chapter_mark_no_libraries() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..42]).expect("migrates to 42");
+    conn.execute_batch(
+        "INSERT INTO content_match
+           (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs)
+         VALUES (5, 'd-a', 'd-c', 0.9, 36, 40, 41, 40, 42, 0.25, '[[0,35,0,35]]'),
+                (6, 'd-c', 'd-d', 0.97, 39, 40, 40, 40, 40, NULL, '[]');
+         UPDATE content_match
+            SET state = 'split', split_at = '2026-12-01 10:00:00', split_group = 6
+          WHERE id = 6;
+         INSERT INTO match_lookup
+           (sha256, fingerprint_version, scorer_version, copies, range_start, range_end)
+         VALUES ('d-a', 1, 1, '', NULL, NULL), ('d-c', 3, 2, 'd-x', 1.0, 3.0);
+         INSERT INTO chapter_match
+           (kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, volume_first, volume_last,
+            fingerprint_version, scorer_version)
+         VALUES ('volume', 'd-b', 'd-a', 0.9, 18, 20, 20, 120, 20, 118, '[]', 30, 49, 3, 1);
+         INSERT INTO chapter_lookup (sha256, reading, volumes, fingerprint_version, scorer_version)
+         VALUES ('d-b', NULL, 'e3b0c442', 3, 1), ('d-e', '12', 'a1b2c3d4', 1, 1);",
+    )
+    .expect("seeds a schema-42 store's pairs and marks");
+    let rest = "SELECT type, name, tbl_name, sql FROM sqlite_master
+                 WHERE NOT (type = 'table' AND name IN ('content_match', 'chapter_lookup'))
+                 ORDER BY type, name";
+    let (pairs, chapter_marks) = (
+        "SELECT * FROM content_match ORDER BY id",
+        "SELECT * FROM chapter_lookup ORDER BY sha256",
+    );
+    let others = (
+        "SELECT * FROM match_lookup ORDER BY sha256",
+        "SELECT * FROM chapter_match ORDER BY id",
+    );
+    let schema = rows_of(&conn, rest);
+    let columns = (
+        columns_of(&conn, "content_match"),
+        columns_of(&conn, "chapter_lookup"),
+    );
+    let stored = (rows_of(&conn, pairs), rows_of(&conn, chapter_marks));
+    let kept = (rows_of(&conn, others.0), rows_of(&conn, others.1));
+    assert_eq!(
+        (stored.0.len(), stored.1.len(), kept.0.len(), kept.1.len()),
+        (2, 2, 2, 1),
+        "the fixture: two pairs, two chapter marks, two volume marks, a chapter pair"
+    );
+
+    migrate_with(&conn, &MIGRATIONS[..43]).expect("migrates to 43");
+
+    assert_eq!(version(&conn).expect("reads the version"), 43);
+    let with = |mut names: Vec<String>, added: &[&str]| {
+        names.extend(added.iter().map(|&name| name.to_owned()));
+        names
+    };
+    assert_eq!(
+        (
+            columns_of(&conn, "content_match"),
+            columns_of(&conn, "chapter_lookup")
+        ),
+        (
+            with(columns.0, &["fingerprint_version", "scorer_version"]),
+            with(columns.1, &["libraries"])
+        ),
+        "a pair gains its versions and a chapter mark its libraries, each column kept"
+    );
+    let ending = |rows: Vec<Vec<String>>, added: &[&str]| -> Vec<Vec<String>> {
+        rows.into_iter().map(|row| with(row, added)).collect()
+    };
+    assert_eq!(
+        rows_of(&conn, pairs),
+        ending(stored.0, &["Integer(1)", "Integer(1)"]),
+        "every pair, the split one too, as stored, at versions 1 and 1"
+    );
+    assert_eq!(
+        rows_of(&conn, chapter_marks),
+        ending(stored.1, &["Null"]),
+        "every chapter mark as stored, saying nothing of its libraries"
+    );
+    assert_eq!(
+        rows_of(&conn, rest),
+        schema,
+        "every other table and index as it was"
+    );
+    assert_eq!(
+        (rows_of(&conn, others.0), rows_of(&conn, others.1)),
+        kept,
+        "every volume mark and chapter pair as it was"
     );
 }
 

@@ -10,6 +10,7 @@ use super::super::features::{PairFeatures, volume_score};
 use super::super::manifest::{
     Adjudication, Kind, Manifest, Source, Split, TABLE, draft_member, label,
 };
+use super::super::print_test::freeze::frozen_print;
 use super::super::rule::{GAP, label_name};
 use super::super::score::{Scored, scores_tsv};
 use super::super::{Log, Material};
@@ -768,12 +769,17 @@ fn the_frozen_bar_is_its_own_arithmetic() {
         .unwrap_or_else(|why| panic!("{why}"));
 }
 
-/// The server joins at the bar this test froze: `matches::BAR` and
-/// `bar.json` state one figure, so neither moves alone.
+/// The server joins at the volume bar frozen for its print, C′: `matches::BAR`
+/// and `print_test/bars.json`'s `volume` line state one figure, so neither
+/// moves alone.
 #[test]
 fn the_server_bar_is_the_frozen_bar() {
-    let frozen = read_frozen(include_str!("bar.json")).unwrap_or_else(|why| panic!("{why}"));
-    assert_eq!(taiyaku_library::matches::BAR, frozen.bar);
+    let (server, bar) = (taiyaku_library::matches::BAR, frozen_print().bar("volume"));
+    assert_eq!(
+        server.to_bits(),
+        bar.to_bits(),
+        "matches::BAR is {server}, the volume line's bar {bar}"
+    );
 }
 
 /// `bar.json` does not exist until the freeze, so the check above is shown

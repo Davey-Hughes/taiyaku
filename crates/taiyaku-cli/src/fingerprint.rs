@@ -9,13 +9,10 @@ use rayon::prelude::*;
 use taiyaku_core::PageHash;
 
 use taiyaku_read::Page;
-use taiyaku_serve::fingerprint::describe_page;
-pub use taiyaku_serve::fingerprint::{
-    LARGE_PAGE_BYTES, common_border, decode_luma, decode_page, fingerprint,
-};
-// Only the test-only experiments name it outside the tests.
+pub use taiyaku_serve::fingerprint::{LARGE_PAGE_BYTES, decode_luma, decode_page, fingerprint};
+// Only the test-only experiments name them outside the tests.
 #[cfg(test)]
-pub use taiyaku_serve::fingerprint::Border;
+pub use taiyaku_serve::fingerprint::{Border, common_border};
 #[cfg(test)]
 use taiyaku_serve::fingerprint::{crop, flat_border};
 
@@ -24,10 +21,15 @@ use taiyaku_serve::fingerprint::{crop, flat_border};
 /// Returns indices, because the caller has to put the results back in page
 /// order and losing that ordering would misalign the whole edition.
 pub fn partition_by_size(sizes: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    partition_at(sizes, LARGE_PAGE_BYTES)
+}
+
+/// [`partition_by_size`] at the threshold `large`, for a test to lower.
+fn partition_at(sizes: &[usize], large: usize) -> (Vec<usize>, Vec<usize>) {
     let mut parallel = Vec::new();
     let mut alone = Vec::new();
     for (index, size) in sizes.iter().enumerate() {
-        if *size >= LARGE_PAGE_BYTES {
+        if *size >= large {
             alone.push(index);
         } else {
             parallel.push(index);
@@ -88,16 +90,16 @@ pub fn fingerprint_edition(pages: &[Page]) -> Result<Vec<PageHash>, String> {
     decode_all(pages, |_, luma| fingerprint(luma))
 }
 
-/// Decode every page once and record everything the cache needs.
+/// Record everything the cache needs of every page, as the server prints it:
+/// today's print, which is C′, a strip run joined into one page. The bars a
+/// match is held to were set on prints made this way, so the CLI measures
+/// what the server pairs only while the two print alike.
 ///
 /// Half hashes are computed for any landscape page whether or not it turns out
 /// to be a spread, because the spread rule is an edition-level judgement that
 /// may change while the pixels do not.
 pub fn describe_pages(pages: &[Page]) -> Result<Vec<crate::cache::CachedPage>, String> {
-    let border = common_border(pages);
-    decode_all(pages, move |_, raw| {
-        crate::cache::CachedPage::from(describe_page(raw, border))
-    })
+    variant::describe_pages_as(pages, variant::Variant::JoinOnly)
 }
 
 /// Bits differing between two dhashes, 0 to 256.

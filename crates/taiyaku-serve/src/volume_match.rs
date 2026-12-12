@@ -1,7 +1,7 @@
 //! O340's volume scorer, as the server runs it: a file's prints become slots,
 //! and a pair of files' slots become V and C, the runs they were read from and
 //! the solver's floor. The lookup picks which pairs to score, and the runs are
-//! cut to whole pages before they are stored.
+//! cut to whole pages of one archive entry each before they are stored.
 //!
 //! A copy of the CLI's `match_experiment` scorer (`features.rs` and
 //! `main.rs`'s `slot_hashes`), because editing that one would change the code
@@ -52,7 +52,9 @@ pub struct Slots {
 /// One slot per page, and two for a page that reads as a joined spread and
 /// has halves, in reading order. Whether a page is a spread is judged against
 /// the whole file, so this takes the file rather than a page. A wide page
-/// without halves keeps its whole hash rather than giving nothing.
+/// without halves keeps its whole hash rather than giving nothing. A slot
+/// names its page by the page's first archive entry, so the runs and spans
+/// stored from it name what a reader opens, as the file's page count does.
 pub fn slots(prints: &[PagePrint], direction: Direction) -> Slots {
     let dimensions: Vec<(u32, u32)> = prints.iter().map(|p| (p.width, p.height)).collect();
     let flags = taiyaku_core::spread_flags(&dimensions);
@@ -72,10 +74,40 @@ pub fn slots(prints: &[PagePrint], direction: Direction) -> Slots {
             wide.push(false);
         }
     }
-    Slots {
-        hashes,
-        table: expand(&wide, direction),
+    let (table, _) = numbered_by_entry(
+        expand(&wide, direction),
+        prints.iter().map(|page| page.entries),
+    );
+    Slots { hashes, table }
+}
+
+/// `table`, which `expand` made over pages spanning `entries` archive
+/// entries each, with every slot naming its page by the page's first entry;
+/// and the entries the pages span. A page claiming no entry counts one, as
+/// [`fingerprint::encode`](crate::fingerprint::encode) still writes its
+/// record. The CLI numbers its slots with this too, so a sidecar it writes
+/// names pages as the server's runs do.
+///
+/// # Panics
+///
+/// If a slot names a page `entries` does not count.
+pub fn numbered_by_entry(
+    table: Vec<Slot>,
+    entries: impl IntoIterator<Item = u32>,
+) -> (Vec<Slot>, u32) {
+    let mut first_entries = Vec::new();
+    let mut next_entry = 0u32;
+    for count in entries {
+        first_entries.push(next_entry);
+        next_entry = next_entry.saturating_add(count.max(1));
     }
+    let table = (table.into_iter())
+        .map(|slot| Slot {
+            page: first_entries[usize::try_from(slot.page).expect("a page index fits usize")],
+            ..slot
+        })
+        .collect();
+    (table, next_entry)
 }
 
 /// A pair scored. `a_slots` is the side that went first, the shorter; `runs`
@@ -261,15 +293,34 @@ fn slot_at(index: u32) -> usize {
     usize::try_from(index).expect("a slot index fits usize")
 }
 
-/// The solver's slot runs from `a`'s slots to `b`'s, cut to whole pages.
+/// The first and last archive entry of the page holding slot `at` of
+/// `table`, which [`numbered_by_entry`] numbered: the page runs to the entry
+/// before the next page's first, and the last page to the last of the side's
+/// `entries`.
+#[must_use]
+pub fn page_entries(table: &[Slot], at: usize, entries: u32) -> (u32, u32) {
+    let first = table[at].page;
+    let next = (table[at..].iter())
+        .find(|slot| slot.page != first)
+        .map_or(entries, |slot| slot.page);
+    (first, next.saturating_sub(1))
+}
+
+/// The solver's slot runs from `a`'s slots to `b`'s, cut to whole pages of
+/// one archive entry; each side is a table [`slots`] made and its entries.
 ///
 /// A page pair is kept where the runs pair every slot of each page with a
 /// slot of the other: both whole, or both split with their halves paired in
 /// reading order. Editions a scan makes carry no spread flags, and a run
 /// naming half a page is refused on them, so any other page a paired slot
-/// touches is left unpaired, on both sides. Kept pairs consecutive on both
-/// sides form one run.
-pub fn page_runs(runs: &[Run], a: &[Slot], b: &[Slot]) -> Vec<(PageRange, PageRange)> {
+/// touches is left unpaired, on both sides. Kept pairs consecutive in entries
+/// on both sides form one run.
+#[must_use]
+pub fn page_runs(
+    runs: &[Run],
+    (a, a_entries): (&[Slot], u32),
+    (b, b_entries): (&[Slot], u32),
+) -> Vec<(PageRange, PageRange)> {
     let mut partner: Vec<Option<usize>> = vec![None; a.len()];
     for run in runs {
         let Some(to) = run.b else { continue };
@@ -289,11 +340,14 @@ pub fn page_runs(runs: &[Run], a: &[Slot], b: &[Slot]) -> Vec<(PageRange, PageRa
         };
         let (b_first, b_count) = b_pages[start];
         let whole = b_count == page.len()
-            && (slots.zip(b_first..)).all(|(from, to)| partner[from] == Some(to));
-        if !whole {
+            && (slots.clone().zip(b_first..)).all(|(from, to)| partner[from] == Some(to));
+        let (p, p_last) = page_entries(a, slots.start, a_entries);
+        let (q, q_last) = page_entries(b, b_first, b_entries);
+        // A strip run read as one page pairs by content as a whole, but a run
+        // pairs entry with entry and no one entry of it holds the other page.
+        if !whole || p != p_last || q != q_last {
             continue;
         }
-        let (p, q) = (page[0].page, b[b_first].page);
         match out.last_mut() {
             Some((ra, rb)) if ra.end + 1 == p && rb.end + 1 == q => {
                 ra.end = p;

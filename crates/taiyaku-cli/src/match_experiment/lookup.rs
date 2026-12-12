@@ -103,7 +103,10 @@ pub(super) fn kernel(queries: &[PageHash], stored: &[PageHash]) -> (u64, Duratio
 pub(super) struct Print {
     pub slots: Vec<PageHash>,
     pub table: Vec<Slot>,
+    /// The pages the print makes, a page joined from a strip run one.
     pub pages: u32,
+    /// The archive entries the member spans, which `table` numbers pages by.
+    pub entries: u32,
     pub bytes: u64,
     pub hits: usize,
     pub paths: usize,
@@ -151,15 +154,17 @@ pub(super) fn print_path(
     };
     let read = || {
         let edition = edition_paths(&library.join(path))?;
-        let (slots, table, hits) = crate::cached_edition(cache, &edition, direction, variant)?;
+        let read = crate::cached_edition(cache, &edition, direction, variant)?;
         let bytes = edition.iter().map(|p| size(p)).sum::<Result<u64, _>>()?;
-        let pages = table.last().map_or(0, |slot| slot.page + 1);
+        // A spread's two slots name one page.
+        let pages = read.table.chunk_by(|x, y| x.page == y.page).count();
         let print = Print {
-            slots,
-            table,
-            pages,
+            slots: read.hashes,
+            table: read.table,
+            pages: u32::try_from(pages).map_err(|_| format!("{pages} pages do not fit u32"))?,
+            entries: read.entries,
             bytes,
-            hits,
+            hits: read.hits,
             paths: edition.len(),
         };
         Ok((print, edition))
