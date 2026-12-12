@@ -708,7 +708,8 @@ pub struct Marks {
     /// Each edition a join brought in by its own file, shown or spare, by
     /// key, with the pair that brought it and the pair's V. An edition that
     /// moved only because its group did carries a pair naming another file:
-    /// Split on it would split a pair it is not in, so it has no mark.
+    /// Split on it would split a pair it is not in, so it has no mark. A
+    /// split pair has nothing left to split, so it is never here.
     pub matched: BTreeMap<String, (i64, f64)>,
     /// Each split pair one of the work's files is in, by pair id.
     pub kept_apart: Vec<KeptApart>,
@@ -746,7 +747,7 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
         .prepare(
             "SELECT e.key, cm.id, cm.v
                FROM edition e
-               JOIN content_match cm ON cm.id = e.joined_by
+               JOIN content_match cm ON cm.id = e.joined_by AND cm.state <> 'split'
               WHERE e.work_id = ?1
                 AND (EXISTS (SELECT 1 FROM member m
                               WHERE m.edition_id = e.id AND m.sha256 IN (cm.sha_a, cm.sha_b))

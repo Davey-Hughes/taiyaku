@@ -602,6 +602,38 @@ fn parts_merge_like_chapters() {
     assert_eq!((report.spares, report.merged), (0, 2), "spares, merged");
 }
 
+/// O762: parts named in brackets, `(Part 1)`, `[Part 1]` and `(Part 1 of
+/// 2)`, merge into one copy of their volume, as `part1` does, and neither
+/// part is kept as a spare. Each volume's two parts are spelled alike in one
+/// directory, where path order is part order (O870).
+#[test]
+fn bracketed_parts_merge_like_chapters() {
+    let dir = crate::tests::tempdir("copies-bracketed-parts");
+    let files = [
+        ("Foo v01 (Part 1).cbz", 2),
+        ("Foo v01 (Part 2).cbz", 3),
+        ("Foo v02 [Part 1].cbz", 4),
+        ("Foo v02 [Part 2].cbz", 5),
+        ("Foo v03 (Part 1 of 2).cbz", 6),
+        ("Foo v03 (Part 2 of 2).cbz", 7),
+    ];
+    for (name, pages) in files {
+        write_archive(&dir.path().join("Foo").join(name), pages);
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        member_paths(&conn),
+        files.map(|(name, _)| under(dir.path(), name)),
+        "each volume's two parts, in volume and part order"
+    );
+    assert_eq!((report.spares, report.merged), (0, 3), "spares, merged");
+}
+
 /// Root A held v01 when it was paused; B then brings v01b, of more pages.
 /// While A's copy is unmeasured the set keeps the copy A's work shows, with
 /// the reason it was shown; once both are measured, the pages decide.
