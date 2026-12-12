@@ -98,6 +98,7 @@ import {
   bringIntoSight,
   canSpreadVertically,
   flowOf,
+  itemsIn,
   keepsRead,
   kept,
   matchShows,
@@ -115,12 +116,22 @@ import {
   resumeBlock,
   show,
   shows,
+  sizeFlows,
   topBlock,
   topChild,
   topOf,
   turn,
   whole,
 } from './bookPages'
+import {
+  blockUnits,
+  budget,
+  FIGURE_UNITS,
+  type FlowSpan,
+  flowSpans,
+  rowStarts,
+  textUnits,
+} from './bookFlows'
 import { LookupPanel, type Looked } from './BookLookup'
 import { type LookupSide, seatLookup, unseatLookup } from './bookLookupSeat'
 import { saveFile } from './saveFile'
@@ -191,6 +202,7 @@ import {
 import {
   type BookTextPrefs,
   bookTextModule,
+  LARGEST,
   resized,
   stepped,
   TEXT_SIZE_INTENTS,
@@ -440,6 +452,15 @@ function laysOutAfresh(
   const [before, after] = [fields(from), fields(to)]
   return Object.keys(after).some((key) => before[key] !== after[key])
 }
+
+/**
+ * The text's settings as they are drawn: a size past `LARGEST` at
+ * `LARGEST`, whatever the field holds, since a flow's budget
+ * (`bookFlows.ts`) keeps a flow under the length a browser paints only up to
+ * that size.
+ */
+const drawnText = (prefs: BookTextPrefs): BookTextPrefs =>
+  prefs.textSize > LARGEST ? { ...prefs, textSize: LARGEST } : prefs
 
 /**
  * The prefs with the look-up mode turned on or off. Anything stored but
@@ -817,11 +838,12 @@ export function BookReader({
   // only for `true`: any other value would look up with the button off.
   const lookupOn = sliceFor(prefs, lookupModule).on === true
   const helpOn = sliceFor(prefs, helpModule).enabled
-  const typeset = sliceFor(prefs, bookTextModule)
+  const typeset = drawnText(sliceFor(prefs, bookTextModule))
   const {
     mode,
     paged: pagedPref,
     twoPages,
+    chapterBreaks,
     hideTranslation,
   } = sliceFor(prefs, bookLayoutModule)
   const [pages, setPages] = useState<Pages>()
@@ -856,10 +878,6 @@ export function BookReader({
   )
   const firsts = useMemo(
     () => edition && firstSentences(edition.blocks),
-    [edition],
-  )
-  const figuresAt = useMemo(
-    () => edition && figuresBefore(edition.figures),
     [edition],
   )
   const peeked = useMemo(() => {
@@ -959,6 +977,38 @@ export function BookReader({
         : undefined,
     [interlinear, book, shownEdition, other],
   )
+  // Paged, the book is cut into flows, each a box of whole pages, since a
+  // browser stops painting one box past a length a long book reaches
+  // (`bookFlows.ts`), and with Start chapters on a new page each file opens
+  // a flow of its own, so a chapter opens a page. Scrolled, nothing is cut
+  // into pages: one flow holds all. Anything stored but `false` reads as
+  // the setting's default, on.
+  const chapters = chapterBreaks !== false
+  const flowBudget = budget(typeset.lineSpacing, spread)
+  const spans = useMemo((): FlowSpan[] | undefined => {
+    if (!edition || !firsts) return undefined
+    if (!pagedPref) {
+      const figuresTo = edition.figures?.length ?? 0
+      return [{ from: 0, to: edition.blocks.length, figuresFrom: 0, figuresTo }]
+    }
+    return flowSpans(
+      edition,
+      chapters,
+      flowBudget,
+      under && ((i) => underUnits(under, firsts, i)),
+    )
+  }, [edition, firsts, pagedPref, under, chapters, flowBudget])
+  // Each flow's figures by the block each is set before, those that end it
+  // under its `to`: worked out once a cut, so a block is handed the same
+  // figures from one drawing to the next and is not drawn again.
+  const flowFigures = useMemo(
+    () =>
+      edition &&
+      spans?.map(({ figuresFrom, figuresTo }) =>
+        figuresBefore(edition.figures?.slice(figuresFrom, figuresTo)),
+      ),
+    [edition, spans],
+  )
   // A translation tapped open is closed again by a new edition or layout.
   // biome-ignore lint/correctness/useExhaustiveDependencies: what resets it, not what it reads
   useEffect(() => {
@@ -1004,11 +1054,11 @@ export function BookReader({
 
   const paragraphs = useMemo(() => {
     const litSentence = speaking ?? peek?.sentence
-    if (!edition || !firsts || !figuresAt) return undefined
+    if (!edition || !firsts || !spans || !flowFigures) return undefined
     // Each block is handed only its own share of what is lit, found, peeked
     // and revealed, so the blocks it leaves alone keep their props and are not
     // drawn again.
-    const drawn = edition.blocks.map((block, i) => {
+    const drawn = (block: Block, i: number, figures: Map<number, Figure[]>) => {
       const first = firsts[i]
       const holds = (n: number | undefined) =>
         n !== undefined && n >= first && n < firsts[i + 1]
@@ -1023,7 +1073,7 @@ export function BookReader({
           index={i}
           block={block}
           first={first}
-          figures={figuresAt.get(i)}
+          figures={figures.get(i)}
           notes={shownNotes?.get(i) ?? NO_NOTES}
           lit={(lit && i >= lit[0] && i < lit[1]) || false}
           litSentence={holds(litSentence) ? litSentence : undefined}
@@ -1041,25 +1091,32 @@ export function BookReader({
           vertical={vertical}
         />
       )
-    })
-    return (
-      <>
-        {drawn}
+    }
+    return spans.map((span, k) => (
+      <div
+        key={`${span.from}:${span.figuresFrom}`}
+        className="book-flow"
+        data-flow={k}
+      >
+        {edition.blocks
+          .slice(span.from, span.to)
+          .map((block, j) => drawn(block, span.from + j, flowFigures[k]))}
         <Figures
-          figures={figuresAt.get(edition.blocks.length)}
+          figures={flowFigures[k].get(span.to)}
           work={work}
           edition={editionKey}
           imageVersion={edition.image_version}
         />
-      </>
-    )
+      </div>
+    ))
   }, [
     edition,
     editionKey,
     work,
     furigana,
     firsts,
-    figuresAt,
+    spans,
+    flowFigures,
     lit,
     peek,
     peeked,
@@ -1071,8 +1128,47 @@ export function BookReader({
     foundDrawn,
     vertical,
   ])
-  const compared = useMemo(() => {
+  // Compared, the rows, and where each flow of them starts: cut as the
+  // paragraphs are, a row whole, at the row opening a file of the edition read.
+  const rowFlows = useMemo(() => {
     if (!book || !shownEdition || !comparing) return undefined
+    const rows = columns(book, columnKeys)
+    if (!pagedPref) return { rows, starts: [0] }
+    // Each column's blocks' costs with the figures set before each, and last
+    // the figures after its last block.
+    const costs = columnKeys.map((key) => {
+      const { blocks, figures = [] } = book.editions[key]
+      const cost = [...blocks.map(blockUnits), 0]
+      for (const figure of figures) cost[figure.before] += FIGURE_UNITS
+      return cost
+    })
+    const rowUnits = (row: number) =>
+      rows[row].reduce((sum, [from, to], column) => {
+        const cost = costs[column]
+        // The figures after a column's last block are drawn by the row
+        // holding that block.
+        const end = to === cost.length - 1 && from < to ? cost[to] : 0
+        return cost.slice(from, to).reduce((a, b) => a + b, sum + end)
+      }, 0)
+    const starts = rowStarts(
+      rows,
+      book.editions[shownEdition],
+      rowUnits,
+      chapters,
+      flowBudget,
+    )
+    return { rows, starts }
+  }, [
+    book,
+    shownEdition,
+    comparing,
+    columnKeys,
+    pagedPref,
+    chapters,
+    flowBudget,
+  ])
+  const compared = useMemo(() => {
+    if (!book || !shownEdition || !rowFlows) return undefined
     const pinned =
       columnKeys.length === 2
         ? pinnedBlocks(book, columnKeys[0], columnKeys[1])
@@ -1158,22 +1254,27 @@ export function BookReader({
         </div>
       )
     }
-    return columns(book, columnKeys).map((row) => (
-      <div
-        key={row.map(([start]) => start).join('-')}
-        className="book-row"
-        data-block={row[0][0]}
-        data-pinned={
-          (row[0][1] > row[0][0] && pinned.has(row[0][0])) || undefined
-        }
-      >
-        {columnKeys.map((key, column) => cell(key, column, row[column]))}
+    const { rows, starts } = rowFlows
+    return starts.map((start, k) => (
+      <div key={rowKey(rows[start])} className="book-flow" data-flow={k}>
+        {rows.slice(start, starts[k + 1]).map((row) => (
+          <div
+            key={rowKey(row)}
+            className="book-row"
+            data-block={row[0][0]}
+            data-pinned={
+              (row[0][1] > row[0][0] && pinned.has(row[0][0])) || undefined
+            }
+          >
+            {columnKeys.map((key, column) => cell(key, column, row[column]))}
+          </div>
+        ))}
       </div>
     ))
   }, [
     book,
     shownEdition,
-    comparing,
+    rowFlows,
     columnKeys,
     paired,
     work,
@@ -1476,6 +1577,8 @@ export function BookReader({
   useLayoutEffect(() => {
     const host = text.current
     if (!place || !host) return
+    // Each flow is sized to end on a page's end before anything is measured.
+    sizeFlows(host)
     const previous = readingMove.current
     const view = { host, edition: place.edition, revision, lastBlock }
     if (progressView.current && !sameProgressView(progressView.current, view)) {
@@ -1609,7 +1712,11 @@ export function BookReader({
       typesetAsked.current = asked
       const at = kept(text.current, anchor.current)
       setPlace((p) => p && { edition: p.edition, ...at, relaid: true })
-      setPrefs((map) => changeSlice(map, bookTextModule, to))
+      // Stepped from the size drawn, as `asked` was, not from one stored past
+      // `LARGEST`.
+      setPrefs((map) =>
+        changeSlice(map, bookTextModule, (p) => to(drawnText(p))),
+      )
     },
     [setPrefs],
   )
@@ -1708,6 +1815,8 @@ export function BookReader({
     const keep = (event: Event) => {
       const image = event.target
       if (!(image instanceof HTMLImageElement)) return
+      // The flow the image is in can now run on to another page.
+      sizeFlows(host)
       const move = readingMove.current
       const committed = placedBefore.current
       const held = anchor.current
@@ -1732,6 +1841,9 @@ export function BookReader({
     host.addEventListener('load', keep, true)
     host.addEventListener('error', keep, true)
     const fonts = () => {
+      // A font drawn now sets the text at another length, so a flow can end
+      // on another page.
+      sizeFlows(host)
       if (!restoreEnd.current) return
       const committed = placedBefore.current
       const held = anchor.current
@@ -1780,6 +1892,34 @@ export function BookReader({
         },
     )
   }, [place, vertical, mode, pagedPref, setIn, spread, comparedColumns])
+
+  // What is drawn in the text can change with no new place, as a peek opened
+  // or shut does, and so can the pages a flow takes, so each flow is sized
+  // again after every drawing. Where that sizing moves what the reader sees,
+  // the screen's first character, as shutting a peek they have turned past
+  // moves every flow after its own, they go back to the anchor.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the drawn text is the trigger, not a read: it is what sizing measures.
+  useLayoutEffect(() => {
+    const host = text.current
+    if (!host) return
+    const held = anchor.current
+    const top = anchorOf(host)
+    const shown = shows(host, held)
+    const seen = shows(host, top)
+    if (!sizeFlows(host) || !shown || shows(host, held)) return
+    // The anchor alone moved: on two pages it can be a heading opening the
+    // right page, which a peek on the left page takes a page on. Or the
+    // drawing moved the screen's first character before sizing could. The
+    // reader stays either way, and what they see is the anchor now.
+    if (!seen || shows(host, top)) {
+      anchor.current = anchorOf(host)
+      return
+    }
+    cancelAnimationFrame(observationFrame.current)
+    const move = readingMove.current
+    const retry = move && awaitsEnd(move) ? move : undefined
+    setPlace((p) => backTo(p, placedBefore.current, held, retry))
+  }, [paragraphs, compared])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the bars' DOM is measured after a chrome commit.
   useLayoutEffect(() => {
@@ -3417,7 +3557,7 @@ function topRowOf(
   shown: string[],
 ): [number, number][] | undefined {
   const child = text && topChild(text)
-  const index = text && child ? [...text.children].indexOf(child) : -1
+  const index = text && child ? itemsIn(text).indexOf(child) : -1
   return index < 0 ? undefined : columns(book, shown)[index]
 }
 
@@ -3434,6 +3574,47 @@ interface Peeked {
 interface Paired {
   edition: string
   sentence: number
+}
+
+/** A compared row's name, each column's first block, or none for no row. */
+const rowKey = (row: [number, number][] | undefined) =>
+  row?.map(([start]) => start).join('-') ?? ''
+
+/**
+ * The next edition's sentences `[start, end)` interlinear sets after
+ * sentence `n`, or none: a translation the sentence after shares is set
+ * once, after the last of the sentences sharing it.
+ */
+function setUnder(
+  map: [number, number][],
+  n: number,
+): [number, number] | undefined {
+  const [start, end] = map[n] ?? [0, 0]
+  const next = map[n + 1]
+  if (start >= end || (next && next[0] === start && next[1] === end)) {
+    return undefined
+  }
+  return [start, end]
+}
+
+/**
+ * The units of what interlinear sets under block `block`'s sentences, which
+ * take room in its flow as its own words do (`flowSpans`'s `extra`).
+ */
+function underUnits(
+  under: Parameters<typeof Interlinear>[0]['under'],
+  firsts: number[],
+  block: number,
+): number {
+  let units = 0
+  for (let n = firsts[block]; n < firsts[block + 1]; n++) {
+    const set = setUnder(under.map, n)
+    for (const { text, marks } of set ? under.texts.slice(...set) : []) {
+      const images = marks.filter((mark) => mark.kind === 'image').length
+      units += textUnits(text) + FIGURE_UNITS * images
+    }
+  }
+  return units
 }
 
 /** An edition's figures by the block each is set before, looked up once a block. */
@@ -3814,11 +3995,8 @@ function Interlinear({
   furigana: boolean
   hidden: boolean
 }) {
-  const [start, end] = under.map[n] ?? [0, 0]
-  const next = under.map[n + 1]
-  if (start >= end || (next && next[0] === start && next[1] === end)) {
-    return null
-  }
+  const set = setUnder(under.map, n)
+  if (!set) return null
   return (
     <span
       className="book-interlinear"
@@ -3828,7 +4006,7 @@ function Interlinear({
       lang={under.language ?? undefined}
     >
       <Excerpts
-        texts={under.texts.slice(start, end)}
+        texts={under.texts.slice(...set)}
         work={work}
         edition={under.edition}
         imageVersion={under.imageVersion}

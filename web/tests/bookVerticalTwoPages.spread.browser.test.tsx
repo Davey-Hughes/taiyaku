@@ -32,6 +32,7 @@ import {
   facing,
   firstShown,
   inside,
+  itemsOf,
   linesShown,
   meets,
   pageBoxes,
@@ -163,7 +164,11 @@ describe.runIf(canSpreadVertically())('vertical spreads', () => {
     it(`lays every line of every spread inside one of its pages, the right page first, its readings within the box and short of the spine, and each line on one spread only, ${name}`, async () => {
       const text = await opened(view, botchan(), SPREAD, typeset)
       expect(text.matches('[data-spread][data-vertical]')).toBe(true)
-      const style = getComputedStyle(text)
+      // A page's padding is its flow's, and so is the engine's setting its
+      // columns run on by.
+      const flow = text.querySelector<HTMLElement>(':scope > .book-flow')
+      if (!flow) throw new Error('no flow in the text')
+      const style = getComputedStyle(flow)
       if ('textSize' in typeset) {
         // At the default size the padding is `--space-6`, and a gutter that
         // forgot the `1em` would still match it.
@@ -264,7 +269,7 @@ describe.runIf(canSpreadVertically())('vertical spreads', () => {
           `the cover at ${at(cover.getBoundingClientRect())}, the left page ${at(second)}`,
         ).toBe(true)
         expect(
-          [...text.children]
+          itemsOf(text)
             .filter((child) => meets(child.getBoundingClientRect(), first))
             .map((child) => child.outerHTML.slice(0, 80)),
           'on the right page',
