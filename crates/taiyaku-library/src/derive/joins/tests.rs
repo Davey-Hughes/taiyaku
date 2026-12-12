@@ -4981,7 +4981,8 @@ fn differing_copies_of_a_note_refuse_the_move_and_the_derive_goes_on() {
 /// The raw's directory is keyed `jp` once its pair is split, so the raw comes
 /// back under `jp` while the English work holds it under `ja`. No `ja`
 /// stands on the raw's work for the place to land on, so nothing moves and
-/// the English work's edition stays, counted as kept.
+/// the English work's edition stays, counted as kept. Its pair split, it has
+/// nothing left to split: the panel offers Undo there, no Split.
 #[test]
 fn a_file_back_under_another_key_leaves_its_edition_where_it_is() {
     let shelf = Shelf::new("joins-other-key");
@@ -5016,6 +5017,11 @@ fn a_file_back_under_another_key_leaves_its_edition_where_it_is() {
         (report.moved_editions, report.kept_editions),
         (0, 1),
         "{report:?}"
+    );
+    assert_eq!(
+        (marked(&conn, english), kept_apart(&conn, english)),
+        (vec![], vec![id]),
+        "the English work marks the split pair kept apart, and matched by nothing"
     );
 }
 

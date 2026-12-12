@@ -1560,6 +1560,78 @@ fn a_split_pair_of_spares_is_kept_apart_on_both_works() {
     );
 }
 
+/// Sets pair `id` to `state`, then answers work `work`'s marks as
+/// `(matched, kept_apart ids)`.
+fn marks_in(
+    conn: &Connection,
+    work: i64,
+    id: i64,
+    state: State,
+) -> (BTreeMap<String, (i64, f64)>, Vec<i64>) {
+    set_state(conn, &[id], state, None).expect("sets the pair's state");
+    let marks = super::marks(conn, work).expect("reads the marks");
+    let kept = marks.kept_apart.iter().map(|kept| kept.id).collect();
+    (marks.matched, kept)
+}
+
+/// An edition left on its host under a pair that is now split has nothing
+/// left to split: it is marked matched while the pair is scored, and only
+/// kept apart once it is split, where Undo names it.
+#[test]
+fn a_split_pair_marks_the_edition_of_its_member_kept_apart_not_matched() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_root(&conn, 1, "/srv/volumes");
+    plant_work(&conn, "english", Some(1.0), "rtl", None, 1, &["d-en"]);
+    let host = plant_work(&conn, "host", Some(1.0), "rtl", None, 1, &["d-ja"]);
+    let id = stored_pair(&conn, "d-en", "d-ja", 0.95);
+    conn.execute(
+        "UPDATE edition SET joined_by = ?1 WHERE work_id = ?2",
+        [id, host],
+    )
+    .expect("joins the edition by the pair");
+
+    assert_eq!(
+        marks_in(&conn, host, id, State::Scored),
+        (BTreeMap::from([("en".to_owned(), (id, 0.95))]), vec![]),
+        "scored: matched by the pair its member is in"
+    );
+    assert_eq!(
+        marks_in(&conn, host, id, State::Split),
+        (BTreeMap::new(), vec![id]),
+        "split: kept apart alone"
+    );
+}
+
+/// The same through a spare: an edition joined by a pair naming its spare is
+/// matched while the pair is scored, and only kept apart once it is split.
+#[test]
+fn a_split_pair_marks_the_edition_of_its_spare_kept_apart_not_matched() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_root(&conn, 1, "/srv/volumes");
+    plant_work(&conn, "english", Some(1.0), "rtl", None, 1, &["d-en"]);
+    let host = plant_work(&conn, "host", Some(1.0), "rtl", None, 1, &["d-ja"]);
+    plant_spares(&conn, host, 1, &["d-sp"]);
+    let id = stored_pair(&conn, "d-en", "d-sp", 0.95);
+    conn.execute(
+        "UPDATE edition SET joined_by = ?1 WHERE work_id = ?2",
+        [id, host],
+    )
+    .expect("joins the edition by the pair");
+
+    assert_eq!(
+        marks_in(&conn, host, id, State::Scored),
+        (BTreeMap::from([("en".to_owned(), (id, 0.95))]), vec![]),
+        "scored: matched by the pair its spare is in"
+    );
+    assert_eq!(
+        marks_in(&conn, host, id, State::Split),
+        (BTreeMap::new(), vec![id]),
+        "split: kept apart alone"
+    );
+}
+
 /// Forgetting takes the marks of the digests named and leaves every other,
 /// and a digest named with no mark is no error.
 #[test]
