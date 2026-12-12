@@ -168,6 +168,45 @@ fn a_marker_and_its_extra_each_stand_alone_as_a_token() {
     );
 }
 
+/// A series title with a chapter phrase of its own (O836); 45 chars.
+const NGNL: &str = "No Game No Life Chapter 2 - Eastern Union Arc";
+
+#[test]
+fn a_chapter_name_read_from_an_index_skips_the_chapter_in_the_title() {
+    let after = |tail: &str| read_chapter_name_from(&format!("{NGNL}{tail}"), 45);
+    assert_eq!(after(" - c005.cbz").number, Some(5.0));
+    let extra = after(" - c005_extra.cbz");
+    assert_eq!((extra.number, extra.extra), (Some(5.0), true));
+    assert_eq!(after(" - c001-005.cbz").range, Some((1.0, 5.0)));
+    let volume = after(" - v01 (2024).cbz");
+    assert_eq!((volume.number, volume.volume_hint), (None, Some(1)));
+    assert_eq!(read_chapter_name_from("Fooc5.cbz", 3).number, None);
+    assert_eq!(
+        read_chapter_name_from(&format!("{NGNL}.cbz"), 45).number,
+        None
+    );
+    for name in [
+        "Chapter 8 - Volume 2",
+        "Vol.18 Ch.170.5",
+        "S - c182-228.cbz",
+        "c065_extra",
+    ] {
+        assert_eq!(
+            read_chapter_name_from(name, 0),
+            read_chapter_name(name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_chapter_name_read_from_a_char_index_counts_chars_not_bytes() {
+    assert_eq!(
+        read_chapter_name_from("ÉÉÉÉ c2 - c5.cbz", 7).number,
+        Some(5.0)
+    );
+}
+
 /// `v01b` or `v01_DC` is one volume in another copy.
 #[test]
 fn a_volume_copy_suffix_still_hints_at_its_volume() {

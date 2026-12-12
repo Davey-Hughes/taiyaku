@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use rusqlite::Connection;
-use taiyaku_read::{natural_cmp, read_chapter_name};
+use taiyaku_read::{natural_cmp, read_chapter_name_from, title_end};
 
 /// Where a chapter sits in its entry.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,17 +25,32 @@ pub(crate) enum Place {
     Numberless,
 }
 
-/// `file_name`'s place by `read_chapter_name`, unless the member declares a
-/// number (`hand` or `comicinfo`, [`declared_chapters`]), which wins
-/// because it is how a misread name is fixed.
+/// `file_name`'s place read from the whole name, as [`place_in`] with no
+/// series: `derive::is_loose` and the corpus check ask it only whether the
+/// name marks an extra or a range.
 pub(crate) fn place_of(file_name: &str, declared: Option<f64>) -> Place {
+    place_in(file_name, None, declared)
+}
+
+/// `file_name`'s place by `read_chapter_name_from`, after `series` where
+/// [`title_end`] finds the name begins with it and a word ends there, else
+/// from the start, unless the member declares a number (`hand` or
+/// `comicinfo`, [`declared_chapters`]), which wins because it is how a
+/// misread name is fixed. The entry's own placing (`derive::classify`) skips
+/// a title that reads a chapter of its own where the rules read the chapter
+/// after it, because that phrase is no place of this file (O836): read whole,
+/// `… Chapter 2 - Eastern Union Arc - c005` would sit at 2.
+pub(crate) fn place_in(file_name: &str, series: Option<&str>, declared: Option<f64>) -> Place {
     if let Some(number) = declared {
         return Place::Numbered {
             number,
             extra: number.fract() != 0.0,
         };
     }
-    let name = read_chapter_name(file_name);
+    let from = series
+        .and_then(|series| title_end(file_name, series))
+        .unwrap_or(0);
+    let name = read_chapter_name_from(file_name, from);
     match (name.number, name.range) {
         (Some(number), _) => Place::Numbered {
             number,
@@ -117,7 +132,7 @@ pub(crate) fn address(libraries: &[i64]) -> String {
         .join(",")
 }
 
-/// Each member's declared chapter number by digest, the number [`place_of`]
+/// Each member's declared chapter number by digest, the number [`place_in`]
 /// takes over the name. `filename` is not declared, being the derive's own
 /// reading of the name, nor is a number with no source, which
 /// `derive::chapter_after` overwrites.

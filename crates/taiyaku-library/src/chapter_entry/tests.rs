@@ -72,6 +72,43 @@ fn a_declared_number_wins_over_the_name() {
     );
 }
 
+/// A series title with a chapter phrase of its own (O836).
+const NGNL: &str = "No Game No Life Chapter 2 - Eastern Union Arc";
+
+/// The chapter phrase in the series title is no place of this file; a name
+/// not beginning with the series reads whole, and a declared number still wins.
+#[test]
+fn a_place_is_read_after_the_series_title_its_name_begins_with() {
+    let name = &format!("{NGNL} - c005.cbz");
+    let fifth = Place::Numbered {
+        number: 5.0,
+        extra: false,
+    };
+    assert_eq!(place_in(name, Some(NGNL), None), fifth);
+    assert_eq!(place_in(name, Some(&NGNL.to_lowercase()), None), fifth);
+    assert_eq!(
+        place_in(name, Some("Eastern Union Arc"), None),
+        Place::Numbered {
+            number: 2.0,
+            extra: false
+        }
+    );
+    assert_eq!(
+        place_in(name, None, None),
+        Place::Numbered {
+            number: 2.0,
+            extra: false
+        }
+    );
+    assert_eq!(
+        place_in(name, Some(NGNL), Some(7.0)),
+        Place::Numbered {
+            number: 7.0,
+            extra: false
+        }
+    );
+}
+
 /// By path alone these sort `c181, c182-228, c182, c182_extra, c183`, so
 /// only the places give the order asserted.
 #[test]
