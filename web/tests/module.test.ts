@@ -145,6 +145,21 @@ describe('sliceFor', () => {
     expect(sliceFor(map, a)).toEqual({ on: false })
     expect(sliceFor(map, b)).toEqual({ on: true })
   })
+
+  const two: ReaderModule<{ on: boolean; n: number }> = {
+    id: 'two',
+    label: 'two',
+    defaults: { on: true, n: 5 },
+  }
+
+  it("fills a stored slice's missing keys from the module's defaults", () => {
+    expect(sliceFor({ two: { n: 7 } }, two)).toEqual({ on: true, n: 7 })
+  })
+
+  it('hands back a stored slice that lacks nothing as itself', () => {
+    const whole = { on: false, n: 7 }
+    expect(sliceFor({ two: whole }, two)).toBe(whole)
+  })
 })
 
 describe('the generic per-module preference map App.tsx builds', () => {

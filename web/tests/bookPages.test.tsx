@@ -45,9 +45,18 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+/** A flow appended to `text`, which the reader draws its items in (`flowsIn`). */
+function flowIn(text: HTMLElement): HTMLElement {
+  const flow = document.createElement('div')
+  flow.className = 'book-flow'
+  flow.dataset.flow = String(text.children.length)
+  text.append(flow)
+  return flow
+}
+
 it('cannot observe or place an ending without rendered geometry', () => {
   const root = document.createElement('div')
-  root.innerHTML = '<p data-block="0"><span data-text>End.</span></p>'
+  flowIn(root).innerHTML = '<p data-block="0"><span data-text>End.</span></p>'
   document.body.append(root)
   expect(showsBookEnd(root, 'en')).toBe(false)
   expect(placeBookEnd(root, 'en')).toBe(false)
@@ -57,7 +66,7 @@ it('cannot observe or place an ending without rendered geometry', () => {
  * supplies the DOM and computed styles, but cannot lay out glyphs or images. */
 function endLayout(html: string) {
   const root = document.createElement('div')
-  root.innerHTML = html
+  flowIn(root).innerHTML = html
   root.style.visibility = 'visible'
   const reader = document.createElement('div')
   reader.className = 'book-reader'
@@ -302,6 +311,7 @@ function text(
   const el = document.createElement('div')
   if (paged) el.dataset.paged = ''
   if (vertical) el.dataset.vertical = ''
+  const flow = flowIn(el)
   let at = 0
   const box = (g: number) => {
     const line = Math.floor(g / PER)
@@ -329,7 +339,7 @@ function text(
       const figure = document.createElement('figure')
       figure.dataset.figure = ''
       figure.getBoundingClientRect = spanning(start, end - 1)
-      el.append(figure)
+      flow.append(figure)
       at = end
       continue
     }
@@ -354,7 +364,7 @@ function text(
     const start = at
     p.getBoundingClientRect = spanning(start, at + words.length - 1)
     p.getClientRects = () => [box(start)] as unknown as DOMRectList
-    el.append(p)
+    flow.append(p)
     at += words.length
   }
   el.getBoundingClientRect = () => new DOMRect(0, 0, PAGE, TALL)
@@ -365,6 +375,11 @@ function text(
     if (to.top !== undefined) el.scrollTop = to.top
   }) as typeof el.scrollTo
   Range.prototype.getClientRects = function (this: Range) {
+    // A range over an item's contents (`itemEnd`'s) has no boxes here: the
+    // items carry their own, so an item ends where its last box does.
+    if (this.startContainer.nodeType !== Node.TEXT_NODE) {
+      return [] as unknown as DOMRectList
+    }
     const base = bases.get(this.startContainer) ?? 0
     return [box(base + this.startOffset)] as unknown as DOMRectList
   }
@@ -399,6 +414,7 @@ function compared(rows: Row[]) {
   const el = document.createElement('div')
   el.dataset.paged = ''
   el.dataset.compared = ''
+  const flow = flowIn(el)
   const spots = new WeakMap<Node, (offset: number) => DOMRect>()
   let next = 0
   for (const { left, right, on = next } of rows) {
@@ -430,7 +446,7 @@ function compared(rows: Row[]) {
     const pages = Math.ceil(Math.max(read, other) / PER)
     row.getBoundingClientRect = () =>
       new DOMRect(on * PAGE - el.scrollLeft, 0, pages * PAGE, TALL)
-    el.append(row)
+    flow.append(row)
     next = on + pages
   }
   el.getBoundingClientRect = () => new DOMRect(0, 0, PAGE, TALL)
@@ -562,7 +578,7 @@ describe('a place in a compared row, paged', () => {
     row.dataset.block = '0'
     row.getBoundingClientRect = () =>
       new DOMRect(32 - el.scrollLeft, 0, 1521.75, TALL)
-    el.append(row)
+    flowIn(el).append(row)
     el.getBoundingClientRect = () => new DOMRect(0, 0, 1000, TALL)
     Object.defineProperty(el, 'clientWidth', { value: 1000 })
     el.scrollTo = ((to: ScrollToOptions) => {
@@ -929,7 +945,7 @@ describe('an image loading in a compared text, paged', () => {
       })) as Row[],
     )
     const image = document.createElement('img')
-    el.children[at].append(image)
+    el.querySelector(`[data-block="${at}"]`)?.append(image)
     return { el, image }
   }
 
@@ -961,20 +977,27 @@ describe('the child holding a block, among thousands', () => {
   const laid = (children: (number | null)[]) => {
     const el = document.createElement('div')
     el.dataset.paged = ''
+    const flow = flowIn(el)
     for (const block of children) {
       if (block === null) {
         const f = document.createElement('figure')
         f.dataset.figure = ''
         f.append(document.createElement('img'))
-        el.append(f)
+        flow.append(f)
       } else {
         const p = document.createElement('p')
         p.dataset.block = String(block)
-        el.append(p)
+        flow.append(p)
       }
     }
     return el
   }
+  /** The children of `el`'s one flow, in order. */
+  const itemsOf = (el: HTMLElement) =>
+    [...(el.firstElementChild as HTMLElement).children] as HTMLElement[]
+  /** The image of the figure `el` ends on. */
+  const lastImage = (el: HTMLElement) =>
+    itemsOf(el).at(-1)?.firstElementChild as Element
   /** A paged text of `count` blocks, a figure before every seventh and one after the last. */
   const long = (count: number) =>
     laid([
@@ -1005,7 +1028,7 @@ describe('the child holding a block, among thousands', () => {
         block === 0,
       )
     }
-    const last = el.lastElementChild?.firstElementChild as Element
+    const last = lastImage(el)
     expect(movesAnchor(el, { block: 299, at: 0 }, last)).toBe(false)
   })
 
@@ -1031,7 +1054,7 @@ describe('the child holding a block, among thousands', () => {
   ])(
     'is the last child to start at or before the block, as reading every child finds it, with %s',
     (_, el) => {
-      const children = [...el.children] as HTMLElement[]
+      const children = itemsOf(el)
       const images = [...el.querySelectorAll('img')]
       const named = children.filter((c) => c.dataset.block !== undefined)
       for (let block = -1; block <= named.length; block++) {
@@ -1058,10 +1081,10 @@ describe('the child holding a block, among thousands', () => {
 
   it('reads a long run of figures after the block once, not at every halving', () => {
     const el = laid([...figures(400), 0, 1, 2, ...figures(400)])
-    const last = el.lastElementChild?.firstElementChild as Element
+    const last = lastImage(el)
     const reads = counted()
     expect(movesAnchor(el, { block: 2, at: 0 }, last)).toBe(false)
-    expect(reads()).toBeLessThan(el.children.length)
+    expect(reads()).toBeLessThan(itemsOf(el).length)
   })
 })
 
@@ -1465,16 +1488,6 @@ describe('the chapter’s pages, on a page a figure fills', () => {
       ['ONE', words, { after: 5 }, { figure: 1 }, 'TWO', 'def'],
       4,
     )
-    // `text` gives a block only its first line's box, which cannot tell where
-    // a block over two pages ends; this one is given its last line's too.
-    const paragraph = el.querySelector('[data-block="1"]') as HTMLElement
-    paragraph.getClientRects = () => {
-      const all = paragraph.getBoundingClientRect()
-      return [
-        new DOMRect(all.left, all.top, WIDE, 20),
-        new DOMRect(all.right - WIDE, all.top, WIDE, 20),
-      ] as unknown as DOMRectList
-    }
     const chapter = () => pagesOf(el, contents(blocks), topBlock(el))?.chapter
     expect(chapter()).toEqual({ at: 1, of: 2 })
     el.scrollLeft = PAGE

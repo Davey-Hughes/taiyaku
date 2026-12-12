@@ -1304,8 +1304,10 @@ fn images(book: &Book) -> Vec<(&str, std::ops::Range<usize>, &str, &str)> {
         .collect()
 }
 
-fn figure(before: usize, src: &str, alt: &str) -> Figure {
+/// A figure read from spine document `document`, set before block `before`.
+fn figure(document: &str, before: usize, src: &str, alt: &str) -> Figure {
     Figure {
+        document: document.to_string(),
         before,
         src: src.to_string(),
         alt: alt.to_string(),
@@ -1315,10 +1317,10 @@ fn figure(before: usize, src: &str, alt: &str) -> Figure {
 }
 
 /// [`figure`], the whole of its spine document.
-fn page(before: usize, src: &str, alt: &str) -> Figure {
+fn page(document: &str, before: usize, src: &str, alt: &str) -> Figure {
     Figure {
         page: true,
-        ..figure(before, src, alt)
+        ..figure(document, before, src, alt)
     }
 }
 
@@ -1381,17 +1383,22 @@ fn a_figure_set_in_a_link_carries_it_joined_in_its_own_document() {
     );
     let read: Vec<&str> = book.blocks.iter().map(|b| b.text.as_str()).collect();
     assert_eq!(read, ["Start.", "Mid.", "There.", "Why."]);
-    let linked = |before, src, to: LinkTarget| Figure {
+    let linked = |document, before, src, to: LinkTarget| Figure {
         link: Some(ImageLink { to, note: false }),
-        ..figure(before, src, "")
+        ..figure(document, before, src, "")
     };
     assert_eq!(
         book.figures,
         [
-            linked(1, "ad.png", LinkTarget::Url("https://example.com/".into())),
-            linked(1, "next.png", LinkTarget::Block(2)),
-            figure(2, "broken.png", ""),
-            linked(3, "back.png", LinkTarget::Block(3)),
+            linked(
+                "text.xhtml",
+                1,
+                "ad.png",
+                LinkTarget::Url("https://example.com/".into())
+            ),
+            linked("text.xhtml", 1, "next.png", LinkTarget::Block(2)),
+            figure("text.xhtml", 2, "broken.png", ""),
+            linked("notes.xhtml", 3, "back.png", LinkTarget::Block(3)),
         ]
     );
 }
@@ -1405,7 +1412,10 @@ fn an_image_alone_between_paragraphs_is_a_figure() {
     );
     let read: Vec<&str> = book.blocks.iter().map(|b| b.text.as_str()).collect();
     assert_eq!(read, ["a", "b"]);
-    assert_eq!(book.figures, [figure(1, "img/map.png", "Map")]);
+    assert_eq!(
+        book.figures,
+        [figure("text/doc.xhtml", 1, "img/map.png", "Map")]
+    );
     assert_eq!(images(&book), []);
 }
 
@@ -1426,7 +1436,7 @@ fn an_svg_image_is_read_by_its_xlink_href() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="cover.jpg"/></svg>"#,
     );
     assert!(book.blocks.is_empty());
-    assert_eq!(book.figures, [page(0, "cover.jpg", "")]);
+    assert_eq!(book.figures, [page("doc.xhtml", 0, "cover.jpg", "")]);
 }
 
 #[test]
@@ -1441,7 +1451,10 @@ fn an_image_alone_in_its_document_is_a_page_and_one_beside_text_is_not() {
     assert_eq!(read, ["Text.", "More."]);
     assert_eq!(
         book.figures,
-        [page(0, "cover.png", "Cover"), figure(1, "map.png", "Map")]
+        [
+            page("text.xhtml", 0, "cover.png", "Cover"),
+            figure("notes.xhtml", 1, "map.png", "Map")
+        ]
     );
 }
 
@@ -1456,8 +1469,8 @@ fn two_images_alone_in_their_document_are_not_pages() {
     assert_eq!(
         book.figures,
         [
-            figure(0, "logo.png", "Logo"),
-            figure(0, "title.png", "Title")
+            figure("text.xhtml", 0, "logo.png", "Logo"),
+            figure("text.xhtml", 0, "title.png", "Title")
         ]
     );
 }
@@ -1470,7 +1483,7 @@ fn a_figure_after_the_last_block_has_before_equal_to_the_block_count() {
         r#"<p>a</p><p>b</p><img src="end.png" alt="The end"/>"#,
     );
     assert_eq!(book.blocks.len(), 2);
-    assert_eq!(book.figures, [figure(2, "end.png", "The end")]);
+    assert_eq!(book.figures, [figure("doc.xhtml", 2, "end.png", "The end")]);
 }
 
 #[test]
@@ -1501,8 +1514,37 @@ fn figures_follow_the_blocks_numbering_kept_across_documents() {
     let line = block_of(&book, "line 10");
     assert_eq!(
         book.figures,
-        [figure(1, "a.png", ""), figure(line, "b.png", "")]
+        [
+            figure("text.xhtml", 1, "a.png", ""),
+            figure("notes.xhtml", line, "b.png", "")
+        ]
     );
+}
+
+#[test]
+fn a_figure_keeps_the_document_it_was_read_from() {
+    let dir = TempDir::new("book");
+    let (one, two) = (
+        xhtml(r#"<p>One.</p><img src="one.png"/>"#),
+        xhtml(r#"<img src="two.png"/><p>Two.</p>"#),
+    );
+    let path = Epub {
+        package_path: "content.opf",
+        manifest: &[("one", "one.xhtml", XHTML), ("two", "two.xhtml", XHTML)],
+        spine: &["one", "two"],
+        files: &[("one.xhtml", &one), ("two.xhtml", &two)],
+    }
+    .write(dir.path());
+    let book = read_book(&path).expect("reads");
+    let set_before: Vec<usize> = book.figures.iter().map(|f| f.before).collect();
+    assert_eq!(
+        set_before,
+        [1, 1],
+        "the fixture: one's last image and two's first both stand between the book's two blocks"
+    );
+    assert_eq!(book.figures[0].document, book.blocks[0].id.document);
+    assert_eq!(book.figures[1].document, book.blocks[1].id.document);
+    assert_ne!(book.figures[0].document, book.figures[1].document);
 }
 
 #[test]

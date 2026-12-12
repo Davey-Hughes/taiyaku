@@ -128,7 +128,7 @@ function pageShown(text: HTMLElement, flow = flowOf(text)): number {
 }
 
 /**
- * How many pages `text` has. On a spread, up to the page its last child
+ * How many pages `text` has. On a spread, up to the page its last item
  * ends on, less the empty page before a cover: the room `::after` leaves at
  * the end, so the last spread can be scrolled to, is not a page.
  */
@@ -136,7 +136,7 @@ function pageCount(text: HTMLElement, flow = flowOf(text)): number {
   if (!flow.spread) {
     return Math.max(1, Math.round(extent(text, flow) / pageSize(text, flow)))
   }
-  const last = text.lastElementChild ?? undefined
+  const last = lastItem(text)
   return (
     pageHolding(text, last, 'last', pitchOf(text, flow)) + 1 - blankBefore(text)
   )
@@ -149,33 +149,229 @@ function extent(text: HTMLElement, flow = flowOf(text)): number {
 
 /** Whether `rect` reaches past the start of `text`'s screen, by more than a pixel. */
 function pastStart(text: HTMLElement, flow: Flow) {
+  const past = endPastStart(text, flow)
+  return (rect: DOMRect) => past(blockEnd(flow, rect))
+}
+
+/** Whether an end along the reading axis lies past the start of `text`'s screen, by more than a pixel. */
+function endPastStart(text: HTMLElement, flow: Flow) {
   const start = blockStart(flow, text.getBoundingClientRect())
-  return (rect: DOMRect) => blockEnd(flow, rect) > start + 1
+  return (end: number) => end > start + 1
 }
 
 /**
- * The child of `text` the screen starts in: the first whose end along the
- * reading axis is past the screen's start, as paged its right edge is past
- * the page's left. Found by halving, since the children run in order.
+ * The flows `text` is drawn in, its `.book-flow` children, in order: a book
+ * is cut into flows (`bookFlows.ts`) so that no one box runs on past what a
+ * browser will paint.
  */
-export function topChild(text: HTMLElement): HTMLElement | undefined {
-  const past = pastStart(text, flowOf(text))
-  const children = text.children
+export function flowsIn(text: HTMLElement): HTMLElement[] {
+  return [...text.children].filter(
+    (child): child is HTMLElement =>
+      child instanceof HTMLElement && child.classList.contains('book-flow'),
+  )
+}
+
+/**
+ * The items of `text` in reading order, every flow's children: blocks, or
+ * compared rows, and the figures between them.
+ */
+export function itemsIn(text: HTMLElement): Element[] {
+  return flowsIn(text).flatMap((flow) => [...flow.children])
+}
+
+/** The flow `item` is drawn in, where the text is drawn in flows. */
+function flowHolding(item: Element): Element | undefined {
+  const parent = item.parentElement
+  return parent?.classList.contains('book-flow') ? parent : undefined
+}
+
+/** The item after `item`: its next sibling, or at its flow's end the next flow's first. */
+export function itemAfter(item: Element): Element | undefined {
+  if (item.nextElementSibling) return item.nextElementSibling
+  for (
+    let flow = flowHolding(item)?.nextElementSibling;
+    flow?.classList.contains('book-flow');
+    flow = flow.nextElementSibling
+  ) {
+    if (flow.firstElementChild) return flow.firstElementChild
+  }
+  return undefined
+}
+
+/** The item before `item`: its previous sibling, or at its flow's start the previous flow's last. */
+export function itemBefore(item: Element): Element | undefined {
+  if (item.previousElementSibling) return item.previousElementSibling
+  for (
+    let flow = flowHolding(item)?.previousElementSibling;
+    flow?.classList.contains('book-flow');
+    flow = flow.previousElementSibling
+  ) {
+    if (flow.lastElementChild) return flow.lastElementChild
+  }
+  return undefined
+}
+
+function firstItem(text: HTMLElement): Element | undefined {
+  return (
+    flowsIn(text).find((flow) => flow.firstElementChild)?.firstElementChild ??
+    undefined
+  )
+}
+
+function lastItem(text: HTMLElement): Element | undefined {
+  return (
+    flowsIn(text).findLast((flow) => flow.lastElementChild)?.lastElementChild ??
+    undefined
+  )
+}
+
+/**
+ * Where `item` ends along the reading axis: at the end of the last of its own
+ * boxes that what it holds reaches, its words, pictures and inner boxes. A
+ * box past them holds nothing: paged, WebKit sets a block inside an inline
+ * box (a translation among a paragraph's words, `Interlinear` in
+ * `BookReader.tsx`) without the room a page's end leaves before the line
+ * carried over it, while the paragraph's own box keeps that room, so its last
+ * box can run on onto a page nothing in it reaches. None where it has no box.
+ */
+function itemEnd(flow: Flow, item: Element): number | undefined {
+  if (item.getClientRects().length === 0) return undefined
+  // Its boxes run on in reading order, so their bounding box ends where the
+  // last of them does.
+  const own = blockEnd(flow, item.getBoundingClientRect())
+  const range = document.createRange()
+  // jsdom lays nothing out, and has no boxes for a range.
+  if (typeof range.getClientRects !== 'function') return own
+  range.selectNodeContents(item)
+  let reached = Number.NEGATIVE_INFINITY
+  for (const rect of range.getClientRects()) {
+    if (rect.width > 0 && rect.height > 0) {
+      reached = Math.max(reached, blockEnd(flow, rect))
+    }
+  }
+  // Words that run on past the box's side are not on a page further on.
+  return reached === Number.NEGATIVE_INFINITY ? own : Math.min(own, reached)
+}
+
+/** `itemEnd`, or where `item` draws no box, the end of its bounding box. */
+function endOf(flow: Flow, item: Element): number {
+  return itemEnd(flow, item) ?? blockEnd(flow, item.getBoundingClientRect())
+}
+
+/** The end of a flow `sizeFlows` sets its margin on. */
+type FlowEnd = 'marginInlineEnd' | 'marginBlockEnd'
+
+/**
+ * The end margin `sizeFlows` last gave each flow, as it worked it out, and
+ * the end it is on: the style's own value can come back rounded when read,
+ * so a check against it would find a change on every call.
+ */
+const flowMargins = new WeakMap<Element, { end: FlowEnd; px: number }>()
+
+/**
+ * Paged, give each flow (a box a page in size whose columns run on past it,
+ * `book.css`) an end margin that takes it to the end of the last page its
+ * items reach (`itemEnd`), and that page count as `data-pages`, so the next
+ * flow starts on a page of its own, a whole number of pages (`pitchOf`) from
+ * the text's start: on two pages, a spread's second after a flow that ends on
+ * its first. The margin is the pages less the box's own length, so a box
+ * longer than a page still ends on a page's end. Measures every flow before
+ * writing any, writes only what changed, and returns whether anything did.
+ */
+export function sizeFlows(text: HTMLElement): boolean {
+  const flow = flowOf(text)
+  if (!flow.paged) return false
+  const pitch = pitchOf(text, flow)
+  if (pitch <= 0) return false
+  // Two vertical pages lay the flows out leftward, along their block axis;
+  // every other paged layout along their inline axis.
+  const side: FlowEnd =
+    flow.spread && flow.vertical ? 'marginBlockEnd' : 'marginInlineEnd'
+  const sized = flowsIn(text).map((box) => {
+    const rect = box.getBoundingClientRect()
+    const start = blockStart(flow, rect)
+    const item = box.lastElementChild
+    const end = (item && itemEnd(flow, item)) ?? start
+    const pages = Math.max(1, Math.floor((end - 1 - start) / pitch) + 1)
+    const margin = pages * pitch - (blockEnd(flow, rect) - start)
+    return { box, pages: String(pages), margin }
+  })
+  let changed = false
+  for (const { box, pages, margin } of sized) {
+    // Within a layout unit is no change: a box's edges can be read a
+    // rounding apart from one call to the next.
+    const was = flowMargins.get(box)
+    if (was?.end !== side || !(Math.abs(was.px - margin) < 0.01)) {
+      // A margin an earlier layout left on the other end would stand out
+      // across the paging axis, past the text's edge.
+      if (was && was.end !== side) box.style[was.end] = ''
+      box.style[side] = `${margin}px`
+      flowMargins.set(box, { end: side, px: margin })
+      changed = true
+    }
+    if (box.dataset.pages !== pages) {
+      box.dataset.pages = pages
+      changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * The first of `count` things in order that `holds` holds for, or the last
+ * where it holds for none, found by halving: it holds for every one after
+ * one it holds for.
+ */
+function firstHolding(count: number, holds: (i: number) => boolean): number {
   let lo = 0
-  let hi = children.length - 1
+  let hi = count - 1
   while (lo < hi) {
     const mid = (lo + hi) >> 1
-    if (past(children[mid].getBoundingClientRect())) hi = mid
+    if (holds(mid)) hi = mid
     else lo = mid + 1
   }
-  return children[lo] as HTMLElement | undefined
+  return lo
+}
+
+/**
+ * The item of `text` the screen starts in: the first whose end along the
+ * reading axis is past the screen's start. Found by halving, since the items
+ * run in order: first the flow, by its last item, as a flow can draw no box
+ * of its own, then the item in it.
+ */
+export function topChild(text: HTMLElement): HTMLElement | undefined {
+  const flow = flowOf(text)
+  const past = endPastStart(text, flow)
+  // An item's box decides where it ends before the screen's start or starts
+  // past it, since where what it holds ends (`itemEnd`) lies inside the box.
+  // Only an item across the start is judged by `itemEnd`, as a flow's last
+  // box can run on, empty, onto the next flow's first page: that takes a
+  // range over the item's words, too dear for every step of the halving.
+  const reaches = (item: Element) => {
+    const box = item.getBoundingClientRect()
+    if (!past(blockEnd(flow, box))) return false
+    if (past(blockStart(flow, box))) return true
+    return past(endOf(flow, item))
+  }
+  const flows = flowsIn(text).filter((box) => box.lastElementChild)
+  const found = flows[
+    firstHolding(flows.length, (i) =>
+      reaches(flows[i].lastElementChild as Element),
+    )
+  ] as HTMLElement | undefined
+  const items = found?.children
+  if (!items) return undefined
+  return items[firstHolding(items.length, (i) => reaches(items[i]))] as
+    | HTMLElement
+    | undefined
 }
 
 /**
  * The first block not yet scrolled past. Compared, the column's children are
  * rows, each naming the first of its left edition's blocks. A figure between
  * blocks names none and is passed over: one at the top of the screen leaves
- * the block after it the top, which `anchorOf` names the figure from.
+ * the block after it the top, which `anchorOf` names the figure from, or
+ * where it closes a flow holding blocks, the block before it (`nearBlock`).
  */
 export function topBlock(text: HTMLElement | null): number {
   if (!text) return 0
@@ -212,6 +408,9 @@ export function resumeBlock(text: HTMLElement | null): number {
   // row's first can lie many pages further back. Where none has yet, it is the
   // block the row is named from, since a block of an earlier row would reopen
   // before this row begins.
+  //
+  // The walk keeps to `first`'s flow: a flow is paged as a box of its own,
+  // so no page holds two flows' lines.
   let opened = top
   for (
     let child: Element | null = first;
@@ -258,7 +457,7 @@ function bookEnd(root: HTMLElement, active: string): BookEnd | undefined {
   ) {
     return undefined
   }
-  for (let row = root.lastElementChild; row; row = row.previousElementSibling) {
+  for (let row = lastItem(root); row; row = itemBefore(row)) {
     const cell = compared
       ? [...row.children].find(
           (child) => child.getAttribute('data-column') === active,
@@ -447,11 +646,22 @@ function openingsIn(
   return [{ block: Number(child.dataset.block), rect }]
 }
 
-/** `child` where it is a block, or the nearest block on from it, or back. */
+/**
+ * `child` where it is a block, or the nearest block on from it, or back,
+ * across flows. On out of a flow only where it holds figures alone, which go
+ * with the block after them: a file of figures alone, as a cover or a
+ * frontispiece is, or figures a budget cut sets apart from their file's
+ * blocks (`beforeFigures` in `bookFlows.ts`), a file's closing ones too.
+ * The figures that end a flow holding blocks are its chapter's closing
+ * pictures, as a picture stays with the file it came from, so they find the
+ * block before them instead.
+ */
 function nearBlock(child: HTMLElement, way: 'next' | 'back') {
-  let at: Element | null = child
+  let at: Element | undefined = child
   while (at instanceof HTMLElement && at.dataset.block === undefined) {
-    at = way === 'next' ? at.nextElementSibling : at.previousElementSibling
+    if (way === 'back') at = itemBefore(at)
+    else if (at.nextElementSibling) at = at.nextElementSibling
+    else at = figuresOnly(at.parentElement) ? itemAfter(at) : undefined
   }
   return at instanceof HTMLElement ? at : undefined
 }
@@ -467,8 +677,8 @@ export interface Anchor {
   at: number
   /**
    * Where the screen starts in a figure rather than in words: the figure that
-   * many children of the text on from block `block`'s, or back where it is
-   * negative, as the figures set before a block are. Placed by its block
+   * many items of the text (`itemsIn`) on from block `block`'s, or back where
+   * it is negative, as the figures set before a block are. Placed by its block
    * alone, the reader would be taken past the figure to the words after it.
    */
   figure?: number
@@ -534,7 +744,10 @@ function firstPast(
 export function anchorOf(text: HTMLElement | null): Anchor {
   const child = text && topChild(text)
   const anchor =
-    (child?.dataset.figure !== undefined && figureAnchor(child)) || topOf(text)
+    (text &&
+      child?.dataset.figure !== undefined &&
+      figureAnchor(text, child)) ||
+    topOf(text)
   const flow = text && flowOf(text)
   if (!text || !flow) return anchor
   if (flow.paged && text.dataset.compared === undefined) return anchor
@@ -575,7 +788,8 @@ export function readPlaced(
 
 /**
  * The first character of the column read on the page showing, from row
- * `first` on; none where this page holds only other columns' words.
+ * `first` to its flow's end, as no page holds two flows' lines; none where
+ * this page holds only other columns' words.
  */
 function readOnPage(
   text: HTMLElement,
@@ -608,15 +822,18 @@ export function whole(anchor: Anchor): Anchor {
   return placed
 }
 
-/** `figure`, a child of the text, named from the block after it, or before it at the book's end. */
-function figureAnchor(figure: HTMLElement): Anchor | undefined {
+/** `figure`, an item of `text`, named from the block `nearBlock` finds after it, or else before it, as at the book's end. */
+function figureAnchor(
+  text: HTMLElement,
+  figure: HTMLElement,
+): Anchor | undefined {
   const block = nearBlock(figure, 'next') ?? nearBlock(figure, 'back')
-  const children = [...(figure.parentElement?.children ?? [])]
   if (!block) return undefined
+  const items = itemsIn(text)
   return {
     block: Number(block.dataset.block),
     at: 0,
-    figure: children.indexOf(figure) - children.indexOf(block),
+    figure: items.indexOf(figure) - items.indexOf(block),
   }
 }
 
@@ -625,8 +842,8 @@ function figureOf(text: HTMLElement, anchor: Anchor): HTMLElement | undefined {
   const held = holding(text, anchor.block) as HTMLElement | undefined
   const own = held?.dataset.block === String(anchor.block)
   if (anchor.figure === undefined || !held || !own) return undefined
-  const children = [...text.children]
-  const figure = children[children.indexOf(held) + anchor.figure] as
+  const items = itemsIn(text)
+  const figure = items[items.indexOf(held) + anchor.figure] as
     | HTMLElement
     | undefined
   return figure?.dataset.figure !== undefined ? figure : undefined
@@ -772,12 +989,12 @@ export function show(
         : Math.floor((from + past + (fraction ? 0.5 : 0)) / size)
     setProgress(text, page * size, flow)
   } else if (rect && from !== undefined) {
-    // Any place at or before the start of the text's first box is set at 0,
+    // Any place at or before the start of the text's first item is set at 0,
     // the text's very start, so it moves by no more than the room before
     // that box. At 0 the browser's scroll anchoring holds still; at an offset
     // it holds the words on screen, so a figure still loading, which scrolled
     // has no size until it does, would carry the screen past it as it grows.
-    const first = text.firstElementChild?.getBoundingClientRect()
+    const first = firstItem(text)?.getBoundingClientRect()
     const opens =
       first !== undefined &&
       from + past <= along(text, flow, blockStart(flow, first)) + HAIR
@@ -1010,8 +1227,8 @@ function pageOf(text: HTMLElement, block: number, line: 'first' | 'last') {
 }
 
 /**
- * The page child `held` of `text` starts on, or ends on, by `line`, in
- * screens, or in pages of `unit` where given.
+ * The page child `held` of `text` starts on, or ends on (`itemEnd`), by
+ * `line`, in screens, or in pages of `unit` where given.
  */
 function pageHolding(
   text: HTMLElement,
@@ -1022,12 +1239,13 @@ function pageHolding(
   const flow = flowOf(text)
   const size = unit ?? pageSize(text, flow)
   if (!held || size <= 0) return 0
-  const lines = held.getClientRects()
-  const rect =
-    (line === 'first' ? lines[0] : lines[lines.length - 1]) ??
-    held.getBoundingClientRect()
   const edge =
-    line === 'first' ? blockStart(flow, rect) : blockEnd(flow, rect) - 1
+    line === 'first'
+      ? blockStart(
+          flow,
+          held.getClientRects()[0] ?? held.getBoundingClientRect(),
+        )
+      : endOf(flow, held) - 1
   return Math.floor(along(text, flow, edge) / size)
 }
 
@@ -1084,13 +1302,19 @@ export function pagesOf(
   // block: counted from the heading, their pages would be the chapter's 0th
   // and before. A page that also holds the text before the figures is that
   // text's, as the place there names its block, so the count goes back no
-  // further than the page after the one that text ends on.
+  // further than the page after the one that text ends on. Figures in a flow
+  // of their own open the chapter after them, whatever set them apart
+  // (`nearBlock`); those ending a flow that holds a block close its chapter.
   const heading = holding(text, entry.block)
   let opening = heading
-  while (opening?.previousElementSibling?.hasAttribute('data-figure')) {
-    opening = opening.previousElementSibling
+  while (opening) {
+    const back = itemBefore(opening)
+    if (!back?.hasAttribute('data-figure')) break
+    const crosses = back.parentElement !== opening.parentElement
+    if (crosses && !figuresOnly(back.parentElement)) break
+    opening = back
   }
-  const before = opening?.previousElementSibling
+  const before = opening && itemBefore(opening)
   let first = pageHolding(text, heading, 'first', size)
   if (opening !== heading) {
     first = before
@@ -1098,7 +1322,7 @@ export function pagesOf(
       : pageHolding(text, opening, 'first', size)
   }
   const last = next
-    ? pageHolding(text, holding(text, next.block - 1), 'last', size)
+    ? pageHolding(text, closing(holding(text, next.block - 1)), 'last', size)
     : blank + of - 1
   // The chapter read can open on the spread's second page, where a placing
   // names a block of it without turning the page: it is counted from there.
@@ -1113,6 +1337,30 @@ export function pagesOf(
       of: last - first + 1,
     },
   }
+}
+
+/**
+ * `item`, or where only figures follow it to its flow's end, the last of
+ * them: a chapter's closing pictures, counted on its pages, as a picture
+ * stays with the file it came from: only a file's end leaves figures at the
+ * end of a flow that holds a block (`beforeFigures` in `bookFlows.ts`).
+ * Figures a block follows in the flow open what comes after them (`pagesOf`'s
+ * walk).
+ */
+function closing(item: Element | undefined): Element | undefined {
+  let end = item
+  while (end?.nextElementSibling?.hasAttribute('data-figure')) {
+    end = end.nextElementSibling
+  }
+  return end?.nextElementSibling ? item : end
+}
+
+/** Whether `flow` holds figures and nothing else. */
+function figuresOnly(flow: Element | null): boolean {
+  return (
+    flow !== null &&
+    [...flow.children].every((item) => item.hasAttribute('data-figure'))
+  )
 }
 
 /**
@@ -1257,34 +1505,67 @@ export function movesAnchor(
 }
 
 /**
- * The child of `text` that holds block `block`: the last that starts at or
- * before it. The children run in block order, blocks or compared rows with
- * figures between them that name no block, so the child is found by halving
+ * The item of `text` that holds block `block`: the last that starts at or
+ * before it. The items run in block order, blocks or compared rows with
+ * figures between them that name no block, so the item is found by halving
  * rather than by reading every one: a placing and a page turn each ask for it
- * several times, and an edition runs to thousands of blocks.
+ * several times, and an edition runs to thousands of blocks. First the flow,
+ * by the first block each names, flows of figures alone passed over, then
+ * the item in it.
  */
 function holding(text: HTMLElement | null, block: number): Element | undefined {
-  const children = text?.children
-  if (!children) return undefined
-  // The block named by the first child from `i` that names one, looked for
-  // no further than `end`: the first child from `end` on that names a block
-  // names one past `block`, so a run of figures reaching `end` is past it
-  // too, and is not read again at every halving.
+  if (!text) return undefined
+  const flows = flowsIn(text)
+  // One flow is not searched, since its first block would be looked for past
+  // its opening figures, which the search in it reads again.
+  const flow =
+    flows.length === 1
+      ? flows[0]
+      : flows[lastStartingBy(flows.length, (i) => firstNamed(flows[i]), block)]
+  const items = flow?.children
+  return items?.[lastStartingBy(items.length, (i) => named(items[i]), block)]
+}
+
+/** The block `item` names, or NaN where it names none, as a figure does. */
+const named = (item: Element) => Number((item as HTMLElement).dataset.block)
+
+/** The first block `flow` names, or NaN where it holds figures alone. */
+function firstNamed(flow: Element): number {
+  for (const item of flow.children) {
+    const block = named(item)
+    if (!Number.isNaN(block)) return block
+  }
+  return Number.NaN
+}
+
+/**
+ * Of `count` things in block order, the last that starts at or before block
+ * `block`, by the block the i-th names, `blockOf(i)`, NaN for none; -1 where
+ * none does. The one found names a block itself: were it one naming none,
+ * the one it is followed by would be past `block` too.
+ */
+function lastStartingBy(
+  count: number,
+  blockOf: (i: number) => number,
+  block: number,
+): number {
+  // The block named by the first from `i` that names one, looked for no
+  // further than `end`: the first from `end` on that names a block names
+  // one past `block`, so a run naming none reaching `end` is past it too,
+  // and is not read again at every halving.
   const from = (i: number, end: number) => {
     for (let at = i; at < end; at++) {
-      const named = Number((children[at] as HTMLElement).dataset.block)
-      if (!Number.isNaN(named)) return named
+      const found = blockOf(at)
+      if (!Number.isNaN(found)) return found
     }
     return Number.POSITIVE_INFINITY
   }
   let low = 0
-  let high = children.length
+  let high = count
   while (low < high) {
     const middle = Math.floor((low + high) / 2)
     if (from(middle, high) <= block) low = middle + 1
     else high = middle
   }
-  // The child before the first whose named block is past `block` names one
-  // itself: were it a figure, the block it is followed by would be past too.
-  return low > 0 ? children[low - 1] : undefined
+  return low - 1
 }

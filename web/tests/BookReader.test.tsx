@@ -1036,6 +1036,31 @@ describe('BookReader', () => {
     expect(style?.getPropertyValue('--book-column-width')).toBe('720px')
   })
 
+  it('applies a stored text size above 40 as 40', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-text',
+      JSON.stringify({ textSize: 60 }),
+    )
+    const { host } = await opened()
+    const style = host.querySelector<HTMLElement>('.book-text')?.style
+    expect(style?.getPropertyValue('--book-text-size')).toBe('40px')
+    expect(style?.getPropertyValue('--book-column-width')).toBe(`${34 * 40}px`)
+  })
+
+  it('steps a stored text size above 40 down from 40', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-text',
+      JSON.stringify({ textSize: 60 }),
+    )
+    const { host } = await opened()
+    press('-')
+    expect(
+      host
+        .querySelector<HTMLElement>('.book-text')
+        ?.style.getPropertyValue('--book-text-size'),
+    ).toBe('38px')
+  })
+
   it('sets the typeface, the page, justification and indents, and the language', async () => {
     localStorage.setItem(
       'taiyaku.prefs.book-text',
@@ -2078,6 +2103,7 @@ describe('BookReader', () => {
         mode: 'scroll',
         paged: true,
         twoPages: false,
+        chapterBreaks: true,
         hideTranslation: false,
       }),
     )
@@ -2113,6 +2139,7 @@ describe('BookReader', () => {
         mode: 'scroll',
         paged: true,
         twoPages: true,
+        chapterBreaks: true,
         hideTranslation: false,
       })
       expect(spreadIn(host)).toBe('true')
@@ -2125,6 +2152,7 @@ describe('BookReader', () => {
         mode: 'scroll',
         paged: true,
         twoPages: false,
+        chapterBreaks: true,
         hideTranslation: false,
       })
       expect(spreadIn(host)).toBeUndefined()
@@ -2208,6 +2236,7 @@ describe('BookReader', () => {
         mode: 'scroll',
         paged: false,
         twoPages: false,
+        chapterBreaks: true,
         hideTranslation: false,
       })
     })
@@ -4844,7 +4873,7 @@ describe('BookReader', () => {
           laidOut(host)
           await tapOn(host, 2, 6)
           expect(
-            host.querySelector('.book-text > [data-block="2"]')
+            host.querySelector('.book-text > .book-flow > [data-block="2"]')
               ?.nextElementSibling?.tagName,
           ).toBe('FIGURE')
           expect(marked('book-mention')).toEqual(['3:Ned Reed'])
@@ -6931,11 +6960,89 @@ function clickAfter(on: Element): 'taken' | 'followed' {
 const sources = (within: Element) =>
   [...within.querySelectorAll('img')].map((img) => img.getAttribute('src'))
 
+describe('the flow a book’s text is drawn in', () => {
+  // Rows compared, blocks otherwise; `figured`'s figures in the editions shown.
+  it.each([
+    ['plain, scrolled', 'scroll', false, [6, 2]],
+    ['plain, paged', 'scroll', true, [6, 2]],
+    ['compared, scrolled', 'compare', false, [4, 3]],
+    ['compared, paged', 'compare', true, [4, 3]],
+    ['interlinear, scrolled', 'interlinear', false, [6, 2]],
+    ['interlinear, paged', 'interlinear', true, [6, 2]],
+  ] as const)(
+    'draws a book’s text inside one flow, scrolled and paged: %s',
+    async (_, mode, paged, drawn) => {
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ mode, paged }),
+      )
+      if (paged) paging([0])
+      const { host } = await opened(undefined, figured)
+      const text = host.querySelector('.book-text') as HTMLElement
+      expect(
+        [...text.children].map((child) => [
+          child.className,
+          (child as HTMLElement).dataset.flow,
+        ]),
+      ).toEqual([['book-flow', '0']])
+      const flow = text.firstElementChild as HTMLElement
+      expect(
+        ['[data-block]', '[data-figure]'].map(
+          (items) => flow.querySelectorAll(items).length,
+        ),
+      ).toEqual(drawn)
+    },
+  )
+
+  // One file of four blocks of 9,014 units each: under the budget at the
+  // default line spacing, and past it at twice that, which halves it.
+  it.each([
+    ['the default', 1.6, ['0']],
+    ['twice the default', 3.2, ['0', '2']],
+  ] as const)(
+    'cuts a long file paged by the line spacing the reader sets it at: %s',
+    async (_, lineSpacing, firsts) => {
+      const words = 'a'.repeat(9_000)
+      const long = {
+        title: 'Long',
+        hub: 'en',
+        editions: {
+          en: {
+            label: 'English',
+            language: 'en',
+            blocks: Array.from({ length: 4 }, () => ({
+              text: words,
+              heading: false,
+              sentences: [[0, words.length]],
+            })),
+            document_starts: [0],
+          },
+        },
+        alignments: [],
+      }
+      paged()
+      localStorage.setItem(
+        'taiyaku.prefs.book-text',
+        JSON.stringify({ lineSpacing }),
+      )
+      paging([0, 0, 0, 0])
+      const { host } = await opened(undefined, long)
+      const flows = host.querySelectorAll('.book-text > .book-flow')
+      expect(
+        [...flows].map(
+          (flow) =>
+            (flow.firstElementChild as HTMLElement | null)?.dataset.block,
+        ),
+      ).toEqual(firsts)
+    },
+  )
+})
+
 describe('a book’s images between blocks', () => {
   it('draws a figure before the block it names, and after the last block', async () => {
     const { host } = await opened(undefined, figured)
-    const text = host.querySelector('.book-text') as HTMLElement
-    const drawn = [...text.children].map((child) =>
+    const flow = host.querySelector('.book-text > .book-flow') as HTMLElement
+    const drawn = [...flow.children].map((child) =>
       child.tagName === 'FIGURE'
         ? child.querySelector('img')?.getAttribute('src')
         : (child as HTMLElement).dataset.block,
@@ -6950,7 +7057,7 @@ describe('a book’s images between blocks', () => {
       '5',
       bookImageUrl('w', 'en', 8),
     ])
-    const figure = text.querySelector('figure') as HTMLElement
+    const figure = flow.querySelector('figure') as HTMLElement
     expect(figure.className).toBe('book-figure')
     expect(figure.dataset.block).toBeUndefined()
     expect(figure.dataset.line).toBeUndefined()

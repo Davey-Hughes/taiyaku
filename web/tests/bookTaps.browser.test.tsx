@@ -1105,7 +1105,7 @@ describe('a tap or click on a paged book’s outer third', () => {
   // Each block opens a page, so what a turn draws under the point is known.
   const pages = document.createElement('style')
   pages.textContent =
-    '.book-text[data-paged] > [data-block] { break-before: column }'
+    '.book-text[data-paged] > .book-flow > [data-block] { break-before: column }'
   // A web link's click that gets through opens no tab from the test.
   const noTab = (event: Event) => event.preventDefault()
   beforeAll(() => {
@@ -1504,7 +1504,7 @@ describe('a tap or click on a paged book at a wide window', () => {
   // Each block opens a page, so there are pages either way to turn to.
   const pages = document.createElement('style')
   pages.textContent =
-    '.book-text[data-paged] > [data-block] { break-before: column }'
+    '.book-text[data-paged] > .book-flow > [data-block] { break-before: column }'
   beforeAll(() => document.head.append(pages))
   afterAll(() => {
     pages.remove()

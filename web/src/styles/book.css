@@ -35,7 +35,14 @@
   color: var(--book-paper-ink);
 }
 
-.book-text > * {
+/* A flow holds a run of the book's items (`flowsIn` in `bookPages.ts`).
+ * Scrolled, it draws no box of its own: they lay out as children of the
+ * text. Paged, it is a box of whole pages (`.book-text[data-paged]` below). */
+.book-flow {
+  display: contents;
+}
+
+.book-flow > * {
   max-inline-size: var(--book-column-width);
   margin-block: 0 0.9em;
   margin-inline: auto;
@@ -81,19 +88,34 @@
   }
 }
 
-/* Paged: the text runs on in screen-high columns, one a page, turned by
- * scrolling sideways. Its column gap is its two side paddings, so a page is
- * exactly its own width (`turn`, `show` in `bookPages.ts`). */
+/* Paged: the book runs on in screen-high columns, one a page, turned by
+ * scrolling. Each flow is a box a page in size whose columns run on past it,
+ * the flows following one another along the paging axis. The gap between a
+ * flow's columns is its two side paddings, so a page is exactly the text's
+ * own length along that axis, or half of it on two pages (`pitchOf` in
+ * `bookPages.ts`). A flow is cut so no box runs on past what a browser will
+ * paint (`bookFlows.ts`), and `sizeFlows` ends each on a page's end, so the
+ * next starts on a page of its own. */
 .book-text[data-paged] {
+  display: flex;
   box-sizing: border-box;
   align-self: center;
   width: min(100%, calc(var(--book-column-width) + 2 * var(--space-6)));
+  padding: 0;
+  overflow: hidden;
+}
+
+.book-text[data-paged] > .book-flow {
+  display: block;
+  flex: none;
+  box-sizing: border-box;
+  inline-size: 100%;
+  block-size: 100%;
   padding: var(--space-6);
   padding-inline: max(var(--space-6), 1em);
   column-count: 1;
   column-fill: auto;
   column-gap: calc(2 * max(var(--space-6), 1em));
-  overflow: hidden;
 }
 
 /* Vertical, its columns stack down the screen, a page each, so the width
@@ -118,14 +140,10 @@
 }
 
 /* Two pages side by side (`data-spread`), each as wide as one page alone,
- * capped at the reading area, where they narrow together. The gutter is the
- * column gap, the two side paddings, so a page is exactly half the box and a
- * spread its whole width (`pitchOf`, `turn` in `bookPages.ts`).
- * `--page-block` is a page's block size, its height or vertical its width,
- * which a page image and the empty pages below take; WebKit's vertical path
- * sets it again on the empty pages, where a container unit goes stale. */
+ * capped at the reading area, where they narrow together. Each flow is a page
+ * wide, half the box, and the gutter is two flows' side paddings, so a spread
+ * is the box's whole width (`pitchOf`, `turn` in `bookPages.ts`). */
 .book-text[data-paged][data-spread] {
-  --page-block: 100cqb;
   /* The spine: a shading down the middle of the gutter in the ink's own
    * colour, so it shows on either ground. Drawn on the box, not the text, so
    * it stays put as the pages turn, and by longhands, so the paper's
@@ -146,38 +164,48 @@
 
 .book-text[data-paged][data-spread]:not([data-vertical]) {
   width: min(100%, calc(2 * (var(--book-column-width) + 2 * var(--space-6))));
-  column-count: 2;
+}
+
+.book-text[data-paged][data-spread]:not([data-vertical]) > .book-flow {
+  inline-size: 50%;
 }
 
 /* A cover sits alone on the front side of the first spread: an empty page
- * before it, so the pages after it pair from the next spread (`blankBefore`). */
-.book-text[data-spread][data-cover]::before {
-  content: "";
-  display: block;
-  block-size: var(--page-block);
-  break-after: column;
-}
-
-/* Room after the last page, always there, so the last spread can be scrolled
- * to whole: an odd count's second page empty, and in WebKit an even count's
- * too, which leaves the end padding out of the scrollable overflow. Turns
- * stop at the last spread holding a page (`turn`), so it is never shown on
- * its own. */
+ * before it, so the pages after it pair from the next spread (`blankBefore`).
+ * And room after the last page, always there, so the last spread can be
+ * scrolled to whole. Turns stop at the last spread holding a page (`turn`),
+ * so the room is never shown on its own. */
+.book-text[data-spread][data-cover]::before,
 .book-text[data-spread]::after {
   content: "";
   display: block;
-  break-before: column;
-  block-size: calc(1.5 * var(--page-block));
 }
 
-/* Vertical, the two pages sit side by side and are read right to left, each
- * as high as one vertical page and half the reading area wide, less the
- * room beside a docked panel (`--spread-width`). WebKit and Chromium each
- * set them by their own setting (`canSpreadVertically` in `bookPages.ts`),
- * both sized from the area: `.book-area` is an inline-size container while
- * it holds one, so `cqw` in the text's own rules is the area's width. Never
- * `cqi`: on vertical text it is the height, an axis no container measures,
- * and falls back to the viewport's. */
+/* Each is a page in the line the flows make, sideways, or leftward on two
+ * vertical pages: the cover's before the first flow, the room after the last.
+ * Every flow ends on a page's end (`sizeFlows`), so one page of room is an
+ * odd count's empty second page, and past an even count's last spread is a
+ * page no turn goes to. */
+.book-text[data-paged][data-spread]:not([data-vertical])::before,
+.book-text[data-paged][data-spread]:not([data-vertical])::after {
+  flex: none;
+  inline-size: 50%;
+}
+
+.book-text[data-paged][data-spread][data-vertical]::before,
+.book-text[data-paged][data-spread][data-vertical]::after {
+  flex: none;
+  block-size: 50%;
+}
+
+/* Vertical, the two pages sit side by side, read right to left, each as high
+ * as one vertical page and half the reading area wide, less the room beside a
+ * docked panel (`--spread-width`). The flows follow one another leftward, a
+ * page wide each, their columns running on leftward a page apart, set by each
+ * engine's own setting (`canSpreadVertically` in `bookPages.ts`). `.book-area`
+ * is an inline-size container while it holds one, so `cqw` in these rules is
+ * the area's width. Never `cqi`: on vertical text it is the height, an axis no
+ * container measures, and falls back to the viewport's. */
 .book-area:has(> .book-text[data-vertical][data-spread]) {
   container-type: inline-size;
 }
@@ -185,44 +213,33 @@
 .book-text[data-paged][data-spread][data-vertical] {
   --spread-width: calc(100cqw - var(--beside-panel, 0px));
   --spread-pad: max(var(--space-6), 1em);
+  flex-direction: column;
   width: var(--spread-width);
-  padding-right: var(--spread-pad);
 }
 
-/* WebKit lays a vertical text's columns along the horizontal axis, a page
- * each and as wide as its content box: a content box two pages wide would
- * make each column that wide. So the content box is one page, the right
- * one, and the left padding holds the gutter, the left page and its
- * padding, where the next column is drawn. */
+.book-text[data-paged][data-spread][data-vertical] > .book-flow {
+  block-size: 50%;
+  padding-block: var(--spread-pad);
+}
+
+/* WebKit lays a vertical flow's columns along the horizontal axis, each as
+ * wide as its content box, a page less its two side paddings, so the gap
+ * between two is those paddings and each column starts a page on. */
 @supports (-webkit-column-axis: horizontal) {
-  .book-text[data-paged][data-spread][data-vertical] {
+  .book-text[data-paged][data-spread][data-vertical] > .book-flow {
     -webkit-column-axis: horizontal;
-    padding-left: calc(var(--spread-width) / 2 + var(--spread-pad));
-  }
-
-  /* WebKit styles the text's own `::before` and `::after` before it lays the
-   * text out, and nothing in a switch from one page to two styles them again:
-   * a container unit there keeps the size the text had as one page until
-   * something else does, so the cover's empty page and the room at the end
-   * come out over two pages long and the book opens a spread late. Their page
-   * is a percentage, taken in layout, of the content box, which is one page. */
-  .book-text[data-paged][data-spread][data-vertical]::before,
-  .book-text[data-paged][data-spread][data-vertical]::after {
-    --page-block: 100%;
+    column-gap: calc(2 * var(--spread-pad));
   }
 }
 
-/* Chromium wraps the one column into rows a page wide, `column-height`,
- * which takes no percentage, set leftward with the gutter between. A page is
- * then half the content box less the gutter, which the page images and the
- * empty pages take from `--page-block`, resolved where they use it. */
+/* Chromium wraps a flow's one column into rows a page's content wide,
+ * `column-height`, which takes no percentage, set leftward with the gutter
+ * between. */
 /* biome-ignore-start lint/correctness/noUnknownProperty: Chromium's column wrap is newer than the linter's list of properties. */
 @supports (column-wrap: wrap) and
   (column-height: 1px) and
   (not (-webkit-column-axis: horizontal)) {
-  .book-text[data-paged][data-spread][data-vertical] {
-    --page-block: calc((100cqw - 2 * var(--spread-pad)) / 2);
-    padding-left: var(--spread-pad);
+  .book-text[data-paged][data-spread][data-vertical] > .book-flow {
     column-wrap: wrap;
     column-height: calc(var(--spread-width) / 2 - 2 * var(--spread-pad));
     row-gap: calc(2 * var(--spread-pad));
@@ -262,17 +279,17 @@
 
 .book-text[data-indent] h2 + p,
 .book-text[data-indent] h2 + .book-figure + p,
-.book-text[data-indent] > p:first-child {
+.book-text[data-indent] > .book-flow:first-child > p:first-child {
   text-indent: 0;
 }
 
 /* A swap's landing, faded out over `--book-lit-fade`, which is 0 when the
  * reader has motion off. */
-.book-text > * {
+.book-flow > * {
   transition: background-color var(--book-lit-fade);
 }
 
-.book-text > [data-lit],
+.book-flow > [data-lit],
 .book-text [data-sentence][data-lit] {
   background: color-mix(in srgb, currentColor 14%, transparent);
 }
@@ -308,8 +325,9 @@
 }
 
 /* An image the book sets between paragraphs, no wider than the column.
- * Paged, no taller than a page either, and never split across two: the text
- * is a size container so a figure can take the page's height (`cqh`). */
+ * Paged, no taller than a page either, and never split across two: each flow,
+ * the box a page is drawn in, is a size container so a figure can take its
+ * height (`cqb`). */
 .book-figure img {
   display: block;
   max-inline-size: 100%;
@@ -319,7 +337,7 @@
   cursor: zoom-in;
 }
 
-.book-text[data-paged] {
+.book-text[data-paged] > .book-flow {
   container-type: size;
 }
 
@@ -327,11 +345,10 @@
   break-inside: avoid;
 }
 
-/* No longer than a page along the block axis (`--page-block`): on a
- * vertical spread in Chromium the text's own block size is both pages and
- * the gutter, so `100cqb` alone would let a picture cross the spine. */
+/* No longer than a page along the block axis: the flow's content box is a
+ * page's, less its paddings, in every paged layout. */
 .book-text[data-paged] .book-figure img {
-  max-block-size: var(--page-block, 100cqb);
+  max-block-size: 100cqb;
 }
 
 /* Keep the fitted proportions before the image loads: WebKit can size its
@@ -339,17 +356,11 @@
  * cap uses the block-axis limit, with the physical axes swapped in vertical text. */
 .book-text[data-paged] .book-figure img[width][height] {
   aspect-ratio: var(--figure-ratio);
-  max-inline-size: min(
-    100%,
-    calc(var(--page-block, 100cqb) * var(--figure-ratio))
-  );
+  max-inline-size: min(100%, calc(100cqb * var(--figure-ratio)));
 }
 
 .book-text[data-paged][data-vertical] .book-figure img[width][height] {
-  max-inline-size: min(
-    100%,
-    calc(var(--page-block, 100cqb) / var(--figure-ratio))
-  );
+  max-inline-size: min(100%, calc(100cqb / var(--figure-ratio)));
 }
 
 /* A page of the book's own, a cover or a full-page illustration
@@ -362,7 +373,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  block-size: var(--page-block, 100cqb);
+  block-size: 100cqb;
   margin-block: 0;
 }
 
@@ -795,7 +806,7 @@
  * apart, as many columns as `--columns` says. Below two columns' width each
  * row stacks, every edition after the first set off as a peek is. The bar of
  * the columns' names above takes the same grid, so each names its column. */
-.book-text > .book-row,
+.book-flow > .book-row,
 .book-columns {
   display: grid;
   grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr));
@@ -834,7 +845,7 @@
 }
 
 @media (max-width: 40rem) {
-  .book-text > .book-row,
+  .book-flow > .book-row,
   .book-columns {
     grid-template-columns: 1fr;
     gap: 0;
@@ -867,7 +878,8 @@
   position: absolute;
   inset-block-start: 0.55em;
   /* Out by the text's size, not the block's, which a heading sets larger: the
-   * text's side padding is sized to hold it there (`.book-text`). */
+   * side padding is sized to hold it there, the text's (`.book-text`), or
+   * paged each flow's (`.book-flow`). */
   inset-inline-start: calc(-0.9 * var(--book-text-size));
   inline-size: 0.45em;
   block-size: 0.45em;
@@ -916,7 +928,7 @@
   transform: translateX(-50%);
 }
 
-.book-text > .book-row[data-pinned] > :first-child {
+.book-flow > .book-row[data-pinned] > :first-child {
   border-inline-start: 2px solid currentColor;
   padding-inline-start: 0.6em;
 }

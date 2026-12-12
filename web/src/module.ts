@@ -72,6 +72,13 @@ export interface ReaderModule<P> {
    */
   fieldLabels?: Partial<Record<keyof P & string, string>>
   /**
+   * A `number` preference's least and greatest value, keyed by preference
+   * name, drawn as its box's `min` and `max`. The box stays a number box:
+   * `sliders` would draw a slider, whose default must sit at its scale's
+   * middle.
+   */
+  fieldRanges?: Partial<Record<keyof P & string, readonly [number, number]>>
+  /**
    * The scale a `number` preference is drawn on, keyed by preference name —
    * which turns its control from a number box into a slider, for a value
    * judged by eye as it changes. Its default must sit at the scale's middle
@@ -152,24 +159,25 @@ export interface Registry {
 }
 
 /**
- * One module's preference slice out of a map keyed by module id — every
- * caller that needs a single module's prefs back with its own `P` restored,
- * rather than the widened `object` a map holding every module's slice at
- * once is typed as. Falls back to `mod.defaults` for a module with no entry
- * yet, the same fallback `Settings.tsx`'s own `modulePrefs` lookup already
- * applies at the panel boundary — this is that rule at every other read site.
- *
- * This, together with the map itself, is what lets `App.tsx` hold every
- * module's preferences in one generic slice keyed by `ReaderModule.id`
- * instead of one hand-declared `useState` per module: a new module reading
- * and writing its own slice needs this function and its own `id`, nothing
- * that names the module by hand.
+ * One module's preference slice, its own `P` restored, out of the map keyed by
+ * `ReaderModule.id` in which `App.tsx` holds every module's, so no module
+ * needs a `useState` of its own. A module with no entry yet gets
+ * `mod.defaults`, and a stored slice its missing keys from them, so a setting
+ * added since it was saved reads at its default: one rule for the settings
+ * panel and the reader, so the panel cannot draw a setting otherwise than the
+ * reader acts on it. A slice that lacks nothing comes back as itself, as a
+ * caller may keep it as an effect's dependency (`App.tsx`'s zoom).
  */
 export function sliceFor<P extends object>(
   map: Record<string, object>,
   mod: ReaderModule<P>,
 ): P {
-  return (map[mod.id] as P | undefined) ?? mod.defaults
+  const stored = map[mod.id] as Partial<P> | undefined
+  if (stored === undefined) return mod.defaults
+  const whole = Object.keys(mod.defaults).every((key) =>
+    Object.hasOwn(stored, key),
+  )
+  return whole ? (stored as P) : { ...mod.defaults, ...stored }
 }
 
 /**

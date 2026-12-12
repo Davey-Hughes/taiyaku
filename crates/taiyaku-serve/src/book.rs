@@ -530,7 +530,7 @@ fn catalog_revisions(
 /// The version of the document [`get_book`] sends for the same inputs, in
 /// its tag ([`book_tag`]): bumped when [`document`] changes what it sends,
 /// so a client's copy of the old document is not answered `304`.
-const BOOK_RESPONSE_VERSION: u32 = 6;
+const BOOK_RESPONSE_VERSION: u32 = 7;
 
 /// The serialized cache and `304` must share the file identity and catalog
 /// eligibility of the response that supplied the revision.
@@ -956,16 +956,23 @@ fn document<'a>(
                     }
                 }
             }
-            let figures: Vec<serde_json::Value> = read
+            let served: Vec<(&taiyaku_read::Figure, usize)> = read
                 .book
                 .figures
                 .iter()
-                .filter_map(|f| {
-                    let image = read.image_number(&f.src)?;
+                .filter_map(|f| Some((f, read.image_number(&f.src)?)))
+                .collect();
+            let (starts, documents) =
+                document_starts(&read.book.blocks, served.iter().map(|&(f, _)| f));
+            let figures: Vec<serde_json::Value> = served
+                .iter()
+                .zip(documents)
+                .map(|(&(f, image), document)| {
                     let mut sent = serde_json::json!({
                         "before": f.before,
                         "image": image,
                         "alt": f.alt,
+                        "document": document,
                     });
                     if let Some(link) = &f.link {
                         sent["link"] = linked(serde_json::json!({}), &link.to, link.note);
@@ -977,12 +984,13 @@ fn document<'a>(
                         sent["width"] = width.into();
                         sent["height"] = height.into();
                     }
-                    Some(sent)
+                    sent
                 })
                 .collect();
             if !figures.is_empty() {
                 sent["figures"] = figures.into();
             }
+            sent["document_starts"] = starts.into();
             if characters.contains(&edition.members[0].sha256) {
                 sent["characters"] = true.into();
             }
@@ -996,6 +1004,44 @@ fn document<'a>(
         "alignments": alignments,
     });
     Ok((document, left_out, verified))
+}
+
+/// Where each spine document of a book starts, and the number of the one each
+/// of `figures` (those [`document`] sends) was read from. Documents are
+/// numbered in reading order, a figure before the block it is set before: a
+/// new one starts at the block an item is or is set before, wherever its
+/// document differs from the item before's. A document with no block and no
+/// figure sent gets none, so a reader never sets apart one it shows nothing of.
+///
+/// `figures` must come by `before`, as [`taiyaku_read::Book::figures`] holds
+/// them: one out of order would number its document after blocks it precedes.
+fn document_starts<'a>(
+    blocks: &'a [taiyaku_read::Block],
+    figures: impl IntoIterator<Item = &'a taiyaku_read::Figure>,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut starts = Vec::new();
+    let mut last = None;
+    let mut number = |document: &'a str, at: usize| {
+        if last != Some(document) {
+            last = Some(document);
+            starts.push(at);
+        }
+        starts.len() - 1
+    };
+    let mut blocks = blocks.iter().enumerate().peekable();
+    let documents = figures
+        .into_iter()
+        .map(|figure| {
+            while let Some((at, block)) = blocks.next_if(|(at, _)| *at < figure.before) {
+                number(&block.id.document, at);
+            }
+            number(&figure.document, figure.before)
+        })
+        .collect();
+    for (at, block) in blocks {
+        number(&block.id.document, at);
+    }
+    (starts, documents)
 }
 
 /// The digests of `sidecar`'s book editions haiyaku holds a log for, which
@@ -1115,7 +1161,7 @@ const KEPT: usize = 32;
 /// old files to the sweep. A book image's `?v=` and tag carry it, since an
 /// index is a place in `images`: a renumbering gives an image a new address
 /// rather than other bytes at one a browser keeps for good.
-pub(crate) const BOOK_CACHE_VERSION: u32 = 4;
+pub(crate) const BOOK_CACHE_VERSION: u32 = 5;
 /// Earlier image URLs could be cached with the wrong archive's bytes.
 const FIRST_VERIFIED_IMAGE_VERSION: u32 = 4;
 

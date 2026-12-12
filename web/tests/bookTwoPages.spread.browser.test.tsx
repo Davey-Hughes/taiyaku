@@ -38,6 +38,7 @@ import {
   facing,
   firstShown,
   inside,
+  itemsOf,
   linesShown,
   meets,
   on,
@@ -233,8 +234,11 @@ describe('horizontal spreads', () => {
       expect(text.matches('[data-spread]')).toBe(true)
       if ('textSize' in typeset) {
         // At the default size the padding is `--space-6`, and a gutter that
-        // forgot the `1em` would still match it.
-        const style = getComputedStyle(text)
+        // forgot the `1em` would still match it. A page's padding is its
+        // flow's.
+        const style = getComputedStyle(
+          text.querySelector('.book-flow') as HTMLElement,
+        )
         expect(
           Number.parseFloat(style.paddingLeft),
           'the side padding 1em',
@@ -310,7 +314,7 @@ describe('horizontal spreads', () => {
         `the cover at ${at(cover.getBoundingClientRect())}, the right page ${at(second)}`,
       ).toBe(true)
       expect(
-        [...text.children]
+        itemsOf(text)
           .filter((child) => meets(child.getBoundingClientRect(), first))
           .map((child) => child.outerHTML.slice(0, 80)),
         'on the left page',

@@ -1,7 +1,7 @@
 import { act, type CSSProperties, type ReactNode } from 'react'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { selectionIn } from '../src/bookNotes'
-import { wordNodes } from '../src/bookPages'
+import { sizeFlows, wordNodes } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
 import { typeInto } from './support/input'
@@ -24,7 +24,7 @@ const SAID =
 
 const PAD = 32
 
-/** `.book-text`, vertical, in a 400 by 300 reader, its text set as `BookReader` sets it. */
+/** `.book-text`, vertical, in a 400 by 300 reader, its text set and its flow sized as `BookReader` does. */
 function vertical(
   children: ReactNode,
   {
@@ -57,11 +57,15 @@ function vertical(
           } as CSSProperties
         }
       >
-        {children}
+        <div className="book-flow" data-flow={0}>
+          {children}
+        </div>
       </div>
     </div>,
   )
-  return host.querySelector('.book-text') as HTMLElement
+  const text = host.querySelector('.book-text') as HTMLElement
+  sizeFlows(text)
+  return text
 }
 
 /** `count` paragraphs of the cat's opening, each four times over. */

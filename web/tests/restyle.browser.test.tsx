@@ -62,12 +62,16 @@ async function restyled(change: () => void): Promise<number> {
 }
 
 it('restyles a handful of elements, not the document, on an insertion or title write under a 60,000-element reader', async () => {
-  // A book's text as the reader draws it: blocks of sentences in
+  // A book's text as the reader draws it: blocks of sentences in a flow of
   // `.book-text`, under the route that marks a reader open.
   const route = document.createElement('div')
   route.className = 'reader-route'
   const text = document.createElement('div')
   text.className = 'book-text'
+  const flow = document.createElement('div')
+  flow.className = 'book-flow'
+  flow.dataset.flow = '0'
+  text.append(flow)
   const block = document.createElement('p')
   block.setAttribute('data-block', '')
   for (let i = 0; i < 4; i++) {
@@ -76,7 +80,7 @@ it('restyles a handful of elements, not the document, on an insertion or title w
     sentence.textContent = 'a '
     block.append(sentence)
   }
-  for (let i = 0; i < 12_000; i++) text.append(block.cloneNode(true))
+  for (let i = 0; i < 12_000; i++) flow.append(block.cloneNode(true))
   route.append(text)
   document.body.append(route)
   const div = document.createElement('div')
@@ -90,7 +94,7 @@ it('restyles a handful of elements, not the document, on an insertion or title w
 
   const counts = {
     'a paragraph': await restyled(() =>
-      text.append(document.createElement('p')),
+      flow.append(document.createElement('p')),
     ),
     'a div in the body': await restyled(() => document.body.append(div)),
     'a title': await restyled(() => {

@@ -42,17 +42,19 @@ describe('book.css', () => {
     const host = mount(
       <div className="reader">
         <div className="book-text" style={{ color: 'rgb(1, 2, 3)' }}>
-          <p>
-            <a href="#n" data-link data-link-note>
-              1
-            </a>{' '}
-            <a href="#n" data-link data-link-note>
-              <sup>2</sup>
-            </a>{' '}
-            <a href="#n" data-link>
-              on
-            </a>
-          </p>
+          <div className="book-flow" data-flow={0}>
+            <p>
+              <a href="#n" data-link data-link-note>
+                1
+              </a>{' '}
+              <a href="#n" data-link data-link-note>
+                <sup>2</sup>
+              </a>{' '}
+              <a href="#n" data-link>
+                on
+              </a>
+            </p>
+          </div>
         </div>
       </div>,
     )
@@ -82,10 +84,12 @@ describe('book.css', () => {
     const host = mount(
       <div className="reader">
         <div className="book-text" data-indent>
-          <h2>One</h2>
-          <figure className="book-figure" data-figure />
-          <p>First.</p>
-          <p>Second.</p>
+          <div className="book-flow" data-flow={0}>
+            <h2>One</h2>
+            <figure className="book-figure" data-figure />
+            <p>First.</p>
+            <p>Second.</p>
+          </div>
         </div>
       </div>,
     )
@@ -98,10 +102,14 @@ describe('book.css', () => {
     const host = mount(
       <div className="reader">
         <div className="book-text" data-paged="">
-          <p>One.</p>
+          <div className="book-flow" data-flow={0}>
+            <p>One.</p>
+          </div>
         </div>
         <div className="book-text">
-          <p>One.</p>
+          <div className="book-flow" data-flow={0}>
+            <p>One.</p>
+          </div>
         </div>
       </div>,
     )
@@ -116,17 +124,19 @@ describe('book.css on an image set in a link', () => {
     const host = mount(
       <div className="reader">
         <div className="book-text">
-          <p>
-            <a href="#n" data-link>
-              <img className="book-inline-image" alt="linked" />
-            </a>
-            <img className="book-inline-image" alt="plain" />
-          </p>
-          <figure className="book-figure">
-            <a href="#n" data-link>
-              <img alt="figure" />
-            </a>
-          </figure>
+          <div className="book-flow" data-flow={0}>
+            <p>
+              <a href="#n" data-link>
+                <img className="book-inline-image" alt="linked" />
+              </a>
+              <img className="book-inline-image" alt="plain" />
+            </p>
+            <figure className="book-figure">
+              <a href="#n" data-link>
+                <img alt="figure" />
+              </a>
+            </figure>
+          </div>
         </div>
       </div>,
     )
@@ -216,18 +226,20 @@ describe('book.css on a page image', () => {
             } as CSSProperties
           }
         >
-          {as === 'compared' ? (
-            <div className="book-row" data-block={0}>
-              <div className="book-cell" data-column="en">
-                {read}
+          <div className="book-flow" data-flow={0}>
+            {as === 'compared' ? (
+              <div className="book-row" data-block={0}>
+                <div className="book-cell" data-column="en">
+                  {read}
+                </div>
+                <div className="book-cell" data-column="ko">
+                  <p>Avant.</p>
+                </div>
               </div>
-              <div className="book-cell" data-column="ko">
-                <p>Avant.</p>
-              </div>
-            </div>
-          ) : (
-            read
-          )}
+            ) : (
+              read
+            )}
+          </div>
         </div>
       </div>,
     )
@@ -251,7 +263,10 @@ describe('book.css on a page image', () => {
       const text = host.querySelector('.book-text') as HTMLElement
       const figure = host.querySelector('figure') as HTMLElement
       const after = host.querySelectorAll('p')[1] as HTMLElement
-      const style = getComputedStyle(text)
+      // A page's padding is its flow's, the box a page is drawn in.
+      const style = getComputedStyle(
+        text.querySelector('.book-flow') as Element,
+      )
       const top =
         text.getBoundingClientRect().top + Number.parseFloat(style.paddingTop)
       const pageHigh =
@@ -285,7 +300,10 @@ describe('book.css on a page image', () => {
       const figure = host.querySelector('figure') as HTMLElement
       const after = host.querySelectorAll('p')[1] as HTMLElement
       await loaded(host, 40, 30)
-      const style = getComputedStyle(text)
+      // A page's padding is its flow's, the box a page is drawn in.
+      const style = getComputedStyle(
+        text.querySelector('.book-flow') as Element,
+      )
       expect(style.writingMode).toBe('vertical-rl')
       const outer = text.getBoundingClientRect()
       const page = {

@@ -93,6 +93,9 @@ pub enum LinkTarget {
 /// An image standing between blocks rather than inside one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Figure {
+    /// The spine document it was read from, its path as [`BlockId::document`]
+    /// spells it, which the block it comes before may not share.
+    pub document: String,
     /// The index into [`Book::blocks`] of the block it comes before, the block
     /// count where it comes after the last.
     pub before: usize,
@@ -814,6 +817,7 @@ fn number(text: &str) -> Option<u32> {
 fn document_blocks(doc: &roxmltree::Document<'_>, document: &str, styles: Styles) -> Walk {
     let mut walk = Walk {
         styles,
+        document: document.to_string(),
         directory: document
             .rsplit_once('/')
             .map_or("", |(dir, _)| dir)
@@ -862,6 +866,8 @@ struct Walk {
     /// here, since the target may lie in a document not yet read;
     /// [`join_links`] puts the target in.
     links: Vec<ReadLink>,
+    /// The path of the document being read, which each figure keeps.
+    document: String,
     /// The directory of the document being read, which its images' paths
     /// are relative to.
     directory: String,
@@ -1091,6 +1097,7 @@ impl Walk {
             for mark in raw {
                 if let MarkKind::Image { src, alt, link } = mark.kind {
                     self.figures.push(Figure {
+                        document: self.document.clone(),
                         before: self.out.len(),
                         src,
                         alt,

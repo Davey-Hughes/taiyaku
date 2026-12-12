@@ -2771,11 +2771,33 @@ const varied = {
   ],
 }
 
-/** `varied` with each block's first character a link to that block. */
-const linked = {
+/**
+ * `varied` with its Japanese a short sentence a block, for comparing.
+ * Stacked on a phone, a row's Japanese sits between its English and the next
+ * row's, and `varied`'s own runs as long as the English: the next row then
+ * opens on a page of its own, so no page the English carries a block onto
+ * opens one too before the budget cuts the comparison (`bookFlows.ts`). A
+ * line of Japanese lets the next row open on that page.
+ */
+const comparedVaried: typeof varied = {
   ...varied,
+  editions: {
+    ...varied.editions,
+    ja: {
+      ...varied.editions.ja,
+      blocks: varied.editions.ja.blocks.map((_, i) => {
+        const text = `${i}. ${SAID.slice(0, 16)}`
+        return { text, heading: false, sentences: [[0, text.length]] }
+      }),
+    },
+  },
+}
+
+/** `book` with each block's first character a link to that block. */
+const withLinks = (book: typeof varied) => ({
+  ...book,
   editions: Object.fromEntries(
-    Object.entries(varied.editions).map(([key, edition]) => [
+    Object.entries(book.editions).map(([key, edition]) => [
       key,
       {
         ...edition,
@@ -2786,7 +2808,10 @@ const linked = {
       },
     ]),
   ),
-}
+})
+
+const linked = withLinks(varied)
+const linkedCompared = withLinks(comparedVaried)
 
 /** `merged` with blocks long enough that a page inside the row can have none start on it. */
 const longMerged = {
@@ -2861,12 +2886,14 @@ function pageStarting(text: HTMLElement, box: DOMRect): number {
 /** Each block and the box it opens on: its first line, or compared its first character in the column read. */
 function openings(text: HTMLElement): { block: number; box: DOMRect }[] {
   if (text.dataset.compared === undefined) {
-    return [...text.querySelectorAll<HTMLElement>(':scope > [data-block]')].map(
-      (child) => ({
-        block: Number(child.dataset.block),
-        box: child.getClientRects()[0],
-      }),
-    )
+    return [
+      ...text.querySelectorAll<HTMLElement>(
+        ':scope > .book-flow > [data-block]',
+      ),
+    ].map((child) => ({
+      block: Number(child.dataset.block),
+      box: child.getClientRects()[0],
+    }))
   }
   return [...text.querySelectorAll<HTMLElement>('[data-pick^="left:"]')].map(
     (words) => {
@@ -2951,6 +2978,8 @@ describe('reopening a paged book returns to the page it was left on', () => {
       edition: 'en',
       layout: { mode: 'compare', paged: true },
       typeset: {},
+      sent: comparedVaried,
+      linkedSent: linkedCompared,
     },
     {
       name: 'interlinear',
@@ -2968,9 +2997,9 @@ describe('reopening a paged book returns to the page it was left on', () => {
   const carriedOver = (text: HTMLElement) => firstShown(text).at > 0
 
   for (const view of views) {
-    for (const { name, edition, layout, typeset } of modes) {
+    for (const { name, edition, layout, typeset, sent = varied } of modes) {
       const open = (slot: number) =>
-        opened(view, edition, slot, layout, typeset, varied)
+        opened(view, edition, slot, layout, typeset, sent)
 
       it(`holds the page and its first character, opened and closed unread, ${name}, ${view.name}`, async () => {
         const found = textOf(await open(3))
@@ -3102,15 +3131,22 @@ describe('reopening a paged book returns to the page it was left on', () => {
   }
 
   for (const view of [...views, PHONE]) {
-    for (const { name, edition, layout, typeset } of modes) {
+    for (const {
+      name,
+      edition,
+      layout,
+      typeset,
+      sent = varied,
+      linkedSent = linked,
+    } of modes) {
       const needle = edition === 'ja' ? '名前' : 'clocks'
       const open = (slot: number) =>
-        opened(view, edition, slot, layout, typeset, varied)
+        opened(view, edition, slot, layout, typeset, sent)
 
       /** Whether the next three matches on from the page's first character are all on the page. */
       const matchesHere = (text: HTMLElement) => {
         const { block, at } = firstShown(text)
-        const words = varied.editions[edition].blocks[block].text
+        const words = sent.editions[edition].blocks[block].text
         let start = at - 1
         for (let match = 0; match < 3; match++) {
           start = words.indexOf(needle, start + 1)
@@ -3150,7 +3186,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
 
       it(`holds the page Back returns to from a link on it, a block carried onto it, ${name}, ${view.name}`, async () => {
         const openLinked = (slot: number) =>
-          opened(view, edition, slot, layout, typeset, linked)
+          opened(view, edition, slot, layout, typeset, linkedSent)
         const host = await openLinked(3)
         const text = textOf(host)
         await turnedUntil(
@@ -3356,27 +3392,37 @@ describe('reopening a paged book returns to the page it was left on', () => {
   })
 
   describe('a page holding only a figure, between blocks', () => {
-    const figuredPages = {
+    /**
+     * `varied` with a figure set before blocks 4, 9, 16 and 23 and at its
+     * end, each one a page holding nothing else: a page image, which paged
+     * has a page to itself, or compared, where a page image is a figure like
+     * any other, one sized taller than a page, which the page's height caps.
+     * The first follows block 3, which runs on over pages, so a place taken
+     * back past the figure lands pages back rather than on the page beside it.
+     */
+    const figuredPages = (compared: boolean) => ({
       ...varied,
       editions: Object.fromEntries(
         Object.entries(varied.editions).map(([key, edition]) => [
           key,
           {
             ...edition,
-            figures: [5, 9, 16, 23, 40].map((before) => ({
+            figures: [4, 9, 16, 23, 40].map((before) => ({
               before,
               image: 0,
               alt: 'a map',
+              ...(compared ? { width: 100, height: 1000 } : { page: true }),
             })),
           },
         ]),
       ),
-    }
+    })
 
     for (const { name, edition, layout, typeset } of modes) {
       it(`reopens on the page of a block next to the figure, and holds there, ${name}`, async () => {
+        const sent = figuredPages(layout.mode === 'compare')
         const open = (slot: number) =>
-          opened(SET_IN, edition, slot, layout, typeset, figuredPages)
+          opened(SET_IN, edition, slot, layout, typeset, sent)
         const text = textOf(await open(0))
         await turnedUntil(text, holdsOnlyAFigure)
         expect(holdsOnlyAFigure(text), 'only a figure is on the page').toBe(
@@ -3838,7 +3884,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
     )
     // Paged, the last two blocks start a page, so both open on the last.
     const apart = document.createElement('style')
-    apart.textContent = `.book-text[data-paged] > [data-block="${LAST - 1}"] { break-before: column }`
+    apart.textContent = `.book-text[data-paged] > .book-flow > [data-block="${LAST - 1}"] { break-before: column }`
     beforeAll(() => {
       document.head.append(apart)
     })

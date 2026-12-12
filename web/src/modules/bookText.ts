@@ -34,7 +34,7 @@ export const TEXT_SIZE_INTENTS: ReadonlySet<string> = new Set([
 /** How far one press moves the text size, and the sizes it stays between, in pixels. */
 const STEP = 2
 const SMALLEST = 12
-const LARGEST = 40
+export const LARGEST = 40
 
 export const bookTextModule: ReaderModule<BookTextPrefs> = {
   id: 'book-text',
@@ -60,6 +60,7 @@ export const bookTextModule: ReaderModule<BookTextPrefs> = {
     typeface: ['serif', 'sans'],
     page: ['dark', 'paper'],
   },
+  fieldRanges: { textSize: [SMALLEST, LARGEST] },
 }
 
 /** `prefs` with the text size `intent` asks for, or unchanged for any other intent. */

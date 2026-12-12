@@ -50,6 +50,15 @@ const TWO_PAGES = 'tests/**/*.spread.browser.test.tsx'
 // `browserCommands.ts`'s Playwright routing, not CDP, which only Chromium has.
 const LAZY_FIGURES = 'tests/bookLazyFigures.browser.test.tsx'
 
+// The paged book's flows (O831), run in WebKit and Firefox as well as
+// Chromium: a book is cut into flows because WebKit stops painting a
+// multicolumn box past a length a long book reaches, and each engine lays a
+// flow's columns, and the end margin `sizeFlows` gives it, out by its own
+// code, so only a run in each sees whether the next flow starts on a page of
+// its own. Only Chromium has CDP, so these files never import
+// `tests/support/touch.ts`.
+const IN_EVERY_ENGINE = 'tests/**/*.engines.browser.test.tsx'
+
 // The reader is served from Vite in development and talks to `taiyaku serve`
 // on another port. Proxying rather than enabling CORS on the server: CORS
 // would be a production-facing change made for a development convenience, and
@@ -165,18 +174,18 @@ export default defineConfig(({ isSsrBuild }) => ({
                   launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] },
                 }),
               },
-              // The two-page and lazy-figure files alone run in WebKit and
-              // Firefox too, for the reasons `TWO_PAGES`'s and
-              // `LAZY_FIGURES`'s comments give.
+              // The two-page, lazy-figure and flow files alone run in WebKit
+              // and Firefox too, for the reasons `TWO_PAGES`'s,
+              // `LAZY_FIGURES`'s and `IN_EVERY_ENGINE`'s comments give.
               {
                 browser: 'webkit',
                 name: 'browser (webkit)',
-                include: [TWO_PAGES, LAZY_FIGURES],
+                include: [TWO_PAGES, LAZY_FIGURES, IN_EVERY_ENGINE],
               },
               {
                 browser: 'firefox',
                 name: 'browser (firefox)',
-                include: [TWO_PAGES, LAZY_FIGURES],
+                include: [TWO_PAGES, LAZY_FIGURES, IN_EVERY_ENGINE],
               },
             ],
           },

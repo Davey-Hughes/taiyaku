@@ -1163,8 +1163,11 @@ describe('a paged vertical text with the look-up mode on', () => {
     const edge = area.getBoundingClientRect()
     const y = box.top + box.height / 2
     const [left, right] = [edge.left + 4, edge.right - 4]
+    // No word there: the text's own room, its page's padding, which is its
+    // flow's, or the area's.
+    const room = [text, area, ...text.querySelectorAll('.book-flow')]
     for (const x of [left, right]) {
-      expect([text, area]).toContain(document.elementFromPoint(x, y))
+      expect(room).toContain(document.elementFromPoint(x, y))
       expect(offsetAtPoint(text, x, y)).toBeUndefined()
     }
     await tapThenWait(left, y)

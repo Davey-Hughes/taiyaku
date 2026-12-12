@@ -48,6 +48,8 @@ export interface Field {
   scale?: SliderScale
   /** A `'slider'`'s default: under the mark, and what a double-click restores. */
   initial?: number
+  /** A `'number'`'s least and greatest value, where its module declares them (`ReaderModule.fieldRanges`). */
+  range?: readonly [number, number]
 }
 
 /**
