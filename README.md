@@ -265,7 +265,7 @@ taiyaku library export --all --dir ./export
 # what decides, as JSON — derivation's input, not its output: edit it and
 # import it back to change how paths become series, editions, volumes and
 # chapters, then scan again to apply it. Nothing here is hidden in code; the
-# four defaults are ordinary rows, written once per database by the
+# seeded rules are ordinary rows, written once per database by the
 # migrations and scoped to every root, not seeded per root by a scan
 taiyaku library rules > rules.json
 taiyaku library rules --import rules.json

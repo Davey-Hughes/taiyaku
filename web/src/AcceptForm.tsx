@@ -132,8 +132,9 @@ import { invalidate } from './reads'
  * The two `rules::RuleKind` values a rule written from a proposal can take.
  *
  * The enum also holds the builtin kinds, which take no pattern: two read a
- * number out of a filename, and `builtin-series` reads a series from the
- * root's shape. None answers "this directory is that series".
+ * number out of a filename, `builtin-series` reads a series from the root's
+ * shape, and `builtin-tachidesk` reads Tachidesk's download layout from the
+ * path. None answers "this directory is that series".
  */
 const MATCH_KINDS = ['prefix', 'regex']
 

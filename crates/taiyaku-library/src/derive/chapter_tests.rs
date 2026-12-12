@@ -13,7 +13,7 @@ use crate::state::{put_notes, put_progress};
 use crate::{Library, NOTES_VERSION, Note, Notes, Progress, derive, scan};
 
 /// `tree` as a library of its own, scanned and derived once.
-fn derived(tree: &Path) -> (Library, scan::Root) {
+pub(super) fn derived(tree: &Path) -> (Library, scan::Root) {
     let library = Library::open_in_memory().expect("open");
     let root = {
         let conn = library.conn();
@@ -25,13 +25,13 @@ fn derived(tree: &Path) -> (Library, scan::Root) {
 }
 
 /// `rel_paths` written as archives under `tree`, each of `pages` pages.
-fn archives(tree: &Path, rel_paths: &[&str], pages: usize) {
+pub(super) fn archives(tree: &Path, rel_paths: &[&str], pages: usize) {
     for rel_path in rel_paths {
         write_archive(&tree.join(rel_path), pages);
     }
 }
 
-fn file_name(path: &str) -> String {
+pub(super) fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
@@ -39,7 +39,7 @@ fn file_name(path: &str) -> String {
 
 /// The file names of `series`' chapter entry's members, by edition key and
 /// then ordinal.
-fn entry_of(conn: &Connection, series: &str) -> Vec<String> {
+pub(super) fn entry_of(conn: &Connection, series: &str) -> Vec<String> {
     conn.prepare(
         "SELECT m.path FROM member m
            JOIN edition e ON e.id = m.edition_id
@@ -72,7 +72,7 @@ fn entry_id(conn: &Connection, series: &str) -> i64 {
 }
 
 /// Each work's series, volume and whether it is an entry, by id.
-fn works(conn: &Connection) -> Vec<(Option<String>, Option<f64>, bool)> {
+pub(super) fn works(conn: &Connection) -> Vec<(Option<String>, Option<f64>, bool)> {
     conn.prepare(
         "SELECT s.sort_title, w.volume, w.chapter_entry FROM work w
            LEFT JOIN series s ON s.id = w.series_id ORDER BY w.id",
@@ -85,7 +85,7 @@ fn works(conn: &Connection) -> Vec<(Option<String>, Option<f64>, bool)> {
 }
 
 /// The chapter number and its source on the member whose file is `name`.
-fn chapter_of(conn: &Connection, name: &str) -> (Option<f64>, Option<String>) {
+pub(super) fn chapter_of(conn: &Connection, name: &str) -> (Option<f64>, Option<String>) {
     conn.query_row(
         "SELECT chapter_declared, chapter_source FROM member WHERE path LIKE '%/' || ?1",
         [name],
@@ -95,7 +95,7 @@ fn chapter_of(conn: &Connection, name: &str) -> (Option<f64>, Option<String>) {
 }
 
 /// The digest `root`'s row at `rel_path` holds.
-fn digest_at(conn: &Connection, root: &scan::Root, rel_path: &str) -> Option<String> {
+pub(super) fn digest_at(conn: &Connection, root: &scan::Root, rel_path: &str) -> Option<String> {
     conn.query_row(
         "SELECT sha256 FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
         rusqlite::params![root.id, rel_path],
@@ -1107,7 +1107,7 @@ fn shelved_in(
 }
 
 /// Library `name`'s matching by content switched off.
-fn matching_off(conn: &Connection, name: &str) {
+pub(super) fn matching_off(conn: &Connection, name: &str) {
     let id: i64 = conn
         .query_row("SELECT id FROM library WHERE name = ?1", [name], |r| {
             r.get(0)

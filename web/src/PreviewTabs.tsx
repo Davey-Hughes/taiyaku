@@ -9,7 +9,7 @@
  * count is on the tab strip itself, visible from wherever you are.
  *
  * **The fourth tab states, and does not correct — O95.** On a library holding
- * nothing but the four seeded rules, the one row it draws is rule 4 reading a
+ * nothing but the seeded rules, the one row it draws is rule 4 reading a
  * series from the filename over the directory rule reading it from the
  * directory — **what folds a colour edition into its main series** — and
  * moving rule 4 above the directory rule is the one thing that breaks it. So

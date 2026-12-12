@@ -27,6 +27,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   members: 1883,
   chapters_in_entries: 0,
   chapters_by_name: 0,
+  tachidesk_thumbnails: 0,
   unreadable: {
     total: 0,
     refused_format: 0,
@@ -104,15 +105,15 @@ describe('ScanReport', () => {
   })
 
   it('draws every field of both reports', () => {
-    // Sixty-three: twelve from the walk, forty-six from the derive, and the
-    // five causes drawn under `unreadable`. The derive's forty-seventh,
+    // Sixty-four: twelve from the walk, forty-seven from the derive, and the
+    // five causes drawn under `unreadable`. The derive's forty-eighth,
     // `kept_seed_rule`, names a rule rather than counting, and is null here.
     // The walk's thirteenth, `taken_over`, is drawn only when it is not zero,
     // which it is not here.
     // Counted rather than spot-checked, because the failure this guards is a
     // field quietly dropped on the way out.
     const host = mount(<ScanReport outcome={finished()} />)
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(63)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(64)
     expect(
       Array.from(host.querySelectorAll('[data-field*="chapter"]'), (row) =>
         row.getAttribute('data-field'),
@@ -123,6 +124,7 @@ describe('ScanReport', () => {
   it.each<[keyof Derived, string, number]>([
     ['chapters_in_entries', "Chapters in their series' chapter entry", 3],
     ['chapters_by_name', 'Chapters joined to their volume by name', 1],
+    ['tachidesk_thumbnails', 'Tachidesk thumbnail(s) left unread', 1],
   ])(
     'draws %s with its own label, including at zero',
     (field, label, count) => {
@@ -151,7 +153,7 @@ describe('ScanReport', () => {
     const row = took.querySelector('[data-field="taken_over"]')
     expect(row?.querySelector('dt')?.textContent).toBe('Taken over')
     expect(row?.querySelector('dd')?.textContent).toBe('4')
-    expect(took.querySelectorAll('[data-field]')).toHaveLength(64)
+    expect(took.querySelectorAll('[data-field]')).toHaveLength(65)
 
     const none = mount(<ScanReport outcome={finished()} />)
     expect(none.querySelector('[data-field="taken_over"]')).toBeNull()
@@ -865,7 +867,7 @@ describe('ScanReport', () => {
     expect(lines[0].previousElementSibling?.className).toBe('report-heading')
     expect(lines[0].nextElementSibling?.tagName).toBe('DL')
     // A sentence and not a row: the rows the report draws are the same.
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(63)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(64)
   })
 
   it('says a kept rule 1 that is off is off', () => {

@@ -2691,6 +2691,30 @@ fn the_derive_report_renders_the_two_chapter_counts() {
     );
 }
 
+/// The one count of 1 in an otherwise empty report, so the count written
+/// under another key, or under its own and another, fails too.
+#[test]
+fn the_derive_report_renders_the_tachidesk_thumbnails_left_unread() {
+    let report = taiyaku_library::derive::DeriveReport {
+        tachidesk_thumbnails: 1,
+        ..Default::default()
+    };
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(
+        json.get("tachidesk_thumbnails"),
+        Some(&serde_json::json!(1))
+    );
+    let ones: Vec<_> = json
+        .as_object()
+        .expect("a derive report object")
+        .iter()
+        .filter(|(_, value)| **value == serde_json::json!(1))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(ones, ["tachidesk_thumbnails"]);
+}
+
 /// O90: `unreadable` is an object naming each cause, rendered whole.
 ///
 /// **Every key, with its value, asserted by equality.** `derive_report_json`

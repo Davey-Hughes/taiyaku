@@ -440,6 +440,11 @@ export function DeriveSection({
           n={derive.chapters_by_name}
         />
         <Count
+          field="tachidesk_thumbnails"
+          label="Tachidesk thumbnail(s) left unread"
+          n={derive.tachidesk_thumbnails}
+        />
+        <Count
           field="lost_positions"
           label="Reading positions lost"
           n={derive.lost_positions}
