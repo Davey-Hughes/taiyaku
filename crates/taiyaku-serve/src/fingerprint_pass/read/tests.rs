@@ -379,14 +379,14 @@ fn assert_read_as_pinned(tree: &Path, rel_path: &str) {
 #[test]
 fn a_streamed_cbz_matches_the_pinned_fixture() {
     let tree = TempDir::new("read-unit-cbz");
-    print_fixture_cbz(&tree);
+    let _ = print_fixture_cbz(&tree);
     assert_read_as_pinned(&tree, "print-fixture.cbz");
 }
 
 #[test]
 fn a_streamed_folder_matches_the_pinned_fixture() {
     let tree = TempDir::new("read-unit-folder");
-    print_fixture_folder(&tree);
+    let _ = print_fixture_folder(&tree);
     assert_read_as_pinned(&tree, "print-fixture");
 }
 
@@ -626,7 +626,7 @@ fn a_file_that_is_not_an_archive_is_unreadable() {
 #[test]
 fn a_file_rewritten_during_its_read_stores_nothing() {
     let tree = TempDir::new("read-unit-rewritten");
-    print_fixture_cbz(&tree);
+    let _ = print_fixture_cbz(&tree);
     let (unit, digest) = scanned(&tree, "print-fixture.cbz");
     let read = read(&unit, &digest, &mut |phase, i| {
         if (phase, i) == (Phase::Walk, 3) {
@@ -701,7 +701,7 @@ fn a_folder_whose_walk_ends_on_a_read_error_carries_the_error() {
 #[test]
 fn a_file_gone_before_or_during_its_read_stores_nothing() {
     let tree = TempDir::new("read-unit-gone-before");
-    print_fixture_cbz(&tree);
+    let _ = print_fixture_cbz(&tree);
     let (unit, digest) = scanned(&tree, "print-fixture.cbz");
     std::fs::remove_file(&unit.path).expect("removes the file");
     let mut asked = 0;
@@ -713,7 +713,7 @@ fn a_file_gone_before_or_during_its_read_stores_nothing() {
     assert_eq!(asked, 0, "removed before: no page asked about");
 
     let tree = TempDir::new("read-unit-touched-before");
-    print_fixture_cbz(&tree);
+    let _ = print_fixture_cbz(&tree);
     let (unit, digest) = scanned(&tree, "print-fixture.cbz");
     move_mtime_on(&unit);
     let mut asked = 0;
@@ -725,7 +725,7 @@ fn a_file_gone_before_or_during_its_read_stores_nothing() {
     assert_eq!(asked, 0, "touched before: no page asked about");
 
     let tree = TempDir::new("read-unit-gone-during");
-    print_fixture_cbz(&tree);
+    let _ = print_fixture_cbz(&tree);
     let (unit, digest) = scanned(&tree, "print-fixture.cbz");
     let during = read(&unit, &digest, &mut |phase, i| {
         if (phase, i) == (Phase::Walk, 3) {
@@ -741,7 +741,7 @@ fn a_file_gone_before_or_during_its_read_stores_nothing() {
 #[test]
 fn a_stop_between_pages_stores_nothing() {
     let tree = TempDir::new("read-unit-stop");
-    print_fixture_cbz(&tree);
+    let _ = print_fixture_cbz(&tree);
     let (unit, digest) = scanned(&tree, "print-fixture.cbz");
 
     let mut asked = Vec::new();

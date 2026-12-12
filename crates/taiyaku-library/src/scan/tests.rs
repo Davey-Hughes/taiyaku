@@ -1098,7 +1098,7 @@ fn a_changed_book_holds_the_title_its_digest_was_read_with() {
     std::fs::create_dir_all(&series).expect("mkdir");
     let book = "Story/Story v01.epub";
     let write = |title: &str, paragraphs: &[&str]| {
-        taiyaku_read::test_support::epub_with(
+        let _ = taiyaku_read::test_support::epub_with(
             &series,
             "Story v01.epub",
             &format!("<dc:title>{title}</dc:title>"),
@@ -1643,7 +1643,7 @@ fn a_reflowable_epub_becomes_a_book_counted_in_blocks() {
     let top = crate::tests::tempdir("scan-epub");
     let series = top.path().join("Story");
     std::fs::create_dir_all(&series).expect("mkdir");
-    taiyaku_read::test_support::epub_with(
+    let _ = taiyaku_read::test_support::epub_with(
         &series,
         "Story v01.epub",
         "<dc:title>The Story</dc:title>",
@@ -1687,7 +1687,7 @@ fn a_reflowable_epub_becomes_a_book_counted_in_blocks() {
 #[test]
 fn a_fixed_layout_epub_is_recorded_with_no_count_and_no_title() {
     let top = crate::tests::tempdir("scan-epub-fixed");
-    taiyaku_read::test_support::epub_with(
+    let _ = taiyaku_read::test_support::epub_with(
         top.path(),
         "Story v01.epub",
         r#"<dc:title>The Story</dc:title><meta property="rendition:layout">pre-paginated</meta>"#,
@@ -1717,9 +1717,10 @@ fn an_epub_with_no_text_is_named_unreadable_and_counted_by_its_library() {
     let top = crate::tests::tempdir("scan-epub-no-text");
     let series = top.path().join("Story");
     std::fs::create_dir_all(&series).expect("mkdir");
-    taiyaku_read::test_support::epub(&series, "Story v01.epub", &[r#"<img src="p1.jpg"/>"#]);
-    taiyaku_read::test_support::epub(&series, "Story v02.epub", &["One."]);
-    taiyaku_read::test_support::epub(&series, "Story v03.epub", &["Two."]);
+    let _ =
+        taiyaku_read::test_support::epub(&series, "Story v01.epub", &[r#"<img src="p1.jpg"/>"#]);
+    let _ = taiyaku_read::test_support::epub(&series, "Story v02.epub", &["One."]);
+    let _ = taiyaku_read::test_support::epub(&series, "Story v03.epub", &["Two."]);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let root = add_root_in(&conn, top.path(), InLibrary::Named("Books")).expect("add");
@@ -1747,7 +1748,7 @@ fn an_epub_with_no_text_is_named_unreadable_and_counted_by_its_library() {
 #[test]
 fn a_book_set_to_have_moved_is_read_again_for_its_title() {
     let top = crate::tests::tempdir("scan-epub-title");
-    taiyaku_read::test_support::epub_with(
+    let _ = taiyaku_read::test_support::epub_with(
         top.path(),
         "Story v01.epub",
         "<dc:title>The Story</dc:title>",

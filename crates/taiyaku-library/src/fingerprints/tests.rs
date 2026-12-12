@@ -90,7 +90,7 @@ fn due_takes_paged_units_of_covered_roots() {
     write_archive(&top.join("Kaguya").join("Kaguya - c001.cbz"), 2);
     write_pages(&top.join("Beta").join("Beta v01"), 2);
     std::fs::create_dir_all(top.join("Story")).expect("mkdir");
-    taiyaku_read::test_support::epub(&top.join("Story"), "Story v01.epub", &["One."]);
+    let _ = taiyaku_read::test_support::epub(&top.join("Story"), "Story v01.epub", &["One."]);
     std::fs::create_dir_all(top.join("Gamma").join("Gamma - c001")).expect("mkdir");
     std::fs::create_dir_all(top.join("Delta")).expect("mkdir");
     std::fs::copy(

@@ -1530,7 +1530,7 @@ fn one_book_two_editions_split_across_roots(
     for (edition, text) in [("raw", "Withheld text."), ("en", "Granted text.")] {
         let folder = dir.join(edition);
         std::fs::create_dir_all(&folder).expect("mkdir");
-        taiyaku_read::test_support::epub(&folder, "b.epub", &[text]);
+        let _ = taiyaku_read::test_support::epub(&folder, "b.epub", &[text]);
     }
     let digest = |edition: &str| crate::test_support::sha256_of(&dir.join(edition).join("b.epub"));
     let (raw, en) = (digest("raw"), digest("en"));

@@ -64,7 +64,7 @@ fn write_volumes(top: &Path, files: &[&str], from: u32) {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("a name");
-        cbz_pages(dir, name, 3, n * 10);
+        let _ = cbz_pages(dir, name, 3, n * 10);
     }
 }
 
@@ -2350,7 +2350,7 @@ fn a_file_a_scan_walks_again_mid_pass_is_read_in_that_pass() {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .expect("a name");
-            cbz_pages(dir, name, 4, 90);
+            let _ = cbz_pages(dir, name, 4, 90);
             {
                 let conn = library.conn();
                 scan::scan_root(&conn, &root).expect("walks it again");
@@ -3188,7 +3188,7 @@ fn the_page_hook_is_asked_for_each_walked_page_once_and_for_no_sampled_one() {
         .file_name()
         .and_then(|name| name.to_str())
         .expect("a name");
-    cbz_pages(dir, name, 26, 0);
+    let _ = cbz_pages(dir, name, 26, 0);
     let library = test_support::library();
     {
         let conn = library.conn();
