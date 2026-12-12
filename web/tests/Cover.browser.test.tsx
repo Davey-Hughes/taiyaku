@@ -264,7 +264,12 @@ describe.each([1280, 390])('a failed cover’s tile at %i px', (width) => {
  * picked the same way.
  */
 describe('a cover’s image', () => {
-  async function drawn(width: number, coverSize: number, height?: number) {
+  async function drawn(
+    width: number,
+    coverSize: number,
+    height?: number,
+    sized?: () => Promise<void>,
+  ) {
     const png = Uint8Array.from(
       atob(LOADS.slice(LOADS.indexOf(',') + 1)),
       (c) => c.charCodeAt(0),
@@ -287,6 +292,7 @@ describe('a cover’s image', () => {
       height,
       coverSize,
       browse: { panel: 'off' },
+      sized,
     })
     const img = () => host.querySelector<HTMLImageElement>('.grid img')
     await expect
@@ -341,6 +347,9 @@ describe('a cover’s image', () => {
    * this frame's, so when the case ends the density is put back, at the
    * page's size and screen as they were. The override itself stays: clearing
    * it leaves the screen at the window's own size, not the one Playwright set.
+   * Sent once the page has its size (`homePage`'s `sized`), as a
+   * `page.viewport` to a new size sends the browser's own metrics, density 1
+   * among them, over it.
    */
   async function atDensity(density: number) {
     const { cssLayoutViewport } = await cdp().send('Page.getLayoutMetrics')
@@ -373,8 +382,11 @@ describe('a cover’s image', () => {
   ])(
     'at 1280 px with a 144 px cover on a %i× screen is the %s one',
     async (density, picked) => {
-      await atDensity(density)
-      expect(await drawn(1280, 144)).toEqual({ picked, width: 144 })
+      const cover = await drawn(1280, 144, undefined, () => atDensity(density))
+      expect(
+        { ...cover, density: window.devicePixelRatio },
+        'the image picked, and the density the page reports after the draw',
+      ).toEqual({ picked, width: 144, density })
     },
   )
 })
