@@ -87,7 +87,7 @@ ARG TAIYAKU_COMMIT
 ENV LIBSQLITE3_FLAGS=-DSQLITE_MAX_VARIABLE_NUMBER=250000
 RUN --mount=type=cache,id=taiyaku-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=taiyaku-server-target,target=/src/target \
-    cargo build --release --locked -p taiyaku-cli --features rar-libarchive \
+    cargo build --release --locked -p taiyaku-cli --features rar-libarchive,pdf-hayro \
  && install -m 0755 target/release/taiyaku /usr/local/bin/taiyaku
 
 ########################  4. Runtime  ###########################################

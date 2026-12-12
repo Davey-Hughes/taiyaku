@@ -1,0 +1,7 @@
+sha256	32908a8b3898ccd42a40a3ef916e53c9e53985366af44a1b17519be51ff776d1
+pages	5
+refused	page	1	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+refused	page	2	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+refused	page	3	page 3 draws images of more than 256 megapixels, which taiyaku does not render
+refused	page	4	page 4 draws images of more than 256 megapixels, which taiyaku does not render
+colour	5	0000ff

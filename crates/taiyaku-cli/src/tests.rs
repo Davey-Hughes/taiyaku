@@ -2836,7 +2836,7 @@ fn serve_refuses_an_unknown_flag() {
         err,
         "serve has no flag `--bogus`; its flags are --addr, --allow-web-setup, --cache, \
              --cache-max, --db, --dictionaries, --dirs, --insecure-cookies, --log-requests, \
-             --refresh-stump, \
+             --pdf-memory, --refresh-stump, \
              --secure-cookies, --stump-key, --stump-url, --trusted-proxy, --web"
     );
 }
@@ -3576,6 +3576,97 @@ fn serve_options_refuses_a_cache_cap_that_is_not_a_size() {
         refusal(&["--cache-max"], &[]),
         "--cache-max needs a size, and nothing followed it"
     );
+}
+
+/// The PDF budget reaches `ServeOptions` from `--pdf-memory`, or else from
+/// `TAIYAKU_PDF_MEMORY`, which is not read at all beside the flag, or else is
+/// 1 GiB.
+#[test]
+fn serve_options_carries_the_pdf_budget_from_the_flag_or_the_variable() {
+    let budget = |args: &[&str], pairs: &[(&str, &str)]| {
+        super::serve_options(&argv(args), &an_environment(pairs))
+            .expect("options")
+            .pdf_memory
+    };
+
+    assert_eq!(budget(&["--pdf-memory", "4G"], &[]), 4_294_967_296);
+    assert_eq!(budget(&[], &[("TAIYAKU_PDF_MEMORY", "512m")]), 536_870_912);
+    assert_eq!(
+        budget(&["--pdf-memory", "4G"], &[("TAIYAKU_PDF_MEMORY", "512M")]),
+        4_294_967_296,
+        "the flag wins"
+    );
+    assert_eq!(
+        budget(&["--pdf-memory", "4G"], &[("TAIYAKU_PDF_MEMORY", "0")]),
+        4_294_967_296,
+        "the variable beside the flag is not read"
+    );
+    assert_eq!(budget(&[], &[]), 1_073_741_824, "1 GiB by default");
+    assert_eq!(budget(&[], &[]), taiyaku_read::DEFAULT_PDF_MEMORY);
+}
+
+/// A budget that is not a size, or is 0, is refused from the flag or the
+/// variable, rather than read under the default.
+#[test]
+fn serve_options_refuses_a_pdf_budget_that_is_not_a_size_or_is_zero() {
+    let refusal = |args: &[&str], pairs: &[(&str, &str)]| {
+        super::serve_options(&argv(args), &an_environment(pairs))
+            .err()
+            .unwrap_or_else(|| panic!("serve {args:?} with {pairs:?} should have refused"))
+    };
+
+    assert_eq!(
+        refusal(&["--pdf-memory", "4GB"], &[]),
+        "--pdf-memory `4GB` is not a size: give a byte count, optionally followed by \
+         K, M, G or T"
+    );
+    assert_eq!(
+        refusal(&["--pdf-memory", "4GB"], &[("TAIYAKU_PDF_MEMORY", "4G")]),
+        "--pdf-memory `4GB` is not a size: give a byte count, optionally followed by \
+         K, M, G or T",
+        "a good variable does not stand in for a bad flag"
+    );
+    assert_eq!(
+        refusal(&[], &[("TAIYAKU_PDF_MEMORY", "1.5G")]),
+        "TAIYAKU_PDF_MEMORY `1.5G` is not a size: give a byte count, optionally followed by \
+         K, M, G or T"
+    );
+    assert_eq!(
+        refusal(&["--pdf-memory", "0"], &[]),
+        "--pdf-memory `0` is not a budget: give a size above 0"
+    );
+    assert_eq!(
+        refusal(&[], &[("TAIYAKU_PDF_MEMORY", "0K")]),
+        "TAIYAKU_PDF_MEMORY `0K` is not a budget: give a size above 0"
+    );
+    assert_eq!(
+        refusal(&["--pdf-memory"], &[]),
+        "--pdf-memory needs a size, and nothing followed it"
+    );
+}
+
+/// `serve` itself takes the flag, not only `serve_options`: the flag list
+/// `serve` checks first names it.
+#[test]
+fn serve_takes_the_pdf_budget_flag() {
+    assert_eq!(
+        serve(&argv(&["--pdf-memory", "0"])).unwrap_err(),
+        "--pdf-memory `0` is not a budget: give a size above 0"
+    );
+}
+
+/// Every command but `serve` takes the budget from the variable alone.
+#[test]
+fn the_pdf_budget_outside_serve_is_the_variables_or_the_default() {
+    assert_eq!(
+        super::pdf_memory(None, &an_environment(&[("TAIYAKU_PDF_MEMORY", "4G")])),
+        Ok(4_294_967_296)
+    );
+    assert_eq!(
+        super::pdf_memory(None, &an_environment(&[])),
+        Ok(taiyaku_read::DEFAULT_PDF_MEMORY)
+    );
+    assert!(super::pdf_memory(None, &an_environment(&[("TAIYAKU_PDF_MEMORY", "x")])).is_err());
 }
 
 /// `TAIYAKU_FOLDERS` has no alias, and a setting that had an effect must not

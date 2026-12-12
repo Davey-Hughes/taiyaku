@@ -1,7 +1,8 @@
 /**
- * `/about/licence`: taiyaku's licence, then each font's, then libarchive's,
- * every one above its full text, as `licenceTexts.ts` bundles them from
- * their files, under a list of contents that links to each.
+ * `/about/licence`: taiyaku's licence, then each font's, then hayro's and
+ * the two works it carries, then libarchive's, every one above its full text,
+ * as `licenceTexts.ts` bundles them from their files, under a list of
+ * contents that links to each.
  *
  * **The texts arrive by `import()`**, so they are a chunk this page loads
  * and the entry chunk every page loads does not carry them. Until the chunk
@@ -74,10 +75,21 @@ const OFL = `the SIL Open Font License, version 1.1 (${FONT_LICENCE})`
 const LIBARCHIVE_LICENCE = 'BSD-2-Clause'
 
 /**
+ * hayro's licence, an expression rather than one licence: its crates are
+ * offered under either, and the page draws the MIT text, the one taiyaku
+ * takes them under. Not in `spdx.ts`, for the reason libarchive's is not.
+ */
+const HAYRO_LICENCE = 'MIT OR Apache-2.0'
+
+/** The licence of the Foxit fonts and the Adobe CMaps hayro carries. */
+const BSD_3 = 'BSD-3-Clause'
+
+/**
  * The licensed works, in the order the page draws them. `id` is the
  * section heading's, and so the fragment that leads to it: written here
  * rather than made per mount, so a link to a licence says the same on every
- * load.
+ * load. libarchive's long text comes last: a contents link lands a heading
+ * at the top of the view only if enough of the page follows it.
  */
 const WORKS: readonly {
   id: string
@@ -113,6 +125,27 @@ const WORKS: readonly {
     licence: FONT_LICENCE,
     terms: `Seven characters cut from Zen Kaku Gothic New, licensed under ${OFL}.`,
     text: 'marks',
+  },
+  {
+    id: 'hayro',
+    name: 'hayro',
+    licence: HAYRO_LICENCE,
+    terms: `The library that draws PDF pages in a build with PDF support (the container image is one), licensed under the MIT License or the Apache License, version 2.0, at the licensee's option (${HAYRO_LICENCE}); taiyaku takes it under the MIT License, whose text this is.`,
+    text: 'hayro',
+  },
+  {
+    id: 'foxit-fonts',
+    name: 'Foxit fonts',
+    licence: BSD_3,
+    terms: `The faces hayro draws a PDF's standard fonts in when the PDF does not carry them, in a build with PDF support, taken from PDFium and licensed under the BSD 3-Clause License (${BSD_3}).`,
+    text: 'foxitFonts',
+  },
+  {
+    id: 'adobe-cmaps',
+    name: 'Adobe CMaps',
+    licence: BSD_3,
+    terms: `The character maps hayro reads a PDF's Chinese, Japanese and Korean text through, in a build with PDF support, licensed under the BSD 3-Clause License (${BSD_3}).`,
+    text: 'adobeCmaps',
   },
   {
     id: 'libarchive',

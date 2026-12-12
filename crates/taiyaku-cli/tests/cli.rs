@@ -245,6 +245,38 @@ fn the_usage_advertises_serve_cache_max() {
 }
 
 #[test]
+fn the_usage_advertises_serve_pdf_memory() {
+    let run = taiyaku().output().expect("the binary runs");
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let serve_line = stdout
+        .lines()
+        .find(|l| l.contains("taiyaku serve"))
+        .expect("the usage lists serve");
+    assert!(
+        serve_line.contains("[--pdf-memory SIZE]"),
+        "serve's usage line advertises the flag: {serve_line}"
+    );
+}
+
+/// A PDF budget that is not one refuses every command, before it reads a
+/// file, naming the variable: a scan does not run under a budget nobody set.
+#[test]
+fn a_command_refuses_a_pdf_budget_that_is_not_one() {
+    let run = taiyaku()
+        .args(["library", "scan"])
+        .env("TAIYAKU_PDF_MEMORY", "0")
+        .output()
+        .expect("the binary runs");
+
+    assert!(!run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr),
+        "taiyaku: TAIYAKU_PDF_MEMORY `0` is not a budget: give a size above 0\n"
+    );
+}
+
+#[test]
 fn the_usage_advertises_serve_dirs() {
     let run = taiyaku().output().expect("the binary runs");
 

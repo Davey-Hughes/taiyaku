@@ -17,6 +17,8 @@ mod naming;
 mod orientation;
 mod page_height;
 mod pages;
+#[cfg(pdf)]
+mod pdf;
 #[cfg(rar)]
 mod rar;
 
@@ -66,6 +68,23 @@ pub use pages::{
 /// runs inline in a request handler rather than a batch job — which is why
 /// `taiyaku-serve` bounds its concurrency separately.
 pub const MAX_DECODE_ALLOC: u64 = 3 * 1024 * 1024 * 1024;
+
+/// The bytes of PDF the process holds open at once when nothing sets it:
+/// 1 GiB. A PDF is parsed whole from bytes held in memory, and the budget
+/// bounds the files held, not their pages.
+pub const DEFAULT_PDF_MEMORY: u64 = 1024 * 1024 * 1024;
+
+/// Sets the bytes of PDF the process holds open at once, at start: a
+/// load that would overrun it waits, letting go of idle documents first, and a
+/// single file larger than it is held alone. Accepted in a build that reads
+/// no PDF, where it changes nothing, so one deployment's settings work with
+/// either build.
+pub fn set_pdf_memory(bytes: u64) {
+    #[cfg(pdf)]
+    pdf::set_memory_budget(bytes);
+    #[cfg(not(pdf))]
+    let _ = bytes;
+}
 
 #[cfg(test)]
 mod corpus;

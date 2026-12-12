@@ -2359,3 +2359,21 @@ fn a_book_image_version_names_the_member_and_the_format() {
     );
     assert_ne!(book_image_version("abc"), book_image_version("abd"));
 }
+
+/// `taiyaku-read` draws a PDF page at most this long edge, the largest a reader
+/// asks for, so it draws nothing no client takes. It holds its own copy of the
+/// number, which the PDF reader signature names as the last edge of its size
+/// rule, so this holds the two together.
+#[cfg(feature = "pdf-hayro")]
+#[test]
+fn a_pdf_page_is_drawn_no_larger_than_the_largest_fit() {
+    let signature =
+        taiyaku_read::reader_signature("pdf").expect("a build with pdf-hayro reads PDF");
+    let ceiling = signature
+        .split(':')
+        .nth(4)
+        .and_then(|rule| rule.rsplit('-').next())
+        .and_then(|edge| edge.parse::<u32>().ok())
+        .unwrap_or_else(|| panic!("no size rule in {signature}"));
+    assert_eq!(ceiling, MAX_FIT_LONG_EDGE, "{signature}");
+}

@@ -1,9 +1,9 @@
 //! Assembling an edition's flat page sequence from its members.
 #![cfg_attr(
-    not(rar),
+    not(any(rar, pdf)),
     expect(
         clippy::infallible_destructuring_match,
-        reason = "a build without RAR opens only zips, so a match on an archive has one arm"
+        reason = "a build without RAR or PDF opens only zips, so a match on an archive has one arm"
     )
 )]
 
@@ -32,8 +32,8 @@ pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
 /// and any other change to which entries are pages must change it too.
 ///
 /// `None` for every other format: a folder is counted on every walk, a
-/// reflowable EPUB by its text, and the rest, RAR in a build without a backend
-/// among them, have no count.
+/// reflowable EPUB by its text, and the rest, RAR or PDF in a build without a
+/// backend among them, have no count.
 #[must_use]
 pub fn reader_signature(format: &str) -> Option<String> {
     let pages = || IMAGE_EXTENSIONS.join(",");
@@ -43,6 +43,12 @@ pub fn reader_signature(format: &str) -> Option<String> {
     #[cfg(rar)]
     if Some(format) == Format::Rar.token() {
         return Some(format!("{format}:{}:{}", backend().signature(), pages()));
+    }
+    // A PDF's pages are drawn, so its signature names how: the backend, the
+    // render version, the encoding, the size rule and the cap.
+    #[cfg(pdf)]
+    if Some(format) == Format::Pdf.token() {
+        return Some(crate::pdf::signature());
     }
     (Some(format) == Format::Zip.token()).then(|| format!("{format}:{}", pages()))
 }
@@ -308,7 +314,7 @@ fn read_directory(root: &Path) -> Result<Vec<Page>, String> {
 
 /// Name a container taiyaku cannot read, from its leading bytes.
 ///
-/// Zip-based archives and directories are read, and RAR with a RAR backend.
+/// Zip-based archives and directories are read, and RAR and PDF each with its backend.
 /// Recognising the others is not a step towards reading them — it is so the
 /// error can say which format it found rather than reporting a corrupt zip,
 /// since the extension is frequently wrong about what is actually inside.
@@ -327,6 +333,7 @@ fn unsupported_container(bytes: &[u8]) -> Option<&'static str> {
         #[cfg(not(rar))]
         crate::Format::Rar => Some("a RAR archive"),
         crate::Format::Tar => Some("a tar archive"),
+        #[cfg(not(pdf))]
         crate::Format::Pdf => Some("a PDF"),
         _ => None,
     }
@@ -427,6 +434,12 @@ pub(crate) fn refuse_unsupported_container(
             "{}: this is {kind}, and this build of taiyaku reads no RAR (it was built without the rar-libarchive feature); convert it to zip or unpack it first",
             path.display()
         )),
+        // A build with a PDF backend reads this file, so the build is the cause.
+        #[cfg(not(pdf))]
+        Some(kind) if format == crate::Format::Pdf => Err(format!(
+            "{}: this is {kind}, and this build of taiyaku reads no PDF (it was built without the pdf-hayro feature)",
+            path.display()
+        )),
         Some(kind) => Err(format!(
             "{}: this is {kind}. taiyaku reads zip-based archives and directories of page images; convert it or unpack it first",
             path.display()
@@ -435,12 +448,14 @@ pub(crate) fn refuse_unsupported_container(
     }
 }
 
-/// An archive `open_archive` let in: a zip, open, or a RAR, which the backend
-/// opens again on each call.
+/// An archive `open_archive` let in: a zip, open, a RAR, which the backend
+/// opens again on each call, or a PDF, held open by the document cache.
 pub(crate) enum Archive {
     Zip(zip::ZipArchive<BufReader<File>>),
     #[cfg(rar)]
     Rar,
+    #[cfg(pdf)]
+    Pdf(crate::pdf::Held),
 }
 
 /// Open an archive, naming its format first if taiyaku cannot read it.
@@ -480,6 +495,12 @@ fn archive_of(mut file: File, path: &Path) -> Result<(Archive, FileStamp), Strin
     match refuse_unsupported_container(&mut file, path)? {
         #[cfg(rar)]
         crate::Format::Rar => Ok((Archive::Rar, stamp)),
+        // Parsed from this handle's bytes, under this handle's stamp, so the
+        // document and the stamp it is cached under are one file's.
+        #[cfg(pdf)]
+        crate::Format::Pdf => {
+            crate::pdf::open(file, path, stamp).map(|held| (Archive::Pdf(held), stamp))
+        }
         _ => {
             file.rewind()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -505,6 +526,8 @@ fn archive_page_names(path: &Path) -> Result<Vec<String>, String> {
         Archive::Zip(zip) => Ok(page_names_from(&zip)),
         #[cfg(rar)]
         Archive::Rar => rar_page_names(path),
+        #[cfg(pdf)]
+        Archive::Pdf(held) => Ok(crate::pdf::page_names(held.page_count())),
     }
 }
 
@@ -518,6 +541,12 @@ fn read_archive(path: &Path) -> Result<Vec<Page>, String> {
                 name: name.to_owned(),
                 bytes: bytes.to_vec(),
             });
+        }
+        #[cfg(pdf)]
+        Archive::Pdf(held) => {
+            return (0..held.page_count())
+                .map(|index| held.page(path, index))
+                .collect();
         }
     };
     let names = page_names_from(&zip);
@@ -586,9 +615,11 @@ fn page_count(n: usize) -> u32 {
 /// For a directory, returns an error if `path`, or a directory nested under
 /// it, cannot be listed. For an archive, returns an error if the file cannot
 /// be opened, if its leading bytes identify a recognised-but-unsupported
-/// container — 7-Zip, tar, or RAR in a build without a RAR backend, named as
-/// such rather than reported as a corrupt cbz — or if it parses as neither a
-/// zip archive nor a RAR archive the backend can list.
+/// container — 7-Zip, tar, RAR in a build without a RAR backend, or PDF in a
+/// build without a PDF backend, named as such rather than reported as a
+/// corrupt cbz — if it parses as neither a zip archive nor a RAR archive the
+/// backend can list, or if it is a PDF that needs a password, does not parse,
+/// or has no pages.
 pub fn member_page_names(path: &Path) -> Result<Vec<String>, String> {
     if path.is_dir() {
         Ok(directory_page_paths(path)?
@@ -621,11 +652,15 @@ pub fn member_page_names(path: &Path) -> Result<Vec<String>, String> {
 ///
 /// Returns an error if `path` cannot be opened as a directory or an
 /// archive — including a recognised-but-unsupported container such as
-/// 7-Zip, tar, or RAR in a build without a RAR backend, named as such — if
-/// `index` is at or past the member's page count (`"no page {index}"`), or
-/// if the located page's bytes cannot be read back: a directory entry
-/// removed or made unreadable since listing, or an archive entry whose
-/// compressed data does not decode.
+/// 7-Zip, tar, RAR in a build without a RAR backend, or PDF in a build
+/// without a PDF backend, named as such, and a PDF refused as
+/// [`member_page_names`] refuses one — if `index` is at or past the
+/// member's page count (`"no page {index}"`), if the located page's bytes
+/// cannot be read back: a directory entry removed or made unreadable since
+/// listing, or an archive entry whose compressed data does not decode, or if
+/// a PDF's page is refused alone: its images declare more pixels than the
+/// cap, it nests what it draws too deeply to measure, or the backend cannot
+/// read or draw it.
 pub fn member_page(path: &Path, index: u32) -> Result<Page, String> {
     let i = index as usize;
     if path.is_dir() {
@@ -658,6 +693,8 @@ pub fn member_page(path: &Path, index: u32) -> Result<Page, String> {
         ),
         #[cfg(rar)]
         (Archive::Rar, _) => rar_member_page(path, i),
+        #[cfg(pdf)]
+        (Archive::Pdf(held), _) => held.page(path, i),
     }
 }
 
@@ -772,6 +809,10 @@ fn archive_page_in(
         }
         #[cfg(rar)]
         (Archive::Rar, _) => Err(format!("{}: expected a ZIP archive", path.display())),
+        // A PDF's pages are drawn by number, and no entry is stored under a
+        // name to read.
+        #[cfg(pdf)]
+        (Archive::Pdf(_), _) => Err(format!("{}: not a ZIP archive", path.display())),
     }
 }
 
@@ -997,10 +1038,11 @@ pub fn member_pages(path: &Path) -> Result<u32, String> {
 /// cannot be listed, or if a page file's metadata cannot be read — removed
 /// or made unreadable since listing. For an archive, returns an error if it
 /// cannot be opened, if its leading bytes identify a recognised-but-
-/// unsupported container — 7-Zip, tar, or RAR in a build without a RAR
-/// backend, named as such — if it parses as neither a zip archive nor a RAR
-/// archive the backend can list, or if a listed entry cannot be looked up
-/// again by name.
+/// unsupported container — 7-Zip, tar, RAR in a build without a RAR
+/// backend, or PDF in a build without a PDF backend, named as such — if it
+/// parses as neither a zip archive nor a RAR archive the backend can list, or
+/// if a listed entry cannot be looked up again by name. Every PDF is refused:
+/// its pages are drawn, not stored, so none has a stored size to sign.
 pub fn member_page_sizes(path: &Path) -> Result<Vec<u64>, String> {
     if path.is_dir() {
         return directory_page_paths(path)?
@@ -1018,6 +1060,15 @@ pub fn member_page_sizes(path: &Path) -> Result<Vec<u64>, String> {
         Archive::Rar => {
             let (pages, _) = rar_pages(path)?;
             return Ok(pages.iter().map(|page| page.size).collect());
+        }
+        // A drawn page has no size until it is drawn, and a list of drawn
+        // sizes would sign nothing a zip of the same pages could match.
+        #[cfg(pdf)]
+        Archive::Pdf(_) => {
+            return Err(format!(
+                "{}: a PDF's pages have no stored size to sign",
+                path.display()
+            ));
         }
     };
     let names = page_names_from(&zip);
@@ -1093,11 +1144,13 @@ fn directory_page_entry(member: &Path, page: &Path) -> Result<(PageEntry, Vec<u8
 /// cannot be listed, or if a page cannot be read back — removed or made
 /// unreadable since listing. For an archive, returns an error if it cannot be
 /// opened, if its leading bytes identify a recognised-but-unsupported
-/// container — 7-Zip, tar, or RAR in a build without a RAR backend, named as
-/// such — if it parses as neither a zip archive nor a RAR archive the backend
-/// can list, if a listed zip entry cannot be looked up again by name, or if a
-/// RAR page whose header declares no CRC32 cannot be read or does not match
-/// the BLAKE2 hash it declares in its place.
+/// container — 7-Zip, tar, RAR in a build without a RAR backend, or PDF in a
+/// build without a PDF backend, named as such — if it parses as neither a zip
+/// archive nor a RAR archive the backend can list, if a listed zip entry
+/// cannot be looked up again by name, or if a RAR page whose header declares
+/// no CRC32 cannot be read or does not match the BLAKE2 hash it declares in
+/// its place. A PDF's pages are drawn to be described, so a PDF is refused
+/// as [`member_page`] refuses the file, or at the first page it refuses.
 pub fn member_page_entries(path: &Path) -> Result<Vec<PageEntry>, String> {
     if path.is_dir() {
         return directory_page_paths(path)?
@@ -1109,6 +1162,12 @@ pub fn member_page_entries(path: &Path) -> Result<Vec<PageEntry>, String> {
         Archive::Zip(zip) => zip,
         #[cfg(rar)]
         Archive::Rar => return rar_page_entries(path),
+        #[cfg(pdf)]
+        Archive::Pdf(held) => {
+            return (0..held.page_count())
+                .map(|index| held.page(path, index).map(|page| drawn_page_entry(&page)))
+                .collect();
+        }
     };
     let names = page_names_from(&zip);
     names
@@ -1175,6 +1234,14 @@ pub fn for_each_member_page(path: &Path, f: &mut PageVisitor<'_>) -> Result<(), 
         Archive::Zip(zip) => zip,
         #[cfg(rar)]
         Archive::Rar => return rar_for_each_page(path, f),
+        #[cfg(pdf)]
+        Archive::Pdf(held) => {
+            for index in 0..held.page_count() {
+                let page = held.page(path, index)?;
+                f(&drawn_page_entry(&page), &page.bytes)?;
+            }
+            return Ok(());
+        }
     };
     let names = page_names_from(&zip);
     for name in names {
@@ -1261,6 +1328,9 @@ pub fn member_entry(path: &Path, name: &str) -> Result<Option<Vec<u8>>, String> 
                 .map(|entry| backend().read(path, &entry.name))
                 .transpose();
         }
+        // A PDF holds no entries beside its pages.
+        #[cfg(pdf)]
+        Archive::Pdf(_) => return Ok(None),
     };
     let matched = (0..zip.len()).find_map(|i| {
         let entry = zip.by_index(i).ok()?;
@@ -1327,10 +1397,25 @@ pub fn member_unread_entries(path: &Path) -> Result<Vec<String>, String> {
             }
             #[cfg(rar)]
             Archive::Rar => rar_unread_entries(path)?,
+            // A PDF is read whole: every page is drawn, and nothing beside
+            // them waits for a later reader.
+            #[cfg(pdf)]
+            Archive::Pdf(_) => Vec::new(),
         }
     };
     unread.sort_by(|a, b| natural_cmp(a, b));
     Ok(unread)
+}
+
+/// A drawn page's entry, sized and checksummed from the bytes drawn, which
+/// the same page draws the same each time.
+#[cfg(pdf)]
+fn drawn_page_entry(page: &Page) -> PageEntry {
+    PageEntry {
+        name: page.name.clone(),
+        size: page.bytes.len() as u64,
+        crc32: crc32fast::hash(&page.bytes),
+    }
 }
 
 /// The types, in lower case, of the files a release carries beside its pages

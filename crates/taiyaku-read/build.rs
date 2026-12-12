@@ -1,20 +1,30 @@
-//! Sets the `rar` cfg when a RAR backend is compiled in, so the `rar` module
-//! and what reads RAR through it build only then; and, with the libarchive
-//! backend, hands the crate the libarchive version its reader signature names.
+//! Sets the `rar` cfg when a RAR backend is compiled in, and the `pdf` cfg
+//! when a PDF backend is, so each module and what reads its format through it
+//! build only then; and, with the libarchive backend, hands the crate the
+//! libarchive version its reader signature names.
 
 /// Each RAR backend's feature as cargo hands it to a build script, in the
 /// order `rar::BACKENDS` lists the backends: the first compiled one is the
 /// one the library uses.
 const BACKENDS: &[&str] = &["CARGO_FEATURE_RAR_LIBARCHIVE"];
 
+/// Each PDF backend's feature, in the order `pdf::BACKENDS` lists them.
+const PDF_BACKENDS: &[&str] = &["CARGO_FEATURE_PDF_HAYRO"];
+
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(rar)");
-    if BACKENDS
-        .iter()
-        .any(|feature| std::env::var_os(feature).is_some())
-    {
+    println!("cargo::rustc-check-cfg=cfg(pdf)");
+    let any_on = |features: &[&str]| {
+        features
+            .iter()
+            .any(|feature| std::env::var_os(feature).is_some())
+    };
+    if any_on(BACKENDS) {
         println!("cargo::rustc-cfg=rar");
+    }
+    if any_on(PDF_BACKENDS) {
+        println!("cargo::rustc-cfg=pdf");
     }
     #[cfg(feature = "rar-libarchive")]
     libarchive_version();

@@ -108,3 +108,5 @@ taiyaku-read = { path = "../taiyaku-read", features = ["test-support"] }
 test-support = ["taiyaku-read/test-support"]
 # Passes `taiyaku-read`'s RAR backend through, so the binary turns it on by one name; off by default, so a plain build needs no libarchive.
 rar-libarchive = ["taiyaku-read/rar-libarchive"]
+# Passes `taiyaku-read`'s PDF backend through as `rar-libarchive` is passed; off by default.
+pdf-hayro = ["taiyaku-read/pdf-hayro"]

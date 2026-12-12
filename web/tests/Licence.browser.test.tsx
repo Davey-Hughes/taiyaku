@@ -51,6 +51,9 @@ describe('Licence’s texts', () => {
       ['Shippori Mincho B1', 0],
       ['Zen Kaku Gothic New', 0],
       ['taiyaku marks', 0],
+      ['hayro', 0],
+      ['Foxit fonts', 0],
+      ['Adobe CMaps', 0],
       ['libarchive', 0],
     ])
     expect(overflow(host.querySelector('main'))).toBe(0)
@@ -90,6 +93,9 @@ describe('Licence’s texts', () => {
       ['Shippori Mincho B1', width, 0],
       ['Zen Kaku Gothic New', width, 0],
       ['taiyaku marks', width, 0],
+      ['hayro', width, 0],
+      ['Foxit fonts', width, 0],
+      ['Adobe CMaps', width, 0],
       ['libarchive', width, 0],
     ])
     expect(overflow(host.querySelector('main'))).toBe(0)
@@ -103,6 +109,9 @@ const CONTENTS = [
   ['#shippori-mincho-b1', 'Shippori Mincho B1'],
   ['#zen-kaku-gothic-new', 'Zen Kaku Gothic New'],
   ['#taiyaku-marks', 'taiyaku marks'],
+  ['#hayro', 'hayro'],
+  ['#foxit-fonts', 'Foxit fonts'],
+  ['#adobe-cmaps', 'Adobe CMaps'],
   ['#libarchive', 'libarchive'],
 ] as const
 
@@ -271,6 +280,9 @@ describe('Licence’s contents', () => {
         ['Shippori Mincho B1 (OFL-1.1)', true],
         ['Zen Kaku Gothic New (OFL-1.1)', true],
         ['taiyaku marks (OFL-1.1)', true],
+        ['hayro (MIT OR Apache-2.0)', true],
+        ['Foxit fonts (BSD-3-Clause)', true],
+        ['Adobe CMaps (BSD-3-Clause)', true],
         ['libarchive (BSD-2-Clause)', true],
       ])
       expect(overflow(host.querySelector('nav[aria-label="Contents"]'))).toBe(0)
@@ -415,7 +427,7 @@ describe('Licence’s Back to top', () => {
     await page.viewport(1280, 844)
     await settle(inShell(<Licence />))
     const links = page.getByRole('link', { name: 'Back to top', exact: true })
-    expect(links.elements()).toHaveLength(10)
+    expect(links.elements()).toHaveLength(16)
     for (const link of links.elements()) {
       await expect.element(link).toHaveAccessibleName('Back to top')
     }
@@ -621,6 +633,9 @@ describe('Licence’s links', () => {
       'Shippori Mincho B1 (OFL-1.1)',
       'Zen Kaku Gothic New (OFL-1.1)',
       'taiyaku marks (OFL-1.1)',
+      'hayro (MIT OR Apache-2.0)',
+      'Foxit fonts (BSD-3-Clause)',
+      'Adobe CMaps (BSD-3-Clause)',
       'libarchive (BSD-2-Clause)',
     ])
     if (pointer === 'fine') {

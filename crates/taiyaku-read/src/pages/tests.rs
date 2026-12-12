@@ -120,16 +120,52 @@ fn reading_a_seven_zip_archive_says_so() {
     assert!(error.contains("7-Zip"), "unhelpful error: {error}");
 }
 
-/// A PDF is named rather than reported as a corrupt zip, the same way a
-/// 7-Zip archive is.
+/// A build that reads no PDF refuses one by name and says the build is why,
+/// through every function that opens a member, as it refuses a RAR, and never
+/// as a corrupt cbz.
+#[cfg(not(pdf))]
 #[test]
-fn reading_a_pdf_says_so() {
-    let dir = TempDir::new("container");
-    let path = dir.join("container.pdf");
+fn a_pdf_is_refused_by_name_without_a_pdf_backend() {
+    assert_eq!(unsupported_container(b"%PDF-1.7\n"), Some("a PDF"));
+    let dir = TempDir::new("no-pdf-backend");
+    let path = dir.join("volume.pdf");
     std::fs::write(&path, b"%PDF-1.7\n").unwrap();
+    let refusals = [
+        ("member_pages", member_pages(&path).map(|_| ())),
+        ("member_page_names", member_page_names(&path).map(|_| ())),
+        ("member_page", member_page(&path, 0).map(|_| ())),
+        (
+            "member_unread_entries",
+            member_unread_entries(&path).map(|_| ()),
+        ),
+        (
+            "member_entry",
+            member_entry(&path, "ComicInfo.xml").map(|_| ()),
+        ),
+        (
+            "read_edition",
+            read_edition(std::slice::from_ref(&path)).map(|_| ()),
+        ),
+    ];
+    for (call, got) in refusals {
+        let Err(error) = got else {
+            panic!("{call}: not refused");
+        };
+        assert!(
+            error.contains(&format!(
+                "{}: this is a PDF, and this build of taiyaku reads no PDF (it was built without the pdf-hayro feature)",
+                path.display()
+            )),
+            "{call}: {error}"
+        );
+    }
+}
 
-    let error = read_member(&path).unwrap_err();
-    assert!(error.contains("this is a PDF"), "{error}");
+/// With a PDF backend, a PDF is no unsupported container: the backend answers.
+#[cfg(pdf)]
+#[test]
+fn a_pdf_header_is_left_to_the_pdf_backend() {
+    assert_eq!(unsupported_container(b"%PDF-1.7\n"), None);
 }
 
 /// Extensions lie in both directions: a zip is often named `.cbr`, and a
@@ -142,12 +178,10 @@ fn an_unreadable_container_is_named_by_its_leading_bytes() {
     let seven_zip = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04];
     let mut tar = vec![0u8; 512];
     tar[257..262].copy_from_slice(b"ustar");
-    let pdf = b"%PDF-1.7\n";
     let zip = [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00];
 
     assert_eq!(unsupported_container(&seven_zip), Some("a 7-Zip archive"));
     assert_eq!(unsupported_container(&tar), Some("a tar archive"));
-    assert_eq!(unsupported_container(pdf), Some("a PDF"));
     // Zip is supported, so it is not something to complain about.
     assert_eq!(unsupported_container(&zip), None);
 }
@@ -210,8 +244,8 @@ fn a_rar_header_is_left_to_the_rar_backend() {
     assert_eq!(unsupported_container(RAR4_HEADER), None);
 }
 
-/// Only a RAR is refused for the build's sake: no build reads a 7-Zip, a tar
-/// or a PDF, so their refusal says what taiyaku reads instead.
+/// Only a RAR or a PDF is refused for the build's sake: no build reads a 7-Zip
+/// or a tar, so their refusal says what taiyaku reads instead.
 #[test]
 fn a_container_no_build_reads_is_not_refused_for_want_of_a_rar_backend() {
     let mut tar = vec![0u8; 512];
@@ -220,7 +254,6 @@ fn a_container_no_build_reads_is_not_refused_for_want_of_a_rar_backend() {
     for (kind, header) in [
         ("a 7-Zip archive", &seven_zip[..]),
         ("a tar archive", &tar[..]),
-        ("a PDF", &b"%PDF-1.7\n"[..]),
     ] {
         let mut source = header;
         let error =
@@ -1565,8 +1598,8 @@ fn a_jpeg_xl_entry_is_a_page() {
 }
 
 /// Every page extension is in the zip signature, and the RAR one, so adding one
-/// counts each zip and RAR again; no other format has a signature, so a change
-/// here counts no other file again.
+/// counts each zip and RAR again; no other format but a PDF has a signature,
+/// and a PDF's names no extension, so a change here counts no other file again.
 #[test]
 fn the_reader_signature_names_every_page_extension_for_zip() {
     let zip = reader_signature("zip");
@@ -1576,7 +1609,7 @@ fn the_reader_signature_names_every_page_extension_for_zip() {
         zip.as_deref().is_some_and(|zip| zip.ends_with(",jxl")),
         "{zip:?}"
     );
-    for token in ["dir", "epub-reflow", "epub-fixed", "pdf", "7z", "tar", ""] {
+    for token in ["dir", "epub-reflow", "epub-fixed", "7z", "tar", ""] {
         assert_eq!(reader_signature(token), None, "{token:?}");
     }
 }
@@ -1621,6 +1654,13 @@ fn the_reader_signature_names_libarchives_build_time_version_for_rar() {
 #[test]
 fn a_build_without_a_rar_backend_has_no_rar_signature() {
     assert_eq!(reader_signature("rar"), None);
+}
+
+/// A build without a PDF backend counts no PDF, so it has no PDF signature.
+#[cfg(not(pdf))]
+#[test]
+fn a_build_without_a_pdf_backend_has_no_pdf_signature() {
+    assert_eq!(reader_signature("pdf"), None);
 }
 
 /// Writes a zip of `entries`, each a name and its bytes, stored in the order
@@ -1728,6 +1768,8 @@ fn a_zip_renamed_over_the_path_during_a_read_is_read_afresh_after_it() {
         (Archive::Zip(zip), stamp) => (zip, stamp),
         #[cfg(rar)]
         (Archive::Rar, _) => panic!("a zip opens as a zip"),
+        #[cfg(pdf)]
+        (Archive::Pdf(_), _) => panic!("a zip opens as a zip"),
     };
     let held = HeldZip {
         stamp,
