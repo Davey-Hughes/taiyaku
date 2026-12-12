@@ -1,4 +1,10 @@
-use taiyaku_read::test_support::{PRINT_FIXTURE, print_fixture_pages, print_page};
+use std::ops::Range;
+
+use image::Luma;
+use taiyaku_read::test_support::{
+    PRINT_FIXTURE, PinnedJoin, PinnedPrint, assert_strip_fixture, print_fixture_pages, print_page,
+    strip_fixture_pages,
+};
 
 use super::*;
 
@@ -16,6 +22,54 @@ fn print_pages(count: u32, bars: impl Fn(u32) -> [u32; 4]) -> Vec<Page> {
         .map(|i| Page {
             name: format!("p{i:02}.png"),
             bytes: print_page(96, 128, bars(i), i),
+        })
+        .collect()
+}
+
+/// The strip fixture's entries, as `taiyaku_read` hands a file's pages over.
+fn strip_pages() -> Vec<Page> {
+    strip_fixture_pages()
+        .into_iter()
+        .map(|(name, bytes)| Page { name, bytes })
+        .collect()
+}
+
+/// `page`'s print as the fixtures pin it, each hash as its four words.
+pub(crate) fn pinned(page: &PagePrint) -> PinnedPrint {
+    PinnedPrint {
+        width: page.width,
+        height: page.height,
+        hash: page.hash.0,
+        halves: page.halves.map(|(left, right)| (left.0, right.0)),
+    }
+}
+
+/// A file's pages as C′ prints them, every entry decoded in memory and the
+/// print assembled from the functions here: the oracle. The streaming read and
+/// the CLI assemble the same print their own ways and are held to the same
+/// pins, so this third assembly is by design: a defect in any one of them
+/// cannot pass for the print.
+fn joined_prints(pages: &[Page]) -> Vec<PagePrint> {
+    let raws: Vec<GrayImage> = pages
+        .iter()
+        .map(|page| {
+            decode_luma(&page.bytes).unwrap_or_else(|e| panic!("{} decodes: {e}", page.name))
+        })
+        .collect();
+    let sizes: Vec<(u32, u32)> = raws.iter().map(GrayImage::dimensions).collect();
+    let runs = tight_strip_runs(&sizes);
+    let units = units(raws.len(), &runs);
+    let page_of = |unit: &Range<usize>| join_strip(&raws[unit.clone()]);
+    let seen: Vec<Border> = sampled_pages(raws.len(), &runs)
+        .into_iter()
+        .map(|page| flat_border(&page_of(&units[page])))
+        .collect();
+    let border = median_border(&seen);
+    units
+        .iter()
+        .map(|unit| PagePrint {
+            entries: u32::try_from(unit.len()).expect("a run's length fits u32"),
+            ..describe_page(&page_of(unit), border)
         })
         .collect()
 }
@@ -59,6 +113,187 @@ fn the_moved_code_describes_the_print_fixture_as_pinned() {
             "page {i}'s halves"
         );
     }
+
+    let joined = joined_prints(&pages);
+    assert_eq!(
+        joined.len(),
+        PRINT_FIXTURE.len(),
+        "no run, so a page per entry"
+    );
+    for (i, (got, want)) in joined.iter().zip(&PRINT_FIXTURE).enumerate() {
+        assert_eq!(got.entries, 1, "page {i}'s entries under the join");
+        assert_eq!(pinned(got), *want, "page {i} under the join");
+    }
+}
+
+/// C′ assembled in memory gives each page the record `STRIP_FIXTURE` pins,
+/// entries included. The CLI's measured print made the pin, so the functions
+/// here print what was measured; cargo-mutants mutating this crate runs only
+/// this crate's tests, so this is the copy of the pin that guards them.
+#[test]
+fn the_moved_join_describes_the_strip_fixture_as_pinned() {
+    let actual: Vec<PinnedJoin> = joined_prints(&strip_pages())
+        .iter()
+        .map(|page| PinnedJoin {
+            entries: page.entries,
+            print: pinned(page),
+        })
+        .collect();
+    assert_strip_fixture("C′ in memory", &actual);
+}
+
+/// A near-equal height is two pages printed apart, not one cut into strips,
+/// whether or not the band repeats and whatever drops near-equal elsewhere.
+#[test]
+fn two_whole_spreads_the_second_a_few_rows_shorter_do_not_join() {
+    let none: Vec<Range<usize>> = vec![];
+    let (portrait, spread, shorter) = ((3000, 4500), (6038, 4500), (6038, 4488));
+    assert_eq!(
+        tight_strip_runs(&[portrait, spread, shorter, portrait]),
+        none,
+        "HxH v26"
+    );
+    assert_eq!(
+        tight_strip_runs(&[portrait, (3000, 4490), spread, shorter, portrait]),
+        none,
+        "a near-equal drop at 4500 elsewhere"
+    );
+    assert_eq!(
+        tight_strip_runs(&[spread, spread, shorter]),
+        none,
+        "the band repeated"
+    );
+}
+
+#[test]
+fn a_band_its_repeat_and_a_markedly_shorter_tail_join() {
+    assert_eq!(
+        tight_strip_runs(&[(2228, 1500), (2228, 1500), (2228, 200)]),
+        vec![0..3]
+    );
+    let none: Vec<Range<usize>> = vec![];
+    let band = (2000, 1500);
+    assert_eq!(
+        tight_strip_runs(&[band, band, (2000, 1350)]),
+        vec![0..3],
+        "nine tenths as tall is markedly shorter"
+    );
+    assert_eq!(
+        tight_strip_runs(&[band, band, (2000, 1351)]),
+        none,
+        "a row more is not"
+    );
+    assert_eq!(
+        tight_strip_runs(&[(2228, 1500), (2228, 1500), (1000, 200)]),
+        none,
+        "a tail of another width"
+    );
+}
+
+/// A band reads as a spread, as `describe_page` splits an image wider than
+/// tall; a square image is a whole page, however it repeats and whatever
+/// follows it.
+#[test]
+fn a_square_image_is_no_band() {
+    let none: Vec<Range<usize>> = vec![];
+    assert_eq!(
+        tight_strip_runs(&[(1500, 1500), (1500, 1500), (1500, 200)]),
+        none,
+        "square, repeated, then cut"
+    );
+    assert_eq!(
+        tight_strip_runs(&[(1501, 1500), (1501, 1500), (1501, 200)]),
+        vec![0..3],
+        "a column wider is a band"
+    );
+}
+
+/// An entry is in one run at most, which `units` takes as given: a tail
+/// joined to its band starts no run, even when it is wider than tall and
+/// repeats.
+#[test]
+fn a_joined_tail_starts_no_run_of_its_own() {
+    let (band, tail) = ((2228, 1500), (2228, 600));
+    assert_eq!(
+        tight_strip_runs(&[band, band, tail, tail, (2228, 100)]),
+        vec![0..3]
+    );
+}
+
+/// A source that cuts at a fixed height cuts other images at it too, so a
+/// band with no repeat is vouched for by its height being cut elsewhere, by
+/// an image of any width or shape.
+#[test]
+fn a_band_with_no_repeat_joins_when_its_height_is_cut_elsewhere() {
+    assert_eq!(
+        tight_strip_runs(&[(1067, 1500), (1067, 100), (2133, 1500), (2133, 100)]),
+        vec![2..4],
+        "a portrait cut at 1500 vouches for a spread cut at 1500"
+    );
+    let (band, tail) = ((2228, 1500), (2228, 200));
+    assert_eq!(
+        tight_strip_runs(&[band, band, tail, (2507, 1500), (2507, 1293)]),
+        vec![0..3, 3..5],
+        "an illustration's tail at 1293 of 1500"
+    );
+}
+
+/// Without a repeat or a cut elsewhere, a shorter image after a landscape one
+/// is as likely a banner after a page as the tail of one.
+#[test]
+fn a_band_with_no_repeat_whose_height_is_cut_nowhere_else_does_not_join() {
+    let none: Vec<Range<usize>> = vec![];
+    assert_eq!(
+        tight_strip_runs(&[(1568, 1145), (1568, 563)]),
+        none,
+        "a spread, then a banner"
+    );
+    assert_eq!(
+        tight_strip_runs(&[(1125, 1500), (1125, 500), (1125, 404)]),
+        none,
+        "an ad's tail, then a banner"
+    );
+    assert_eq!(
+        tight_strip_runs(&[(1000, 1145), (1000, 1140), (1568, 1145), (1568, 563)]),
+        none,
+        "a near-equal drop at 1145 elsewhere is no cut"
+    );
+    assert_eq!(
+        tight_strip_runs(&[(1000, 1500), (900, 100), (2133, 1500), (2133, 100)]),
+        none,
+        "a drop to another width is no cut"
+    );
+}
+
+#[test]
+fn a_joined_strip_stacks_its_parts_in_order() {
+    let flat = |height, value| GrayImage::from_fn(4, height, |_, _| Luma([value]));
+    let joined = join_strip(&[flat(3, 10), flat(3, 20), flat(1, 30)]);
+    assert_eq!(joined.dimensions(), (4, 7));
+    assert_eq!(
+        [
+            joined.get_pixel(0, 2).0[0],
+            joined.get_pixel(0, 3).0[0],
+            joined.get_pixel(3, 6).0[0]
+        ],
+        [10, 20, 30]
+    );
+}
+
+#[test]
+fn a_sampled_entry_inside_a_run_measures_the_joined_page_once() {
+    assert_eq!(
+        sampled_pages(26, &[]),
+        border_sample(26).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sampled_pages(26, std::slice::from_ref(&(1..4))),
+        vec![0, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
+    );
+    assert_eq!(
+        sampled_pages(24, std::slice::from_ref(&(2..5))),
+        vec![0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20]
+    );
 }
 
 /// 26 pages step by two; 25 do too, where a step of the count over thirteen
@@ -150,6 +385,7 @@ fn portrait() -> PagePrint {
             0x0F1E_2D3C_4B5A_6978,
         ]),
         halves: None,
+        entries: 1,
     }
 }
 
@@ -178,6 +414,7 @@ fn landscape() -> PagePrint {
                 0x8ACE_0246_79BD_F135,
             ]),
         )),
+        entries: 1,
     }
 }
 
@@ -220,7 +457,7 @@ fn a_blob_reads_back_page_for_page() {
 }
 
 /// A blob that ends inside its last record, and one whose first tag is none
-/// of the three, are each refused rather than read as fewer pages.
+/// of the four, are each refused rather than read as fewer pages.
 #[test]
 fn a_cut_or_unknown_blob_is_refused() {
     let blob = encode(&[None, Some(portrait()), Some(landscape())]);
@@ -229,8 +466,92 @@ fn a_cut_or_unknown_blob_is_refused() {
         "a blob less its last byte"
     );
     let mut unknown = blob.clone();
-    unknown[0] = 3;
-    assert!(decode(&unknown).is_err(), "a first tag of 3");
+    unknown[0] = 4;
+    assert!(decode(&unknown).is_err(), "a first tag of 4");
+}
+
+/// A joined page is its print's record, then a continuation per further
+/// entry, so the blob keeps a record per archive entry; each page reads back
+/// with the entries it spans.
+#[test]
+fn a_joined_page_is_one_record_and_a_continuation_per_further_entry() {
+    let joined = PagePrint {
+        entries: 3,
+        ..portrait()
+    };
+    let pages = [Some(joined), Some(landscape())];
+    let blob = encode(&pages);
+    assert_eq!(
+        blob.len(),
+        41 + 2 + 105,
+        "a print, two continuations, then a print with halves"
+    );
+    assert_eq!(blob[0], 1, "the joined page's record");
+    assert_eq!(blob[41..43], [3, 3], "a continuation per further entry");
+    assert_eq!(
+        blob[43], 2,
+        "the next page's record, after the continuations"
+    );
+
+    let back = decode(&blob).expect("the blob reads back");
+    assert_eq!(back.len(), 2, "one page per print");
+    assert_eq!(back[0], Some(joined), "the joined page, with its entries");
+    assert_eq!(back[1], Some(landscape()), "the page after it");
+    assert_eq!(entry_count(&back), 4, "an entry per record");
+    assert_eq!(
+        entry_count(&[None, Some(joined)]),
+        4,
+        "a page not decoded is one entry"
+    );
+
+    let claims_none = [Some(PagePrint {
+        entries: 0,
+        ..portrait()
+    })];
+    assert_eq!(
+        (entry_count(&claims_none), encode(&claims_none).len()),
+        (1, 41),
+        "a print claiming no entry is one record, and counts one"
+    );
+}
+
+/// A continuation adds an entry to the page before it, so one with no print
+/// before it, first or after a page not decoded, is refused, naming the record.
+#[test]
+fn a_continuation_with_no_print_before_it_is_refused() {
+    for (blob, record) in [(vec![3], 0), (vec![0, 3], 1)] {
+        let error = decode(&blob).expect_err("a continuation follows no print");
+        assert!(
+            error.contains(&format!("record {record}: a continuation follows no print")),
+            "{blob:?}: {error}"
+        );
+    }
+}
+
+/// A file with no run is stored byte for byte as the layout without
+/// continuations stored it, so a blob changes only where a run is joined. The
+/// bytes here are built from that layout's tags and fields, not by `encode`.
+#[test]
+fn a_file_with_no_run_encodes_as_version_1_did() {
+    fn hash(blob: &mut Vec<u8>, words: [u64; 4]) {
+        for word in words {
+            blob.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let (portrait, landscape) = (portrait(), landscape());
+    let mut want = vec![0];
+    want.push(1);
+    want.extend_from_slice(&1200u32.to_le_bytes());
+    want.extend_from_slice(&1800u32.to_le_bytes());
+    hash(&mut want, portrait.hash.0);
+    want.push(2);
+    want.extend_from_slice(&2400u32.to_le_bytes());
+    want.extend_from_slice(&1700u32.to_le_bytes());
+    hash(&mut want, landscape.hash.0);
+    let (left, right) = landscape.halves.expect("a landscape page has halves");
+    hash(&mut want, left.0);
+    hash(&mut want, right.0);
+    assert_eq!(encode(&[None, Some(portrait), Some(landscape)]), want);
 }
 
 /// A border that would swallow an axis leaves the page whole, each axis tried

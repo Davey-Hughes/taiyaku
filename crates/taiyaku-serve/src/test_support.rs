@@ -4957,6 +4957,8 @@ pub(crate) fn jxl_fixture(name: &str) -> &'static [u8] {
         "animated.frame1.png",
         "animated.frame2.png",
         "animated.jxl",
+        "band.djxl.png",
+        "band.jxl",
         "bomb.jxl",
         "grey.djxl.png",
         "grey.jxl",
@@ -4976,6 +4978,8 @@ pub(crate) fn jxl_fixture(name: &str) -> &'static [u8] {
         "recompressed.djxl.png",
         "recompressed.jpg",
         "recompressed.jxl",
+        "tail.djxl.png",
+        "tail.jxl",
         "trailing.jpg",
         "trailing.jxl",
     )

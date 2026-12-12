@@ -412,7 +412,7 @@ fn a_directory_of_archives_prints_as_its_archives_in_name_order() {
             Variant::Today,
         )
         .expect("an archive prints alone")
-        .0
+        .hashes
     };
 
     let print = print_member(
@@ -520,6 +520,7 @@ fn print_of(slots: Vec<PageHash>) -> Print {
         slots,
         table: Vec::new(),
         pages,
+        entries: pages,
         bytes: 0,
         hits: 0,
         paths: 1,
@@ -4802,6 +4803,7 @@ fn portrait_print(hash: PageHash) -> taiyaku_serve::fingerprint::PagePrint {
         height: 1800,
         hash,
         halves: None,
+        entries: 1,
     }
 }
 
@@ -4814,6 +4816,7 @@ fn landscape_print(
         height: 1700,
         hash,
         halves,
+        entries: 1,
     }
 }
 

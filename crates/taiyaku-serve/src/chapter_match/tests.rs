@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use taiyaku_core::{Direction, PageHash, PageRange, Run, expand};
+use taiyaku_core::{Direction, PageHash, PageRange, Run, Slot, expand};
 
 use super::{CHAPTER_LEADERS, ChapterEntry, leaders, volume_pages, volumes_seen};
 use crate::volume_match::Entry;
@@ -141,7 +141,10 @@ fn volume_pages_name_pages_not_slots() {
         paired((5, 10), (8, 13)),
         paired((11, 16), (15, 20)),
     ];
-    assert_eq!(volume_pages(&chapter_first, false, &table), Some((7, 19)));
+    assert_eq!(
+        volume_pages(&chapter_first, false, (&table, 20)),
+        Some((7, 19))
+    );
 
     let volume_first = [
         paired((4, 6), (0, 2)),
@@ -149,9 +152,38 @@ fn volume_pages_name_pages_not_slots() {
         Run::gap(PageRange::new(14, 14)),
         paired((15, 18), (10, 13)),
     ];
-    assert_eq!(volume_pages(&volume_first, true, &table), Some((7, 17)));
+    assert_eq!(
+        volume_pages(&volume_first, true, (&table, 20)),
+        Some((7, 17))
+    );
 
-    assert_eq!(volume_pages(&chapter_first[..2], false, &table), None);
+    assert_eq!(volume_pages(&chapter_first[..2], false, (&table, 20)), None);
+}
+
+/// The volume's page 8 is a strip run of three entries, 8 to 10, read as one
+/// page, so its pages after it start at entries 11 and 12, of 13. A long run
+/// ending on that page spans to its third entry, 10, as the volume's B and as
+/// its A, and so does one where the joined page is the volume's last, of 11
+/// entries.
+#[test]
+fn a_volume_span_ending_on_a_joined_page_takes_its_last_entry() {
+    let table: Vec<Slot> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12]
+        .map(|page| Slot { page, half: None })
+        .to_vec();
+    let chapter_first = [paired((0, 4), (4, 8))];
+    assert_eq!(
+        volume_pages(&chapter_first, false, (&table, 13)),
+        Some((4, 10))
+    );
+    let volume_first = [paired((4, 8), (0, 4))];
+    assert_eq!(
+        volume_pages(&volume_first, true, (&table, 13)),
+        Some((4, 10))
+    );
+    assert_eq!(
+        volume_pages(&chapter_first, false, (&table[..9], 11)),
+        Some((4, 10))
+    );
 }
 
 /// SHA-256 of `a\nb\n`.

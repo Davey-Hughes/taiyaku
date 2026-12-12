@@ -202,10 +202,9 @@ fn composing_through_the_hub_agrees_with_a_direct_solve() {
             .iter()
             .map(PathBuf::from)
             .collect();
-        let (hashes, table, _) =
-            cached_edition(&cache, &paths, sidecar.work.reading, Variant::Today)
-                .expect("fingerprints");
-        fingerprints.insert(edition, (hashes, table));
+        let print = cached_edition(&cache, &paths, sidecar.work.reading, Variant::Today)
+            .expect("fingerprints");
+        fingerprints.insert(edition, (print.hashes, print.table));
     }
 
     let (mut compared, mut loss, mut disagree, mut blank) = (0u32, 0u32, 0u32, 0u32);

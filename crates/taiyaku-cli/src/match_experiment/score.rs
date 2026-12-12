@@ -827,8 +827,8 @@ pub(super) fn to_judge(
                 why,
                 a_pages: asked.a_pages,
                 b_pages: asked.b_pages,
-                a_count: prints[asked.a].as_ref().map_or(0, |p| p.pages),
-                b_count: prints[asked.b].as_ref().map_or(0, |p| p.pages),
+                a_count: prints[asked.a].as_ref().map_or(0, |p| p.entries),
+                b_count: prints[asked.b].as_ref().map_or(0, |p| p.entries),
             }
         })
         .collect();

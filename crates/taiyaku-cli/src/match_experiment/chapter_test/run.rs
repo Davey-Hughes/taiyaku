@@ -788,9 +788,9 @@ fn shown(
     let (_, runs) = aligned(&short.slots, &long.slots);
     let (short_pages, long_pages) = sheet_pages(&runs, &short.table, &long.table);
     let ((a_pages, a_count), (b_pages, b_count)) = if row.a == pair.a {
-        ((short_pages, short.pages), (long_pages, long.pages))
+        ((short_pages, short.entries), (long_pages, long.entries))
     } else {
-        ((long_pages, long.pages), (short_pages, short.pages))
+        ((long_pages, long.entries), (short_pages, short.entries))
     };
     Ok(Shown {
         a: pair.a,

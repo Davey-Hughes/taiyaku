@@ -3925,6 +3925,7 @@ fn align_without_split_spreads_prints_the_table_to_stdout_and_the_figures_to_std
 
     let run = taiyaku()
         .args(["align", a, "--", b, "--no-split-spreads"])
+        .env_remove("TAIYAKU_MATCH_PRINT")
         .output()
         .expect("the binary runs");
     let stdout = String::from_utf8_lossy(&run.stdout);
@@ -3935,6 +3936,117 @@ fn align_without_split_spreads_prints_the_table_to_stdout_and_the_figures_to_std
     assert!(!stdout.contains("3/3 pages paired"), "stdout: {stdout}");
     assert!(stderr.contains("3/3 pages paired"), "the figures: {stderr}");
     assert!(!stderr.contains("offset +0"), "stderr: {stderr}");
+}
+
+/// Whether `taiyaku <args>` succeeded and what it wrote to stderr, with
+/// `TAIYAKU_MATCH_PRINT` set to `print`, or unset for `None` whatever this
+/// test process was started with.
+fn stderr_with_print(args: &[&str], print: Option<&str>) -> (bool, String) {
+    let mut command = taiyaku();
+    command.args(args);
+    match print {
+        Some(name) => command.env("TAIYAKU_MATCH_PRINT", name),
+        None => command.env_remove("TAIYAKU_MATCH_PRINT"),
+    };
+    let run = command.output().expect("the binary runs");
+    (
+        run.status.success(),
+        String::from_utf8_lossy(&run.stderr).into_owned(),
+    )
+}
+
+/// `verify` makes a print only with `--sidecar`, and `align` only without
+/// `--no-split-spreads`; elsewhere a print named is refused, not ignored, and
+/// before an archive is read: the archives do not exist, so a read first would
+/// be the failure reported. Unset, both run on real pages as before.
+#[test]
+fn verify_and_align_refuse_a_print_they_do_not_use() {
+    let (ran, verify) = stderr_with_print(
+        &["verify", "missing-a.cbz", "--", "missing-b.cbz"],
+        Some("a"),
+    );
+    assert!(!ran, "{verify}");
+    assert_eq!(
+        verify,
+        "taiyaku: TAIYAKU_MATCH_PRINT needs --sidecar: without one verify fingerprints \
+         each page alone, and makes none of the prints the variable names\n"
+    );
+    let (ran, align) = stderr_with_print(
+        &[
+            "align",
+            "missing-a.cbz",
+            "--",
+            "missing-b.cbz",
+            "--no-split-spreads",
+        ],
+        Some("a"),
+    );
+    assert!(!ran, "{align}");
+    assert_eq!(
+        align,
+        "taiyaku: TAIYAKU_MATCH_PRINT cannot be used with --no-split-spreads: that path \
+         fingerprints each page alone, and makes none of the prints the variable names\n"
+    );
+
+    let dir = TempDir::new("cli-print-unused");
+    let a = cbz_pages(&dir, "a.cbz", 3, 1);
+    let b = cbz_pages(&dir, "b.cbz", 3, 1);
+    let report = dir.path().join("report.html");
+    let (a, b, out) = (
+        a.to_str().expect("a utf-8 path"),
+        b.to_str().expect("a utf-8 path"),
+        report.to_str().expect("a utf-8 path"),
+    );
+    for args in [
+        &["verify", a, "--", b, "--out", out][..],
+        &["align", a, "--", b, "--no-split-spreads"][..],
+    ] {
+        let (ran, stderr) = stderr_with_print(args, None);
+        assert!(ran, "{}: {stderr}", args[0]);
+    }
+}
+
+/// Where `verify` and `align` make a print they still read the variable, and
+/// before an archive: a name no print has is refused there, and a print's name
+/// gets past it to the archives, which do not exist.
+#[test]
+fn verify_and_align_read_a_print_where_they_make_it() {
+    let dir = TempDir::new("cli-print-used");
+    let cache = dir.path().join("cache");
+    let cache = cache.to_str().expect("a utf-8 path");
+    for args in [
+        &[
+            "verify",
+            "missing-a.cbz",
+            "--",
+            "missing-b.cbz",
+            "--sidecar",
+            "missing.json",
+        ][..],
+        &[
+            "align",
+            "missing-a.cbz",
+            "--",
+            "missing-b.cbz",
+            "--cache",
+            cache,
+        ][..],
+    ] {
+        let (ran, misspelt) = stderr_with_print(args, Some("nonsense"));
+        assert!(!ran, "{misspelt}");
+        assert!(
+            misspelt.starts_with("taiyaku: TAIYAKU_MATCH_PRINT: no print is named \"nonsense\""),
+            "{}: {misspelt}",
+            args[0]
+        );
+        let (ran, named) = stderr_with_print(args, Some("a"));
+        assert!(!ran, "{named}");
+        assert!(
+            !named.contains("TAIYAKU_MATCH_PRINT") && named.contains("missing-a.cbz"),
+            "{} should have got past the print to the archives: {named}",
+            args[0]
+        );
+    }
 }
 
 /// A cbz of three of the JPEG XL fixtures, one page each.
@@ -3979,6 +4091,7 @@ fn verify_reads_editions_of_jpeg_xl_pages() {
 
     let run = taiyaku()
         .args(["verify", a, "--", b, "--out", out])
+        .env_remove("TAIYAKU_MATCH_PRINT")
         .output()
         .expect("the binary runs");
     let stderr = String::from_utf8_lossy(&run.stderr);

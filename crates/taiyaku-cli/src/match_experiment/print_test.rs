@@ -12,13 +12,17 @@
 //!   directories below sit in. Unset is `None`; set to anything but an
 //!   absolute path to a directory panics, for the reason [`material`] gives.
 //! - `TAIYAKU_MATCH_PRINT`: the print `print_dev` runs, read once by the
-//!   entry point before any page is read.
+//!   entry point before any page is read. `today` is the shipped print, C′,
+//!   so a table recorded under the control, the print before it, is
+//!   reproduced only by a checkout before O776's server change.
 //!
 //! [`material`]: super::material
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+use taiyaku_serve::fingerprint::tight_strip_runs;
 
 use super::chapter_test::members::manifest as five_a_manifest;
 use super::chapter_test::run::read_verdicts;
@@ -27,7 +31,7 @@ use super::manifest::{Adjudication, Manifest};
 use super::volume_test::members::{committed as o340_members, to_manifest};
 use super::volume_test::run::git_facts;
 use super::{git, material, refuse_unusable, stamp};
-use crate::fingerprint::variant::{Variant, page_size, tight_strip_runs};
+use crate::fingerprint::variant::{Variant, page_size};
 use held_out::NewMember;
 use lines::{
     Reader, Source, five_a_pairs, o340_pairs, o767_not_in_five_a, o767_pairs, o767_readers,
@@ -36,7 +40,7 @@ use lines::{
 use rescore::Tables;
 
 mod choose;
-mod freeze;
+pub(in crate::match_experiment) mod freeze;
 mod held_out;
 mod lines;
 mod rescore;

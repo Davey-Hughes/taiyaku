@@ -500,6 +500,7 @@ fn a_mark(fingerprint_version: u32, scorer_version: u32) -> ChapterMark {
     ChapterMark {
         reading: Some("12".to_owned()),
         volumes: format!("volumes-{fingerprint_version}-{scorer_version}"),
+        libraries: Some("1,3".to_owned()),
         fingerprint_version,
         scorer_version,
     }
@@ -539,6 +540,7 @@ fn a_pair_under_the_floor_stores_nothing() {
             a_pair(Kind::Volume, "c-a", "v-a", 0.95),
             a_pair(Kind::SameNumber, "c-a", "c-b", 0.299_999),
         ],
+        &["v-a"],
         &a_mark(VERSION, 2),
     )
     .expect_err("a pair under the floor is refused");
@@ -569,6 +571,7 @@ fn a_pair_at_exactly_the_floor_is_stored() {
         &conn,
         "c-a",
         &[a_pair(Kind::SameNumber, "c-a", "c-b", FLOOR)],
+        &[],
         &a_mark(VERSION, 2),
     )
     .expect("a pair at the floor is stored");
@@ -593,7 +596,9 @@ fn a_pair_at_exactly_the_floor_is_stored() {
 /// scored from prints or a scorer it no longer reads. A row of its own under
 /// its versions stays, re-found or not: a re-found pair is updated in place,
 /// every figure but its id, and one another chapter's lookup found stands.
-/// Rows of other chapters stand under any versions.
+/// Rows of other chapters stand under any versions. The rows a lookup would
+/// score again where it can are those under either version other than its
+/// own, by id.
 #[test]
 fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
     let library = Library::open_in_memory().expect("open");
@@ -606,6 +611,7 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
             a_pair(Kind::Volume, "c-1", "v-1", 0.95),
             a_pair(Kind::SameNumber, "c-1", "c-2", 0.6),
         ],
+        &["v-1"],
         &a_mark(VERSION - 1, 2),
     )
     .expect("c-1's lookup under older prints");
@@ -613,6 +619,7 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
         &conn,
         "c-0",
         &[a_pair(Kind::SameNumber, "c-0", "c-1", 0.7)],
+        &[],
         &a_mark(VERSION, 1),
     )
     .expect("c-0's lookup under an older scorer, naming c-1 second");
@@ -620,6 +627,7 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
         &conn,
         "c-6",
         &[a_pair(Kind::SameNumber, "c-6", "c-7", 0.5)],
+        &[],
         &a_mark(VERSION - 1, 2),
     )
     .expect("c-6's lookup under older prints, naming no c-1");
@@ -627,6 +635,7 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
         &conn,
         "c-5",
         &[a_pair(Kind::SameNumber, "c-5", "c-1", 0.4)],
+        &[],
         &fresh,
     )
     .expect("c-5's lookup, naming c-1");
@@ -637,6 +646,7 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
             a_pair(Kind::SameNumber, "c-3", "c-1", 0.8),
             a_pair(Kind::SameNumber, "c-3", "c-4", 0.9),
         ],
+        &[],
         &fresh,
     )
     .expect("c-3's lookup, naming c-1 and c-4");
@@ -665,6 +675,16 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
         ],
         "the fixture"
     );
+    assert_eq!(
+        stale(&conn, VERSION, 2),
+        Ok(vec![
+            (Kind::Volume, "c-1".to_owned(), "v-1".to_owned(), 0.95),
+            (Kind::SameNumber, "c-1".to_owned(), "c-2".to_owned(), 0.6),
+            (Kind::SameNumber, "c-0".to_owned(), "c-1".to_owned(), 0.7),
+            (Kind::SameNumber, "c-6".to_owned(), "c-7".to_owned(), 0.5),
+        ]),
+        "the rows under older prints or an older scorer"
+    );
     let refound = NewChapterPair {
         kind: Kind::SameNumber,
         chapter: "c-1".to_owned(),
@@ -690,6 +710,7 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
         &conn,
         "c-1",
         &[a_pair(Kind::Volume, "c-1", "v-1", 0.97), refound.clone()],
+        &["v-1"],
         &mark,
     )
     .expect("c-1's lookup under the current versions");
@@ -741,6 +762,67 @@ fn a_lookup_replaces_its_chapters_rows_of_other_versions() {
     );
 }
 
+/// A chapter's lookup is told the volume files it scored the chapter against.
+/// Its `volume` row of other versions with one of them goes, found again or
+/// not; one with a volume it did not score stays, under the versions it was
+/// scored with, while a volume's member holds that volume, as one not printed
+/// again yet; and one whose volume no volume's member holds goes, as do its
+/// `same_number` rows of other versions.
+#[test]
+fn a_lookup_keeps_a_stale_volume_row_it_could_not_score_while_a_volume_holds_it() {
+    let dir = crate::tests::tempdir("chapter-stale-volume");
+    write_archive(&dir.path().join("S").join("S - v01.cbz"), 4);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, dir.path());
+    derive::derive(&conn).expect("derives");
+    read_as(&conn, "S/S - v01.cbz", "v-waiting");
+    derive::derive(&conn).expect("derives again");
+    let volumes: Vec<Option<String>> = conn
+        .prepare(
+            "SELECT m.sha256 FROM member m
+               JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
+              WHERE w.volume IS NOT NULL AND w.chapter_entry = 0",
+        )
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the volumes' members");
+    assert_eq!(
+        volumes,
+        [Some("v-waiting".to_owned())],
+        "the fixture: a volume's member holds v-waiting"
+    );
+    store(
+        &conn,
+        "c-1",
+        &[
+            a_pair(Kind::Volume, "c-1", "v-scored", 0.95),
+            a_pair(Kind::Volume, "c-1", "v-waiting", 0.96),
+            a_pair(Kind::Volume, "c-1", "v-gone", 0.97),
+            a_pair(Kind::SameNumber, "c-1", "c-2", 0.6),
+        ],
+        &["v-scored", "v-waiting", "v-gone"],
+        &a_mark(VERSION - 1, 2),
+    )
+    .expect("c-1's lookup under older prints");
+
+    store(&conn, "c-1", &[], &["v-scored"], &a_mark(VERSION, 2))
+        .expect("c-1's lookup under the current versions, finding nothing");
+
+    assert_eq!(
+        stored_pairs(&conn),
+        [(
+            2,
+            Kind::Volume,
+            "c-1".to_owned(),
+            "v-waiting".to_owned(),
+            0.96,
+            VERSION - 1,
+            2
+        )],
+        "only the row with the volume the lookup did not score, which a volume holds, stays"
+    );
+}
+
 /// Two chapters of one number are one pair whichever was looked up, so the
 /// row names the smaller digest first and every figure of a side goes with
 /// it, its runs from that side's pages. A chapter in a volume is named
@@ -755,6 +837,7 @@ fn a_same_number_pair_is_kept_smaller_digest_first() {
         &conn,
         "c-b",
         &[a_pair(Kind::SameNumber, "c-b", "c-a", 0.7), volume.clone()],
+        &["b-v"],
         &a_mark(VERSION, 2),
     )
     .expect("stores c-b's lookup");
@@ -794,6 +877,7 @@ fn a_same_number_pair_is_kept_smaller_digest_first() {
         &conn,
         "c-a",
         &[a_pair(Kind::SameNumber, "c-a", "c-b", 0.75)],
+        &[],
         &a_mark(VERSION, 2),
     )
     .expect("stores c-a's lookup");
@@ -827,6 +911,7 @@ fn forgetting_a_chapter_keeps_its_pairs() {
         &conn,
         "c-a",
         &[a_pair(Kind::SameNumber, "c-a", "c-b", 0.7)],
+        &[],
         &a_mark(VERSION, 2),
     )
     .expect("stores c-a's lookup");
@@ -834,6 +919,7 @@ fn forgetting_a_chapter_keeps_its_pairs() {
         &conn,
         "c-b",
         &[a_pair(Kind::Volume, "c-b", "v-a", 0.95)],
+        &["v-a"],
         &nameless,
     )
     .expect("stores c-b's lookup");
@@ -855,6 +941,71 @@ fn forgetting_a_chapter_keeps_its_pairs() {
         Ok(HashMap::from([("c-b".to_owned(), nameless)])),
         "only c-a's mark goes"
     );
+}
+
+/// A lookup's mark keeps the libraries it is stored with, and a later lookup's
+/// replace them. A row the store wrote before it kept them, with none, reads
+/// back as none.
+#[test]
+fn a_chapter_mark_keeps_its_libraries() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(&conn, "c-a", &[], &[], &a_mark(VERSION, 2)).expect("stores c-a's lookup");
+    conn.execute(
+        "INSERT INTO chapter_lookup (sha256, reading, volumes, fingerprint_version, scorer_version)
+         VALUES ('c-b', '12', 'volumes-b', ?1, 2)",
+        [VERSION],
+    )
+    .expect("plants a mark with no libraries");
+
+    assert_eq!(
+        marks(&conn),
+        Ok(HashMap::from([
+            ("c-a".to_owned(), a_mark(VERSION, 2)),
+            (
+                "c-b".to_owned(),
+                ChapterMark {
+                    volumes: "volumes-b".to_owned(),
+                    libraries: None,
+                    ..a_mark(VERSION, 2)
+                }
+            ),
+        ])),
+        "c-a's libraries as stored, and none for c-b"
+    );
+
+    let wider = ChapterMark {
+        libraries: Some("1,2,3".to_owned()),
+        ..a_mark(VERSION, 2)
+    };
+    store(&conn, "c-a", &[], &[], &wider).expect("stores c-a's lookup again");
+
+    assert_eq!(
+        marks(&conn).map(|marks| marks["c-a"].clone()),
+        Ok(wider),
+        "the later lookup's libraries replace the earlier's"
+    );
+}
+
+/// A mark's libraries are their ids ascending as numbers, joined by commas
+/// with no space: the text `chapter_entry::address` gives the same ids, which
+/// `libraries_mark` calls. No chapter taking part has none, since one takes
+/// part only where a library with matching on reaches it, but none is the
+/// empty text.
+#[test]
+fn a_libraries_mark_is_its_ids_ascending_joined_by_commas() {
+    for (ids, text) in [
+        (&[3, 1][..], "1,3"),
+        (&[10, 2], "2,10"),
+        (&[7], "7"),
+        (&[], ""),
+    ] {
+        assert_eq!(
+            libraries_mark(&ids.iter().copied().collect()),
+            text,
+            "{ids:?}"
+        );
+    }
 }
 
 /// A chapter at a root's top, which no rule gives a series, is loose in no

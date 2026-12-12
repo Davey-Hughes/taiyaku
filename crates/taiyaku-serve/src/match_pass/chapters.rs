@@ -16,7 +16,7 @@ use taiyaku_library::chapter_matches::{
 };
 use taiyaku_read::{ChapterName, same_chapter_number};
 
-use super::{Looking, locked, named, prints_of, say};
+use super::{Looking, entries_in, locked, named, prints_of, say};
 use crate::chapter_match::{self, CHAPTER_SCORER_VERSION, ChapterEntry};
 use crate::fingerprint;
 use crate::volume_match::{self, Entry, Slots};
@@ -31,10 +31,15 @@ pub(super) struct Read {
     /// The volume files each chapter, by digest, is inside at
     /// [`IN_VOLUME_BAR`] in a pair scored under this build's versions.
     inside: HashMap<String, Vec<String>>,
+    /// The volume files each chapter, by digest, is paired with in a pair
+    /// scored under other versions.
+    stale: HashMap<String, Vec<String>>,
 }
 
-/// The chapters taking part, each chapter looked up with its mark, and the
-/// chapter pairs stored under this build's versions.
+/// The chapters taking part, each chapter looked up with its mark, the
+/// chapter pairs stored under this build's versions, and the volumes of each
+/// chapter's `volume` pairs of other versions: only the chapter's own lookup
+/// can score such a pair again, a volume's lookup never seeing a chapter.
 pub(super) fn read(conn: &Connection) -> Result<Read, String> {
     let current = chapter_matches::current(conn, fingerprint::VERSION, CHAPTER_SCORER_VERSION)?;
     let mut inside: HashMap<String, Vec<String>> = HashMap::new();
@@ -46,6 +51,14 @@ pub(super) fn read(conn: &Connection) -> Result<Read, String> {
                 .push(other.clone());
         }
     }
+    let mut stale: HashMap<String, Vec<String>> = HashMap::new();
+    for (kind, chapter, other, _) in
+        chapter_matches::stale(conn, fingerprint::VERSION, CHAPTER_SCORER_VERSION)?
+    {
+        if kind == Kind::Volume {
+            stale.entry(chapter).or_default().push(other);
+        }
+    }
     Ok(Read {
         taking_part: chapter_matches::chapters(conn, fingerprint::VERSION)?,
         marks: chapter_matches::marks(conn)?,
@@ -53,6 +66,7 @@ pub(super) fn read(conn: &Connection) -> Result<Read, String> {
             .map(|(_, chapter, other, _)| named(chapter, other))
             .collect(),
         inside,
+        stale,
     })
 }
 
@@ -63,10 +77,16 @@ pub(super) struct Chapters {
     entries: Vec<ChapterEntry>,
     /// Each entry's slot table, in the same order.
     tables: Vec<Vec<Slot>>,
-    /// Each entry's page count, in the same order.
+    /// Each entry's archive entries, its page count
+    /// ([`entries_in`]), in the same order.
     pages: Vec<u32>,
     /// What each entry's name reads, in the same order.
     names: Vec<ChapterName>,
+    /// Each entry's volumes, as indices into the listing's volume entries,
+    /// that take part and share a library with it and are paired with it in a
+    /// pair of other versions, in the same order: its lookup scores each again
+    /// whatever its votes.
+    stale: Vec<Vec<usize>>,
     /// The entries due a lookup ([`listed`]), in order.
     pub(super) due: Vec<usize>,
     /// The chapters marked looked up that take no part, whose marks the
@@ -86,16 +106,18 @@ pub(super) struct Chapters {
 /// listing's volume files.
 ///
 /// A chapter is due where it has no mark, or its mark was made under other
-/// versions, or reads another number than its name now does, which its
-/// candidates of one number came from. One no volume anchors is due too where
-/// the volume files sharing a library with it differ from those its mark
-/// records, as when a volume arrives or leaves: its leaders may be among them.
+/// versions, or reads another number than its name now does, or names other
+/// libraries with matching on than reach it now (O778), or a volume of its
+/// pairs of other versions takes part beside it (O864). One no volume anchors
+/// is due too where the volume files sharing a library with it differ from
+/// those its mark records: its leaders may be among them.
 pub(super) fn listed(read: Read, volumes: &[Entry]) -> Chapters {
     let Read {
         taking_part,
         mut marks,
         scored,
         inside,
+        stale,
     } = read;
     let mut chapters = Chapters {
         scored: Mutex::new(scored),
@@ -133,21 +155,37 @@ pub(super) fn listed(read: Read, volumes: &[Entry]) -> Chapters {
                             && hashes.len() <= volume.slots.len()
                     })
         };
+        // Its candidates of one number are the chapters of the number its
+        // name reads that share one of its libraries, which no volume
+        // anchoring it stands in for: a change in either makes it due anchored
+        // or not, as does a mark that names no libraries.
+        let libraries = chapter_matches::libraries_mark(&chapter.libraries);
+        // Only the chapter's lookup scores its pair with a volume. One made
+        // while the volume took no part, as when it was not printed again
+        // yet, left their pair of other versions in the store, so the volume
+        // taking part beside it makes it due anchored or not: an anchor stands
+        // in for leaders a new volume might bring, not for a pair the store
+        // holds that no lookup has scored under this build's versions.
+        let stale_here: Vec<usize> = (stale.get(&chapter.sha256).into_iter().flatten())
+            .filter_map(|volume| at.get(volume.as_str()).copied())
+            .filter(|&v| !volumes[v].libraries.is_disjoint(&chapter.libraries))
+            .collect();
         // Taken out, so what is left names the chapters this listing lacks.
         let due = marks.remove(&chapter.sha256).is_none_or(|mark| {
             mark.fingerprint_version != fingerprint::VERSION
                 || mark.scorer_version != CHAPTER_SCORER_VERSION
                 || mark.reading != chapter.name.text()
+                || mark.libraries.as_deref() != Some(libraries.as_str())
+                || !stale_here.is_empty()
                 || (mark.volumes != chapters.seen[&chapter.libraries] && !anchored())
         });
         if due {
             chapters.due.push(chapters.entries.len());
         }
         chapters.tables.push(table);
-        chapters
-            .pages
-            .push(u32::try_from(prints.len()).unwrap_or(u32::MAX));
+        chapters.pages.push(entries_in(&prints));
         chapters.names.push(chapter.name);
+        chapters.stale.push(stale_here);
         chapters.entries.push(ChapterEntry {
             key: chapter.sha256,
             slots: hashes,
@@ -194,26 +232,38 @@ impl Looking<'_> {
     }
 
     /// Look chapter `at` up: score it against its leaders among the volume
-    /// files, then against the chapters [`Chapters::of_its_number`], and store
-    /// the pairs from the floor up with its mark once the job lock is free, a
-    /// cancel or not, as a volume's lookup is stored.
+    /// files and the volumes of its pairs of other versions
+    /// ([`Chapters::stale`]), then against the chapters
+    /// [`Chapters::of_its_number`], and store the pairs from the floor up with
+    /// its mark once the job lock is free, a cancel or not, as a volume's
+    /// lookup is stored.
     fn chapter(&self, at: usize) {
         let chapters = &self.listing.chapters;
         let entry = &chapters.entries[at];
-        let leaders = chapter_match::leaders(&self.listing.entries, entry);
-        let found: Vec<NewChapterPair> = (leaders.into_iter().map(Other::Volume))
+        let mut volumes = chapter_match::leaders(&self.listing.entries, entry);
+        for &volume in &chapters.stale[at] {
+            if !volumes.contains(&volume) {
+                volumes.push(volume);
+            }
+        }
+        let found: Vec<NewChapterPair> = (volumes.iter().copied().map(Other::Volume))
             .chain(chapters.of_its_number(at).map(Other::Chapter))
             .filter_map(|other| self.chapter_pair(at, other))
+            .collect();
+        let scored_against: Vec<&str> = (volumes.iter())
+            .map(|&volume| self.listing.entries[volume].key.as_str())
             .collect();
         self.until_the_lock_is_free();
         let mark = ChapterMark {
             reading: chapters.names[at].text(),
             volumes: chapters.seen[&entry.libraries].clone(),
+            libraries: Some(chapter_matches::libraries_mark(&entry.libraries)),
             fingerprint_version: fingerprint::VERSION,
             scorer_version: CHAPTER_SCORER_VERSION,
         };
-        let stored = (self.state.library.working())
-            .and_then(|conn| chapter_matches::store(&conn, &entry.key, &found, &mark));
+        let stored = (self.state.library.working()).and_then(|conn| {
+            chapter_matches::store(&conn, &entry.key, &found, &scored_against, &mark)
+        });
         if let Err(why) = stored {
             say(&why);
         }
@@ -274,15 +324,18 @@ impl Looking<'_> {
         } else {
             (scored.b_slots, scored.a_slots)
         };
+        let own = (chapters.tables[at].as_slice(), chapters.pages[at]);
         let runs = if chapter_is_a {
-            volume_match::page_runs(&scored.runs, &chapters.tables[at], table)
+            volume_match::page_runs(&scored.runs, own, (table, pages))
         } else {
-            (volume_match::page_runs(&scored.runs, table, &chapters.tables[at]).into_iter())
+            (volume_match::page_runs(&scored.runs, (table, pages), own).into_iter())
                 .map(|(volume, chapter)| (chapter, volume))
                 .collect()
         };
         let volume_pages = match kind {
-            Kind::Volume => chapter_match::volume_pages(&scored.runs, !chapter_is_a, table),
+            Kind::Volume => {
+                chapter_match::volume_pages(&scored.runs, !chapter_is_a, (table, pages))
+            }
             Kind::SameNumber => None,
         };
         Some(NewChapterPair {

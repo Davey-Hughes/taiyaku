@@ -535,8 +535,9 @@ pub fn cbz_pages(dir: &Path, name: &str, count: u32, seed: u32) -> PathBuf {
     path
 }
 
-/// One page of [`PRINT_FIXTURE`] as taiyaku-cli's `describe_pages` records
-/// it, each hash as its four words: this crate cannot name `PageHash`.
+/// One pinned page's print as taiyaku-cli records it, for [`PRINT_FIXTURE`]
+/// and [`STRIP_FIXTURE`], each hash as its four words: this crate cannot
+/// name `PageHash`.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinnedPrint {
@@ -928,6 +929,343 @@ pub const PRINT_FIXTURE: [PinnedPrint; 26] = [
         halves: None,
     },
 ];
+
+/// One page of [`STRIP_FIXTURE`]: the archive entries it spans, more than one
+/// where a strip run is joined, and its print.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedJoin {
+    pub entries: u32,
+    pub print: PinnedPrint,
+}
+
+/// The entries [`STRIP_FIXTURE`] pins, as greyscale PNG named `p00.png` to
+/// `p23.png`, in reading order: a full-bleed cover, two portrait pages, and
+/// landscape images the strip join must join or keep apart. Every image but
+/// the cover has flat bars of 6 a side; a whole page has 5 above and below,
+/// and a strip's part only the bar its place in the strip gives it.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn strip_fixture_pages() -> Vec<(String, Vec<u8>)> {
+    // A tall page cut at fixed heights: every part keeps the side bars, the
+    // first alone the bar above and the last alone the bar below.
+    let strip = |width: u32, heights: &[u32]| -> Vec<(u32, u32, [u32; 4])> {
+        let last = heights.len() - 1;
+        (heights.iter().enumerate())
+            .map(|(i, &height)| {
+                let above = if i == 0 { 5 } else { 0 };
+                let below = if i == last { 5 } else { 0 };
+                (width, height, [6, 6, above, below])
+            })
+            .collect()
+    };
+    let whole = |width: u32, height: u32| (width, height, [6, 6, 5, 5]);
+    let mut eleven_bands_and_a_tail = vec![100; 11];
+    eleven_bands_and_a_tail.push(40);
+
+    let entries: Vec<(u32, u32, [u32; 4])> = [
+        vec![(96, 128, [0; 4])],
+        // p01-p12, one page: a band, its exact repeats, and a tail 40 of 100
+        // tall. Of the twelve entries `border_sample` takes, eight are parts
+        // of strips (p02-p12 even, p20, p22); measured alone, seven lack the
+        // bar above and seven the bar below, which with the cover pulls both
+        // medians to 0. Measured as the three pages they belong to, they
+        // leave the border at 5 above and below.
+        strip(160, &eleven_bands_and_a_tail),
+        // p13-p14, two pages: a band at 100, a height cut elsewhere, then a
+        // page of its width four rows shorter, over nine tenths as tall.
+        vec![whole(176, 100), whole(176, 96)],
+        // p15-p16, two pages: a band 110 tall and a shorter image cut from
+        // it, where no other image of the file 110 tall has one cut from it.
+        vec![whole(152, 110), whole(152, 44)],
+        vec![whole(96, 128), whole(96, 128)],
+        // p19-p21, one page: a band, its repeat, and a tail exactly nine
+        // tenths as tall.
+        strip(120, &[80, 80, 72]),
+        // p22-p23, one page: a band with no repeat and its tail, which join
+        // only because p11, as tall as the band, has p12 cut from it.
+        strip(144, &[100, 30]),
+    ]
+    .concat();
+    // Seeded after the print fixture's 26 pages, so no page of one is a page
+    // of the other.
+    (entries.into_iter().zip(0u32..))
+        .map(|((width, height, bars), index)| {
+            (
+                format!("p{index:02}.png"),
+                print_page(width, height, bars, 26 + index),
+            )
+        })
+        .collect()
+}
+
+/// `dir/strip-fixture.cbz`, holding [`strip_fixture_pages`] in order.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn strip_fixture_cbz(dir: &Path) -> PathBuf {
+    let path = dir.join("strip-fixture.cbz");
+    write_zip(&path, strip_fixture_pages());
+    path
+}
+
+/// `dir/strip-fixture/`, holding [`strip_fixture_pages`] as files.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn strip_fixture_folder(dir: &Path) -> PathBuf {
+    let path = dir.join("strip-fixture");
+    std::fs::create_dir(&path).expect("create the fixture folder");
+    for (name, bytes) in strip_fixture_pages() {
+        std::fs::write(path.join(name), bytes).expect("write a page");
+    }
+    path
+}
+
+/// What C′, the tightened strip join and today's flat border, gives for
+/// [`strip_fixture_pages`]: one record per page after the strip join, with
+/// the entries it spans. The content-match bars stand on prints made
+/// this way (O776), so every copy of the join must give these exactly,
+/// entries included: a changed value changes what the bars mean, and a page
+/// joined or split otherwise changes which entries a match pairs.
+#[cfg(feature = "test-support")]
+pub const STRIP_FIXTURE: [PinnedJoin; 10] = [
+    PinnedJoin {
+        entries: 1,
+        print: PinnedPrint {
+            width: 84,
+            height: 118,
+            hash: [
+                0x5542_AAAA_38D5_C731,
+                0x5555_42AA_AAA8_5555,
+                0x5155_550A_8AAA_2855,
+                0x8CE7_5554_0C2A_2AA1,
+            ],
+            halves: None,
+        },
+    },
+    PinnedJoin {
+        entries: 12,
+        print: PinnedPrint {
+            width: 148,
+            height: 1130,
+            hash: [
+                0x2492_4512_8945_2492,
+                0x4924_4924_9249_A292,
+                0x4925_9248_1249_A492,
+                0x4924_9249_2492_2494,
+            ],
+            halves: None,
+        },
+    },
+    PinnedJoin {
+        entries: 1,
+        print: PinnedPrint {
+            width: 164,
+            height: 90,
+            hash: [
+                0x1884_8C66_5213_A5A5,
+                0x188C_8C63_6631_3118,
+                0x18CC_8C63_6631_3118,
+                0x2D2D_9652_6231_3118,
+            ],
+            halves: Some((
+                [
+                    0xAAAA_5854_5515_1C73,
+                    0x2869_5155_4543_0A8A,
+                    0xA151_5555_0D4B_2AAA,
+                    0x1C67_551C_2A2A_A2A8,
+                ],
+                [
+                    0x1555_5434_B88E_8E39,
+                    0x5554_D4B0_AAAA_8695,
+                    0x5150_A2AA_AA8A_1515,
+                    0x8EF3_A2AA_1A56_5555,
+                ],
+            )),
+        },
+    },
+    PinnedJoin {
+        entries: 1,
+        print: PinnedPrint {
+            width: 164,
+            height: 86,
+            hash: [
+                0xC423_6210_2909_9696,
+                0xC623_2311_118C_8CC6,
+                0x4633_2318_198C_8C46,
+                0x5A52_252C_188C_8C42,
+            ],
+            halves: Some((
+                [
+                    0xA8AA_AAA1_B1C5_C731,
+                    0xAAAA_86A5_5555_5434,
+                    0x0A96_1555_5454_B0A8,
+                    0x679C_5553_D2A0_AAAA,
+                ],
+                [
+                    0x6A58_5555_0D43_E39C,
+                    0x5155_5545_0A8A_AAAA,
+                    0x5515_0D4B_2AAA_A868,
+                    0x31CE_8E2A_AAA8_6151,
+                ],
+            )),
+        },
+    },
+    PinnedJoin {
+        entries: 1,
+        print: PinnedPrint {
+            width: 140,
+            height: 100,
+            hash: [
+                0x0C61_4618_934C_6C92,
+                0x1863_8631_630C_30C6,
+                0x18C7_8C61_C318_318C,
+                0xDB64_24D3_8630_630C,
+            ],
+            halves: Some((
+                [
+                    0x52AB_A52A_A852_4E9C,
+                    0xD4A9_AD0A_AA54_6AB5,
+                    0xD429_A552_AA54_4AB5,
+                    0x5C71_A55E_2B55_4A95,
+                ],
+                [
+                    0xAAD4_4AAD_94AA_9C78,
+                    0x2AD5_4AAD_942B_A942,
+                    0x2A55_50A5_B50B_AD52,
+                    0x73C5_54B5_954A_AD56,
+                ],
+            )),
+        },
+    },
+    PinnedJoin {
+        entries: 1,
+        print: PinnedPrint {
+            width: 140,
+            height: 34,
+            hash: [
+                0xB6D9_6DB6_9B6D_26DB,
+                0xC924_B249_6C92_DB64,
+                0x26DB_49B6_926D_249B,
+                0xDB64_B6C9_6DB2_9B6C,
+            ],
+            halves: Some((
+                [
+                    0xE1C7_8E1C_38E3_E38E,
+                    0x1C70_71C7_C71C_3C71,
+                    0xE38E_8E38_78E3_C78E,
+                    0x1C71_E1C7_8F1C_38F1,
+                ],
+                [
+                    0xC71C_1C71_E18F_8E18,
+                    0x78E3_C70E_1C71_71C7,
+                    0x8E1C_38E3_E38E_0E38,
+                    0x71C3_C71C_1C71_E1C7,
+                ],
+            )),
+        },
+    },
+    PinnedJoin {
+        entries: 1,
+        print: PinnedPrint {
+            width: 84,
+            height: 118,
+            hash: [
+                0x50AA_AA9A_15C5_C631,
+                0x5542_AAAA_AA15_5555,
+                0x5555_42AA_AAA8_5555,
+                0x1C65_551A_0AAA_A875,
+            ],
+            halves: None,
+        },
+    },
+    PinnedJoin {
+        entries: 1,
+        print: PinnedPrint {
+            width: 84,
+            height: 118,
+            hash: [
+                0x5554_0AAA_A8E1_731C,
+                0x5555_542A_2AAB_2155,
+                0xA554_5554_2AAA_AA85,
+                0xCE31_1555_54B0_AAAA,
+            ],
+            halves: None,
+        },
+    },
+    PinnedJoin {
+        entries: 3,
+        print: PinnedPrint {
+            width: 108,
+            height: 222,
+            hash: [
+                0x4441_0202_8888_6722,
+                0x0911_4442_9999_1110,
+                0xCCCC_CCCC_2111_0104,
+                0xCC4C_2111_8444_3333,
+            ],
+            halves: None,
+        },
+    },
+    PinnedJoin {
+        entries: 2,
+        print: PinnedPrint {
+            width: 132,
+            height: 120,
+            hash: [
+                0x18E3_8C38_324C_C9B3,
+                0x638E_18E3_8E38_638D,
+                0x0618_638E_18E3_8E38,
+                0x6C9B_1864_C30C_B36C,
+            ],
+            halves: Some((
+                [
+                    0x6952_52D4_5565_8D1A,
+                    0xA54A_4A56_5695_9569,
+                    0xA6A9_A94A_4A94_94A5,
+                    0xCA9E_92A5_AD2A_38E3,
+                ],
+                [
+                    0x2A4A_DAB4_A6AA_28EA,
+                    0x2D4A_4A52_D4A4_A52A,
+                    0x152D_2D52_52D4_D4A5,
+                    0x5C50_55A5_3549_45D5,
+                ],
+            )),
+        },
+    },
+];
+
+/// `actual` against [`STRIP_FIXTURE`], page by page and field by field, each
+/// failure naming `what` and the page, then its length: so a page joined or
+/// split otherwise fails on the first page it moves, not on the count alone.
+///
+/// # Panics
+///
+/// On the first field that differs, or a count of pages that does.
+#[cfg(feature = "test-support")]
+pub fn assert_strip_fixture(what: &str, actual: &[PinnedJoin]) {
+    for (i, (got, want)) in actual.iter().zip(&STRIP_FIXTURE).enumerate() {
+        assert_eq!(got.entries, want.entries, "{what}: page {i}'s entries");
+        assert_eq!(
+            got.print.width, want.print.width,
+            "{what}: page {i}'s width"
+        );
+        assert_eq!(
+            got.print.height, want.print.height,
+            "{what}: page {i}'s height"
+        );
+        assert_eq!(got.print.hash, want.print.hash, "{what}: page {i}'s hash");
+        assert_eq!(
+            got.print.halves, want.print.halves,
+            "{what}: page {i}'s halves"
+        );
+    }
+    assert_eq!(
+        actual.len(),
+        STRIP_FIXTURE.len(),
+        "{what}: one record per page after the join"
+    );
+}
 
 /// How a RAR fixture's manifest describes one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

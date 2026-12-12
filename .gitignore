@@ -252,6 +252,8 @@ web/.vitest-attachments/
 !crates/taiyaku-serve/fixtures/jxl/animated.frame1.png
 !crates/taiyaku-serve/fixtures/jxl/animated.frame2.png
 !crates/taiyaku-serve/fixtures/jxl/animated.jxl
+!crates/taiyaku-serve/fixtures/jxl/band.djxl.png
+!crates/taiyaku-serve/fixtures/jxl/band.jxl
 !crates/taiyaku-serve/fixtures/jxl/bomb.jxl
 !crates/taiyaku-serve/fixtures/jxl/grey.djxl.png
 !crates/taiyaku-serve/fixtures/jxl/grey.jxl
@@ -271,6 +273,8 @@ web/.vitest-attachments/
 !crates/taiyaku-serve/fixtures/jxl/recompressed.djxl.png
 !crates/taiyaku-serve/fixtures/jxl/recompressed.jpg
 !crates/taiyaku-serve/fixtures/jxl/recompressed.jxl
+!crates/taiyaku-serve/fixtures/jxl/tail.djxl.png
+!crates/taiyaku-serve/fixtures/jxl/tail.jxl
 !crates/taiyaku-serve/fixtures/jxl/trailing.jpg
 !crates/taiyaku-serve/fixtures/jxl/trailing.jxl
 #

@@ -133,7 +133,7 @@ fn store_refuses_a_pair_under_the_floor_and_writes_nothing() {
         "each file looked up is marked, with the fingerprint and scorer versions"
     );
     assert_eq!(
-        looked_up(&conn),
+        looked_up(&conn, 2, 5),
         Ok(HashMap::from([
             ("d-a".to_owned(), None),
             ("d-z".to_owned(), None)
@@ -151,7 +151,7 @@ fn store_marking_stores_pairs_with_no_mark_or_with_several() {
     let conn = library.conn();
     let named = |a: &str, b: &str| (a.to_owned(), b.to_owned());
 
-    store_marking(&conn, &[a_pair("d-b", "d-a", 0.9)], &[], VERSION, 1)
+    store_marking(&conn, &[a_pair("d-b", "d-a", 0.9)], &[], VERSION, 2)
         .expect("stores with no mark");
     assert_eq!(
         (scored(&conn), lookup_rows(&conn)),
@@ -238,7 +238,7 @@ fn a_mark_reads_back_with_the_set_and_shape_its_lookup_read() {
             .collect()
     };
     assert_eq!(
-        looked_up(&conn),
+        looked_up(&conn, VERSION, 1),
         Ok(read([
             ("d-a", Some(&ranged)),
             ("d-b", Some(&copied)),
@@ -257,7 +257,7 @@ fn a_mark_reads_back_with_the_set_and_shape_its_lookup_read() {
     )
     .expect("marks two again");
     assert_eq!(
-        looked_up(&conn),
+        looked_up(&conn, VERSION, 1),
         Ok(read([
             ("d-a", Some(&copied)),
             ("d-b", Some(&copied)),
@@ -265,6 +265,557 @@ fn a_mark_reads_back_with_the_set_and_shape_its_lookup_read() {
             ("d-e", Some(&ranged))
         ])),
         "marking again replaces what each read"
+    );
+}
+
+/// A mark of other versions says nothing of what its lookup read, so its file
+/// is due again under a new print or scorer. It is still listed, so the mark
+/// of a file taking no part is still forgotten.
+#[test]
+fn a_mark_of_other_versions_says_nothing() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let copied = Under {
+        copies: vec!["d-z".to_owned()],
+        range: Some((1.0, 3.0)),
+    };
+    for (digest, fingerprint_version, scorer_version) in
+        [("d-a", VERSION, 1), ("d-b", 1, 1), ("d-c", VERSION, 2)]
+    {
+        store_marking(
+            &conn,
+            &[],
+            &[(digest, Some(&copied))],
+            fingerprint_version,
+            scorer_version,
+        )
+        .expect("marks it");
+    }
+    let read = |pairs: [(&str, Option<&Under>); 3]| -> HashMap<String, Option<Under>> {
+        (pairs.into_iter())
+            .map(|(digest, under)| (digest.to_owned(), under.cloned()))
+            .collect()
+    };
+
+    assert_eq!(
+        looked_up(&conn, VERSION, 1),
+        Ok(read([("d-a", Some(&copied)), ("d-b", None), ("d-c", None)])),
+        "under these versions, the marks of another print and another scorer say nothing"
+    );
+    assert_eq!(
+        looked_up(&conn, 1, 1),
+        Ok(read([("d-a", None), ("d-b", Some(&copied)), ("d-c", None)])),
+        "under the first print, its mark alone says what its lookup read"
+    );
+}
+
+/// The pairs stored under the versions asked, split or not, are the pairs a
+/// lookup under them need not score again; a pair of another print or
+/// scorer is not among them, split or not, and [`scored`] still lists every
+/// pair.
+#[test]
+fn current_lists_only_the_pairs_of_these_versions() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let named = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    for (a, b, fingerprint_version, scorer_version) in [
+        ("d-a", "d-b", VERSION, 1),
+        ("d-a", "d-c", 1, 1),
+        ("d-a", "d-d", VERSION, 2),
+        ("d-b", "d-c", VERSION, 1),
+        ("d-c", "d-d", 1, 1),
+    ] {
+        store_marking(&conn, &[a_pair(a, b, 0.9)], &[], VERSION, 1).expect("stores");
+        // Set by hand, so each row holds the versions this test means
+        // whatever a store writes.
+        conn.execute(
+            "UPDATE content_match SET fingerprint_version = ?3, scorer_version = ?4
+              WHERE sha_a = ?1 AND sha_b = ?2",
+            rusqlite::params![a, b, fingerprint_version, scorer_version],
+        )
+        .expect("plants the pair's versions");
+    }
+    conn.execute(
+        "UPDATE content_match SET state = 'split' WHERE sha_a IN ('d-b', 'd-c')",
+        [],
+    )
+    .expect("splits one of these versions and one of the first print");
+
+    assert_eq!(
+        current(&conn, VERSION, 1),
+        Ok(HashSet::from([named("d-a", "d-b"), named("d-b", "d-c")])),
+        "the pairs of these versions, the split one included, and not the first print's split one"
+    );
+    assert_eq!(
+        current(&conn, 1, 1),
+        Ok(HashSet::from([named("d-a", "d-c"), named("d-c", "d-d")])),
+        "under the first print, its pairs, its split one included"
+    );
+    assert_eq!(
+        scored(&conn),
+        Ok(HashSet::from([
+            named("d-a", "d-b"),
+            named("d-a", "d-c"),
+            named("d-a", "d-d"),
+            named("d-b", "d-c"),
+            named("d-c", "d-d")
+        ])),
+        "every pair, whatever its versions"
+    );
+}
+
+/// The versions of an earlier build: the first print and scorer. The rule
+/// tests store under [`VERSION`] and scorer 1, so a row planted under these
+/// is of other versions.
+const EARLIER: (u32, u32) = (1, 1);
+
+/// The id of a pair between `a` and `b` at `v`, `a` the smaller, stored
+/// under `versions` with no mark.
+fn stored_under(conn: &Connection, a: &str, b: &str, v: f64, versions: (u32, u32)) -> i64 {
+    store_marking(conn, &[a_pair(a, b, v)], &[], versions.0, versions.1).expect("stores");
+    conn.query_row(
+        "SELECT id FROM content_match WHERE sha_a = ?1 AND sha_b = ?2",
+        [a, b],
+        |r| r.get(0),
+    )
+    .expect("the pair")
+}
+
+/// `a` and `b` scored again at `v` with every other figure moved too, so a
+/// row that kept any of [`a_pair`]'s shows.
+fn scored_again(a: &str, b: &str, v: f64) -> NewPair {
+    NewPair {
+        long_paired: 30,
+        a_slots: 41,
+        b_slots: 45,
+        a_pages: 39,
+        b_pages: 42,
+        floor: Some(0.3),
+        runs: vec![(range(1, 20), range(3, 22))],
+        ..a_pair(a, b, v)
+    }
+}
+
+/// A stored pair as the version rule touches it: its id, its figures, its
+/// versions, and its Split as `(state, split_by, split_at, split_group)`.
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    id: i64,
+    pair: NewPair,
+    versions: (u32, u32),
+    split: (String, Option<i64>, Option<String>, Option<i64>),
+}
+
+/// The row between `a` and `b`, `a` the smaller, or `None` where none is.
+fn row(conn: &Connection, a: &str, b: &str) -> Option<Row> {
+    let pair = (pairs(conn).expect("reads the pairs").into_iter())
+        .find(|pair| (pair.new.sha_a.as_str(), pair.new.sha_b.as_str()) == (a, b))?;
+    let (versions, split) = conn
+        .query_row(
+            "SELECT fingerprint_version, scorer_version, state, split_by, split_at, split_group
+               FROM content_match WHERE id = ?1",
+            [pair.id],
+            |r| {
+                Ok((
+                    (r.get(0)?, r.get(1)?),
+                    (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+                ))
+            },
+        )
+        .expect("reads the row");
+    Some(Row {
+        id: pair.id,
+        pair: pair.new,
+        versions,
+        split,
+    })
+}
+
+/// A row the version rule wrote: `pair` under this module's versions, under
+/// `id`, not split.
+fn rescored(id: i64, pair: NewPair) -> Row {
+    Row {
+        id,
+        pair,
+        versions: (VERSION, 1),
+        split: ("scored".to_owned(), None, None, None),
+    }
+}
+
+/// An edition of a work of its own joined by pair `id`, as a derive joins
+/// one through it; answers the edition.
+fn joined_by(conn: &Connection, id: i64) -> i64 {
+    let work = plant_work(
+        conn,
+        &format!("joined-{id}"),
+        Some(1.0),
+        "rtl",
+        None,
+        1,
+        &[],
+    );
+    conn.query_row(
+        "UPDATE edition SET joined_by = ?1 WHERE work_id = ?2 RETURNING id",
+        [id, work],
+        |r| r.get(0),
+    )
+    .expect("joins the edition")
+}
+
+/// The pair that joins `edition`, if one does.
+fn joins(conn: &Connection, edition: i64) -> Option<i64> {
+    conn.query_row(
+        "SELECT joined_by FROM edition WHERE id = ?1",
+        [edition],
+        |r| r.get(0),
+    )
+    .expect("reads the edition")
+}
+
+/// Pair `id` split by admin 4, as a Split sets it.
+fn split(conn: &Connection, id: i64) {
+    conn.execute(
+        "INSERT OR IGNORE INTO user (id, name, password_hash) VALUES (4, 'admin', 'x')",
+        [],
+    )
+    .expect("an admin");
+    assert_eq!(
+        set_state(conn, &[id], State::Split, Some(4)),
+        Ok(1),
+        "splits the pair"
+    );
+}
+
+/// A pair stored reads as current under the versions it was stored under,
+/// and under no other, so a lookup under them does not score it again.
+#[test]
+fn a_new_pair_is_stored_under_the_versions_given() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+
+    store_marking(
+        &conn,
+        &[a_pair("d-b", "d-a", 0.9)],
+        &[("d-a", None)],
+        VERSION,
+        2,
+    )
+    .expect("stores");
+
+    assert_eq!(
+        (
+            current(&conn, VERSION, 2),
+            current(&conn, EARLIER.0, EARLIER.1)
+        ),
+        (
+            Ok(HashSet::from([("d-a".to_owned(), "d-b".to_owned())])),
+            Ok(HashSet::new())
+        ),
+        "the pair is current under the versions given, and not under the first"
+    );
+}
+
+/// A pair scored again under other versions than its row's takes the new
+/// figures and versions into the same row, whichever version moved, so the
+/// editions it joins stay joined by it; it then reads as current.
+#[test]
+fn a_pair_of_another_version_takes_the_new_score_in_place() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let print = stored_under(&conn, "d-a", "d-b", 0.95, EARLIER);
+    let scorer = stored_under(&conn, "d-a", "d-c", 0.95, (VERSION, 2));
+
+    store_marking(
+        &conn,
+        &[
+            scored_again("d-b", "d-a", 0.7),
+            scored_again("d-a", "d-c", 0.9),
+        ],
+        &[("d-a", None)],
+        VERSION,
+        1,
+    )
+    .expect("stores");
+
+    assert_eq!(
+        row(&conn, "d-a", "d-b"),
+        Some(rescored(print, scored_again("d-b", "d-a", 0.7).turned())),
+        "the first print's row takes the new score, turned, in place"
+    );
+    assert_eq!(
+        row(&conn, "d-a", "d-c"),
+        Some(rescored(scorer, scored_again("d-a", "d-c", 0.9))),
+        "the other scorer's row takes the new score in place"
+    );
+    assert_eq!(
+        (
+            pairs(&conn).map(|pairs| pairs.len()),
+            current(&conn, VERSION, 1)
+        ),
+        (
+            Ok(2),
+            Ok(HashSet::from([
+                ("d-a".to_owned(), "d-b".to_owned()),
+                ("d-a".to_owned(), "d-c".to_owned())
+            ]))
+        ),
+        "no row is added, and both read as current"
+    );
+}
+
+/// A row already of these versions is left as stored when its pair is scored
+/// again, and stays when both its files are marked and its pair is not among
+/// those stored: a lookup under these versions skips it. A row of the first
+/// print beside it takes the new score.
+#[test]
+fn a_pair_of_the_current_versions_is_left_as_stored() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    stored_under(&conn, "d-a", "d-b", 0.95, (VERSION, 1));
+    let earlier = stored_under(&conn, "d-a", "d-c", 0.95, EARLIER);
+    let before = row(&conn, "d-a", "d-b");
+    let marked = [("d-a", None), ("d-b", None), ("d-c", None)];
+
+    store_marking(
+        &conn,
+        &[
+            scored_again("d-a", "d-b", 0.7),
+            scored_again("d-a", "d-c", 0.7),
+        ],
+        &marked,
+        VERSION,
+        1,
+    )
+    .expect("stores");
+
+    assert_eq!(
+        row(&conn, "d-a", "d-b"),
+        before,
+        "the current row as stored"
+    );
+    assert_eq!(
+        row(&conn, "d-a", "d-c"),
+        Some(rescored(earlier, scored_again("d-a", "d-c", 0.7))),
+        "the first print's row takes the new score"
+    );
+
+    store_marking(&conn, &[], &marked[..2], VERSION, 1).expect("marks both again");
+
+    assert_eq!(
+        row(&conn, "d-a", "d-b"),
+        before,
+        "the current row stays when both its files are marked without it"
+    );
+}
+
+/// A join holds through a new print (the owner's ruling): a joined row scored
+/// again under the bar keeps its row as stored, old figures and versions,
+/// and its edition stays joined. An unjoined row beside it takes the score.
+#[test]
+fn a_joined_pair_scored_again_under_the_bar_keeps_its_row() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let joined = stored_under(&conn, "d-a", "d-b", 0.95, EARLIER);
+    let edition = joined_by(&conn, joined);
+    let free = stored_under(&conn, "d-a", "d-c", 0.95, EARLIER);
+    let before = row(&conn, "d-a", "d-b");
+
+    store_marking(
+        &conn,
+        &[
+            scored_again("d-a", "d-b", 0.7),
+            scored_again("d-a", "d-c", 0.7),
+        ],
+        &[("d-a", None)],
+        VERSION,
+        1,
+    )
+    .expect("stores");
+
+    assert_eq!(
+        (row(&conn, "d-a", "d-b"), joins(&conn, edition)),
+        (before, Some(joined)),
+        "the joined row as stored, and its edition still joined by it"
+    );
+    assert_eq!(
+        row(&conn, "d-a", "d-c"),
+        Some(rescored(free, scored_again("d-a", "d-c", 0.7))),
+        "the unjoined row takes the new score"
+    );
+}
+
+/// A joined row scored again exactly at the bar takes the new score in place,
+/// so the join it carries holds under the same id.
+#[test]
+fn a_joined_pair_scored_again_at_the_bar_keeps_its_id() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let joined = stored_under(&conn, "d-a", "d-b", 0.95, EARLIER);
+    let edition = joined_by(&conn, joined);
+
+    store_marking(
+        &conn,
+        &[scored_again("d-a", "d-b", BAR)],
+        &[("d-a", None)],
+        VERSION,
+        1,
+    )
+    .expect("stores");
+
+    assert_eq!(
+        (row(&conn, "d-a", "d-b"), joins(&conn, edition)),
+        (
+            Some(rescored(joined, scored_again("d-a", "d-b", BAR))),
+            Some(joined)
+        ),
+        "the new score in the same row, and the edition joined by it"
+    );
+}
+
+/// A joined row neither lookup stored again, both its files marked under
+/// these versions, stays as stored with its edition joined: only a Split
+/// takes a joined pair apart. An unjoined row beside it goes.
+#[test]
+fn a_joined_pair_under_the_floor_keeps_its_row_when_its_files_are_marked() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let joined = stored_under(&conn, "d-a", "d-b", 0.95, EARLIER);
+    let edition = joined_by(&conn, joined);
+    stored_under(&conn, "d-a", "d-c", 0.95, EARLIER);
+    let before = row(&conn, "d-a", "d-b");
+
+    store_marking(
+        &conn,
+        &[],
+        &[("d-a", None), ("d-b", None), ("d-c", None)],
+        VERSION,
+        1,
+    )
+    .expect("marks the three");
+
+    assert_eq!(
+        (row(&conn, "d-a", "d-b"), joins(&conn, edition)),
+        (before, Some(joined)),
+        "the joined row as stored, and its edition still joined by it"
+    );
+    assert_eq!(row(&conn, "d-a", "d-c"), None, "the unjoined row goes");
+}
+
+/// A split row scored again takes the new figures and versions and stays
+/// split, who split it, when and with what all kept: only Undo lifts a Split.
+#[test]
+fn a_split_pair_scored_again_stays_split() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let id = stored_under(&conn, "d-a", "d-b", 0.95, EARLIER);
+    split(&conn, id);
+    let before = row(&conn, "d-a", "d-b").expect("the split row");
+    assert_eq!(
+        (before.split.0.as_str(), before.split.1, before.split.3),
+        ("split", Some(4), Some(id)),
+        "the fixture: split by admin 4, in its own group"
+    );
+
+    store_marking(
+        &conn,
+        &[scored_again("d-a", "d-b", 0.7)],
+        &[("d-a", None)],
+        VERSION,
+        1,
+    )
+    .expect("stores");
+
+    assert_eq!(
+        row(&conn, "d-a", "d-b"),
+        Some(Row {
+            id,
+            pair: scored_again("d-a", "d-b", 0.7),
+            versions: (VERSION, 1),
+            split: before.split,
+        }),
+        "the new score in the same row, still split as it was"
+    );
+}
+
+/// A split row neither lookup stored again, both its files marked under
+/// these versions, stays as stored, so the Split stands. An unsplit row
+/// beside it goes.
+#[test]
+fn a_split_pair_never_scored_again_stays() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let id = stored_under(&conn, "d-a", "d-b", 0.95, EARLIER);
+    split(&conn, id);
+    stored_under(&conn, "d-a", "d-c", 0.95, EARLIER);
+    let before = row(&conn, "d-a", "d-b");
+
+    store_marking(
+        &conn,
+        &[],
+        &[("d-a", None), ("d-b", None), ("d-c", None)],
+        VERSION,
+        1,
+    )
+    .expect("marks the three");
+
+    assert_eq!(row(&conn, "d-a", "d-b"), before, "the split row as stored");
+    assert_eq!(row(&conn, "d-a", "d-c"), None, "the unsplit row goes");
+}
+
+/// A stale row, neither split nor joined, stays while one of its files is
+/// marked under these versions, the other's mark of the first print, of
+/// another scorer, or missing, and goes once both are, whichever side is
+/// marked second. A row of this print and another scorer is stale too.
+#[test]
+fn a_stale_pair_goes_once_both_its_files_are_marked_and_not_before() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    stored_under(&conn, "d-a", "d-b", 0.95, EARLIER);
+    stored_under(&conn, "d-b", "d-c", 0.95, EARLIER);
+    stored_under(&conn, "d-c", "d-d", 0.95, (VERSION, 2));
+    store_marking(&conn, &[], &[("d-a", None)], EARLIER.0, EARLIER.1)
+        .expect("marks d-a under the first print");
+    store_marking(&conn, &[], &[("d-c", None)], VERSION, 2)
+        .expect("marks d-c under another scorer");
+    let rows = || {
+        (
+            row(&conn, "d-a", "d-b"),
+            row(&conn, "d-b", "d-c"),
+            row(&conn, "d-c", "d-d"),
+        )
+    };
+    let before = rows();
+
+    store_marking(&conn, &[], &[("d-b", None)], VERSION, 1).expect("marks d-b");
+
+    assert_eq!(
+        rows(),
+        before,
+        "with d-b alone marked under these versions, every row stays"
+    );
+
+    store_marking(&conn, &[], &[("d-a", None)], VERSION, 1).expect("marks d-a");
+
+    assert_eq!(
+        rows(),
+        (None, before.1.clone(), before.2.clone()),
+        "d-a and d-b go, marked a side second; the others stay"
+    );
+
+    store_marking(&conn, &[], &[("d-c", None)], VERSION, 1).expect("marks d-c");
+
+    assert_eq!(
+        rows(),
+        (None, None, before.2),
+        "d-b and d-c go, marked b side second; d-c and d-d stay"
+    );
+
+    store_marking(&conn, &[], &[("d-d", None)], VERSION, 1).expect("marks d-d");
+
+    assert_eq!(
+        rows(),
+        (None, None, None),
+        "d-c and d-d, of another scorer, go once both are marked"
     );
 }
 
@@ -1027,7 +1578,7 @@ fn forget_takes_the_marks_named_and_leaves_the_rest() {
     )
     .expect("forgets d-a and d-c");
 
-    let left: BTreeSet<String> = looked_up(&conn)
+    let left: BTreeSet<String> = looked_up(&conn, 1, 1)
         .expect("reads the marks")
         .into_keys()
         .collect();

@@ -34,8 +34,8 @@ pub struct CachedPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halves: Option<(PageHash, PageHash)>,
     /// The archive entries the page spans, more than one where a strip run is
-    /// joined. Not written when one, so an entry of today's print is written
-    /// as it was before the field, and one written then reads back as one.
+    /// joined. Not written when one, as for every page not joined, and read
+    /// as one when absent.
     #[serde(default = "one_entry", skip_serializing_if = "is_one_entry")]
     pub entries: u32,
 }
@@ -59,7 +59,7 @@ impl From<PagePrint> for CachedPage {
             height: print.height,
             hash: print.hash,
             halves: print.halves,
-            entries: 1,
+            entries: print.entries,
         }
     }
 }
@@ -69,18 +69,18 @@ pub struct CachedMember {
     /// Format of the cache entry itself, so a change of hash can invalidate.
     pub version: u32,
     pub sha256: String,
-    /// The variant print that made the pages, by name. None for today's, and
-    /// then not written, so today's entries keep the bytes the recorded
-    /// caches hold.
+    /// The variant print that made the pages, by name. None for today's, the
+    /// shipped print, and then not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print: Option<String>,
     pub pages: Vec<CachedPage>,
 }
 
-/// Bumped when the stored hashes would no longer be comparable. A variant
-/// print leaves it alone: the print field and the file name keep the prints
-/// apart, so the recorded caches stay valid entries of today's print.
-const CACHE_VERSION: u32 = 1;
+/// Moves with the shipped print, as an entry of today's print is comparable
+/// only with others that print made; a change to the hash raises it too. A new
+/// variant print leaves it alone: the print field and the file name keep the
+/// prints apart. A raise decodes every member again under every print.
+const CACHE_VERSION: u32 = 2;
 
 /// The name an entry records for `variant`'s print, none for today's.
 fn print_name(variant: Variant) -> Option<&'static str> {

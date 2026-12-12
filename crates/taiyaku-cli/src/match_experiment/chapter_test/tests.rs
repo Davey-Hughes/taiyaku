@@ -12,6 +12,7 @@ use super::super::manifest::{
     Adjudication, Kind, Manifest, Member, Printed, RENUMBERED, Split, TABLE, Transcription,
     apply_truth, label, split_of,
 };
+use super::super::print_test::freeze::frozen_print;
 use super::super::rule::{GAP, MIN_CHAPTER_SLOTS, SHOWN_NEGATIVE, label_name};
 use super::super::score::ToJudge;
 use super::super::sheet::{Question, slug};
@@ -271,20 +272,24 @@ fn listed_names() -> Vec<&'static str> {
     names
 }
 
-/// The server reads chapter pairs at the bars this test froze:
-/// `chapter_matches` and `bars.json` state each figure, so neither moves alone.
+/// The server reads chapter pairs at the bars frozen for its print, C′:
+/// `chapter_matches` and `print_test/bars.json` state each figure, so neither
+/// moves alone.
 #[test]
 fn the_server_chapter_bars_are_the_frozen_ones() {
     use taiyaku_library::chapter_matches::{COPY_BAR, IN_VOLUME_BAR, MIN_SLOTS};
 
-    let frozen: Frozen =
-        read_frozen(include_str!("bars.json")).unwrap_or_else(|why| panic!("{why}"));
-    let bits = |bar: Option<f64>| bar.map(f64::to_bits);
-    assert_eq!(
-        bits(frozen.chapter_in_volume),
-        Some(IN_VOLUME_BAR.to_bits())
-    );
-    assert_eq!(bits(frozen.copy), Some(COPY_BAR.to_bits()));
+    let frozen = frozen_print();
+    let held = |line: &str, server: f64| {
+        let bar = frozen.bar(line);
+        assert_eq!(
+            server.to_bits(),
+            bar.to_bits(),
+            "the server's bar is {server}, the {line} line's {bar}"
+        );
+    };
+    held("chapter-in-volume", IN_VOLUME_BAR);
+    held("copy", COPY_BAR);
     assert_eq!(MIN_SLOTS, MIN_CHAPTER_SLOTS);
 }
 

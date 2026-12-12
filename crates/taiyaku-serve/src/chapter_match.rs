@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 use taiyaku_core::{PageHash, Run, Slot};
 
-use crate::volume_match::{Entry, LONG_RUN, same, votes};
+use crate::volume_match::{Entry, LONG_RUN, page_entries, same, votes};
 
 /// Recorded in each chapter's mark, so a chapter looked up under another C,
 /// chapter vote, [`CHAPTER_LEADERS`], number check or
@@ -67,19 +67,29 @@ pub fn leaders(volumes: &[Entry], chapter: &ChapterEntry) -> Vec<usize> {
         .collect()
 }
 
-/// The first and last page of the volume that a pair's long runs pair, or
-/// `None` with no long run. `runs` are the scorer's, in slots, `table` is the
-/// volume's slot table and `volume_is_a` says which side of the runs it is.
-/// Pages, so the stored span names what a reader opens however the volume's
-/// spreads were split.
-pub fn volume_pages(runs: &[Run], volume_is_a: bool, table: &[Slot]) -> Option<(u32, u32)> {
+/// The first and last archive entry of the volume's pages that a pair's long
+/// runs pair, or `None` with no long run: the first page's first entry and
+/// the last page's last, so the span holds every entry of a strip run read as
+/// one page, and a chapter ending on one is inside its volume. `runs` are the
+/// scorer's, in slots, `table` is the volume's slot table with `entries` its
+/// file's entries, and `volume_is_a` says which side of the runs it is.
+/// Entries, so the stored span names what a reader opens however the
+/// volume's spreads were split.
+pub fn volume_pages(
+    runs: &[Run],
+    volume_is_a: bool,
+    (table, entries): (&[Slot], u32),
+) -> Option<(u32, u32)> {
     let sides = (runs.iter())
         .filter(|run| run.a.len() >= LONG_RUN)
         .filter_map(|run| run.b.map(|b| if volume_is_a { run.a } else { b }));
     let first = sides.clone().map(|side| side.start).min()?;
     let last = sides.map(|side| side.end).max()?;
-    let page = |slot: u32| table[usize::try_from(slot).expect("a slot index fits usize")].page;
-    Some((page(first), page(last)))
+    let at = |slot: u32| usize::try_from(slot).expect("a slot index fits usize");
+    Some((
+        table[at(first)].page,
+        page_entries(table, at(last), entries).1,
+    ))
 }
 
 /// A digest of the volume files sharing a library with `libraries`: SHA-256

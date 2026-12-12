@@ -171,7 +171,7 @@ pub fn resolve(
     variant: Variant,
 ) -> Result<Resolution, String> {
     let mut fingerprint =
-        |members: &[PathBuf]| Ok(crate::cached_edition(cache, members, direction, variant)?.0);
+        |members: &[PathBuf]| Ok(crate::cached_edition(cache, members, direction, variant)?.hashes);
     resolve_with(copies, against, &mut fingerprint)
 }
 

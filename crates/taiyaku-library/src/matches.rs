@@ -241,26 +241,41 @@ pub struct Under {
 pub type Mark<'a> = (&'a str, Option<&'a Under>);
 
 /// Every digest the match pass has looked up, with what its lookup read, or
-/// `None` where its mark does not say ([`store`]).
+/// `None` where its mark does not say ([`store`]) or was made under other
+/// versions than these: a file looked up under another print or scorer is
+/// due again. Such a mark is still listed, so the mark of a file that takes
+/// no part is still found and forgotten.
 ///
 /// # Errors
 ///
 /// If the store refuses the read.
-pub fn looked_up(conn: &Connection) -> Result<HashMap<String, Option<Under>>, String> {
-    conn.prepare("SELECT sha256, copies, range_start, range_end FROM match_lookup")
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| {
+pub fn looked_up(
+    conn: &Connection,
+    fingerprint_version: u32,
+    scorer_version: u32,
+) -> Result<HashMap<String, Option<Under>>, String> {
+    conn.prepare(
+        "SELECT sha256, copies, range_start, range_end,
+                fingerprint_version = ?1 AND scorer_version = ?2
+           FROM match_lookup",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map(
+            rusqlite::params![fingerprint_version, scorer_version],
+            |r| {
                 let copies: Option<String> = r.get(1)?;
                 let range = (r.get::<_, Option<f64>>(2)?).zip(r.get::<_, Option<f64>>(3)?);
-                let under = copies.map(|copies| Under {
+                let these_versions: bool = r.get(4)?;
+                let under = copies.filter(|_| these_versions).map(|copies| Under {
                     copies: copies.split_whitespace().map(str::to_owned).collect(),
                     range,
                 });
                 Ok((r.get(0)?, under))
-            })?
-            .collect()
-        })
-        .map_err(|e| format!("listing the files looked up: {e}"))
+            },
+        )?
+        .collect()
+    })
+    .map_err(|e| format!("listing the files looked up: {e}"))
 }
 
 /// Whether no derive has run since the upgrade to copies (`034_copies.sql`),
@@ -301,7 +316,10 @@ pub fn forget(conn: &Connection, digests: &[String]) -> Result<(), String> {
 }
 
 /// Every stored pair's `(sha_a, sha_b)`, the smaller digest first, split or
-/// not, so the pass scores no pair twice.
+/// not and of any versions: the pairs a lookup follows to the files its file
+/// and its copy set are paired with, which a pair of another print still
+/// links until it is scored again. [`current`] names those a lookup need not
+/// score.
 ///
 /// # Errors
 ///
@@ -315,10 +333,38 @@ pub fn scored(conn: &Connection) -> Result<HashSet<(String, String)>, String> {
         .map_err(|e| format!("listing the pairs scored: {e}"))
 }
 
+/// Each pair stored under these versions, split or not, as `(sha_a, sha_b)`
+/// with the smaller digest first: the pairs a lookup under them need not
+/// score again. A pair of other versions is scored again on its next lookup.
+///
+/// # Errors
+///
+/// If the store refuses the read.
+pub fn current(
+    conn: &Connection,
+    fingerprint_version: u32,
+    scorer_version: u32,
+) -> Result<HashSet<(String, String)>, String> {
+    conn.prepare(
+        "SELECT sha_a, sha_b FROM content_match
+          WHERE fingerprint_version = ?1 AND scorer_version = ?2",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map(
+            rusqlite::params![fingerprint_version, scorer_version],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect()
+    })
+    .map_err(|e| format!("listing the pairs scored under these versions: {e}"))
+}
+
 /// Store one file's lookup: `pairs`, each turned to put its smaller digest
 /// first, and the mark that `looked_up` was looked up under these versions,
 /// saying nothing of what the lookup read ([`Mark`]), all in one
-/// transaction. A pair already stored keeps its row, a Split included.
+/// transaction. A pair already stored under these versions keeps its row; a
+/// row stored under others takes the new score in place, or is kept or
+/// deleted, as [`store_marking`] says.
 ///
 /// # Errors
 ///
@@ -344,6 +390,11 @@ pub fn store(
 /// its lookup read, all in one transaction: a copy's lookup stores its pairs with no mark, and its set's
 /// closing stores its own pairs with the marks the set's lookups left, so a
 /// pass stopped between the two leaves the copies due.
+///
+/// A row stored under other versions takes the new score in place, keeping
+/// its Split, unless it is joined and the new V is under [`BAR`]. A row of
+/// other versions no lookup stored again goes once both its files are marked
+/// under these versions, unless it is split or joined.
 ///
 /// # Errors
 ///
@@ -376,11 +427,26 @@ pub fn store_marking(
             .map(|(a, b)| [a.start, a.end, b.start, b.end])
             .collect();
         let runs = serde_json::to_string(&runs).map_err(|e| format!("writing runs: {e}"))?;
+        // In place, so the row's id still joins the editions it joined, and
+        // its Split stands until an admin's Undo. A join holds through a new
+        // print, and only a Split takes a joined pair apart (the owner's
+        // ruling), so a joined row keeps its old figures under the bar.
         tx.execute(
             "INSERT INTO content_match
-               (sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT (sha_a, sha_b) DO NOTHING",
+               (sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs,
+                fingerprint_version, scorer_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (sha_a, sha_b) DO UPDATE SET
+               v = excluded.v, long_paired = excluded.long_paired,
+               a_slots = excluded.a_slots, b_slots = excluded.b_slots,
+               a_pages = excluded.a_pages, b_pages = excluded.b_pages,
+               floor = excluded.floor, runs = excluded.runs,
+               fingerprint_version = excluded.fingerprint_version,
+               scorer_version = excluded.scorer_version, scored_at = datetime('now')
+             WHERE NOT (content_match.fingerprint_version = excluded.fingerprint_version
+                        AND content_match.scorer_version = excluded.scorer_version)
+               AND (excluded.v >= ?13
+                    OR NOT EXISTS (SELECT 1 FROM edition WHERE joined_by = content_match.id))",
             rusqlite::params![
                 pair.sha_a,
                 pair.sha_b,
@@ -392,6 +458,9 @@ pub fn store_marking(
                 pair.b_pages,
                 pair.floor,
                 runs,
+                fingerprint_version,
+                scorer_version,
+                BAR,
             ],
         )
         .map_err(failed)?;
@@ -414,6 +483,34 @@ pub fn store_marking(
                 under.map(|under| under.copies.join(" ")),
                 range.map(|(start, _)| start),
                 range.map(|(_, end)| end),
+            ],
+        )
+        .map_err(failed)?;
+    }
+    // A row of other versions goes when its second file is marked, not its
+    // first: the second may not be printed again yet, so the first file's
+    // lookup cannot score their pair, and the alignment derive writes from the
+    // row would go until the second file's lookup. A split row stays so that
+    // its Split does, and a joined row by the ruling above. The other side's
+    // mark is read first, by its key, so only a row that would go pays for
+    // the edition scan, which no index serves.
+    for &(digest, _) in looked_up {
+        tx.execute(
+            "DELETE FROM content_match
+              WHERE (sha_a = ?1 OR sha_b = ?1)
+                AND NOT (fingerprint_version = ?2 AND scorer_version = ?3)
+                AND state = ?4
+                AND EXISTS (SELECT 1 FROM match_lookup
+                             WHERE sha256 = CASE WHEN content_match.sha_a = ?1
+                                                 THEN content_match.sha_b
+                                                 ELSE content_match.sha_a END
+                               AND fingerprint_version = ?2 AND scorer_version = ?3)
+                AND NOT EXISTS (SELECT 1 FROM edition WHERE joined_by = content_match.id)",
+            rusqlite::params![
+                digest,
+                fingerprint_version,
+                scorer_version,
+                State::Scored.as_str()
             ],
         )
         .map_err(failed)?;

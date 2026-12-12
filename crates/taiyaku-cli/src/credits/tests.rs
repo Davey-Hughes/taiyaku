@@ -350,6 +350,27 @@ fn hash_with_bits_set(n: u32) -> PageHash {
     PageHash(words)
 }
 
+/// A page joined from a strip run shows at each entry it spans, so the
+/// hashes number entries, as the sidecar numbers a member's pages.
+#[test]
+fn a_joined_page_shows_at_each_of_its_entries() {
+    let page = |n: u32, entries: u32| CachedPage {
+        width: 10,
+        height: 10,
+        hash: hash_with_bits_set(n),
+        halves: None,
+        entries,
+    };
+    let pages = [page(1, 1), page(2, 3), page(3, 0), page(4, 1)];
+
+    let hashes: Vec<PageHash> = [1, 2, 2, 2, 3, 4].map(hash_with_bits_set).into();
+    assert_eq!(
+        entry_hashes(&pages),
+        hashes,
+        "a page claiming no entry still stands for one"
+    );
+}
+
 #[test]
 fn the_nearest_neighbour_is_never_in_the_same_member() {
     // Member 0 holds two pages one bit apart. Member 1 holds one page eight

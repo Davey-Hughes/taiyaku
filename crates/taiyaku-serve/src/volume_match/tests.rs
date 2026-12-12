@@ -35,6 +35,7 @@ fn portrait(hash: PageHash) -> PagePrint {
         height: 1800,
         hash,
         halves: None,
+        entries: 1,
     }
 }
 
@@ -82,6 +83,7 @@ fn slots_split_a_spread_with_halves_in_reading_order() {
         height: 1700,
         hash,
         halves,
+        entries: 1,
     };
     let prints = [
         portrait(p0),
@@ -116,6 +118,42 @@ fn slots_split_a_spread_with_halves_in_reading_order() {
             whole(2),
             whole(3),
             whole(4)
+        ]
+    );
+}
+
+/// A strip run read as one page spans three entries between two pages of one:
+/// each slot names its page's first entry, so the page after it is entry 4,
+/// and a spread after it numbers both halves by its own first entry.
+#[test]
+fn slots_number_a_joined_page_by_its_first_entry() {
+    let h = hashes(19, 6);
+    let joined = PagePrint {
+        height: 5400,
+        entries: 3,
+        ..portrait(h[1])
+    };
+    let prints = [portrait(h[0]), joined, portrait(h[2])];
+    let numbered = slots(&prints, Direction::RightToLeft);
+    assert_eq!(numbered.hashes, h[..3]);
+    assert_eq!(numbered.table, [whole(0), whole(1), whole(4)]);
+
+    let spread = PagePrint {
+        width: 2400,
+        height: 1700,
+        hash: h[3],
+        halves: Some((h[4], h[5])),
+        entries: 1,
+    };
+    let with_spread = [portrait(h[0]), joined, spread, portrait(h[2])];
+    assert_eq!(
+        slots(&with_spread, Direction::RightToLeft).table,
+        [
+            whole(0),
+            whole(1),
+            half(4, Half::Right),
+            half(4, Half::Left),
+            whole(5)
         ]
     );
 }
@@ -384,11 +422,11 @@ fn page_runs_cut_where_one_side_split_a_spread() {
     let b = expand(&[false; 11], Direction::RightToLeft);
     let runs = [paired((0, 10), (0, 10))];
     assert_eq!(
-        page_runs(&runs, &a, &b),
+        page_runs(&runs, (&a, 10), (&b, 11)),
         [(range(0, 4), range(0, 4)), (range(6, 9), range(7, 10))]
     );
     assert_eq!(
-        page_runs(&runs, &b, &a),
+        page_runs(&runs, (&b, 11), (&a, 10)),
         [(range(0, 4), range(0, 4)), (range(7, 10), range(6, 9))]
     );
 }
@@ -407,7 +445,10 @@ fn page_runs_keep_a_spread_split_on_both_sides() {
         Direction::LeftToRight,
     );
     let runs = [paired((0, 7), (1, 8))];
-    assert_eq!(page_runs(&runs, &a, &b), [(range(0, 6), range(1, 7))]);
+    assert_eq!(
+        page_runs(&runs, (&a, 7), (&b, 8)),
+        [(range(0, 6), range(1, 7))]
+    );
 }
 
 /// A joins its pages 1 and 2 into one spread where B joins 0 and 1, and 2
@@ -419,7 +460,7 @@ fn page_runs_cut_a_spread_whose_halves_land_in_two_spreads() {
     let a = expand(&[false, true, false], Direction::RightToLeft);
     let b = expand(&[true, true], Direction::RightToLeft);
     let runs = [paired((0, 3), (0, 3))];
-    assert_eq!(page_runs(&runs, &a, &b), []);
+    assert_eq!(page_runs(&runs, (&a, 3), (&b, 2)), []);
 }
 
 /// B's page 4 has no partner, so the pages either side of it are consecutive
@@ -430,7 +471,32 @@ fn page_runs_break_where_b_skips_a_page() {
     let b = expand(&[false; 9], Direction::RightToLeft);
     let runs = [paired((0, 3), (0, 3)), paired((4, 7), (5, 8))];
     assert_eq!(
-        page_runs(&runs, &a, &b),
+        page_runs(&runs, (&a, 8), (&b, 9)),
         [(range(0, 3), range(0, 3)), (range(4, 7), range(5, 8))]
+    );
+}
+
+/// A's page 1 is a strip run of three entries read as one page, so A's pages
+/// start at entries 0, 1 and 4. A run pairing its three pages with B's keeps
+/// the pages of one entry, A 0 with B 0 and A 4 with B 2, as two runs, since
+/// they are not consecutive entries on A; the joined page is in neither, from
+/// either side. Where A's last page spans two entries too, only the first
+/// pair is left.
+#[test]
+fn page_runs_leave_out_a_page_spanning_several_entries() {
+    let a = [whole(0), whole(1), whole(4)];
+    let b = expand(&[false; 3], Direction::RightToLeft);
+    let runs = [paired((0, 2), (0, 2))];
+    assert_eq!(
+        page_runs(&runs, (&a, 5), (&b, 3)),
+        [(range(0, 0), range(0, 0)), (range(4, 4), range(2, 2))]
+    );
+    assert_eq!(
+        page_runs(&runs, (&b, 3), (&a, 5)),
+        [(range(0, 0), range(0, 0)), (range(2, 2), range(4, 4))]
+    );
+    assert_eq!(
+        page_runs(&runs, (&a, 6), (&b, 3)),
+        [(range(0, 0), range(0, 0))]
     );
 }

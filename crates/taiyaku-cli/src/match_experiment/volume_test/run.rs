@@ -1034,8 +1034,8 @@ fn sheet_pair(library: &Path, ev: &Path, m: &Manifest, row: &PairRow) -> Result<
         question: Question::Same,
         a_pages,
         b_pages,
-        a_count: a.pages,
-        b_count: b.pages,
+        a_count: a.entries,
+        b_count: b.entries,
     })
 }
 

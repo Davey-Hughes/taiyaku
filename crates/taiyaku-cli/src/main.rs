@@ -137,6 +137,8 @@ use taiyaku_core::{
     Source, Verdict, Via, Work, compose, confidence, counterpart, entries_from_runs, solve,
 };
 
+use taiyaku_serve::volume_match;
+
 use crate::fingerprint::variant::Variant;
 
 // glibc's malloc keeps memory freed after a burst resident in its per-thread
@@ -581,7 +583,15 @@ fn label(members: &[PathBuf]) -> String {
     }
 }
 
-/// Resolve `verify`'s runs and their addressing unit from a `--sidecar`
+/// What a sidecar stores for a pair: the runs, and the two editions' slot
+/// tables in the document, which the runs address.
+struct Stored {
+    runs: Vec<Run>,
+    a_slots: Vec<Slot>,
+    b_slots: Vec<Slot>,
+}
+
+/// Resolve `verify`'s runs and the slots they address from a `--sidecar`
 /// document, rather than solving `a` against `b` directly.
 ///
 /// Split out of `verify`, which otherwise reaches `too_many_lines` on this
@@ -590,16 +600,11 @@ fn label(members: &[PathBuf]) -> String {
 /// lookup and the `by`/`how` diagnostic line — is a single self-contained
 /// question with its own doc comments, not a piece of the render-and-write
 /// flow around it.
-///
-/// `a_len` is `a.len()`: the page count of the already-read a-side, used only
-/// as the slot-count fallback when `path`'s edition has no slot table of its
-/// own to consult.
 fn runs_from_sidecar(
     path: &str,
     a_members: &[PathBuf],
     b_members: &[PathBuf],
-    a_len: usize,
-) -> Result<(Vec<Run>, usize), String> {
+) -> Result<Stored, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let sidecar = Sidecar::from_json(&text)?;
 
@@ -653,13 +658,18 @@ fn runs_from_sidecar(
         route.runs().len()
     );
     // The document's own reading order, not the `--ltr` flag: the runs
-    // were written under the former and the slot count has to match
-    // what they address.
-    let slots = sidecar
-        .editions
-        .get(&a_name)
-        .map_or(a_len, |e| e.slots(sidecar.work.reading).len());
-    Ok((route.runs().to_vec(), slots))
+    // were written under the former and the slots have to be what they
+    // address.
+    let slots = |name: &str| {
+        (sidecar.editions.get(name))
+            .expect("`named` answers with an edition of this document")
+            .slots(sidecar.work.reading)
+    };
+    Ok(Stored {
+        runs: route.runs().to_vec(),
+        a_slots: slots(&a_name),
+        b_slots: slots(&b_name),
+    })
 }
 
 fn verify(args: &[String]) -> Result<(), String> {
@@ -674,12 +684,13 @@ fn verify(args: &[String]) -> Result<(), String> {
     let cache_root = std::path::PathBuf::from(
         option_value(args, "--cache", "a directory")?.unwrap_or(".taiyaku-cache"),
     );
-    let variant = Variant::selected()?;
-    // O22, O20's rule in the command O20 did not reach. Both of these are read
-    // only from the `--sidecar` arm below: without a sidecar `verify` solves
-    // the pair directly, never calls `cached_edition`, and so consults neither
-    // the cache nor a reading direction.
-    if sidecar_path.is_none() {
+    // O22, O20's rule in the command O20 did not reach. These and the print are
+    // read only from the `--sidecar` arm below: without a sidecar `verify`
+    // solves the pair directly, never calls `cached_edition`, and so consults
+    // neither the cache, a reading direction nor a print.
+    let sidecar = if let Some(path) = sidecar_path {
+        Some((path, Variant::selected()?))
+    } else {
         if args.iter().any(|a| a == "--cache") {
             return Err(
                 "--cache needs --sidecar: without one verify solves the pair \
@@ -694,7 +705,12 @@ fn verify(args: &[String]) -> Result<(), String> {
                     .into(),
             );
         }
-    }
+        Variant::refuse_unused(
+            "needs --sidecar: without one verify fingerprints each page alone, \
+             and makes none of the prints the variable names",
+        )?;
+        None
+    };
 
     let a_pages = taiyaku_read::read_edition(&a_members)?;
     let b_pages = taiyaku_read::read_edition(&b_members)?;
@@ -708,25 +724,19 @@ fn verify(args: &[String]) -> Result<(), String> {
     // fingerprints, because a stored run-level margin cannot shade a page.
     let direction = reading_direction(args);
     // The summary at the end is counted in whatever unit the runs are addressed
-    // in. A solved run indexes pages; a run out of a sidecar indexes slots, and
-    // an edition with seven spreads has seven more slots than pages.
-    let (runs, a_units) = match sidecar_path {
-        Some(path) => runs_from_sidecar(path, &a_members, &b_members, a.len())?,
-        None => (solve(&a, &b), a.len()),
-    };
-    // Confidence has to be measured in whatever space the runs are addressed in.
-    // A solved run indexes pages; a run out of a sidecar indexes slots, and
-    // scoring it against page hashes silently compares the wrong things.
-    let scored = match sidecar_path {
-        Some(_) => {
-            let (a_slot_hashes, a_slots, _) =
-                cached_edition(&cache_root, &a_members, direction, variant)?;
-            let (b_slot_hashes, b_slots, _) =
-                cached_edition(&cache_root, &b_members, direction, variant)?;
-            let slot_scores = confidence(&a_slot_hashes, &b_slot_hashes, &runs);
-            on_pages(slot_scores, &a_slots, &b_slots)
-        }
-        None => confidence(&a, &b, &runs),
+    // in, and confidence measured in it. A solved run indexes pages; a run out
+    // of a sidecar indexes the document's slots, and an edition with seven
+    // spreads has seven more slots than pages.
+    let (runs, a_units, scored) = if let Some((path, variant)) = sidecar {
+        let document = runs_from_sidecar(path, &a_members, &b_members)?;
+        let a_print = cached_edition(&cache_root, &a_members, direction, variant)?;
+        let b_print = cached_edition(&cache_root, &b_members, direction, variant)?;
+        let scored = stored_confidence(&document, &a_print, &b_print)?;
+        (document.runs, document.a_slots.len(), scored)
+    } else {
+        let runs = solve(&a, &b);
+        let scored = confidence(&a, &b, &runs);
+        (runs, a.len(), scored)
     };
     let html = report::render(
         &label(&a_members),
@@ -756,6 +766,51 @@ fn verify(args: &[String]) -> Result<(), String> {
         ambiguous_pairings(&scored)
     );
     Ok(())
+}
+
+/// Confidence for the runs a sidecar stores, which address the document's
+/// slots: each slot scored by [`document_hashes`], and each score named by
+/// its slot's entry, as the report shows a page per entry.
+fn stored_confidence(
+    stored: &Stored,
+    a: &CachedEdition,
+    b: &CachedEdition,
+) -> Result<Vec<taiyaku_core::PageConfidence>, String> {
+    let scores = confidence(
+        &document_hashes(&stored.a_slots, a)?,
+        &document_hashes(&stored.b_slots, b)?,
+        &stored.runs,
+    );
+    Ok(on_pages(scores, &stored.a_slots, &stored.b_slots))
+}
+
+/// A hash for each of a document's `slots`, from `edition` as fingerprinted:
+/// its slot naming the same entry and half, or else the first slot of the page
+/// holding the entry, an entry inside a page joined from a strip run showing
+/// that page. Refused past the edition's entries, which only a document
+/// edited by hand can name, rather than scored against another page.
+fn document_hashes(
+    slots: &[Slot],
+    edition: &CachedEdition,
+) -> Result<Vec<taiyaku_core::PageHash>, String> {
+    let table = &edition.table;
+    (slots.iter())
+        .map(|slot| {
+            if slot.page >= edition.entries {
+                return Err(format!(
+                    "the sidecar names page {} of an edition whose archives hold {}",
+                    slot.page, edition.entries
+                ));
+            }
+            let page = (table.iter().map(|s| s.page))
+                .take_while(|&page| page <= slot.page)
+                .last();
+            let at = (table.iter().position(|s| s == slot))
+                .or_else(|| table.iter().position(|s| Some(s.page) == page))
+                .expect("an entry the edition holds is on one of its pages");
+            Ok(edition.hashes[at])
+        })
+        .collect()
 }
 
 /// Slot-indexed confidence, mapped back onto the pages the report shows.
@@ -1139,7 +1194,7 @@ fn write_sidecar(out: &str, sidecar: &Sidecar) -> Result<(), String> {
 fn describe_edition(
     label: &str,
     members: &[PathBuf],
-    slots: &[Slot],
+    edition: &CachedEdition,
     beside: &Path,
 ) -> Result<Edition, String> {
     let mut described = Vec::new();
@@ -1150,19 +1205,31 @@ fn describe_edition(
             pages: taiyaku_read::member_pages(member)?,
         });
     }
-    // A page appears twice in the slot table exactly when it is a spread.
-    let mut spreads: Vec<u32> = slots
-        .iter()
-        .filter(|s| s.half.is_some())
-        .map(|s| s.page)
-        .collect();
-    spreads.dedup();
     Ok(Edition {
         label: label.to_string(),
         members: described,
-        spreads,
+        spreads: document_spreads(edition),
         credits: Vec::new(),
     })
+}
+
+/// The pages a document records as spreads, by entry: those whose slots are
+/// halves, as a page appears twice in the slot table exactly when it is a
+/// spread. A page of several entries is none, as `entry_runs` keeps it out
+/// of every run: the document would read its first entry as the spread.
+fn document_spreads(edition: &CachedEdition) -> Vec<u32> {
+    let mut spreads: Vec<u32> = (edition.table.iter().zip(one_entry_slots(edition)))
+        .filter(|(s, one)| s.half.is_some() && *one)
+        .map(|(s, _)| s.page)
+        .collect();
+    spreads.dedup();
+    spreads
+}
+
+/// The slots a document gives `edition`: one per entry, and a second for each
+/// spread it records.
+fn document_slots(edition: &CachedEdition) -> usize {
+    edition.entries as usize + document_spreads(edition).len()
 }
 
 /// Resolve pages through a stored sidecar, with no archives and no solving.
@@ -1843,18 +1910,28 @@ fn route_note(via: &Via, from: &str, to: &str) -> String {
     }
 }
 
+/// An edition as `align` solves it, read through the cache.
+struct CachedEdition {
+    /// One hash per slot, a joined spread's halves in reading order.
+    hashes: Vec<taiyaku_core::PageHash>,
+    /// Each slot's page, named by the page's first archive entry, as a
+    /// sidecar numbers pages.
+    table: Vec<Slot>,
+    /// The archive entries the edition spans, a sidecar's page count.
+    entries: u32,
+    /// Members served from the cache: worth reporting, because a cold run and
+    /// a warm one differ so much that it would be misleading to imply otherwise.
+    hits: usize,
+}
+
 /// Fingerprint an edition through the cache as `variant` prints it, splitting
-/// joined spreads.
-///
-/// Returns the hashes, the slot table, and how many members were served from
-/// cache — worth reporting, because a cold run and a warm one differ so much
-/// that it would be misleading to imply otherwise.
+/// joined spreads, with its slots numbered as the server's are.
 fn cached_edition(
     root: &std::path::Path,
     members: &[PathBuf],
     direction: Direction,
     variant: Variant,
-) -> Result<(Vec<taiyaku_core::PageHash>, Vec<Slot>, usize), String> {
+) -> Result<CachedEdition, String> {
     let mut described = Vec::new();
     let mut hits = 0;
     let mut ordered = members.to_vec();
@@ -1866,7 +1943,61 @@ fn cached_edition(
     }
 
     let (hashes, wide) = slot_hashes(&described, direction);
-    Ok((hashes, taiyaku_core::expand(&wide, direction), hits))
+    let (table, entries) = volume_match::numbered_by_entry(
+        taiyaku_core::expand(&wide, direction),
+        described.iter().map(|page| page.entries),
+    );
+    Ok(CachedEdition {
+        hashes,
+        table,
+        entries,
+        hits,
+    })
+}
+
+/// Whether each slot of `edition`'s table is of a page of one archive entry.
+fn one_entry_slots(edition: &CachedEdition) -> Vec<bool> {
+    (0..edition.table.len())
+        .map(|at| {
+            let (first, last) = volume_match::page_entries(&edition.table, at, edition.entries);
+            first == last
+        })
+        .collect()
+}
+
+/// `runs` with every slot of a page spanning several archive entries cut out,
+/// on both sides of a paired run and on a gap's one. Such a page, joined from
+/// a strip run, pairs by content as a whole, but a sidecar addresses entries
+/// and no one entry of it holds the other side's page, so it takes part in no
+/// run, as the server's `page_runs` leaves it out. Each run left then spans
+/// as many of the document's slots as of the solver's.
+fn entry_runs(runs: &[Run], a: &CachedEdition, b: &CachedEdition) -> Vec<Run> {
+    let (a_one, b_one) = (one_entry_slots(a), one_entry_slots(b));
+    let mut out = Vec::new();
+    for run in runs {
+        let kept = |k: u32| {
+            a_one[(run.a.start + k) as usize] && run.b.is_none_or(|b| b_one[(b.start + k) as usize])
+        };
+        let mut k = 0;
+        while k < run.a.len() {
+            let start = k;
+            while k < run.a.len() && kept(k) {
+                k += 1;
+            }
+            if k > start {
+                let piece = |side: taiyaku_core::PageRange| {
+                    taiyaku_core::PageRange::new(side.start + start, side.start + k - 1)
+                };
+                out.push(Run {
+                    a: piece(run.a),
+                    b: run.b.map(piece),
+                });
+            } else {
+                k += 1;
+            }
+        }
+    }
+    out
 }
 
 /// One hash per slot, splitting the pages that read as joined spreads, and the
@@ -2062,7 +2193,7 @@ fn align_flags(args: &[String]) -> Result<AlignFlags<'_>, String> {
 
 /// Everything the `--write` branch of `align` needs, once solving is done.
 ///
-/// Bundled into one struct rather than passed as thirteen positional
+/// Bundled into one struct rather than passed as eleven positional
 /// arguments — the count `clippy::too_many_arguments` (on by default, not
 /// merely pedantic) would refuse — so `write_aligned_sidecar` stays a
 /// function of one parameter and `align` stays the one place these values are
@@ -2076,10 +2207,9 @@ struct AlignWrite<'a> {
     direction: Direction,
     a_members: &'a [PathBuf],
     b_members: &'a [PathBuf],
-    a_slots: &'a [Slot],
-    b_slots: &'a [Slot],
-    a_slots_hashes: &'a [taiyaku_core::PageHash],
-    b_hashes: &'a [taiyaku_core::PageHash],
+    a: &'a CachedEdition,
+    b: &'a CachedEdition,
+    /// Cut by `entry_runs`, so the document can address them.
     runs: &'a [Run],
 }
 
@@ -2094,14 +2224,16 @@ fn slot_index(i: usize) -> u32 {
     u32::try_from(i).expect("slot index exceeds u32::MAX")
 }
 
-/// Print the two diagnostics `align` shows on its split-spreads path: the
-/// page-to-page pairing table and the runs restated in slot notation.
+/// The two diagnostics `align` shows on its split-spreads path: the
+/// page-to-page pairing table, for stdout, and the runs as the sidecar stores
+/// them with the figures under them, for stderr.
 ///
 /// Split out of `align` for the same reason as `write_aligned_sidecar` below:
-/// this is pure output over `a_slots`, `b_slots` and `runs`, computes nothing
-/// the `--write` branch after it needs, and its own two local closures (`show`,
-/// `span`) exist only to keep the printing below them short.
-fn print_alignment_detail(a_slots: &[Slot], b_slots: &[Slot], runs: &[Run]) {
+/// this is pure output over the two editions and `runs`, and computes nothing
+/// the `--write` branch after it needs. Returned rather than printed, as
+/// `report_summary` is, so both can be asserted.
+fn alignment_detail(a: &CachedEdition, b: &CachedEdition, runs: &[Run]) -> (String, String) {
+    let (a_slots, b_slots) = (&a.table, &b.table);
     let paired: Vec<(&Slot, Option<&Slot>)> = a_slots
         .iter()
         .enumerate()
@@ -2110,9 +2242,11 @@ fn print_alignment_detail(a_slots: &[Slot], b_slots: &[Slot], runs: &[Run]) {
             (from, to)
         })
         .collect();
+    let mut table = String::new();
     for (from, to) in &paired {
         if let Some(to) = to {
-            println!(
+            let _ = writeln!(
+                table,
                 "{:>4}{:<6} -> {:>4}{}",
                 from.page,
                 from.half.map(|h| format!(" {h:?}")).unwrap_or_default(),
@@ -2126,35 +2260,32 @@ fn print_alignment_detail(a_slots: &[Slot], b_slots: &[Slot], runs: &[Run]) {
         .map(|(from, to)| pairing_of(**from, to.copied()))
         .collect();
     let (whole, halves, gaps) = tally(&kinds);
-    // Runs in slot notation, which is what the sidecar stores.
-    let show = |slots: &[taiyaku_core::Slot], i: u32| -> String {
-        match slots.get(i as usize) {
-            Some(s) => match s.half {
-                Some(Half::Left) => format!("s{i}={}L", s.page),
-                Some(Half::Right) => format!("s{i}={}R", s.page),
-                None => format!("s{i}={}", s.page),
-            },
-            None => "?".into(),
+    let mut notes = String::from("runs as the sidecar stores them:\n");
+    match entries_from_runs(runs, a_slots, b_slots) {
+        Ok(entries) => {
+            for entry in entries {
+                let to = entry.b.map_or_else(|| "gap".to_owned(), |b| b.to_string());
+                let _ = writeln!(notes, "  {:>12} -> {to}", entry.a.to_string());
+            }
         }
-    };
-    let span = |slots: &[taiyaku_core::Slot], from: u32, to: u32| {
-        format!("{}-{}", show(slots, from), show(slots, to))
-    };
-    eprintln!("runs in slot notation:");
-    for run in runs {
-        let a_span = span(a_slots, run.a.start, run.a.end);
-        match run.b {
-            Some(b) => eprintln!("  {a_span:>22} -> {}", span(b_slots, b.start, b.end)),
-            None => eprintln!("  {a_span:>22} -> gap"),
+        Err(why) => {
+            let _ = writeln!(notes, "  {why}");
         }
     }
-    eprintln!(
+    let _ = writeln!(
+        notes,
         "{} runs | {whole} whole pairings | {halves} involving a spread half | {gaps} unmatched slots",
         runs.len()
     );
     // Without the verdict, an art book paired page-for-page against a volume
-    // would look like a clean result.
-    eprintln!("{}", stats::verdict_sentence(runs, a_slots.len()));
+    // would look like a clean result. Over the document's slots, as the
+    // sidecar's quality is.
+    let _ = writeln!(
+        notes,
+        "{}",
+        stats::verdict_sentence(runs, document_slots(a))
+    );
+    (table, notes)
 }
 
 /// The `Alignment` a `--write`'d merge or create records: the solver's floor,
@@ -2166,7 +2297,12 @@ fn print_alignment_detail(a_slots: &[Slot], b_slots: &[Slot], runs: &[Run]) {
 /// shrink. `a_name`/`b_name` are taken apart from `w` because they are
 /// computed just before this is called, from `w.name_a`/`w.name_b` and
 /// `existing`, and are not otherwise part of `AlignWrite`.
-fn built_alignment(a_name: &str, b_name: &str, w: &AlignWrite<'_>) -> Result<Alignment, String> {
+fn built_alignment(
+    a_name: &str,
+    b_name: &str,
+    slots: usize,
+    w: &AlignWrite<'_>,
+) -> Result<Alignment, String> {
     Ok(Alignment {
         from: a_name.to_string(),
         to: b_name.to_string(),
@@ -2178,7 +2314,7 @@ fn built_alignment(a_name: &str, b_name: &str, w: &AlignWrite<'_>) -> Result<Ali
         // no solver block rather than a floor that was never used.
         // `calibrate` reports its figures either way; `accepted` is what
         // decides whether they drove an alignment.
-        solver: taiyaku_core::calibrate(w.a_slots_hashes, w.b_hashes)
+        solver: taiyaku_core::calibrate(&w.a.hashes, &w.b.hashes)
             .filter(taiyaku_core::Calibration::accepted)
             .map(|cal| SolverInfo {
                 hash: "dhash-16".to_string(),
@@ -2187,11 +2323,12 @@ fn built_alignment(a_name: &str, b_name: &str, w: &AlignWrite<'_>) -> Result<Ali
         // Computed here rather than left for a reader to derive: the whole
         // point of the document is that a reader should not need the
         // archives. `Sidecar::quality_of` recomputes it anyway, so this is
-        // a summary for anything not using this library.
+        // a summary for anything not using this library, and `slots` counts
+        // the document's slots, a slot per entry, as it does.
         quality: Some(taiyaku_core::Quality {
-            verdict: taiyaku_core::verdict(w.runs, w.a_slots.len()),
-            slots: u32::try_from(w.a_slots.len())
-                .map_err(|_| format!("{} slots is too many to record", w.a_slots.len()))?,
+            verdict: taiyaku_core::verdict(w.runs, slots),
+            slots: u32::try_from(slots)
+                .map_err(|_| format!("{slots} slots is too many to record"))?,
             paired: taiyaku_core::paired_slots(w.runs),
             avg_run: taiyaku_core::rounded_avg_run(taiyaku_core::average_run_length(w.runs)),
         }),
@@ -2199,8 +2336,8 @@ fn built_alignment(a_name: &str, b_name: &str, w: &AlignWrite<'_>) -> Result<Ali
             // The weakest per-page margin inside each run, which is what
             // the verification report shades on. Storing it means a reader
             // can show confidence without the archives.
-            let scored = confidence(w.a_slots_hashes, w.b_hashes, w.runs);
-            let mut entries = entries_from_runs(w.runs, w.a_slots, w.b_slots)?;
+            let scored = confidence(&w.a.hashes, &w.b.hashes, w.runs);
+            let mut entries = entries_from_runs(w.runs, &w.a.table, &w.b.table)?;
             for (entry, run) in entries.iter_mut().zip(w.runs) {
                 if entry.b.is_none() {
                     continue;
@@ -2250,9 +2387,10 @@ fn write_aligned_sidecar(w: &AlignWrite<'_>) -> Result<(), String> {
     // Member paths are recorded relative to the sidecar, so the writer has
     // to know where the sidecar is going before it can describe an edition.
     let beside = sidecar_dir(std::path::Path::new(w.out));
-    let a_edition = describe_edition(&label(w.a_members), w.a_members, w.a_slots, beside)?;
-    let b_edition = describe_edition(&label(w.b_members), w.b_members, w.b_slots, beside)?;
-    let alignment = built_alignment(&a_name, &b_name, w)?;
+    let a_edition = describe_edition(&label(w.a_members), w.a_members, w.a, beside)?;
+    let b_edition = describe_edition(&label(w.b_members), w.b_members, w.b, beside)?;
+    let slots = a_edition.slots(w.direction).len();
+    let alignment = built_alignment(&a_name, &b_name, slots, w)?;
 
     let (sidecar, note) = match existing {
         Some(mut sidecar) => {
@@ -2341,9 +2479,12 @@ fn align(args: &[String]) -> Result<(), String> {
         title,
         cache_root,
     } = align_flags(args)?;
-    let variant = Variant::selected()?;
 
     if !split_spreads {
+        Variant::refuse_unused(
+            "cannot be used with --no-split-spreads: that path fingerprints each page \
+             alone, and makes none of the prints the variable names",
+        )?;
         let a_pages = taiyaku_read::read_edition(&a_members)?;
         let b_pages = taiyaku_read::read_edition(&b_members)?;
         let a = fingerprint::fingerprint_edition(&a_pages)?;
@@ -2364,39 +2505,42 @@ fn align(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let variant = Variant::selected()?;
     // Cut joined spreads in half on BOTH sides before solving. Which edition
     // joins a spread is not fixed - raws split them and English releases join
     // them here, but the colour editions join them too, so the same pair read
     // the other way round puts the spreads on the other side.
     let direction = reading_direction(args);
     let started = std::time::Instant::now();
-    let (a_slots_hashes, a_slots, a_hits) =
-        cached_edition(&cache_root, &a_members, direction, variant)?;
-    let (b, b_slots, b_hits) = cached_edition(&cache_root, &b_members, direction, variant)?;
+    let a = cached_edition(&cache_root, &a_members, direction, variant)?;
+    let b = cached_edition(&cache_root, &b_members, direction, variant)?;
     eprintln!(
         "fingerprints in {:?} | {} of {} members from cache",
         started.elapsed(),
-        a_hits + b_hits,
+        a.hits + b.hits,
         a_members.len() + b_members.len()
     );
-    let a_wide = spreads_in(&a_slots);
-    let b_wide = spreads_in(&b_slots);
+    let a_wide = spreads_in(&a.table);
+    let b_wide = spreads_in(&b.table);
     eprintln!(
         "A: {} slots ({a_wide} spreads) | B: {} slots ({b_wide} spreads)",
-        a_slots_hashes.len(),
-        b.len()
+        a.hashes.len(),
+        b.hashes.len()
     );
 
-    let runs = solve(&a_slots_hashes, &b);
+    let solved = solve(&a.hashes, &b.hashes);
     if show_stats {
-        let cal = taiyaku_core::calibrate(&a_slots_hashes, &b);
+        let cal = taiyaku_core::calibrate(&a.hashes, &b.hashes);
         eprintln!(
             "{}",
-            stats::calibration_line(cal.as_ref(), a_slots_hashes.len(), b.len())
+            stats::calibration_line(cal.as_ref(), a.hashes.len(), b.hashes.len())
         );
-        eprintln!("{}", stats::shape_line(&runs, a_slots_hashes.len()));
+        eprintln!("{}", stats::shape_line(&solved, a.hashes.len()));
     }
-    print_alignment_detail(&a_slots, &b_slots, &runs);
+    let runs = entry_runs(&solved, &a, &b);
+    let (table, notes) = alignment_detail(&a, &b, &runs);
+    print!("{table}");
+    eprint!("{notes}");
 
     if let Some(out) = write {
         write_aligned_sidecar(&AlignWrite {
@@ -2408,10 +2552,8 @@ fn align(args: &[String]) -> Result<(), String> {
             direction,
             a_members: &a_members,
             b_members: &b_members,
-            a_slots: &a_slots,
-            b_slots: &b_slots,
-            a_slots_hashes: &a_slots_hashes,
-            b_hashes: &b,
+            a: &a,
+            b: &b,
             runs: &runs,
         })?;
     }

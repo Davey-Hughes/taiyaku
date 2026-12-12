@@ -50,6 +50,7 @@ pub(super) fn page(hash: PageHash) -> PagePrint {
         height: 1500,
         hash,
         halves: None,
+        entries: 1,
     }
 }
 
@@ -61,6 +62,7 @@ pub(super) fn spread(seed: u64, left: PageHash, right: PageHash) -> PagePrint {
         height: 1500,
         hash: hash(seed),
         halves: Some((left, right)),
+        entries: 1,
     }
 }
 
@@ -163,7 +165,7 @@ fn plant(conn: &Connection, file: &File, volume: f64) {
     conn.execute(
         "INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
          VALUES (?1, 0, ?2, ?2, ?3, 1)",
-        rusqlite::params![edition, file.digest, count(&file.pages)],
+        rusqlite::params![edition, file.digest, entries(&file.pages)],
     )
     .unwrap_or_else(|e| panic!("plants {}'s member: {e}", file.digest));
     plant_prints(conn, file.digest, &file.pages);
@@ -171,6 +173,11 @@ fn plant(conn: &Connection, file: &File, volume: f64) {
 
 fn count(pages: &[PagePrint]) -> u32 {
     u32::try_from(pages.len()).expect("a file's page count fits u32")
+}
+
+/// The archive entries `pages` span, as a file of them holds.
+fn entries(pages: &[PagePrint]) -> u32 {
+    pages.iter().map(|page| page.entries).sum()
 }
 
 /// A whole read of `pages` stored under `digest`.
@@ -182,7 +189,7 @@ pub(super) fn plant_prints(conn: &Connection, digest: &str, pages: &[PagePrint])
         rusqlite::params![
             digest,
             fingerprint::VERSION,
-            count(pages),
+            entries(pages),
             fingerprint::encode(&prints)
         ],
     )
@@ -561,8 +568,9 @@ fn a_panic_in_a_lookup_leaves_a_later_kick_to_start_a_pass() {
     assert_eq!(lookups(&library), every_lookup(&files), "every file marked");
 }
 
-/// A row stays as stored, so a pair already stored is not scored: one planted
-/// at 0.99 where A and B score 0.95.
+/// A row of the current versions stays as stored, so a pair already stored
+/// under them is not scored again: one planted at 0.99 where A and B score
+/// 0.95.
 #[test]
 fn a_pair_already_stored_is_not_scored_again() {
     let fixture = Fixture::new("match-pass-stored");
@@ -572,11 +580,12 @@ fn a_pair_already_stored_is_not_scored_again() {
         .conn()
         .execute(
             "INSERT INTO content_match
-               (sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs)
-             VALUES ('d-a', 'd-b', 0.99, 39, 40, 39, 40, 39, NULL, '[]')",
-            [],
+               (sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs,
+                fingerprint_version, scorer_version)
+             VALUES ('d-a', 'd-b', 0.99, 39, 40, 39, 40, 39, NULL, '[]', ?1, ?2)",
+            rusqlite::params![fingerprint::VERSION, SCORER_VERSION],
         )
-        .expect("plants A and B at 0.99");
+        .expect("plants A and B at 0.99 under the current versions");
     let scored_pairs = Arc::default();
     let settings = PassSettings {
         after_scoring: Some(noting_pairs(&scored_pairs)),
@@ -603,6 +612,153 @@ fn a_pair_already_stored_is_not_scored_again() {
         "the fixture: A's other leader is scored: {scored_pairs:?}"
     );
     assert_eq!(lookups(&library), every_lookup(&files), "each marked");
+}
+
+/// The fingerprint version before the strip join: a row or mark under it is
+/// of another print than the pass's.
+const FIRST_PRINT: u32 = 1;
+
+/// A stored pair as the version rule touches it: its id, its figures, its
+/// versions, and its Split as `(state, split_by, split_at, split_group)`.
+type Row = (
+    i64,
+    NewPair,
+    (u32, u32),
+    (String, Option<i64>, Option<String>, Option<i64>),
+);
+
+/// The row between the two digests of `pair`, the smaller first, or `None`
+/// where none is.
+fn the_row(conn: &Connection, pair: &(String, String)) -> Option<Row> {
+    let found = (matches::pairs(conn).expect("reads the pairs").into_iter())
+        .find(|found| (&found.new.sha_a, &found.new.sha_b) == (&pair.0, &pair.1))?;
+    let (versions, split) = conn
+        .query_row(
+            "SELECT fingerprint_version, scorer_version, state, split_by, split_at, split_group
+               FROM content_match WHERE id = ?1",
+            [found.id],
+            |r| {
+                Ok((
+                    (r.get(0)?, r.get(1)?),
+                    (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+                ))
+            },
+        )
+        .expect("reads the row");
+    Some((found.id, found.new, versions, split))
+}
+
+/// A row of another print is scored again in place: A and B planted at 0.99
+/// under the first print, where this print scores them 0.95, read 0.95 under
+/// the current versions in the same row, so an edition it joins stays joined
+/// by it.
+#[test]
+fn a_pair_stored_under_another_print_is_scored_again() {
+    let fixture = Fixture::new("match-pass-stored-earlier");
+    let files = four();
+    let library = planted(&files);
+    let id = {
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO content_match
+               (sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs,
+                fingerprint_version, scorer_version)
+             VALUES ('d-a', 'd-b', 0.99, 39, 40, 39, 40, 39, NULL, '[]', ?1, ?2)",
+            rusqlite::params![FIRST_PRINT, SCORER_VERSION],
+        )
+        .expect("plants A and B at 0.99 under the first print");
+        conn.last_insert_rowid()
+    };
+    let scored_pairs = Arc::default();
+    let settings = PassSettings {
+        after_scoring: Some(noting_pairs(&scored_pairs)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let ab = key(&files[0], &files[1]);
+    let scored_pairs = scored_pairs.lock().expect("the pairs scored").clone();
+    assert!(
+        scored_pairs.contains(&ab),
+        "A and B are scored again: {scored_pairs:?}"
+    );
+    assert_eq!(
+        the_row(&library.conn(), &ab).map(|(id, pair, versions, _)| (id, pair.v, versions)),
+        Some((
+            id,
+            scored(&files[0], &files[1]).v,
+            (fingerprint::VERSION, SCORER_VERSION)
+        )),
+        "A and B's row, its id kept, reads the new score under the current versions"
+    );
+}
+
+/// A mark's digest with the set and shape it records: its copies and its
+/// range's two ends, as stored.
+type MarkStored = (String, Option<String>, Option<f64>, Option<f64>);
+
+/// Each mark as stored, by digest.
+fn marks_read(library: &Library) -> Vec<MarkStored> {
+    library
+        .conn()
+        .prepare("SELECT sha256, copies, range_start, range_end FROM match_lookup ORDER BY sha256")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .expect("reads the marks")
+}
+
+/// A mark of the first print says nothing to a pass of this one, though it
+/// records the set and shape a lookup reads now: each file is looked up
+/// again, once, and marked under the current versions with the same set and
+/// shape, and a second kick looks nothing up.
+#[test]
+fn a_file_marked_under_another_print_is_looked_up_again_once() {
+    let fixture = Fixture::new("match-pass-marked-earlier");
+    let files = four();
+    let library = planted(&files);
+    let alone = matches::Under {
+        copies: Vec::new(),
+        range: None,
+    };
+    let marks: Vec<matches::Mark<'_>> = (files.iter())
+        .map(|file| (file.digest, Some(&alone)))
+        .collect();
+    matches::store_marking(&library.conn(), &[], &marks, FIRST_PRINT, SCORER_VERSION)
+        .expect("marks each file under the first print");
+    let read = marks_read(&library);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let settings = PassSettings {
+        after_lookup: Some(noting_digests(&seen)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let mut looked = seen.lock().expect("the digests looked up").clone();
+    looked.sort();
+    assert_eq!(
+        looked,
+        ["d-a", "d-b", "d-c", "d-d"],
+        "each file looked up again, once"
+    );
+    assert_eq!(
+        (lookups(&library), marks_read(&library)),
+        (every_lookup(&files), read),
+        "each marked under the current versions, with the set and shape it held"
+    );
+
+    kicked(&state);
+
+    assert_eq!(
+        seen.lock().expect("the digests looked up").len(),
+        4,
+        "a second kick looks nothing up"
+    );
 }
 
 /// A file whose bytes change, as on a re-download, is known by its new digest,
@@ -722,6 +878,55 @@ fn a_left_to_right_work_is_scored_in_its_own_direction() {
             "{named}: each spread gives two slots"
         );
     }
+}
+
+/// The joined file is the whole one with its pages 10 to 13 drawn as one
+/// strip run read as one page: 37 pages over the same 40 entries. The joined
+/// page hashes as page 10, so it pairs and only the pass leaves it out of the
+/// runs. The pair stores each side's entries, 40, and its runs in entries.
+#[test]
+fn a_volume_pair_holding_a_joined_page_stores_its_entry_counts() {
+    let fixture = Fixture::new("match-pass-joined-page");
+    let art = pool(8_000);
+    let joined = PagePrint {
+        height: 6_000,
+        entries: 4,
+        ..page(art[10])
+    };
+    let strip: Vec<PagePrint> = (art[..10].iter().copied().map(page))
+        .chain([joined])
+        .chain(art[14..].iter().copied().map(page))
+        .collect();
+    let files = [
+        File {
+            digest: "d-joined",
+            reading: Direction::RightToLeft,
+            pages: strip,
+        },
+        ordinary("d-whole", art),
+    ];
+    let library = planted(&files);
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+
+    kicked(&state);
+
+    let pair = (stored(&library).remove(&key(&files[0], &files[1])))
+        .expect("the joined file pairs with the whole one");
+    assert_eq!(
+        (pair.sha_a.as_str(), pair.a_slots, pair.b_slots),
+        ("d-joined", 37, 40),
+        "the fixture: the joined file, the shorter, goes first"
+    );
+    assert_eq!(
+        (pair.a_pages, pair.b_pages),
+        (40, 40),
+        "each side's entries, not its pages"
+    );
+    assert_eq!(
+        pair.runs,
+        [(range(0, 9), range(0, 9)), (range(14, 39), range(14, 39))],
+        "the runs in entries, round the joined page's 10 to 13"
+    );
 }
 
 /// A lookup is stored only once the job lock is free, since a rule save's
@@ -975,6 +1180,399 @@ fn a_pair_the_pass_stores_at_the_bar_joins_at_its_derive() {
     );
 }
 
+/// Each edition holding one of `digests`, by id, with its work and the pair
+/// that joins it.
+fn editions_of(conn: &Connection, digests: [&str; 2]) -> Vec<(i64, i64, Option<i64>)> {
+    conn.prepare(
+        "SELECT DISTINCT e.id, e.work_id, e.joined_by
+           FROM member m JOIN edition e ON e.id = m.edition_id
+          WHERE m.sha256 IN (?1, ?2) ORDER BY e.id",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map(digests, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    })
+    .expect("reads the editions")
+}
+
+/// `pair` at `v` with no figure the pass would write, stored under the
+/// first print with no mark.
+fn stored_under_the_first_print(conn: &Connection, pair: &(String, String), v: f64) {
+    let planted = NewPair {
+        sha_a: pair.0.clone(),
+        sha_b: pair.1.clone(),
+        v,
+        long_paired: 38,
+        a_slots: 40,
+        b_slots: 40,
+        a_pages: 40,
+        b_pages: 40,
+        floor: None,
+        runs: Vec::new(),
+    };
+    matches::store_marking(conn, &[planted], &[], FIRST_PRINT, SCORER_VERSION)
+        .expect("stores the pair under the first print");
+}
+
+/// A join holds through a new print (the owner's ruling): two English volumes
+/// and two raws of library `Manga`, each in a series of its own. The second
+/// raw, a pool of its own, was joined to the second English volume (D's
+/// prints) by a pair of the first print at 0.95; this print scores the two
+/// under the floor. The first raw carries B's prints and the first English
+/// volume A's, so the pass stores their pair at the bar and derives. The
+/// joined pair's row, its edition's join and that edition's work all stand.
+#[test]
+fn a_joined_pair_that_scores_under_the_floor_again_stays_joined() {
+    let fixture = Fixture::new("match-pass-joined-under-floor");
+    let [a, b, _, d] = four();
+    let e = ordinary("d-e", pool(5_000));
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), "Oshi/Oshi v01.cbz", a.pages),
+            ("Raw", ("ja", "raw"), "Oshinoko/Oshinoko v01.cbz", b.pages),
+            (
+                "Volumes",
+                ("en", "official"),
+                "Frieren/Frieren v01.cbz",
+                d.pages.clone(),
+            ),
+            (
+                "Raw",
+                ("ja", "raw"),
+                "Sousou/Sousou v01.cbz",
+                e.pages.clone(),
+            ),
+        ],
+    );
+    let (en, ja) = (
+        &paths["Frieren/Frieren v01.cbz"],
+        &paths["Sousou/Sousou v01.cbz"],
+    );
+    let joined = pair_of(en, ja);
+    let before = {
+        let conn = library.conn();
+        stored_under_the_first_print(&conn, &joined, 0.95);
+        derive::derive(&conn).expect("joins the raw by the pair");
+        (
+            the_row(&conn, &joined),
+            editions_of(&conn, [en.as_str(), ja.as_str()]),
+        )
+    };
+    let id = before.0.as_ref().map(|row| row.0);
+    assert!(
+        id.is_some() && before.1.iter().any(|&(_, _, by)| by == id),
+        "the fixture: an edition joined by the pair: {before:?}"
+    );
+    assert!(
+        scored(&d, &e).v < FLOOR,
+        "the fixture: this print scores them under the floor"
+    );
+    let scored_pairs = Arc::default();
+    let derives = Arc::default();
+    let settings = PassSettings {
+        after_scoring: Some(noting_pairs(&scored_pairs)),
+        after_derive: Some(counting(&derives)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let scored_pairs = scored_pairs.lock().expect("the pairs scored").clone();
+    assert!(
+        scored_pairs.contains(&joined),
+        "the fixture: the joined pair is scored again: {scored_pairs:?}"
+    );
+    assert_eq!(
+        derives.load(Ordering::SeqCst),
+        1,
+        "the fixture: the pass derives"
+    );
+    let conn = library.conn();
+    assert_eq!(
+        (
+            the_row(&conn, &joined),
+            editions_of(&conn, [en.as_str(), ja.as_str()])
+        ),
+        before,
+        "the pair's row as stored, and its edition joined by it on the same work"
+    );
+}
+
+/// A Split holds through a new print: an English volume and its raw, A's and
+/// B's prints, which this print scores 0.95, their pair stored under the
+/// first print and split, are scored again. The row takes the new score in
+/// place, still split by whom and when it was, and the pass's derive keeps
+/// the two apart.
+#[test]
+fn a_split_pair_stays_split_through_a_new_print() {
+    let fixture = Fixture::new("match-pass-split-reprinted");
+    let (library, en, ja) = an_english_volume_and_its_raw(&fixture);
+    let [a, b, ..] = four();
+    let split = pair_of(&en, &ja);
+    let (before, apart) = {
+        let conn = library.conn();
+        stored_under_the_first_print(&conn, &split, 0.99);
+        conn.execute(
+            "INSERT INTO user (id, name, password_hash) VALUES (4, 'admin', 'x')",
+            [],
+        )
+        .expect("an admin");
+        let id = the_row(&conn, &split).expect("the fixture: the pair").0;
+        assert_eq!(
+            matches::set_state(&conn, &[id], matches::State::Split, Some(4)),
+            Ok(1),
+            "the fixture: splits the pair"
+        );
+        derive::derive(&conn).expect("derives with the pair split");
+        (
+            the_row(&conn, &split).expect("the split row"),
+            (holders(&conn, &en), holders(&conn, &ja)),
+        )
+    };
+    assert!(
+        before.3.0 == "split" && apart.0 != apart.1,
+        "the fixture: split, and two works: {before:?} {apart:?}"
+    );
+    let derives = Arc::default();
+    let settings = PassSettings {
+        after_derive: Some(counting(&derives)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    assert_eq!(
+        derives.load(Ordering::SeqCst),
+        1,
+        "the fixture: the pass derives"
+    );
+    let conn = library.conn();
+    assert_eq!(
+        the_row(&conn, &split).map(|(id, pair, versions, split)| (id, pair.v, versions, split)),
+        Some((
+            before.0,
+            scored(&a, &b).v,
+            (fingerprint::VERSION, SCORER_VERSION),
+            before.3
+        )),
+        "the new score in the same row, under the current versions, split as it was"
+    );
+    assert_eq!(
+        (holders(&conn, &en), holders(&conn, &ja)),
+        apart,
+        "each still on its own work"
+    );
+}
+
+/// A and C of [`four`], which this print scores 0.7, and X, C's pages in
+/// reverse under a digest sorted before A's, in digest order. X holds every
+/// page C holds and is walked first, so it takes the tie on each page of A's
+/// or C's nearest one of C's: every vote A or C casts is X's, and neither is
+/// the other's leader. In reverse, X's pages pair with neither in order.
+fn a_and_c_beside_c_reversed() -> [File; 3] {
+    let [a, _, c, _] = four();
+    let mut reversed = c.pages.clone();
+    reversed.reverse();
+    let x = File {
+        digest: "d-0",
+        reading: Direction::RightToLeft,
+        pages: reversed,
+    };
+    [x, a, c]
+}
+
+/// Each of `files`' leaders by digest, as a listing of them all gives them:
+/// each a single volume, all of one library.
+fn leaders_of(files: &[File]) -> BTreeMap<&'static str, Vec<&'static str>> {
+    let mut sorted: Vec<&File> = files.iter().collect();
+    sorted.sort_by_key(|file| file.digest);
+    let entries: Vec<volume_match::Entry> = ((1_u32..).zip(&sorted))
+        .map(|(volume, file)| volume_match::Entry {
+            key: file.digest.to_owned(),
+            slots: file.slots().hashes,
+            libraries: BTreeSet::from([1]),
+            series: None,
+            volume: Some(f64::from(volume)),
+            volume_end: None,
+        })
+        .collect();
+    (0..entries.len())
+        .map(|at| {
+            let leaders = volume_match::leaders(&entries, at);
+            (
+                sorted[at].digest,
+                leaders.into_iter().map(|l| sorted[l].digest).collect(),
+            )
+        })
+        .collect()
+}
+
+/// The fixture of [`a_and_c_beside_c_reversed`] as the tests below need it:
+/// X's leaders are A and C, A's and C's are X alone, and X pairs with
+/// neither.
+fn the_fixture_leaves_a_and_c_out_of_each_others_leaders(files: &[File; 3]) {
+    let [x, a, c] = files;
+    assert_eq!(
+        leaders_of(files),
+        BTreeMap::from([
+            (x.digest, vec![a.digest, c.digest]),
+            (a.digest, vec![x.digest]),
+            (c.digest, vec![x.digest]),
+        ]),
+        "the fixture: each file's leaders"
+    );
+    assert!(
+        scored(x, a).v < FLOOR && scored(x, c).v < FLOOR,
+        "the fixture: X pairs with neither"
+    );
+}
+
+/// A pair of another print is scored again when its second file is looked
+/// up, whatever that file's votes: A and C stored under the first print at
+/// 0.99 beside X, which takes every vote either casts. C is printed only
+/// after A's lookup, so A's could not score their pair, and C's leaders leave
+/// A out. The row takes this print's score in place, under the current
+/// versions, unsplit and joining nothing.
+#[test]
+fn a_stale_pair_is_scored_again_when_its_second_file_is_looked_up_whatever_its_votes() {
+    let fixture = Fixture::new("match-pass-stale-outside-the-leaders");
+    let files = a_and_c_beside_c_reversed();
+    the_fixture_leaves_a_and_c_out_of_each_others_leaders(&files);
+    let [_, a, c] = &files;
+    let library = planted(&files);
+    let printed = |version: u32| {
+        library
+            .conn()
+            .execute(
+                "UPDATE fingerprint SET version = ?2 WHERE sha256 = ?1",
+                rusqlite::params![c.digest, version],
+            )
+            .expect("sets C's print version");
+    };
+    let ac = key(a, c);
+    let (id, editions) = {
+        let conn = library.conn();
+        stored_under_the_first_print(&conn, &ac, 0.99);
+        (
+            the_row(&conn, &ac).expect("the fixture: the stale row").0,
+            editions_of(&conn, [a.digest, c.digest]),
+        )
+    };
+    printed(FIRST_PRINT);
+    let scored_pairs = Arc::default();
+    let settings = PassSettings {
+        after_scoring: Some(noting_pairs(&scored_pairs)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+    assert_eq!(
+        (
+            marked(&library),
+            the_row(&library.conn(), &ac).map(|(id, pair, versions, _)| (id, pair.v, versions))
+        ),
+        (
+            in_order([files[0].digest, a.digest]),
+            Some((id, 0.99, (FIRST_PRINT, SCORER_VERSION)))
+        ),
+        "the fixture: A looked up while C took no part, and the stale row stands"
+    );
+
+    printed(fingerprint::VERSION);
+    kicked(&state);
+
+    let ac_scored = scored(a, c);
+    let conn = library.conn();
+    assert_eq!(
+        the_row(&conn, &ac),
+        Some((
+            id,
+            NewPair {
+                sha_a: "d-a".to_owned(),
+                sha_b: "d-c".to_owned(),
+                v: ac_scored.v,
+                long_paired: 28,
+                a_slots: 40,
+                b_slots: 40,
+                a_pages: 40,
+                b_pages: 40,
+                floor: ac_scored.floor,
+                runs: vec![(range(0, 27), range(0, 27))],
+            },
+            (fingerprint::VERSION, SCORER_VERSION),
+            ("scored".to_owned(), None, None, None)
+        )),
+        "A and C's row, its id kept, reads this print's score under the current versions, \
+         unsplit"
+    );
+    assert_eq!(
+        editions_of(&conn, [a.digest, c.digest]),
+        editions,
+        "no edition joined by the row"
+    );
+    drop(conn);
+    let scored_pairs = scored_pairs.lock().expect("the pairs scored").clone();
+    assert_eq!(
+        scored_pairs.iter().filter(|&pair| *pair == ac).count(),
+        1,
+        "A and C are scored once, at C's lookup: {scored_pairs:?}"
+    );
+    assert_eq!(lookups(&library), every_lookup(&files), "each marked");
+}
+
+/// A pair stored under the current versions is not scored again where a
+/// lookup is offered it as a pair's file rather than a leader: A and C
+/// stored at 0.99 under the current versions beside X, which takes every vote
+/// either casts, all three due. The row stands as planted.
+#[test]
+fn a_current_pair_outside_the_leaders_is_not_scored_again() {
+    let fixture = Fixture::new("match-pass-current-outside-the-leaders");
+    let files = a_and_c_beside_c_reversed();
+    the_fixture_leaves_a_and_c_out_of_each_others_leaders(&files);
+    let [x, a, c] = &files;
+    let library = planted(&files);
+    library
+        .conn()
+        .execute(
+            "INSERT INTO content_match
+               (sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs,
+                fingerprint_version, scorer_version)
+             VALUES ('d-a', 'd-c', 0.99, 39, 40, 39, 40, 39, NULL, '[]', ?1, ?2)",
+            rusqlite::params![fingerprint::VERSION, SCORER_VERSION],
+        )
+        .expect("plants A and C at 0.99 under the current versions");
+    let ac = key(a, c);
+    let before = the_row(&library.conn(), &ac);
+    let scored_pairs = Arc::default();
+    let settings = PassSettings {
+        after_scoring: Some(noting_pairs(&scored_pairs)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let scored_pairs = scored_pairs.lock().expect("the pairs scored").clone();
+    assert!(
+        !scored_pairs.contains(&ac),
+        "A and C are not scored: {scored_pairs:?}"
+    );
+    assert!(
+        scored_pairs.contains(&key(x, a)) && scored_pairs.contains(&key(x, c)),
+        "the fixture: X's lookup scores its leaders: {scored_pairs:?}"
+    );
+    assert_eq!(
+        the_row(&library.conn(), &ac),
+        before,
+        "A and C's row as planted"
+    );
+    assert_eq!(lookups(&library), every_lookup(&files), "each marked");
+}
+
 /// A file [`scanned_with_prints`] shelves: its directory's name and its
 /// edition key and kind, its path there, and the prints planted for it.
 pub(super) type Shelved<'a> = (&'a str, (&'a str, &'a str), &'a str, Vec<PagePrint>);
@@ -1009,7 +1607,7 @@ pub(super) fn scanned_with_prints_in(
             let at = fixture.join(name);
             let (dir, archive) = file.rsplit_once('/').expect("a file in a directory");
             std::fs::create_dir_all(at.join(dir)).expect("makes the series' directory");
-            cbz_pages(&at.join(dir), archive, count(prints), seed);
+            cbz_pages(&at.join(dir), archive, entries(prints), seed);
             if roots.contains_key(name) {
                 continue;
             }
@@ -1292,10 +1890,10 @@ fn a_raw_volume_beside_range_books_of_its_pages_pairs_with_its_partner() {
 /// A store from before copies may hold a pair between a range book and a
 /// single volume, scored when the range book was read as its first volume:
 /// here the raw range of two against the English volume, 40 of 60 pages
-/// (V 0.67), with the range book marked looked up. Pairs are kept by their
-/// digests and never scored again, so the pass keeps it as it was, stores
-/// beside it the two pairs a new store's pass stores, and its derive, which
-/// joins nothing under the bar, leaves the library a new store derives.
+/// (V 0.67), with the range book marked looked up. A pair stored under the
+/// current versions is not scored again, so the pass keeps it as it was,
+/// stores beside it the two pairs a new store's pass stores, and its derive,
+/// which joins nothing under the bar, leaves the library a new store derives.
 #[test]
 fn a_range_book_and_volume_pair_from_before_copies_is_kept_and_joins_nothing() {
     let new = Fixture::new("match-pass-range-books-new");
@@ -1342,7 +1940,11 @@ fn a_range_book_and_volume_pair_from_before_copies_is_kept_and_joins_nothing() {
             a_pages: count(a_pages),
             b_pages: count(b_pages),
             floor: s.floor,
-            runs: volume_match::page_runs(&s.runs, &a_at.table, &b_at.table),
+            runs: volume_match::page_runs(
+                &s.runs,
+                (&a_at.table, count(a_pages)),
+                (&b_at.table, count(b_pages)),
+            ),
         };
         assert!(
             (FLOOR..BAR).contains(&pair.v),
@@ -2275,11 +2877,11 @@ fn a_cancel_while_a_mark_waits_to_be_forgotten_ends_the_job_with_the_mark_kept()
 /// A store the build before copies left, upgraded. There a lookup offered a
 /// range book as its first volume, so A, B and C of [`four`] hold marks, A
 /// and B, partners at V 0.95, have no pair, and A and C hold one planted at
-/// 0.99, where a pass scoring them stores 0.7. The upgrade forgets every mark
-/// and owes a derive: a pass before it looks nothing up and writes nothing,
-/// and the first after it looks each file up again and stores A and B, as a
-/// new store's does, the planted pair never scored again. A second pass looks
-/// nothing up and writes nothing.
+/// 0.99, where a pass scoring them stores 0.7, set to the current versions
+/// once upgraded. The upgrade forgets every mark and owes a derive: a pass
+/// before it looks nothing up and writes nothing, and the first after it
+/// looks each file up again and stores A and B, as a new store's does, A and
+/// C left as planted. A second pass looks nothing up and writes nothing.
 #[test]
 fn a_store_from_before_copies_is_looked_up_again_once_and_gains_the_pair_it_lacked() {
     let fixture = Fixture::new("match-pass-before-copies");
@@ -2309,6 +2911,13 @@ fn a_store_from_before_copies_is_looked_up_again_once_and_gains_the_pair_it_lack
         .expect("plants A and C at 0.99");
     }
     let library = Arc::new(Library::open(&db).expect("opens the store, upgrading it"));
+    (library.conn())
+        .execute(
+            "UPDATE content_match SET fingerprint_version = ?1, scorer_version = ?2
+              WHERE sha_a = 'd-a' AND sha_b = 'd-c'",
+            rusqlite::params![fingerprint::VERSION, SCORER_VERSION],
+        )
+        .expect("sets the planted pair to the current versions");
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let scored_pairs: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let settings = PassSettings {
@@ -2949,6 +3558,72 @@ fn a_translation_read_after_both_copies_were_looked_up_is_paired_with_each() {
     );
     a_pass_does_nothing(&state, &seen, "a pass with nothing changed");
     a_second_derive_writes_nothing(&library);
+}
+
+/// [`two_copies_beside_a_nearer_translation`] with the switch off: `v01` is
+/// looked up and paired with the translation, and that pair is then set to
+/// the first print, as a joined pair keeps its row when this print scores it
+/// under the bar. With the switch on both copies are due and the translation
+/// is not. Votes alone never offer `v01b` the translation, yet its own
+/// lookup, not its set's closing, scores the two: the pair of the first print
+/// still links the set.
+#[test]
+fn a_copys_lookup_is_offered_its_sets_partners_of_another_print() {
+    let fixture = Fixture::new("match-pass-copies-earlier-partner");
+    let (library, paths) = two_copies_beside_a_nearer_translation(&fixture);
+    let (v01, v01b, translation) = (&paths[COPY_V01], &paths[COPY_V01B], &paths[TRANSLATION_V01]);
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let settings = PassSettings {
+        workers: 1,
+        after_lookup: Some({
+            let events = Arc::clone(&events);
+            Arc::new(move |digest: &str| {
+                (events.lock().expect("the events")).push(format!("looked up {digest}"));
+            })
+        }),
+        after_scoring: Some({
+            let events = Arc::clone(&events);
+            Arc::new(move |a: &str, b: &str| {
+                (events.lock().expect("the events")).push(format!("scored {a} {b}"));
+            })
+        }),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+    kicked(&state);
+    assert_eq!(
+        paired(&library),
+        [pair_of(v01, translation)],
+        "the fixture: v01 paired with the translation"
+    );
+    (library.conn())
+        .execute(
+            "UPDATE content_match SET fingerprint_version = ?1",
+            [FIRST_PRINT],
+        )
+        .expect("the pair is of the first print");
+    each_copy_made_an_edition(&library);
+    let from = events.lock().expect("the events").len();
+
+    kicked(&state);
+
+    let events = events.lock().expect("the events")[from..].to_vec();
+    let at = |event: String| events.iter().position(|seen| *seen == event);
+    let (pair, looked) = (pair_of(v01b, translation), format!("looked up {v01b}"));
+    assert_eq!(
+        (
+            at(format!("looked up {v01}")).is_some(),
+            at(format!("looked up {translation}"))
+        ),
+        (true, None),
+        "the fixture: both copies are due, the translation is not: {events:?}"
+    );
+    assert!(
+        at(format!("scored {} {}", pair.0, pair.1))
+            .zip(at(looked))
+            .is_some_and(|(scored, looked)| scored < looked),
+        "v01b's lookup scores it against the translation: {events:?}"
+    );
 }
 
 /// The server's start after the upgrade to copies with no startup scan: the
@@ -4846,7 +5521,7 @@ fn marks_by_path(
     library: &Library,
     paths: &BTreeMap<String, String>,
 ) -> BTreeMap<String, MarkRead> {
-    matches::looked_up(&library.conn())
+    matches::looked_up(&library.conn(), fingerprint::VERSION, SCORER_VERSION)
         .expect("reads the marks")
         .into_iter()
         .map(|(digest, under)| {
