@@ -1,7 +1,12 @@
-/** A computed `rgb()` or `rgba()` as its channels, 0–255, and its alpha. */
+/**
+ * A computed colour as its channels, 0–255, and its alpha: `rgb()` or
+ * `rgba()`, or `color(srgb r g b / a)`, as a `color-mix()` resolves, whose
+ * channels run 0–1.
+ */
 export const channels = (colour: string) => {
   const [r, g, b, a = 1] = (colour.match(/[\d.]+/g) ?? []).map(Number)
-  return { r, g, b, a }
+  const scale = colour.startsWith('color(srgb ') ? 255 : 1
+  return { r: r * scale, g: g * scale, b: b * scale, a }
 }
 export type Channels = ReturnType<typeof channels>
 

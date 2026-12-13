@@ -5,6 +5,7 @@ import { sizeFlows, wordNodes } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
 import { typeInto } from './support/input'
+import { numberBox } from './support/lineNumber'
 import { mount } from './support/mount'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
@@ -189,7 +190,7 @@ describe('vertical text, set as a book sets it', () => {
 
   it('sets a line’s number and a note’s mark beside the block, off its first line', () => {
     const el = vertical(
-      <p data-block={0} data-line={12}>
+      <p data-block={0} data-line={12} data-note-mark>
         <span className="book-note-mark" />
         <span data-text>{SAID.repeat(2)}</span>
       </p>,
@@ -203,28 +204,30 @@ describe('vertical text, set as a book sets it', () => {
     expect(mark.width).toBeGreaterThan(0)
     expect(meets(mark, first)).toBe(false)
     expect(mark.bottom).toBeLessThanOrEqual(p.getBoundingClientRect().top)
-    const number = pseudoBox(p)
-    expect(number.width).toBeGreaterThan(0)
+    // Out from its block's inline-start edge, above it here, by the text's size.
+    const size = Number.parseFloat(getComputedStyle(el).fontSize)
+    expect(
+      mark.top,
+      `the mark at ${mark.top}, the block at ${p.getBoundingClientRect().top}`,
+    ).toBeCloseTo(p.getBoundingClientRect().top - 0.9 * size, 0)
+    // The number's glyphs, `near` to `near + width` up from the block, in
+    // the line `numberBox` found them beside, ending 0.8 of their own size up.
+    const { near, width, line } = numberBox(p)
+    const digits = Number.parseFloat(getComputedStyle(p, '::before').fontSize)
+    expect(
+      Math.abs(near - 0.8 * digits),
+      `the number ${near} up, set at ${digits}px`,
+    ).toBeLessThanOrEqual(0.75)
+    const top = p.getBoundingClientRect().top
+    const number = new DOMRect(line.left, top - near - width, line.width, width)
+    expect(number.height).toBeGreaterThan(0)
     expect(meets(number, first)).toBe(false)
-    expect(number.bottom).toBeLessThanOrEqual(p.getBoundingClientRect().top)
+    expect(number.bottom).toBeLessThanOrEqual(top)
     // Beside the first line, not beside some later one.
     expect(number.left).toBeLessThan(first.right)
     expect(number.right).toBeGreaterThan(first.left)
   })
 })
-
-/** `el`'s `::before`, absolutely placed, as a box on the screen. */
-function pseudoBox(el: HTMLElement): DOMRect {
-  const style = getComputedStyle(el, '::before')
-  const at = el.getBoundingClientRect()
-  const px = (v: string) => Number.parseFloat(v)
-  return new DOMRect(
-    at.left + px(style.left),
-    at.top + px(style.top),
-    px(style.width),
-    px(style.height),
-  )
-}
 
 /** `image` set to a `width` by `height` picture and loaded. */
 async function drawn(image: HTMLImageElement, width: number, height: number) {

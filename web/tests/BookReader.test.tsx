@@ -2702,15 +2702,40 @@ describe('BookReader', () => {
 
   it('undoes the last note edit on z, and redoes it on Z', async () => {
     const { host, written } = await opened()
+    // The block a dot is drawn in is the one marked as its containing block,
+    // and no block stays marked once its dot is gone.
+    const dotted = (count: number) => {
+      const dots = [...host.querySelectorAll('.book-note-mark')]
+      expect(dots).toHaveLength(count)
+      expect(host.querySelectorAll('[data-note-mark]')).toHaveLength(count)
+      for (const dot of dots) {
+        expect(
+          dot.closest('[data-block]')?.hasAttribute('data-note-mark'),
+        ).toBe(true)
+      }
+    }
     press('n')
     press('Escape')
-    expect(host.querySelectorAll('.book-note-mark')).toHaveLength(1)
+    dotted(1)
     press('z')
-    expect(host.querySelectorAll('.book-note-mark')).toHaveLength(0)
+    dotted(0)
     press('Z')
-    expect(host.querySelectorAll('.book-note-mark')).toHaveLength(1)
+    dotted(1)
     await saved()
     expect(written.at(-1)?.notes).toHaveLength(1)
+  })
+
+  it('marks no block for a highlight, which draws no dot', async () => {
+    const { host } = await opened(undefined, book, [
+      highlightOn('en', 1, 0, 3),
+      note({ id: 'p', edition: 'en', slot: 2, body: 'kept' }),
+    ])
+    expect(host.querySelector('[data-block="1"] mark')).not.toBeNull()
+    expect(
+      [...host.querySelectorAll('[data-note-mark]')].map((block) =>
+        block.getAttribute('data-block'),
+      ),
+    ).toEqual(['2'])
   })
 
   it('says a note cannot be kept where the notes came with no tag to write against', async () => {
