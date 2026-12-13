@@ -38,6 +38,329 @@ struct SpreadLayoutTests {
         ])
     }
 
+    @Test func testDoubleSpreadWithMultipleRegroupBreakpoints() {
+        // Default empty breakpoints: cover solo, then (1,2), (3,4), (5,6), solo 7.
+        let defaultSlots = SpreadLayoutCalculator.buildSlots(
+            pageCount: 8,
+            landscapePages: [],
+            mode: .doubleSpread,
+            regroupBreakpoints: []
+        )
+        #expect(defaultSlots == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .pair(leading: 3, trailing: 4),
+            .pair(leading: 5, trailing: 6),
+            .single(7),
+        ])
+
+        // Single mid-volume breakpoint at page 4 forces boundary before 4: page 3 solo, (4,5), (6,7).
+        let midBreak = SpreadLayoutCalculator.buildSlots(
+            pageCount: 8,
+            landscapePages: [],
+            mode: .doubleSpread,
+            regroupBreakpoints: [4]
+        )
+        #expect(midBreak == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .pair(leading: 4, trailing: 5),
+            .pair(leading: 6, trailing: 7),
+        ])
+
+        // Multiple mid-volume breakpoints at pages 4 and 7.
+        let multiBreak = SpreadLayoutCalculator.buildSlots(
+            pageCount: 10,
+            landscapePages: [],
+            mode: .doubleSpread,
+            regroupBreakpoints: [4, 7]
+        )
+        #expect(multiBreak == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .pair(leading: 4, trailing: 5),
+            .single(6),
+            .pair(leading: 7, trailing: 8),
+            .single(9),
+        ])
+
+        // Combined cover breakpoint (0) and mid-volume breakpoint (3).
+        let coverAndMid = SpreadLayoutCalculator.buildSlots(
+            pageCount: 7,
+            landscapePages: [],
+            mode: .doubleSpread,
+            regroupBreakpoints: [0, 3]
+        )
+        #expect(coverAndMid == [
+            .pair(leading: 0, trailing: 1),
+            .single(2),
+            .pair(leading: 3, trailing: 4),
+            .pair(leading: 5, trailing: 6),
+        ])
+
+        // Landscape page stays solo and interacts cleanly with mid-volume breakpoints.
+        let withLandscape = SpreadLayoutCalculator.buildSlots(
+            pageCount: 8,
+            landscapePages: [3],
+            mode: .doubleSpread,
+            regroupBreakpoints: [5]
+        )
+        #expect(withLandscape == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .single(4),
+            .pair(leading: 5, trailing: 6),
+            .single(7),
+        ])
+
+        // Landscape cover stays solo even with breakpoint at 0.
+        let landscapeCover = SpreadLayoutCalculator.buildSlots(
+            pageCount: 4,
+            landscapePages: [0],
+            mode: .doubleSpread,
+            regroupBreakpoints: [0]
+        )
+        #expect(landscapeCover == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+        ])
+
+        // Out-of-range breakpoints are ignored without crashing.
+        let outOfRange = SpreadLayoutCalculator.buildSlots(
+            pageCount: 5,
+            landscapePages: [],
+            mode: .doubleSpread,
+            regroupBreakpoints: [-2, 99]
+        )
+        #expect(outOfRange == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .pair(leading: 3, trailing: 4),
+        ])
+
+        // hasBreakpoint identifies slots beginning on an active breakpoint.
+        #expect(!SpreadLayoutCalculator.hasBreakpoint(in: .single(3), breakpoints: [4]))
+        #expect(SpreadLayoutCalculator.hasBreakpoint(in: .pair(leading: 4, trailing: 5), breakpoints: [4]))
+        #expect(SpreadLayoutCalculator.hasBreakpoint(in: .pair(leading: 0, trailing: 1), breakpoints: [0]))
+    }
+
+    @Test func testToggleRegroupCoversAllEdgeCasesAndRoundTripsCleanly() {
+        // 1. Cover page 0 toggles on and off cleanly.
+        let afterCoverOn = SpreadLayoutCalculator.toggleRegroup(
+            at: 0,
+            pageCount: 6,
+            currentBreakpoints: []
+        )
+        #expect(afterCoverOn == [0])
+        #expect(SpreadLayoutCalculator.buildSlots(pageCount: 6, mode: .doubleSpread, regroupBreakpoints: afterCoverOn) == [
+            .pair(leading: 0, trailing: 1),
+            .pair(leading: 2, trailing: 3),
+            .pair(leading: 4, trailing: 5),
+        ])
+
+        let afterCoverOff = SpreadLayoutCalculator.toggleRegroup(
+            at: 0,
+            pageCount: 6,
+            currentBreakpoints: afterCoverOn
+        )
+        #expect(afterCoverOff.isEmpty)
+
+        // Trailing page 1 of cover pair (0, 1) cleanly removes 0 rather than leaving redundant {0, 1}.
+        let afterTrailingCoverSplit = SpreadLayoutCalculator.toggleRegroup(
+            at: 1,
+            pageCount: 6,
+            currentBreakpoints: [0]
+        )
+        #expect(afterTrailingCoverSplit.isEmpty)
+
+        // Cover page 0 is a no-op when page 0 or 1 is landscape or volume has only 1 page.
+        #expect(SpreadLayoutCalculator.toggleRegroup(at: 0, pageCount: 1, currentBreakpoints: []).isEmpty)
+        #expect(SpreadLayoutCalculator.toggleRegroup(at: 0, pageCount: 4, landscapePages: [0], currentBreakpoints: []).isEmpty)
+        #expect(SpreadLayoutCalculator.toggleRegroup(at: 0, pageCount: 4, landscapePages: [1], currentBreakpoints: []).isEmpty)
+
+        // 2. Leading page of a mid-volume pair toggles breakpoint at page + 1 on and off.
+        let afterLeadingSplit = SpreadLayoutCalculator.toggleRegroup(
+            at: 1,
+            pageCount: 6,
+            currentBreakpoints: []
+        )
+        #expect(afterLeadingSplit == [2])
+        #expect(SpreadLayoutCalculator.buildSlots(pageCount: 6, mode: .doubleSpread, regroupBreakpoints: afterLeadingSplit) == [
+            .single(0),
+            .single(1),
+            .pair(leading: 2, trailing: 3),
+            .pair(leading: 4, trailing: 5),
+        ])
+        let afterLeadingUndo = SpreadLayoutCalculator.toggleRegroup(
+            at: 1,
+            pageCount: 6,
+            currentBreakpoints: afterLeadingSplit
+        )
+        #expect(afterLeadingUndo.isEmpty)
+
+        // 3. Trailing page of a mid-volume pair inserts breakpoint at that page, and toggling again undoes it.
+        let afterTrailingSplit = SpreadLayoutCalculator.toggleRegroup(
+            at: 4,
+            pageCount: 8,
+            currentBreakpoints: []
+        )
+        #expect(afterTrailingSplit == [4])
+        #expect(SpreadLayoutCalculator.buildSlots(pageCount: 8, mode: .doubleSpread, regroupBreakpoints: afterTrailingSplit) == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .pair(leading: 4, trailing: 5),
+            .pair(leading: 6, trailing: 7),
+        ])
+        let afterTrailingUndo = SpreadLayoutCalculator.toggleRegroup(
+            at: 4,
+            pageCount: 8,
+            currentBreakpoints: afterTrailingSplit
+        )
+        #expect(afterTrailingUndo.isEmpty)
+
+        // 4. Multiple mid-volume breakpoints can be toggled independently and undone cleanly.
+        let twoBreaks = SpreadLayoutCalculator.toggleRegroup(
+            at: 7,
+            pageCount: 10,
+            currentBreakpoints: [4]
+        )
+        #expect(twoBreaks == [4, 7])
+        let removeSecond = SpreadLayoutCalculator.toggleRegroup(
+            at: 7,
+            pageCount: 10,
+            currentBreakpoints: twoBreaks
+        )
+        #expect(removeSecond == [4])
+
+        // 5. Last page: splitting trailing page of final pair (3, 4) in 5-page volume makes 4 solo,
+        //    and toggling at 4 again re-pairs (3, 4).
+        let splitFinalPair = SpreadLayoutCalculator.toggleRegroup(
+            at: 4,
+            pageCount: 5,
+            currentBreakpoints: []
+        )
+        #expect(splitFinalPair == [4])
+        #expect(SpreadLayoutCalculator.buildSlots(pageCount: 5, mode: .doubleSpread, regroupBreakpoints: splitFinalPair) == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .single(4),
+        ])
+        let undoFinalPair = SpreadLayoutCalculator.toggleRegroup(
+            at: 4,
+            pageCount: 5,
+            currentBreakpoints: splitFinalPair
+        )
+        #expect(undoFinalPair.isEmpty)
+
+        // Unpaired trailing last page with no active breakpoint is a no-op.
+        #expect(SpreadLayoutCalculator.toggleRegroup(at: 5, pageCount: 6, currentBreakpoints: []).isEmpty)
+
+        // 6. Landscape page interaction: landscape page itself is a no-op, while solo portrait page
+        //    before landscape with an active breakpoint cleanly removes that breakpoint.
+        #expect(SpreadLayoutCalculator.toggleRegroup(at: 3, pageCount: 8, landscapePages: [3], currentBreakpoints: []).isEmpty)
+        let undoBeforeLandscape = SpreadLayoutCalculator.toggleRegroup(
+            at: 2,
+            pageCount: 6,
+            landscapePages: [3],
+            currentBreakpoints: [2]
+        )
+        #expect(undoBeforeLandscape.isEmpty)
+
+        // Out-of-bounds page index returns breakpoints unchanged.
+        #expect(SpreadLayoutCalculator.toggleRegroup(at: -1, pageCount: 6, currentBreakpoints: [2]) == [2])
+        #expect(SpreadLayoutCalculator.toggleRegroup(at: 6, pageCount: 6, currentBreakpoints: [2]) == [2])
+
+        // 7. Redundant breakpoint `[0, 4]` toggled at page 4 strips stale `4` and inserts `5` -> `[0, 5]`.
+        let redundantSlots = SpreadLayoutCalculator.buildSlots(
+            pageCount: 8,
+            mode: .doubleSpread,
+            regroupBreakpoints: [0, 4]
+        )
+        #expect(redundantSlots == [
+            .pair(leading: 0, trailing: 1),
+            .pair(leading: 2, trailing: 3),
+            .pair(leading: 4, trailing: 5),
+            .pair(leading: 6, trailing: 7),
+        ])
+        let afterRedundantToggle = SpreadLayoutCalculator.toggleRegroup(
+            at: 4,
+            pageCount: 8,
+            currentBreakpoints: [0, 4]
+        )
+        #expect(afterRedundantToggle == [0, 5])
+        let hudRedundantAction = FilmstripPresentationBuilder.currentSlotRegroupAction(
+            currentPageIndex: 4,
+            slots: redundantSlots,
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [0, 4]
+        )
+        #expect(hudRedundantAction?.kind == .regroupFromPage(4))
+
+        // 8. Consecutive breakpoints `[4, 5]` on `.single(4)`: both toggleRegroup and HUD action clear `5` to pair (4, 5).
+        let consecutiveSlots = SpreadLayoutCalculator.buildSlots(
+            pageCount: 8,
+            mode: .doubleSpread,
+            regroupBreakpoints: [4, 5]
+        )
+        #expect(consecutiveSlots == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .single(4),
+            .pair(leading: 5, trailing: 6),
+            .single(7),
+        ])
+        let afterConsecutiveToggle = SpreadLayoutCalculator.toggleRegroup(
+            at: 4,
+            pageCount: 8,
+            currentBreakpoints: [4, 5]
+        )
+        #expect(afterConsecutiveToggle == [4])
+        let hudConsecutiveAction = FilmstripPresentationBuilder.currentSlotRegroupAction(
+            currentPageIndex: 4,
+            slots: consecutiveSlots,
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [4, 5]
+        )
+        #expect(hudConsecutiveAction?.kind == .clearBreakpoint(5))
+
+        // 9. Stale cover breakpoint `0` when page 1 is landscape clears cleanly in both toggleRegroup and HUD action.
+        let landscapePage1Slots = SpreadLayoutCalculator.buildSlots(
+            pageCount: 4,
+            landscapePages: [1],
+            mode: .doubleSpread,
+            regroupBreakpoints: [0]
+        )
+        #expect(landscapePage1Slots == [
+            .single(0),
+            .single(1),
+            .pair(leading: 2, trailing: 3),
+        ])
+        let afterClearStaleCover = SpreadLayoutCalculator.toggleRegroup(
+            at: 0,
+            pageCount: 4,
+            landscapePages: [1],
+            currentBreakpoints: [0]
+        )
+        #expect(afterClearStaleCover.isEmpty)
+        let hudStaleCoverAction = FilmstripPresentationBuilder.currentSlotRegroupAction(
+            currentPageIndex: 0,
+            slots: landscapePage1Slots,
+            pageCount: 4,
+            landscapePages: [1],
+            regroupBreakpoints: [0]
+        )
+        #expect(hudStaleCoverAction?.kind == .clearBreakpoint(0))
+    }
+
     @Test func testLandscapeSpreadAlwaysSoloUnderRegroup() {
         let coverSolo = SpreadLayoutCalculator.buildSlots(
             pageCount: 6,
@@ -204,7 +527,232 @@ struct SpreadLayoutTests {
         let decoded = try #require(PageImageDecoder.decodeCGImage(from: pngData, maxPixelSize: 300))
         #expect(decoded.width == 300)
         #expect(decoded.height == 150)
+
+        let portraitPNG = try makePNG(width: 1200, height: 1800)
+        let thumb = try #require(PageImageDecoder.decodeCGImage(from: portraitPNG, maxPixelSize: 180))
+        #expect(thumb.width == 120)
+        #expect(thumb.height == 180)
         #expect(PageImageDecoder.decodeCGImage(from: Data(), maxPixelSize: 300) == nil)
+    }
+
+    @Test func testThumbnailConcurrencyGateBoundsAndCancelsQueuedWaiters() async throws {
+        let gate = ThumbnailConcurrencyGate(limit: 2)
+        try await gate.acquire()
+        try await gate.acquire()
+        #expect(await gate.activeCount == 2)
+
+        let cancelledWaiter = Task {
+            try await gate.acquire()
+        }
+        // Let queued waiter suspend on the gate.
+        for _ in 0..<25 where await gate.waitingCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await gate.waitingCount == 1)
+
+        cancelledWaiter.cancel()
+        do {
+            try await cancelledWaiter.value
+            Issue.record("Expected queued waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        #expect(await gate.waitingCount == 0)
+        #expect(await gate.activeCount == 2)
+
+        let nextWaiter = Task {
+            try await gate.acquire()
+        }
+        for _ in 0..<25 where await gate.waitingCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await gate.release()
+        try await nextWaiter.value
+        #expect(await gate.activeCount == 2)
+
+        await gate.release()
+        await gate.release()
+        #expect(await gate.activeCount == 0)
+    }
+
+    @Test func testNormalizeBreakpointsPrunesRedundantParityEntries() {
+        // Regrouping page 4, then cover page 0 makes breakpoint 4 redundant because `(4, 5)`
+        // already pairs naturally under `[0]`.
+        let afterCoverToggle = SpreadLayoutCalculator.toggleRegroup(
+            at: 0,
+            pageCount: 8,
+            landscapePages: [],
+            currentBreakpoints: [4]
+        )
+        #expect(afterCoverToggle == [0])
+
+        // Clearing page 4 from `[4, 5]` leaves `[5]`, which matches the unregrouped layout `[]`.
+        let normalized = SpreadLayoutCalculator.normalizeBreakpoints(
+            [5],
+            pageCount: 8,
+            landscapePages: []
+        )
+        #expect(normalized.isEmpty)
+
+        // Active non-redundant breakpoints remain intact.
+        #expect(
+            SpreadLayoutCalculator.normalizeBreakpoints(
+                [4],
+                pageCount: 8,
+                landscapePages: []
+            ) == [4]
+        )
+    }
+
+    @Test func testFilmstripPresentationVisualOrderLabelsBadgesAndContextMenus() {
+        // RTL puts leading page on the right and trailing page on the left; flows right-to-left.
+        let rtlPair = FilmstripPresentationBuilder.presentation(
+            for: .pair(leading: 1, trailing: 2),
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [],
+            direction: .rtl,
+            mode: .doubleSpread
+        )
+        #expect(rtlPair.visualPagesLeftToRight == [2, 1])
+        #expect(rtlPair.label == "2–3")
+        #expect(rtlPair.flowsRightToLeft == true)
+        #expect(rtlPair.hasBreakpoint == false)
+        #expect(rtlPair.isLandscapeSingle == false)
+        #expect(rtlPair.contextActions.map(\.kind) == [.regroupFromPage(2)])
+        #expect(rtlPair.contextActions.map(\.title) == ["Regroup from page 3"])
+
+        // LTR puts leading page on the left and trailing page on the right; flows left-to-right.
+        let ltrPair = FilmstripPresentationBuilder.presentation(
+            for: .pair(leading: 4, trailing: 5),
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [4],
+            direction: .ltr,
+            mode: .doubleSpread
+        )
+        #expect(ltrPair.visualPagesLeftToRight == [4, 5])
+        #expect(ltrPair.label == "5–6")
+        #expect(ltrPair.flowsRightToLeft == false)
+        #expect(ltrPair.hasBreakpoint == true)
+        #expect(ltrPair.contextActions.map(\.kind) == [
+            .clearBreakpoint(4),
+            .regroupFromPage(5),
+            .resetAll,
+        ])
+
+        // Forced-solo page immediately before breakpoint offers clearing that breakpoint + reset.
+        let forcedSolo = FilmstripPresentationBuilder.presentation(
+            for: .single(3),
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [4],
+            direction: .rtl,
+            mode: .doubleSpread
+        )
+        #expect(forcedSolo.label == "4")
+        #expect(forcedSolo.hasBreakpoint == false)
+        #expect(forcedSolo.showsRegroupIndicator == true)
+        #expect(forcedSolo.contextActions.map(\.kind) == [.clearBreakpoint(4), .resetAll])
+        #expect(forcedSolo.contextActions.first?.title == "Un-regroup this page")
+
+        // Consecutive breakpoints on a single page disambiguate the two un-regroup labels.
+        let consecutiveSolo = FilmstripPresentationBuilder.presentation(
+            for: .single(3),
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [3, 4],
+            direction: .rtl,
+            mode: .doubleSpread
+        )
+        #expect(consecutiveSolo.contextActions.map(\.kind) == [.clearBreakpoint(3), .clearBreakpoint(4), .resetAll])
+        #expect(consecutiveSolo.contextActions.prefix(2).map(\.title) == ["Un-regroup page 4", "Un-regroup page 5"])
+
+        // Cover page 0 offers regrouping when unpaired, and clearing when breakpoint 0 is active.
+        let soloCover = FilmstripPresentationBuilder.presentation(
+            for: .single(0),
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [],
+            direction: .rtl,
+            mode: .doubleSpread
+        )
+        #expect(soloCover.contextActions.map(\.kind) == [.regroupFromPage(0)])
+
+        let pairedCover = FilmstripPresentationBuilder.presentation(
+            for: .pair(leading: 0, trailing: 1),
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [0],
+            direction: .rtl,
+            mode: .doubleSpread
+        )
+        #expect(pairedCover.hasBreakpoint == true)
+        #expect(pairedCover.contextActions.map(\.kind) == [.clearBreakpoint(0), .resetAll])
+
+        // Landscape single renders wider; vertical mode never flows right-to-left and hides regroup actions.
+        let landscapeVertical = FilmstripPresentationBuilder.presentation(
+            for: .single(2),
+            pageCount: 8,
+            landscapePages: [2],
+            regroupBreakpoints: [2],
+            direction: .rtl,
+            mode: .vertical
+        )
+        #expect(landscapeVertical.isLandscapeSingle == true)
+        #expect(landscapeVertical.flowsRightToLeft == false)
+        #expect(landscapeVertical.hasBreakpoint == false)
+        #expect(landscapeVertical.contextActions.isEmpty)
+
+        // Bottom HUD primary regroup action tracks the active slot accurately.
+        let defaultSlots = SpreadLayoutCalculator.buildSlots(pageCount: 8, mode: .doubleSpread, regroupBreakpoints: [])
+        let hudPairAction = FilmstripPresentationBuilder.currentSlotRegroupAction(
+            currentPageIndex: 3,
+            slots: defaultSlots,
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: []
+        )
+        #expect(hudPairAction?.kind == .regroupFromPage(3))
+        #expect(hudPairAction?.title == "Regroup from this page")
+
+        let splitSlots = SpreadLayoutCalculator.buildSlots(pageCount: 8, mode: .doubleSpread, regroupBreakpoints: [4])
+        let hudClearFromSolo = FilmstripPresentationBuilder.currentSlotRegroupAction(
+            currentPageIndex: 3,
+            slots: splitSlots,
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [4]
+        )
+        #expect(hudClearFromSolo?.kind == .clearBreakpoint(4))
+        #expect(hudClearFromSolo?.title == "Un-regroup this page")
+
+        let hudBreakpointStartActions = FilmstripPresentationBuilder.currentSlotRegroupActions(
+            currentPageIndex: 4,
+            slots: splitSlots,
+            pageCount: 8,
+            landscapePages: [],
+            regroupBreakpoints: [4]
+        )
+        #expect(hudBreakpointStartActions.map(\.kind) == [.clearBreakpoint(4), .regroupFromPage(5)])
+        #expect(hudBreakpointStartActions.first?.title == "Un-regroup this page")
+
+        // Landscape page has no applicable regroup action.
+        let landscapeSlots = SpreadLayoutCalculator.buildSlots(
+            pageCount: 8,
+            landscapePages: [3],
+            mode: .doubleSpread,
+            regroupBreakpoints: []
+        )
+        #expect(
+            FilmstripPresentationBuilder.currentSlotRegroupAction(
+                currentPageIndex: 3,
+                slots: landscapeSlots,
+                pageCount: 8,
+                landscapePages: [3],
+                regroupBreakpoints: []
+            ) == nil
+        )
     }
 
     @Test func testCompletionDetectionForPairAndSingleFinalSlots() {
@@ -568,6 +1116,279 @@ struct SpreadLayoutTests {
         #expect(emitted.count == 1)
         #expect(emitted[0].editionKey == "en")
         #expect(emitted[0].pageIndex == 8)
+    }
+
+    @Test @MainActor func testReaderControllerPerEditionRegroupBreakpointsAndPersistence() async throws {
+        let png = try makePNG(width: 20, height: 30)
+        struct StubProvider: PageProvider, Sendable {
+            let pageCount: Int
+            let data: Data
+            func pageData(at index: Int) async throws -> Data { data }
+            func pageDimensions(at index: Int) async throws -> (width: Int, height: Int)? { (20, 30) }
+        }
+
+        let editionRaw = Edition(id: "v1:raw", key: "raw", label: "Raw", pageCount: 8, isDefault: true, volumeID: "v1")
+        let editionEn = Edition(id: "v1:en", key: "en", label: "English", pageCount: 8, isDefault: false, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: "s1", seriesID: "ser1", title: "Test", editions: [editionRaw, editionEn])
+
+        let prefs = ReaderPreferences(readingDirection: .rtl, layoutMode: .doubleSpread)
+        let controller = MangaReaderViewController(
+            volume: volume,
+            editions: [editionRaw, editionEn],
+            initialEditionKey: "raw",
+            initialPage: 3,
+            preferences: prefs,
+            initialRegroupBreakpointsByEdition: [
+                "raw": [4],
+                "en": [0, 5],
+            ],
+            providerFactory: { ed in
+                StubProvider(pageCount: ed.pageCount, data: png)
+            }
+        )
+
+        var savedEvents: [(String, Set<Int>)] = []
+        controller.onRegroupBreakpointsChange = { editionKey, breakpoints in
+            savedEvents.append((editionKey, breakpoints))
+        }
+
+        controller.loadViewIfNeeded()
+        controller.view.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        controller.view.layoutIfNeeded()
+
+        #expect(controller.currentSnapshot.regroupBreakpoints == [4])
+        #expect(controller.currentSnapshot.slots == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .single(3),
+            .pair(leading: 4, trailing: 5),
+            .pair(leading: 6, trailing: 7),
+        ])
+
+        // Toggle regroup at current page (3): removes breakpoint 4 so (3, 4) re-pair.
+        controller.toggleRegroup()
+        #expect(controller.currentSnapshot.regroupBreakpoints.isEmpty)
+        #expect(savedEvents.count == 1)
+        #expect(savedEvents[0].0 == "raw")
+        #expect(savedEvents[0].1.isEmpty)
+
+        // Switch edition to "en" and wait for decode-gated swap to complete.
+        controller.switchEdition(to: "en")
+        for _ in 0..<50 {
+            if controller.currentSnapshot.editionKey == "en" && !controller.currentSnapshot.isSwappingEdition {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(controller.currentSnapshot.editionKey == "en")
+        #expect(controller.currentSnapshot.regroupBreakpoints == [0, 5])
+        #expect(controller.currentSnapshot.slots == [
+            .pair(leading: 0, trailing: 1),
+            .pair(leading: 2, trailing: 3),
+            .single(4),
+            .pair(leading: 5, trailing: 6),
+            .single(7),
+        ])
+
+        // Resetting all regroup breakpoints clears "en" and notifies persistence.
+        controller.resetAllRegroupBreakpoints()
+        #expect(controller.currentSnapshot.regroupBreakpoints.isEmpty)
+        #expect(savedEvents.last?.0 == "en")
+        #expect(savedEvents.last?.1.isEmpty == true)
+    }
+
+    @Test func testPageThumbnailCacheDownsamplesCachesAndClears() async throws {
+        let largePNG = try makePNG(width: 900, height: 1200)
+        struct StubProvider: PageProvider, Sendable {
+            let pageCount: Int
+            let data: Data
+            func pageData(at index: Int) async throws -> Data { data }
+            func pageDimensions(at index: Int) async throws -> (width: Int, height: Int)? { (900, 1200) }
+        }
+
+        let cache = PageThumbnailCache(config: ThumbnailDecodeConfig(maxPixelSize: 180))
+        let provider = StubProvider(pageCount: 5, data: largePNG)
+
+        #expect(cache.cachedThumbnail(editionKey: "raw", pageIndex: 2) == nil)
+        let thumb = try await cache.thumbnail(for: 2, editionKey: "raw", provider: provider)
+        let cg = try #require(thumb.cgImage)
+        #expect(max(cg.width, cg.height) == 180)
+        #expect(cache.cachedThumbnail(editionKey: "raw", pageIndex: 2) != nil)
+
+        await cache.clearAll()
+        #expect(cache.cachedThumbnail(editionKey: "raw", pageIndex: 2) == nil)
+    }
+
+    @Test @MainActor func testReaderControllerRegroupDefaultWithSavedEmptyOverrideAndUnsetFallback() async throws {
+        let png = try makePNG(width: 20, height: 30)
+        struct StubProvider: PageProvider, Sendable {
+            let pageCount: Int
+            let data: Data
+            func pageData(at index: Int) async throws -> Data { data }
+            func pageDimensions(at index: Int) async throws -> (width: Int, height: Int)? { (20, 30) }
+        }
+
+        let editionRaw = Edition(id: "v1:raw", key: "raw", label: "Raw", pageCount: 6, isDefault: true, volumeID: "v1")
+        let editionEn = Edition(id: "v1:en", key: "en", label: "English", pageCount: 6, isDefault: false, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: "s1", seriesID: "ser1", title: "Test", editions: [editionRaw, editionEn])
+
+        let prefs = ReaderPreferences(
+            readingDirection: .rtl,
+            layoutMode: .doubleSpread,
+            regroupPagesDefault: true
+        )
+        let controller = MangaReaderViewController(
+            volume: volume,
+            editions: [editionRaw, editionEn],
+            initialEditionKey: "raw",
+            initialPage: 0,
+            preferences: prefs,
+            initialRegroupBreakpointsByEdition: ["raw": []],
+            providerFactory: { ed in
+                StubProvider(pageCount: ed.pageCount, data: png)
+            }
+        )
+
+        controller.loadViewIfNeeded()
+        controller.view.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        controller.view.layoutIfNeeded()
+
+        // "raw" has an explicit saved empty override `[]`, so it must NOT inherit regroupPagesDefault.
+        #expect(controller.currentSnapshot.regroupBreakpoints.isEmpty)
+        #expect(controller.currentSnapshot.slots == [
+            .single(0),
+            .pair(leading: 1, trailing: 2),
+            .pair(leading: 3, trailing: 4),
+            .single(5),
+        ])
+
+        // Switching to unset edition "en" falls back to `[0]` from regroupPagesDefault == true.
+        controller.switchEdition(to: "en")
+        for _ in 0..<50 {
+            if controller.currentSnapshot.editionKey == "en" && !controller.currentSnapshot.isSwappingEdition {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(controller.currentSnapshot.editionKey == "en")
+        #expect(controller.currentSnapshot.regroupBreakpoints == [0])
+        #expect(controller.currentSnapshot.slots == [
+            .pair(leading: 0, trailing: 1),
+            .pair(leading: 2, trailing: 3),
+            .pair(leading: 4, trailing: 5),
+        ])
+    }
+
+    @Test func testPageThumbnailCacheEditionScopedCancelAndEvictPreservesIncomingEdition() async throws {
+        actor Gate {
+            private var started = false
+            private var released = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseWaiters: [CheckedContinuation<Void, Error>] = []
+
+            func awaitRelease() async throws {
+                started = true
+                for w in startWaiters { w.resume() }
+                startWaiters.removeAll()
+                if released { return }
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        if Task.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        if released {
+                            continuation.resume()
+                            return
+                        }
+                        releaseWaiters.append(continuation)
+                    }
+                } onCancel: {
+                    Task { await self.cancelAll() }
+                }
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { continuation in
+                    startWaiters.append(continuation)
+                }
+            }
+
+            func release() {
+                released = true
+                let waiters = releaseWaiters
+                releaseWaiters.removeAll()
+                for w in waiters { w.resume() }
+            }
+
+            private func cancelAll() {
+                let waiters = releaseWaiters
+                releaseWaiters.removeAll()
+                for w in waiters { w.resume(throwing: CancellationError()) }
+            }
+        }
+
+        struct GatedProvider: PageProvider, Sendable {
+            let pageCount: Int
+            let data: Data
+            let gatedPage: Int
+            let gate: Gate
+
+            func pageData(at index: Int) async throws -> Data {
+                if index == gatedPage {
+                    try await gate.awaitRelease()
+                }
+                return data
+            }
+
+            func pageDimensions(at index: Int) async throws -> (width: Int, height: Int)? {
+                (200, 300)
+            }
+        }
+
+        let png = try makePNG(width: 200, height: 300)
+        let cache = PageThumbnailCache(config: ThumbnailDecodeConfig(maxPixelSize: 180, maxConcurrentDecodes: 4))
+
+        let rawGate = Gate()
+        let enGate = Gate()
+        let rawProvider = GatedProvider(pageCount: 5, data: png, gatedPage: 1, gate: rawGate)
+        let enProvider = GatedProvider(pageCount: 5, data: png, gatedPage: 1, gate: enGate)
+
+        // Pre-populate cached page 0 for both editions.
+        _ = try await cache.thumbnail(for: 0, editionKey: "raw", provider: rawProvider)
+        _ = try await cache.thumbnail(for: 0, editionKey: "en", provider: enProvider)
+        #expect(cache.cachedThumbnail(editionKey: "raw", pageIndex: 0) != nil)
+        #expect(cache.cachedThumbnail(editionKey: "en", pageIndex: 0) != nil)
+
+        // Start in-flight page 1 loads for both editions.
+        let rawTask = Task {
+            try await cache.thumbnail(for: 1, editionKey: "raw", provider: rawProvider)
+        }
+        let enTask = Task {
+            try await cache.thumbnail(for: 1, editionKey: "en", provider: enProvider)
+        }
+        await rawGate.waitUntilStarted()
+        await enGate.waitUntilStarted()
+
+        // Evict and cancel only the outgoing "raw" edition.
+        await cache.cancelAndEvict(editionKey: "raw")
+
+        #expect(cache.cachedThumbnail(editionKey: "raw", pageIndex: 0) == nil)
+        #expect(cache.cachedThumbnail(editionKey: "en", pageIndex: 0) != nil)
+
+        do {
+            _ = try await rawTask.value
+            Issue.record("Expected outgoing edition load to be cancelled")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        // Release incoming "en" edition gate; it must complete cleanly and populate cache.
+        await enGate.release()
+        let enThumb = try await enTask.value
+        #expect(enThumb.cgImage != nil)
+        #expect(cache.cachedThumbnail(editionKey: "en", pageIndex: 1) != nil)
     }
     #endif
 
