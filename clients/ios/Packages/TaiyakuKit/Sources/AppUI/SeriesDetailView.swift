@@ -1,0 +1,687 @@
+#if canImport(UIKit)
+import CoreModels
+import DownloadEngine
+import SwiftUI
+
+/// Editorial series detail view with cover header, batch download actions honoring
+/// `MultiEditionDownloadPolicy`, and a volume grid/list with progress, offline badges,
+/// edition counts, and context menus.
+@MainActor
+public struct SeriesDetailView: View {
+    private enum DisplayStyle: String, CaseIterable {
+        case grid
+        case list
+    }
+
+    private struct PickerRequest: Identifiable {
+        let id = UUID()
+        let title: String
+        let subtitle: String?
+        let options: [EditionPickerOption]
+        let mode: EditionPickerSheet.Mode
+        let targetVolumes: [Volume]
+    }
+
+    @Environment(AppEnvironment.self) private var environment
+
+    private let series: Series
+
+    @State private var volumes: [Volume] = []
+    @State private var displayStyle: DisplayStyle = .grid
+    @State private var pickerRequest: PickerRequest?
+
+    private let gridColumns = [
+        GridItem(.adaptive(minimum: 112, maximum: 156), spacing: 14, alignment: .top),
+    ]
+
+    public init(series: Series) {
+        self.series = series
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                headerSection
+                actionButtonsSection
+                volumesSection
+            }
+            .padding(.bottom, 28)
+        }
+        .background(TaiyakuTheme.surfaceGrouped)
+        .navigationTitle(series.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Picker("Layout", selection: $displayStyle) {
+                    Image(systemName: "square.grid.2x2").tag(DisplayStyle.grid)
+                    Image(systemName: "list.bullet").tag(DisplayStyle.list)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 84)
+                .accessibilityLabel("Volume Layout")
+            }
+        }
+        .sheet(item: $pickerRequest) { request in
+            EditionPickerSheet(
+                title: request.title,
+                subtitle: request.subtitle,
+                options: request.options,
+                mode: request.mode,
+                onConfirmDownload: { selectedKeys in
+                    enqueueSelectedKeys(selectedKeys, for: request.targetVolumes)
+                },
+                onSelectForReader: { selectedKey in
+                    if let volume = request.targetVolumes.first {
+                        environment.openReader(volume: volume, editionKey: selectedKey)
+                    }
+                }
+            )
+        }
+        .task(id: environment.dataVersion) {
+            loadVolumes()
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack(alignment: .top, spacing: 16) {
+            AuthenticatedCoverImage(
+                url: series.coverURL ?? volumes.first?.coverURL,
+                authHeader: environment.authHeader(for: series.sourceID),
+                title: series.title,
+                cornerRadius: TaiyakuTheme.heroCornerRadius
+            )
+            .frame(width: 112)
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(series.title)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let source = environment.source(id: series.sourceID) {
+                    Label(source.name, systemImage: sourceIcon(source.kind))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    statRow(
+                        icon: "books.vertical",
+                        text: "\(volumes.count) \(volumes.count == 1 ? "volume" : "volumes")"
+                    )
+                    if unreadVolumes.count > 0 {
+                        statRow(
+                            icon: "circle.badge.fill",
+                            text: "\(unreadVolumes.count) unread"
+                        )
+                    }
+                    if downloadedVolumeCount > 0 {
+                        statRow(
+                            icon: "arrow.down.circle.fill",
+                            text: "\(downloadedVolumeCount) offline",
+                            tint: .green
+                        )
+                    }
+                }
+                .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+    }
+
+    private func statRow(icon: String, text: String, tint: Color = .secondary) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption)
+                .foregroundStyle(tint)
+                .frame(width: 14)
+            Text(text)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Batch Download Actions
+
+    private var actionButtonsSection: some View {
+        HStack(spacing: 10) {
+            if let nextToRead = nextReadableVolume {
+                Button {
+                    environment.openReader(volume: nextToRead)
+                } label: {
+                    Label(nextToRead.progress != nil ? "Continue" : "Read", systemImage: "book.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+            }
+
+            if canDownloadRemote {
+                Button {
+                    requestBatchDownload(for: volumes, label: "Download All")
+                } label: {
+                    Label("Download All", systemImage: "arrow.down.circle")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .disabled(!hasDownloadableEditions(in: volumes))
+
+                Button {
+                    requestBatchDownload(for: unreadVolumes, label: "Download Unread")
+                } label: {
+                    Label("Unread", systemImage: "arrow.down.to.line")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .disabled(!hasDownloadableEditions(in: unreadVolumes))
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - Volumes Section
+
+    private var volumesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Volumes")
+                    .font(.headline)
+                Spacer()
+                Text("\(volumes.count)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+
+            if volumes.isEmpty {
+                ContentUnavailableView(
+                    "No Comic Volumes",
+                    systemImage: "book.closed",
+                    description: Text("This series currently has no readable comic volumes.")
+                )
+                .padding(.top, 20)
+            } else if displayStyle == .grid {
+                LazyVGrid(columns: gridColumns, spacing: 16) {
+                    ForEach(volumes) { volume in
+                        volumeGridItem(volume)
+                    }
+                }
+                .padding(.horizontal, 16)
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(volumes) { volume in
+                        volumeListRow(volume)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func volumeGridItem(_ volume: Volume) -> some View {
+        let editions = comicEditions(for: volume)
+        let isOffline = editions.contains { environment.isEditionAvailableOffline(volume: volume, edition: $0) }
+        let isDownloading = editions.contains { isActivelyDownloading($0.downloadState) }
+
+        return Button {
+            environment.openReader(volume: volume)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack(alignment: .bottom) {
+                    AuthenticatedCoverImage(
+                        url: volume.coverURL ?? series.coverURL,
+                        authHeader: environment.authHeader(for: volume.sourceID),
+                        title: volume.title,
+                        cornerRadius: TaiyakuTheme.cardCornerRadius
+                    )
+
+                    volumeProgressBar(for: volume)
+                }
+                .overlay(alignment: .topTrailing) {
+                    downloadBadge(isOffline: isOffline, isDownloading: isDownloading)
+                        .padding(6)
+                }
+                .overlay(alignment: .topLeading) {
+                    if editions.count > 1 {
+                        Text("\(editions.count) ed.")
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(Color.black.opacity(0.72), in: Capsule())
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if volume.progress?.isCompleted == true {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white, TaiyakuTheme.accent)
+                            .padding(6)
+                    }
+                }
+                .shadow(color: .black.opacity(0.10), radius: 3, y: 1.5)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(volumeTitle(volume))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(volume.progress?.isCompleted == true ? .secondary : .primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    if let subtitle = volumeSubtitle(volume, editions: editions) {
+                        Text(subtitle)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            volumeContextMenu(volume: volume, editions: editions)
+        }
+    }
+
+    private func volumeListRow(_ volume: Volume) -> some View {
+        let editions = comicEditions(for: volume)
+        let isOffline = editions.contains { environment.isEditionAvailableOffline(volume: volume, edition: $0) }
+        let isDownloading = editions.contains { isActivelyDownloading($0.downloadState) }
+
+        return Button {
+            environment.openReader(volume: volume)
+        } label: {
+            HStack(spacing: 12) {
+                ZStack(alignment: .bottom) {
+                    AuthenticatedCoverImage(
+                        url: volume.coverURL ?? series.coverURL,
+                        authHeader: environment.authHeader(for: volume.sourceID),
+                        title: volume.title,
+                        cornerRadius: 6
+                    )
+                    volumeProgressBar(for: volume)
+                }
+                .frame(width: 54)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(volume.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(volume.progress?.isCompleted == true ? .secondary : .primary)
+                        .lineLimit(2)
+
+                    HStack(spacing: 8) {
+                        if let subtitle = volumeSubtitle(volume, editions: editions) {
+                            Text(subtitle)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if editions.count > 1 {
+                            Text("\(editions.count) editions")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(TaiyakuTheme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(TaiyakuTheme.accent.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    if volume.progress?.isCompleted == true {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(TaiyakuTheme.accent)
+                            .font(.subheadline)
+                    }
+                    downloadBadge(isOffline: isOffline, isDownloading: isDownloading)
+                }
+            }
+            .padding(10)
+            .background(TaiyakuTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            volumeContextMenu(volume: volume, editions: editions)
+        }
+    }
+
+    @ViewBuilder
+    private func volumeProgressBar(for volume: Volume) -> some View {
+        if let progress = volume.progress, !progress.isCompleted, progress.totalPages > 0 {
+            let fraction = min(max(Double(progress.pageIndex + 1) / Double(progress.totalPages), 0), 1)
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Color.black.opacity(0.45))
+                    Rectangle()
+                        .fill(TaiyakuTheme.accent)
+                        .frame(width: proxy.size.width * fraction)
+                }
+            }
+            .frame(height: 3.5)
+            .clipShape(
+                UnevenRoundedRectangle(
+                    bottomLeadingRadius: TaiyakuTheme.cardCornerRadius,
+                    bottomTrailingRadius: TaiyakuTheme.cardCornerRadius
+                )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func downloadBadge(isOffline: Bool, isDownloading: Bool) -> some View {
+        if isDownloading {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(.white)
+                .padding(5)
+                .background(Color.black.opacity(0.72), in: Circle())
+        } else if isOffline {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white, Color.green)
+        }
+    }
+
+    @ViewBuilder
+    private func volumeContextMenu(volume: Volume, editions: [Edition]) -> some View {
+        Button {
+            environment.openReader(volume: volume)
+        } label: {
+            Label(volume.progress != nil ? "Continue Reading" : "Read", systemImage: "book.fill")
+        }
+
+        if editions.count > 1 {
+            Button {
+                presentEditionReaderPicker(for: volume, editions: editions)
+            } label: {
+                Label("Choose Edition", systemImage: "books.vertical")
+            }
+        }
+
+        let downloadable = editions.filter { !environment.isEditionAvailableOffline(volume: volume, edition: $0) }
+        if canDownloadRemote && !downloadable.isEmpty {
+            Button {
+                requestSingleVolumeDownload(volume: volume, editions: editions)
+            } label: {
+                Label("Download", systemImage: "arrow.down.circle")
+            }
+        }
+
+        let downloaded = editions.filter { $0.downloadState.isCompleted }
+        if !downloaded.isEmpty {
+            Button(role: .destructive) {
+                for edition in downloaded {
+                    try? environment.deleteDownload(
+                        sourceID: volume.sourceID,
+                        volumeID: volume.id,
+                        editionKey: edition.key
+                    )
+                }
+                loadVolumes()
+            } label: {
+                Label("Remove Download", systemImage: "trash")
+            }
+        }
+
+        Divider()
+
+        if volume.progress?.isCompleted == true {
+            Button {
+                environment.markVolume(volume, completed: false)
+                loadVolumes()
+            } label: {
+                Label("Mark as Unread", systemImage: "circle")
+            }
+        } else {
+            Button {
+                environment.markVolume(volume, completed: true)
+                loadVolumes()
+            } label: {
+                Label("Mark as Read", systemImage: "checkmark.circle")
+            }
+        }
+    }
+
+    // MARK: - Download Planning & Policy Handling
+
+    private func requestSingleVolumeDownload(volume: Volume, editions: [Edition]) {
+        let decision = EditionDownloadPlanner.resolveEditions(
+            for: volume,
+            editions: editions,
+            activeEditionKey: volume.progress?.editionKey,
+            policy: environment.preferences.multiEditionDownloadPolicy
+        )
+        switch decision {
+        case .enqueue(let targets):
+            do {
+                try environment.enqueueDownload(volume: volume, editions: targets)
+            } catch {
+                environment.lastErrorMessage = error.localizedDescription
+            }
+        case .needsUserSelection(let choices):
+            let options = choices.map { edition in
+                EditionPickerOption(
+                    key: edition.key,
+                    label: edition.label,
+                    subtitle: edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil,
+                    isDefault: edition.isDefault,
+                    isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
+                )
+            }
+            pickerRequest = PickerRequest(
+                title: volume.title,
+                subtitle: "Choose which edition(s) to download for offline reading.",
+                options: options,
+                mode: .download,
+                targetVolumes: [volume]
+            )
+        }
+    }
+
+    private func requestBatchDownload(for targetVolumes: [Volume], label: String) {
+        let policy = environment.preferences.multiEditionDownloadPolicy
+        var promptEditionsByKey: [String: (label: String, count: Int, isDefault: Bool)] = [:]
+        var orderedKeys: [String] = []
+        var directEnqueues: [(volume: Volume, editions: [Edition])] = []
+        var needsPrompt = false
+
+        for volume in targetVolumes {
+            let editions = comicEditions(for: volume)
+            let decision = EditionDownloadPlanner.resolveEditions(
+                for: volume,
+                editions: editions,
+                activeEditionKey: volume.progress?.editionKey,
+                policy: policy
+            )
+            switch decision {
+            case .enqueue(let resolved):
+                directEnqueues.append((volume: volume, editions: resolved))
+            case .needsUserSelection(let choices):
+                needsPrompt = true
+                for edition in choices {
+                    if let existing = promptEditionsByKey[edition.key] {
+                        promptEditionsByKey[edition.key] = (
+                            label: existing.label,
+                            count: existing.count + 1,
+                            isDefault: existing.isDefault || edition.isDefault
+                        )
+                    } else {
+                        orderedKeys.append(edition.key)
+                        promptEditionsByKey[edition.key] = (
+                            label: edition.label,
+                            count: 1,
+                            isDefault: edition.isDefault
+                        )
+                    }
+                }
+            }
+        }
+
+        if needsPrompt && !orderedKeys.isEmpty {
+            let options = orderedKeys.compactMap { key -> EditionPickerOption? in
+                guard let info = promptEditionsByKey[key] else { return nil }
+                return EditionPickerOption(
+                    key: key,
+                    label: info.label,
+                    subtitle: "Available in \(info.count) \(info.count == 1 ? "volume" : "volumes")",
+                    isDefault: info.isDefault,
+                    isDownloaded: false
+                )
+            }
+            pickerRequest = PickerRequest(
+                title: label,
+                subtitle: "Multiple editions exist in \(series.title). Choose which edition(s) to queue.",
+                options: options,
+                mode: .download,
+                targetVolumes: targetVolumes
+            )
+        } else {
+            do {
+                for entry in directEnqueues {
+                    try environment.enqueueDownload(volume: entry.volume, editions: entry.editions)
+                }
+            } catch {
+                environment.lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func enqueueSelectedKeys(_ selectedKeys: [String], for targetVolumes: [Volume]) {
+        let keySet = Set(selectedKeys)
+        do {
+            for volume in targetVolumes {
+                let editions = comicEditions(for: volume)
+                let matching = editions.filter { keySet.contains($0.key) }
+                if !matching.isEmpty {
+                    try environment.enqueueDownload(volume: volume, editions: matching)
+                } else if editions.count == 1 {
+                    try environment.enqueueDownload(volume: volume, editions: editions)
+                }
+            }
+        } catch {
+            environment.lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func presentEditionReaderPicker(for volume: Volume, editions: [Edition]) {
+        let options = editions.map { edition in
+            EditionPickerOption(
+                key: edition.key,
+                label: edition.label,
+                subtitle: edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil,
+                isDefault: edition.isDefault,
+                isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
+            )
+        }
+        pickerRequest = PickerRequest(
+            title: volume.title,
+            subtitle: "Choose an edition to read.",
+            options: options,
+            mode: .openReader(activeEditionKey: volume.progress?.editionKey),
+            targetVolumes: [volume]
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func loadVolumes() {
+        do {
+            volumes = try environment.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: false)
+        } catch {
+            environment.lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func comicEditions(for volume: Volume) -> [Edition] {
+        environment.effectiveEditions(for: volume).filter { $0.mediaKind == .comic }
+    }
+
+    private var unreadVolumes: [Volume] {
+        volumes.filter { $0.progress?.isCompleted != true }
+    }
+
+    private var downloadedVolumeCount: Int {
+        volumes.filter { volume in
+            comicEditions(for: volume).contains {
+                environment.isEditionAvailableOffline(volume: volume, edition: $0)
+            }
+        }.count
+    }
+
+    private var nextReadableVolume: Volume? {
+        if let inProgress = volumes.first(where: { $0.progress != nil && $0.progress?.isCompleted == false }) {
+            return inProgress
+        }
+        return unreadVolumes.first ?? volumes.first
+    }
+
+    private var canDownloadRemote: Bool {
+        environment.source(id: series.sourceID)?.kind != .local
+    }
+
+    private func hasDownloadableEditions(in list: [Volume]) -> Bool {
+        list.contains { volume in
+            comicEditions(for: volume).contains { edition in
+                !environment.isEditionAvailableOffline(volume: volume, edition: edition)
+                    && !isActivelyDownloading(edition.downloadState)
+            }
+        }
+    }
+
+    private func isActivelyDownloading(_ state: DownloadState) -> Bool {
+        switch state {
+        case .queued, .downloading:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func volumeTitle(_ volume: Volume) -> String {
+        if let num = volume.volumeNumber {
+            let prefix = TaiyakuFormatters.volumeNumberText(num)
+            if volume.title.localizedCaseInsensitiveContains(prefix) {
+                return volume.title
+            }
+            return "\(prefix) · \(volume.title)"
+        }
+        return volume.title
+    }
+
+    private func volumeSubtitle(_ volume: Volume, editions: [Edition]) -> String? {
+        if let progress = volume.progress {
+            if progress.isCompleted {
+                return "Completed"
+            }
+            if progress.totalPages > 0 {
+                return "p. \(progress.pageIndex + 1) / \(progress.totalPages)"
+            }
+            return "p. \(progress.pageIndex + 1)"
+        }
+        if let pages = editions.first(where: \.isDefault)?.pageCount ?? editions.first?.pageCount, pages > 0 {
+            return "\(pages) pages"
+        }
+        return nil
+    }
+
+    private func sourceIcon(_ kind: SourceKind) -> String {
+        switch kind {
+        case .taiyaku: return "books.vertical.fill"
+        case .opds: return "globe"
+        case .local: return "folder"
+        }
+    }
+}
+#endif

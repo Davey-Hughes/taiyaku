@@ -1,0 +1,1321 @@
+import Foundation
+import Testing
+import ZIPFoundation
+@testable import AppUI
+import ArchiveReader
+import CoreModels
+import DownloadEngine
+import OPDSClient
+import Storage
+import TaiyakuAPI
+
+private final class CapturingTransport: DownloadTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (DownloadTransportEvent) -> Void)?
+    private var _startedRequests: [DownloadRequest] = []
+
+    var startedRequests: [DownloadRequest] {
+        lock.withLock { _startedRequests }
+    }
+
+    func setEventHandler(_ handler: (@Sendable (DownloadTransportEvent) -> Void)?) {
+        lock.withLock { self.handler = handler }
+    }
+
+    func startDownload(_ request: DownloadRequest) {
+        lock.withLock { _startedRequests.append(request) }
+    }
+
+    func pauseDownload(id: String, completion: @escaping @Sendable (Data?) -> Void) {
+        completion(nil)
+    }
+
+    func cancelDownload(id: String) {}
+}
+
+private final class MockProgressURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var recordedSlots: [Int] = []
+    nonisolated(unsafe) private static var delayNanoseconds: UInt64 = 0
+
+    static func reset(delayNanoseconds: UInt64 = 0) {
+        lock.withLock {
+            recordedSlots = []
+            self.delayNanoseconds = delayNanoseconds
+        }
+    }
+
+    static func snapshotSlots() -> [Int] {
+        lock.withLock { recordedSlots }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let body = readBody(from: request)
+        let delay = Self.lock.withLock { Self.delayNanoseconds }
+
+        DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(delay))) { [weak self] in
+            guard let self else { return }
+            if let body,
+               let payload = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body)
+            {
+                Self.lock.withLock {
+                    Self.recordedSlots.append(payload.slot)
+                }
+            }
+            let response = HTTPURLResponse(
+                url: self.request.url!,
+                statusCode: 204,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+
+    private func readBody(from request: URLRequest) -> Data? {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let bufferSize = 1024
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: bufferSize)
+            if count > 0 {
+                data.append(buffer, count: count)
+            } else {
+                break
+            }
+        }
+        return data
+    }
+}
+
+@Suite("AppUITests", .serialized)
+struct AppUITests {
+    @Test("Editing a Basic-auth source preserves saved password when password field is empty")
+    func testBasicAuthEditPreservesSavedPassword() {
+        let existing = SourceCredentials.basic(username: "alice", password: "s3cr3t-password")
+
+        // Unchanged username + empty password preserves existing credentials without replacing.
+        let unchanged = SourceCredentialResolver.resolve(
+            mode: .basic,
+            apiKey: "",
+            username: "alice",
+            password: "",
+            existing: existing
+        )
+        #expect(unchanged.shouldReplace == false)
+        #expect(unchanged.effectiveCredentials == existing)
+
+        // Updated username + empty password reuses saved password instead of overwriting with "".
+        let renamedUser = SourceCredentialResolver.resolve(
+            mode: .basic,
+            apiKey: "",
+            username: "bob",
+            password: "",
+            existing: existing
+        )
+        #expect(renamedUser.shouldReplace == true)
+        #expect(renamedUser.effectiveCredentials == .basic(username: "bob", password: "s3cr3t-password"))
+
+        // Explicit new password replaces stored password.
+        let newPassword = SourceCredentialResolver.resolve(
+            mode: .basic,
+            apiKey: "",
+            username: "alice",
+            password: "new-password",
+            existing: existing
+        )
+        #expect(newPassword.shouldReplace == true)
+        #expect(newPassword.effectiveCredentials == .basic(username: "alice", password: "new-password"))
+
+        // Switching to None explicitly clears credentials.
+        let cleared = SourceCredentialResolver.resolve(
+            mode: .none,
+            apiKey: "",
+            username: "alice",
+            password: "",
+            existing: existing
+        )
+        #expect(cleared.shouldReplace == true)
+        #expect(cleared.effectiveCredentials == nil)
+
+        // API key preservation when left blank on edit.
+        let existingKey = SourceCredentials.apiKey("tyk_original")
+        let keptKey = SourceCredentialResolver.resolve(
+            mode: .apiKey,
+            apiKey: "",
+            username: "",
+            password: "",
+            existing: existingKey
+        )
+        #expect(keptKey.shouldReplace == false)
+        #expect(keptKey.effectiveCredentials == existingKey)
+    }
+
+    @Test("Non-ASCII local CBZ filenames produce distinct seriesIDs and storage directories")
+    @MainActor
+    func testNonASCIILocalCBZImportDoesNotCollide() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-local-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cbz1 = tempRoot.appendingPathComponent("よつばと! 01.cbz")
+        let cbz2 = tempRoot.appendingPathComponent("ワンピース 01.cbz")
+        try makeMinimalCBZ(at: cbz1)
+        try makeMinimalCBZ(at: cbz2)
+
+        let db = try DatabaseManager.inMemory()
+        let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            localStorageDirectory: storageDir,
+            userDefaults: defaults
+        )
+
+        let imported = try await env.importLocalCBZFiles([cbz1, cbz2])
+        #expect(imported == 2)
+        #expect(env.series.count == 2)
+
+        let seriesIDs = Set(env.series.map(\.id))
+        #expect(seriesIDs.count == 2)
+
+        let seriesTitles = Set(env.series.map(\.title))
+        #expect(seriesTitles == Set(["よつばと! 01", "ワンピース 01"]))
+
+        var archivePaths = Set<String>()
+        for series in env.series {
+            let volumes = try env.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: false)
+            #expect(volumes.count == 1)
+            if let path = volumes[0].editions.first?.remoteURL?.path {
+                archivePaths.insert(path)
+                #expect(FileManager.default.fileExists(atPath: path))
+            }
+        }
+        #expect(archivePaths.count == 2)
+    }
+
+    @Test("Resuming a paused persisted download after relaunch supplies fresh Authorization header")
+    @MainActor
+    func testResumePausedDownloadReattachesAuthHeader() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalogStore = CatalogStore(database: db)
+        let downloadStore = DownloadStore(database: db)
+
+        let source = Source(
+            id: "taiyaku-1",
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://taiyaku.example.com"),
+            authRef: "source.taiyaku-1"
+        )
+        try catalogStore.upsertSources([source])
+
+        let remoteURL = URL(string: "https://taiyaku.example.com/api/works/vol-1/jp/download")!
+        try downloadStore.enqueue(
+            sourceID: source.id,
+            volumeID: "vol-1",
+            editionKey: "jp",
+            remoteURL: remoteURL
+        )
+        try downloadStore.updateState(
+            sourceID: source.id,
+            volumeID: "vol-1",
+            editionKey: "jp",
+            state: .paused
+        )
+
+        // Simulate fresh app launch: DownloadManager reloads paused row with authHeader == nil.
+        let transport = CapturingTransport()
+        let manager = DownloadManager(downloadStore: downloadStore, transport: transport)
+        let creds = InMemoryCredentialProvider(initial: [
+            "source.taiyaku-1": .apiKey("tyk_test_secret"),
+        ])
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: manager,
+            credentials: creds,
+            userDefaults: defaults
+        )
+
+        let id = DownloadManager.downloadID(sourceID: source.id, volumeID: "vol-1", editionKey: "jp")
+        let record = try #require(manager.record(for: id))
+        try env.resumeDownload(record: record)
+
+        #expect(transport.startedRequests.count == 1)
+        #expect(transport.startedRequests[0].authHeader == SourceCredentials.apiKey("tyk_test_secret").authorizationHeaderValue)
+    }
+
+    @Test("Rapid saveProgress debounces remote PUTs and avoids mid-swipe dataVersion reloads")
+    @MainActor
+    func testSaveProgressDebouncesAndAvoidsMidSwipeReload() async throws {
+        MockProgressURLProtocol.reset()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockProgressURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let catalogStore = CatalogStore(database: db)
+        let source = Source(
+            id: "taiyaku-1",
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://taiyaku.example.com"),
+            authRef: "source.taiyaku-1"
+        )
+        try catalogStore.upsertSources([source])
+        let series = Series(id: "s1", sourceID: source.id, title: "Test Series", volumeCount: 1, unreadCount: 1)
+        let edition = Edition(id: "v1:jp", key: "jp", label: "JP", pageCount: 20, isDefault: true, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: source.id, seriesID: "s1", title: "Vol 1", editions: [edition])
+        try catalogStore.upsertCatalog(sourceID: source.id, series: [series], volumes: [volume], editions: [edition])
+
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: InMemoryCredentialProvider(initial: ["source.taiyaku-1": .apiKey("tyk_123")]),
+            userDefaults: defaults,
+            urlSession: session,
+            progressSyncDebounceInterval: .milliseconds(60)
+        )
+
+        let versionBeforeSwipes = env.dataVersion
+
+        // Simulate rapid page swipes 1 -> 2 -> 3 -> 4 -> 5.
+        for page in 1...5 {
+            env.saveProgress(
+                ReadingProgress(volumeID: "v1", editionKey: "jp", pageIndex: page, totalPages: 20),
+                sourceID: source.id,
+                seriesID: "s1",
+                refreshUI: false,
+                debounceSync: true
+            )
+        }
+
+        // Mid-swipe: no full reloadFromStore() churn occurred, yet SQLite already holds page 5.
+        #expect(env.dataVersion == versionBeforeSwipes)
+        let stored = try env.progressStore.fetchProgress(volumeID: "v1", editionKey: "jp")
+        #expect(stored?.pageIndex == 5)
+
+        // Wait for debounced remote sync — only the latest slot (5) should be PUT.
+        await env.waitForPendingProgressSyncs()
+        #expect(MockProgressURLProtocol.snapshotSlots() == [5])
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+
+        // Finishing reader session refreshes continueReading and bumps dataVersion once.
+        env.finishReaderSession(seriesID: "s1")
+        #expect(env.dataVersion == versionBeforeSwipes + 1)
+        #expect(env.continueReading.first?.id == "v1")
+        #expect(env.continueReading.first?.progress?.pageIndex == 5)
+    }
+
+    @Test("CoverImageCacheKey changes on credential update without exposing secret")
+    func testCoverImageCacheKeyFingerprintsCredentials() {
+        let url = URL(string: "https://taiyaku.example.com/api/cover/1")!
+        let authA = SourceCredentials.apiKey("tyk_secret_alpha").authorizationHeaderValue
+        let authB = SourceCredentials.apiKey("tyk_secret_beta").authorizationHeaderValue
+
+        let idNone = CoverImageCacheKey.taskIdentifier(url: url, authHeader: nil)
+        let idA = CoverImageCacheKey.taskIdentifier(url: url, authHeader: authA)
+        let idB = CoverImageCacheKey.taskIdentifier(url: url, authHeader: authB)
+
+        #expect(idNone != idA)
+        #expect(idA != idB)
+        #expect(!idA.contains("tyk_secret_alpha"))
+        #expect(!idA.contains(authA))
+
+        let keyA = CoverImageCacheKey.cacheKey(url: url, authHeader: authA)
+        let keyB = CoverImageCacheKey.cacheKey(url: url, authHeader: authB)
+        #expect(keyA != nil)
+        #expect(keyA != keyB)
+        #expect(CoverImageCacheKey.cacheKey(url: nil, authHeader: authA) == nil)
+    }
+
+    @Test("Indexed OPDS volumes stream online via readingOrder, PSE, or manifest hydration and reset completed pages")
+    @MainActor
+    func testIndexedOPDSVolumesStreamOnlineAndResetCompleted() async throws {
+        let host = "opds-stream-\(UUID().uuidString.lowercased()).local"
+        let pageBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02, 0x03])
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/manifest.json" {
+                let json = """
+                {
+                  "metadata": { "title": "Manifest Book", "identifier": "pub-manifest", "numberOfPages": 2 },
+                  "readingOrder": [
+                    { "href": "/m/0.png", "type": "image/png" },
+                    { "href": "/m/1.png", "type": "image/png" }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/divina+json"])!,
+                    Data(json.utf8)
+                )
+            }
+            if url.path.hasPrefix("/m/") || url.path.hasPrefix("/pse/") || url.path.hasPrefix("/order/") {
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Basic dXNlcjpwYXNz")
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!,
+                    pageBytes
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let creds = InMemoryCredentialProvider(initial: [
+            "source.opds-1": .basic(username: "user", password: "pass"),
+        ])
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: creds,
+            userDefaults: defaults,
+            urlSession: session
+        )
+        let source = Source(
+            id: "opds-1",
+            kind: .opds,
+            name: "Komga",
+            baseURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            authRef: "source.opds-1"
+        )
+        try env.catalogStore.upsertSources([source])
+
+        let pseEdition = Edition(
+            id: "opds-1:vol:pse:default",
+            key: "default",
+            label: "CBZ",
+            pageCount: 5,
+            isDefault: true,
+            volumeID: "opds-1:vol:pse",
+            remoteURL: URL(string: "https://\(host)/dl/pse.cbz")!,
+            streamMetadata: OPDSStreamMetadata(
+                pseStreamTemplate: "https://\(host)/pse/{pageNumber}",
+                psePageCount: 5,
+                pseZeroBased: true
+            )
+        )
+        let pseVol = Volume(id: "opds-1:vol:pse", sourceID: source.id, seriesID: "opds-1:ser:1", title: "PSE", editions: [pseEdition])
+
+        let manifestEdition = Edition(
+            id: "opds-1:vol:man:default",
+            key: "default",
+            label: "CBZ",
+            pageCount: 0,
+            isDefault: true,
+            volumeID: "opds-1:vol:man",
+            remoteURL: URL(string: "https://\(host)/dl/man.cbz")!,
+            streamMetadata: OPDSStreamMetadata(manifestURL: URL(string: "https://\(host)/manifest.json")!)
+        )
+        let manVol = Volume(id: "opds-1:vol:man", sourceID: source.id, seriesID: "opds-1:ser:1", title: "Manifest", editions: [manifestEdition])
+
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [Series(id: "opds-1:ser:1", sourceID: source.id, title: "Series 1")],
+            volumes: [pseVol, manVol],
+            editions: [pseEdition, manifestEdition]
+        )
+        env.reloadFromStore()
+
+        // Direct PSE streaming via makePageProvider without downloading archive.
+        let pseProvider = env.makePageProvider(for: pseVol, edition: pseEdition)
+        #expect(pseProvider is OPDSRemotePageProvider)
+        #expect(pseProvider?.pageCount == 5)
+        #expect(try await pseProvider?.pageData(at: 2) == pageBytes)
+
+        // Manifest-only OPDS volume hydrates asynchronously then provides OPDSRemotePageProvider.
+        #expect(env.makePageProvider(for: manVol, edition: manifestEdition) == nil)
+        let hydratedEdition = try await env.hydrateOPDSManifest(for: manVol, edition: manifestEdition)
+        #expect(hydratedEdition.pageCount == 2)
+        let hydratedProvider = env.makePageProvider(for: manVol, edition: hydratedEdition)
+        #expect(hydratedProvider is OPDSRemotePageProvider)
+        #expect(hydratedProvider?.pageCount == 2)
+        #expect(try await hydratedProvider?.pageData(at: 1) == pageBytes)
+
+        // openOPDSPublication resets initialPage to 0 when saved progress is completed.
+        let completedPubID = "pub-completed"
+        let completedVolID = "\(source.id):vol:\(completedPubID)"
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: completedVolID, editionKey: "default", pageIndex: 11, totalPages: 12, isCompleted: true),
+            needsSync: false
+        )
+        let pub = OPDSPublication(
+            id: completedPubID,
+            title: "Completed OPDS",
+            pageCount: 12,
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://\(host)/pse/%7BpageNumber%7D")!,
+                    hrefTemplate: "https://\(host)/pse/{pageNumber}",
+                    type: "image/jpeg",
+                    rels: ["http://vaemendis.net/opds-pse/stream"],
+                    templated: true,
+                    pageCount: 12
+                ),
+            ]
+        )
+        try await env.openOPDSPublication(pub, source: source)
+        #expect(env.activeReaderSession?.initialPage == 0)
+    }
+
+    @Test("Taiyaku two-way reconciliation, spread slots, completion end observation, and multi-server isolation")
+    @MainActor
+    func testTaiyakuReconciliationAndMultiServerIsolation() async throws {
+        let host = "taiyaku-sync-\(UUID().uuidString.lowercased()).local"
+        let putPayloads = AppUITestBox<[TaiyakuPutProgressRequestDTO]>([])
+        let requestedPaths = AppUITestBox<[String]>([])
+
+        let sidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Shared Work", "reading": "rtl" },
+          "editions": {
+            "raw": {
+              "label": "Japanese Raw",
+              "members": [{ "path": "raw.cbz", "sha256": "deadbeef", "pages": 10 }],
+              "spreads": [4]
+            },
+            "novel": {
+              "label": "Bonus Novel",
+              "members": [{ "path": "novel.epub", "sha256": "epubhash", "pages": 120 }],
+              "spreads": [],
+              "book": true
+            }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+
+        let progressJSON = AppUITestBox<String>("""
+        {
+          "positions": [
+            { "edition": "raw", "slot": 6, "updated": "2026-12-13 04:00:00" }
+          ]
+        }
+        """)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            requestedPaths.modify { $0.append("\(request.httpMethod ?? "GET") \(url.path)") }
+            if request.httpMethod == "GET" && url.path == "/api/works/shared-slug" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(sidecarJSON.utf8)
+                )
+            }
+            if request.httpMethod == "GET" && url.path == "/api/works/shared-slug/progress" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(progressJSON.get().utf8)
+                )
+            }
+            if request.httpMethod == "PUT" && url.path == "/api/works/shared-slug/progress" {
+                if let body = AppUITestURLProtocol.readBody(from: request),
+                   let dto = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body)
+                {
+                    putPayloads.modify { $0.append(dto) }
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            userDefaults: defaults,
+            urlSession: session,
+            progressSyncDebounceInterval: .milliseconds(20)
+        )
+        let sourceA = Source(id: "src-a", kind: .taiyaku, name: "Alpha", baseURL: URL(string: "https://\(host)")!)
+        let sourceB = Source(id: "src-b", kind: .taiyaku, name: "Beta", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([sourceA, sourceB])
+
+        let volAID = TaiyakuClient.volumeID(sourceID: sourceA.id, slug: "shared-slug")
+        let volBID = TaiyakuClient.volumeID(sourceID: sourceB.id, slug: "shared-slug")
+        let edA = Edition(id: TaiyakuClient.editionID(sourceID: sourceA.id, slug: "shared-slug", key: "raw"), key: "raw", label: "Raw", pageCount: 0, isDefault: true, volumeID: volAID)
+        let leakedBookEd = Edition(id: TaiyakuClient.editionID(sourceID: sourceA.id, slug: "shared-slug", key: "novel"), key: "novel", label: "Novel", pageCount: 0, isDefault: false, mediaKind: .comic, volumeID: volAID)
+        let edB = Edition(id: TaiyakuClient.editionID(sourceID: sourceB.id, slug: "shared-slug", key: "raw"), key: "raw", label: "Raw", pageCount: 10, isDefault: true, volumeID: volBID)
+
+        let volA = Volume(id: volAID, sourceID: sourceA.id, seriesID: "src-a:series:1", title: "Shared A", editions: [edA, leakedBookEd])
+        let volB = Volume(id: volBID, sourceID: sourceB.id, seriesID: "src-b:series:1", title: "Shared B", editions: [edB])
+        try env.catalogStore.upsertCatalog(
+            sourceID: sourceA.id,
+            series: [Series(id: "src-a:series:1", sourceID: sourceA.id, title: "Alpha Series")],
+            volumes: [volA],
+            editions: [edA, leakedBookEd]
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: sourceB.id,
+            series: [Series(id: "src-b:series:1", sourceID: sourceB.id, title: "Beta Series")],
+            volumes: [volB],
+            editions: [edB]
+        )
+        env.reloadFromStore()
+
+        // 1. Remote slot 6 (after spread page 4) reconciles to pageIndex 5 when no local progress exists,
+        //    and leaked EPUB edition (`book: true`) is filtered out of v1 comic editions!
+        let prep1 = try await env.prepareTaiyakuReader(for: volA, currentEditions: [edA, leakedBookEd])
+        #expect(prep1.resolvedEditionKey == "raw")
+        #expect(prep1.resolvedPageIndex == 5)
+        #expect(prep1.comicEditions.map(\.key) == ["raw"])
+        #expect(try env.progressStore.fetchProgress(volumeID: volAID, editionKey: "raw")?.pageIndex == 5)
+        // Server B has zero progress leakage from Server A.
+        #expect(try env.progressStore.fetchProgress(volumeID: volBID, editionKey: "raw") == nil)
+        // Routes always use raw slug (`shared-slug`), never namespaced ID.
+        #expect(requestedPaths.get().allSatisfy { !$0.contains("src-a:work:") })
+
+        // 2. Newer local progress wins over older remote progress.
+        let newerLocalDate = Date(timeIntervalSince1970: 2_000_000_000) // year 2033 > 2026
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: volAID, editionKey: "raw", pageIndex: 8, totalPages: 10, isCompleted: false, updatedAt: newerLocalDate),
+            needsSync: false
+        )
+        let prep2 = try await env.prepareTaiyakuReader(for: volA, currentEditions: prep1.comicEditions)
+        #expect(prep2.resolvedPageIndex == 8)
+
+        // 3. Completed server position resets resolvedPageIndex to 0 while preserving completion.
+        progressJSON.set("""
+        {
+          "positions": [
+            {
+              "edition": "raw",
+              "slot": 10,
+              "updated": "2099-01-01 00:00:00",
+              "end": { "kind": "comic", "at": { "sha256": "deadbeef", "nth": 0, "page": 9 } }
+            }
+          ]
+        }
+        """)
+        let prep3 = try await env.prepareTaiyakuReader(for: volA, currentEditions: prep1.comicEditions)
+        #expect(prep3.resolvedPageIndex == 0)
+        #expect(try env.progressStore.fetchProgress(volumeID: volAID, editionKey: "raw")?.isCompleted == true)
+
+        // 4. markVolume(completed: true) on a volume with pageCount == 0 hydrates detail and sends final spread slot + `end` observation!
+        let zeroCountVol = Volume(
+            id: volBID,
+            sourceID: sourceB.id,
+            seriesID: "src-b:series:1",
+            title: "Shared B",
+            editions: [Edition(id: edB.id, key: "raw", label: "Raw", pageCount: 0, isDefault: true, volumeID: volBID)]
+        )
+        env.markVolume(zeroCountVol, completed: true)
+        await env.waitForPendingProgressSyncs()
+
+        let sent = try #require(putPayloads.get().last)
+        #expect(sent.edition == "raw")
+        #expect(sent.slot == 10) // 10 pages with spread at page 4 -> 11 slots (0...10)
+        #expect(sent.at == TaiyakuMemberPageDTO(sha256: "deadbeef", nth: 0, page: 9, half: nil))
+        #expect(sent.end == TaiyakuEndObservationDTO(kind: "comic", at: sent.at))
+        let repairedLocal = try #require(try env.progressStore.fetchProgress(volumeID: volBID, editionKey: "raw"))
+        #expect(repairedLocal.totalPages == 10)
+        #expect(repairedLocal.pageIndex == 9)
+        #expect(repairedLocal.isCompleted == true)
+    }
+
+    @Test("OPDS refresh recalculates unreadCount, catalog sync prunes deletions, and errors surface cleanly")
+    @MainActor
+    func testOPDSUnreadRefreshCatalogPruningAndOfflineErrors() async throws {
+        let host = "opds-refresh-\(UUID().uuidString.lowercased()).local"
+        let opdsFeedV1 = """
+        {
+          "metadata": { "title": "OPDS Catalog" },
+          "publications": [
+            {
+              "metadata": { "identifier": "b1", "title": "Manga Vol. 1", "belongsTo": { "series": { "name": "Manga", "identifier": "s1", "position": 1 } } },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/b1.cbz", "type": "application/vnd.comicbook+zip" }]
+            },
+            {
+              "metadata": { "identifier": "b2", "title": "Manga Vol. 2", "belongsTo": { "series": { "name": "Manga", "identifier": "s1", "position": 2 } } },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/b2.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let opdsFeedV2 = """
+        {
+          "metadata": { "title": "OPDS Catalog" },
+          "publications": [
+            {
+              "metadata": { "identifier": "b1", "title": "Manga Vol. 1", "belongsTo": { "series": { "name": "Manga", "identifier": "s1", "position": 1 } } },
+              "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/b1.cbz", "type": "application/vnd.comicbook+zip" }]
+            }
+          ]
+        }
+        """
+        let feedBody = AppUITestBox(opdsFeedV1)
+        let shouldFail = AppUITestBox(false)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if shouldFail.get() {
+                throw URLError(.notConnectedToInternet)
+            }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(feedBody.get().utf8)
+            )
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let opdsSource = Source(id: "opds-1", kind: .opds, name: "Komga", baseURL: URL(string: "https://\(host)/opds")!)
+        try env.catalogStore.upsertSources([opdsSource])
+
+        // Mark b1 completed BEFORE refreshing OPDS; refresh should set volumeCount=2, unreadCount=1 (not 0!).
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: "opds-1:vol:b1", editionKey: "default", pageIndex: 10, totalPages: 10, isCompleted: true),
+            needsSync: false
+        )
+        try await env.refreshSource(opdsSource)
+        #expect(env.series.count == 1)
+        #expect(env.series[0].volumeCount == 2)
+        #expect(env.series[0].unreadCount == 1)
+
+        // Second refresh where b2 was deleted on server prunes b2 locally.
+        feedBody.set(opdsFeedV2)
+        try await env.refreshSource(opdsSource)
+        let remainingVols = try env.catalogStore.fetchVolumes(seriesID: env.series[0].id, includeEPUB: false)
+        #expect(remainingVols.map(\.id) == ["opds-1:vol:b1"])
+
+        // Offline initial sync failure surfaces on lastErrorMessage via refreshSourceReportingError.
+        shouldFail.set(true)
+        await env.refreshSourceReportingError(opdsSource)
+        #expect(env.lastErrorMessage?.contains("Komga") == true)
+
+        // Offline prepareTaiyakuReader with pageCount == 0 throws instead of silently returning empty.
+        let offlineTaiyaku = Source(id: "tyk-off", kind: .taiyaku, name: "Offline", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([offlineTaiyaku])
+        let offlineVol = Volume(
+            id: "tyk-off:work:w1",
+            sourceID: offlineTaiyaku.id,
+            seriesID: "tyk-off:series:1",
+            title: "Offline Work",
+            editions: [Edition(id: "tyk-off:work:w1:raw", key: "raw", label: "Raw", pageCount: 0, isDefault: true, volumeID: "tyk-off:work:w1")]
+        )
+        env.reloadFromStore()
+        await #expect(throws: Error.self) {
+            _ = try await env.prepareTaiyakuReader(for: offlineVol, currentEditions: offlineVol.editions)
+        }
+    }
+
+    private func makeMinimalCBZ(at url: URL) throws {
+        let archive = try Archive(url: url, accessMode: .create)
+        let pngBytes = Data([
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ])
+        try archive.addEntry(
+            with: "001.png",
+            type: .file,
+            uncompressedSize: Int64(pngBytes.count),
+            provider: { position, size in
+                pngBytes.subdata(in: Int(position)..<Int(position) + size)
+            }
+        )
+    }
+
+    @Test("syncPendingProgress uses slot+end mapping and preserves needsSync when newer write lands in flight")
+    @MainActor
+    func testSyncPendingProgressAndStaleGuard() async throws {
+        let host = "taiyaku-pending-\(UUID().uuidString.lowercased()).local"
+        let (putStartedStream, putStartedCont) = AsyncStream<Void>.makeStream()
+        let allowPutFinish = DispatchSemaphore(value: 0)
+        let capturedSlots = AppUITestBox<[Int]>([])
+
+        let sidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Pending", "reading": "rtl" },
+          "editions": {
+            "raw": {
+              "label": "Raw",
+              "members": [{ "path": "raw.cbz", "sha256": "abc123", "pages": 6 }],
+              "spreads": [2]
+            }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if request.httpMethod == "GET" && url.path == "/api/works/pending-slug" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(sidecarJSON.utf8)
+                )
+            }
+            if request.httpMethod == "PUT" && url.path == "/api/works/pending-slug/progress" {
+                if let body = AppUITestURLProtocol.readBody(from: request),
+                   let dto = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body)
+                {
+                    capturedSlots.modify { $0.append(dto.slot) }
+                }
+                putStartedCont.yield()
+                _ = allowPutFinish.wait(timeout: .now() + 2)
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer {
+            putStartedCont.finish()
+            AppUITestURLProtocol.unregister(host: host)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            userDefaults: defaults,
+            urlSession: session,
+            progressSyncDebounceInterval: .milliseconds(50)
+        )
+        let source = Source(id: "s-pend", kind: .taiyaku, name: "Tyk", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "pending-slug")
+        let vol = Volume(
+            id: volID,
+            sourceID: source.id,
+            seriesID: "s-pend:series:1",
+            title: "Pending",
+            editions: [Edition(id: "\(volID):raw", key: "raw", label: "Raw", pageCount: 6, isDefault: true, volumeID: volID)]
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [Series(id: "s-pend:series:1", sourceID: source.id, title: "Pending Series")],
+            volumes: [vol],
+            editions: vol.editions
+        )
+        env.reloadFromStore()
+
+        let t1 = Date(timeIntervalSince1970: 1_000)
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: volID, editionKey: "raw", pageIndex: 3, totalPages: 6, isCompleted: false, updatedAt: t1),
+            needsSync: true
+        )
+
+        let syncTask = Task { @MainActor in
+            await env.syncPendingProgress()
+        }
+
+        // Wait until first PUT is in flight on background URLProtocol thread.
+        var iterator = putStartedStream.makeAsyncIterator()
+        _ = await iterator.next()
+
+        // While first PUT is in flight, a newer local write arrives!
+        let t2 = Date(timeIntervalSince1970: 1_010)
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: volID, editionKey: "raw", pageIndex: 4, totalPages: 6, isCompleted: false, updatedAt: t2),
+            needsSync: true
+        )
+        allowPutFinish.signal()
+        await syncTask.value
+
+        // Page 3 (after spread at page 2) mapped to slot 4, AND because t2 landed in flight, needsSync remains true!
+        #expect(capturedSlots.get() == [4])
+        #expect(try env.progressStore.fetchUnsyncedProgress().count == 1)
+        #expect(try env.progressStore.fetchUnsyncedProgress()[0].pageIndex == 4)
+
+        // Second sync drains t2 cleanly.
+        allowPutFinish.signal()
+        await env.syncPendingProgress()
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+    }
+
+    @Test("Add Source draft persists per kind across dismissals until explicitly cleared")
+    @MainActor
+    func testSourceEditorDraftPersistenceAndExplicitClear() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        #expect(!env.hasSourceEditorDraft(for: .taiyaku))
+        #expect(!env.hasSourceEditorDraft(for: .opds))
+
+        let tykDraft = SourceEditorDraft(
+            name: "Home",
+            urlText: "https://taiyaku.example.com",
+            authMode: .basic,
+            username: "alice",
+            password: "secret"
+        )
+        env.saveSourceEditorDraft(tykDraft, for: .taiyaku)
+        #expect(env.hasSourceEditorDraft(for: .taiyaku))
+        #expect(!env.hasSourceEditorDraft(for: .opds))
+        #expect(env.sourceEditorDraft(for: .taiyaku) == tykDraft)
+
+        env.clearSourceEditorDraft(for: .taiyaku)
+        #expect(!env.hasSourceEditorDraft(for: .taiyaku))
+        #expect(env.sourceEditorDraft(for: .taiyaku) == .empty(for: .taiyaku))
+
+        // Saving an empty draft removes any stale entry.
+        env.saveSourceEditorDraft(.empty(for: .opds), for: .opds)
+        #expect(!env.hasSourceEditorDraft(for: .opds))
+    }
+
+    @Test("Taiyaku refresh flushes pending offline progress before fetching catalog unread counts")
+    @MainActor
+    func testTaiyakuRefreshFlushesPendingProgressBeforeFetchingCatalog() async throws {
+        let host = "taiyaku-refresh-order-\(UUID().uuidString.lowercased()).local"
+        let hasSyncedCompletion = AppUITestBox(false)
+        let requestLog = AppUITestBox<[String]>([])
+
+        let sidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Vol 1", "reading": "rtl" },
+          "editions": {
+            "raw": {
+              "label": "Raw",
+              "members": [{ "path": "raw.cbz", "sha256": "deadbeef", "pages": 10 }],
+              "spreads": []
+            }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            requestLog.modify { $0.append("\(method) \(url.path)") }
+
+            if method == "GET" && url.path == "/api/works/vol-1" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(sidecarJSON.utf8)
+                )
+            }
+            if method == "PUT" && url.path == "/api/works/vol-1/progress" {
+                if let body = AppUITestURLProtocol.readBody(from: request),
+                   let dto = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body),
+                   dto.end != nil
+                {
+                    hasSyncedCompletion.set(true)
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if method == "GET" && url.path == "/api/library/series" {
+                let unread = hasSyncedCompletion.get() ? 0 : 1
+                let json = """
+                {
+                  "series": [
+                    { "id": 42, "title": "Offline Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": \(unread) }
+                  ],
+                  "unfiled": []
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            if method == "GET" && url.path == "/api/library/series/42" {
+                let unread = hasSyncedCompletion.get() ? 0 : 1
+                let isUnread = unread > 0 ? "true" : "false"
+                let json = """
+                {
+                  "series": { "id": 42, "title": "Offline Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": \(unread) },
+                  "works": [
+                    {
+                      "id": 1,
+                      "slug": "vol-1",
+                      "title": "Vol 1",
+                      "volume": 1,
+                      "aligned": false,
+                      "pages": 10,
+                      "opens": "rtl",
+                      "unread": \(isUnread),
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 10, "missing": 0 }]
+                    }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-1", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "vol-1")
+        let edition = Edition(
+            id: TaiyakuClient.editionID(sourceID: source.id, slug: "vol-1", key: "raw"),
+            key: "raw",
+            label: "Raw",
+            pageCount: 10,
+            isDefault: true,
+            volumeID: volID
+        )
+        let volume = Volume(id: volID, sourceID: source.id, seriesID: "tyk-1:series:42", title: "Vol 1", editions: [edition])
+        let series = Series(id: "tyk-1:series:42", sourceID: source.id, title: "Offline Series", volumeCount: 1, unreadCount: 0)
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: [volume],
+            editions: [edition]
+        )
+        // Simulate offline completion waiting to sync.
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: volID, editionKey: "raw", pageIndex: 9, totalPages: 10, isCompleted: true),
+            needsSync: true
+        )
+        env.reloadFromStore()
+
+        try await env.refreshSource(source)
+
+        let log = requestLog.get()
+        let putIndex = try #require(log.firstIndex(of: "PUT /api/works/vol-1/progress"))
+        let catalogIndex = try #require(log.firstIndex(of: "GET /api/library/series"))
+        #expect(putIndex < catalogIndex)
+        #expect(env.series.first?.unreadCount == 0)
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+    }
+
+    @Test("Taiyaku refresh awaits both in-flight markVolume sync tasks and concurrent syncPendingProgress")
+    @MainActor
+    func testTaiyakuRefreshAwaitsInFlightProgressSyncAndConcurrentFlush() async throws {
+        let host = "taiyaku-refresh-concurrent-\(UUID().uuidString.lowercased()).local"
+        let hasSyncedCompletion = AppUITestBox(false)
+        let requestLog = AppUITestBox<[String]>([])
+        let (putStartedStream, putStartedCont) = AsyncStream<Void>.makeStream()
+        let allowPutFinish = DispatchSemaphore(value: 0)
+
+        let sidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Vol 1", "reading": "rtl" },
+          "editions": {
+            "raw": {
+              "label": "Raw",
+              "members": [{ "path": "raw.cbz", "sha256": "deadbeef", "pages": 10 }],
+              "spreads": []
+            }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            requestLog.modify { $0.append("\(method) \(url.path)") }
+
+            if method == "GET" && url.path == "/api/works/vol-1" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(sidecarJSON.utf8)
+                )
+            }
+            if method == "PUT" && url.path == "/api/works/vol-1/progress" {
+                putStartedCont.yield()
+                _ = allowPutFinish.wait(timeout: .now() + 2)
+                if let body = AppUITestURLProtocol.readBody(from: request),
+                   let dto = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body)
+                {
+                    hasSyncedCompletion.set(dto.end != nil)
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if method == "GET" && url.path == "/api/library/series" {
+                let unread = hasSyncedCompletion.get() ? 0 : 1
+                let json = """
+                {
+                  "series": [
+                    { "id": 42, "title": "Concurrent Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": \(unread) }
+                  ],
+                  "unfiled": []
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            if method == "GET" && url.path == "/api/library/series/42" {
+                let unread = hasSyncedCompletion.get() ? 0 : 1
+                let isUnread = unread > 0 ? "true" : "false"
+                let json = """
+                {
+                  "series": { "id": 42, "title": "Concurrent Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": \(unread) },
+                  "works": [
+                    {
+                      "id": 1,
+                      "slug": "vol-1",
+                      "title": "Vol 1",
+                      "volume": 1,
+                      "aligned": false,
+                      "pages": 10,
+                      "opens": "rtl",
+                      "unread": \(isUnread),
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 10, "missing": 0 }]
+                    }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer {
+            putStartedCont.finish()
+            AppUITestURLProtocol.unregister(host: host)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            userDefaults: defaults,
+            urlSession: session,
+            progressSyncDebounceInterval: .milliseconds(50)
+        )
+        let source = Source(id: "tyk-conc", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "vol-1")
+        let edition = Edition(
+            id: TaiyakuClient.editionID(sourceID: source.id, slug: "vol-1", key: "raw"),
+            key: "raw",
+            label: "Raw",
+            pageCount: 10,
+            isDefault: true,
+            volumeID: volID
+        )
+        let volume = Volume(id: volID, sourceID: source.id, seriesID: "tyk-conc:series:42", title: "Vol 1", editions: [edition])
+        let series = Series(id: "tyk-conc:series:42", sourceID: source.id, title: "Concurrent Series", volumeCount: 1, unreadCount: 1)
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: [volume],
+            editions: [edition]
+        )
+        env.reloadFromStore()
+
+        var putIterator = putStartedStream.makeAsyncIterator()
+
+        // Case A: markVolume kicks off an in-flight progressSyncTasks entry; immediate refresh must await it.
+        env.markVolume(volume, completed: true)
+        _ = await putIterator.next()
+
+        let refreshA = Task { @MainActor in
+            try await env.refreshSource(source)
+        }
+        // Give refreshSource a chance to start; it must NOT fetch /api/library/series while PUT is blocked.
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(!requestLog.get().contains("GET /api/library/series"))
+
+        allowPutFinish.signal()
+        try await refreshA.value
+        #expect(env.series.first?.unreadCount == 0)
+
+        // Case B: concurrent syncPendingProgress() is already in flight; refreshSource must await it.
+        requestLog.set([])
+        hasSyncedCompletion.set(false)
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: volID, editionKey: "raw", pageIndex: 9, totalPages: 10, isCompleted: true),
+            needsSync: true
+        )
+
+        let bgFlush = Task { @MainActor in
+            await env.syncPendingProgress()
+        }
+        _ = await putIterator.next()
+
+        let refreshB = Task { @MainActor in
+            try await env.refreshSource(source)
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(!requestLog.get().contains("GET /api/library/series"))
+
+        allowPutFinish.signal()
+        await bgFlush.value
+        try await refreshB.value
+        #expect(env.series.first?.unreadCount == 0)
+    }
+}
+
+private final class AppUITestBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.withLock { value }
+    }
+
+    func set(_ newValue: Value) {
+        lock.withLock { value = newValue }
+    }
+
+    func modify(_ body: (inout Value) -> Void) {
+        lock.withLock { body(&value) }
+    }
+}
+
+private final class AppUITestURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    private static nonisolated(unsafe) var handlers: [String: Handler] = [:]
+
+    static func register(host: String, handler: @escaping Handler) {
+        lock.withLock { handlers[host] = handler }
+    }
+
+    static func unregister(host: String) {
+        lock.withLock { _ = handlers.removeValue(forKey: host) }
+    }
+
+    static func readBody(from request: URLRequest) -> Data? {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let bufferSize = 4096
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+        while stream.hasBytesAvailable {
+            let read = stream.read(buffer, maxLength: bufferSize)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let host = request.url?.host,
+              let handler = Self.lock.withLock({ Self.handlers[host] })
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let request = self.request
+        DispatchQueue.global().async { [self] in
+            do {
+                let (response, data) = try handler(request)
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+    }
+
+    override func stopLoading() {}
+}

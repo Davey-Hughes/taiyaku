@@ -1,0 +1,171 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "TaiyakuKit",
+    platforms: [
+        .iOS(.v17),
+        .macOS(.v14),
+    ],
+    products: [
+        .library(
+            name: "CoreModels",
+            targets: ["CoreModels"]
+        ),
+        .library(
+            name: "Storage",
+            targets: ["Storage"]
+        ),
+        .library(
+            name: "ArchiveReader",
+            targets: ["ArchiveReader"]
+        ),
+        .library(
+            name: "TaiyakuAPI",
+            targets: ["TaiyakuAPI"]
+        ),
+        .library(
+            name: "OPDSClient",
+            targets: ["OPDSClient"]
+        ),
+        .library(
+            name: "DownloadEngine",
+            targets: ["DownloadEngine"]
+        ),
+        .library(
+            name: "ReaderEngine",
+            targets: ["ReaderEngine"]
+        ),
+        .library(
+            name: "AppUI",
+            targets: ["AppUI"]
+        ),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
+        .package(url: "https://github.com/weichsel/ZIPFoundation.git", from: "0.9.19"),
+    ],
+    targets: [
+        .target(
+            name: "CoreModels"
+        ),
+        .target(
+            name: "Storage",
+            dependencies: [
+                "CoreModels",
+                .product(name: "GRDB", package: "GRDB.swift"),
+            ]
+        ),
+        .target(
+            name: "ArchiveReader",
+            dependencies: [
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ]
+        ),
+        .target(
+            name: "TaiyakuAPI",
+            dependencies: [
+                "CoreModels",
+                "ArchiveReader",
+            ]
+        ),
+        .target(
+            name: "OPDSClient",
+            dependencies: [
+                "CoreModels",
+                "ArchiveReader",
+            ]
+        ),
+        .target(
+            name: "DownloadEngine",
+            dependencies: [
+                "CoreModels",
+                "Storage",
+                "ArchiveReader",
+            ]
+        ),
+        .target(
+            name: "ReaderEngine",
+            dependencies: [
+                "CoreModels",
+                "ArchiveReader",
+                "TaiyakuAPI",
+            ]
+        ),
+        .target(
+            name: "AppUI",
+            dependencies: [
+                "CoreModels",
+                "Storage",
+                "ArchiveReader",
+                "TaiyakuAPI",
+                "OPDSClient",
+                "DownloadEngine",
+                "ReaderEngine",
+            ]
+        ),
+        .testTarget(
+            name: "CoreModelsTests",
+            dependencies: ["CoreModels"]
+        ),
+        .testTarget(
+            name: "StorageTests",
+            dependencies: ["Storage", "CoreModels"]
+        ),
+        .testTarget(
+            name: "ArchiveReaderTests",
+            dependencies: [
+                "ArchiveReader",
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ]
+        ),
+        .testTarget(
+            name: "TaiyakuAPITests",
+            dependencies: [
+                "TaiyakuAPI",
+                "CoreModels",
+                "ArchiveReader",
+            ]
+        ),
+        .testTarget(
+            name: "OPDSClientTests",
+            dependencies: [
+                "OPDSClient",
+                "CoreModels",
+                "ArchiveReader",
+            ]
+        ),
+        .testTarget(
+            name: "DownloadEngineTests",
+            dependencies: [
+                "DownloadEngine",
+                "CoreModels",
+                "Storage",
+                "ArchiveReader",
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ]
+        ),
+        .testTarget(
+            name: "ReaderEngineTests",
+            dependencies: [
+                "ReaderEngine",
+                "CoreModels",
+                "ArchiveReader",
+                "TaiyakuAPI",
+            ]
+        ),
+        .testTarget(
+            name: "AppUITests",
+            dependencies: [
+                "AppUI",
+                "CoreModels",
+                "Storage",
+                "ArchiveReader",
+                "OPDSClient",
+                "DownloadEngine",
+                "TaiyakuAPI",
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ]
+        ),
+    ]
+)
