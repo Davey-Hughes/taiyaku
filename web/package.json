@@ -24,7 +24,8 @@
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-router": "^8.3.0",
-    "taiyaku-wasm": "link:../crates/taiyaku-wasm/pkg"
+    "taiyaku-wasm": "link:../crates/taiyaku-wasm/pkg",
+    "uqr": "^0.1.3"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.7",

@@ -2680,6 +2680,38 @@
   overflow-wrap: anywhere;
 }
 
+/* The scannable QR code shown beside a newly minted key: fixed white ground
+   and black modules via tokens so cameras read it in both themes. */
+.account .secret-qr-wrap {
+  margin: 0 0 var(--space-3);
+}
+
+.account .secret-qr {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 168px;
+  height: 168px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--qr-ground);
+}
+
+.account .secret-qr-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.account .secret-qr-svg path {
+  fill: var(--qr-ink);
+}
+
+.account .secret-qr-caption {
+  margin: var(--space-1) 0 0;
+}
+
 /* The form that makes a key holds the visually hidden regions that say a
    key was made and what a press of its secret did, and Password's box holds
    the one beside its form that says a change worked (`Account.tsx`). Each

@@ -32,6 +32,7 @@ import { reasonOf, refusalOf } from './message'
 import { ABOUT, KEYS, SESSIONS, USERS } from './pageReads'
 import { DifferRoom, PasswordsDiffer } from './PasswordsDiffer'
 import { entryOf, invalidate, type Read, subscribe } from './reads'
+import { connectUri, qrSvg } from './qr'
 import { Refusal } from './Refusal'
 import { useFocusAfterRevoke } from './revokeFocus'
 import { PageHeader, PageLoading, Row, Section } from './settingsLayout'
@@ -700,6 +701,32 @@ export function Account(props: AccountProps) {
       </div>
     )
 
+  const qrOrigin =
+    (props.placement === 'page' ? props.catalogOrigin : undefined) ??
+    (typeof window !== 'undefined' ? window.location.origin : '')
+  const qr =
+    shown !== null && qrOrigin !== ''
+      ? qrSvg(connectUri(qrOrigin, shown.secret))
+      : null
+  const secretQr =
+    qr === null ? null : (
+      <div className="secret-qr-wrap">
+        <div className="secret-qr">
+          <svg
+            className="secret-qr-svg"
+            role="img"
+            aria-label="QR code for connecting Taiyaku iOS"
+            viewBox={`0 0 ${qr.size} ${qr.size}`}
+          >
+            <path d={qr.path} />
+          </svg>
+        </div>
+        <p className={`secret-qr-caption ${look.meta ?? ''}`.trim()}>
+          Scan in Taiyaku iOS to connect.
+        </p>
+      </div>
+    )
+
   // Beside the password form, and visually hidden, so that what it says
   // takes no room and moves nothing (the user's ruling of 2026-10-25).
   // Drawn with the screen, empty, so that the line is read when it lands in
@@ -924,6 +951,7 @@ export function Account(props: AccountProps) {
                 {keyRegions}
               </form>
               {secretBox}
+              {secretQr}
               {keys.length === 0 ? null : (
                 <ul className="settings-group">
                   {keys.map((key) => (
@@ -1048,6 +1076,7 @@ export function Account(props: AccountProps) {
               callout lies under the whole row. */}
               {keyRefusalCallout}
               {secretBox}
+              {secretQr}
               {keys.map((key) => (
                 <div key={key.id} className={look.row}>
                   <span>

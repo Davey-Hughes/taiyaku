@@ -116,6 +116,7 @@ public struct SourceEditorDraft: Sendable, Hashable {
     public var apiKey: String
     public var username: String
     public var password: String
+    public var deviceKeyName: String
 
     public init(
         name: String = "",
@@ -123,7 +124,8 @@ public struct SourceEditorDraft: Sendable, Hashable {
         authMode: SourceAuthMode,
         apiKey: String = "",
         username: String = "",
-        password: String = ""
+        password: String = "",
+        deviceKeyName: String = ""
     ) {
         self.name = name
         self.urlText = urlText
@@ -131,6 +133,7 @@ public struct SourceEditorDraft: Sendable, Hashable {
         self.apiKey = apiKey
         self.username = username
         self.password = password
+        self.deviceKeyName = deviceKeyName
     }
 
     public static func defaultAuthMode(for kind: SourceKind) -> SourceAuthMode {
@@ -147,7 +150,29 @@ public struct SourceEditorDraft: Sendable, Hashable {
             || !apiKey.isEmpty
             || !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !password.isEmpty
+            || !deviceKeyName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || authMode != Self.defaultAuthMode(for: kind)
+    }
+
+    /// Applies a scanned or pasted `TaiyakuConnectPayload` to this draft.
+    /// Switches auth mode to `.apiKey`, populates `apiKey`, clears any typed `password`,
+    /// updates `urlText` when present, and derives a default `name` from `serverURL.host`
+    /// only if `name` is currently blank.
+    public func applyingConnectPayload(_ payload: TaiyakuConnectPayload) -> SourceEditorDraft {
+        var updated = self
+        updated.authMode = .apiKey
+        updated.apiKey = payload.apiKey
+        updated.password = ""
+        if let serverURL = payload.serverURL {
+            updated.urlText = serverURL.absoluteString
+            if updated.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let host = serverURL.host,
+               !host.isEmpty
+            {
+                updated.name = host
+            }
+        }
+        return updated
     }
 }
 
@@ -213,6 +238,7 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable, Hashable {
 public enum AppEnvironmentError: LocalizedError, Sendable {
     case invalidURL
     case missingSource
+    case missingCredentials
     case unsupportedLocalArchive(String)
     case streamingUnavailable
 
@@ -222,6 +248,8 @@ public enum AppEnvironmentError: LocalizedError, Sendable {
             return "Enter a valid HTTP or HTTPS server URL."
         case .missingSource:
             return "The configured source for this item could not be found."
+        case .missingCredentials:
+            return "Enter both username and password to sign in."
         case .unsupportedLocalArchive(let name):
             return "“\(name)” does not contain any readable comic pages."
         case .streamingUnavailable:
@@ -493,6 +521,127 @@ public final class AppEnvironment {
     }
 
     // MARK: - Source Management & Sync
+
+    /// Default label for auto-minted Taiyaku API keys when the user leaves the device name blank.
+    public static var defaultDeviceKeyName: String {
+        #if canImport(UIKit)
+        let model = UIDevice.current.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.isEmpty ? "Taiyaku iOS" : "Taiyaku \(model)"
+        #else
+        return "Taiyaku iOS"
+        #endif
+    }
+
+    /// Mints a revocable `tyk_` API key via `POST /api/keys` using HTTP Basic credentials.
+    public func mintTaiyakuAPIKey(
+        baseURL: URL,
+        username: String,
+        password: String,
+        deviceName: String
+    ) async throws -> String {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDevice = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedKeyName = trimmedDevice.isEmpty ? Self.defaultDeviceKeyName : trimmedDevice
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: .basic(username: trimmedUser, password: password),
+            session: urlSession
+        )
+        return try await client.mintAPIKey(name: resolvedKeyName)
+    }
+
+    /// Saves a Taiyaku source. When `authMode == .basic` with a username and password, mints a
+    /// revocable `tyk_` API key via `POST /api/keys` first and stores only `.apiKey(secret)` —
+    /// never persisting the raw password.
+    @discardableResult
+    public func saveTaiyakuSourceWithAutoMint(
+        existingID: String? = nil,
+        name: String,
+        baseURL: URL,
+        authMode: SourceAuthMode,
+        apiKey: String = "",
+        username: String = "",
+        password: String = "",
+        deviceKeyName: String = ""
+    ) async throws -> Source {
+        let existingCredentials = existingID
+            .flatMap { source(id: $0) }
+            .flatMap { credentials(for: $0) }
+
+        switch authMode {
+        case .none:
+            return try saveSource(
+                existingID: existingID,
+                kind: .taiyaku,
+                name: name,
+                baseURL: baseURL,
+                sourceCredentials: nil,
+                replaceCredentials: true
+            )
+
+        case .apiKey:
+            let resolution = SourceCredentialResolver.resolve(
+                mode: .apiKey,
+                apiKey: apiKey,
+                username: "",
+                password: "",
+                existing: existingCredentials
+            )
+            return try saveSource(
+                existingID: existingID,
+                kind: .taiyaku,
+                name: name,
+                baseURL: baseURL,
+                sourceCredentials: resolution.effectiveCredentials,
+                replaceCredentials: resolution.shouldReplace
+            )
+
+        case .basic:
+            let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedUser.isEmpty && !password.isEmpty {
+                let mintedKey = try await mintTaiyakuAPIKey(
+                    baseURL: baseURL,
+                    username: trimmedUser,
+                    password: password,
+                    deviceName: deviceKeyName
+                )
+                return try saveSource(
+                    existingID: existingID,
+                    kind: .taiyaku,
+                    name: name,
+                    baseURL: baseURL,
+                    sourceCredentials: .apiKey(mintedKey),
+                    replaceCredentials: true
+                )
+            }
+
+            if let existingCredentials {
+                let isBlankSwitch = trimmedUser.isEmpty && password.isEmpty
+                let isUnchangedLegacyBasic: Bool
+                if case .basic(let savedUser, _) = existingCredentials,
+                   password.isEmpty,
+                   trimmedUser == savedUser
+                {
+                    isUnchangedLegacyBasic = true
+                } else {
+                    isUnchangedLegacyBasic = false
+                }
+
+                if isBlankSwitch || isUnchangedLegacyBasic {
+                    return try saveSource(
+                        existingID: existingID,
+                        kind: .taiyaku,
+                        name: name,
+                        baseURL: baseURL,
+                        sourceCredentials: existingCredentials,
+                        replaceCredentials: false
+                    )
+                }
+            }
+
+            throw AppEnvironmentError.missingCredentials
+        }
+    }
 
     public func testConnection(
         kind: SourceKind,

@@ -956,6 +956,212 @@ struct TaiyakuAPITests {
         #expect(uniqueWorksTimestamps.count == 1)
     }
 
+    @Test func testConnectPayloadParseValidURIsAndBareAPIKey() throws {
+        let standard = try TaiyakuConnectPayload.parse(
+            "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_secret123"
+        )
+        #expect(standard.serverURL == URL(string: "https://taiyaku.example.com"))
+        #expect(standard.apiKey == "tyk_secret123")
+
+        let lanPort = try TaiyakuConnectPayload.parse(
+            "taiyaku://connect?url=http%3A%2F%2F100.64.0.1%3A8484&key=tyk_lan_42"
+        )
+        #expect(lanPort.serverURL == URL(string: "http://100.64.0.1:8484"))
+        #expect(lanPort.apiKey == "tyk_lan_42")
+
+        let subpath = try TaiyakuConnectPayload.parse(
+            "taiyaku://connect?url=https%3A%2F%2Fhost%2Ftaiyaku&key=tyk_subpath"
+        )
+        #expect(subpath.serverURL == URL(string: "https://host/taiyaku"))
+        #expect(subpath.apiKey == "tyk_subpath")
+
+        let trailingSlash = try TaiyakuConnectPayload.parse(
+            "  \ntaiyaku://connect?url=https%3A%2F%2Fhost%2Ftaiyaku%2F&key=tyk_trailing\n  "
+        )
+        #expect(trailingSlash.serverURL == URL(string: "https://host/taiyaku"))
+        #expect(trailingSlash.apiKey == "tyk_trailing")
+
+        let rootTrailingSlash = try TaiyakuConnectPayload.parse(
+            "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com%2F&key=tyk_root"
+        )
+        #expect(rootTrailingSlash.serverURL == URL(string: "https://taiyaku.example.com"))
+        #expect(rootTrailingSlash.apiKey == "tyk_root")
+
+        let bareKey = try TaiyakuConnectPayload.parse(" \n\t tyk_secret123 \n ")
+        #expect(bareKey.serverURL == nil)
+        #expect(bareKey.apiKey == "tyk_secret123")
+    }
+
+    @Test func testConnectPayloadParseRejectsInvalidPayloads() {
+        #expect(throws: TaiyakuConnectPayloadError.invalidServerURL) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?url=javascript%3Aalert(1)&key=tyk_secret123"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidServerURL) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?url=ftp%3A%2F%2Fhost&key=tyk_secret123"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidServerURL) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?url=host-without-scheme&key=tyk_secret123"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidServerURL) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?url=https%3A%2F%2F&key=tyk_secret123"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidServerURL) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?key=tyk_secret123"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidAPIKey) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?url=https%3A%2F%2Fhost"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidAPIKey) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?url=https%3A%2F%2Fhost&key=not_a_key"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidAPIKey) {
+            _ = try TaiyakuConnectPayload.parse(
+                "taiyaku://connect?url=https%3A%2F%2Fhost&key=tyk_"
+            )
+        }
+        #expect(throws: TaiyakuConnectPayloadError.invalidAPIKey) {
+            _ = try TaiyakuConnectPayload.parse("tyk_")
+        }
+        #expect(throws: TaiyakuConnectPayloadError.unsupportedPayload) {
+            _ = try TaiyakuConnectPayload.parse("https://taiyaku.example.com")
+        }
+        #expect(throws: TaiyakuConnectPayloadError.unsupportedPayload) {
+            _ = try TaiyakuConnectPayload.parse("random qr text")
+        }
+        #expect(throws: TaiyakuConnectPayloadError.unsupportedPayload) {
+            _ = try TaiyakuConnectPayload.parse("   \n  ")
+        }
+    }
+
+    @Test func testMintAPIKeySendsBasicAuthAndReturnsSecret() async throws {
+        let capturedMethod = LockedBox<String?>(nil)
+        let capturedPath = LockedBox<String?>(nil)
+        let capturedAuth = LockedBox<String?>(nil)
+        let capturedContentType = LockedBox<String?>(nil)
+        let capturedBody = LockedBox<Data?>(nil)
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            capturedMethod.set(request.httpMethod)
+            capturedPath.set(url.path)
+            capturedAuth.set(request.value(forHTTPHeaderField: "Authorization"))
+            capturedContentType.set(request.value(forHTTPHeaderField: "Content-Type"))
+            capturedBody.set(self.readBody(from: request))
+
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(#"{"secret":"tyk_minted_abc123"}"#.utf8))
+        }
+        defer { cleanup() }
+
+        let credentials = TaiyakuCredentials.basic(username: "alice", password: "pw")
+        let client = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)/taiyaku/")!,
+            credentials: credentials,
+            session: session
+        )
+
+        let secret = try await client.mintAPIKey(name: "  Taiyaku iPad  ")
+        #expect(secret == "tyk_minted_abc123")
+        #expect(capturedMethod.get() == "POST")
+        #expect(capturedPath.get() == "/taiyaku/api/keys")
+        #expect(capturedAuth.get() == credentials.authorizationHeaderValue)
+        #expect(capturedContentType.get()?.contains("application/json") == true)
+        let bodyData = try #require(capturedBody.get())
+        let jsonObject = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(jsonObject["name"] as? String == "Taiyaku iPad")
+    }
+
+    @Test func testMintAPIKeyRejectsEmptyNameAndPropagatesAuthAndStatusErrors() async throws {
+        let requestCount = LockedBox<Int>(0)
+        let nextStatus = LockedBox<Int>(401)
+        let nextBody = LockedBox<String>("unauthorized")
+
+        let (session, host, cleanup) = makeMockSession { request in
+            requestCount.set(requestCount.get() + 1)
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: nextStatus.get(),
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (response, Data(nextBody.get().utf8))
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)")!,
+            credentials: .basic(username: "alice", password: "wrong"),
+            session: session
+        )
+
+        await #expect(throws: TaiyakuAPIError.httpStatus(400, "Key name cannot be empty")) {
+            _ = try await client.mintAPIKey(name: "   \n\t  ")
+        }
+        #expect(requestCount.get() == 0)
+
+        nextStatus.set(401)
+        nextBody.set("unauthorized")
+        await #expect(throws: TaiyakuAPIError.unauthorized) {
+            _ = try await client.mintAPIKey(name: "Taiyaku iPad")
+        }
+
+        nextStatus.set(403)
+        nextBody.set("keys cannot mint keys")
+        await #expect(throws: TaiyakuAPIError.httpStatus(403, "keys cannot mint keys")) {
+            _ = try await client.mintAPIKey(name: "Taiyaku iPad")
+        }
+
+        nextStatus.set(500)
+        nextBody.set("server error")
+        await #expect(throws: TaiyakuAPIError.httpStatus(500, "server error")) {
+            _ = try await client.mintAPIKey(name: "Taiyaku iPad")
+        }
+    }
+
+    @Test func testMintAPIKeyRejectsMalformedSecretResponse() async throws {
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(#"{"secret":"bad_prefix"}"#.utf8))
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)")!,
+            credentials: .basic(username: "alice", password: "pw"),
+            session: session
+        )
+
+        await #expect(throws: TaiyakuAPIError.invalidResponse) {
+            _ = try await client.mintAPIKey(name: "Taiyaku iPad")
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeMockSession(
