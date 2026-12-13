@@ -1977,6 +1977,410 @@ struct AppUITests {
         #expect(provider is CBZArchiveReader)
         #expect(provider?.pageCount == 1)
     }
+
+    @Test("SourceEditorDraft.applyingConnectPayload populates API key auth, URL, and fallback name")
+    func testSourceEditorDraftApplyingConnectPayload() throws {
+        let fullPayload = try TaiyakuConnectPayload.parse(
+            "taiyaku://connect?url=https%3A%2F%2Fmanga.example.com%3A8080%2F&key=tyk_abc12345"
+        )
+
+        // Blank draft gets authMode = .apiKey, URL, API key, host-derived name, and clears password.
+        var blank = SourceEditorDraft.empty(for: .taiyaku)
+        blank.authMode = .basic
+        blank.password = "stale-secret"
+        let fromBlank = blank.applyingConnectPayload(fullPayload)
+        #expect(fromBlank.authMode == .apiKey)
+        #expect(fromBlank.apiKey == "tyk_abc12345")
+        #expect(fromBlank.urlText == "https://manga.example.com:8080")
+        #expect(fromBlank.name == "manga.example.com")
+        #expect(fromBlank.password.isEmpty)
+
+        // User-typed name is preserved when scanning a full connect payload.
+        let namedDraft = SourceEditorDraft(
+            name: "Home Server",
+            urlText: "https://old.example.com",
+            authMode: .none
+        )
+        let fromNamed = namedDraft.applyingConnectPayload(fullPayload)
+        #expect(fromNamed.name == "Home Server")
+        #expect(fromNamed.urlText == "https://manga.example.com:8080")
+        #expect(fromNamed.authMode == .apiKey)
+        #expect(fromNamed.apiKey == "tyk_abc12345")
+        #expect(fromNamed.password.isEmpty)
+
+        // Bare tyk_ scan preserves existing URL and name while updating authMode, apiKey, and clearing password.
+        let barePayload = try TaiyakuConnectPayload.parse("tyk_barekey999")
+        let withURL = SourceEditorDraft(
+            name: "My Server",
+            urlText: "https://existing.example.com",
+            authMode: .basic,
+            username: "alice",
+            password: "typed-password"
+        )
+        let fromBare = withURL.applyingConnectPayload(barePayload)
+        #expect(fromBare.name == "My Server")
+        #expect(fromBare.urlText == "https://existing.example.com")
+        #expect(fromBare.authMode == .apiKey)
+        #expect(fromBare.apiKey == "tyk_barekey999")
+        #expect(fromBare.password.isEmpty)
+
+        // deviceKeyName defaults empty and counts as draft content when set.
+        var emptyDraft = SourceEditorDraft.empty(for: .taiyaku)
+        #expect(emptyDraft.deviceKeyName.isEmpty)
+        #expect(!emptyDraft.hasContent(for: .taiyaku))
+        emptyDraft.deviceKeyName = "Living Room iPad"
+        #expect(emptyDraft.hasContent(for: .taiyaku))
+    }
+
+    @Test("AppEnvironment.mintTaiyakuAPIKey calls POST /api/keys with Basic auth and returns minted secret")
+    @MainActor
+    func testMintTaiyakuAPIKeyCallsEndpointWithBasicAuth() async throws {
+        let host = "taiyaku-mint-\(UUID().uuidString.lowercased()).local"
+        let capturedAuth = AppUITestBox<[String]>([])
+        let capturedNames = AppUITestBox<[String]>([])
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if request.httpMethod == "POST" && url.path == "/api/keys" {
+                if let auth = request.value(forHTTPHeaderField: "Authorization") {
+                    capturedAuth.modify { $0.append(auth) }
+                }
+                if let body = AppUITestURLProtocol.readBody(from: request),
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let name = obj["name"] as? String
+                {
+                    capturedNames.modify { $0.append(name) }
+                }
+                let json = #"{"id":1,"name":"Test","prefix":"tyk_mint","secret":"tyk_minted_secret_01"}"#
+                return (
+                    HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let baseURL = URL(string: "https://\(host)")!
+
+        let secret = try await env.mintTaiyakuAPIKey(
+            baseURL: baseURL,
+            username: "alice",
+            password: "s3cr3t-password",
+            deviceName: "Study iPad"
+        )
+        #expect(secret == "tyk_minted_secret_01")
+        #expect(capturedAuth.get() == [SourceCredentials.basic(username: "alice", password: "s3cr3t-password").authorizationHeaderValue])
+        #expect(capturedNames.get() == ["Study iPad"])
+
+        // Blank deviceName falls back to default device key name.
+        _ = try await env.mintTaiyakuAPIKey(
+            baseURL: baseURL,
+            username: "alice",
+            password: "s3cr3t-password",
+            deviceName: "   "
+        )
+        #expect(capturedNames.get().last == AppEnvironment.defaultDeviceKeyName)
+        #expect(AppEnvironment.defaultDeviceKeyName.hasPrefix("Taiyaku "))
+    }
+
+    @Test("saveTaiyakuSourceWithAutoMint mints API key and stores only .apiKey, never raw password")
+    @MainActor
+    func testSaveTaiyakuSourceWithAutoMintPersistsOnlyAPIKey() async throws {
+        let host = "taiyaku-automint-ok-\(UUID().uuidString.lowercased()).local"
+        let mintCallCount = AppUITestBox(0)
+        let capturedBodyName = AppUITestBox<String?>(nil)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if request.httpMethod == "POST" && url.path == "/api/keys" {
+                mintCallCount.modify { $0 += 1 }
+                #expect(
+                    request.value(forHTTPHeaderField: "Authorization")
+                        == SourceCredentials.basic(username: "alice", password: "raw-password").authorizationHeaderValue
+                )
+                if let body = AppUITestURLProtocol.readBody(from: request),
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let name = obj["name"] as? String
+                {
+                    capturedBodyName.set(name)
+                }
+                let json = #"{"id":7,"name":"Desk iPad","prefix":"tyk_auto","secret":"tyk_automint_secret_77"}"#
+                return (
+                    HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let creds = InMemoryCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: creds,
+            userDefaults: defaults,
+            urlSession: session
+        )
+
+        let saved = try await env.saveTaiyakuSourceWithAutoMint(
+            name: "Home Taiyaku",
+            baseURL: URL(string: "https://\(host)")!,
+            authMode: .basic,
+            username: "alice",
+            password: "raw-password",
+            deviceKeyName: "Desk iPad"
+        )
+
+        #expect(mintCallCount.get() == 1)
+        #expect(capturedBodyName.get() == "Desk iPad")
+        #expect(env.sources.count == 1)
+        #expect(env.sources[0].id == saved.id)
+        let authRef = try #require(saved.authRef)
+        let stored = try #require(try creds.credentials(for: authRef))
+        #expect(stored == .apiKey("tyk_automint_secret_77"))
+    }
+
+    @Test("saveTaiyakuSourceWithAutoMint does not save source or credentials when POST /api/keys fails")
+    @MainActor
+    func testSaveTaiyakuSourceWithAutoMintFailureIsolation() async throws {
+        let host = "taiyaku-automint-fail-\(UUID().uuidString.lowercased()).local"
+        let statusCode = AppUITestBox(401)
+        let shouldThrowNetworkError = AppUITestBox(false)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if shouldThrowNetworkError.get() {
+                throw URLError(.cannotConnectToHost)
+            }
+            let code = statusCode.get()
+            return (
+                HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!,
+                Data("error".utf8)
+            )
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let creds = RecordingCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: creds,
+            userDefaults: defaults,
+            urlSession: session
+        )
+
+        // 401, 400, 403, 500, and network errors: throw, save no source, store no credentials.
+        for code in [401, 400, 403, 500] {
+            statusCode.set(code)
+            await #expect(throws: Error.self) {
+                _ = try await env.saveTaiyakuSourceWithAutoMint(
+                    name: "Bad Auth \(code)",
+                    baseURL: URL(string: "https://\(host)")!,
+                    authMode: .basic,
+                    username: "alice",
+                    password: "wrong-password",
+                    deviceKeyName: "My iPhone"
+                )
+            }
+            #expect(env.sources.isEmpty)
+            #expect(creds.savedEntries.isEmpty)
+        }
+
+        shouldThrowNetworkError.set(true)
+        await #expect(throws: Error.self) {
+            _ = try await env.saveTaiyakuSourceWithAutoMint(
+                name: "Offline",
+                baseURL: URL(string: "https://\(host)")!,
+                authMode: .basic,
+                username: "alice",
+                password: "secret-password",
+                deviceKeyName: "My iPhone"
+            )
+        }
+        #expect(env.sources.isEmpty)
+        #expect(creds.savedEntries.isEmpty)
+
+        // Missing password on new .basic source throws without saving anything.
+        shouldThrowNetworkError.set(false)
+        await #expect(throws: Error.self) {
+            _ = try await env.saveTaiyakuSourceWithAutoMint(
+                name: "Incomplete",
+                baseURL: URL(string: "https://\(host)")!,
+                authMode: .basic,
+                username: "alice",
+                password: "",
+                deviceKeyName: ""
+            )
+        }
+        #expect(env.sources.isEmpty)
+        #expect(creds.savedEntries.isEmpty)
+
+        // Failed auto-mint while editing an existing source preserves original source and API key.
+        let existing = try await env.saveTaiyakuSourceWithAutoMint(
+            name: "Existing",
+            baseURL: URL(string: "https://\(host)")!,
+            authMode: .apiKey,
+            apiKey: "tyk_keep_me"
+        )
+        statusCode.set(401)
+        await #expect(throws: Error.self) {
+            _ = try await env.saveTaiyakuSourceWithAutoMint(
+                existingID: existing.id,
+                name: "Should Not Rename",
+                baseURL: URL(string: "https://\(host)")!,
+                authMode: .basic,
+                username: "alice",
+                password: "bad-password",
+                deviceKeyName: "My iPad"
+            )
+        }
+        #expect(env.source(id: existing.id)?.name == "Existing")
+        #expect(env.credentials(for: existing) == .apiKey("tyk_keep_me"))
+        #expect(creds.savedEntries.count == 1)
+    }
+
+    @Test("Editing existing Taiyaku source preserves API key on blank fields and mints fresh key on Basic credentials")
+    @MainActor
+    func testEditExistingTaiyakuSourcePreservesKeyAndReMintsOnBasic() async throws {
+        let host = "taiyaku-edit-mint-\(UUID().uuidString.lowercased()).local"
+        let mintCallCount = AppUITestBox(0)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if request.httpMethod == "POST" && url.path == "/api/keys" {
+                mintCallCount.modify { $0 += 1 }
+                let json = #"{"id":9,"name":"Taiyaku iOS","prefix":"tyk_rot","secret":"tyk_rotated_999"}"#
+                return (
+                    HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let creds = InMemoryCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: creds,
+            userDefaults: defaults,
+            urlSession: session
+        )
+        let baseURL = URL(string: "https://\(host)")!
+
+        // Initial save with an explicit API key.
+        let initial = try await env.saveTaiyakuSourceWithAutoMint(
+            name: "Original",
+            baseURL: baseURL,
+            authMode: .apiKey,
+            apiKey: "tyk_original_111"
+        )
+        #expect(mintCallCount.get() == 0)
+        #expect(env.credentials(for: initial) == .apiKey("tyk_original_111"))
+
+        // 1. Edit existing with .apiKey and empty key preserves saved .apiKey without calling /api/keys.
+        let renamed = try await env.saveTaiyakuSourceWithAutoMint(
+            existingID: initial.id,
+            name: "Renamed",
+            baseURL: baseURL,
+            authMode: .apiKey,
+            apiKey: ""
+        )
+        #expect(mintCallCount.get() == 0)
+        #expect(renamed.name == "Renamed")
+        #expect(env.credentials(for: renamed) == .apiKey("tyk_original_111"))
+
+        // 2. Edit existing switching to .basic with empty username & password does NOT mint and preserves saved .apiKey.
+        let switchedEmpty = try await env.saveTaiyakuSourceWithAutoMint(
+            existingID: initial.id,
+            name: "Renamed Again",
+            baseURL: baseURL,
+            authMode: .basic,
+            username: "",
+            password: ""
+        )
+        #expect(mintCallCount.get() == 0)
+        #expect(switchedEmpty.name == "Renamed Again")
+        #expect(env.credentials(for: switchedEmpty) == .apiKey("tyk_original_111"))
+
+        // 3. Edit existing switching to .basic with username + password mints a fresh tyk_ key and replaces saved .apiKey.
+        let rotated = try await env.saveTaiyakuSourceWithAutoMint(
+            existingID: initial.id,
+            name: "Rotated",
+            baseURL: baseURL,
+            authMode: .basic,
+            username: "alice",
+            password: "new-password",
+            deviceKeyName: "Updated iPad"
+        )
+        #expect(mintCallCount.get() == 1)
+        #expect(rotated.name == "Rotated")
+        #expect(env.credentials(for: rotated) == .apiKey("tyk_rotated_999"))
+    }
+}
+
+private final class RecordingCredentialProvider: CredentialProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: SourceCredentials] = [:]
+    private var _savedEntries: [(String, SourceCredentials)] = []
+
+    var savedEntries: [(String, SourceCredentials)] {
+        lock.withLock { _savedEntries }
+    }
+
+    func credentials(for authRef: String) throws -> SourceCredentials? {
+        lock.withLock { storage[authRef] }
+    }
+
+    func saveCredentials(_ credentials: SourceCredentials, for authRef: String) throws {
+        lock.withLock {
+            storage[authRef] = credentials
+            _savedEntries.append((authRef, credentials))
+        }
+    }
+
+    func deleteCredentials(for authRef: String) throws {
+        lock.withLock {
+            _ = storage.removeValue(forKey: authRef)
+        }
+    }
 }
 
 private final class AppUITestBox<Value>: @unchecked Sendable {

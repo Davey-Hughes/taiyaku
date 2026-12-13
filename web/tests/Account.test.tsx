@@ -5,6 +5,7 @@ import { About } from '../src/About'
 import { Account } from '../src/Account'
 import type { Me } from '../src/api'
 import { GateContext } from '../src/gate'
+import { connectUri, qrSvg } from '../src/qr'
 import { ABOUT } from './support/about'
 import { deferred, flush } from './support/async'
 import { clipboardContext } from './support/clipboard'
@@ -2423,6 +2424,143 @@ describe('Account', () => {
         expect(host.querySelector('form')).toBeNull()
       })
     }
+  })
+
+  it('renders an inline QR code alongside the secret box on /account with catalogOrigin', async () => {
+    vi.stubGlobal(
+      'fetch',
+      server({
+        '/api/keys': () => json([]),
+        '/api/sessions': () => json([]),
+        'POST /api/keys': () => json({ secret: 'tyk_the-only-copy' }),
+      }),
+    )
+    const origin = 'https://taiyaku.example.com'
+    const host = mount(
+      <Account placement="page" catalogOrigin={origin} onSignedOut={noop} />,
+    )
+    await settle()
+
+    await submitted(host.querySelector(KEY_FORM))
+
+    expect(host.querySelector('.secret')?.textContent).toContain(
+      'tyk_the-only-copy',
+    )
+    const qrContainer = host.querySelector('.secret-qr')
+    expect(qrContainer).not.toBeNull()
+    const svg = qrContainer?.querySelector(
+      'svg.secret-qr-svg[role="img"][aria-label="QR code for connecting Taiyaku iOS"]',
+    )
+    expect(svg).not.toBeNull()
+    const path = svg?.querySelector('path')
+    const expected = qrSvg(connectUri(origin, 'tyk_the-only-copy'))
+    expect(svg?.getAttribute('viewBox')).toBe(
+      `0 0 ${expected.size} ${expected.size}`,
+    )
+    expect(path?.getAttribute('d')).toBe(expected.path)
+    expect(path?.getAttribute('d')?.length).toBeGreaterThan(0)
+    expect(host.textContent).toContain('Scan in Taiyaku iOS to connect.')
+    for (const el of host.querySelectorAll('[aria-live], [role="status"]')) {
+      expect(el.textContent ?? '').not.toContain('tyk_the-only-copy')
+    }
+    for (const el of host.querySelectorAll('[aria-label]')) {
+      expect(el.getAttribute('aria-label') ?? '').not.toContain(
+        'tyk_the-only-copy',
+      )
+    }
+  })
+
+  it('renders an inline QR code alongside the secret box in the reader Account panel', async () => {
+    vi.stubGlobal(
+      'fetch',
+      server({
+        '/api/keys': () => json([]),
+        '/api/sessions': () => json([]),
+        'POST /api/keys': () => json({ secret: 'tyk_the-only-copy' }),
+      }),
+    )
+    const host = mount(<Account visible onClose={noop} onSignedOut={noop} />)
+    await settle()
+
+    await submitted(host.querySelector(KEY_FORM))
+
+    expect(host.querySelector('.secret')?.textContent).toContain(
+      'tyk_the-only-copy',
+    )
+    const svg = host.querySelector(
+      '.secret-qr svg.secret-qr-svg[role="img"][aria-label="QR code for connecting Taiyaku iOS"]',
+    )
+    expect(svg).not.toBeNull()
+    const expected = qrSvg(
+      connectUri(window.location.origin, 'tyk_the-only-copy'),
+    )
+    expect(svg?.querySelector('path')?.getAttribute('d')).toBe(expected.path)
+    expect(host.textContent).toContain('Scan in Taiyaku iOS to connect.')
+  })
+
+  it('removes the QR code when the newly created key is revoked or the panel closes', async () => {
+    const keys = listedKeys(
+      [{ id: 1, name: 'Panels' }],
+      [{ id: 2, name: 'phone' }],
+    )
+    vi.stubGlobal('fetch', keys.server)
+    const pageHost = mount(
+      <Account
+        placement="page"
+        catalogOrigin="https://taiyaku.example.com"
+        onSignedOut={noop}
+      />,
+    )
+    await settle()
+
+    const keyName =
+      pageHost.querySelector<HTMLInputElement>('input[placeholder]')
+    if (!keyName) throw new Error('no key name box')
+    type(keyName, 'phone')
+    await submitted(pageHost.querySelector(KEY_FORM))
+    expect(
+      pageHost.querySelector(
+        'svg[role="img"][aria-label="QR code for connecting Taiyaku iOS"]',
+      ),
+    ).not.toBeNull()
+
+    await revoke(pageHost, 'phone')
+    expect(pageHost.querySelector('.secret')).toBeNull()
+    expect(
+      pageHost.querySelector(
+        'svg[role="img"][aria-label="QR code for connecting Taiyaku iOS"]',
+      ),
+    ).toBeNull()
+
+    vi.stubGlobal(
+      'fetch',
+      server({
+        '/api/keys': () => json([]),
+        '/api/sessions': () => json([]),
+        'POST /api/keys': () => json({ secret: 'tyk_the-only-copy' }),
+      }),
+    )
+    const panelHost = mount(
+      <Account visible onClose={noop} onSignedOut={noop} />,
+    )
+    await settle()
+    await submitted(panelHost.querySelector(KEY_FORM))
+    expect(
+      panelHost.querySelector(
+        'svg[role="img"][aria-label="QR code for connecting Taiyaku iOS"]',
+      ),
+    ).not.toBeNull()
+
+    rerender(<Account visible={false} onClose={noop} onSignedOut={noop} />)
+    await settle()
+    rerender(<Account visible={true} onClose={noop} onSignedOut={noop} />)
+    await settle()
+    expect(panelHost.querySelector('.secret')).toBeNull()
+    expect(
+      panelHost.querySelector(
+        'svg[role="img"][aria-label="QR code for connecting Taiyaku iOS"]',
+      ),
+    ).toBeNull()
   })
 })
 

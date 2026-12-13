@@ -820,6 +820,38 @@ button.reader-secret:hover {
   overflow-wrap: anywhere;
 }
 
+/* The scannable QR code shown beside a newly minted key in the dark reader
+ * panel: fixed light ground and dark modules for camera scannability. */
+.reader-dialog-panel .secret-qr-wrap {
+  margin-top: var(--space-2);
+}
+
+.reader-dialog-panel .secret-qr {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 168px;
+  height: 168px;
+  border: 1px solid var(--reader-hair);
+  border-radius: 0;
+  background: var(--qr-ground);
+}
+
+.reader-dialog-panel .secret-qr-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.reader-dialog-panel .secret-qr-svg path {
+  fill: var(--qr-ink);
+}
+
+.reader-dialog-panel .secret-qr-caption {
+  margin: var(--space-1) 0 0;
+}
+
 /* A failure inside a panel. `--danger` resolves to its dark value here
  * because `.reader` sets `color-scheme: dark`.
  *
