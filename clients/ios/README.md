@@ -6,6 +6,7 @@ Native iOS (iPhone and iPad) manga reader client for `taiyaku serve`, OPDS 2.0 /
 
 - macOS with Xcode 16+ / iOS 17+ SDK (verified with Xcode 27.2)
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
+- SVG renderer for the generated App Icon PNGs: either `web/` dependencies (`pnpm -C web install`, using `@resvg/resvg-js`) or `librsvg` (`brew install librsvg`)
 
 ## Unit Tests (SwiftPM)
 

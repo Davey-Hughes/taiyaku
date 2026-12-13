@@ -2467,3 +2467,177 @@ private final class AppUITestURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {}
 }
+
+@MainActor
+private final class FakeAppIconController: AppIconControlling {
+    var supportsAlternateIcons: Bool
+    var currentAlternateIconName: String?
+    var requestedIconNames: [String?] = []
+    var errorToThrow: (any Error)?
+
+    init(supportsAlternateIcons: Bool = true, currentAlternateIconName: String? = nil) {
+        self.supportsAlternateIcons = supportsAlternateIcons
+        self.currentAlternateIconName = currentAlternateIconName
+    }
+
+    func setAlternateIconName(_ iconName: String?) async throws {
+        requestedIconNames.append(iconName)
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        currentAlternateIconName = iconName
+    }
+}
+
+private struct FakeAppIconError: LocalizedError {
+    var errorDescription: String? { "Icon change failed" }
+}
+
+@MainActor
+private final class SuspendingAppIconController: AppIconControlling {
+    var supportsAlternateIcons = true
+    var currentAlternateIconName: String?
+    var requestedIconNames: [String?] = []
+    private var started = false
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func setAlternateIconName(_ iconName: String?) async throws {
+        requestedIconNames.append(iconName)
+        started = true
+        startWaiter?.resume()
+        startWaiter = nil
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+        }
+        currentAlternateIconName = iconName
+    }
+
+    func waitUntilStarted() async {
+        guard !started else { return }
+        await withCheckedContinuation { waiter in
+            self.startWaiter = waiter
+        }
+    }
+
+    func resumePending() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+@Suite("AppIconPicker")
+struct AppIconPickerTests {
+    @Test("Maps alternate icon names to curated options with safe default fallback")
+    func mapsAlternateIconNames() {
+        #expect(AppIconOption.from(alternateIconName: nil) == .shubun)
+        #expect(AppIconOption.from(alternateIconName: "AppIconShubunLight") == .shubunLight)
+        #expect(AppIconOption.from(alternateIconName: "AppIconShubunDark") == .shubunDark)
+        #expect(AppIconOption.from(alternateIconName: "AppIconHakubun") == .hakubun)
+        #expect(AppIconOption.from(alternateIconName: "AppIconHakubunLight") == .hakubunLight)
+        #expect(AppIconOption.from(alternateIconName: "AppIconHakubunDark") == .hakubunDark)
+        #expect(AppIconOption.from(alternateIconName: "AppIconShuhaku") == .shuhaku)
+        #expect(AppIconOption.from(alternateIconName: "AppIconShuhakuLight") == .shuhakuLight)
+        #expect(AppIconOption.from(alternateIconName: "AppIconShuhakuDark") == .shuhakuDark)
+        #expect(AppIconOption.from(alternateIconName: "AppIconBookplate") == .bookplate)
+        #expect(AppIconOption.from(alternateIconName: "AppIconBookplateLight") == .bookplateLight)
+        #expect(AppIconOption.from(alternateIconName: "AppIconBookplateDark") == .bookplateDark)
+        #expect(AppIconOption.from(alternateIconName: "UnknownIcon") == .shubun)
+
+        let groupedOptions = AppIconStyle.allCases.flatMap(\.options)
+        #expect(groupedOptions == AppIconOption.allCases)
+        #expect(AppIconOption.allCases.count == AppIconStyle.allCases.count * AppIconAppearance.allCases.count)
+
+        let uniqueNames = Set(AppIconOption.allCases.compactMap(\.alternateIconName))
+        #expect(uniqueNames.count == AppIconOption.allCases.count - 1)
+
+        for style in AppIconStyle.allCases {
+            #expect(!style.displayName.isEmpty)
+            #expect(!style.styleDescription.isEmpty)
+            for appearance in AppIconAppearance.allCases {
+                let option = AppIconOption.option(style: style, appearance: appearance)
+                #expect(option.style == style)
+                #expect(option.appearance == appearance)
+                #expect(AppIconOption.from(alternateIconName: option.alternateIconName) == option)
+                #expect(option.previewImageName == "AppIconPreview-\(option.rawValue)")
+                #expect(!option.displayName.isEmpty)
+                #expect(!option.subtitle.isEmpty)
+            }
+        }
+    }
+
+    @Test("Selecting an alternate icon updates selection and skips redundant requests")
+    @MainActor
+    func selectsAlternateAndPrimaryIcons() async {
+        let controller = FakeAppIconController()
+        let model = AppIconPickerModel(controller: controller)
+        #expect(model.selectedIcon == .shubun)
+
+        await model.select(.shubun)
+        #expect(controller.requestedIconNames.isEmpty)
+
+        await model.select(.hakubun)
+        #expect(model.selectedIcon == .hakubun)
+        #expect(controller.requestedIconNames == ["AppIconHakubun"])
+        #expect(model.errorMessage == nil)
+
+        await model.select(.shubun)
+        #expect(model.selectedIcon == .shubun)
+        #expect(controller.requestedIconNames == ["AppIconHakubun", nil])
+    }
+
+    @Test("Failed icon switch preserves active icon and clears error on next success")
+    @MainActor
+    func handlesSwitchError() async {
+        let controller = FakeAppIconController(currentAlternateIconName: "AppIconShuhaku")
+        controller.errorToThrow = FakeAppIconError()
+        let model = AppIconPickerModel(controller: controller)
+        #expect(model.selectedIcon == .shuhaku)
+
+        await model.select(.bookplate)
+        #expect(model.selectedIcon == .shuhaku)
+        #expect(model.isUpdating == false)
+        #expect(model.errorMessage == "Icon change failed")
+
+        // Subsequent successful switch clears errorMessage.
+        controller.errorToThrow = nil
+        await model.select(.bookplateDark)
+        #expect(model.selectedIcon == .bookplateDark)
+        #expect(model.isUpdating == false)
+        #expect(model.errorMessage == nil)
+    }
+
+    @Test("Concurrent select calls while an icon change is in flight are ignored")
+    @MainActor
+    func dropsReentrantSelectWhileUpdating() async {
+        let controller = SuspendingAppIconController()
+        let model = AppIconPickerModel(controller: controller)
+
+        let first = Task { await model.select(.hakubunLight) }
+        await controller.waitUntilStarted()
+        #expect(model.isUpdating == true)
+
+        await model.select(.bookplate)
+        #expect(controller.requestedIconNames == ["AppIconHakubunLight"])
+
+        controller.resumePending()
+        await first.value
+        #expect(model.isUpdating == false)
+        #expect(model.selectedIcon == .hakubunLight)
+    }
+
+    @Test("No-ops when device does not support alternate icons and refreshes external changes")
+    @MainActor
+    func unsupportedAndRefresh() async {
+        let controller = FakeAppIconController(supportsAlternateIcons: false)
+        let model = AppIconPickerModel(controller: controller)
+
+        await model.select(.bookplate)
+        #expect(controller.requestedIconNames.isEmpty)
+        #expect(model.selectedIcon == .shubun)
+
+        controller.currentAlternateIconName = "AppIconBookplate"
+        model.refresh()
+        #expect(model.selectedIcon == .bookplate)
+    }
+}
