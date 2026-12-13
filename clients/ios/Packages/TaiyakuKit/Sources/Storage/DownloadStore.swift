@@ -1,0 +1,307 @@
+import Foundation
+import CoreModels
+import GRDB
+
+/// Persisted download queue and offline file record keyed by `(sourceID, volumeID, editionKey)`.
+public struct DownloadRecord: Identifiable, Sendable, Hashable, Codable {
+    public var id: String { "\(sourceID):\(volumeID):\(editionKey)" }
+    public let sourceID: String
+    public let volumeID: String
+    public let editionKey: String
+    public var remoteURL: URL?
+    public var state: DownloadState
+    public var updatedAt: Date
+
+    public init(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String,
+        remoteURL: URL? = nil,
+        state: DownloadState,
+        updatedAt: Date = Date()
+    ) {
+        self.sourceID = sourceID
+        self.volumeID = volumeID
+        self.editionKey = editionKey
+        self.remoteURL = remoteURL
+        self.state = state
+        self.updatedAt = updatedAt
+    }
+}
+
+enum DownloadStateCodec {
+    struct Columns {
+        let stateKind: String
+        let bytesReceived: Int64
+        let totalBytes: Int64?
+        let localPath: String?
+        let byteSize: Int64
+        let errorReason: String?
+    }
+
+    static func encode(_ state: DownloadState) -> Columns {
+        switch state {
+        case .remote:
+            return Columns(
+                stateKind: "remote",
+                bytesReceived: 0,
+                totalBytes: nil,
+                localPath: nil,
+                byteSize: 0,
+                errorReason: nil
+            )
+        case .queued:
+            return Columns(
+                stateKind: "queued",
+                bytesReceived: 0,
+                totalBytes: nil,
+                localPath: nil,
+                byteSize: 0,
+                errorReason: nil
+            )
+        case let .downloading(bytesReceived, totalBytes):
+            return Columns(
+                stateKind: "downloading",
+                bytesReceived: bytesReceived,
+                totalBytes: totalBytes,
+                localPath: nil,
+                byteSize: 0,
+                errorReason: nil
+            )
+        case .paused:
+            return Columns(
+                stateKind: "paused",
+                bytesReceived: 0,
+                totalBytes: nil,
+                localPath: nil,
+                byteSize: 0,
+                errorReason: nil
+            )
+        case let .completed(localPath, byteSize):
+            return Columns(
+                stateKind: "completed",
+                bytesReceived: byteSize,
+                totalBytes: byteSize,
+                localPath: localPath,
+                byteSize: byteSize,
+                errorReason: nil
+            )
+        case let .failed(reason):
+            return Columns(
+                stateKind: "failed",
+                bytesReceived: 0,
+                totalBytes: nil,
+                localPath: nil,
+                byteSize: 0,
+                errorReason: reason
+            )
+        }
+    }
+
+    static func decode(from row: Row) -> DownloadState {
+        let kind: String = row["stateKind"]
+        switch kind {
+        case "remote":
+            return .remote
+        case "queued":
+            return .queued
+        case "downloading":
+            let bytesReceived: Int64 = row["bytesReceived"]
+            let totalBytes: Int64? = row["totalBytes"]
+            return .downloading(bytesReceived: bytesReceived, totalBytes: totalBytes)
+        case "paused":
+            return .paused
+        case "completed":
+            let localPath: String = row["localPath"] ?? ""
+            let byteSize: Int64 = row["byteSize"]
+            return .completed(localPath: localPath, byteSize: byteSize)
+        case "failed":
+            let reason: String = row["errorReason"] ?? "Download failed"
+            return .failed(reason: reason)
+        default:
+            return .remote
+        }
+    }
+}
+
+/// Manages the persistent download queue and offline storage accounting.
+public struct DownloadStore: Sendable {
+    private let database: DatabaseManager
+
+    public init(database: DatabaseManager) {
+        self.database = database
+    }
+
+    /// Enqueues an edition download (or resets an existing entry to `.queued`).
+    public func enqueue(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String,
+        remoteURL: URL? = nil
+    ) throws {
+        let cols = DownloadStateCodec.encode(.queued)
+        let now = Date().timeIntervalSince1970
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO downloads (
+                    sourceID, volumeID, editionKey, remoteURL,
+                    stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sourceID, volumeID, editionKey) DO UPDATE SET
+                    remoteURL = COALESCE(excluded.remoteURL, downloads.remoteURL),
+                    stateKind = excluded.stateKind,
+                    bytesReceived = excluded.bytesReceived,
+                    totalBytes = excluded.totalBytes,
+                    localPath = excluded.localPath,
+                    byteSize = excluded.byteSize,
+                    errorReason = excluded.errorReason,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [
+                    sourceID,
+                    volumeID,
+                    editionKey,
+                    remoteURL?.absoluteString,
+                    cols.stateKind,
+                    cols.bytesReceived,
+                    cols.totalBytes,
+                    cols.localPath,
+                    cols.byteSize,
+                    cols.errorReason,
+                    now,
+                ]
+            )
+        }
+    }
+
+    /// Updates the lifecycle state for a download entry (inserting it if absent).
+    public func updateState(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String,
+        state: DownloadState
+    ) throws {
+        let cols = DownloadStateCodec.encode(state)
+        let now = Date().timeIntervalSince1970
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO downloads (
+                    sourceID, volumeID, editionKey, remoteURL,
+                    stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sourceID, volumeID, editionKey) DO UPDATE SET
+                    stateKind = excluded.stateKind,
+                    bytesReceived = excluded.bytesReceived,
+                    totalBytes = excluded.totalBytes,
+                    localPath = excluded.localPath,
+                    byteSize = excluded.byteSize,
+                    errorReason = excluded.errorReason,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [
+                    sourceID,
+                    volumeID,
+                    editionKey,
+                    cols.stateKind,
+                    cols.bytesReceived,
+                    cols.totalBytes,
+                    cols.localPath,
+                    cols.byteSize,
+                    cols.errorReason,
+                    now,
+                ]
+            )
+        }
+    }
+
+    /// Removes the download file record without touching `reading_progress`.
+    public func deleteDownloadFileRecord(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String
+    ) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM downloads
+                WHERE sourceID = ? AND volumeID = ? AND editionKey = ?
+                """,
+                arguments: [sourceID, volumeID, editionKey]
+            )
+        }
+    }
+
+    /// Fetches a single download record if present.
+    public func fetchDownload(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String
+    ) throws -> DownloadRecord? {
+        try database.dbQueue.read { db in
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT sourceID, volumeID, editionKey, remoteURL,
+                       stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt
+                FROM downloads
+                WHERE sourceID = ? AND volumeID = ? AND editionKey = ?
+                """,
+                arguments: [sourceID, volumeID, editionKey]
+            )
+            return row.map(Self.decodeRecord(from:))
+        }
+    }
+
+    /// Returns all persisted download records, most recently updated first.
+    public func fetchAll() throws -> [DownloadRecord] {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT sourceID, volumeID, editionKey, remoteURL,
+                       stateKind, bytesReceived, totalBytes, localPath, byteSize, errorReason, updatedAt
+                FROM downloads
+                ORDER BY updatedAt DESC, sourceID ASC, volumeID ASC, editionKey ASC
+                """
+            )
+            return rows.map(Self.decodeRecord(from:))
+        }
+    }
+
+    /// Returns total completed download byte size grouped by `seriesID`.
+    public func storageBytesBySeries() throws -> [String: Int64] {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT v.seriesID AS seriesID, COALESCE(SUM(d.byteSize), 0) AS totalBytes
+                FROM downloads d
+                INNER JOIN volumes v ON v.id = d.volumeID AND v.sourceID = d.sourceID
+                WHERE d.stateKind = 'completed'
+                GROUP BY v.seriesID
+                """
+            )
+            var result: [String: Int64] = [:]
+            for row in rows {
+                let seriesID: String = row["seriesID"]
+                let totalBytes: Int64 = row["totalBytes"]
+                result[seriesID] = totalBytes
+            }
+            return result
+        }
+    }
+
+    private static func decodeRecord(from row: Row) -> DownloadRecord {
+        let remoteURLString: String? = row["remoteURL"]
+        return DownloadRecord(
+            sourceID: row["sourceID"],
+            volumeID: row["volumeID"],
+            editionKey: row["editionKey"],
+            remoteURL: remoteURLString.flatMap(URL.init(string:)),
+            state: DownloadStateCodec.decode(from: row),
+            updatedAt: Date(timeIntervalSince1970: row["updatedAt"])
+        )
+    }
+}

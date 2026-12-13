@@ -1,0 +1,132 @@
+import Foundation
+import CoreModels
+import GRDB
+
+/// Persists and queries reading progress per `(volumeID, editionKey)`.
+public struct ProgressStore: Sendable {
+    private let database: DatabaseManager
+
+    public init(database: DatabaseManager) {
+        self.database = database
+    }
+
+    /// Saves or updates reading progress for a volume and edition.
+    public func saveProgress(_ progress: ReadingProgress, needsSync: Bool = false) throws {
+        try database.dbQueue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO reading_progress (
+                    volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, needsSync
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(volumeID, editionKey) DO UPDATE SET
+                    pageIndex = excluded.pageIndex,
+                    totalPages = excluded.totalPages,
+                    isCompleted = excluded.isCompleted,
+                    updatedAt = excluded.updatedAt,
+                    needsSync = excluded.needsSync
+                """,
+                arguments: [
+                    progress.volumeID,
+                    progress.editionKey,
+                    progress.pageIndex,
+                    progress.totalPages,
+                    progress.isCompleted,
+                    progress.updatedAt.timeIntervalSince1970,
+                    needsSync,
+                ]
+            )
+        }
+    }
+
+    /// Fetches reading progress for a specific volume and edition.
+    public func fetchProgress(volumeID: String, editionKey: String) throws -> ReadingProgress? {
+        try database.dbQueue.read { db in
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt
+                FROM reading_progress
+                WHERE volumeID = ? AND editionKey = ?
+                """,
+                arguments: [volumeID, editionKey]
+            )
+            return row.map(Self.decodeProgress(from:))
+        }
+    }
+
+    /// Fetches all recorded progress entries for `volumeID`, newest `updatedAt` first.
+    public func fetchProgress(volumeID: String) throws -> [ReadingProgress] {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt
+                FROM reading_progress
+                WHERE volumeID = ?
+                ORDER BY updatedAt DESC, editionKey ASC
+                """,
+                arguments: [volumeID]
+            )
+            return rows.map(Self.decodeProgress(from:))
+        }
+    }
+
+    /// Returns all progress entries queued for server sync, oldest first.
+    public func fetchUnsyncedProgress() throws -> [ReadingProgress] {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt
+                FROM reading_progress
+                WHERE needsSync = 1
+                ORDER BY updatedAt ASC, volumeID ASC, editionKey ASC
+                """
+            )
+            return rows.map(Self.decodeProgress(from:))
+        }
+    }
+
+    /// Clears the `needsSync` flag after a successful server sync.
+    ///
+    /// When `ifUpdatedAtAtMost` is provided, rows written more recently stay marked `needsSync = 1`.
+    public func markSynced(
+        volumeID: String,
+        editionKey: String,
+        ifUpdatedAtAtMost expectedUpdatedAt: Date? = nil
+    ) throws {
+        try database.dbQueue.write { db in
+            if let expectedUpdatedAt {
+                // Allow 1 microsecond tolerance for Date <-> timeIntervalSince1970 IEEE-754 round-trip.
+                try db.execute(
+                    sql: """
+                    UPDATE reading_progress
+                    SET needsSync = 0
+                    WHERE volumeID = ? AND editionKey = ? AND updatedAt <= ?
+                    """,
+                    arguments: [volumeID, editionKey, expectedUpdatedAt.timeIntervalSince1970 + 1e-6]
+                )
+            } else {
+                try db.execute(
+                    sql: """
+                    UPDATE reading_progress
+                    SET needsSync = 0
+                    WHERE volumeID = ? AND editionKey = ?
+                    """,
+                    arguments: [volumeID, editionKey]
+                )
+            }
+        }
+    }
+
+    static func decodeProgress(from row: Row) -> ReadingProgress {
+        ReadingProgress(
+            volumeID: row["volumeID"],
+            editionKey: row["editionKey"],
+            pageIndex: row["pageIndex"],
+            totalPages: row["totalPages"],
+            isCompleted: row["isCompleted"],
+            updatedAt: Date(timeIntervalSince1970: row["updatedAt"])
+        )
+    }
+}

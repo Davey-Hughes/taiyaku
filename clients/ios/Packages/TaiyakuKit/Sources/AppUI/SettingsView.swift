@@ -1,0 +1,143 @@
+#if canImport(UIKit)
+import CoreModels
+import SwiftUI
+
+/// User preferences for reader defaults, multi-edition download policy, cache management,
+/// and application metadata.
+@MainActor
+public struct SettingsView: View {
+    @Environment(AppEnvironment.self) private var environment
+
+    @State private var cacheClearedBanner = false
+
+    private static let cacheLimitOptionsMB = [128, 256, 512, 1024]
+
+    public init() {}
+
+    private var offlineBytes: Int64 {
+        environment.downloadManager.downloads.values.reduce(0) { total, record in
+            if case let .completed(_, byteSize) = record.state {
+                return total + byteSize
+            }
+            return total
+        }
+    }
+
+    public var body: some View {
+        @Bindable var env = environment
+
+        Form {
+            Section {
+                Picker("Reading Direction", selection: $env.preferences.readingDirection) {
+                    Text("Right-to-Left (Manga)").tag(ReadingDirection.rtl)
+                    Text("Left-to-Right").tag(ReadingDirection.ltr)
+                }
+
+                Picker("Page Layout", selection: $env.preferences.layoutMode) {
+                    Text("Single Page").tag(PageLayoutMode.single)
+                    Text("2-Page Spread").tag(PageLayoutMode.doubleSpread)
+                    Text("Vertical Scroll").tag(PageLayoutMode.vertical)
+                }
+
+                Toggle("Regroup Spreads by Default", isOn: $env.preferences.regroupPagesDefault)
+            } header: {
+                Text("Reader Defaults")
+            } footer: {
+                Text("Regrouping shifts 2-page spreads by one page so cover-less volumes pair spreads cleanly.")
+            }
+
+            Section {
+                Picker("Multi-Edition Downloads", selection: $env.preferences.multiEditionDownloadPolicy) {
+                    Text("Always Prompt").tag(MultiEditionDownloadPolicy.prompt)
+                    Text("Default Edition Only").tag(MultiEditionDownloadPolicy.defaultOnly)
+                    Text("All Editions").tag(MultiEditionDownloadPolicy.allEditions)
+                }
+            } header: {
+                Text("Downloads")
+            } footer: {
+                Text(policyDescription(for: environment.preferences.multiEditionDownloadPolicy))
+            }
+
+            Section {
+                HStack {
+                    Text("Offline Downloads")
+                    Spacer()
+                    Text(TaiyakuFormatters.byteCount(offlineBytes))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                Picker("Image Cache Limit", selection: $env.preferences.imageCacheLimitMB) {
+                    ForEach(Self.cacheLimitOptionsMB, id: \.self) { mb in
+                        Text(mb >= 1024 ? "\(mb / 1024) GB" : "\(mb) MB").tag(mb)
+                    }
+                }
+
+                Button(role: .destructive) {
+                    environment.clearImageCache()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        cacheClearedBanner = true
+                    }
+                    Task {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            cacheClearedBanner = false
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label("Clear Image Cache", systemImage: "trash")
+                        Spacer()
+                        if cacheClearedBanner {
+                            Text("Cleared")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+            } header: {
+                Text("Storage & Cache")
+            } footer: {
+                Text("Clearing the image cache removes cached cover thumbnails and HTTP responses. Downloaded volumes are untouched.")
+            }
+
+            Section("About") {
+                HStack {
+                    Text("Version")
+                    Spacer()
+                    Text(appVersionDisplay)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                HStack {
+                    Text("Sources Connected")
+                    Spacer()
+                    Text("\(environment.sources.count)")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+        }
+        .navigationTitle("Settings")
+    }
+
+    private func policyDescription(for policy: MultiEditionDownloadPolicy) -> String {
+        switch policy {
+        case .prompt:
+            return "When a work has multiple comic editions (e.g. Japanese & English), ask which edition(s) to download."
+        case .defaultOnly:
+            return "Download only the default or currently active comic edition without prompting."
+        case .allEditions:
+            return "Automatically queue every comic edition of a work for offline edition switching."
+        }
+    }
+
+    private var appVersionDisplay: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let build = info?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+}
+#endif

@@ -1,0 +1,558 @@
+import Foundation
+
+/// Response body of `GET /api/library/series`.
+public struct TaiyakuLibraryGridDTO: Codable, Sendable, Equatable {
+    public let series: [TaiyakuSeriesCardDTO]
+    public let unfiled: [TaiyakuWorkCardDTO]
+
+    public init(series: [TaiyakuSeriesCardDTO], unfiled: [TaiyakuWorkCardDTO]) {
+        self.series = series
+        self.unfiled = unfiled
+    }
+}
+
+/// Series card returned by `GET /api/library/series`.
+public struct TaiyakuSeriesCardDTO: Codable, Sendable, Equatable {
+    public let id: Int
+    public let title: String
+    public let works: Int
+    public let editions: Int
+    public let aligned: Int
+    public let added: Int
+    public let unread: Int
+    public let cover: String?
+
+    public init(
+        id: Int,
+        title: String,
+        works: Int,
+        editions: Int,
+        aligned: Int,
+        added: Int,
+        unread: Int,
+        cover: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.works = works
+        self.editions = editions
+        self.aligned = aligned
+        self.added = added
+        self.unread = unread
+        self.cover = cover
+    }
+}
+
+/// Response body of `GET /api/library/series/{id}`.
+public struct TaiyakuSeriesDetailDTO: Codable, Sendable, Equatable {
+    public let series: TaiyakuSeriesCardDTO
+    public let works: [TaiyakuWorkCardDTO]
+
+    public init(series: TaiyakuSeriesCardDTO, works: [TaiyakuWorkCardDTO]) {
+        self.series = series
+        self.works = works
+    }
+}
+
+/// Edition card returned inside `TaiyakuWorkCardDTO` from `/api/library/*`.
+public struct TaiyakuEditionCardDTO: Codable, Sendable, Equatable {
+    public let key: String
+    public let label: String
+    public let members: Int
+    public let pages: Int
+    public let missing: Int
+    public let book: Bool?
+    public let cover: String?
+
+    public init(
+        key: String,
+        label: String,
+        members: Int,
+        pages: Int,
+        missing: Int,
+        book: Bool? = nil,
+        cover: String? = nil
+    ) {
+        self.key = key
+        self.label = label
+        self.members = members
+        self.pages = pages
+        self.missing = missing
+        self.book = book
+        self.cover = cover
+    }
+}
+
+/// Work card returned in `GET /api/library/series`'s `unfiled` list or `/api/library/home`.
+public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
+    public let id: Int
+    public let slug: String
+    public let title: String
+    public let volume: Double?
+    public let volumeEnd: Double?
+    public let aligned: Bool
+    public let pages: Int
+    public let opens: String
+    public let unread: Bool
+    public let editions: [TaiyakuEditionCardDTO]
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case slug
+        case title
+        case volume
+        case volumeEnd = "volume_end"
+        case aligned
+        case pages
+        case opens
+        case unread
+        case editions
+    }
+
+    public init(
+        id: Int,
+        slug: String,
+        title: String,
+        volume: Double? = nil,
+        volumeEnd: Double? = nil,
+        aligned: Bool,
+        pages: Int,
+        opens: String,
+        unread: Bool,
+        editions: [TaiyakuEditionCardDTO]
+    ) {
+        self.id = id
+        self.slug = slug
+        self.title = title
+        self.volume = volume
+        self.volumeEnd = volumeEnd
+        self.aligned = aligned
+        self.pages = pages
+        self.opens = opens
+        self.unread = unread
+        self.editions = editions
+    }
+}
+
+/// Summary item returned by `GET /api/works`.
+public struct TaiyakuWorkSummaryDTO: Codable, Sendable, Equatable {
+    public let slug: String
+    public let title: String
+    public let series: String?
+    public let volume: Double?
+    public let editions: [String]
+    public let cover: String?
+    public let book: Bool?
+
+    public init(
+        slug: String,
+        title: String,
+        series: String? = nil,
+        volume: Double? = nil,
+        editions: [String],
+        cover: String? = nil,
+        book: Bool? = nil
+    ) {
+        self.slug = slug
+        self.title = title
+        self.series = series
+        self.volume = volume
+        self.editions = editions
+        self.cover = cover
+        self.book = book
+    }
+}
+
+/// Reading order declared on a Taiyaku sidecar (`"rtl"` or `"ltr"`).
+public enum TaiyakuReadingDirection: String, Codable, Sendable, Equatable {
+    case rtl
+    case ltr
+}
+
+/// Top-level `work` metadata block in `GET /api/works/{slug}`.
+public struct TaiyakuWorkInfo: Codable, Sendable, Equatable {
+    public let title: String
+    public let reading: TaiyakuReadingDirection
+
+    public init(title: String, reading: TaiyakuReadingDirection) {
+        self.title = title
+        self.reading = reading
+    }
+}
+
+/// Single archive or directory member inside a sidecar edition.
+public struct TaiyakuMember: Codable, Sendable, Equatable {
+    public let path: String
+    public let sha256: String
+    public let pages: Int
+
+    public init(path: String, sha256: String, pages: Int) {
+        self.path = path
+        self.sha256 = sha256
+        self.pages = pages
+    }
+}
+
+/// Single slot entry produced by expanding an edition's pages and spread flags.
+public struct TaiyakuExpandedSlot: Sendable, Equatable {
+    public let page: Int
+    public let half: String?
+
+    public init(page: Int, half: String? = nil) {
+        self.page = page
+        self.half = half
+    }
+}
+
+/// Edition entry inside `GET /api/works/{slug}`.
+public struct TaiyakuSidecarEdition: Codable, Sendable, Equatable {
+    public let label: String
+    public let members: [TaiyakuMember]
+    public let spreads: [Int]
+    public let credits: [Int]
+    public let book: Bool?
+
+    public var totalPages: Int {
+        members.reduce(0) { $0 + $1.pages }
+    }
+
+    public var isBook: Bool {
+        if let book {
+            return book
+        }
+        return !members.isEmpty && members.allSatisfy { $0.path.lowercased().hasSuffix(".epub") }
+    }
+
+    /// Expands page indices into alignment/progress slots matching `taiyaku_core::slot::expand`.
+    public func expandedSlots(reading: TaiyakuReadingDirection) -> [TaiyakuExpandedSlot] {
+        let count = totalPages
+        guard count > 0 else { return [] }
+        let spreadSet = Set(spreads)
+        let firstHalf = reading == .rtl ? "right" : "left"
+        let secondHalf = reading == .rtl ? "left" : "right"
+
+        var slots: [TaiyakuExpandedSlot] = []
+        slots.reserveCapacity(count + spreadSet.count)
+        for page in 0..<count {
+            if spreadSet.contains(page) {
+                slots.append(TaiyakuExpandedSlot(page: page, half: firstHalf))
+                slots.append(TaiyakuExpandedSlot(page: page, half: secondHalf))
+            } else {
+                slots.append(TaiyakuExpandedSlot(page: page, half: nil))
+            }
+        }
+        return slots
+    }
+
+    /// Converts a server slot index into a 0-based page index.
+    public func pageIndex(forSlot slot: Int, reading: TaiyakuReadingDirection) -> Int {
+        let slots = expandedSlots(reading: reading)
+        guard !slots.isEmpty else { return max(0, slot) }
+        let clampedSlot = min(max(slot, 0), slots.count - 1)
+        return slots[clampedSlot].page
+    }
+
+    /// Converts a 0-based page index (or completion state) into a server slot index.
+    public func slotIndex(
+        forPage pageIndex: Int,
+        isCompleted: Bool = false,
+        reading: TaiyakuReadingDirection
+    ) -> Int? {
+        let slots = expandedSlots(reading: reading)
+        guard !slots.isEmpty, totalPages > 0 else { return nil }
+        if isCompleted {
+            return slots.count - 1
+        }
+        let clampedPage = min(max(pageIndex, 0), totalPages - 1)
+        return slots.firstIndex { $0.page == clampedPage } ?? (slots.count - 1)
+    }
+
+    /// Builds the `MemberPage` anchor (`at`) for `slot` matching `taiyaku_core::Edition::member_page`.
+    public func memberPage(forSlot slot: Int, reading: TaiyakuReadingDirection) -> TaiyakuMemberPageDTO? {
+        let slots = expandedSlots(reading: reading)
+        guard slots.indices.contains(slot) else { return nil }
+        let target = slots[slot]
+
+        var offset = 0
+        var matchedIndex: Int?
+        var localPage = 0
+        for (index, member) in members.enumerated() {
+            if target.page < offset + member.pages {
+                matchedIndex = index
+                localPage = target.page - offset
+                break
+            }
+            offset += member.pages
+        }
+        guard let memberIndex = matchedIndex else { return nil }
+        let member = members[memberIndex]
+        let nth = members[..<memberIndex].filter { $0.sha256 == member.sha256 }.count
+        return TaiyakuMemberPageDTO(
+            sha256: member.sha256,
+            nth: nth,
+            page: localPage,
+            half: target.half
+        )
+    }
+
+    public init(
+        label: String,
+        members: [TaiyakuMember],
+        spreads: [Int] = [],
+        credits: [Int] = [],
+        book: Bool? = nil
+    ) {
+        self.label = label
+        self.members = members
+        self.spreads = spreads
+        self.credits = credits
+        self.book = book
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try container.decode(String.self, forKey: .label)
+        self.members = try container.decode([TaiyakuMember].self, forKey: .members)
+        self.spreads = try container.decodeIfPresent([Int].self, forKey: .spreads) ?? []
+        self.credits = try container.decodeIfPresent([Int].self, forKey: .credits) ?? []
+        self.book = try container.decodeIfPresent(Bool.self, forKey: .book)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label
+        case members
+        case spreads
+        case credits
+        case book
+    }
+}
+
+/// Solver parameters recorded on an alignment edge.
+public struct TaiyakuSolverInfo: Codable, Sendable, Equatable {
+    public let hash: String
+    public let floor: Double
+
+    public init(hash: String, floor: Double) {
+        self.hash = hash
+        self.floor = floor
+    }
+}
+
+/// Quality summary recorded on an alignment edge.
+public struct TaiyakuQuality: Codable, Sendable, Equatable {
+    public let verdict: String
+    public let slots: Int
+    public let paired: Int
+    public let avgRun: Double
+
+    private enum CodingKeys: String, CodingKey {
+        case verdict
+        case slots
+        case paired
+        case avgRun = "avg_run"
+    }
+
+    public init(verdict: String, slots: Int, paired: Int, avgRun: Double) {
+        self.verdict = verdict
+        self.slots = slots
+        self.paired = paired
+        self.avgRun = avgRun
+    }
+}
+
+/// One L0 alignment run in sidecar span notation (e.g. `"0-11"`, `"4R"`, `"45R-46L"`).
+public struct TaiyakuRunEntry: Codable, Sendable, Equatable {
+    public let a: String
+    public let b: String?
+    public let margin: Double?
+    public let by: String?
+    public let note: String?
+
+    public init(
+        a: String,
+        b: String? = nil,
+        margin: Double? = nil,
+        by: String? = nil,
+        note: String? = nil
+    ) {
+        self.a = a
+        self.b = b
+        self.margin = margin
+        self.by = by
+        self.note = note
+    }
+}
+
+/// Alignment edge between two editions in `GET /api/works/{slug}`.
+public struct TaiyakuAlignment: Codable, Sendable, Equatable {
+    public let from: String
+    public let to: String
+    public let by: String?
+    public let solver: TaiyakuSolverInfo?
+    public let quality: TaiyakuQuality?
+    public let runs: [TaiyakuRunEntry]
+
+    public init(
+        from: String,
+        to: String,
+        by: String? = nil,
+        solver: TaiyakuSolverInfo? = nil,
+        quality: TaiyakuQuality? = nil,
+        runs: [TaiyakuRunEntry]
+    ) {
+        self.from = from
+        self.to = to
+        self.by = by
+        self.solver = solver
+        self.quality = quality
+        self.runs = runs
+    }
+}
+
+/// Decoded sidecar document returned by `GET /api/works/{slug}`.
+public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
+    public let taiyaku: Int
+    public let work: TaiyakuWorkInfo
+    public let editions: [String: TaiyakuSidecarEdition]
+    public let hub: String
+    public let alignments: [TaiyakuAlignment]
+
+    public init(
+        taiyaku: Int = 1,
+        work: TaiyakuWorkInfo,
+        editions: [String: TaiyakuSidecarEdition],
+        hub: String,
+        alignments: [TaiyakuAlignment] = []
+    ) {
+        self.taiyaku = taiyaku
+        self.work = work
+        self.editions = editions
+        self.hub = hub
+        self.alignments = alignments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.taiyaku = try container.decode(Int.self, forKey: .taiyaku)
+        self.work = try container.decode(TaiyakuWorkInfo.self, forKey: .work)
+        self.editions = try container.decode([String: TaiyakuSidecarEdition].self, forKey: .editions)
+        self.hub = try container.decode(String.self, forKey: .hub)
+        self.alignments = try container.decodeIfPresent([TaiyakuAlignment].self, forKey: .alignments) ?? []
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case taiyaku
+        case work
+        case editions
+        case hub
+        case alignments
+    }
+
+    /// Builds a `PUT /api/works/{work}/progress` payload converting `pageIndex` into a server
+    /// slot and attaching `at` plus `end` observation when `isCompleted` is `true`.
+    public func progressPayload(
+        editionKey: String,
+        pageIndex: Int,
+        isCompleted: Bool
+    ) -> TaiyakuPutProgressRequestDTO? {
+        guard let edition = editions[editionKey],
+              let slot = edition.slotIndex(
+                  forPage: pageIndex,
+                  isCompleted: isCompleted,
+                  reading: work.reading
+              )
+        else {
+            return nil
+        }
+        let at = edition.memberPage(forSlot: slot, reading: work.reading)
+        let end = (isCompleted && at != nil)
+            ? TaiyakuEndObservationDTO(kind: "comic", at: at)
+            : nil
+        return TaiyakuPutProgressRequestDTO(
+            edition: editionKey,
+            slot: slot,
+            at: at,
+            end: end
+        )
+    }
+}
+
+/// Member-anchored position metadata sent by `/api/works/{work}/progress`.
+public struct TaiyakuMemberPageDTO: Codable, Sendable, Equatable {
+    public let sha256: String
+    public let nth: Int
+    public let page: Int
+    public let half: String?
+
+    public init(sha256: String, nth: Int, page: Int, half: String? = nil) {
+        self.sha256 = sha256
+        self.nth = nth
+        self.page = page
+        self.half = half
+    }
+}
+
+/// Completion observation recorded on a server progress row.
+public struct TaiyakuEndObservationDTO: Codable, Sendable, Equatable {
+    public let kind: String
+    public let at: TaiyakuMemberPageDTO?
+    public let revision: String?
+
+    public init(kind: String, at: TaiyakuMemberPageDTO? = nil, revision: String? = nil) {
+        self.kind = kind
+        self.at = at
+        self.revision = revision
+    }
+}
+
+/// Per-edition reading position returned by `GET /api/works/{work}/progress`.
+public struct TaiyakuPositionDTO: Codable, Sendable, Equatable {
+    public let edition: String
+    public let slot: Int
+    public let updated: String
+    public let at: TaiyakuMemberPageDTO?
+    public let end: TaiyakuEndObservationDTO?
+
+    public init(
+        edition: String,
+        slot: Int,
+        updated: String,
+        at: TaiyakuMemberPageDTO? = nil,
+        end: TaiyakuEndObservationDTO? = nil
+    ) {
+        self.edition = edition
+        self.slot = slot
+        self.updated = updated
+        self.at = at
+        self.end = end
+    }
+}
+
+/// Envelope returned by `GET /api/works/{work}/progress` on `200 OK`.
+public struct TaiyakuProgressResponseDTO: Codable, Sendable, Equatable {
+    public let positions: [TaiyakuPositionDTO]
+
+    public init(positions: [TaiyakuPositionDTO]) {
+        self.positions = positions
+    }
+}
+
+/// Request body sent to `PUT /api/works/{work}/progress`.
+public struct TaiyakuPutProgressRequestDTO: Codable, Sendable, Equatable {
+    public let edition: String
+    public let slot: Int
+    public let at: TaiyakuMemberPageDTO?
+    public let end: TaiyakuEndObservationDTO?
+
+    public init(
+        edition: String,
+        slot: Int,
+        at: TaiyakuMemberPageDTO? = nil,
+        end: TaiyakuEndObservationDTO? = nil
+    ) {
+        self.edition = edition
+        self.slot = slot
+        self.at = at
+        self.end = end
+    }
+}

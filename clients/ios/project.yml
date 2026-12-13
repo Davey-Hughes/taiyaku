@@ -1,0 +1,43 @@
+name: Taiyaku
+options:
+  bundleIdPrefix: dev.taiyaku
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  TaiyakuKit:
+    path: Packages/TaiyakuKit
+targets:
+  Taiyaku:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.taiyaku.app
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "6.0"
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: "YES"
+    dependencies:
+      - package: TaiyakuKit
+        product: CoreModels
+      - package: TaiyakuKit
+        product: Storage
+      - package: TaiyakuKit
+        product: ArchiveReader
+      - package: TaiyakuKit
+        product: TaiyakuAPI
+      - package: TaiyakuKit
+        product: OPDSClient
+      - package: TaiyakuKit
+        product: DownloadEngine
+      - package: TaiyakuKit
+        product: ReaderEngine
+      - package: TaiyakuKit
+        product: AppUI
