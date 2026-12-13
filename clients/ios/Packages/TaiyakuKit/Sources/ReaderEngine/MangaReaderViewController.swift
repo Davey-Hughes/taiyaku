@@ -76,7 +76,7 @@ import TaiyakuAPI
 import UIKit
 
 /// Immutable snapshot of reader state emitted to the SwiftUI HUD whenever position,
-/// layout preferences, or edition-swap status changes.
+/// layout preferences, regroup breakpoints, or edition-swap status changes.
 public struct ReaderSnapshot: Sendable, Equatable {
     public let editionKey: String
     public let editionLabel: String
@@ -86,6 +86,9 @@ public struct ReaderSnapshot: Sendable, Equatable {
     public let readingDirection: ReadingDirection
     public let layoutMode: PageLayoutMode
     public let regroupOffset: Bool
+    public let regroupBreakpoints: Set<Int>
+    public let slots: [PageSlot]
+    public let landscapePages: Set<Int>
 
     public init(
         editionKey: String,
@@ -95,8 +98,12 @@ public struct ReaderSnapshot: Sendable, Equatable {
         isSwappingEdition: Bool = false,
         readingDirection: ReadingDirection = .rtl,
         layoutMode: PageLayoutMode = .single,
-        regroupOffset: Bool = false
+        regroupOffset: Bool = false,
+        regroupBreakpoints: Set<Int>? = nil,
+        slots: [PageSlot] = [],
+        landscapePages: Set<Int> = []
     ) {
+        let resolvedBreakpoints = regroupBreakpoints ?? (regroupOffset ? [0] : [])
         self.editionKey = editionKey
         self.editionLabel = editionLabel
         self.currentPageIndex = currentPageIndex
@@ -104,7 +111,10 @@ public struct ReaderSnapshot: Sendable, Equatable {
         self.isSwappingEdition = isSwappingEdition
         self.readingDirection = readingDirection
         self.layoutMode = layoutMode
-        self.regroupOffset = regroupOffset
+        self.regroupBreakpoints = resolvedBreakpoints
+        self.regroupOffset = resolvedBreakpoints.contains(0)
+        self.slots = slots
+        self.landscapePages = landscapePages
     }
 }
 
@@ -151,7 +161,8 @@ public final class MangaReaderViewController: UIViewController {
     private var currentPageIndex: Int
     private var readingDirection: ReadingDirection
     private var layoutMode: PageLayoutMode
-    private var regroupOffset: Bool
+    private let defaultRegroupOffset: Bool
+    private var regroupBreakpointsByEdition: [String: Set<Int>]
     private var landscapePagesByEdition: [String: Set<Int>] = [:]
     private var pageAspectRatios: [String: [Int: CGFloat]] = [:]
     private var slots: [PageSlot] = []
@@ -167,8 +178,14 @@ public final class MangaReaderViewController: UIViewController {
 
     public var onStateChange: ((ReaderSnapshot) -> Void)?
     public var onProgressChange: ((ReadingProgress) -> Void)?
+    public var onRegroupBreakpointsChange: ((_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     public var onToggleHUD: (() -> Void)?
     public var onNotice: ((String) -> Void)?
+
+    /// Active page provider for the currently displayed edition, exposed for HUD thumbnail decoding.
+    public var activePageProvider: (any PageProvider)? {
+        currentProvider
+    }
 
     public init(
         volume: Volume,
@@ -176,6 +193,7 @@ public final class MangaReaderViewController: UIViewController {
         initialEditionKey: String? = nil,
         initialPage: Int = 0,
         preferences: ReaderPreferences = .default,
+        initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper? = nil,
@@ -201,7 +219,10 @@ public final class MangaReaderViewController: UIViewController {
         self.currentEdition = selectedEdition
         self.readingDirection = preferences.readingDirection
         self.layoutMode = preferences.layoutMode
-        self.regroupOffset = preferences.regroupPagesDefault
+        self.defaultRegroupOffset = preferences.regroupPagesDefault
+        self.regroupBreakpointsByEdition = initialRegroupBreakpointsByEdition.mapValues {
+            Set($0.filter { $0 >= 0 })
+        }
         self.instantPageTurns = preferences.instantPageTurns
 
         if let workDetail {
@@ -234,7 +255,9 @@ public final class MangaReaderViewController: UIViewController {
             isSwappingEdition: isSwappingEdition,
             readingDirection: readingDirection,
             layoutMode: layoutMode,
-            regroupOffset: regroupOffset
+            regroupBreakpoints: currentRegroupBreakpoints,
+            slots: slots,
+            landscapePages: currentLandscapePages
         )
     }
 
@@ -244,6 +267,17 @@ public final class MangaReaderViewController: UIViewController {
 
     private var currentLandscapePages: Set<Int> {
         landscapePagesByEdition[currentEdition.key] ?? []
+    }
+
+    private var currentRegroupBreakpoints: Set<Int> {
+        regroupBreakpoints(forEditionKey: currentEdition.key)
+    }
+
+    private func regroupBreakpoints(forEditionKey editionKey: String) -> Set<Int> {
+        if let saved = regroupBreakpointsByEdition[editionKey] {
+            return saved
+        }
+        return defaultRegroupOffset ? [0] : []
     }
 
     public override func viewDidLoad() {
@@ -329,7 +363,8 @@ public final class MangaReaderViewController: UIViewController {
         workDetail: TaiyakuWorkDetail?,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper?,
-        onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+        onProgressChange: (@MainActor (ReadingProgress) -> Void)?,
+        onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil
     ) {
         self.editions = editions
         self.workDetail = workDetail
@@ -339,6 +374,7 @@ public final class MangaReaderViewController: UIViewController {
             editions: editions
         )
         self.onProgressChange = onProgressChange
+        self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
 
         var activeLandscapeUpdated = false
         if let workDetail {
@@ -369,9 +405,12 @@ public final class MangaReaderViewController: UIViewController {
             reloadKeepingCurrentPage()
             prefetchAroundCurrentPage()
             emitState()
-        } else if activeLandscapeUpdated && layoutMode == .doubleSpread {
-            rebuildSlots()
-            reloadKeepingCurrentPage()
+        } else if activeLandscapeUpdated {
+            if layoutMode == .doubleSpread {
+                rebuildSlots()
+                reloadKeepingCurrentPage()
+            }
+            emitState()
         }
     }
 
@@ -460,15 +499,63 @@ public final class MangaReaderViewController: UIViewController {
         emitState()
     }
 
-    public func setRegroupOffset(_ regroup: Bool) {
-        guard regroupOffset != regroup else { return }
-        regroupOffset = regroup
+    public func setRegroupBreakpoints(_ breakpoints: Set<Int>) {
+        let cleaned = Set(breakpoints.filter { $0 >= 0 })
+        let editionKey = currentEdition.key
+        guard currentRegroupBreakpoints != cleaned || regroupBreakpointsByEdition[editionKey] == nil else {
+            return
+        }
+        regroupBreakpointsByEdition[editionKey] = cleaned
         if layoutMode == .doubleSpread {
             rebuildSlots()
             reloadKeepingCurrentPage()
             prefetchAroundCurrentPage()
         }
         emitState()
+        onRegroupBreakpointsChange?(editionKey, cleaned)
+    }
+
+    public func toggleRegroup(at pageIndex: Int? = nil) {
+        let targetPage = pageIndex ?? currentPageIndex
+        let next = SpreadLayoutCalculator.toggleRegroup(
+            at: targetPage,
+            pageCount: activePageCount,
+            landscapePages: currentLandscapePages,
+            currentBreakpoints: currentRegroupBreakpoints
+        )
+        guard next != currentRegroupBreakpoints else { return }
+        setRegroupBreakpoints(next)
+    }
+
+    public func clearRegroupBreakpoint(at pageIndex: Int) {
+        var updated = currentRegroupBreakpoints
+        guard updated.remove(pageIndex) != nil else { return }
+        let normalized = SpreadLayoutCalculator.normalizeBreakpoints(
+            updated,
+            pageCount: activePageCount,
+            landscapePages: currentLandscapePages
+        )
+        setRegroupBreakpoints(normalized)
+    }
+
+    public func resetAllRegroupBreakpoints() {
+        setRegroupBreakpoints([])
+    }
+
+    public func setRegroupOffset(_ regroup: Bool) {
+        var updated = currentRegroupBreakpoints
+        if regroup {
+            updated.insert(0)
+            updated.remove(1)
+        } else {
+            updated.remove(0)
+        }
+        let normalized = SpreadLayoutCalculator.normalizeBreakpoints(
+            updated,
+            pageCount: activePageCount,
+            landscapePages: currentLandscapePages
+        )
+        setRegroupBreakpoints(normalized)
     }
 
     /// Hot-swaps to another edition while holding the outgoing page on screen until the
@@ -508,7 +595,7 @@ public final class MangaReaderViewController: UIViewController {
         emitState()
 
         let activeMode = layoutMode
-        let activeRegroup = regroupOffset
+        let targetBreakpoints = regroupBreakpoints(forEditionKey: targetEdition.key)
         let seededLandscape = landscapePagesByEdition[targetEdition.key, default: []]
             .union(workDetail?.editions[targetEdition.key]?.spreads ?? [])
 
@@ -535,7 +622,7 @@ public final class MangaReaderViewController: UIViewController {
                     pageCount: targetPageCount,
                     landscapePages: candidateLandscape,
                     mode: activeMode,
-                    regroupOffset: activeRegroup
+                    regroupBreakpoints: targetBreakpoints
                 )
 
                 // If the destination slot is a dual-page pair, decode the companion page before
@@ -562,11 +649,12 @@ public final class MangaReaderViewController: UIViewController {
 
                 let mergedLandscape = self.landscapePagesByEdition[targetEdition.key, default: []]
                     .union(candidateLandscape)
+                let finalBreakpoints = self.regroupBreakpoints(forEditionKey: targetEdition.key)
                 let finalSlots = SpreadLayoutCalculator.buildSlots(
                     pageCount: targetPageCount,
                     landscapePages: mergedLandscape,
                     mode: self.layoutMode,
-                    regroupOffset: self.regroupOffset
+                    regroupBreakpoints: finalBreakpoints
                 )
 
                 self.commitEditionSwap(
@@ -648,7 +736,7 @@ public final class MangaReaderViewController: UIViewController {
             pageCount: activePageCount,
             landscapePages: currentLandscapePages,
             mode: layoutMode,
-            regroupOffset: regroupOffset
+            regroupBreakpoints: currentRegroupBreakpoints
         )
     }
 
@@ -784,9 +872,12 @@ public final class MangaReaderViewController: UIViewController {
 
         if SpreadLayoutCalculator.isLandscape(width: width, height: height) {
             let inserted = landscapePagesByEdition[editionKey, default: []].insert(pageIndex).inserted
-            if inserted, editionKey == currentEdition.key, layoutMode == .doubleSpread {
-                rebuildSlots()
-                reloadKeepingCurrentPage()
+            if inserted, editionKey == currentEdition.key {
+                if layoutMode == .doubleSpread {
+                    rebuildSlots()
+                    reloadKeepingCurrentPage()
+                }
+                emitState()
             }
         }
     }

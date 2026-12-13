@@ -270,6 +270,7 @@ public struct ReaderSession: Identifiable, Sendable {
     public let source: Source?
     public let workDetail: TaiyakuWorkDetail?
     public let directPageProvider: (any PageProvider)?
+    public let initialRegroupBreakpointsByEdition: [String: Set<Int>]
 
     public init(
         id: UUID = UUID(),
@@ -281,7 +282,8 @@ public struct ReaderSession: Identifiable, Sendable {
         explicitPage: Int? = nil,
         source: Source? = nil,
         workDetail: TaiyakuWorkDetail? = nil,
-        directPageProvider: (any PageProvider)? = nil
+        directPageProvider: (any PageProvider)? = nil,
+        initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:]
     ) {
         self.id = id
         self.volume = volume
@@ -293,6 +295,7 @@ public struct ReaderSession: Identifiable, Sendable {
         self.source = source
         self.workDetail = workDetail
         self.directPageProvider = directPageProvider
+        self.initialRegroupBreakpointsByEdition = initialRegroupBreakpointsByEdition
     }
 }
 
@@ -328,6 +331,7 @@ public final class AppEnvironment {
     public let database: DatabaseManager
     public let catalogStore: CatalogStore
     public let progressStore: ProgressStore
+    public let readerLayoutStore: ReaderLayoutStore
     public let downloadStore: DownloadStore
     public let downloadManager: DownloadManager
     public let credentials: any CredentialProvider
@@ -395,6 +399,7 @@ public final class AppEnvironment {
         let catStore = CatalogStore(database: database)
         self.catalogStore = catStore
         self.progressStore = ProgressStore(database: database)
+        self.readerLayoutStore = ReaderLayoutStore(database: database)
         let dlStore = DownloadStore(database: database)
         self.downloadStore = dlStore
         self.downloadManager = downloadManager ?? DownloadManager(
@@ -1094,7 +1099,8 @@ public final class AppEnvironment {
             initialPage: initialPage,
             explicitEditionKey: record.editionKey,
             explicitPage: nil,
-            source: source(id: record.sourceID)
+            source: source(id: record.sourceID),
+            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: record.volumeID)
         )
     }
 
@@ -1375,7 +1381,8 @@ public final class AppEnvironment {
             initialPage: initialPage,
             explicitEditionKey: editionKey,
             explicitPage: page,
-            source: source(id: volume.sourceID)
+            source: source(id: volume.sourceID),
+            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volume.id)
         )
     }
 
@@ -1436,7 +1443,8 @@ public final class AppEnvironment {
             explicitEditionKey: "default",
             explicitPage: nil,
             source: source,
-            directPageProvider: provider
+            directPageProvider: provider,
+            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volumeID)
         )
     }
 
@@ -1815,6 +1823,36 @@ public final class AppEnvironment {
         )
     }
 
+    // MARK: - Regroup Breakpoints & Cache
+
+    public func regroupBreakpoints(forVolumeID volumeID: String) -> [String: Set<Int>] {
+        (try? readerLayoutStore.fetchAllBreakpoints(volumeID: volumeID)) ?? [:]
+    }
+
+    public func regroupBreakpoints(forVolumeID volumeID: String, editionKey: String) -> Set<Int>? {
+        try? readerLayoutStore.fetchBreakpoints(volumeID: volumeID, editionKey: editionKey)
+    }
+
+    public func saveRegroupBreakpoints(_ breakpoints: Set<Int>, volumeID: String, editionKey: String) {
+        do {
+            try readerLayoutStore.saveBreakpoints(
+                breakpoints,
+                volumeID: volumeID,
+                editionKey: editionKey
+            )
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func clearRegroupBreakpoints(volumeID: String, editionKey: String) {
+        do {
+            try readerLayoutStore.clearBreakpoints(volumeID: volumeID, editionKey: editionKey)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
     // MARK: - Cache & Preferences
 
     public func clearImageCache() {
@@ -2074,6 +2112,7 @@ private struct ReaderPresentationView: View {
                     initialPage: resolvedInitialPage,
                     initialPreferences: environment.preferences,
                     initialInstantPageTurns: environment.preferences.instantPageTurns,
+                    initialRegroupBreakpointsByEdition: session.initialRegroupBreakpointsByEdition,
                     workDetail: workDetail,
                     reconciledTarget: reconciledTarget,
                     providerFactory: { edition in
@@ -2085,6 +2124,13 @@ private struct ReaderPresentationView: View {
                     },
                     onProgressChange: { progress in
                         handleReaderProgress(progress)
+                    },
+                    onRegroupBreakpointsChange: { editionKey, breakpoints in
+                        environment.saveRegroupBreakpoints(
+                            breakpoints,
+                            volumeID: session.volume.id,
+                            editionKey: editionKey
+                        )
                     },
                     onPreferencesChange: { updated in
                         environment.preferences = updated

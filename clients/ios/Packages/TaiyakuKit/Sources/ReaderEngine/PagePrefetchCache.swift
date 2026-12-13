@@ -252,6 +252,19 @@ public actor PageLoadCoordinator<Value: Sendable> {
         }
     }
 
+    /// Cancels every in-flight task scoped to `editionKey` and unblocks its waiters without
+    /// disrupting loads for any other edition.
+    public func cancelAll(forEdition editionKey: String) {
+        let matchingKeys = inFlight.keys.filter { $0.editionKey == editionKey }
+        for key in matchingKeys {
+            guard let entry = inFlight.removeValue(forKey: key) else { continue }
+            entry.task.cancel()
+            for continuation in entry.waiters.values {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
     private func registerWaiter(
         waiterID: UUID,
         key: PageCacheKey,
@@ -338,7 +351,7 @@ public enum PageImageDecoder: Sendable {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(256, maxPixelSize),
+            kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize),
         ]
         if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
             return thumbnail

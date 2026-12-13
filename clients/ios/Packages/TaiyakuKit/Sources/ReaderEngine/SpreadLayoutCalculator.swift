@@ -38,23 +38,32 @@ public enum PageSlot: Sendable, Hashable {
     }
 }
 
-/// Pure-Swift layout calculator for single, double-spread (with regroup offset),
-/// vertical scroll modes, RTL/LTR index mapping, and prefetch windows.
+/// Pure-Swift layout calculator for single, double-spread (with arbitrary per-page
+/// regroup breakpoints), vertical scroll modes, RTL/LTR index mapping, and prefetch windows.
 public enum SpreadLayoutCalculator: Sendable {
-    /// Builds display slots for a volume of `pageCount` pages.
+    /// Builds display slots for a volume of `pageCount` pages using arbitrary regroup breakpoints.
+    ///
+    /// Double-spread pairing rules:
+    /// - Default (empty `regroupBreakpoints`): page `0` renders solo (`.single(0)`), and
+    ///   subsequent consecutive portrait pages pair as `(1, 2), (3, 4), ...`.
+    /// - Breakpoint at `0`: overrides the default solo cover so page `0` pairs with page `1`
+    ///   (`(0, 1), (2, 3), ...`), unless either page is landscape or `1` is also a breakpoint.
+    /// - Breakpoint at `p > 0`: forces a spread boundary immediately before `p` so `p` always
+    ///   begins a fresh slot (`.pair(p, p + 1)` or `.single(p)`). If `p` would otherwise have
+    ///   been the trailing page of `(p - 1, p)`, page `p - 1` renders as `.single(p - 1)`.
+    /// - Landscape pages (`width > height`) always render solo and naturally start fresh
+    ///   pairing on the following page.
     ///
     /// - Parameters:
     ///   - pageCount: Total number of pages in the active edition.
     ///   - landscapePages: Zero-based indices of wide/landscape spread images (`width > height`).
-    ///     Landscape pages always render solo and never pair with neighboring portrait pages.
     ///   - mode: Active reader layout mode.
-    ///   - regroupOffset: In `.doubleSpread` mode, `false` keeps page `0` (cover) solo;
-    ///     `true` shifts pairing to start at page `0`.
+    ///   - regroupBreakpoints: Zero-based page indices where double-spread pairing resets.
     public static func buildSlots(
         pageCount: Int,
         landscapePages: Set<Int> = [],
         mode: PageLayoutMode,
-        regroupOffset: Bool = false
+        regroupBreakpoints: Set<Int>
     ) -> [PageSlot] {
         guard pageCount > 0 else { return [] }
 
@@ -67,7 +76,7 @@ public enum SpreadLayoutCalculator: Sendable {
             slots.reserveCapacity((pageCount + 1) / 2 + 1)
             var index = 0
 
-            if !regroupOffset {
+            if !regroupBreakpoints.contains(0) {
                 slots.append(.single(0))
                 index = 1
             }
@@ -76,7 +85,10 @@ public enum SpreadLayoutCalculator: Sendable {
                 if landscapePages.contains(index) {
                     slots.append(.single(index))
                     index += 1
-                } else if index + 1 < pageCount && !landscapePages.contains(index + 1) {
+                } else if index + 1 < pageCount,
+                          !landscapePages.contains(index + 1),
+                          !regroupBreakpoints.contains(index + 1)
+                {
                     slots.append(.pair(leading: index, trailing: index + 1))
                     index += 2
                 } else {
@@ -86,6 +98,177 @@ public enum SpreadLayoutCalculator: Sendable {
             }
             return slots
         }
+    }
+
+    /// Backwards-compatible overload accepting a whole-volume cover `regroupOffset` boolean.
+    ///
+    /// - Parameters:
+    ///   - pageCount: Total number of pages in the active edition.
+    ///   - landscapePages: Zero-based indices of wide/landscape spread images (`width > height`).
+    ///   - mode: Active reader layout mode.
+    ///   - regroupOffset: In `.doubleSpread` mode, `false` keeps page `0` (cover) solo;
+    ///     `true` shifts pairing to start at page `0` (equivalent to `regroupBreakpoints: [0]`).
+    public static func buildSlots(
+        pageCount: Int,
+        landscapePages: Set<Int> = [],
+        mode: PageLayoutMode,
+        regroupOffset: Bool = false
+    ) -> [PageSlot] {
+        buildSlots(
+            pageCount: pageCount,
+            landscapePages: landscapePages,
+            mode: mode,
+            regroupBreakpoints: regroupOffset ? [0] : []
+        )
+    }
+
+    /// Toggles double-spread regrouping at `page` so invoking "Regroup from this page" on any
+    /// displayed slot produces a clean parity flip from that point onward, and toggling again
+    /// undoes it without leaving redundant breakpoints.
+    ///
+    /// - Parameters:
+    ///   - page: Zero-based page index targeted by the user.
+    ///   - pageCount: Total number of pages in the active edition.
+    ///   - landscapePages: Zero-based indices of landscape spread images.
+    ///   - currentBreakpoints: Active regroup breakpoints for the edition.
+    /// - Returns: Updated breakpoint set (unchanged when regrouping at `page` has no valid effect,
+    ///   such as a landscape page or an unpaired trailing single page).
+    public static func toggleRegroup(
+        at page: Int,
+        pageCount: Int,
+        landscapePages: Set<Int> = [],
+        currentBreakpoints: Set<Int>
+    ) -> Set<Int> {
+        guard pageCount > 0, page >= 0, page < pageCount else {
+            return currentBreakpoints
+        }
+
+        let currentSlots = buildSlots(
+            pageCount: pageCount,
+            landscapePages: landscapePages,
+            mode: .doubleSpread,
+            regroupBreakpoints: currentBreakpoints
+        )
+        guard let slotIdx = slotIndex(forPage: page, in: currentSlots) else {
+            return currentBreakpoints
+        }
+
+        var updated = currentBreakpoints
+        let slot = currentSlots[slotIdx]
+
+        switch slot {
+        case let .pair(leading, trailing):
+            if page == leading {
+                if page == 0 {
+                    // Cover pair `(0, 1)` came from breakpoint 0; remove it to return cover solo.
+                    updated.remove(0)
+                } else if updated.contains(page) {
+                    // `page` started a regroup boundary; remove it if doing so merges back with `page - 1`.
+                    // If `page` was redundant (did not affect pairing), strip it before inserting `trailing`
+                    // so we never leave stale breakpoints behind.
+                    var candidate = updated
+                    candidate.remove(page)
+                    let candidateSlots = buildSlots(
+                        pageCount: pageCount,
+                        landscapePages: landscapePages,
+                        mode: .doubleSpread,
+                        regroupBreakpoints: candidate
+                    )
+                    if candidateSlots != currentSlots {
+                        updated = candidate
+                    } else if trailing < pageCount {
+                        candidate.insert(trailing)
+                        updated = candidate
+                    }
+                } else if trailing < pageCount {
+                    // Force a boundary before `trailing` so `page` becomes solo and `(page + 1, page + 2)` pair.
+                    updated.insert(trailing)
+                }
+            } else {
+                // `page` is the trailing page of `.pair(page - 1, page)`:
+                // split before `page` so `page - 1` becomes solo and `page` starts a fresh slot.
+                if page == 1 && updated.contains(0) {
+                    // Avoid leaving a redundant `{0, 1}` pair when unpairing `(0, 1)`.
+                    updated.remove(0)
+                } else {
+                    updated.insert(page)
+                }
+            }
+
+        case .single:
+            if page == 0 {
+                if pageCount > 1, !landscapePages.contains(0), !landscapePages.contains(1) {
+                    updated.insert(0)
+                    updated.remove(1)
+                } else if updated.contains(0) {
+                    // Clear a stale cover breakpoint when cover 0 cannot pair (e.g. landscape page 0/1 or 1-page volume).
+                    updated.remove(0)
+                }
+            } else if updated.contains(page + 1),
+                      page + 1 < pageCount,
+                      !landscapePages.contains(page),
+                      !landscapePages.contains(page + 1)
+            {
+                // `page` was forced solo by breakpoint at `page + 1`; remove it to re-pair `(page, page + 1)`.
+                updated.remove(page + 1)
+            } else if updated.contains(page) {
+                // `page` started a boundary and ended up solo (e.g. before landscape or end of volume);
+                // remove breakpoint if that merges `page` back with `page - 1`.
+                var candidate = updated
+                candidate.remove(page)
+                let candidateSlots = buildSlots(
+                    pageCount: pageCount,
+                    landscapePages: landscapePages,
+                    mode: .doubleSpread,
+                    regroupBreakpoints: candidate
+                )
+                if candidateSlots != currentSlots {
+                    updated = candidate
+                }
+            }
+        }
+
+        return normalizeBreakpoints(
+            updated,
+            pageCount: pageCount,
+            landscapePages: landscapePages
+        )
+    }
+
+    /// Removes out-of-range or redundant breakpoints that have no effect on the resulting
+    /// double-spread slots while preserving the exact slot sequence produced by `breakpoints`.
+    public static func normalizeBreakpoints(
+        _ breakpoints: Set<Int>,
+        pageCount: Int,
+        landscapePages: Set<Int>
+    ) -> Set<Int> {
+        guard pageCount > 0, !breakpoints.isEmpty else { return [] }
+        let targetSlots = buildSlots(
+            pageCount: pageCount,
+            landscapePages: landscapePages,
+            mode: .doubleSpread,
+            regroupBreakpoints: breakpoints
+        )
+        var effective = breakpoints.filter { $0 >= 0 && $0 < pageCount }
+        for breakpoint in effective.sorted(by: >) {
+            var candidate = effective
+            candidate.remove(breakpoint)
+            let candidateSlots = buildSlots(
+                pageCount: pageCount,
+                landscapePages: landscapePages,
+                mode: .doubleSpread,
+                regroupBreakpoints: candidate
+            )
+            if candidateSlots == targetSlots {
+                effective = candidate
+            }
+        }
+        return effective
+    }
+
+    /// Returns `true` when `slot` begins at an active regroup breakpoint.
+    public static func hasBreakpoint(in slot: PageSlot, breakpoints: Set<Int>) -> Bool {
+        breakpoints.contains(slot.primaryPageIndex)
     }
 
     /// Finds the slot index containing `page`, or `nil` if not present.

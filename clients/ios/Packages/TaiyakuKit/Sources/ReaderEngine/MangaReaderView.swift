@@ -9,6 +9,7 @@ import TaiyakuAPI
 @Observable
 private final class ReaderControllerBridge {
     weak var controller: MangaReaderViewController?
+    let thumbnailCache = PageThumbnailCache()
     var snapshot: ReaderSnapshot
     var showHUD = false
     var noticeMessage: String?
@@ -16,6 +17,7 @@ private final class ReaderControllerBridge {
     var scrubPageValue: Double
 
     private var noticeDismissTask: Task<Void, Never>?
+    private var evictionTasks: [String: Task<Void, Never>] = [:]
 
     init(initialSnapshot: ReaderSnapshot) {
         self.snapshot = initialSnapshot
@@ -23,15 +25,38 @@ private final class ReaderControllerBridge {
     }
 
     func update(from newSnapshot: ReaderSnapshot) {
+        let previousEditionKey = snapshot.editionKey
+        let editionChanged = newSnapshot.editionKey != previousEditionKey
+        if editionChanged {
+            evictionTasks.removeValue(forKey: newSnapshot.editionKey)?.cancel()
+            thumbnailCache.evictCachedThumbnails(forEdition: previousEditionKey)
+        }
         snapshot = newSnapshot
         if !isScrubbing {
             scrubPageValue = Double(newSnapshot.currentPageIndex)
+        }
+        if editionChanged {
+            evictionTasks[previousEditionKey]?.cancel()
+            let cache = thumbnailCache
+            evictionTasks[previousEditionKey] = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                guard self?.snapshot.editionKey != previousEditionKey else { return }
+                await cache.cancelAndEvict(editionKey: previousEditionKey)
+                self?.evictionTasks[previousEditionKey] = nil
+            }
         }
     }
 
     func toggleHUD() {
         withAnimation(.easeOut(duration: 0.12)) {
             showHUD.toggle()
+        }
+    }
+
+    func clearThumbnailCache() {
+        let cache = thumbnailCache
+        Task {
+            await cache.clearAll()
         }
     }
 
@@ -73,6 +98,7 @@ public struct ReconciledReaderTarget: Equatable, Sendable {
 private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     final class Coordinator {
         var lastAppliedReconciledToken: UUID?
+        weak var bridge: ReaderControllerBridge?
     }
 
     let volume: Volume
@@ -81,12 +107,14 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let initialPage: Int
     let initialPreferences: ReaderPreferences
     let instantPageTurns: Bool
+    let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     let workDetail: TaiyakuWorkDetail?
     let reconciledTarget: ReconciledReaderTarget?
     let providerFactory: @MainActor (Edition) -> (any PageProvider)?
     let editionMapper: EditionPageMapper?
     let bridge: ReaderControllerBridge
     let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -99,6 +127,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             initialEditionKey: initialEditionKey,
             initialPage: initialPage,
             preferences: initialPreferences,
+            initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
             workDetail: workDetail,
             providerFactory: providerFactory,
             editionMapper: editionMapper
@@ -106,6 +135,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
 
         controller.instantPageTurns = instantPageTurns
 
+        context.coordinator.bridge = bridge
         bridge.controller = controller
         bridge.update(from: controller.currentSnapshot)
 
@@ -119,6 +149,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             bridge?.presentNotice(message)
         }
         controller.onProgressChange = onProgressChange
+        controller.onRegroupBreakpointsChange = onRegroupBreakpointsChange
 
         return controller
     }
@@ -130,7 +161,8 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             workDetail: workDetail,
             providerFactory: providerFactory,
             editionMapper: editionMapper,
-            onProgressChange: onProgressChange
+            onProgressChange: onProgressChange,
+            onRegroupBreakpointsChange: onRegroupBreakpointsChange
         )
         if let reconciledTarget,
            context.coordinator.lastAppliedReconciledToken != reconciledTarget.token
@@ -146,6 +178,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ uiViewController: MangaReaderViewController, coordinator: Coordinator) {
         uiViewController.cancelAllWork()
+        coordinator.bridge?.clearThumbnailCache()
     }
 }
 
@@ -154,17 +187,21 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
 @MainActor
 public struct MangaReaderView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private let volume: Volume
     private let editions: [Edition]
     private let initialEditionKey: String?
     private let initialPage: Int
     private let initialPreferences: ReaderPreferences
+    private let initialRegroupBreakpointsByEdition: [String: Set<Int>]
     private let workDetail: TaiyakuWorkDetail?
     private let reconciledTarget: ReconciledReaderTarget?
     private let providerFactory: @MainActor (Edition) -> (any PageProvider)?
     private let editionMapper: EditionPageMapper?
     private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    private let onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)?
     private let onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)?
     private let onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)?
     private let onDismiss: (@MainActor () -> Void)?
@@ -179,11 +216,13 @@ public struct MangaReaderView: View {
         initialPage: Int = 0,
         initialPreferences: ReaderPreferences = .default,
         initialInstantPageTurns: Bool? = nil,
+        initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
         workDetail: TaiyakuWorkDetail? = nil,
         reconciledTarget: ReconciledReaderTarget? = nil,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper? = nil,
         onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
+        onRegroupBreakpointsChange: (@MainActor (_ editionKey: String, _ breakpoints: Set<Int>) -> Void)? = nil,
         onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)? = nil,
         onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)? = nil,
         onDismiss: (@MainActor () -> Void)? = nil
@@ -193,11 +232,16 @@ public struct MangaReaderView: View {
         self.initialEditionKey = initialEditionKey
         self.initialPage = initialPage
         self.initialPreferences = initialPreferences
+        let sanitizedBreakpointsByEdition = initialRegroupBreakpointsByEdition.mapValues {
+            Set($0.filter { $0 >= 0 })
+        }
+        self.initialRegroupBreakpointsByEdition = sanitizedBreakpointsByEdition
         self.workDetail = workDetail
         self.reconciledTarget = reconciledTarget
         self.providerFactory = providerFactory
         self.editionMapper = editionMapper
         self.onProgressChange = onProgressChange
+        self.onRegroupBreakpointsChange = onRegroupBreakpointsChange
         self.onPreferencesChange = onPreferencesChange
         self.onInstantPageTurnsChanged = onInstantPageTurnsChanged
         self.onDismiss = onDismiss
@@ -205,16 +249,29 @@ public struct MangaReaderView: View {
         let resolvedEdition = editions.first(where: { $0.key == initialEditionKey })
             ?? editions.first(where: { $0.isDefault })
             ?? editions.first
+        let resolvedEditionKey = resolvedEdition?.key ?? "default"
+        let resolvedBreakpoints = sanitizedBreakpointsByEdition[resolvedEditionKey]
+            ?? (initialPreferences.regroupPagesDefault ? [0] : [])
+        let resolvedPageCount = resolvedEdition?.pageCount ?? 0
+        let initialLandscape = Set(workDetail?.editions[resolvedEditionKey]?.spreads ?? [])
+        let initialSlots = SpreadLayoutCalculator.buildSlots(
+            pageCount: resolvedPageCount,
+            landscapePages: initialLandscape,
+            mode: initialPreferences.layoutMode,
+            regroupBreakpoints: resolvedBreakpoints
+        )
 
         let initialSnapshot = ReaderSnapshot(
-            editionKey: resolvedEdition?.key ?? "default",
+            editionKey: resolvedEditionKey,
             editionLabel: resolvedEdition?.label ?? volume.title,
             currentPageIndex: max(0, initialPage),
-            totalPages: resolvedEdition?.pageCount ?? 0,
+            totalPages: resolvedPageCount,
             isSwappingEdition: false,
             readingDirection: initialPreferences.readingDirection,
             layoutMode: initialPreferences.layoutMode,
-            regroupOffset: initialPreferences.regroupPagesDefault
+            regroupBreakpoints: resolvedBreakpoints,
+            slots: initialSlots,
+            landscapePages: initialLandscape
         )
         _bridge = State(initialValue: ReaderControllerBridge(initialSnapshot: initialSnapshot))
         _instantPageTurns = State(
@@ -233,12 +290,14 @@ public struct MangaReaderView: View {
                 initialPage: initialPage,
                 initialPreferences: initialPreferences,
                 instantPageTurns: instantPageTurns,
+                initialRegroupBreakpointsByEdition: initialRegroupBreakpointsByEdition,
                 workDetail: workDetail,
                 reconciledTarget: reconciledTarget,
                 providerFactory: providerFactory,
                 editionMapper: editionMapper,
                 bridge: bridge,
-                onProgressChange: onProgressChange
+                onProgressChange: onProgressChange,
+                onRegroupBreakpointsChange: onRegroupBreakpointsChange
             )
             .ignoresSafeArea()
 
@@ -248,6 +307,7 @@ public struct MangaReaderView: View {
                     Spacer()
                     bottomHUD
                 }
+                .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
             }
 
@@ -262,54 +322,62 @@ public struct MangaReaderView: View {
         }
         .statusBarHidden(!bridge.showHUD)
         .preferredColorScheme(.dark)
+        .onDisappear {
+            bridge.clearThumbnailCache()
+        }
     }
 
     // MARK: - Top HUD
 
     private var topHUD: some View {
-        HStack(spacing: 12) {
-            Button {
-                if let onDismiss {
-                    onDismiss()
-                } else {
-                    dismiss()
+        ReaderGlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    if let onDismiss {
+                        onDismiss()
+                    } else {
+                        dismiss()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
                 }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.12), in: Circle())
-            }
-            .accessibilityLabel("Close Reader")
+                .readerGlassSurface(in: Circle(), interactive: true)
+                .accessibilityLabel("Close Reader")
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(volume.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(pageCounterText)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .monospacedDigit()
-            }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(volume.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(pageCounterText)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.78))
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .readerGlassSurface(in: Capsule())
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            if editions.count > 1 {
-                editionPickerPill
-            } else if let edition = editions.first {
-                Text(edition.label)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.12), in: Capsule())
+                if editions.count > 1 {
+                    editionPickerPill
+                } else if let edition = editions.first {
+                    Text(edition.label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .readerGlassSurface(in: Capsule())
+                }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.ultraThinMaterial)
+        .padding(.top, 8)
     }
 
     private var editionPickerPill: some View {
@@ -347,63 +415,135 @@ public struct MangaReaderView: View {
                     .font(.caption2.weight(.bold))
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color.white.opacity(0.16), in: Capsule())
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .readerGlassSurface(in: Capsule(), interactive: true)
         }
         .accessibilityLabel("Switch Edition")
     }
 
     // MARK: - Bottom HUD
 
-    private var bottomHUD: some View {
-        VStack(spacing: 12) {
-            if bridge.snapshot.totalPages > 1 {
-                HStack(spacing: 12) {
-                    Text("\(Int(bridge.scrubPageValue) + 1)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(minWidth: 30, alignment: .leading)
+    private var displayedPageIndex: Int {
+        guard bridge.snapshot.totalPages > 0 else { return 0 }
+        let raw = bridge.isScrubbing ? Int(bridge.scrubPageValue) : bridge.snapshot.currentPageIndex
+        return min(max(raw, 0), bridge.snapshot.totalPages - 1)
+    }
 
-                    Slider(
-                        value: $bridge.scrubPageValue,
-                        in: 0...Double(max(bridge.snapshot.totalPages - 1, 1)),
-                        step: 1
-                    ) { editing in
-                        bridge.isScrubbing = editing
-                        if !editing {
-                            bridge.controller?.jumpToPage(Int(bridge.scrubPageValue), animated: false)
-                        }
+    private var activeSlot: PageSlot? {
+        guard !bridge.snapshot.slots.isEmpty else { return nil }
+        if let idx = SpreadLayoutCalculator.slotIndex(forPage: displayedPageIndex, in: bridge.snapshot.slots) {
+            return bridge.snapshot.slots[idx]
+        }
+        return bridge.snapshot.slots.first
+    }
+
+    private var bottomHUD: some View {
+        let hasNavigationContent = !bridge.snapshot.slots.isEmpty || bridge.snapshot.totalPages > 1
+        let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
+        let bottomFloat: CGFloat = isPadLayout ? 14 : 20
+        return VStack(spacing: 6) {
+            if !bridge.snapshot.slots.isEmpty {
+                ReaderFilmstripView(
+                    slots: bridge.snapshot.slots,
+                    activeSlot: activeSlot,
+                    editionKey: bridge.snapshot.editionKey,
+                    pageCount: bridge.snapshot.totalPages,
+                    landscapePages: bridge.snapshot.landscapePages,
+                    regroupBreakpoints: bridge.snapshot.regroupBreakpoints,
+                    readingDirection: bridge.snapshot.readingDirection,
+                    layoutMode: bridge.snapshot.layoutMode,
+                    pageProvider: bridge.controller?.activePageProvider,
+                    thumbnailCache: bridge.thumbnailCache,
+                    onSelectSlot: { slot in
+                        bridge.isScrubbing = false
+                        bridge.controller?.jumpToPage(slot.primaryPageIndex, animated: false)
+                    },
+                    onRegroupAction: { action in
+                        handleRegroupAction(action)
                     }
-                    .tint(.white)
-                    .environment(
-                        \.layoutDirection,
-                        bridge.snapshot.layoutMode != .vertical && bridge.snapshot.readingDirection == .rtl
-                            ? .rightToLeft
-                            : .leftToRight
+                )
+            }
+
+            if bridge.snapshot.totalPages > 1 {
+                let flowsRTL = bridge.snapshot.layoutMode != .vertical
+                    && bridge.snapshot.readingDirection == .rtl
+                HStack(spacing: 12) {
+                    Text("\(displayedPageIndex + 1)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(TaiyakuReaderPalette.text)
+                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                        .frame(minWidth: 32, alignment: .leading)
+
+                    TaiyakuProgressScrubber(
+                        value: $bridge.scrubPageValue,
+                        totalPages: bridge.snapshot.totalPages,
+                        isRTL: flowsRTL,
+                        breakpointPages: bridge.snapshot.layoutMode == .doubleSpread
+                            ? bridge.snapshot.regroupBreakpoints
+                            : [],
+                        onEditingChanged: { editing in
+                            bridge.isScrubbing = editing
+                            if !editing {
+                                bridge.controller?.jumpToPage(
+                                    Int(bridge.scrubPageValue),
+                                    animated: false
+                                )
+                            }
+                        },
+                        onCancelScrubbing: {
+                            bridge.isScrubbing = false
+                        }
                     )
 
                     Text("\(bridge.snapshot.totalPages)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(minWidth: 30, alignment: .trailing)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(TaiyakuReaderPalette.text.opacity(0.82))
+                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                        .frame(minWidth: 32, alignment: .trailing)
                 }
+                .padding(.horizontal, 6)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    directionButton
-                    layoutModeMenu
-                    instantPageTurnsButton
-                    if bridge.snapshot.layoutMode == .doubleSpread {
-                        regroupButton
-                    }
+            if hasNavigationContent {
+                Rectangle()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                bottomHUDControlsRow
+                    .frame(maxWidth: .infinity)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    bottomHUDControlsRow
+                        .padding(.horizontal, 2)
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.ultraThinMaterial)
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .readerGlassSurface(
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
+            clear: true,
+            tint: TaiyakuReaderPalette.ink.opacity(0.42)
+        )
+        .padding(.horizontal, 14)
+        .padding(.bottom, bottomFloat)
+    }
+
+    private var bottomHUDControlsRow: some View {
+        HStack(spacing: 8) {
+            directionButton
+            layoutModeMenu
+            instantPageTurnsButton
+            if bridge.snapshot.layoutMode == .doubleSpread {
+                regroupMenu
+            }
+        }
     }
 
     private var directionButton: some View {
@@ -415,10 +555,10 @@ public struct MangaReaderView: View {
         } label: {
             Label(isRTL ? "RTL" : "LTR", systemImage: isRTL ? "arrow.left" : "arrow.right")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
+                .foregroundStyle(TaiyakuReaderPalette.text)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(Color.white.opacity(0.14), in: Capsule())
+                .readerEmbeddedControlPill(active: false)
         }
         .accessibilityLabel("Reading Direction")
     }
@@ -444,10 +584,10 @@ public struct MangaReaderView: View {
                 systemImage: Self.layoutModeIcon(bridge.snapshot.layoutMode)
             )
             .font(.caption.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 10)
+            .foregroundStyle(TaiyakuReaderPalette.text)
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.white.opacity(0.14), in: Capsule())
+            .readerEmbeddedControlPill(active: false)
         }
         .accessibilityLabel("Layout Mode")
     }
@@ -466,33 +606,82 @@ public struct MangaReaderView: View {
                 systemImage: active ? "bolt.fill" : "bolt"
             )
             .font(.caption.weight(.semibold))
-            .foregroundStyle(active ? Color.black : Color.white)
-            .padding(.horizontal, 10)
+            .foregroundStyle(active ? .white : TaiyakuReaderPalette.text)
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(active ? Color.white : Color.white.opacity(0.14), in: Capsule())
+            .readerEmbeddedControlPill(active: active)
         }
         .accessibilityLabel("Instant Page Turns")
         .accessibilityValue(active ? "On" : "Off")
     }
 
-    private var regroupButton: some View {
-        let active = bridge.snapshot.regroupOffset
-        return Button {
-            let next = !active
-            bridge.controller?.setRegroupOffset(next)
-            notifyPreferencesChange(regroupOffset: next)
+    private var regroupMenu: some View {
+        let breakpoints = bridge.snapshot.regroupBreakpoints
+        let activeCount = breakpoints.count
+        let slotActions = FilmstripPresentationBuilder.currentSlotRegroupActions(
+            currentPageIndex: bridge.snapshot.currentPageIndex,
+            slots: bridge.snapshot.slots,
+            pageCount: bridge.snapshot.totalPages,
+            landscapePages: bridge.snapshot.landscapePages,
+            regroupBreakpoints: breakpoints
+        )
+        let hasCurrentSlotClear = slotActions.contains {
+            if case .clearBreakpoint = $0.kind { return true }
+            return false
+        }
+        let showResetAll = activeCount > 1 || (activeCount == 1 && !hasCurrentSlotClear)
+
+        return Menu {
+            if slotActions.isEmpty {
+                Button {} label: {
+                    Label("Regroup from this page", systemImage: "rectangle.split.2x1")
+                }
+                .disabled(true)
+            } else {
+                ForEach(slotActions) { action in
+                    Button {
+                        handleRegroupAction(action.kind)
+                    } label: {
+                        Label(action.title, systemImage: action.systemImage)
+                    }
+                }
+            }
+
+            if showResetAll {
+                Divider()
+                Button(role: .destructive) {
+                    handleRegroupAction(.resetAll)
+                } label: {
+                    Label(
+                        "Reset all regrouping (\(activeCount))",
+                        systemImage: "arrow.counterclockwise"
+                    )
+                }
+            }
         } label: {
             Label(
-                "Regroup",
-                systemImage: active ? "rectangle.split.2x1.fill" : "rectangle.split.2x1"
+                activeCount > 0 ? "Regroup (\(activeCount))" : "Regroup",
+                systemImage: "rectangle.split.2x1"
             )
             .font(.caption.weight(.semibold))
-            .foregroundStyle(active ? Color.black : Color.white)
-            .padding(.horizontal, 10)
+            .foregroundStyle(activeCount > 0 ? .white : TaiyakuReaderPalette.text)
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(active ? Color.white : Color.white.opacity(0.14), in: Capsule())
+            .readerEmbeddedControlPill(active: activeCount > 0)
         }
         .accessibilityLabel("Regroup Double Spread Pages")
+        .accessibilityValue(activeCount > 0 ? "\(activeCount) breakpoints" : "Default")
+    }
+
+    private func handleRegroupAction(_ action: FilmstripRegroupActionKind) {
+        switch action {
+        case let .regroupFromPage(page):
+            bridge.controller?.toggleRegroup(at: page)
+        case let .clearBreakpoint(page):
+            bridge.controller?.clearRegroupBreakpoint(at: page)
+        case .resetAll:
+            bridge.controller?.resetAllRegroupBreakpoints()
+        }
     }
 
     private func noticeBanner(message: String) -> some View {
@@ -506,8 +695,7 @@ public struct MangaReaderView: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color.black.opacity(0.82), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 1))
+        .readerGlassSurface(in: Capsule())
         .padding(.horizontal, 20)
         .onTapGesture {
             bridge.dismissNotice()
@@ -516,23 +704,24 @@ public struct MangaReaderView: View {
 
     private var pageCounterText: String {
         guard bridge.snapshot.totalPages > 0 else { return "0 / 0" }
-        let displayedPage = bridge.isScrubbing
-            ? Int(bridge.scrubPageValue) + 1
-            : bridge.snapshot.currentPageIndex + 1
-        return "\(displayedPage) / \(bridge.snapshot.totalPages)"
+        if !bridge.isScrubbing,
+           bridge.snapshot.layoutMode == .doubleSpread,
+           let slot = activeSlot
+        {
+            return "\(FilmstripPresentationBuilder.label(for: slot)) / \(bridge.snapshot.totalPages)"
+        }
+        return "\(displayedPageIndex + 1) / \(bridge.snapshot.totalPages)"
     }
 
     private func notifyPreferencesChange(
         direction: ReadingDirection? = nil,
         layoutMode: PageLayoutMode? = nil,
-        regroupOffset: Bool? = nil,
         instantPageTurns: Bool? = nil
     ) {
         guard let onPreferencesChange else { return }
         var updated = initialPreferences
         updated.readingDirection = direction ?? bridge.snapshot.readingDirection
         updated.layoutMode = layoutMode ?? bridge.snapshot.layoutMode
-        updated.regroupPagesDefault = regroupOffset ?? bridge.snapshot.regroupOffset
         updated.instantPageTurns = instantPageTurns ?? self.instantPageTurns
         onPreferencesChange(updated)
     }
@@ -557,6 +746,209 @@ public struct MangaReaderView: View {
         case .vertical:
             return "arrow.up.and.down.text.horizontal"
         }
+    }
+}
+
+private struct TaiyakuProgressScrubber: View {
+    @Binding var value: Double
+    let totalPages: Int
+    let isRTL: Bool
+    let breakpointPages: Set<Int>
+    let onEditingChanged: (Bool) -> Void
+    let onCancelScrubbing: () -> Void
+
+    @GestureState private var isGestureActive = false
+    @State private var didEndNormally = false
+
+    private var maxIndex: Double {
+        Double(max(totalPages - 1, 1))
+    }
+
+    private var fraction: CGFloat {
+        let clamped = min(max(value, 0), maxIndex)
+        return CGFloat(clamped / maxIndex)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let railHeight: CGFloat = isGestureActive ? 6 : 3.5
+            let fillWidth = max(width * fraction, railHeight)
+            let thumbX = isRTL ? width * (1 - fraction) : width * fraction
+            let sortedBreakpoints = breakpointPages
+                .filter { $0 >= 0 && $0 < totalPages }
+                .sorted()
+
+            ZStack(alignment: .leading) {
+                // Full hairline track (matching web `.reader-progress`)
+                Capsule()
+                    .fill(TaiyakuReaderPalette.line.opacity(0.95))
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
+                    )
+                    .frame(height: railHeight)
+
+                // Vermilion-coral progress fill (matching web `.reader-progress-fill`)
+                HStack(spacing: 0) {
+                    if isRTL {
+                        Spacer(minLength: 0)
+                    }
+                    Capsule()
+                        .fill(TaiyakuReaderPalette.accent)
+                        .frame(width: min(fillWidth, width), height: railHeight)
+                    if !isRTL {
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                // Subtle breakpoint tick marks along the rail so regrouped pages are easy to revisit.
+                ForEach(sortedBreakpoints, id: \.self) { page in
+                    let tickFrac = CGFloat(Double(page) / maxIndex)
+                    let tickX = isRTL ? width * (1 - tickFrac) : width * tickFrac
+                    Capsule()
+                        .fill(TaiyakuReaderPalette.text.opacity(0.9))
+                        .frame(width: 2.5, height: isGestureActive ? 11 : 8)
+                        .position(x: min(max(tickX, 2), width - 2), y: geo.size.height / 2)
+                }
+
+                // Subtle round thumb handle (expands while scrubbing)
+                Circle()
+                    .fill(TaiyakuReaderPalette.accent)
+                    .overlay(
+                        Circle()
+                            .stroke(TaiyakuReaderPalette.text, lineWidth: isGestureActive ? 2 : 1.5)
+                    )
+                    .shadow(color: Color.black.opacity(0.45), radius: 3, y: 1)
+                    .frame(width: isGestureActive ? 16 : 11, height: isGestureActive ? 16 : 11)
+                    .position(x: min(max(thumbX, 6), width - 6), y: geo.size.height / 2)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.12), value: isGestureActive)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($isGestureActive) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { gesture in
+                        let rawFrac = min(max(gesture.location.x / width, 0), 1)
+                        let directedFrac = isRTL ? (1 - rawFrac) : rawFrac
+                        value = (Double(directedFrac) * maxIndex).rounded()
+                    }
+                    .onEnded { gesture in
+                        let rawFrac = min(max(gesture.location.x / width, 0), 1)
+                        let directedFrac = isRTL ? (1 - rawFrac) : rawFrac
+                        value = (Double(directedFrac) * maxIndex).rounded()
+                        didEndNormally = true
+                        onEditingChanged(false)
+                    }
+            )
+        }
+        .environment(\.layoutDirection, .leftToRight)
+        .frame(height: 24)
+        .onChange(of: isGestureActive) { wasActive, nowActive in
+            if !wasActive && nowActive {
+                didEndNormally = false
+                onEditingChanged(true)
+            } else if wasActive && !nowActive {
+                if !didEndNormally {
+                    onCancelScrubbing()
+                }
+                didEndNormally = false
+            }
+        }
+        .onDisappear {
+            if isGestureActive && !didEndNormally {
+                onCancelScrubbing()
+            }
+            didEndNormally = false
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Page Progress")
+        .accessibilityValue("Page \(Int(value) + 1) of \(totalPages)")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                let next = min(value + 1, maxIndex)
+                value = next
+                onEditingChanged(false)
+            case .decrement:
+                let prev = max(value - 1, 0)
+                value = prev
+                onEditingChanged(false)
+            @unknown default:
+                break
+            }
+        }
+    }
+}
+
+private struct ReaderGlassGroup<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func readerGlassSurface<S: Shape>(
+        in shape: S,
+        clear: Bool = false,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        if #available(iOS 26.0, *) {
+            let base = clear ? Glass.clear : Glass.regular
+            let tinted = tint.map { base.tint($0) } ?? base
+            let configured = interactive ? tinted.interactive() : tinted
+            self.glassEffect(configured, in: shape)
+        } else {
+            self
+                .background {
+                    if clear {
+                        shape.fill(.ultraThinMaterial)
+                            .overlay(shape.fill(tint ?? TaiyakuReaderPalette.ink.opacity(0.42)))
+                    } else if let tint {
+                        shape.fill(tint)
+                    } else {
+                        shape.fill(.ultraThinMaterial)
+                    }
+                }
+                .overlay(
+                    shape
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        .clipShape(shape)
+                )
+        }
+    }
+
+    func readerEmbeddedControlPill(active: Bool) -> some View {
+        self
+            .background(
+                Capsule().fill(
+                    active
+                        ? TaiyakuReaderPalette.accent.opacity(0.90)
+                        : TaiyakuReaderPalette.ink.opacity(0.64)
+                )
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    active
+                        ? TaiyakuReaderPalette.accent
+                        : Color.white.opacity(0.28),
+                    lineWidth: 0.75
+                )
+            )
     }
 }
 #endif

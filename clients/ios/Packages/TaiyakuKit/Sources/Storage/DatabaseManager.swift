@@ -133,6 +133,16 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v3_regroup_breakpoints") { db in
+            try db.create(table: "regroup_breakpoints") { t in
+                t.column("volumeID", .text).notNull()
+                t.column("editionKey", .text).notNull()
+                t.column("breakpointsJSON", .text).notNull()
+                t.column("updatedAt", .double).notNull()
+                t.primaryKey(["volumeID", "editionKey"])
+            }
+        }
+
         return migrator
     }
 }
