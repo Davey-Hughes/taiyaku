@@ -39770,3 +39770,93 @@ which a large entry with many readers and volumes would feel; that was not
 measured. 5e, whose placement can collect many volumes at once, should build
 that list once per source edition first. The design's browser checks for 5d
 and a real-material run are not recorded in this section.
+
+## O873: the session history at its cap (2026-12-13)
+
+Every log this section cites is under
+`~/.local/state/agents/taiyaku/o873-o874-browser-harness/evidence/o873/`:
+the investigation's at its top, beside its probe patch and scratch test
+files, and this PR's runs in `fix1/`. The investigation ran with a probe in
+`browser-setup.ts` that logged `history.length` at each test's start and
+end (`probe-history-length.patch`), which this PR does not ship.
+
+**The cause.** Chromium keeps at most 50 entries in a page's session
+history. Read after bursts of 60 pushes, the length stopped at 50 in Chromium
+and Firefox and at 100 in WebKit (`c2-engine-cap-probe-settled.log`). At the
+cap a push adds nothing to `history.length`. Vitest 5.0.5 runs a page's
+test files one after another, each in a new frame on the same page, so every
+entry a test pushes stays in the page's history for the tests and files
+after it. The opened-cold case reads how far
+`history.length` moved at each step and expects 1; once its pushes reach the
+cap, every step reads 0. Back's file alone takes its page to the cap: its last
+six tests opened at 50 (`a2-back-alone.log`), where a check that expects a
+step of 0 cannot see an entry wrongly added. Which file a page runs before
+back's depends on the order Vitest queues files in and on which page frees
+first, which would explain why only some whole-project runs failed; that
+comes from reading Vitest's source, not from a run.
+
+**Two repros.** A scratch file pushes until `history.length` reaches a
+target (`zz-o873-push.browser.test.tsx.txt`) and runs before the case on
+one page (`--no-file-parallelism --sequence.shuffle.files
+--sequence.seed=3`, with `-t` naming the two). With the case opening at 44
+it passed, and opening at each of 45 to 50 it failed
+(`r1-push44-seed3.log` to `r1-push50-seed3.log`; with no pushes,
+`r0-control-seed3.log`). Licence's file, which leaves the history at 20,
+run before back's on one page (seed 1), failed three of back's cases, the
+opened-cold case among them (`r4-licence-then-back-seed1-probe.log`).
+
+**The fix.** Before each test in Chromium, `browser-setup.ts`'s
+`freshHistory` sends `Page.resetNavigationHistory` over Vitest's `cdp()`,
+which cuts the page's history to its current entry. Sent once, the
+command answered, yet 3 of the 97 tests of Licence then back opened on more
+than one entry (`r4-licence-then-back-seed1-e1.log`). With a
+`history.back()` in flight, a probe found the command refused with "History
+cannot be pruned" in 9 of 60 rounds (`p2-reset-probe-inflight.log`, probe
+`zz-o873-reset-inflight.browser.test.tsx.txt`). So that error is retried
+every 10 ms, and the page is given twenty 5 ms waits to read its new length.
+Retried so, every round of the probe ended on one entry
+(`p3-hardened-reset-probe-inflight.log`), and Licence then back passed with
+all 97 tests opening on one entry (`r5-licence-then-back-seed1-e3.log`).
+Those runs bounded the retry by 50 attempts; the reset this PR ships bounds
+it by 5 s, and fails the test at once on any other error. A reset once per
+file is not enough: back's file climbs to the cap again by itself
+(`e2a-fix-per-file-push50-fullback.log`).
+
+**The other engines.** No file the WebKit or Firefox instance runs reads the
+history, so only the two Chromium instances reset it. Vitest's `cdp()` works
+in Chromium alone, so a file that reads the history in WebKit or Firefox
+would need another way to start on a fresh one.
+
+**The guard.** `tests/support/browser-setup.browser.test.tsx` pushes 60
+entries in one test and checks that the next test opens on one entry. It runs
+in the plain Chromium instance alone, where both pass
+(`fix1/f04-guard-alone.log`). With the reset commented out
+(`fix1/f05-defect-hand-applied.patch`) its second test failed, `expected 50
+to be 1` (`fix1/f05-guard-alone-defect.log`).
+
+**The runs on the branch.** Each ran after the rebase onto #411, with the
+reset as this PR ships it, and every log records its commit, its load at the
+start and its exit. Each exited 0 but reseat's first run.
+
+- Back's file alone: all 59 passed (`fix1/f06-back-alone.log`).
+- Licence then back on one page, seed 1: all 97 passed
+  (`fix1/f07-licence-then-back-seed1.log`).
+- The scratch file pushing to 50, then on the same page, seed 3, the
+  opened-cold case (`fix1/f08-push50-named-seed3.log`) and, in a second run,
+  back's whole file (`fix1/f09-push50-fullback-seed3.log`): both passed, the
+  second 60 of 60, where without the reset 14 of back's tests failed
+  (`r3-push50-fullback-seed3.log`).
+- Licence, scrollKeeper, Shell, keptPage, phoneBar and reseat, the other
+  files that walk the history, each alone: each passed all its tests
+  (`fix1/f10-h-Licence-alone.log` to `fix1/f14-h-phoneBar-alone.log`,
+  `fix1/f16-h-reseat-alone-rerun.log`), reseat on its second run. Its first
+  failed one case, "a glide ends clean after a chip filter changes the list
+  mid-glide" (`fix1/f15-h-reseat-alone.log`).
+- `pnpm -C web run lint`, `pnpm -C web run typecheck` and the comment
+  guard (`fix1/f01-lint.log`, `fix1/f02-typecheck.log`,
+  `fix1/f03-check-comments.log`).
+
+**The whole gate with the reset.** `scripts/check-all.sh` passed on this
+PR's code, the browser project included: 96 files, 3675 tests passed and 56
+skipped, which is `status.md`'s browser count with the guard's two tests in
+Chromium (`gate1/gate.log`, `gate1/gate.exit`).

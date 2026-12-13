@@ -1,8 +1,8 @@
 /**
- * Tells React it is running inside a test that uses `act`, empties the
- * read store (`reads.ts`), the scan feed (`scanFeed.ts`) and the scroll
- * keeper (`scrollKeeper.ts`) after each test, and in a real browser puts
- * the document's scroll back at its top before each test.
+ * Tells React it is running inside a test that uses `act`, empties the read
+ * store (`reads.ts`), the scan feed (`scanFeed.ts`) and the scroll keeper
+ * (`scrollKeeper.ts`) after each test, and before each test in a real browser
+ * scrolls the document to its top and cuts Chromium's history to one entry.
  *
  * **The flag changes what React reports, not what `act` does.** Without it,
  * `act` still flushes the updates and effects it wraps before it returns; the
@@ -46,6 +46,39 @@ afterEach(async () => {
   forgetScroll()
 })
 
+// Chromium keeps at most 50 entries in a page's session history, and Vitest
+// runs a page's files one after another, each in a new frame on that page, so
+// a file inherits every entry the files before it pushed. At the cap a push
+// adds nothing, and a test that counts its steps by `history.length` reads 0
+// where it expects 1 (O873). So each test opens on one entry. `cdp()` works
+// in Chromium alone, and no file the other engines run reads the history.
+async function freshHistory(reset: () => Promise<unknown>) {
+  // A traversal the previous test started can still be in flight, and the
+  // command then throws "History cannot be pruned" until it lands, so that
+  // error alone is retried; any other (no CDP in this provider, say) will not
+  // clear by waiting and fails the test at once. The page can also learn its
+  // new length after the command's answer. The deadline sits well inside
+  // Vitest's hook timeout, so a test the reset never reaches fails here, with
+  // the reason, rather than reading a history the tests before it left.
+  const deadline = Date.now() + 5000
+  let last = ''
+  while (Date.now() < deadline) {
+    try {
+      await reset()
+    } catch (e) {
+      last = String((e as Error)?.message ?? e)
+      if (!last.includes('History cannot be pruned')) throw e
+      await new Promise((r) => setTimeout(r, 10))
+      continue
+    }
+    for (let wait = 0; wait < 20 && history.length !== 1; wait++)
+      await new Promise((r) => setTimeout(r, 5))
+    if (history.length === 1) return
+    last = `history.length read ${history.length} after a reset`
+  }
+  throw new Error(`the session history was not reset within 5 s: ${last}`)
+}
+
 // A test can end with the document scrolled, and `page.viewport` at the
 // size it set last waits for no frame, so nothing lays out the emptied
 // document before the next test mounts a page long enough to keep that
@@ -53,7 +86,11 @@ afterEach(async () => {
 // reset's `scroll` and `scrollend` land before the test adds listeners of
 // its own. jsdom has no scroll to reset and does not implement `scrollTo`.
 if (!navigator.userAgent.includes('jsdom')) {
+  // Imported here: outside a browser, `vitest/browser` throws on import.
+  const { cdp, server } = await import('vitest/browser')
   beforeEach(async () => {
+    if (server.browser === 'chromium')
+      await freshHistory(() => cdp().send('Page.resetNavigationHistory'))
     scrollTo(0, 0)
     await new Promise(requestAnimationFrame)
   })
