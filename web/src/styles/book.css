@@ -247,19 +247,43 @@
 }
 /* biome-ignore-end lint/correctness/noUnknownProperty: Chromium's column wrap is newer than the linter's list of properties. */
 
-/* A verse line's printed number, in the margin as a book sets it: outside
- * the column, so the line's own words keep their place. */
-.book-text [data-line] {
-  position: relative;
-}
-
+/* A verse line's printed number, in the margin as a book sets it: a float
+ * of no width at the line's start, pulled out by its margins, its digits
+ * run back from its end, so the line's own words keep their place and the
+ * line's indent moves nothing. Not positioned, and dimmed by colour, so no
+ * numbered line is a layer of its own (notes: "No per-block layers"). */
 .book-text [data-line]::before {
   content: attr(data-line);
-  position: absolute;
-  inset-inline-end: calc(100% + 0.8em);
+  float: inline-start;
+  display: flex;
+  justify-content: flex-end;
+  inline-size: 0;
+  margin-inline: -0.8em 0.8em;
+  white-space: nowrap;
   font-size: 0.7em;
   line-height: inherit;
-  opacity: 0.55;
+  color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+/* A compared cell is a grid item, and WebKit draws a grid item's opening
+ * line across a page break rather than moving it to the next page; a float
+ * goes where its line goes, so the number would be cut by the page's edge.
+ * A float that may not be split moves to the next page whole, and takes its
+ * line with it. Only in a cell: elsewhere WebKit moves the line's whole
+ * block, and a line that moved on its own would leave an interlinear
+ * translation, a block inside the line's paragraph, where it stood. */
+.book-cell [data-line]::before {
+  break-inside: avoid;
+}
+
+/* Vertical and scrolled, the line holds its own float: there Firefox
+ * otherwise drops a line's number, and every number after it, when the line
+ * is laid out again (a note added, a match marked), until something lays the
+ * text out anew. Only there, since a line that holds its float holds its last
+ * child's end margin too, an interlinear translation's, rather than passing
+ * it on to the line after it; interlinear text is never vertical. */
+.book-text[data-vertical]:not([data-paged]) [data-line] {
+  display: flow-root;
 }
 
 .book-text[data-justify] p {
@@ -544,8 +568,11 @@
 
 /* A translation under each sentence: the peek's look, quieter and without
  * its rule, since there is one under every sentence rather than one asked
- * for. Hidden, it keeps its length as a bar, so the reader sees where one
- * waits for a tap. */
+ * for. Quieter by colour, not opacity, so no sentence's translation is a
+ * layer of its own (notes: "No per-block layers"); all it draws from its
+ * ink dims with it. Hidden, it keeps its length as a bar, so the reader sees
+ * where one waits for a tap, a wash of the paper's ink at the translation's
+ * 65% of 12%, as quiet as the words it stands for. */
 .book-interlinear {
   display: block;
   margin: 0.15em 0 0.4em;
@@ -554,14 +581,20 @@
   line-height: var(--book-line-spacing);
   text-align: start;
   text-indent: 0;
-  opacity: 0.65;
+  color: color-mix(in srgb, currentColor 65%, transparent);
 }
 
 .book-interlinear[data-hidden] {
   color: transparent;
-  background: color-mix(in srgb, var(--book-paper-ink) 12%, transparent);
+  background: color-mix(in srgb, var(--book-paper-ink) 7.8%, transparent);
   border-radius: 2px;
   cursor: pointer;
+}
+
+/* Colour cannot dim a picture, so a picture in a translation keeps opacity:
+ * a layer to a picture, not to every sentence. */
+.book-interlinear img {
+  opacity: 0.65;
 }
 
 /* The look-up mode's button, drawn pressed while a tap looks a word up, as
@@ -851,10 +884,19 @@
     gap: 0;
   }
 
+  /* Dimmed by colour, not opacity, so no row's cell is a layer of its own
+   * (notes: "No per-block layers"): all the cell draws from its ink, the
+   * rule beside it, a link, a search hit, a verse number, dims with it.
+   * Colour cannot dim a picture, so a picture keeps opacity: a layer to a
+   * picture, not to every row. */
   .book-row > .book-cell:not(:first-child):not(:empty) {
     padding-left: 0.8em;
     border-left: 2px solid currentColor;
     font-size: 0.9em;
+    color: color-mix(in srgb, currentColor 80%, transparent);
+  }
+
+  .book-row > .book-cell:not(:first-child) img {
     opacity: 0.8;
   }
 }
@@ -864,8 +906,11 @@
 }
 
 /* Notes: a highlight tints its words, and a note on a whole paragraph, or one
- * carried from another edition, is a dot in the margin beside it. */
-.book-text [data-block] {
+ * carried from another edition, is a dot in the margin beside it. Only a
+ * block that draws a dot is positioned, as the dot's containing block: any
+ * other positioned block costs every hit test and, in WebKit, is a layer of
+ * its own (notes: "No per-block layers"). */
+.book-text [data-note-mark] {
   position: relative;
 }
 

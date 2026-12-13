@@ -39251,3 +39251,190 @@ whole-project run on main's 4.1.10 (`vitest5-trial/base-browser.log`).
 each in a new frame appended to the same page
 (`plan-run/t7/orchestrator-per-file.log`). O873 records the case, and O874
 the pin.
+
+## No per-block layers: O838 (2026-12-12)
+
+The design is `docs/superpowers/specs/2026-12-09-paged-chapter-flows-design.md`,
+"PR 2", and the plan `docs/superpowers/plans/2026-12-11-no-block-layers-pr2.md`.
+The O831 investigation's report
+(`~/.local/state/agents/taiyaku/webkit-paged-paint-limit/report.md`, §6)
+found that the per-block layers cost a hit test about 0.42 ms more in WebKit
+and Chromium (533 against 113 µs a call in WebKit, 845 against 420 in
+Chromium) and made Firefox's open and relayout take 1.5–3.2 times as long.
+The PR opens and closes O838; `status.md` has the row. The evidence is under
+that directory's `pr2/`:
+`rig-report.md` and `json/turns-breakdown.json` for speed, `json/parity.json`
+and `fix-7b/` for the look, `json/o645.json` for O645, and `planner-probe/`
+for the probes the plan was set by.
+
+What made a book item positioned or a layer on main, and what replaced it:
+
+| Rule on main | What it reached | Why it was there | Now |
+| --- | --- | --- | --- |
+| `.book-text [data-block] { position: relative }` | every block, and every compared row, which carries its first block's `data-block`: 8,268 in Bleak House | the containing block for a note's dot | only `.book-text [data-note-mark]` |
+| `.book-text [data-line] { position: relative }` | every verse line, in the text and in compared cells | the containing block for its number | removed |
+| `.book-text [data-line]::before`, absolute, `opacity: 0.55` | every verse number, each a stacking context and in WebKit a layer | the printed number in the margin | a float, dimmed by colour |
+| On a phone, `.book-row > .book-cell:not(:first-child):not(:empty)`, `opacity: 0.8` | every compared row's later cells | sets a later edition off, as a peek is | dimmed by colour; a picture keeps 0.8 |
+| `.book-interlinear`, `opacity: 0.65` | every sentence's translation | the translation quieter than the text | dimmed by colour; a picture keeps 0.65 |
+| `.book-peek`, `opacity: 0.8` | one peek, drawn when asked for | — | kept: not one per item |
+
+- **The dot** (`BookReader.tsx`'s `BookBlock`). The notes a block draws as
+  dots are found once, and where there is one the block carries
+  `data-note-mark`, so the attribute comes and goes with the dot: on an add,
+  a delete, an undo or a redo. A compared cell draws no dot, so no row or cell
+  is positioned. The block is marked from React, not by a `:has()` (O812).
+- **The number** (`.book-text [data-line]::before`). A float of no width at
+  the line's start, pulled out by `margin-inline: -0.8em 0.8em`, its digits
+  laid out back from its end (`display: flex`, `justify-content: flex-end`).
+  Its digits sit where main's absolute box drew them: the planner's probe
+  (`planner-probe/numprobe3.*`) found `elementFromPoint` along the first line
+  the same under both rules for 7, 120 and 1189, in all three engines, across
+  and down, at 18 and 40 px, with the indent on and off, where an
+  `inline-flex` number moved in with the paragraph's indent. A float whose
+  margin box has no width moves no word, so PR 1's flow budget stands. Two
+  more rules:
+  - **Vertical scrolled text** (`.book-text[data-vertical]:not([data-paged])
+    [data-line] { display: flow-root }`). There Firefox dropped a line's
+    number, and every number after it, when the line was laid out again, as
+    a note added or a match marked does. Without the rule the reflow test
+    failed in Firefox in its four vertical scrolled cases and in none of its
+    horizontal or paged ones. The rule goes no further because a line that
+    holds its float holds an interlinear translation's end margin too, which
+    moved interlinear verse lines in the task's review; interlinear text is
+    never vertical.
+  - **A compared cell's number** (`.book-cell [data-line]::before {
+    break-inside: avoid }`). WebKit draws a grid item's opening line across a
+    page break rather than moving it: the line asks its block to move, the
+    request reaches the cell, and the grid never reads it (WebKit's source,
+    matched by a probe, `fix-7b/probe/`). Main's absolute number was drawn
+    whole at the next page's top; a float goes with its line, so the branch's
+    number was cut by the page's edge. The parity shots found it in a phone's
+    stacked rows, and a sweep at 1440 by 900 found side-by-side rows cut at
+    sizes from 22 to 38 px. A float that may not be split makes its line move
+    itself, so WebKit now sets a numbered compared line whole on the next
+    page, where main cut the line and drew its number whole there. An
+    unnumbered compared line is still cut in WebKit, as on main (O876). The
+    rule is kept to cells: on every number, it left a WebKit interlinear
+    translation over its own sentence's words, since a line that moves on
+    its own leaves the translation, a block inside its paragraph, where it
+    stood.
+- **Colour for opacity.** `color: color-mix(in srgb, currentColor N%,
+  transparent)` is the inherited ink at alpha N, on the dark page and on
+  paper, and all a box draws from `currentColor` (a link's underline, a
+  search hit's wash and outline, the reading light, the cell's rule, a verse
+  number) dims with it as under opacity: a verse number at 55%, a phone's
+  later compared cell at 80%, a translation at 65%. A number in a dimmed cell
+  comes out at 0.44, as nested opacity gave (0.55 × 0.8). The hidden
+  translation's bar, 12% of the paper's ink under 0.65, is 7.8%. Opacity
+  composites a box once and colour each mark on its own, so edges round
+  differently: the planner's probe put the two at most 12 levels apart on
+  any channel (`planner-probe/dim/`).
+  - **What colour cannot dim**: a picture, and the accent of a selection or
+    of the looked-up word. A picture keeps opacity on its `img`: 0.8 in a
+    phone's later compared cell (the owner's ruling) and 0.65 in a
+    translation (the controller's, on the same ground), a layer to a
+    picture, not to every row or sentence. The accent of a selection or of
+    the looked-up word inside a dimmed cell or translation now draws at full
+    strength.
+- **The guards.** `tests/styles/bookLayers.css.test.ts`, in the `node`
+  project, which CI runs, reads every stylesheet under `web/src` and fails
+  on a rule for a book item (a block, a verse line or its number, a compared
+  row or cell, a sentence, a translation), or for anything inside
+  `.book-text`, that positions it (but `relative` on `[data-note-mark]`)
+  or sets a property that makes a stacking context or a layer to anything
+  but its neutral value. `bookLayers.browser.test.tsx`, in Chromium, opens a
+  paged book on one page, on two, vertical, compared on a phone and
+  interlinear, and reads what is computed for every element in `.book-text`
+  and its `::before` and `::after`. Both allow the two pictures, from one
+  list (`tests/support/bookLayers.ts`), and the `node` guard fails where a
+  picture it allows is no longer dimmed by any rule.
+- **Speed** (`rig-report.md`). Main at #402 against the branch as of the
+  guards, before the compared cells' rule, which a book read on one page
+  does not reach. Bleak House at its saved place, on one page, paged, at 393
+  by 659 (Playwright's iPhone 15), eight runs an arm, interleaved, each in a
+  fresh browser. Medians [ranges], main → branch:
+
+| Figure | Chromium | WebKit | Firefox |
+| --- | --- | --- | --- |
+| A hit test, µs a call, 50 calls (§6's step) | 966 [892–1062] → 16.0 [12.0–18.0] | 760 [700–920] → 60.0 [40.0–60.0] | below the 1 ms timer's resolution |
+| A hit test, µs a call, 200 ms or 20,000 calls | 930 [857–1055] → 5.98 [5.80–6.85] | 744 [698–897] → 33.5 [32.1–49.2] | 5.95 [5.45–6.25] → 5.83 [5.55–6.15] |
+| 1-minute load over the batch | 8.27–15.19 | 4.10–21.27 | 3.01–10.89 |
+
+- **What the rig found.** Every Chromium and WebKit run's hit test was
+  faster than every main run's; Firefox's overlapped. Open, landing, a
+  text-size and a width relayout and a turn's wall time overlapped in all
+  three engines. In Chromium's traced turns (`json/turns-breakdown.json`),
+  per turn, the main thread was busy 12.4 [9.60–18.4] ms on main and 2.79
+  [2.48–3.90] on the branch, Paint took 5.14 and 0.165 and HitTest 3.88 and
+  0.049, each lower in every run; PrePaint took 0.326 [0.234–0.426] and 0.554
+  [0.456–0.777], higher in every run, its cause not looked into. A turn's
+  wall time is two frames, 33.3 ms, on both, so it shows neither. A first
+  Chromium batch under load (69.10–103.93) went the same ways.
+- **Against §6.** Firefox's hit tests did not get slower (§6: 50 µs
+  positioned, 88 not), and its open and relayout did not get faster (§6:
+  1.5–3.2 times). Main no longer reproduces §6's Firefox arm: its hit test took
+  5.95 µs against §6's 50, and its relayouts 749 and 569 ms against 1176 and
+  965. §6 ran on the reader before PR 1, which drew the book as one flow;
+  both arms here draw it as 94. With no one-flow arm, the rig cannot say
+  whether the flows explain the difference.
+- **The look** (`json/parity.json`, and the branch shot again after the
+  compared cells' rule, `fix-7b/scoped/json/parity.json`). Main and the
+  branch shot `.book-text` in Chromium, WebKit and Firefox at 18 and 40 px:
+  one page at 390 by 844, two pages at 1180 by 820, a vertical page at 568
+  by 320, a vertical spread at 1024 by 768 (not in Firefox), compared at 390
+  by 844 and 1440 by 900, interlinear at 390 by 844, and pages 1 to 3 of a
+  book whose every block is a numbered line. A figure is the largest
+  difference on a channel, in levels of 255.
+  - Prose with a dot and no number: identical in every engine.
+  - Plain verse, on one page, two pages or vertical: at most 2 levels in
+    Chromium and WebKit, on the numbers. In Firefox the numbers' glyph edges
+    differ by up to 33 levels, with no move over 0.1 screenshot px.
+  - A phone's dimmed later compared cells: glyph and rule edges up to 22
+    levels in Chromium, 27 in Firefox and 93 in WebKit, the last at the
+    rule's ends. Nothing moved.
+  - WebKit's compared pages differ more since the compared cells' rule:
+    where a numbered line now goes whole to the next page, everything after
+    it moves with it.
+  - Interlinear: at most 2 levels, and no translation moved in WebKit (O850).
+  - The `data-theme="paper"` cases cover nothing: the runners prefer a
+    light scheme, so they equal the default shots. A selection or a look-up
+    inside a dimmed cell was not shot.
+- **O645** (`json/o645.json`). On the branch, whose numbers sit where main's
+  did: two pages at 1180 by 820, verse lines 7, 42, 120 and 1189 opening the
+  second page, every text size from 12 to 40 px. The largest size at which a
+  number's digits start past the spine:
+
+| Digits | Chromium | WebKit | Firefox |
+| --- | --- | --- | --- |
+| 1 | every size | every size | every size |
+| 2 | 25 | 23 | 23 |
+| 3 | 19 | 18 | 18 |
+| 4 | 16 | 15 | 15 |
+
+- **What O645's table means.** The probe steps out in 0.5 px, so a reach can
+  read up to 0.5 px long; measured from the CSS edge instead, Chromium's two
+  digits clear the spine at 25 px, where the step read 24. At the default 18
+  px a four-digit number crosses by 3.23 px in Chromium, 6.67 in WebKit and
+  6.52 in Firefox, as the probe read them, each up to 0.5 px long. On one
+  page the same reach cuts a number at its own page's start and shows it at
+  the end of the page before: at 40 px in WebKit and Firefox, and at 18 px
+  with four-digit numbers, on main as on the branch. The spec keeps the
+  gutter and closes O645 only if every number fits at every size, so O645
+  stays open.
+- **Rulings.** The owner's, 2026-12-12 ("take your recs"): a picture in a
+  phone's later compared cell keeps `opacity: 0.8`, so it looks as before;
+  interlinear translations dim by colour; the verse numbers' `opacity: 0.55`
+  becomes colour; and were Firefox's hit tests slower, the PR would ship and
+  say so. Later that day the owner kept WebKit's numbered compared line
+  going whole to the next page, over main's absolute numbers kept in
+  compared cells as a guard exception; O876 records what that leaves. The
+  controller's: `flow-root` kept to vertical scrolled text; a picture in a
+  translation keeps `opacity: 0.65`, on the owner's ground for compared;
+  and the one-page reach is recorded under O645, with no row of its own.
+- **What it costs.** No `/book` change and no cache version change, so
+  nothing is read or fetched again. Two things look different: the accent
+  inside a dimmed cell or translation, and WebKit's compared pages at a
+  break.
+- **Not in this PR.** O645's fix and any change to the gutter, O849, O850 and
+  the peek's opacity. On main as here, WebKit still cuts an unnumbered
+  compared line across a page break; O876 tracks it.

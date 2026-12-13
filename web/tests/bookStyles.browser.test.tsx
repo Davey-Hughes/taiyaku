@@ -1,8 +1,10 @@
 import type { CSSProperties } from 'react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { page } from 'vitest/browser'
 import { BookFootnote } from '../src/BookFootnote'
 import '../src/index.css'
 import { paintedBox } from '../src/notes'
+import { channels } from './support/colour'
 import './support/dialog'
 import { mount } from './support/mount'
 
@@ -473,6 +475,223 @@ describe('book.css on a note card opened from a tall reference', () => {
       expect(card.height, JSON.stringify(near)).toBeGreaterThan(h * 0.4)
       expect(card.top, JSON.stringify(near)).toBeGreaterThanOrEqual(0)
       expect(card.bottom, JSON.stringify(near)).toBeLessThanOrEqual(h)
+    }
+  })
+})
+
+describe('book.css on editions compared on a phone', () => {
+  /** A window `width` by `height` for the test, given back after it. */
+  async function windowOf(width: number, height: number) {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(() => page.viewport(...was))
+    await page.viewport(width, height)
+    expect(window.innerWidth).toBe(width)
+  }
+
+  /**
+   * A compared text holding one row of two editions: the first cell a
+   * paragraph and a picture, the later cell the same with a search hit in
+   * its paragraph and a verse line after it. `paper` sets the page to
+   * paper.
+   */
+  function compared(paper = false) {
+    const host = mount(
+      <div className="reader">
+        <div
+          className="book-text"
+          data-compared
+          data-page={paper ? 'paper' : undefined}
+          style={
+            {
+              '--book-column-width': '20em',
+              '--book-text-size': '16px',
+            } as CSSProperties
+          }
+        >
+          <div className="book-flow" data-flow={0}>
+            <div className="book-row" data-block={0}>
+              <div className="book-cell" data-column="en">
+                <p>Before the storm.</p>
+                <figure className="book-figure" data-figure>
+                  <img alt="plate" />
+                </figure>
+              </div>
+              <div className="book-cell" data-column="fr">
+                <p>
+                  Avant la <mark className="book-found">tempête</mark>.
+                </p>
+                <p data-line={12}>Un vers.</p>
+                <figure className="book-figure" data-figure>
+                  <img alt="planche" />
+                </figure>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>,
+    )
+    const [first, later] = host.querySelectorAll<HTMLElement>('.book-cell')
+    return { first, later }
+  }
+
+  it('dims the later cell by its colour on a phone, on either page and in either scheme', async () => {
+    await windowOf(390, 844)
+    const theme = document.documentElement.dataset.theme
+    onTestFinished(() => {
+      if (theme === undefined) delete document.documentElement.dataset.theme
+      else document.documentElement.dataset.theme = theme
+    })
+    for (const scheme of ['ink', 'paper']) {
+      document.documentElement.dataset.theme = scheme
+      for (const paper of [false, true]) {
+        const { first, later } = compared(paper)
+        const ink = channels(getComputedStyle(first).color)
+        const style = getComputedStyle(later)
+        const at = `${scheme}, ${paper ? 'paper' : 'dark'} page`
+        expect(ink.a, at).toBe(1)
+        expect(style.opacity, at).toBe('1')
+        for (const [what, colour] of [
+          ['ink', style.color],
+          ['rule', style.borderLeftColor],
+        ]) {
+          const drawn = channels(colour)
+          const said = `${what} on ${at}: ${colour}`
+          expect(drawn.r, said).toBeCloseTo(ink.r, 0)
+          expect(drawn.g, said).toBeCloseTo(ink.g, 0)
+          expect(drawn.b, said).toBeCloseTo(ink.b, 0)
+          expect(Math.abs(drawn.a - 0.8), said).toBeLessThanOrEqual(0.01)
+        }
+      }
+    }
+  })
+
+  it('keeps what the cell tints from its ink at opacity’s strength', async () => {
+    await windowOf(390, 844)
+    const { later } = compared()
+    const wash = getComputedStyle(
+      later.querySelector('mark.book-found') as Element,
+    ).backgroundColor
+    expect(Math.abs(channels(wash).a - 0.22 * 0.8), wash).toBeLessThanOrEqual(
+      0.01,
+    )
+    const number = getComputedStyle(
+      later.querySelector('[data-line]') as Element,
+      '::before',
+    )
+    expect(number.content).toBe('"12"')
+    expect(
+      Math.abs(channels(number.color).a - 0.55 * 0.8),
+      number.color,
+    ).toBeLessThanOrEqual(0.01)
+  })
+
+  it('leaves every cell its full ink on a wide screen', async () => {
+    await windowOf(1024, 768)
+    const { first, later } = compared()
+    expect(getComputedStyle(later).color).toBe(getComputedStyle(first).color)
+    expect(getComputedStyle(later).opacity).toBe('1')
+    expect(
+      getComputedStyle(later.querySelector('img') as Element).opacity,
+    ).toBe('1')
+  })
+
+  it('dims a picture in the later cell as before', async () => {
+    await windowOf(390, 844)
+    const { first, later } = compared()
+    expect(
+      getComputedStyle(first.querySelector('img') as Element).opacity,
+    ).toBe('1')
+    expect(
+      getComputedStyle(later.querySelector('img') as Element).opacity,
+    ).toBe('0.8')
+  })
+})
+
+describe('book.css on a translation set under its sentence', () => {
+  /**
+   * A paragraph whose one sentence has its translation set under it, as
+   * interlinear sets one, on a dark page or `paper`, the translation
+   * `hidden` or shown; sentence and translation each hold a picture.
+   */
+  function translated({ paper = false, hidden = false } = {}) {
+    const host = mount(
+      <div className="reader">
+        <div
+          className="book-text"
+          data-page={paper ? 'paper' : undefined}
+          style={
+            {
+              '--book-column-width': '20em',
+              '--book-text-size': '16px',
+            } as CSSProperties
+          }
+        >
+          <div className="book-flow" data-flow={0}>
+            <p data-block={0}>
+              <span data-text>
+                Before the <img className="book-inline-image" alt="storm" />{' '}
+                storm.
+                <span
+                  className="book-interlinear"
+                  data-aside
+                  data-interlinear={0}
+                  data-hidden={hidden || undefined}
+                  lang="fr"
+                >
+                  Avant la <img className="book-inline-image" alt="tempête" />{' '}
+                  tempête.
+                </span>
+              </span>
+            </p>
+          </div>
+        </div>
+      </div>,
+    )
+    return {
+      paragraph: host.querySelector('[data-block]') as HTMLElement,
+      translation: host.querySelector('.book-interlinear') as HTMLElement,
+    }
+  }
+
+  it('dims a translation by its colour', () => {
+    for (const paper of [false, true]) {
+      const { paragraph, translation } = translated({ paper })
+      const ink = channels(getComputedStyle(paragraph).color)
+      const style = getComputedStyle(translation)
+      const drawn = channels(style.color)
+      const said = `${paper ? 'paper' : 'dark'} page: ${style.color}`
+      expect(ink.a, said).toBe(1)
+      expect(style.opacity, said).toBe('1')
+      expect(drawn.r, said).toBeCloseTo(ink.r, 0)
+      expect(drawn.g, said).toBeCloseTo(ink.g, 0)
+      expect(drawn.b, said).toBeCloseTo(ink.b, 0)
+      expect(Math.abs(drawn.a - 0.65), said).toBeLessThanOrEqual(0.01)
+    }
+  })
+
+  it('keeps a hidden translation’s bar as faint as it was', () => {
+    const style = getComputedStyle(translated({ hidden: true }).translation)
+    expect(channels(style.color).a, style.color).toBe(0)
+    expect(
+      Math.abs(channels(style.backgroundColor).a - 0.078),
+      style.backgroundColor,
+    ).toBeLessThanOrEqual(0.002)
+  })
+
+  it('dims a picture in a translation as before', () => {
+    for (const hidden of [false, true]) {
+      const { paragraph, translation } = translated({ hidden })
+      const said = hidden ? 'hidden' : 'shown'
+      expect(
+        getComputedStyle(
+          paragraph.querySelector('[data-text] > img') as Element,
+        ).opacity,
+        said,
+      ).toBe('1')
+      expect(
+        getComputedStyle(translation.querySelector('img') as Element).opacity,
+        said,
+      ).toBe('0.65')
     }
   })
 })

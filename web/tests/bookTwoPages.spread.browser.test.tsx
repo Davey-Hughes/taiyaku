@@ -7,6 +7,7 @@ import '../src/index.css'
 import { settleUntil } from './support/async'
 import { botchan, pageImages } from './support/botchan'
 import { typeInto } from './support/input'
+import { numberBox } from './support/lineNumber'
 import { speaksNothing } from './support/speech'
 import {
   DESKTOP,
@@ -375,10 +376,11 @@ describe('horizontal spreads', () => {
 })
 
 /**
- * A short paragraph and two page images, then numbered verse lines, so the
- * first line opens the second spread's second page: block 1, with a note.
+ * A short paragraph, `WORDS` `opening` times, and two page images, then
+ * numbered verse lines, so the first line opens the second spread's second
+ * page: block 1, with a note.
  */
-function verse(): Book {
+function verse(opening = 4): Book {
   const lines = [
     'Of Man’s first disobedience, and the fruit',
     'Of that forbidden tree whose mortal taste',
@@ -392,7 +394,7 @@ function verse(): Book {
         label: 'English',
         language: 'en',
         blocks: [
-          sentence(WORDS.repeat(4)),
+          sentence(WORDS.repeat(opening)),
           ...lines.map((line, i) => ({ ...sentence(line), line: LINE + i })),
         ],
         figures: [2, 3].map((p) => ({
@@ -421,9 +423,32 @@ const NOTE = {
 }
 
 describe('a spread’s margins, spine and pictures', () => {
-  for (const view of VIEWS) {
-    it(`keeps a note’s mark and a verse line’s number beside the second page on its own side of the spine, ${view.name}`, async () => {
-      const text = await opened(view, verse(), SPREAD, {}, { notes: [NOTE] })
+  const margins = [
+    ...VIEWS.map((view) => ({
+      name: view.name,
+      view,
+      typeset: {},
+      opening: 4,
+      dotOnly: false,
+    })),
+    // The dot alone: a two-digit number crosses the spine at this size
+    // (O645). An opening this short keeps to the first page at this size.
+    {
+      name: `${LANDSCAPE.name}, at 40 px text`,
+      view: LANDSCAPE,
+      typeset: { textSize: 40 },
+      opening: 1,
+      dotOnly: true,
+    },
+  ]
+  for (const { name, view, typeset, opening, dotOnly } of margins) {
+    const kept = dotOnly
+      ? 'a note’s mark'
+      : 'a note’s mark and a verse line’s number'
+    it(`keeps ${kept} beside the second page on its own side of the spine, ${name}`, async () => {
+      const text = await opened(view, verse(opening), SPREAD, typeset, {
+        notes: [NOTE],
+      })
       await pressed('PageDown')
       const block = text.querySelector('[data-block="1"]') as HTMLElement
       const { second, spine } = pageBoxes(text)
@@ -436,30 +461,40 @@ describe('a spread’s margins, spine and pictures', () => {
         `the mark at ${at(dot)}, the spine at ${spine}`,
       ).toBeGreaterThan(spine)
       expect(dot.right, 'the mark in the margin').toBeLessThan(second.left)
-      // A pseudo-element has no box of its own to ask for, but a positioned
-      // one's resolved `left` is its used offset from its block's edge.
-      // The number's box starts with the indent its paragraph hands it, which
-      // draws nothing.
-      const number = getComputedStyle(block, '::before')
+      // Out by the text's size and down by its own block's, from its block.
+      const size = Number.parseFloat(getComputedStyle(text).fontSize)
+      const own = Number.parseFloat(getComputedStyle(block).fontSize)
       expect(
-        Number.parseFloat(number.width),
-        'the number drawn',
-      ).toBeGreaterThan(0)
-      const left =
-        box.left +
-        Number.parseFloat(number.left) +
-        Number.parseFloat(number.textIndent)
-      const right =
-        box.left +
-        Number.parseFloat(number.left) +
-        Number.parseFloat(number.width)
+        dot.left,
+        `the mark at ${at(dot)}, block 1 at ${at(box)}, the text ${size}px`,
+      ).toBeCloseTo(box.left - 0.9 * size, 0)
+      expect(
+        dot.top,
+        `the mark at ${at(dot)}, block 1 at ${at(box)}`,
+      ).toBeCloseTo(box.top + 0.55 * own, 0)
+      if (dotOnly) return
+      // The number's glyphs, `near` to `near + width` out from its block,
+      // ending 0.8 of their own size out.
+      const { near, width } = numberBox(block)
+      expect(width, 'the number drawn').toBeGreaterThan(0)
+      const digits = Number.parseFloat(
+        getComputedStyle(block, '::before').fontSize,
+      )
+      expect(
+        Math.abs(near - 0.8 * digits),
+        `the number ${near} out, set at ${digits}px`,
+      ).toBeLessThanOrEqual(0.75)
+      const left = box.left - near - width
+      const right = box.left - near
       expect(
         left,
         `the number at ${left}–${right}, the spine at ${spine}`,
       ).toBeGreaterThan(spine)
       expect(right, 'the number in the margin').toBeLessThan(second.left)
     })
+  }
 
+  for (const view of VIEWS) {
     it(`draws the spine across the gutter, on the dark ground and on paper, ${view.name}`, async () => {
       for (const ground of ['dark', 'paper']) {
         const text = await opened(view, english(), SPREAD, { page: ground })
