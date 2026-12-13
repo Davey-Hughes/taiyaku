@@ -1,0 +1,1331 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import ArchiveReader
+@testable import CoreModels
+@testable import OPDSClient
+
+struct OPDSClientTests {
+    // MARK: - 1. OPDS 2.0 Komga Normalization
+
+    @Test func testOPDS2KomgaFeedNormalizesToSeriesAndVolumes() async throws {
+        let komgaRootJSON = """
+        {
+          "metadata": {
+            "title": "Komga OPDS 2.0"
+          },
+          "links": [
+            { "rel": "self", "href": "/opds/v2/catalog", "type": "application/opds+json" },
+            { "rel": "start", "href": "/opds/v2/catalog", "type": "application/opds+json" }
+          ],
+          "navigation": [
+            {
+              "title": "Libraries",
+              "href": "/opds/v2/libraries",
+              "type": "application/opds+json"
+            },
+            {
+              "title": "All Series",
+              "href": "/opds/v2/series",
+              "type": "application/opds+json"
+            }
+          ],
+          "groups": [
+            {
+              "metadata": {
+                "title": "Keep Reading",
+                "numberOfItems": 1
+              },
+              "links": [
+                { "rel": "self", "href": "/opds/v2/keep-reading", "type": "application/opds+json" }
+              ],
+              "publications": [
+                {
+                  "metadata": {
+                    "@type": "http://schema.org/Book",
+                    "identifier": "urn:komga:book:yotsuba-01",
+                    "title": "Yotsuba&! Vol. 1",
+                    "numberOfPages": 224,
+                    "modified": "2026-01-10T12:00:00Z",
+                    "author": [{ "name": "Kiyohiko Azuma" }],
+                    "belongsTo": {
+                      "series": {
+                        "name": "Yotsuba&!",
+                        "identifier": "urn:komga:series:yotsuba",
+                        "position": 1,
+                        "links": [
+                          { "href": "/opds/v2/series/yotsuba", "type": "application/opds+json" }
+                        ]
+                      }
+                    }
+                  },
+                  "links": [
+                    {
+                      "rel": "http://opds-spec.org/acquisition",
+                      "href": "/api/v1/books/yotsuba-01/file",
+                      "type": "application/vnd.comicbook+zip"
+                    },
+                    {
+                      "rel": "http://vaemendis.net/opds-pse/stream",
+                      "href": "/opds/v1.2/books/yotsuba-01/pages/{pageNumber}?zero_based=true",
+                      "type": "image/jpeg",
+                      "templated": true,
+                      "properties": { "numberOfItems": 224 }
+                    }
+                  ],
+                  "images": [
+                    {
+                      "href": "/api/v1/books/yotsuba-01/thumbnail",
+                      "type": "image/jpeg",
+                      "width": 300,
+                      "height": 420
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "publications": [
+            {
+              "metadata": {
+                "@type": "http://schema.org/Book",
+                "identifier": "urn:komga:book:yotsuba-02",
+                "title": "Yotsuba&! Vol. 2",
+                "numberOfPages": 216,
+                "modified": "2026-01-12T12:00:00Z",
+                "belongsTo": {
+                  "series": [
+                    {
+                      "name": "Yotsuba&!",
+                      "identifier": "urn:komga:series:yotsuba",
+                      "position": 2
+                    }
+                  ]
+                }
+              },
+              "links": [
+                {
+                  "rel": ["http://opds-spec.org/acquisition", "http://opds-spec.org/acquisition/open-access"],
+                  "href": "/api/v1/books/yotsuba-02/file",
+                  "type": "application/vnd.comicbook+zip"
+                }
+              ],
+              "images": [
+                {
+                  "href": "/api/v1/books/yotsuba-02/thumbnail",
+                  "type": "image/jpeg"
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let komgaSeriesListJSON = """
+        {
+          "metadata": { "title": "All Series" },
+          "links": [
+            { "rel": "self", "href": "/opds/v2/series", "type": "application/opds+json" }
+          ],
+          "navigation": [
+            {
+              "title": "Yotsuba&!",
+              "href": "/opds/v2/series/yotsuba",
+              "type": "application/opds+json"
+            }
+          ]
+        }
+        """
+
+        let komgaSeriesDetailJSON = """
+        {
+          "metadata": { "title": "Yotsuba&!" },
+          "links": [
+            { "rel": "self", "href": "/opds/v2/series/yotsuba", "type": "application/opds+json" }
+          ],
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "urn:komga:book:yotsuba-01",
+                "title": "Yotsuba&! Vol. 1",
+                "numberOfPages": 224,
+                "belongsTo": {
+                  "series": {
+                    "name": "Yotsuba&!",
+                    "identifier": "urn:komga:series:yotsuba",
+                    "position": 1
+                  }
+                }
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/api/v1/books/yotsuba-01/file",
+                  "type": "application/vnd.comicbook+zip"
+                }
+              ],
+              "images": [
+                { "href": "/api/v1/books/yotsuba-01/thumbnail", "type": "image/jpeg" }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "urn:komga:book:yotsuba-03",
+                "title": "Yotsuba&! Vol. 3",
+                "numberOfPages": 208,
+                "belongsTo": {
+                  "series": {
+                    "name": "Yotsuba&!",
+                    "identifier": "urn:komga:series:yotsuba",
+                    "position": 3
+                  }
+                }
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/api/v1/books/yotsuba-03/file",
+                  "type": "application/vnd.comicbook+zip"
+                }
+              ],
+              "images": [
+                { "href": "/api/v1/books/yotsuba-03/thumbnail", "type": "image/jpeg" }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Basic dXNlcjpwYXNz")
+            let body: String
+            switch url.path {
+            case "/opds/v2/catalog":
+                body = komgaRootJSON
+            case "/opds/v2/series":
+                body = komgaSeriesListJSON
+            case "/opds/v2/series/yotsuba":
+                body = komgaSeriesDetailJSON
+            default:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!,
+                    Data()
+                )
+            }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/opds+json; charset=utf-8"]
+            )!
+            return (response, Data(body.utf8))
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let rootURL = URL(string: "https://\(host)/opds/v2/catalog")!
+
+        // 1. Raw OPDSFeed preserves navigation, groups, and publications with resolved links.
+        let (version, feed) = try await adapter.detectAndFetchFeed(
+            url: rootURL,
+            authHeader: "Basic dXNlcjpwYXNz"
+        )
+        #expect(version == .v2)
+        #expect(feed.title == "Komga OPDS 2.0")
+        #expect(feed.navigation.count == 2)
+        #expect(feed.navigation[0].title == "Libraries")
+        #expect(feed.navigation[0].href.absoluteString == "https://\(host)/opds/v2/libraries")
+        #expect(feed.groups.count == 1)
+        #expect(feed.groups[0].title == "Keep Reading")
+        #expect(feed.groups[0].publications.count == 1)
+        #expect(feed.publications.count == 1)
+
+        let groupPub = feed.groups[0].publications[0]
+        #expect(groupPub.series?.name == "Yotsuba&!")
+        #expect(groupPub.series?.position == 1)
+        #expect(groupPub.images.first?.href.absoluteString == "https://\(host)/api/v1/books/yotsuba-01/thumbnail")
+        #expect(groupPub.pseStreamLink?.hrefTemplate == "https://\(host)/opds/v1.2/books/yotsuba-01/pages/{pageNumber}?zero_based=true")
+        #expect(groupPub.pseStreamLink?.pageCount == 224)
+
+        // 2. Library normalization merges deduplicated volumes under one Series.
+        let index = try await adapter.buildLibraryIndex(
+            rootURL: rootURL,
+            sourceID: "komga-1",
+            authHeader: "Basic dXNlcjpwYXNz"
+        )
+        #expect(index.series.count == 1)
+        let series = try #require(index.series.first)
+        #expect(series.sourceID == "komga-1")
+        #expect(series.title == "Yotsuba&!")
+        #expect(series.volumeCount == 3)
+        #expect(series.coverURL?.absoluteString == "https://\(host)/api/v1/books/yotsuba-01/thumbnail")
+
+        #expect(index.volumes.count == 3)
+        #expect(index.editions.count == 3)
+        let vol1 = try #require(index.volumes.first { $0.volumeNumber == 1 })
+        #expect(vol1.seriesID == series.id)
+        #expect(vol1.mediaKind == .comic)
+        #expect(vol1.editions.count == 1)
+        #expect(vol1.editions[0].pageCount == 224)
+        #expect(vol1.editions[0].remoteURL?.absoluteString == "https://\(host)/api/v1/books/yotsuba-01/file")
+        #expect(vol1.editions[0].volumeID == vol1.id)
+
+        let volNumbers = index.volumes.compactMap(\.volumeNumber).sorted()
+        #expect(volNumbers == [1, 2, 3])
+    }
+
+    // MARK: - 2. OPDS 1.2 + PSE (Stump Atom XML)
+
+    @Test func testOPDS12StumpFeedParsesPSEStreamAndFallback() async throws {
+        let stumpSeriesXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"
+              xmlns:opds="http://opds-spec.org/2010/catalog"
+              xmlns:pse="http://vaemendis.net/opds-pse/ns">
+          <id>urn:stump:series:chainsaw-man</id>
+          <title>Chainsaw Man</title>
+          <updated>2026-02-01T08:30:00Z</updated>
+          <link rel="self" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="/opds/v1.2/series/chainsaw-man"/>
+          <link rel="start" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="/opds/v1.2/catalog"/>
+          <entry>
+            <id>urn:stump:book:csm-01</id>
+            <title>Chainsaw Man Vol. 1</title>
+            <updated>2026-02-01T08:30:00Z</updated>
+            <author><name>Tatsuki Fujimoto</name></author>
+            <summary>Denji &amp; Pochita</summary>
+            <link rel="http://opds-spec.org/image" type="image/jpeg" href="/opds/v1.2/books/csm-01/thumbnail"/>
+            <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg" href="/opds/v1.2/books/csm-01/thumbnail"/>
+            <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/opds/v1.2/books/csm-01/file/Chainsaw%20Man%2001.cbz"/>
+            <link rel="http://vaemendis.net/opds-pse/stream"
+                  type="image/jpeg"
+                  href="/opds/v1.2/books/csm-01/pages/{pageNumber}?zero_based=true"
+                  pse:count="192"
+                  pse:lastRead="14"/>
+          </entry>
+          <entry>
+            <id>urn:stump:book:csm-02</id>
+            <title>Chainsaw Man Vol. 2</title>
+            <updated>2026-02-02T08:30:00Z</updated>
+            <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg" href="/opds/v1.2/books/csm-02/thumbnail"/>
+            <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/opds/v1.2/books/csm-02/file/Chainsaw%20Man%2002.cbz"/>
+          </entry>
+        </feed>
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/atom+xml;profile=opds-catalog;kind=acquisition"]
+            )!
+            return (response, Data(stumpSeriesXML.utf8))
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let feedURL = URL(string: "https://\(host)/opds/v1.2/series/chainsaw-man")!
+
+        let (version, feed) = try await adapter.detectAndFetchFeed(url: feedURL, authHeader: nil)
+        #expect(version == .v1)
+        #expect(feed.title == "Chainsaw Man")
+        #expect(feed.publications.count == 2)
+
+        let pub1 = feed.publications[0]
+        #expect(pub1.id == "urn:stump:book:csm-01")
+        #expect(pub1.title == "Chainsaw Man Vol. 1")
+        #expect(pub1.authors == ["Tatsuki Fujimoto"])
+        #expect(pub1.summary == "Denji & Pochita")
+        #expect(pub1.coverURL?.absoluteString == "https://\(host)/opds/v1.2/books/csm-01/thumbnail")
+
+        let pseLink = try #require(pub1.pseStreamLink)
+        #expect(pseLink.pageCount == 192)
+        #expect(pseLink.lastRead == 14)
+        #expect(pseLink.hrefTemplate == "https://\(host)/opds/v1.2/books/csm-01/pages/{pageNumber}?zero_based=true")
+
+        let acq1 = try #require(pub1.primaryAcquisitionLink)
+        #expect(acq1.type == "application/vnd.comicbook+zip")
+        #expect(acq1.href.absoluteString == "https://\(host)/opds/v1.2/books/csm-01/file/Chainsaw%20Man%2001.cbz")
+
+        // Second entry has no PSE link — falls back cleanly to acquisition link.
+        let pub2 = feed.publications[1]
+        #expect(pub2.pseStreamLink == nil)
+        #expect(pub2.primaryAcquisitionLink?.href.absoluteString == "https://\(host)/opds/v1.2/books/csm-02/file/Chainsaw%20Man%2002.cbz")
+        #expect(pub2.mediaKind == .comic)
+    }
+
+    // MARK: - 3. Protocol Auto-Detection
+
+    @Test func testProtocolAutoDetectionPrefersOPDS2() async throws {
+        let capturedAccept = LockedBox<String?>(nil)
+
+        let opds2JSON = """
+        {
+          "metadata": { "title": "OPDS 2 Catalog" },
+          "navigation": [
+            { "title": "Books", "href": "/opds/v2/books", "type": "application/opds+json" }
+          ]
+        }
+        """
+
+        let opds1XML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:test:v1</id>
+          <title>OPDS 1.2 Catalog</title>
+          <entry>
+            <id>urn:test:nav:books</id>
+            <title>Books</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="/opds/v1.2/books"/>
+          </entry>
+        </feed>
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            capturedAccept.set(request.value(forHTTPHeaderField: "Accept"))
+
+            switch url.path {
+            case "/v2":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(opds2JSON.utf8))
+            case "/v1":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/atom+xml;profile=opds-catalog"]
+                )!
+                return (response, Data(opds1XML.utf8))
+            case "/sniff-json":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/octet-stream"]
+                )!
+                return (response, Data(opds2JSON.utf8))
+            case "/sniff-xml":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "text/plain"]
+                )!
+                return (response, Data(opds1XML.utf8))
+            default:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!,
+                    Data()
+                )
+            }
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+
+        let v2Result = try await adapter.detectAndFetchFeed(
+            url: URL(string: "https://\(host)/v2")!,
+            authHeader: nil
+        )
+        #expect(v2Result.version == .v2)
+        #expect(v2Result.feed.title == "OPDS 2 Catalog")
+
+        // Verify Accept header prefers OPDS 2.0 over Atom XML.
+        let acceptHeader = try #require(capturedAccept.get())
+        let opds2Index = try #require(acceptHeader.range(of: "application/opds+json")?.lowerBound)
+        let atomIndex = try #require(acceptHeader.range(of: "application/atom+xml")?.lowerBound)
+        #expect(opds2Index < atomIndex)
+
+        let v1Result = try await adapter.detectAndFetchFeed(
+            url: URL(string: "https://\(host)/v1")!,
+            authHeader: nil
+        )
+        #expect(v1Result.version == .v1)
+        #expect(v1Result.feed.title == "OPDS 1.2 Catalog")
+        #expect(v1Result.feed.navigation.count == 1)
+        #expect(v1Result.feed.navigation[0].href.absoluteString == "https://\(host)/opds/v1.2/books")
+
+        // Fallback body sniffing when Content-Type is generic.
+        let sniffJSON = try await adapter.detectAndFetchFeed(
+            url: URL(string: "https://\(host)/sniff-json")!,
+            authHeader: nil
+        )
+        #expect(sniffJSON.version == .v2)
+
+        let sniffXML = try await adapter.detectAndFetchFeed(
+            url: URL(string: "https://\(host)/sniff-xml")!,
+            authHeader: nil
+        )
+        #expect(sniffXML.version == .v1)
+    }
+
+    // MARK: - 4. Mixed EPUB and Comic MediaKind Classification (Review Focus #4)
+
+    @Test func testMixedEPUBAndComicPublicationsClassifyMediaKind() async throws {
+        let mixedOPDS2JSON = """
+        {
+          "metadata": { "title": "Mixed Library" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "book-cbz-1",
+                "title": "Frieren Vol. 1",
+                "numberOfPages": 190,
+                "belongsTo": {
+                  "series": { "name": "Frieren", "position": 1 }
+                }
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/frieren-1.cbz",
+                  "type": "application/vnd.comicbook+zip"
+                }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "book-epub-1",
+                "title": "Kokoro",
+                "belongsTo": {
+                  "series": { "name": "Natsume Soseki", "position": 1 }
+                }
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/kokoro.epub",
+                  "type": "application/epub+zip"
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let mixedOPDS1XML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:pse="http://vaemendis.net/opds-pse/ns">
+          <id>urn:mixed:v1</id>
+          <title>Mixed Atom Feed</title>
+          <entry>
+            <id>atom-cbz</id>
+            <title>Akira Vol. 1</title>
+            <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/files/akira-1.cbz"/>
+          </entry>
+          <entry>
+            <id>atom-epub</id>
+            <title>Norwegian Wood</title>
+            <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/files/norwegian-wood.epub"/>
+          </entry>
+        </feed>
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            if url.path == "/mixed.json" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(mixedOPDS2JSON.utf8))
+            } else {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/atom+xml"]
+                )!
+                return (response, Data(mixedOPDS1XML.utf8))
+            }
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+
+        // Check OPDS 2.0 mixed feed
+        let index2 = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/mixed.json")!,
+            sourceID: "src-mixed-2",
+            authHeader: nil
+        )
+        let frieren = try #require(index2.volumes.first { $0.title == "Frieren Vol. 1" })
+        let kokoro = try #require(index2.volumes.first { $0.title == "Kokoro" })
+        #expect(frieren.mediaKind == .comic)
+        #expect(frieren.editions.first?.mediaKind == .comic)
+        #expect(kokoro.mediaKind == .epub)
+        #expect(kokoro.editions.first?.mediaKind == .epub)
+
+        // Check OPDS 1.2 mixed feed
+        let index1 = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/mixed.xml")!,
+            sourceID: "src-mixed-1",
+            authHeader: nil
+        )
+        let akira = try #require(index1.volumes.first { $0.title == "Akira Vol. 1" })
+        let norwegian = try #require(index1.volumes.first { $0.title == "Norwegian Wood" })
+        #expect(akira.mediaKind == .comic)
+        #expect(akira.editions.first?.mediaKind == .comic)
+        #expect(norwegian.mediaKind == .epub)
+        #expect(norwegian.editions.first?.mediaKind == .epub)
+    }
+
+    // MARK: - 5. OPDS 1.2 Multi-Level Catalog Crawling, Pagination & Cycle Guard
+
+    @Test func testStumpCatalogCrawlFollowsPaginationAndGuardsCycles() async throws {
+        let catalogXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:stump:catalog</id>
+          <title>Stump Catalog</title>
+          <entry>
+            <id>urn:stump:all-series</id>
+            <title>All Series</title>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="series?page=1"/>
+          </entry>
+        </feed>
+        """
+
+        let seriesPage1XML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:stump:series</id>
+          <title>All Series</title>
+          <link rel="next" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="series?page=2"/>
+          <entry>
+            <id>urn:stump:series:s1</id>
+            <title>Dandadan</title>
+            <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg" href="/thumbs/s1.jpg"/>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="series/s1"/>
+          </entry>
+        </feed>
+        """
+
+        // Deliberately includes a cyclic `next` pointing back to page 1.
+        let seriesPage2XML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <id>urn:stump:series:p2</id>
+          <title>All Series</title>
+          <link rel="next" type="application/atom+xml;profile=opds-catalog;kind=navigation" href="series?page=1"/>
+          <entry>
+            <id>urn:stump:series:s2</id>
+            <title>Dungeon Meshi</title>
+            <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg" href="/thumbs/s2.jpg"/>
+            <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="series/s2"/>
+          </entry>
+        </feed>
+        """
+
+        let s1BooksXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:pse="http://vaemendis.net/opds-pse/ns">
+          <id>urn:stump:series:s1:books</id>
+          <title>Dandadan</title>
+          <entry>
+            <id>urn:stump:book:d1</id>
+            <title>Dandadan Vol. 1</title>
+            <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/books/d1.cbz"/>
+            <link rel="http://vaemendis.net/opds-pse/stream" type="image/jpeg" href="/books/d1/pages/{pageNumber}?zero_based=true" pse:count="200"/>
+          </entry>
+        </feed>
+        """
+
+        let s2BooksXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:pse="http://vaemendis.net/opds-pse/ns">
+          <id>urn:stump:series:s2:books</id>
+          <title>Dungeon Meshi</title>
+          <entry>
+            <id>urn:stump:book:dm1</id>
+            <title>Dungeon Meshi Vol. 1</title>
+            <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" href="/books/dm1.cbz"/>
+          </entry>
+        </feed>
+        """
+
+        let requestCount = LockedBox(0)
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            requestCount.modify { $0 += 1 }
+            let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+            let body: String
+            switch pathAndQuery {
+            case "/opds/v1.2/catalog":
+                body = catalogXML
+            case "/opds/v1.2/series?page=1":
+                body = seriesPage1XML
+            case "/opds/v1.2/series?page=2":
+                body = seriesPage2XML
+            case "/opds/v1.2/series/s1":
+                body = s1BooksXML
+            case "/opds/v1.2/series/s2":
+                body = s2BooksXML
+            default:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!,
+                    Data()
+                )
+            }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/atom+xml"]
+            )!
+            return (response, Data(body.utf8))
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let index = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v1.2/catalog")!,
+            sourceID: "stump-1",
+            authHeader: nil
+        )
+
+        #expect(requestCount.get() == 5)
+        #expect(index.series.count == 2)
+        #expect(index.volumes.count == 2)
+
+        let dandadan = try #require(index.series.first { $0.title == "Dandadan" })
+        #expect(dandadan.coverURL?.absoluteString == "https://\(host)/thumbs/s1.jpg")
+        #expect(dandadan.volumeCount == 1)
+
+        let meshi = try #require(index.series.first { $0.title == "Dungeon Meshi" })
+        #expect(meshi.coverURL?.absoluteString == "https://\(host)/thumbs/s2.jpg")
+        #expect(meshi.volumeCount == 1)
+    }
+
+    // MARK: - 6. OPDSRemotePageProvider (OPDS 2.0 Reading Order & OPDS-PSE)
+
+    @Test func testOPDSRemotePageProviderStreamsOPDS2AndPSE() async throws {
+        let pngPage0 = try makePNGData(width: 64, height: 96)
+        let pngPage1 = try makePNGData(width: 128, height: 192)
+        let requestedPaths = LockedBox<[String]>([])
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Basic dGVzdA==")
+            let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+            requestedPaths.modify { $0.append(pathAndQuery) }
+
+            let data: Data
+            switch pathAndQuery {
+            case "/opds/v2/book/1/page/0", "/pse/book/1/pages/0?zero_based=true":
+                data = pngPage0
+            case "/opds/v2/book/1/page/1", "/pse/book/1/pages/1?zero_based=true":
+                data = pngPage1
+            default:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!,
+                    Data()
+                )
+            }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "image/png"]
+            )!
+            return (response, data)
+        }
+        defer { cleanup() }
+
+        // A. OPDS 2.0 images/readingOrder provider
+        let opds2Links = [
+            OPDSLink(
+                href: URL(string: "https://\(host)/opds/v2/book/1/page/0")!,
+                type: "image/png",
+                width: 64,
+                height: 96
+            ),
+            OPDSLink(
+                href: URL(string: "https://\(host)/opds/v2/book/1/page/1")!,
+                type: "image/png"
+            ),
+        ]
+        let opds2Provider = OPDSRemotePageProvider(
+            pageLinks: opds2Links,
+            authHeader: "Basic dGVzdA==",
+            session: session
+        )
+        #expect(opds2Provider.pageCount == 2)
+        // Page 0 dimensions come directly from link metadata without network hit.
+        let dims0 = try await opds2Provider.pageDimensions(at: 0)
+        #expect(dims0?.width == 64)
+        #expect(dims0?.height == 96)
+        #expect(requestedPaths.get().isEmpty)
+
+        // Page 1 dimensions fall back to fetching image bytes.
+        let dims1 = try await opds2Provider.pageDimensions(at: 1)
+        #expect(dims1?.width == 128)
+        #expect(dims1?.height == 192)
+        #expect(requestedPaths.get() == ["/opds/v2/book/1/page/1"])
+
+        let bytes0 = try await opds2Provider.pageData(at: 0)
+        #expect(bytes0 == pngPage0)
+
+        await #expect(throws: OPDSError.pageOutOfBounds(index: 2, pageCount: 2)) {
+            _ = try await opds2Provider.pageData(at: 2)
+        }
+
+        // B. OPDS-PSE {pageNumber} template provider
+        let pseProvider = OPDSRemotePageProvider(
+            pseStreamTemplate: "https://\(host)/pse/book/1/pages/{pageNumber}?zero_based=true",
+            pageCount: 2,
+            zeroBased: true,
+            authHeader: "Basic dGVzdA==",
+            session: session
+        )
+        #expect(pseProvider.pageCount == 2)
+        let pseBytes0 = try await pseProvider.pageData(at: 0)
+        #expect(pseBytes0 == pngPage0)
+        let pseDims1 = try await pseProvider.pageDimensions(at: 1)
+        #expect(pseDims1?.width == 128)
+        #expect(pseDims1?.height == 192)
+
+        await #expect(throws: OPDSError.pageOutOfBounds(index: -1, pageCount: 2)) {
+            _ = try await pseProvider.pageData(at: -1)
+        }
+
+        // C. Publication-driven factory (readingOrder & PSE)
+        let manifestPub = OPDSPublication(
+            id: "pub-manifest",
+            title: "Manifest Comic",
+            readingOrder: opds2Links
+        )
+        let adapter = OPDSAdapter(session: session)
+        let fromManifest = try adapter.makePageProvider(for: manifestPub, authHeader: "Basic dGVzdA==")
+        #expect(fromManifest.pageCount == 2)
+        #expect(try await fromManifest.pageData(at: 0) == pngPage0)
+
+        let psePub = OPDSPublication(
+            id: "pub-pse",
+            title: "PSE Comic",
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://\(host)/pse/book/1/pages/%7BpageNumber%7D?zero_based=true")!,
+                    hrefTemplate: "https://\(host)/pse/book/1/pages/{pageNumber}?zero_based=true",
+                    type: "image/jpeg",
+                    rels: ["http://vaemendis.net/opds-pse/stream"],
+                    templated: true,
+                    pageCount: 2
+                ),
+            ]
+        )
+        let fromPSE = try adapter.makePageProvider(for: psePub, authHeader: "Basic dGVzdA==")
+        #expect(fromPSE.pageCount == 2)
+        #expect(try await fromPSE.pageData(at: 1) == pngPage1)
+    }
+
+    // MARK: - 7. CBZ-Only Publication With Cover Thumbnail Rejects Page Streaming
+
+    @Test func testMakePageProviderThrowsMissingStreamTemplateForCBZOnlyWithThumbnail() async throws {
+        let cbzOnlyOPDS2JSON = """
+        {
+          "metadata": { "title": "CBZ Only Catalog" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "book-cbz-thumb-only",
+                "title": "Archive Only Vol. 1",
+                "numberOfPages": 180
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/archive-only-1.cbz",
+                  "type": "application/vnd.comicbook+zip"
+                }
+              ],
+              "images": [
+                {
+                  "href": "/books/archive-only-1/cover.jpg",
+                  "type": "image/jpeg",
+                  "width": 300,
+                  "height": 420
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/opds+json"]
+            )!
+            return (response, Data(cbzOnlyOPDS2JSON.utf8))
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let (_, feed) = try await adapter.detectAndFetchFeed(
+            url: URL(string: "https://\(host)/opds/v2/catalog")!,
+            authHeader: nil
+        )
+        let publication = try #require(feed.publications.first)
+        #expect(publication.images.count == 1)
+        #expect(publication.readingOrder.isEmpty)
+        #expect(publication.pseStreamLink == nil)
+
+        #expect(throws: OPDSError.missingStreamTemplate) {
+            _ = try adapter.makePageProvider(for: publication, authHeader: nil)
+        }
+    }
+
+    // MARK: - 8. Task Cancellation Propagates During Catalog Crawl
+
+    @Test func testCatalogCrawlPropagatesTaskCancellation() async throws {
+        let rootJSON = """
+        {
+          "metadata": { "title": "Series List" },
+          "navigation": [
+            { "title": "Series One", "href": "/opds/v2/series/s1", "type": "application/opds+json" },
+            { "title": "Series Two", "href": "/opds/v2/series/s2", "type": "application/opds+json" },
+            { "title": "Series Three", "href": "/opds/v2/series/s3", "type": "application/opds+json" }
+          ]
+        }
+        """
+
+        let s1JSON = """
+        {
+          "metadata": { "title": "Series One" },
+          "publications": [
+            {
+              "metadata": { "identifier": "b1", "title": "Series One Vol. 1" },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/b1.cbz", "type": "application/vnd.comicbook+zip" }
+              ]
+            }
+          ]
+        }
+        """
+
+        // Case A: Child fetch fails with URLError(.cancelled) -> must propagate and stop crawling.
+        let visitedA = LockedBox<[String]>([])
+        let (sessionA, hostA, cleanupA) = makeMockSession { request in
+            let url = try #require(request.url)
+            visitedA.modify { $0.append(url.path) }
+            switch url.path {
+            case "/opds/v2/series":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(rootJSON.utf8))
+            case "/opds/v2/series/s1":
+                throw URLError(.cancelled)
+            default:
+                Issue.record("Crawl should have stopped on cancellation before requesting \(url.path)")
+                let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (response, Data())
+            }
+        }
+        defer { cleanupA() }
+
+        let adapterA = OPDSAdapter(session: sessionA)
+        do {
+            _ = try await adapterA.buildLibraryIndex(
+                rootURL: URL(string: "https://\(hostA)/opds/v2/series")!,
+                sourceID: "cancel-a",
+                authHeader: nil
+            )
+            Issue.record("Expected URLError(.cancelled) to be thrown")
+        } catch let urlError as URLError {
+            #expect(urlError.code == .cancelled)
+        } catch is CancellationError {
+            // Also acceptable if URLSession maps cancellation to CancellationError.
+        }
+        #expect(visitedA.get() == ["/opds/v2/series", "/opds/v2/series/s1"])
+
+        // Case B: Parent Task is cancelled mid-crawl -> Task.checkCancellation stops before s2.
+        let visitedB = LockedBox<[String]>([])
+        let taskHandle = LockedBox<Task<(series: [Series], volumes: [Volume], editions: [Edition]), Error>?>(nil)
+        let (sessionB, hostB, cleanupB) = makeMockSession { request in
+            let url = try #require(request.url)
+            visitedB.modify { $0.append(url.path) }
+            switch url.path {
+            case "/opds/v2/series":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(rootJSON.utf8))
+            case "/opds/v2/series/s1":
+                taskHandle.get()?.cancel()
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(s1JSON.utf8))
+            default:
+                Issue.record("Cancelled crawl should not request \(url.path)")
+                let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (response, Data())
+            }
+        }
+        defer { cleanupB() }
+
+        let adapterB = OPDSAdapter(session: sessionB)
+        let (readyStream, readyContinuation) = AsyncStream<Void>.makeStream()
+        let crawlTask = Task {
+            for await _ in readyStream { break }
+            return try await adapterB.buildLibraryIndex(
+                rootURL: URL(string: "https://\(hostB)/opds/v2/series")!,
+                sourceID: "cancel-b",
+                authHeader: nil
+            )
+        }
+        taskHandle.set(crawlTask)
+        readyContinuation.yield()
+        readyContinuation.finish()
+
+        do {
+            _ = try await crawlTask.value
+            Issue.record("Expected CancellationError to be thrown")
+        } catch is CancellationError {
+            // Expected
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            // Also expected if cancellation landed during URLSession.data
+        }
+        #expect(!visitedB.get().contains("/opds/v2/series/s2"))
+        #expect(!visitedB.get().contains("/opds/v2/series/s3"))
+    }
+
+    // MARK: - 9. Multi-Format Publication Consistency (mediaKind / label / remoteURL)
+
+    @Test func testMultiFormatPublicationAlignsMediaKindLabelAndRemoteURL() async throws {
+        let multiFormatJSON = """
+        {
+          "metadata": { "title": "Multi-Format Feed" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "multi-cbz-first",
+                "title": "CBZ First Book",
+                "numberOfPages": 120
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/dual.cbz",
+                  "type": "application/vnd.comicbook+zip"
+                },
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/dual.epub",
+                  "type": "application/epub+zip"
+                }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "multi-epub-first",
+                "title": "EPUB First Book"
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/novel.epub",
+                  "type": "application/epub+zip"
+                },
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/novel.cbz",
+                  "type": "application/vnd.comicbook+zip"
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/opds+json"]
+            )!
+            return (response, Data(multiFormatJSON.utf8))
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let index = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/multi")!,
+            sourceID: "multi-src",
+            authHeader: nil
+        )
+
+        let cbzFirst = try #require(index.volumes.first { $0.title == "CBZ First Book" })
+        let cbzEdition = try #require(cbzFirst.editions.first)
+        #expect(cbzFirst.mediaKind == .comic)
+        #expect(cbzEdition.mediaKind == .comic)
+        #expect(cbzEdition.label == "CBZ")
+        #expect(cbzEdition.remoteURL?.absoluteString == "https://\(host)/books/dual.cbz")
+
+        let epubFirst = try #require(index.volumes.first { $0.title == "EPUB First Book" })
+        let epubEdition = try #require(epubFirst.editions.first)
+        #expect(epubFirst.mediaKind == .epub)
+        #expect(epubEdition.mediaKind == .epub)
+        #expect(epubEdition.label == "EPUB")
+        #expect(epubEdition.remoteURL?.absoluteString == "https://\(host)/books/novel.epub")
+    }
+
+    // MARK: - 10. OPDS Normalization Retains Streaming Metadata
+
+    @Test func testOPDSNormalizationRetainsPSEStreamReadingOrderAndManifest() async throws {
+        let pngData = try makePNGData(width: 12, height: 18)
+        let feedJSON = """
+        {
+          "metadata": { "title": "Streaming OPDS" },
+          "publications": [
+            {
+              "metadata": { "identifier": "pub-pse", "title": "PSE Manga", "numberOfPages": 3 },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/dl/pse.cbz", "type": "application/vnd.comicbook+zip" },
+                {
+                  "rel": "http://vaemendis.net/opds-pse/stream",
+                  "href": "/stream/pse/page/{pageNumber}?zero_based=false",
+                  "type": "image/jpeg",
+                  "templated": true,
+                  "properties": { "numberOfItems": 3 }
+                }
+              ]
+            },
+            {
+              "metadata": { "identifier": "pub-order", "title": "WebPub Manga" },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/dl/order.cbz", "type": "application/vnd.comicbook+zip" }
+              ],
+              "readingOrder": [
+                { "href": "/pages/0.png", "type": "image/png", "width": 800, "height": 1200 },
+                { "href": "/pages/1.png", "type": "image/png", "width": 800, "height": 1200 }
+              ]
+            },
+            {
+              "metadata": { "identifier": "pub-manifest", "title": "Manifest Manga" },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/dl/manifest.cbz", "type": "application/vnd.comicbook+zip" },
+                { "rel": "self", "href": "/manifests/pub-manifest.json", "type": "application/divina+json" }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            if url.path == "/opds/v2/catalog" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(feedJSON.utf8))
+            }
+            if url.path == "/stream/pse/page/1" || url.path == "/pages/0.png" {
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Basic dXNlcjpwYXNz")
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "image/png"]
+                )!
+                return (response, pngData)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let index = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "opds-src",
+            authHeader: "Basic dXNlcjpwYXNz"
+        )
+
+        let pseVol = try #require(index.volumes.first { $0.id == "opds-src:vol:pub-pse" })
+        let pseMeta = try #require(pseVol.editions.first?.streamMetadata)
+        #expect(pseMeta.pseStreamTemplate == "https://\(host)/stream/pse/page/{pageNumber}?zero_based=false")
+        #expect(pseMeta.psePageCount == 3)
+        #expect(pseMeta.pseZeroBased == false)
+        #expect(pseMeta.hasDirectStream == true)
+        let pseProvider = try adapter.makePageProvider(for: pseMeta, authHeader: "Basic dXNlcjpwYXNz")
+        #expect(pseProvider.pageCount == 3)
+        #expect(try await pseProvider.pageData(at: 0) == pngData)
+
+        let orderVol = try #require(index.volumes.first { $0.id == "opds-src:vol:pub-order" })
+        let orderMeta = try #require(orderVol.editions.first?.streamMetadata)
+        #expect(orderMeta.readingOrder.count == 2)
+        #expect(orderMeta.readingOrder[0].url.absoluteString == "https://\(host)/pages/0.png")
+        #expect(orderMeta.readingOrder[0].width == 800)
+        #expect(orderMeta.readingOrder[0].height == 1200)
+        let orderProvider = try adapter.makePageProvider(for: orderMeta, authHeader: "Basic dXNlcjpwYXNz")
+        #expect(orderProvider.pageCount == 2)
+        #expect(try await orderProvider.pageDimensions(at: 0)?.width == 800)
+        #expect(try await orderProvider.pageData(at: 0) == pngData)
+
+        let manifestVol = try #require(index.volumes.first { $0.id == "opds-src:vol:pub-manifest" })
+        let manifestMeta = try #require(manifestVol.editions.first?.streamMetadata)
+        #expect(manifestMeta.manifestURL?.absoluteString == "https://\(host)/manifests/pub-manifest.json")
+        #expect(manifestMeta.needsManifestFetch == true)
+    }
+
+    // MARK: - Test Helpers
+
+    private func makeMockSession(
+        handler: @escaping OPDSMockURLProtocol.Handler
+    ) -> (URLSession, String, () -> Void) {
+        let host = "opds-test-\(UUID().uuidString.lowercased()).local"
+        OPDSMockURLProtocol.register(host: host, handler: handler)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OPDSMockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        return (session, host, {
+            session.invalidateAndCancel()
+            OPDSMockURLProtocol.unregister(host: host)
+        })
+    }
+
+    private func makePNGData(width: Int, height: Int) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ),
+        let image = context.makeImage()
+        else {
+            throw TestImageError.failed
+        }
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw TestImageError.failed
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw TestImageError.failed
+        }
+        return mutableData as Data
+    }
+
+    private enum TestImageError: Error {
+        case failed
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+
+    func modify(_ body: (inout Value) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        body(&value)
+    }
+}
+
+private final class OPDSMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    private static nonisolated(unsafe) var handlers: [String: Handler] = [:]
+
+    static func register(host: String, handler: @escaping Handler) {
+        lock.lock()
+        defer { lock.unlock() }
+        handlers[host] = handler
+    }
+
+    static func unregister(host: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        handlers.removeValue(forKey: host)
+    }
+
+    private static func handler(for host: String) -> Handler? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handlers[host]
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let host = request.url?.host,
+              let handler = Self.handler(for: host)
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}

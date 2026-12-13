@@ -1,0 +1,172 @@
+import AppUI
+import CoreModels
+import DownloadEngine
+import Foundation
+import Observation
+import Storage
+import TaiyakuAPI
+import UIKit
+
+/// Bridges UIKit's non-Sendable background URLSession completion closure onto the `MainActor`
+/// under Swift 6 strict concurrency.
+private final class BackgroundCompletionBox: @unchecked Sendable {
+    private let handler: () -> Void
+
+    init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+
+    @MainActor
+    func invoke() {
+        handler()
+    }
+}
+
+/// Composition root for the iOS application target.
+///
+/// Owns the persistent on-disk SQLite database, device-local Keychain credential store,
+/// background `URLSession` download transport, and `AppEnvironment`.
+@MainActor
+@Observable
+final class AppDependencies {
+    static let shared = AppDependencies()
+
+    let backgroundTransport: BackgroundURLSessionTransport
+    let keychainStore: KeychainStore
+
+    private(set) var environment: AppEnvironment?
+    private(set) var startupError: String?
+
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let fileManager: FileManager
+
+    init(
+        sessionIdentifier: String = BackgroundURLSessionTransport.defaultSessionIdentifier,
+        keychainService: String = KeychainStore.defaultService,
+        userDefaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) {
+        self.backgroundTransport = BackgroundURLSessionTransport(
+            sessionIdentifier: sessionIdentifier
+        )
+        self.keychainStore = KeychainStore(service: keychainService)
+        self.userDefaults = userDefaults
+        self.fileManager = fileManager
+        initializeEnvironment()
+    }
+
+    /// Re-attempts opening the on-disk SQLite store after a startup error.
+    func retryInitialization() {
+        guard environment == nil else { return }
+        initializeEnvironment()
+    }
+
+    /// Forwards UIKit background URLSession wakeup events to `BackgroundURLSessionTransport`.
+    func handleEventsForBackgroundURLSession(
+        identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard environment != nil, identifier == backgroundTransport.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        let box = BackgroundCompletionBox(completionHandler)
+        backgroundTransport.handleEventsForBackgroundURLSession {
+            Task { @MainActor in
+                box.invoke()
+            }
+        }
+    }
+
+    /// Reconciles local store state, resumes queued downloads, and flushes pending progress syncs
+    /// whenever the app enters the foreground `.active` scene phase.
+    func handleSceneDidBecomeActive() {
+        backgroundTransport.clearPendingBackgroundFinishIfNeeded()
+        guard let environment else { return }
+        environment.reloadFromStore()
+        environment.downloadManager.drainQueue()
+        Task { @MainActor [weak self] in
+            await self?.environment?.syncPendingProgress()
+        }
+    }
+
+    // MARK: - Private Setup
+
+    private func initializeEnvironment() {
+        do {
+            let appSupportURL = try applicationSupportDirectory()
+            let databaseURL = appSupportURL.appendingPathComponent("taiyaku.sqlite", isDirectory: false)
+            let downloadsURL = appSupportURL.appendingPathComponent("Downloads", isDirectory: true)
+            let localLibraryURL = appSupportURL.appendingPathComponent("LocalLibrary", isDirectory: true)
+
+            try fileManager.createDirectory(at: downloadsURL, withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: localLibraryURL, withIntermediateDirectories: true)
+            excludeFromBackup(downloadsURL)
+
+            let database = try DatabaseManager.onDisk(url: databaseURL)
+            let catalogStore = CatalogStore(database: database)
+            let downloadStore = DownloadStore(database: database)
+            let keychain = keychainStore
+            let downloadManager = DownloadManager(
+                downloadStore: downloadStore,
+                transport: backgroundTransport,
+                downloadsDirectory: downloadsURL,
+                authHeaderProvider: { sourceID in
+                    guard let sources = try? catalogStore.fetchSources(),
+                          let source = sources.first(where: { $0.id == sourceID }),
+                          let authRef = source.authRef,
+                          let creds = try? keychain.credentials(for: authRef)
+                    else {
+                        return nil
+                    }
+                    return creds.authorizationHeaderValue
+                }
+            )
+
+            self.environment = AppEnvironment(
+                database: database,
+                downloadManager: downloadManager,
+                credentials: keychainStore,
+                localStorageDirectory: localLibraryURL,
+                userDefaults: userDefaults
+            )
+            self.startupError = nil
+        } catch {
+            self.environment = nil
+            self.startupError = error.localizedDescription
+        }
+    }
+
+    private func applicationSupportDirectory() throws -> URL {
+        let base = try fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        try fileManager.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+
+    private func excludeFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+    }
+}
+
+/// UIKit application delegate adaptor forwarding background `URLSession` events to `AppDependencies`.
+@MainActor
+final class TaiyakuAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        AppDependencies.shared.handleEventsForBackgroundURLSession(
+            identifier: identifier,
+            completionHandler: completionHandler
+        )
+    }
+}
