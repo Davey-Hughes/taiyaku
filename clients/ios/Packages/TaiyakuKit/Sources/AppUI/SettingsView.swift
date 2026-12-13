@@ -9,6 +9,7 @@ public struct SettingsView: View {
     @Environment(AppEnvironment.self) private var environment
 
     @State private var cacheClearedBanner = false
+    @State private var iconModel = AppIconPickerModel(controller: SystemAppIconController())
 
     private static let cacheLimitOptionsMB = [128, 256, 512, 1024]
 
@@ -46,6 +47,24 @@ public struct SettingsView: View {
                 Text("Reader Defaults")
             } footer: {
                 Text("Instant page turns disable slide animations when tapping to turn pages. Regrouping shifts 2-page spreads by one page so cover-less volumes pair spreads cleanly.")
+            }
+
+            Section("Appearance") {
+                NavigationLink {
+                    AppIconPickerView(model: iconModel)
+                } label: {
+                    LabeledContent {
+                        Text(iconModel.selectedIcon.displayName)
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(2)
+                    } label: {
+                        HStack(spacing: 12) {
+                            AppIconPreviewThumbnail(option: iconModel.selectedIcon, size: 30)
+                            Text("App Icon")
+                                .layoutPriority(1)
+                        }
+                    }
+                }
             }
 
             Section {
@@ -122,6 +141,9 @@ public struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
+        .onAppear {
+            iconModel.refresh()
+        }
     }
 
     private func policyDescription(for policy: MultiEditionDownloadPolicy) -> String {
