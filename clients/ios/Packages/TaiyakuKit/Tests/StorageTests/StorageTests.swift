@@ -614,4 +614,84 @@ struct StorageTests {
         #expect(refreshedSeries.first?.volumeCount == 2)
         #expect(refreshedSeries.first?.unreadCount == 1)
     }
+
+    @Test func testReaderLayoutStoreBreakpointsRoundTripAndIsolation() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-regroup-store-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("regroup.sqlite")
+
+        do {
+            let db = try DatabaseManager.onDisk(url: dbURL)
+            let store = ReaderLayoutStore(database: db)
+
+            // Unset edition returns nil (distinct from explicit empty set).
+            #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == nil)
+            #expect(try store.fetchAllBreakpoints(volumeID: "vol-1").isEmpty)
+
+            // Save breakpoints for multiple editions and volumes; negative indices are ignored.
+            try store.saveBreakpoints([-3, 0, 14, 42], volumeID: "vol-1", editionKey: "raw")
+            try store.saveBreakpoints([], volumeID: "vol-1", editionKey: "en")
+            try store.saveBreakpoints([7], volumeID: "vol-2", editionKey: "raw")
+
+            #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == [0, 14, 42])
+            #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "en") == [])
+            #expect(try store.fetchAllBreakpoints(volumeID: "vol-1") == [
+                "raw": [0, 14, 42],
+                "en": [],
+            ])
+            #expect(try store.fetchAllBreakpoints(volumeID: "vol-2") == [
+                "raw": [7],
+            ])
+
+            // Update existing edition overwrites cleanly.
+            try store.saveBreakpoints([4, 19], volumeID: "vol-1", editionKey: "raw")
+            #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == [4, 19])
+        }
+
+        // Re-open on-disk database and verify persistence + clear operations.
+        let reopened = try DatabaseManager.onDisk(url: dbURL)
+        let store = ReaderLayoutStore(database: reopened)
+        #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == [4, 19])
+        #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "en") == [])
+
+        try store.clearBreakpoints(volumeID: "vol-1", editionKey: "en")
+        #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "en") == nil)
+        #expect(try store.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == [4, 19])
+
+        try store.clearBreakpoints(volumeID: "vol-1")
+        #expect(try store.fetchAllBreakpoints(volumeID: "vol-1").isEmpty)
+        // Other volume remains untouched.
+        #expect(try store.fetchBreakpoints(volumeID: "vol-2", editionKey: "raw") == [7])
+    }
+
+    @Test func testV2ToV3MigrationCreatesRegroupBreakpointsTable() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v2-v3-migration-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("v2.sqlite")
+
+        var handle: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &handle) == SQLITE_OK)
+        let dbPtr = try #require(handle)
+        let createSQL = """
+        CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+        INSERT INTO grdb_migrations (identifier) VALUES ('v1_initial');
+        INSERT INTO grdb_migrations (identifier) VALUES ('v2_edition_stream_metadata');
+        CREATE TABLE sources (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, baseURL TEXT, authRef TEXT);
+        CREATE TABLE series (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, title TEXT NOT NULL, coverURL TEXT, volumeCount INTEGER NOT NULL DEFAULT 0, unreadCount INTEGER NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL);
+        CREATE TABLE volumes (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, seriesID TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE, title TEXT NOT NULL, volumeNumber DOUBLE, coverURL TEXT, mediaKind TEXT NOT NULL);
+        CREATE TABLE editions (id TEXT NOT NULL PRIMARY KEY, volumeID TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, editionKey TEXT NOT NULL, label TEXT NOT NULL, pageCount INTEGER NOT NULL, isDefault BOOLEAN NOT NULL, mediaKind TEXT NOT NULL, remoteURL TEXT, streamMetadata BLOB);
+        CREATE TABLE reading_progress (volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, pageIndex INTEGER NOT NULL, totalPages INTEGER NOT NULL, isCompleted BOOLEAN NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL, needsSync BOOLEAN NOT NULL DEFAULT 0, PRIMARY KEY (volumeID, editionKey));
+        CREATE TABLE downloads (sourceID TEXT NOT NULL, volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, remoteURL TEXT, stateKind TEXT NOT NULL, bytesReceived INTEGER NOT NULL DEFAULT 0, totalBytes INTEGER, localPath TEXT, byteSize INTEGER NOT NULL DEFAULT 0, errorReason TEXT, updatedAt DOUBLE NOT NULL, PRIMARY KEY (sourceID, volumeID, editionKey));
+        """
+        #expect(sqlite3_exec(dbPtr, createSQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(dbPtr)
+
+        let migrated = try DatabaseManager.onDisk(url: dbURL)
+        let layoutStore = ReaderLayoutStore(database: migrated)
+        try layoutStore.saveBreakpoints([0, 12], volumeID: "vol-1", editionKey: "raw")
+        #expect(try layoutStore.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == [0, 12])
+    }
 }
