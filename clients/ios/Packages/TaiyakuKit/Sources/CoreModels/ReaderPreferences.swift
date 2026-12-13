@@ -27,20 +27,45 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
     public var regroupPagesDefault: Bool
     public var multiEditionDownloadPolicy: MultiEditionDownloadPolicy
     public var imageCacheLimitMB: Int
+    public var instantPageTurns: Bool
 
     public static let `default` = ReaderPreferences()
+
+    private enum CodingKeys: String, CodingKey {
+        case readingDirection
+        case layoutMode
+        case regroupPagesDefault
+        case multiEditionDownloadPolicy
+        case imageCacheLimitMB
+        case instantPageTurns
+    }
 
     public init(
         readingDirection: ReadingDirection = .rtl,
         layoutMode: PageLayoutMode = .single,
         regroupPagesDefault: Bool = false,
         multiEditionDownloadPolicy: MultiEditionDownloadPolicy = .prompt,
-        imageCacheLimitMB: Int = 512
+        imageCacheLimitMB: Int = 512,
+        instantPageTurns: Bool = false
     ) {
         self.readingDirection = readingDirection
         self.layoutMode = layoutMode
         self.regroupPagesDefault = regroupPagesDefault
         self.multiEditionDownloadPolicy = multiEditionDownloadPolicy
         self.imageCacheLimitMB = imageCacheLimitMB
+        self.instantPageTurns = instantPageTurns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.readingDirection = try container.decode(ReadingDirection.self, forKey: .readingDirection)
+        self.layoutMode = try container.decode(PageLayoutMode.self, forKey: .layoutMode)
+        self.regroupPagesDefault = try container.decode(Bool.self, forKey: .regroupPagesDefault)
+        self.multiEditionDownloadPolicy = try container.decode(
+            MultiEditionDownloadPolicy.self,
+            forKey: .multiEditionDownloadPolicy
+        )
+        self.imageCacheLimitMB = try container.decode(Int.self, forKey: .imageCacheLimitMB)
+        self.instantPageTurns = try container.decodeIfPresent(Bool.self, forKey: .instantPageTurns) ?? false
     }
 }

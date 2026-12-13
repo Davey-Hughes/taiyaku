@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import Observation
+import UniformTypeIdentifiers
 import ArchiveReader
 import CoreModels
 import Storage
@@ -404,6 +406,7 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
 @Observable
 public final class DownloadManager {
     public static let defaultProgressPersistInterval: TimeInterval = 0.75
+    public static let defaultProgressPublishInterval: TimeInterval = 0.25
 
     private struct DownloadMetadata {
         let sourceID: String
@@ -419,6 +422,7 @@ public final class DownloadManager {
     public let maxConcurrentDownloads: Int
     public let downloadsDirectory: URL
     public let progressPersistInterval: TimeInterval
+    public let progressPublishInterval: TimeInterval
 
     @ObservationIgnored private let downloadStore: DownloadStore
     @ObservationIgnored private let transport: any DownloadTransport
@@ -431,6 +435,7 @@ public final class DownloadManager {
     @ObservationIgnored private var reconnectedActiveIDs: Set<String> = []
     @ObservationIgnored private var pendingReconnectionIDs: Set<String> = []
     @ObservationIgnored private var lastProgressPersistAtByID: [String: Date] = [:]
+    @ObservationIgnored private var lastProgressPublishAtByID: [String: Date] = [:]
     @ObservationIgnored private var pendingCommitTasksByToken: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeCommitTokenByID: [String: UUID] = [:]
 
@@ -440,6 +445,7 @@ public final class DownloadManager {
         downloadsDirectory: URL? = nil,
         maxConcurrentDownloads: Int = 2,
         progressPersistInterval: TimeInterval = DownloadManager.defaultProgressPersistInterval,
+        progressPublishInterval: TimeInterval = DownloadManager.defaultProgressPublishInterval,
         authHeaderProvider: (@Sendable (String) -> String?)? = nil,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
@@ -448,6 +454,7 @@ public final class DownloadManager {
         self.downloadsDirectory = downloadsDirectory ?? Self.defaultDownloadsDirectory()
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.progressPersistInterval = max(0, progressPersistInterval)
+        self.progressPublishInterval = max(0, progressPublishInterval)
         self.authHeaderProvider = authHeaderProvider
         self.now = now
 
@@ -566,6 +573,75 @@ public final class DownloadManager {
             .appendingPathComponent("\(safeEdition).cbz", isDirectory: false)
     }
 
+    /// Returns the sibling `.thumb.jpg` URL for a given `.cbz` archive URL.
+    public nonisolated static func thumbnailURL(forArchiveURL archiveURL: URL) -> URL {
+        let fileName = archiveURL.lastPathComponent
+        let baseName: String
+        if fileName.lowercased().hasSuffix(".cbz") {
+            baseName = String(fileName.dropLast(4))
+        } else {
+            baseName = archiveURL.deletingPathExtension().lastPathComponent
+        }
+        return archiveURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("\(baseName).thumb.jpg", isDirectory: false)
+    }
+
+    /// Returns the local cover thumbnail `file://` URL if the completed download's sibling
+    /// `.thumb.jpg` file exists on disk.
+    public func thumbnailURL(sourceID: String, volumeID: String, editionKey: String) -> URL? {
+        let id = Self.downloadID(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey)
+        guard let record = downloads[id],
+              case let .completed(localPath, _) = record.state
+        else {
+            return nil
+        }
+        let archiveURL = localPath.isEmpty
+            ? destinationURL(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey)
+            : URL(fileURLWithPath: localPath)
+        let candidate = Self.thumbnailURL(forArchiveURL: archiveURL)
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+
+    /// Returns the first existing local cover thumbnail `file://` URL for `volumeID`,
+    /// preferring `preferredEditionKey` when present.
+    public func localThumbnailURL(forVolumeID volumeID: String, preferredEditionKey: String? = nil) -> URL? {
+        let completedRecords = downloads.values
+            .filter { $0.volumeID == volumeID && $0.state.isCompleted }
+            .sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt {
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                return lhs.id < rhs.id
+            }
+
+        if let preferredEditionKey {
+            for record in completedRecords where record.editionKey == preferredEditionKey {
+                if let url = thumbnailURL(
+                    sourceID: record.sourceID,
+                    volumeID: record.volumeID,
+                    editionKey: record.editionKey
+                ) {
+                    return url
+                }
+            }
+        }
+
+        for record in completedRecords {
+            if let preferredEditionKey, record.editionKey == preferredEditionKey {
+                continue
+            }
+            if let url = thumbnailURL(
+                sourceID: record.sourceID,
+                volumeID: record.volumeID,
+                editionKey: record.editionKey
+            ) {
+                return url
+            }
+        }
+        return nil
+    }
+
     /// Returns the current download record for `id`, if tracked.
     public func record(for id: String) -> DownloadRecord? {
         downloads[id]
@@ -607,6 +683,7 @@ public final class DownloadManager {
         bumpGeneration(for: id)
         resumeDataByID.removeValue(forKey: id)
         lastProgressPersistAtByID.removeValue(forKey: id)
+        lastProgressPublishAtByID.removeValue(forKey: id)
 
         try downloadStore.enqueue(
             sourceID: sourceID,
@@ -637,6 +714,7 @@ public final class DownloadManager {
             cancelPendingCommit(for: id)
             let generation = bumpGeneration(for: id)
             lastProgressPersistAtByID.removeValue(forKey: id)
+            lastProgressPublishAtByID.removeValue(forKey: id)
             try persistState(.paused, for: record)
 
             transport.pauseDownload(id: id) { [weak self] resumeData in
@@ -658,6 +736,7 @@ public final class DownloadManager {
             queuedIDs.remove(at: queuedIndex)
             bumpGeneration(for: id)
             lastProgressPersistAtByID.removeValue(forKey: id)
+            lastProgressPublishAtByID.removeValue(forKey: id)
             try persistState(.paused, for: record)
         }
     }
@@ -681,6 +760,7 @@ public final class DownloadManager {
             }
             bumpGeneration(for: id)
             lastProgressPersistAtByID.removeValue(forKey: id)
+            lastProgressPublishAtByID.removeValue(forKey: id)
             try persistState(.queued, for: record)
             if !queuedIDs.contains(id) {
                 queuedIDs.append(id)
@@ -702,6 +782,7 @@ public final class DownloadManager {
         bumpGeneration(for: id)
         resumeDataByID.removeValue(forKey: id)
         lastProgressPersistAtByID.removeValue(forKey: id)
+        lastProgressPublishAtByID.removeValue(forKey: id)
 
         let wasActive = removeActiveTracking(for: id)
         let wasDownloading = downloads[id].map { isDownloadingState($0.state) } ?? false
@@ -738,6 +819,7 @@ public final class DownloadManager {
         }
         resumeDataByID.removeValue(forKey: id)
         lastProgressPersistAtByID.removeValue(forKey: id)
+        lastProgressPublishAtByID.removeValue(forKey: id)
         _ = try enqueue(
             sourceID: meta.sourceID,
             volumeID: meta.volumeID,
@@ -755,6 +837,7 @@ public final class DownloadManager {
         bumpGeneration(for: id)
         resumeDataByID.removeValue(forKey: id)
         lastProgressPersistAtByID.removeValue(forKey: id)
+        lastProgressPublishAtByID.removeValue(forKey: id)
 
         let wasActive = removeActiveTracking(for: id)
         let wasDownloading = downloads[id].map { isDownloadingState($0.state) } ?? false
@@ -766,17 +849,21 @@ public final class DownloadManager {
         }
 
         let fileManager = FileManager.default
-        var candidateURLs: [URL] = [
+        var archiveCandidateURLs: [URL] = [
             destinationURL(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey),
         ]
-        if let recordedPath = downloads[id]?.state.localPath {
-            candidateURLs.append(URL(fileURLWithPath: recordedPath))
+        if let recordedPath = downloads[id]?.state.localPath, !recordedPath.isEmpty {
+            archiveCandidateURLs.append(URL(fileURLWithPath: recordedPath))
         } else if let storedPath = try downloadStore.fetchDownload(
             sourceID: sourceID,
             volumeID: volumeID,
             editionKey: editionKey
-        )?.state.localPath {
-            candidateURLs.append(URL(fileURLWithPath: storedPath))
+        )?.state.localPath, !storedPath.isEmpty {
+            archiveCandidateURLs.append(URL(fileURLWithPath: storedPath))
+        }
+
+        let candidateURLs = archiveCandidateURLs.flatMap { archiveURL in
+            [archiveURL, Self.thumbnailURL(forArchiveURL: archiveURL)]
         }
 
         var removedPaths: Set<String> = []
@@ -809,6 +896,41 @@ public final class DownloadManager {
         }
     }
 
+    /// Batch-deletes each download matching `ids`, removing its `.cbz` archive and sibling
+    /// `.thumb.jpg` thumbnail and resetting its record to `.remote`. Missing IDs are skipped.
+    public func deleteDownloads(ids: [String]) throws {
+        var persistedByID: [String: DownloadRecord]?
+        var seen: Set<String> = []
+        for id in ids {
+            guard seen.insert(id).inserted else { continue }
+            if let record = downloads[id] {
+                try deleteDownload(
+                    sourceID: record.sourceID,
+                    volumeID: record.volumeID,
+                    editionKey: record.editionKey
+                )
+            } else if let meta = metadataByID[id] {
+                try deleteDownload(
+                    sourceID: meta.sourceID,
+                    volumeID: meta.volumeID,
+                    editionKey: meta.editionKey
+                )
+            } else {
+                if persistedByID == nil {
+                    let allPersisted = try downloadStore.fetchAll()
+                    persistedByID = Dictionary(uniqueKeysWithValues: allPersisted.map { ($0.id, $0) })
+                }
+                if let stored = persistedByID?[id] {
+                    try deleteDownload(
+                        sourceID: stored.sourceID,
+                        volumeID: stored.volumeID,
+                        editionKey: stored.editionKey
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Queue, Reconnection & Transport Event Handling
 
     private func reconcileReconnectedDownloads(persistedDownloadingOrder: [String]) {
@@ -834,9 +956,11 @@ public final class DownloadManager {
                             self.activeIDs.append(id)
                         }
                     } else if self.metadata(for: id) != nil {
+                        self.lastProgressPublishAtByID.removeValue(forKey: id)
                         try? self.persistState(.queued, for: record)
                         orphanedToRequeue.append(id)
                     } else {
+                        self.lastProgressPublishAtByID.removeValue(forKey: id)
                         try? self.persistState(.failed(reason: "Download interrupted before completion"), for: record)
                     }
                 }
@@ -872,6 +996,7 @@ public final class DownloadManager {
 
             let startTime = now()
             lastProgressPersistAtByID[nextID] = startTime
+            lastProgressPublishAtByID.removeValue(forKey: nextID)
             let initialState = DownloadState.downloading(bytesReceived: 0, totalBytes: nil)
             try? persistState(initialState, for: record, timestamp: startTime)
 
@@ -898,7 +1023,6 @@ public final class DownloadManager {
             }
             let currentTime = now()
             let state = DownloadState.downloading(bytesReceived: bytesReceived, totalBytes: totalBytes)
-            updateInMemoryState(state, for: record, timestamp: currentTime)
 
             let shouldPersist: Bool
             if let lastPersisted = lastProgressPersistAtByID[id] {
@@ -906,6 +1030,23 @@ public final class DownloadManager {
             } else {
                 shouldPersist = true
             }
+
+            let isCompleteFlush = totalBytes.map { $0 > 0 && bytesReceived >= $0 } ?? false
+            let shouldPublish: Bool
+            if let lastPublished = lastProgressPublishAtByID[id] {
+                shouldPublish =
+                    currentTime.timeIntervalSince(lastPublished) >= progressPublishInterval
+                    || isCompleteFlush
+                    || shouldPersist
+            } else {
+                shouldPublish = true
+            }
+
+            if shouldPublish {
+                lastProgressPublishAtByID[id] = currentTime
+                updateInMemoryState(state, for: record, timestamp: currentTime)
+            }
+
             if shouldPersist {
                 lastProgressPersistAtByID[id] = currentTime
                 try? downloadStore.updateState(
@@ -932,6 +1073,7 @@ public final class DownloadManager {
                 }
                 _ = removeActiveTracking(for: id)
                 lastProgressPersistAtByID.removeValue(forKey: id)
+                lastProgressPublishAtByID.removeValue(forKey: id)
                 try? persistState(.failed(reason: "HTTP error \(statusCode)"), for: record)
                 startNextQueuedIfPossible()
                 return
@@ -1004,6 +1146,7 @@ public final class DownloadManager {
                 case .invalidZIP:
                     _ = self.removeActiveTracking(for: id)
                     self.lastProgressPersistAtByID.removeValue(forKey: id)
+                    self.lastProgressPublishAtByID.removeValue(forKey: id)
                     try? self.persistState(
                         .failed(reason: "Downloaded file failed ZIP archive verification"),
                         for: currentRecord
@@ -1013,6 +1156,7 @@ public final class DownloadManager {
                 case let .failed(reason):
                     _ = self.removeActiveTracking(for: id)
                     self.lastProgressPersistAtByID.removeValue(forKey: id)
+                    self.lastProgressPublishAtByID.removeValue(forKey: id)
                     try? self.persistState(
                         .failed(reason: "Failed to save download: \(reason)"),
                         for: currentRecord
@@ -1035,6 +1179,7 @@ public final class DownloadManager {
                             }
                             let attributes = try fileManager.attributesOfItem(atPath: destination.path)
                             let byteSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                            await Self.generateCoverThumbnailIfPossible(forArchiveAt: destination)
                             return .success(byteSize)
                         } catch {
                             return .failure(error)
@@ -1047,8 +1192,10 @@ public final class DownloadManager {
                           self.isCurrentTransferEvent(id: id, attempt: attempt, record: latestRecord)
                     else {
                         if case .remote? = self.downloads[id]?.state {
+                            let thumbURL = Self.thumbnailURL(forArchiveURL: destination)
                             await Task.detached(priority: .utility) {
                                 try? FileManager.default.removeItem(at: destination)
+                                try? FileManager.default.removeItem(at: thumbURL)
                             }.value
                         }
                         return
@@ -1056,6 +1203,7 @@ public final class DownloadManager {
 
                     _ = self.removeActiveTracking(for: id)
                     self.lastProgressPersistAtByID.removeValue(forKey: id)
+                    self.lastProgressPublishAtByID.removeValue(forKey: id)
                     switch commitResult {
                     case let .success(byteSize):
                         try? self.persistState(
@@ -1082,6 +1230,7 @@ public final class DownloadManager {
             }
             _ = removeActiveTracking(for: id)
             lastProgressPersistAtByID.removeValue(forKey: id)
+            lastProgressPublishAtByID.removeValue(forKey: id)
             try? persistState(.failed(reason: reason), for: record)
             startNextQueuedIfPossible()
         }
@@ -1181,6 +1330,68 @@ public final class DownloadManager {
         let nonZero = next == 0 ? 1 : next
         generationByID[id] = nonZero
         return nonZero
+    }
+
+    private nonisolated static let thumbnailMaxPixelSize = 600
+    private nonisolated static let thumbnailJPEGQuality: Double = 0.82
+
+    private nonisolated static func generateCoverThumbnailIfPossible(forArchiveAt archiveURL: URL) async {
+        do {
+            let reader = try CBZArchiveReader(fileURL: archiveURL)
+            guard reader.pageCount > 0 else { return }
+            let pageData = try await reader.pageData(at: 0)
+            guard let source = CGImageSourceCreateWithData(pageData as CFData, nil) else {
+                return
+            }
+
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: thumbnailMaxPixelSize,
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                source,
+                0,
+                thumbnailOptions as CFDictionary
+            ) else {
+                return
+            }
+
+            let thumbDestination = thumbnailURL(forArchiveURL: archiveURL)
+            let parentDir = thumbDestination.deletingLastPathComponent()
+            let tempThumbURL = parentDir.appendingPathComponent(".\(UUID().uuidString).thumb.tmp")
+            let fileManager = FileManager.default
+            defer {
+                if fileManager.fileExists(atPath: tempThumbURL.path) {
+                    try? fileManager.removeItem(at: tempThumbURL)
+                }
+            }
+
+            guard let imageDestination = CGImageDestinationCreateWithURL(
+                tempThumbURL as CFURL,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) else {
+                return
+            }
+            let destinationProperties: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: thumbnailJPEGQuality,
+            ]
+            CGImageDestinationAddImage(imageDestination, cgImage, destinationProperties as CFDictionary)
+            guard CGImageDestinationFinalize(imageDestination) else {
+                return
+            }
+
+            if fileManager.fileExists(atPath: thumbDestination.path) {
+                _ = try fileManager.replaceItemAt(thumbDestination, withItemAt: tempThumbURL)
+            } else {
+                try fileManager.moveItem(at: tempThumbURL, to: thumbDestination)
+            }
+        } catch {
+            // Best-effort thumbnail generation: never fail a completed CBZ download.
+        }
     }
 
     private nonisolated static func runOnMainActor(_ work: @escaping @MainActor @Sendable () -> Void) {

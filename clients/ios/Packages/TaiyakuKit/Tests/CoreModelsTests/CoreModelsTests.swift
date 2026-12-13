@@ -7,6 +7,42 @@ import Testing
     #expect(prefs.multiEditionDownloadPolicy == .prompt)
     #expect(prefs.readingDirection == .rtl)
     #expect(prefs.layoutMode == .single)
+    #expect(prefs.instantPageTurns == false)
+}
+
+@Test func readerPreferencesInstantPageTurnsRoundTripAndLegacyDecode() throws {
+    let custom = ReaderPreferences(
+        readingDirection: .ltr,
+        layoutMode: .doubleSpread,
+        regroupPagesDefault: true,
+        multiEditionDownloadPolicy: .allEditions,
+        imageCacheLimitMB: 256,
+        instantPageTurns: true
+    )
+    let encoded = try JSONEncoder().encode(custom)
+    let decoded = try JSONDecoder().decode(ReaderPreferences.self, from: encoded)
+    #expect(decoded == custom)
+    #expect(decoded.instantPageTurns == true)
+
+    let legacyJSON = """
+    {
+        "readingDirection": "ltr",
+        "layoutMode": "vertical",
+        "regroupPagesDefault": true,
+        "multiEditionDownloadPolicy": "defaultOnly",
+        "imageCacheLimitMB": 1024
+    }
+    """
+    let legacyDecoded = try JSONDecoder().decode(
+        ReaderPreferences.self,
+        from: Data(legacyJSON.utf8)
+    )
+    #expect(legacyDecoded.readingDirection == .ltr)
+    #expect(legacyDecoded.layoutMode == .vertical)
+    #expect(legacyDecoded.regroupPagesDefault == true)
+    #expect(legacyDecoded.multiEditionDownloadPolicy == .defaultOnly)
+    #expect(legacyDecoded.imageCacheLimitMB == 1024)
+    #expect(legacyDecoded.instantPageTurns == false)
 }
 
 @Test func modelsRoundTripCodable() throws {

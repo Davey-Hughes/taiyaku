@@ -1,6 +1,167 @@
+import Foundation
+import OPDSClient
+
+/// Filters OPDS navigation links to prevent self-pointing loops (e.g. Komga's "Recommended")
+/// and deduplicates repeated hrefs within the same feed section.
+public enum OPDSNavigationLinkFilter: Sendable {
+    public static func normalizedURLString(_ url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            return url.absoluteString
+        }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        components.fragment = nil
+
+        var path = components.path
+        if path.isEmpty {
+            path = "/"
+        } else {
+            while path.count > 1 && path.hasSuffix("/") {
+                path.removeLast()
+            }
+        }
+        components.path = path
+        return components.string ?? url.absoluteString
+    }
+
+    public static func nextAncestorURLs(
+        from ancestorURLs: Set<String>,
+        currentFeedURL: URL,
+        feedSelfURL: URL?
+    ) -> Set<String> {
+        var next = ancestorURLs
+        next.insert(normalizedURLString(currentFeedURL))
+        if let feedSelfURL {
+            next.insert(normalizedURLString(feedSelfURL))
+        }
+        return next
+    }
+
+    public static func isSelfLink(
+        _ link: OPDSLink,
+        currentFeedURL: URL,
+        feedSelfURL: URL?,
+        ancestorURLs: Set<String> = []
+    ) -> Bool {
+        if link.hasRel("self") {
+            return true
+        }
+        let normalizedHref = normalizedURLString(link.href)
+        if normalizedHref == normalizedURLString(currentFeedURL) {
+            return true
+        }
+        if let feedSelfURL, normalizedHref == normalizedURLString(feedSelfURL) {
+            return true
+        }
+        if ancestorURLs.contains(normalizedHref) {
+            return true
+        }
+        return false
+    }
+
+    public static func navigableLinks(
+        from links: [OPDSLink],
+        currentFeedURL: URL,
+        feedSelfURL: URL?,
+        ancestorURLs: Set<String> = []
+    ) -> [OPDSLink] {
+        var seen: Set<String> = []
+        var result: [OPDSLink] = []
+        for link in links {
+            guard !isSelfLink(
+                link,
+                currentFeedURL: currentFeedURL,
+                feedSelfURL: feedSelfURL,
+                ancestorURLs: ancestorURLs
+            ) else {
+                continue
+            }
+            let key = normalizedURLString(link.href)
+            guard seen.insert(key).inserted else {
+                continue
+            }
+            result.append(link)
+        }
+        return result
+    }
+}
+
+/// Builds and tracks top-level OPDS section switcher tabs (e.g. Komga's Recommended / Browse)
+/// so switching between main headings replaces the active feed in place instead of nesting.
+public enum OPDSRootSectionTabs: Sendable {
+    public static func buildTabs(rootFeedURL: URL, rootFeed: OPDSFeed) -> [OPDSLink] {
+        guard !rootFeed.navigation.isEmpty else {
+            return []
+        }
+
+        var seen: Set<String> = []
+        var tabs: [OPDSLink] = []
+        for link in rootFeed.navigation {
+            let key = OPDSNavigationLinkFilter.normalizedURLString(link.href)
+            guard seen.insert(key).inserted else {
+                continue
+            }
+            tabs.append(link)
+        }
+
+        let normalizedRoot = OPDSNavigationLinkFilter.normalizedURLString(rootFeedURL)
+        let normalizedSelf = rootFeed.links
+            .first(where: { $0.hasRel("self") })
+            .map { OPDSNavigationLinkFilter.normalizedURLString($0.href) }
+
+        let hasRootTab = seen.contains(normalizedRoot)
+            || (normalizedSelf.map { seen.contains($0) } ?? false)
+        let rootHasContent = !rootFeed.groups.isEmpty || !rootFeed.publications.isEmpty
+
+        if !hasRootTab && !rootHasContent {
+            return []
+        }
+
+        if !hasRootTab && rootHasContent {
+            let title = rootFeed.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rootTab = OPDSLink(
+                href: rootFeedURL,
+                title: title.isEmpty ? "Catalog" : title,
+                rels: ["start"]
+            )
+            tabs.insert(rootTab, at: 0)
+        }
+
+        return tabs
+    }
+
+    public static func isActiveTab(
+        _ tab: OPDSLink,
+        activeFeedURL: URL,
+        feedSelfURL: URL?
+    ) -> Bool {
+        let normalizedTab = OPDSNavigationLinkFilter.normalizedURLString(tab.href)
+        if normalizedTab == OPDSNavigationLinkFilter.normalizedURLString(activeFeedURL) {
+            return true
+        }
+        if let feedSelfURL, normalizedTab == OPDSNavigationLinkFilter.normalizedURLString(feedSelfURL) {
+            return true
+        }
+        return false
+    }
+
+    public static func normalizedURLSet(for tabs: [OPDSLink]) -> Set<String> {
+        Set(tabs.map { OPDSNavigationLinkFilter.normalizedURLString($0.href) })
+    }
+
+    public static func shouldLoadFeed(
+        hasLoadedFeed: Bool,
+        loadedFeedURL: URL?,
+        activeFeedURL: URL
+    ) -> Bool {
+        guard hasLoadedFeed, let loadedFeedURL else { return true }
+        return OPDSNavigationLinkFilter.normalizedURLString(loadedFeedURL)
+            != OPDSNavigationLinkFilter.normalizedURLString(activeFeedURL)
+    }
+}
+
 #if canImport(UIKit)
 import CoreModels
-import OPDSClient
 import SwiftUI
 
 /// Raw OPDS 2.0 / OPDS 1.2 feed browser allowing direct drill-down into arbitrary Komga, Stump,
@@ -10,6 +171,7 @@ public struct OPDSCatalogBrowserView: View {
     private struct FeedDestination: Hashable {
         let url: URL
         let title: String
+        let ancestorURLs: Set<String>
     }
 
     @Environment(AppEnvironment.self) private var environment
@@ -17,7 +179,12 @@ public struct OPDSCatalogBrowserView: View {
     private let source: Source
     private let feedURL: URL
     private let initialTitle: String
+    private let isRootBrowser: Bool
+    private let ancestorURLs: Set<String>
 
+    @State private var activeFeedURL: URL
+    @State private var loadedFeedURL: URL?
+    @State private var rootSectionTabs: [OPDSLink] = []
     @State private var feed: OPDSFeed?
     @State private var detectedVersion: OPDSVersion?
     @State private var extraNavigation: [OPDSLink] = []
@@ -32,39 +199,60 @@ public struct OPDSCatalogBrowserView: View {
     @State private var statusBanner: String?
 
     public init(source: Source, feedURL: URL, title: String? = nil) {
+        self.init(source: source, feedURL: feedURL, title: title, isRootBrowser: true, ancestorURLs: [])
+    }
+
+    private init(
+        source: Source,
+        feedURL: URL,
+        title: String?,
+        isRootBrowser: Bool,
+        ancestorURLs: Set<String>
+    ) {
         self.source = source
         self.feedURL = feedURL
         self.initialTitle = title ?? source.name
+        self.isRootBrowser = isRootBrowser
+        self.ancestorURLs = ancestorURLs
+        _activeFeedURL = State(initialValue: feedURL)
     }
 
     public var body: some View {
-        Group {
-            if isLoading && feed == nil {
-                ProgressView("Loading OPDS feed…")
+        applyingFeedDestination(to: browserContent)
+    }
+
+    private var browserContent: some View {
+        VStack(spacing: 0) {
+            if isRootBrowser && rootSectionTabs.count >= 2 {
+                sectionSwitcherBar
+                Divider()
+            }
+
+            Group {
+                if isLoading && feed == nil {
+                    ProgressView("Loading OPDS feed…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(TaiyakuTheme.surfaceGrouped)
+                } else if let errorMessage, feed == nil {
+                    ContentUnavailableView {
+                        Label("Unable to Load Feed", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Try Again") {
+                            Task { await loadFeed(for: activeFeedURL) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(TaiyakuTheme.surfaceGrouped)
-            } else if let errorMessage, feed == nil {
-                ContentUnavailableView {
-                    Label("Unable to Load Feed", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(errorMessage)
-                } actions: {
-                    Button("Try Again") {
-                        Task { await loadFeed() }
-                    }
-                    .buttonStyle(.borderedProminent)
+                } else {
+                    feedContentList
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(TaiyakuTheme.surfaceGrouped)
-            } else {
-                feedContentList
             }
         }
         .navigationTitle(feed?.title.isEmpty == false ? (feed?.title ?? initialTitle) : initialTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: FeedDestination.self) { dest in
-            OPDSCatalogBrowserView(source: source, feedURL: dest.url, title: dest.title)
-        }
         .toolbar {
             if let detectedVersion {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -77,25 +265,111 @@ public struct OPDSCatalogBrowserView: View {
                 }
             }
         }
-        .task {
-            if feed == nil {
-                await loadFeed()
+        .task(id: activeFeedURL) {
+            guard OPDSRootSectionTabs.shouldLoadFeed(
+                hasLoadedFeed: feed != nil,
+                loadedFeedURL: loadedFeedURL,
+                activeFeedURL: activeFeedURL
+            ) else {
+                return
             }
+            await loadFeed(for: activeFeedURL)
+        }
+    }
+
+    private var sectionSwitcherBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(rootSectionTabs.enumerated()), id: \.offset) { _, tab in
+                    let title = (tab.title?.isEmpty == false ? tab.title! : tab.href.lastPathComponent)
+                    let isSelected = OPDSRootSectionTabs.isActiveTab(
+                        tab,
+                        activeFeedURL: activeFeedURL,
+                        feedSelfURL: feedSelfURL
+                    )
+                    Button {
+                        guard !isSelected else { return }
+                        activeFeedURL = tab.href
+                    } label: {
+                        Text(title)
+                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                isSelected ? TaiyakuTheme.accent : TaiyakuTheme.surfaceSecondary,
+                                in: Capsule()
+                            )
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .background(TaiyakuTheme.surfaceGrouped)
+    }
+
+    @ViewBuilder
+    private func applyingFeedDestination<Content: View>(to content: Content) -> some View {
+        if isRootBrowser {
+            content.navigationDestination(for: FeedDestination.self) { dest in
+                OPDSCatalogBrowserView(
+                    source: source,
+                    feedURL: dest.url,
+                    title: dest.title,
+                    isRootBrowser: false,
+                    ancestorURLs: dest.ancestorURLs
+                )
+            }
+        } else {
+            content
         }
     }
 
     // MARK: - Feed Content
 
+    private var feedSelfURL: URL? {
+        feed?.links.first(where: { $0.hasRel("self") })?.href
+    }
+
+    private var effectiveAncestorURLs: Set<String> {
+        if isRootBrowser && rootSectionTabs.count >= 2 {
+            return ancestorURLs.union(OPDSRootSectionTabs.normalizedURLSet(for: rootSectionTabs))
+        }
+        return ancestorURLs
+    }
+
     private var allNavigation: [OPDSLink] {
-        (feed?.navigation ?? []) + extraNavigation
+        OPDSNavigationLinkFilter.navigableLinks(
+            from: (feed?.navigation ?? []) + extraNavigation,
+            currentFeedURL: activeFeedURL,
+            feedSelfURL: feedSelfURL,
+            ancestorURLs: effectiveAncestorURLs
+        )
     }
 
     private var allGroups: [OPDSGroup] {
         (feed?.groups ?? []) + extraGroups
     }
 
+    private func navigableLinks(for group: OPDSGroup) -> [OPDSLink] {
+        OPDSNavigationLinkFilter.navigableLinks(
+            from: group.navigation,
+            currentFeedURL: activeFeedURL,
+            feedSelfURL: feedSelfURL,
+            ancestorURLs: effectiveAncestorURLs
+        )
+    }
+
     private var allPublications: [OPDSPublication] {
         (feed?.publications ?? []) + extraPublications
+    }
+
+    private var hasVisibleGroupContent: Bool {
+        allGroups.contains { group in
+            !navigableLinks(for: group).isEmpty || !group.publications.isEmpty
+        }
     }
 
     private var feedContentList: some View {
@@ -120,9 +394,10 @@ public struct OPDSCatalogBrowserView: View {
             }
 
             ForEach(Array(allGroups.enumerated()), id: \.offset) { _, group in
-                if !group.navigation.isEmpty || !group.publications.isEmpty {
+                let groupNavigation = navigableLinks(for: group)
+                if !groupNavigation.isEmpty || !group.publications.isEmpty {
                     Section {
-                        ForEach(Array(group.navigation.enumerated()), id: \.offset) { _, link in
+                        ForEach(Array(groupNavigation.enumerated()), id: \.offset) { _, link in
                             navigationRow(link)
                         }
                         ForEach(Array(group.publications.enumerated()), id: \.offset) { _, pub in
@@ -170,7 +445,7 @@ public struct OPDSCatalogBrowserView: View {
                 }
             }
 
-            if allNavigation.isEmpty && allGroups.isEmpty && allPublications.isEmpty {
+            if allNavigation.isEmpty && !hasVisibleGroupContent && allPublications.isEmpty {
                 Section {
                     Text("This OPDS feed contains no navigation links or publications.")
                         .font(.subheadline)
@@ -180,14 +455,19 @@ public struct OPDSCatalogBrowserView: View {
         }
         .listStyle(.insetGrouped)
         .refreshable {
-            await loadFeed()
+            await loadFeed(for: activeFeedURL, clearExisting: false)
         }
     }
 
     @ViewBuilder
     private func navigationRow(_ link: OPDSLink) -> some View {
         let title = (link.title?.isEmpty == false ? link.title! : link.href.lastPathComponent)
-        NavigationLink(value: FeedDestination(url: link.href, title: title)) {
+        let nextAncestors = OPDSNavigationLinkFilter.nextAncestorURLs(
+            from: effectiveAncestorURLs,
+            currentFeedURL: activeFeedURL,
+            feedSelfURL: feedSelfURL
+        )
+        NavigationLink(value: FeedDestination(url: link.href, title: title, ancestorURLs: nextAncestors)) {
             HStack(spacing: 12) {
                 if let coverURL = link.coverURL {
                     AuthenticatedCoverImage(
@@ -301,32 +581,65 @@ public struct OPDSCatalogBrowserView: View {
 
     // MARK: - Actions
 
-    private func loadFeed() async {
+    private func loadFeed(for targetURL: URL, clearExisting: Bool = true) async {
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        if clearExisting {
+            feed = nil
+            loadedFeedURL = nil
+            extraNavigation = []
+            extraGroups = []
+            extraPublications = []
+            nextPageURL = nil
+            isLoadingMore = false
+            statusBanner = nil
+        }
+        defer {
+            if targetURL == activeFeedURL {
+                isLoading = false
+            }
+        }
 
         do {
             let adapter = OPDSAdapter()
             let (version, loaded) = try await adapter.detectAndFetchFeed(
-                url: feedURL,
+                url: targetURL,
                 authHeader: environment.authHeader(for: source)
             )
+            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
             detectedVersion = version
             feed = loaded
+            loadedFeedURL = targetURL
             extraNavigation = []
             extraGroups = []
             extraPublications = []
             nextPageURL = loaded.nextURL
+            statusBanner = nil
+            if isRootBrowser && rootSectionTabs.isEmpty {
+                rootSectionTabs = OPDSRootSectionTabs.buildTabs(
+                    rootFeedURL: feedURL,
+                    rootFeed: loaded
+                )
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
+            if feed != nil {
+                statusBanner = "Refresh failed: \(error.localizedDescription)"
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     private func loadNextPage() async {
         guard let url = nextPageURL, !isLoadingMore else { return }
+        let targetURL = activeFeedURL
         isLoadingMore = true
-        defer { isLoadingMore = false }
+        defer {
+            if targetURL == activeFeedURL {
+                isLoadingMore = false
+            }
+        }
 
         do {
             let adapter = OPDSAdapter()
@@ -334,11 +647,13 @@ public struct OPDSCatalogBrowserView: View {
                 url: url,
                 authHeader: environment.authHeader(for: source)
             )
+            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
             extraNavigation.append(contentsOf: loaded.navigation)
             extraGroups.append(contentsOf: loaded.groups)
             extraPublications.append(contentsOf: loaded.publications)
             nextPageURL = loaded.nextURL
         } catch {
+            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
             statusBanner = "Failed to load next page: \(error.localizedDescription)"
         }
     }

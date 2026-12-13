@@ -1,3 +1,26 @@
+import Foundation
+
+/// Shared horizontal tap-zone thresholds and double-tap exclusion rules for the manga reader.
+///
+/// Unzoomed taps in the left/right page-turn edges exclude double-tap recognition so single-tap
+/// page turns fire immediately on touch-up without waiting ~350 ms for double-tap failure.
+public enum ReaderTapZone {
+    public static let leadingEdgeThreshold: Double = 0.28
+    public static let trailingEdgeThreshold: Double = 0.72
+    public static let centerTapDebounceMilliseconds: Int = 160
+
+    public static func isPageTurnEdge(normalizedX: Double) -> Bool {
+        normalizedX < leadingEdgeThreshold || normalizedX > trailingEdgeThreshold
+    }
+
+    public static func shouldAcceptDoubleTap(normalizedX: Double, isZoomedIn: Bool) -> Bool {
+        if isZoomedIn {
+            return true
+        }
+        return !isPageTurnEdge(normalizedX: normalizedX)
+    }
+}
+
 #if canImport(UIKit)
 import CoreModels
 import UIKit
@@ -5,7 +28,7 @@ import UIKit
 /// Zoomable, pannable `UICollectionViewCell` rendering either a single manga page or a
 /// spine-aligned dual-page spread respecting RTL and LTR reading directions.
 @MainActor
-public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate {
+public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     public static let reuseIdentifier = "MangaPageCell"
 
     private let scrollView = UIScrollView()
@@ -18,18 +41,20 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate {
     private lazy var doubleTapGesture: UITapGestureRecognizer = {
         let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         recognizer.numberOfTapsRequired = 2
+        recognizer.delegate = self
         return recognizer
     }()
 
     private lazy var singleTapGesture: UITapGestureRecognizer = {
         let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         recognizer.numberOfTapsRequired = 1
-        recognizer.require(toFail: doubleTapGesture)
+        recognizer.delegate = self
         return recognizer
     }()
 
     private var slot: PageSlot = .single(0)
     private var readingDirection: ReadingDirection = .rtl
+    private var pendingCenterTapTask: Task<Void, Never>?
 
     /// Monotonic token updated on each `configure` and `prepareForReuse` to fence stale async image loads.
     public private(set) var configurationToken = UUID()
@@ -88,6 +113,8 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate {
 
     public override func prepareForReuse() {
         super.prepareForReuse()
+        pendingCenterTapTask?.cancel()
+        pendingCenterTapTask = nil
         configurationToken = UUID()
         onSingleTap = nil
         resetZoom(animated: false)
@@ -291,6 +318,8 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate {
     // MARK: - Gestures
 
     @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        pendingCenterTapTask?.cancel()
+        pendingCenterTapTask = nil
         if scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 {
             scrollView.setZoomScale(scrollView.minimumZoomScale, animated: true)
         } else {
@@ -305,7 +334,24 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate {
         let width = max(bounds.width, 1)
         let location = recognizer.location(in: self)
         let normalizedX = min(max(location.x / width, 0), 1)
-        onSingleTap?(normalizedX)
+        let isZoomedIn = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
+
+        if !ReaderTapZone.shouldAcceptDoubleTap(normalizedX: Double(normalizedX), isZoomedIn: isZoomedIn) {
+            pendingCenterTapTask?.cancel()
+            pendingCenterTapTask = nil
+            onSingleTap?(normalizedX)
+            return
+        }
+
+        // Use a short debounce instead of UIKit's ~350 ms require(toFail:) so center taps
+        // toggle the HUD quickly while double-tap zoom still cancels it cleanly.
+        pendingCenterTapTask?.cancel()
+        pendingCenterTapTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(ReaderTapZone.centerTapDebounceMilliseconds))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingCenterTapTask = nil
+            self.onSingleTap?(normalizedX)
+        }
     }
 
     private func zoomRect(forScale scale: CGFloat, center: CGPoint) -> CGRect {
@@ -317,6 +363,28 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate {
             width: width,
             height: height
         )
+    }
+
+    // MARK: - UIGestureRecognizerDelegate
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        if gestureRecognizer === doubleTapGesture {
+            let isZoomedIn = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
+            let width = max(bounds.width, 1)
+            let normalizedX = Double(min(max(touch.location(in: self).x / width, 0), 1))
+            return ReaderTapZone.shouldAcceptDoubleTap(normalizedX: normalizedX, isZoomedIn: isZoomedIn)
+        }
+        return true
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
     }
 
     // MARK: - UIScrollViewDelegate
