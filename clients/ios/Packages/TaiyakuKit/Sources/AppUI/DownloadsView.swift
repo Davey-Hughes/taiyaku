@@ -3,6 +3,7 @@ import CoreModels
 import DownloadEngine
 import Storage
 import SwiftUI
+import TaiyakuDesign
 
 /// Displays active/queued/paused/failed downloads with inline controls and completed offline
 /// volumes grouped by Series with byte-size accounting and swipe-to-delete.
@@ -54,6 +55,7 @@ public struct DownloadsView: View {
     }
 
     @Environment(AppEnvironment.self) private var environment
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var metadataByKey: [String: VolumeMetadata] = [:]
     @State private var isSelectingDownloads = false
@@ -98,8 +100,7 @@ public struct DownloadsView: View {
         }
         .safeAreaInset(edge: .bottom) {
             if isSelectingDownloads && !downloadedGroups.isEmpty {
-                VStack(spacing: 0) {
-                    Divider()
+                HStack {
                     Button(role: .destructive) {
                         let ids = Array(selectedDownloadIDs)
                         if !ids.isEmpty {
@@ -113,13 +114,16 @@ public struct DownloadsView: View {
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .taiyakuGlassButtonStyle(prominent: true)
+                    .buttonBorderShape(.capsule)
                     .tint(.red)
+                    .controlSize(.large)
                     .disabled(selectedDownloadIDs.isEmpty)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .frame(maxWidth: horizontalSizeClass == .regular ? 420 : .infinity)
                 }
-                .background(.bar)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+                .padding(.bottom, TaiyakuChromeMetrics.regularBottomFloatMargin)
             }
         }
         .alert(
@@ -577,7 +581,7 @@ public struct DownloadsView: View {
             Text("Download volumes from any series to read offline. Deleting a download frees storage while keeping your reading progress.")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(TaiyakuTheme.surfaceGrouped)
+        .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
     }
 
     // MARK: - Helpers

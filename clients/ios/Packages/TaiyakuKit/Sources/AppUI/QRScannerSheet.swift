@@ -1,6 +1,7 @@
 #if canImport(UIKit) && canImport(AVFoundation)
 import AVFoundation
 import SwiftUI
+import TaiyakuDesign
 import UIKit
 
 /// Camera sheet for scanning Taiyaku `taiyaku://connect` QR codes or bare `tyk_` API keys.
@@ -14,6 +15,7 @@ public struct QRScannerSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.openURL) private var openURL
 
     private let onScanned: (String) -> Void
@@ -59,12 +61,12 @@ public struct QRScannerSheet: View {
                             Button("Open Settings") {
                                 openURL(settingsURL)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .taiyakuGlassButtonStyle(prominent: true)
                         }
                         Button("Enter Manually") {
                             dismiss()
                         }
-                        .buttonStyle(.bordered)
+                        .taiyakuGlassButtonStyle(prominent: false)
                     }
 
                 case .cameraUnavailable:
@@ -76,14 +78,13 @@ public struct QRScannerSheet: View {
                         Button("Enter Manually") {
                             dismiss()
                         }
-                        .buttonStyle(.borderedProminent)
+                        .taiyakuGlassButtonStyle(prominent: true)
                     }
                 }
             }
             .navigationTitle("Scan QR Code")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(scannerState == .scanning ? .visible : .automatic, for: .navigationBar)
-            .toolbarColorScheme(scannerState == .scanning ? .dark : nil, for: .navigationBar)
+            .modifier(ScannerNavigationBarChromeModifier(isScanning: scannerState == .scanning))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -117,12 +118,12 @@ public struct QRScannerSheet: View {
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
+                .shadow(color: .black.opacity(0.45), radius: 1.5, y: 0.5)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .environment(\.colorScheme, .dark)
-                .padding(.horizontal, 24)
-                .padding(.bottom, 32)
+                .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
+                .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+                .padding(.bottom, TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: horizontalSizeClass == .regular))
         }
     }
 
@@ -157,6 +158,22 @@ public struct QRScannerSheet: View {
         generator.notificationOccurred(.success)
         onScanned(payload)
         dismiss()
+    }
+}
+
+private struct ScannerNavigationBarChromeModifier: ViewModifier {
+    let isScanning: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let base = content
+            .toolbarColorScheme(isScanning ? .dark : nil, for: .navigationBar)
+        if #available(iOS 26.0, *) {
+            base
+        } else {
+            base
+                .toolbarBackground(isScanning ? .visible : .automatic, for: .navigationBar)
+        }
     }
 }
 

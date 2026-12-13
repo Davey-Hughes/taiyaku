@@ -4,6 +4,7 @@ import CoreModels
 import Observation
 import SwiftUI
 import TaiyakuAPI
+import TaiyakuDesign
 
 @MainActor
 @Observable
@@ -330,7 +331,7 @@ public struct MangaReaderView: View {
     // MARK: - Top HUD
 
     private var topHUD: some View {
-        ReaderGlassGroup(spacing: 10) {
+        TaiyakuGlassGroup(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
                     if let onDismiss {
@@ -342,10 +343,11 @@ public struct MangaReaderView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                         .frame(width: 40, height: 40)
                         .contentShape(Circle())
                 }
-                .readerGlassSurface(in: Circle(), interactive: true)
+                .taiyakuGlassSurface(in: Circle(), role: .mediaOverlay(), interactive: true)
                 .accessibilityLabel("Close Reader")
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -358,9 +360,10 @@ public struct MangaReaderView: View {
                         .foregroundStyle(.white.opacity(0.78))
                         .monospacedDigit()
                 }
+                .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .readerGlassSurface(in: Capsule())
+                .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
 
                 Spacer(minLength: 8)
 
@@ -370,13 +373,14 @@ public struct MangaReaderView: View {
                     Text(edition.label)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.88))
+                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .readerGlassSurface(in: Capsule())
+                        .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
                 }
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
         .padding(.top, 8)
     }
 
@@ -415,9 +419,10 @@ public struct MangaReaderView: View {
                     .font(.caption2.weight(.bold))
             }
             .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .readerGlassSurface(in: Capsule(), interactive: true)
+            .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay(), interactive: true)
         }
         .accessibilityLabel("Switch Edition")
     }
@@ -441,7 +446,7 @@ public struct MangaReaderView: View {
     private var bottomHUD: some View {
         let hasNavigationContent = !bridge.snapshot.slots.isEmpty || bridge.snapshot.totalPages > 1
         let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
-        let bottomFloat: CGFloat = isPadLayout ? 14 : 20
+        let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
         return VStack(spacing: 6) {
             if !bridge.snapshot.slots.isEmpty {
                 ReaderFilmstripView(
@@ -471,7 +476,7 @@ public struct MangaReaderView: View {
                 HStack(spacing: 12) {
                     Text("\(displayedPageIndex + 1)")
                         .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(TaiyakuReaderPalette.text)
+                        .foregroundStyle(TaiyakuPalette.text)
                         .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                         .frame(minWidth: 32, alignment: .leading)
 
@@ -498,7 +503,7 @@ public struct MangaReaderView: View {
 
                     Text("\(bridge.snapshot.totalPages)")
                         .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(TaiyakuReaderPalette.text.opacity(0.82))
+                        .foregroundStyle(TaiyakuPalette.text.opacity(0.82))
                         .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                         .frame(minWidth: 32, alignment: .trailing)
                 }
@@ -526,12 +531,11 @@ public struct MangaReaderView: View {
         .padding(.horizontal, 12)
         .padding(.top, 10)
         .padding(.bottom, 12)
-        .readerGlassSurface(
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-            clear: true,
-            tint: TaiyakuReaderPalette.ink.opacity(0.42)
+        .taiyakuGlassSurface(
+            in: RoundedRectangle(cornerRadius: TaiyakuChromeMetrics.hudCornerRadius, style: .continuous),
+            role: .mediaOverlay()
         )
-        .padding(.horizontal, 14)
+        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
         .padding(.bottom, bottomFloat)
     }
 
@@ -555,10 +559,10 @@ public struct MangaReaderView: View {
         } label: {
             Label(isRTL ? "RTL" : "LTR", systemImage: isRTL ? "arrow.left" : "arrow.right")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(TaiyakuReaderPalette.text)
+                .foregroundStyle(TaiyakuPalette.text)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .readerEmbeddedControlPill(active: false)
+                .taiyakuEmbeddedControlPill(active: false)
         }
         .accessibilityLabel("Reading Direction")
     }
@@ -584,10 +588,10 @@ public struct MangaReaderView: View {
                 systemImage: Self.layoutModeIcon(bridge.snapshot.layoutMode)
             )
             .font(.caption.weight(.semibold))
-            .foregroundStyle(TaiyakuReaderPalette.text)
+            .foregroundStyle(TaiyakuPalette.text)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .readerEmbeddedControlPill(active: false)
+            .taiyakuEmbeddedControlPill(active: false)
         }
         .accessibilityLabel("Layout Mode")
     }
@@ -606,10 +610,10 @@ public struct MangaReaderView: View {
                 systemImage: active ? "bolt.fill" : "bolt"
             )
             .font(.caption.weight(.semibold))
-            .foregroundStyle(active ? .white : TaiyakuReaderPalette.text)
+            .foregroundStyle(active ? .white : TaiyakuPalette.text)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .readerEmbeddedControlPill(active: active)
+            .taiyakuEmbeddedControlPill(active: active)
         }
         .accessibilityLabel("Instant Page Turns")
         .accessibilityValue(active ? "On" : "Off")
@@ -664,10 +668,10 @@ public struct MangaReaderView: View {
                 systemImage: "rectangle.split.2x1"
             )
             .font(.caption.weight(.semibold))
-            .foregroundStyle(activeCount > 0 ? .white : TaiyakuReaderPalette.text)
+            .foregroundStyle(activeCount > 0 ? .white : TaiyakuPalette.text)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .readerEmbeddedControlPill(active: activeCount > 0)
+            .taiyakuEmbeddedControlPill(active: activeCount > 0)
         }
         .accessibilityLabel("Regroup Double Spread Pages")
         .accessibilityValue(activeCount > 0 ? "\(activeCount) breakpoints" : "Default")
@@ -693,10 +697,11 @@ public struct MangaReaderView: View {
                 .lineLimit(2)
         }
         .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .readerGlassSurface(in: Capsule())
-        .padding(.horizontal, 20)
+        .taiyakuGlassSurface(in: Capsule(), role: .mediaOverlay())
+        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
         .onTapGesture {
             bridge.dismissNotice()
         }
@@ -782,7 +787,7 @@ private struct TaiyakuProgressScrubber: View {
             ZStack(alignment: .leading) {
                 // Full hairline track (matching web `.reader-progress`)
                 Capsule()
-                    .fill(TaiyakuReaderPalette.line.opacity(0.95))
+                    .fill(TaiyakuPalette.line.opacity(0.95))
                     .overlay(
                         Capsule()
                             .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
@@ -795,7 +800,7 @@ private struct TaiyakuProgressScrubber: View {
                         Spacer(minLength: 0)
                     }
                     Capsule()
-                        .fill(TaiyakuReaderPalette.accent)
+                        .fill(TaiyakuPalette.readerAccent)
                         .frame(width: min(fillWidth, width), height: railHeight)
                     if !isRTL {
                         Spacer(minLength: 0)
@@ -807,17 +812,17 @@ private struct TaiyakuProgressScrubber: View {
                     let tickFrac = CGFloat(Double(page) / maxIndex)
                     let tickX = isRTL ? width * (1 - tickFrac) : width * tickFrac
                     Capsule()
-                        .fill(TaiyakuReaderPalette.text.opacity(0.9))
+                        .fill(TaiyakuPalette.text.opacity(0.9))
                         .frame(width: 2.5, height: isGestureActive ? 11 : 8)
                         .position(x: min(max(tickX, 2), width - 2), y: geo.size.height / 2)
                 }
 
                 // Subtle round thumb handle (expands while scrubbing)
                 Circle()
-                    .fill(TaiyakuReaderPalette.accent)
+                    .fill(TaiyakuPalette.readerAccent)
                     .overlay(
                         Circle()
-                            .stroke(TaiyakuReaderPalette.text, lineWidth: isGestureActive ? 2 : 1.5)
+                            .stroke(TaiyakuPalette.text, lineWidth: isGestureActive ? 2 : 1.5)
                     )
                     .shadow(color: Color.black.opacity(0.45), radius: 3, y: 1)
                     .frame(width: isGestureActive ? 16 : 11, height: isGestureActive ? 16 : 11)
@@ -881,74 +886,6 @@ private struct TaiyakuProgressScrubber: View {
                 break
             }
         }
-    }
-}
-
-private struct ReaderGlassGroup<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
-            }
-        } else {
-            content()
-        }
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func readerGlassSurface<S: Shape>(
-        in shape: S,
-        clear: Bool = false,
-        interactive: Bool = false,
-        tint: Color? = nil
-    ) -> some View {
-        if #available(iOS 26.0, *) {
-            let base = clear ? Glass.clear : Glass.regular
-            let tinted = tint.map { base.tint($0) } ?? base
-            let configured = interactive ? tinted.interactive() : tinted
-            self.glassEffect(configured, in: shape)
-        } else {
-            self
-                .background {
-                    if clear {
-                        shape.fill(.ultraThinMaterial)
-                            .overlay(shape.fill(tint ?? TaiyakuReaderPalette.ink.opacity(0.42)))
-                    } else if let tint {
-                        shape.fill(tint)
-                    } else {
-                        shape.fill(.ultraThinMaterial)
-                    }
-                }
-                .overlay(
-                    shape
-                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                        .clipShape(shape)
-                )
-        }
-    }
-
-    func readerEmbeddedControlPill(active: Bool) -> some View {
-        self
-            .background(
-                Capsule().fill(
-                    active
-                        ? TaiyakuReaderPalette.accent.opacity(0.90)
-                        : TaiyakuReaderPalette.ink.opacity(0.64)
-                )
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    active
-                        ? TaiyakuReaderPalette.accent
-                        : Color.white.opacity(0.28),
-                    lineWidth: 0.75
-                )
-            )
     }
 }
 #endif

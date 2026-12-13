@@ -10,7 +10,7 @@ Native iOS (iPhone and iPad) manga reader client for `taiyaku serve`, OPDS 2.0 /
 
 ## Unit Tests (SwiftPM)
 
-All `TaiyakuKit` modules (`CoreModels`, `Storage`, `ArchiveReader`, `TaiyakuAPI`, `OPDSClient`, `DownloadEngine`, `ReaderEngine`, `AppUI`) run directly on macOS without booting an iOS Simulator:
+All `TaiyakuKit` modules (`CoreModels`, `TaiyakuDesign`, `Storage`, `ArchiveReader`, `TaiyakuAPI`, `OPDSClient`, `DownloadEngine`, `ReaderEngine`, `AppUI`) run directly on macOS without booting an iOS Simulator:
 
 ```bash
 swift test --package-path clients/ios/Packages/TaiyakuKit
@@ -53,3 +53,17 @@ The app intentionally uses no paid-account entitlements (no iCloud Keychain sync
 5. Press **⌘R** (Run) to build and install. On first launch, trust your developer certificate on the device under **Settings → General → VPN & Device Management**.
 
 Note: Apps signed with a free Personal Team expire after 7 days; reconnect and press **⌘R** in Xcode to re-sign without losing your local database, Keychain credentials, or downloaded volumes.
+
+## UI & Liquid Glass Design Conventions
+
+All new iOS/iPadOS screens (including the upcoming EPUB reader) must carry forward Taiyaku's iOS 26 Liquid Glass design system via the shared `TaiyakuDesign` module:
+
+- **Use `TaiyakuDesign` primitives:** Import `TaiyakuDesign` for Paper/Ink/Vermilion-Coral tokens (`TaiyakuPalette`, `TaiyakuTheme`), concentric float geometry (`TaiyakuChromeMetrics`), and glass modifiers (`TaiyakuGlassGroup`, `.taiyakuGlassSurface`, `.taiyakuEmbeddedControlPill`, `.taiyakuCoverBadge`, `.taiyakuGlassButtonStyle`). Do not duplicate palette or glass helpers inside feature modules.
+- **Floating HUDs over media:** Use `.taiyakuGlassSurface(in: ..., role: .mediaOverlay())` (`Glass.clear` + Ink tint) over manga/book pages and live camera feeds so chrome stays genuinely translucent while keeping contrast over bright pages. Align floating bottom chrome to `TaiyakuChromeMetrics` (`14pt` horizontal, `12pt` regular / `20pt` compact bottom, `24pt` continuous corner radius).
+- **Floating app chrome & navigation:** Group adjacent floating glass controls inside `TaiyakuGlassGroup`, use `.taiyakuGlassSurface(in: ..., role: .regularChrome, interactive: true)` for floating filter/section chips, `.taiyakuGlassButtonStyle(prominent:)` for standalone/floating CTAs, and keep root navigation on iOS 18+ `TabView` + `.tabViewStyle(.sidebarAdaptable)` (with iOS 17 fallback).
+- **Never nest glass-on-glass & keep scrolling grids fast:**
+  - Controls embedded inside a glass HUD must use `.taiyakuEmbeddedControlPill(active:)` (smoked translucent Ink pill, never nested `.glassEffect` or vanishing low-opacity white fills).
+  - Repeating cover badges inside `LazyVGrid` / scrolling collections must use `.taiyakuCoverBadge(in:)` (lightweight smoked Ink pill with light foreground) rather than per-cell live `.glassEffect` lenses, keeping adaptive sidebar/grid animations smooth on all devices.
+  - Never draw custom capsule backgrounds inside iOS 26 toolbar items or place glass pills inside grouped `List`/`Form` rows; let native `Form`, `List(.insetGrouped)`, and `.presentationDetents` inherit system Liquid Glass automatically.
+- **Availability & macOS test compatibility:** Deployment target is iOS 17.0. Gate iOS 26 APIs behind `#available(iOS 26.0, *)` (always pairing `.ultraThinMaterial` + Ink scrim on iOS 17–18 media fallbacks, never unblurred low-opacity fills), iOS 18 `Tab`/`.sidebarAdaptable` behind `#available(iOS 18.0, *)`, and UIKit-backed views behind `#if canImport(UIKit)` so `swift test` runs cleanly on macOS.
+- **Zero binary images in git:** Keep app icons and vector art as text SVG sources rendered during `xcodegen`.

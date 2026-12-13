@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import CoreModels
 import SwiftUI
+import TaiyakuDesign
 
 /// Cover-first editorial library view featuring a Continue Reading shelf, source filter chips,
 /// and an adaptive grid of series tiles.
@@ -103,7 +104,7 @@ public struct LibraryView: View {
             .padding(.top, 8)
             .padding(.bottom, 28)
         }
-        .background(TaiyakuTheme.surfaceGrouped)
+        .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
             await environment.refreshAllSources()
         }
@@ -147,30 +148,33 @@ public struct LibraryView: View {
 
     private var sourceFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                SourceFilterChip(
-                    title: "All",
-                    systemImage: "square.grid.2x2",
-                    isSelected: selectedSourceID == nil
-                ) {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        selectedSourceID = nil
-                    }
-                }
-
-                ForEach(environment.sources) { source in
+            TaiyakuGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
                     SourceFilterChip(
-                        title: source.name,
-                        systemImage: Self.icon(for: source.kind),
-                        isSelected: selectedSourceID == source.id
+                        title: "All",
+                        systemImage: "square.grid.2x2",
+                        isSelected: selectedSourceID == nil
                     ) {
                         withAnimation(.easeInOut(duration: 0.15)) {
-                            selectedSourceID = source.id
+                            selectedSourceID = nil
+                        }
+                    }
+
+                    ForEach(environment.sources) { source in
+                        SourceFilterChip(
+                            title: source.name,
+                            systemImage: Self.icon(for: source.kind),
+                            isSelected: selectedSourceID == source.id
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                selectedSourceID = source.id
+                            }
                         }
                     }
                 }
             }
             .padding(.horizontal, 16)
+            .padding(.vertical, 4)
         }
     }
 
@@ -227,10 +231,10 @@ public struct LibraryView: View {
                 Text("Add a Source")
                     .fontWeight(.semibold)
             }
-            .buttonStyle(.borderedProminent)
+            .taiyakuGlassButtonStyle(prominent: true)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(TaiyakuTheme.surfaceGrouped)
+        .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
     }
 
     private var filteredEmptyView: some View {
@@ -252,12 +256,12 @@ public struct LibraryView: View {
                         await environment.refreshAllSources()
                     }
                 }
-                .buttonStyle(.bordered)
+                .taiyakuGlassButtonStyle(prominent: false)
             } else {
                 Button("Clear Search") {
                     searchText = ""
                 }
-                .buttonStyle(.bordered)
+                .taiyakuGlassButtonStyle(prominent: false)
             }
         }
         .padding(.top, 36)
@@ -364,11 +368,30 @@ private struct SourceFilterChip: View {
 
     var body: some View {
         Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+            chipLabel
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var chipLabel: some View {
+        let base = Label(title, systemImage: systemImage)
+            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+
+        if #available(iOS 26.0, *) {
+            base
+                .taiyakuGlassSurface(
+                    in: Capsule(),
+                    role: .regularChrome,
+                    interactive: true,
+                    tint: isSelected ? TaiyakuTheme.accent : nil
+                )
+        } else {
+            base
                 .background(
                     isSelected ? TaiyakuTheme.accent : TaiyakuTheme.surfaceSecondary,
                     in: Capsule()
@@ -380,7 +403,6 @@ private struct SourceFilterChip: View {
                     }
                 }
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -403,12 +425,10 @@ private struct SeriesGridTile: View {
                     Text("\(series.unreadCount)")
                         .font(.caption2.weight(.bold).monospacedDigit())
                         .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.76), in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                        }
+                        .taiyakuCoverBadge(in: Capsule())
                         .padding(6)
                 }
             }

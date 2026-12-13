@@ -10,6 +10,7 @@ import TaiyakuAPI
 
 #if canImport(UIKit)
 import SwiftUI
+import TaiyakuDesign
 import UIKit
 #endif
 
@@ -380,7 +381,13 @@ public final class AppEnvironment {
     @ObservationIgnored private let urlSession: URLSession
     @ObservationIgnored private var progressSyncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var progressSyncGeneration: [String: UInt64] = [:]
+    private struct CachedSourceAuth {
+        let credentials: SourceCredentials?
+        let authorizationHeader: String?
+    }
+
     @ObservationIgnored private var workDetailCache: [String: TaiyakuWorkDetail] = [:]
+    @ObservationIgnored private var credentialsCache: [String: CachedSourceAuth] = [:]
     @ObservationIgnored private var activePendingProgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var activeRefreshCount: Int = 0
     @ObservationIgnored private var isRefreshingAllSources: Bool = false
@@ -450,6 +457,7 @@ public final class AppEnvironment {
     // MARK: - Store Reload & Lookup
 
     public func reloadFromStore() {
+        credentialsCache.removeAll(keepingCapacity: true)
         do {
             sources = try catalogStore.fetchSources()
             series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: false)
@@ -464,9 +472,26 @@ public final class AppEnvironment {
         sources.first { $0.id == id }
     }
 
+    private func cachedAuth(for authRef: String) -> CachedSourceAuth? {
+        if let cached = credentialsCache[authRef] {
+            return cached
+        }
+        do {
+            let loaded = try credentials.credentials(for: authRef)
+            let entry = CachedSourceAuth(
+                credentials: loaded,
+                authorizationHeader: loaded?.authorizationHeaderValue
+            )
+            credentialsCache[authRef] = entry
+            return entry
+        } catch {
+            return nil
+        }
+    }
+
     public func credentials(for source: Source) -> SourceCredentials? {
         guard let authRef = source.authRef else { return nil }
-        return try? credentials.credentials(for: authRef)
+        return cachedAuth(for: authRef)?.credentials
     }
 
     public func authHeader(for sourceID: String) -> String? {
@@ -475,7 +500,8 @@ public final class AppEnvironment {
     }
 
     public func authHeader(for source: Source) -> String? {
-        credentials(for: source)?.authorizationHeaderValue
+        guard let authRef = source.authRef else { return nil }
+        return cachedAuth(for: authRef)?.authorizationHeader
     }
 
     public func liveDownloadState(sourceID: String, volumeID: String, editionKey: String) -> DownloadState {
@@ -701,10 +727,15 @@ public final class AppEnvironment {
             if let sourceCredentials {
                 let ref = "source.\(sourceID)"
                 try credentials.saveCredentials(sourceCredentials, for: ref)
+                credentialsCache[ref] = CachedSourceAuth(
+                    credentials: sourceCredentials,
+                    authorizationHeader: sourceCredentials.authorizationHeaderValue
+                )
                 authRef = ref
             } else {
                 let ref = "source.\(sourceID)"
                 try? credentials.deleteCredentials(for: ref)
+                credentialsCache.removeValue(forKey: ref)
                 authRef = nil
             }
         } else {
@@ -743,6 +774,7 @@ public final class AppEnvironment {
         }
         if let authRef = source.authRef {
             try? credentials.deleteCredentials(for: authRef)
+            credentialsCache.removeValue(forKey: authRef)
         }
         try catalogStore.deleteSource(id: source.id)
         reloadFromStore()
@@ -1876,8 +1908,8 @@ public final class AppEnvironment {
 }
 
 #if canImport(UIKit)
-/// Adaptive root navigation shell: 4-tab `TabView` on iPhone (compact width) and collapsible
-/// `NavigationSplitView` sidebar on iPad (regular width).
+/// Adaptive root navigation shell: 4-tab `.sidebarAdaptable` `TabView` on iOS 18+,
+/// falling back on iOS 17 to `NavigationSplitView` on iPad (regular width) and `TabView` on iPhone (compact width).
 @MainActor
 public struct RootNavigationView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -1890,10 +1922,14 @@ public struct RootNavigationView: View {
 
     public var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
-                splitViewShell
+            if #available(iOS 18.0, *) {
+                adaptiveTabShell
             } else {
-                tabViewShell
+                if horizontalSizeClass == .regular {
+                    splitViewShell
+                } else {
+                    tabViewShell
+                }
             }
         }
         .environment(environment)
@@ -1918,6 +1954,37 @@ public struct RootNavigationView: View {
         .task {
             environment.reloadFromStore()
         }
+    }
+
+    @available(iOS 18.0, *)
+    private var adaptiveTabShell: some View {
+        TabView(selection: $environment.selectedTab) {
+            Tab(AppTab.library.title, systemImage: AppTab.library.systemImage, value: AppTab.library) {
+                NavigationStack {
+                    LibraryView()
+                }
+            }
+
+            Tab(AppTab.downloads.title, systemImage: AppTab.downloads.systemImage, value: AppTab.downloads) {
+                NavigationStack {
+                    DownloadsView()
+                }
+            }
+            .badge(environment.activeDownloadCount)
+
+            Tab(AppTab.sources.title, systemImage: AppTab.sources.systemImage, value: AppTab.sources) {
+                NavigationStack {
+                    SourcesView()
+                }
+            }
+
+            Tab(AppTab.settings.title, systemImage: AppTab.settings.systemImage, value: AppTab.settings) {
+                NavigationStack {
+                    SettingsView()
+                }
+            }
+        }
+        .tabViewStyle(.sidebarAdaptable)
     }
 
     private var tabViewShell: some View {
@@ -2077,12 +2144,12 @@ private struct ReaderPresentationView: View {
                             self.isAwaitingHydration = true
                             self.hydrationGeneration &+= 1
                         }
-                        .buttonStyle(.borderedProminent)
+                        .taiyakuGlassButtonStyle(prominent: true)
                         Button("Close") {
                             environment.finishReaderSession(seriesID: session.volume.seriesID)
                             dismiss()
                         }
-                        .buttonStyle(.bordered)
+                        .taiyakuGlassButtonStyle(prominent: false)
                         .tint(.white)
                     }
                     .padding(.top, 4)
