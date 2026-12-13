@@ -396,7 +396,10 @@ pub struct DeriveReport {
     pub stale_documents: Vec<String>,
     /// Reading positions written onto the target's matching edition by a
     /// fold — writes, not survivors, for the reason `fold::Moved::positions`
-    /// states. [`Self::lost_positions`] is the exact number.
+    /// states. [`Self::lost_positions`] is the exact number. With them, each
+    /// position that followed its chapter's page to the edition this derive
+    /// filed it on (chapters design §7), which overwrites nothing: one whose
+    /// reader already holds a position there waits ([`Self::waiting_rows`]).
     pub moved_positions: usize,
     /// Reading positions that existed before a fold and do not exist after
     /// it — the superseded work's or the target's own.
@@ -422,7 +425,9 @@ pub struct DeriveReport {
     /// reason: a silent loss is indistinguishable from no loss.
     pub lost_positions: usize,
     /// Notes moved onto the target's matching edition by a fold, `edition`
-    /// rewritten with them.
+    /// rewritten with them, and each note that followed its chapter's page to
+    /// the edition this derive filed it on (chapters design §7), its work and
+    /// slot rewritten and its edition key kept.
     ///
     /// **Rows moved, and only those.** A copy the fold dropped because the
     /// target already held it identically is [`Self::dropped_notes`], never
@@ -443,6 +448,23 @@ pub struct DeriveReport {
     /// [`Self::rekeyed`] state: a reader who counts their notes after a fold
     /// finds these gone, and [`Self::moved_notes`] cannot say why.
     pub dropped_notes: usize,
+    /// Positions and notes left where they stand because they could not
+    /// follow a chapter's page to the edition this derive wrote that holds it
+    /// (chapters design §7), for a reason `follow::Why` names. Among them are
+    /// rows whose page left the library rather than moved, a chapter replaced
+    /// in place or deleted, until the reader saves a new place there or moves
+    /// or deletes the note (O801).
+    ///
+    /// **Counted on every derive that finds it**, not once: a number that
+    /// holds steady is rows still waiting rather than new ones.
+    pub waiting_rows: usize,
+    /// Volumes marked read because a reader's position on a chapter entry
+    /// lay past every page of it the volume now holds under the same key
+    /// (chapters design §7): each at the last page the reader can see, dated
+    /// when that position was, so a volume read long ago is not new to the
+    /// lists sorted by reading time. A reader who already holds a position on
+    /// the volume's edition keeps it, and the volume is not counted.
+    pub read_through: usize,
     /// Labelled truth pages, with their boxes, moved onto the target.
     pub moved_truth_pages: usize,
     /// Truth pages a fold left behind because the target already held them.
@@ -969,6 +991,14 @@ fn derive_in(
     let mut works_written: u64 = 0;
     let mut work_ids: BTreeMap<GroupKey, i64> = BTreeMap::new();
     let mut hubs: BTreeMap<i64, String> = BTreeMap::new();
+    // Before the writes, so each chapter edition a reader's row stands on is
+    // read as it stood. A full pass only: an early one returns before the
+    // tail, where the rows follow.
+    let chapters_read = if mode == Mode::Full {
+        Some(reading::before(conn)?)
+    } else {
+        None
+    };
     // A group waiting for another ([`waits_for`]) is written in a later
     // round. After a round that writes nothing, the next writes every group
     // left without waiting, so two entries waiting on each other still are.
@@ -1182,6 +1212,14 @@ fn derive_in(
                     retired_after(&report.unfoldable[at], std::slice::from_ref(key));
             }
         }
+    }
+
+    // After the folds, which carry a whole work's rows by their own rule, and
+    // after the retirement, so a row on an edition it took follows on this
+    // derive rather than the next.
+    if let Some(chapters_read) = &chapters_read {
+        reading::follow_chapters(conn, chapters_read, &written_editions, &mut report)?;
+        reading::read_through_volumes(conn, chapters_read, &wrote, &mut report)?;
     }
 
     // After the folds, so the host already holds whatever alignment a fold
@@ -4216,16 +4254,17 @@ fn superseded(
     Ok(found)
 }
 
-/// What this derive filed as a spare, by path with its work, and wrote as a
-/// member of an edition, by digest and by path (a copy's paths too), each
-/// path with the work and key it shows under, each path of a copy it showed
-/// as an edition of its own beside its set's best, and each path a content
-/// move brought with the key it left, which [`retire`] reads an edition left
-/// standing against; and each copy it read under another directory, by work,
-/// which [`superseded`] holds as it holds a member.
+/// What this derive filed as a spare, by path with the work and key it is
+/// filed under, and wrote as a member of an edition, by digest and by path (a
+/// copy's paths too), each path with the work and key it shows under, each
+/// path of a copy it showed as an edition of its own beside its set's best,
+/// and each path a content move brought with the key it left, which
+/// [`retire`] reads an edition left standing against; and each copy it read
+/// under another directory, by work, which [`superseded`] holds as it holds
+/// a member.
 #[derive(Default)]
 struct Wrote {
-    spare_paths: HashMap<String, i64>,
+    spare_paths: HashMap<String, (i64, String)>,
     members: HashSet<String>,
     member_paths: HashMap<String, (i64, String)>,
     copy_paths: HashSet<String>,
@@ -4250,8 +4289,12 @@ impl Wrote {
                 self.copy_paths.extend(candidate.paths().cloned());
             }
             for spare in &candidate.spares {
-                self.spare_paths
-                    .extend(spare.candidate.paths().map(|path| (path.clone(), work_id)));
+                self.spare_paths.extend(
+                    spare
+                        .candidate
+                        .paths()
+                        .map(|path| (path.clone(), (work_id, key.clone()))),
+                );
             }
             // A copy under a paused directory is its held reading, which this
             // derive did not read.
@@ -4267,13 +4310,13 @@ impl Wrote {
     }
 }
 
-/// Delete each edition this derive did not write that holds a file it filed
-/// as a spare, a `<key>-N` holding one it shows under `<key>` or a renumbered
-/// `<key>-M` (copies spec §5), one a content move left on the mover's work, or
-/// one of a work no group wrote whose files other works hold, each other file
-/// a spare, a member it wrote or gone, and answer each work's retired keys:
-/// standing, it would serve a spare or show a file twice. Readers' rows wait
-/// on the work and key; flags, credits and spare rows go with it. One holding
+/// Delete each edition this derive did not write that, standing, would serve
+/// a spare or show a file twice, and answer each work's retired keys: one
+/// holding a file it filed as a spare, a `<key>-N` holding one it shows under
+/// `<key>` or a renumbered `<key>-M` (copies spec §5), one a content move left
+/// on the mover's work, a chapter edition whose every file it wrote as a member
+/// elsewhere under its key, or one of a work no group wrote whose files other
+/// works hold, each other file a spare, a member it wrote or gone. One holding
 /// a file this derive cannot account for stands ([`DeriveReport::unretired_editions`]).
 fn retire(
     conn: &Connection,
@@ -4284,17 +4327,27 @@ fn retire(
     documents: Documents,
     report: &mut DeriveReport,
 ) -> Result<BTreeMap<i64, Vec<String>>, String> {
-    type Row = (i64, i64, String, String, bool, String, String, Option<i64>);
-    type Held = (i64, bool, bool, Vec<(String, String, Option<i64>)>);
+    type Row = (
+        i64,
+        i64,
+        String,
+        String,
+        bool,
+        String,
+        String,
+        Option<i64>,
+        bool,
+    );
+    type Held = (i64, bool, bool, bool, Vec<(String, String, Option<i64>)>);
     let mut retired: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    if !may_retire(conn, wrote, hubs)? {
+    if !may_retire(conn, written_editions, wrote, hubs)? {
         return Ok(retired);
     }
     let failed = |e: rusqlite::Error| format!("reading which editions hold spares: {e}");
     let rows: Vec<Row> = conn
         .prepare(
             "SELECT e.id, e.work_id, e.key, w.hub, e.copy_of IS NOT NULL,
-                    m.sha256, m.path, m.root_id
+                    m.sha256, m.path, m.root_id, m.copy_chapter IS 1
                FROM edition e JOIN work w ON w.id = e.work_id
                JOIN member m ON m.edition_id = e.id
               ORDER BY e.work_id, e.key, m.ordinal",
@@ -4310,6 +4363,7 @@ fn retire(
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             })?
             .collect()
@@ -4317,16 +4371,18 @@ fn retire(
         .map_err(failed)?;
     // Each edition this derive did not write, by `(work, key)`: its id,
     // whether it is its work's hub, whether it was stored as a copy shown as
-    // an edition of its own, and its members' paths, digests and directories.
+    // an edition of its own, whether its every member is a chapter, and its
+    // members' paths, digests and directories.
     let mut editions: BTreeMap<(i64, String), Held> = BTreeMap::new();
-    for (id, work, key, hub, is_copy, sha256, path, root_id) in rows {
+    for (id, work, key, hub, is_copy, sha256, path, root_id, is_chapter) in rows {
         if written_editions.contains(&(work, key.clone())) {
             continue;
         }
         let is_hub = hub == key;
-        let (_, _, _, members) = editions
+        let (_, _, _, chapters, members) = editions
             .entry((work, key))
-            .or_insert_with(|| (id, is_hub, is_copy, Vec::new()));
+            .or_insert_with(|| (id, is_hub, is_copy, true, Vec::new()));
+        *chapters &= is_chapter;
         members.push((sha256, path, root_id));
     }
     // Each work no group wrote whose every file still scanned this derive
@@ -4337,7 +4393,7 @@ fn retire(
     // readers' rows, as a refused fold leaves one.
     let mut scanned = Scanned::new(conn)?;
     let mut held_elsewhere: BTreeMap<i64, Option<BTreeSet<i64>>> = BTreeMap::new();
-    for ((work, _), (_, _, _, members)) in &editions {
+    for ((work, _), (_, _, _, _, members)) in &editions {
         if hubs.contains_key(work) {
             continue;
         }
@@ -4362,7 +4418,7 @@ fn retire(
         .filter(|(_, on)| on.as_ref().is_some_and(|works| works.len() >= 2))
         .map(|(work, _)| work)
         .collect();
-    for ((work, key), (id, is_hub, is_copy, members)) in editions {
+    for ((work, key), (id, is_hub, is_copy, chapters, members)) in editions {
         // By path: an edition serves a spare only by holding its file, and
         // one holding a file this derive shows, a spare's bytes or not, stands
         // as it would with no copy. A copy shown as an edition of its own
@@ -4395,10 +4451,24 @@ fn retire(
                 && wrote
                     .member_paths
                     .get(path)
-                    .map(|(at, _)| *at)
-                    .or_else(|| wrote.spare_paths.get(path).copied())
-                    .is_some_and(|at| at != work)
+                    .or_else(|| wrote.spare_paths.get(path))
+                    .is_some_and(|(at, _)| *at != work)
         });
+        // A chapter edition each of whose files this derive wrote as a member
+        // of another work under its key, which on this work it would have
+        // written: standing, it would show those chapters on two works, and
+        // gone, its readers' rows follow them on this derive
+        // ([`reading::follow_chapters`]). A volume's stands (O243's ruling).
+        // A file filed as a spare needs no reading here: `spare` above already
+        // sends its edition to be retired.
+        let chapters_left = chapters
+            && members.iter().all(|(_, path, root_id)| {
+                root_id.is_some()
+                    && wrote
+                        .member_paths
+                        .get(path)
+                        .is_some_and(|(_, shown)| *shown == key)
+            });
         // A copy stands as an edition of its own only beside its set's best.
         // Once this derive wrote each of its files as a member elsewhere, as a
         // rule taking the copy out of its set does, it goes, as the spare it
@@ -4410,6 +4480,7 @@ fn retire(
             });
         if !renumbered
             && !left
+            && !chapters_left
             && !set_left
             && !scattered.contains(&work)
             // The fold found one volume holding every chapter, but the
@@ -4452,9 +4523,10 @@ fn retire(
             (Some(_), Documents::Reconcile) => crate::hand::path_for(&tx, work)?,
             _ => None,
         };
-        // What a person set on the edition goes with it, counted as a fold
-        // counts what its delete takes; its spread flags too, which no fold
-        // carries from here.
+        // What a person set on the edition (flags, credits) and its spare rows
+        // go with it, counted as a fold counts what its delete takes; its
+        // spread flags too, which no fold carries from here. Readers' rows
+        // wait on the work and key.
         let spreads: i64 = tx
             .query_row(
                 "SELECT count(*) FROM page_flag WHERE edition_id = ?1 AND kind = 'spread'",
@@ -4599,11 +4671,14 @@ fn clear_stale_spares(
 
 /// Whether [`retire`] has an edition to look for: this derive filed a spare
 /// or moved a copy by content, the store holds a key shaped as a copy's own,
-/// or a work no group wrote (`hubs` names each one written) holds an edition,
-/// whose files may all be members of other works. Asked first, so a library
-/// holding no copies, its every work written, reads no member row.
+/// a work no group wrote (`hubs` names each one written) holds an edition,
+/// whose files may all be members of other works, or an edition this derive
+/// did not write holds a chapter, which may have gone to another work under
+/// its key. Asked first, so a library holding no copies, its every work and
+/// edition written, reads no member row.
 fn may_retire(
     conn: &Connection,
+    written_editions: &BTreeSet<(i64, String)>,
     wrote: &Wrote,
     hubs: &BTreeMap<i64, String>,
 ) -> Result<bool, String> {
@@ -4620,11 +4695,31 @@ fn may_retire(
     if copy_key {
         return Ok(true);
     }
-    let works: Vec<i64> = conn
-        .prepare("SELECT DISTINCT work_id FROM edition")
-        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+    let editions: Vec<(i64, i64, String)> = conn
+        .prepare("SELECT id, work_id, key FROM edition")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
         .map_err(|e| format!("reading which works hold an edition: {e}"))?;
-    Ok(works.iter().any(|work| !hubs.contains_key(work)))
+    if editions.iter().any(|(_, work, _)| !hubs.contains_key(work)) {
+        return Ok(true);
+    }
+    for (id, work, key) in editions {
+        if written_editions.contains(&(work, key)) {
+            continue;
+        }
+        let chapter: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM member WHERE edition_id = ?1 AND copy_chapter = 1)",
+            )
+            .and_then(|mut stmt| stmt.query_row([id], |r| r.get(0)))
+            .map_err(|e| format!("reading whether edition {id} holds a chapter: {e}"))?;
+        if chapter {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The key a copy's own key `<key>-N`, N from 2, was numbered from. N is
@@ -6375,6 +6470,7 @@ pub use fill::{Cadence, derive_filling, derive_filling_at};
 mod copy_sets;
 mod fill;
 mod joins;
+mod reading;
 
 #[cfg(test)]
 mod chapter_tests;

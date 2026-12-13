@@ -290,6 +290,20 @@ export interface Derived {
   lost_positions: number
   moved_notes: number
   dropped_notes: number
+  /**
+   * Reading positions and notes that could not follow their chapter's page
+   * to another work, and stay on their old one (design §7), counted on every
+   * derive that finds them, so a steady number is rows still waiting. It
+   * also holds rows whose page left the library, a chapter replaced in place
+   * or deleted: a position until its reader saves a new place there, a note
+   * until its reader moves or deletes it.
+   */
+  waiting_rows: number
+  /**
+   * Volumes marked read because a reader's position on the chapter entry lay
+   * past every page the volume took from that entry.
+   */
+  read_through: number
   moved_truth_pages: number
   moved_truth_collisions: number
   discarded_rows: number

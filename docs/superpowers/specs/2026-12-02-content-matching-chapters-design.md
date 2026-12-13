@@ -931,11 +931,15 @@ For the owner to check:
    set can list the row under a title naming chapters it cannot see (O243's
    shape (c); O835). Where a library is deleted, its id stays in its entries'
    addresses, which no entry stands at again, so such a row is found only by
-   its files (O801). Series, volumes, editions and copies are still joined
-   across libraries. The same rulings turned §6's "one per series" into one
-   per series per set of reaching libraries; on 2026-12-10 the owner replaced
-   2026-12-09's answer, the lowest-id library linked to the directory, with
-   the set.
+   its files (O837). *Since content matching PR 5d, a place or a note on a
+   chapter that leaves follows its page to the entry the chapter joins, and
+   one that cannot follow waits on the old entry, counted in the derive's
+   report; the edition goes where each of its files went to another work as
+   a member under its key (O243, O835).* Series, volumes, editions and copies
+   are still joined across libraries. The same rulings turned §6's "one per
+   series" into one per series per set of reaching libraries; on 2026-12-10
+   the owner replaced 2026-12-09's answer, the lowest-id library linked to the
+   directory, with the set.
 
 Checked, with no conflict: scanner spec §7
 (`2026-08-14-library-scanner-design.md:282-291`) was already reversed by the

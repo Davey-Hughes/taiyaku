@@ -4729,6 +4729,302 @@ fn continue_merges_next_volumes_by_time_before_its_cap() {
     );
 }
 
+/// Alpha 1 finished at 05:30, and Alpha's entry, whose c002 was first seen at
+/// 12:30, after c001 and the read: the entry merges with Ongoing's twenty
+/// volumes, read an hour apart from 01:00 to 20:00, by c002's arrival, and
+/// the cap comes after. Dated by the read, by c001 or by the entry's work
+/// arriving at the derive, it would land elsewhere.
+#[test]
+fn home_lists_the_next_entry_by_its_arrival_before_the_cap() {
+    let mut volumes: Vec<(&str, u32)> = (1..=20).map(|v| ("Ongoing", v)).collect();
+    volumes.push(("Alpha", 1));
+    let s = shelves(&[volumes.as_slice()]);
+    let conn = s.library.conn();
+    let alpha = s.dirs[0].path().join("Alpha");
+    write_pages(&alpha.join("Alpha - c001"), 2);
+    write_pages(&alpha.join("Alpha - c002"), 2);
+    for root in scan::roots(&conn).expect("re-reads the roots") {
+        scan::scan_root(&conn, &root).expect("scans Alpha's chapters");
+    }
+    derive::derive(&conn).expect("derives Alpha's entry");
+    let entry = the_entry(&conn);
+    for (chapter, at) in [("c001", ARRIVED), ("c002", "2026-08-02 12:30:00")] {
+        let dated = conn
+            .execute(
+                "UPDATE scan_entry SET first_seen = ?1 WHERE rel_path = ?2",
+                rusqlite::params![at, format!("Alpha/Alpha - {chapter}")],
+            )
+            .expect("dates the chapter's file");
+        assert_eq!(dated, 1, "the fixture: {chapter}'s scan row");
+    }
+    let ongoing: Vec<i64> = (1..=20).map(|v| work_in(&conn, "Ongoing", v)).collect();
+    for (hour, work) in (1..).zip(&ongoing) {
+        position_at(&conn, *work, false, &format!("2026-08-02 {hour:02}:00:00"));
+    }
+    position_at(
+        &conn,
+        work_in(&conn, "Alpha", 1),
+        true,
+        "2026-08-02 05:30:00",
+    );
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    // Ongoing 20 to 13, the entry, Ongoing 12 to 2.
+    let mut want: Vec<i64> = ongoing[12..].iter().rev().copied().collect();
+    want.push(entry);
+    want.extend(ongoing[1..12].iter().rev());
+    assert_eq!(
+        card_ids(&home.continuing),
+        want,
+        "the entry by 12:30, and Ongoing 1 past the cap"
+    );
+}
+
+/// One library's directories `raw` and `more`, keyed `raw`, and `en`,
+/// keyed `en`: `raw` holds Series' c001 and the `(series, volume)`s named,
+/// `more` its c002 and `en` its own c001, two pages each, every file first
+/// seen at [`ARRIVED`]. So Series' chapter entry reads [c001, c002] in `raw`,
+/// ending on slot 3, which a grant of `raw` without `more` does not show,
+/// and holds `en` beside it.
+struct EntryShelf {
+    library: Library,
+    /// `raw`, `more` and `en`'s directory ids.
+    roots: [i64; 3],
+    entry: i64,
+    dirs: [crate::tests::TempDir; 3],
+}
+
+fn entry_shelf(volumes: &[(&str, u32)]) -> EntryShelf {
+    let dirs =
+        ["raw", "more", "en"].map(|name| crate::tests::tempdir(&format!("browse-grown-{name}")));
+    write_pages(&dirs[0].path().join("Series").join("Series - c001"), 2);
+    write_pages(&dirs[1].path().join("Series").join("Series - c002"), 2);
+    write_pages(&dirs[2].path().join("Series").join("Series - c001"), 2);
+    for (series, volume) in volumes {
+        write_pages(
+            &dirs[0]
+                .path()
+                .join(series)
+                .join(format!("{series} - v{volume:02}")),
+            2,
+        );
+    }
+
+    let library = Library::open_in_memory().expect("in-memory");
+    let (roots, entry) = {
+        let conn = library.conn();
+        let roots = dirs.each_ref().map(|dir| {
+            scan::add_root_in(&conn, dir.path(), scan::InLibrary::Named("Manga"))
+                .expect("adds a directory")
+                .id
+        });
+        conn.execute(
+            "UPDATE root SET edition_key = 'en' WHERE id = ?1",
+            [roots[2]],
+        )
+        .expect("keys the en directory");
+        for root in scan::roots(&conn).expect("re-reads the roots") {
+            scan::scan_root(&conn, &root).expect("scans");
+        }
+        derive::derive(&conn).expect("derives");
+        conn.execute("UPDATE scan_entry SET first_seen = ?1", [ARRIVED])
+            .expect("dates every file's arrival");
+        let entry = the_entry(&conn);
+        let held: Vec<(String, i64)> = conn
+            .prepare(
+                "SELECT e.key, COUNT(*) FROM edition e JOIN member m ON m.edition_id = e.id
+                  WHERE e.work_id = ?1 GROUP BY e.key ORDER BY e.key",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([entry], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .expect("reads the entry's editions");
+        assert_eq!(
+            held,
+            [("en".to_owned(), 1), ("raw".to_owned(), 2)],
+            "the fixture: the entry holds en's c001 and raw's c001 and c002"
+        );
+        (roots, entry)
+    };
+    EntryShelf {
+        library,
+        roots,
+        entry,
+        dirs,
+    }
+}
+
+/// Dates the file at `rel_path` in directory `root` as first seen at `at`.
+fn first_seen(conn: &Connection, root: i64, rel_path: &str, at: &str) {
+    let dated = conn
+        .execute(
+            "UPDATE scan_entry SET first_seen = ?1 WHERE root_id = ?2 AND rel_path = ?3",
+            rusqlite::params![at, root, rel_path],
+        )
+        .expect("dates the file");
+    assert_eq!(dated, 1, "the fixture: {rel_path}'s scan row");
+}
+
+/// Series' c003 arrives in `raw`, first seen at `at`, and joins the entry
+/// on a scan and a derive.
+fn grow(conn: &Connection, s: &EntryShelf, at: &str) {
+    write_pages(&s.dirs[0].path().join("Series").join("Series - c003"), 2);
+    for root in scan::roots(conn).expect("re-reads the roots") {
+        scan::scan_root(conn, &root).expect("scans c003");
+    }
+    derive::derive(conn).expect("derives c003");
+    first_seen(conn, s.roots[0], "Series/Series - c003", at);
+    assert_eq!(
+        the_entry(conn),
+        s.entry,
+        "the fixture: c003 joins the entry that stands"
+    );
+}
+
+/// The entry finished at 09:00 on c002's last page, and Other read at 10:00;
+/// then c003 arrives. The entry is unfinished again and comes back by c003's
+/// arrival where that is after Other's read, and by Other's read otherwise.
+#[test]
+fn an_entry_grown_past_a_finished_reader_comes_back_first() {
+    for (c003, entry_first) in [
+        ("2026-08-02 11:00:00", true),
+        ("2026-08-02 09:30:00", false),
+    ] {
+        let s = entry_shelf(&[("Other", 1)]);
+        let conn = s.library.conn();
+        let other = work_in(&conn, "Other", 1);
+        comic_position(&conn, s.entry, "raw", 3, "2026-08-02 09:00:00");
+        position_at(&conn, other, false, "2026-08-02 10:00:00");
+
+        let before = home(&conn, &Access::Every, 1, None).expect("reads home");
+        assert_eq!(
+            card_ids(&before.read),
+            [s.entry],
+            "the fixture: finished on c002's last page"
+        );
+        assert_eq!(card_ids(&before.continuing), [other], "the fixture: Other");
+
+        grow(&conn, &s, c003);
+        let after = home(&conn, &Access::Every, 1, None).expect("reads home");
+        let want = if entry_first {
+            [s.entry, other]
+        } else {
+            [other, s.entry]
+        };
+        assert_eq!(
+            card_ids(&after.continuing),
+            want,
+            "c003 first seen at {c003}, Other read at 10:00"
+        );
+        assert_eq!(
+            card_ids(&after.read),
+            Vec::<i64>::new(),
+            "c003 first seen at {c003}: the entry is unfinished"
+        );
+    }
+}
+
+/// The entry read at 09:00 on c001's first page, with no end evidence, and
+/// Other at 10:00: c003's arrival dates no reading, before Other's read or
+/// after it.
+#[test]
+fn a_work_read_without_evidence_keeps_its_read_time_when_it_grows() {
+    for c003 in ["2026-08-02 11:00:00", "2026-08-02 09:30:00"] {
+        let s = entry_shelf(&[("Other", 1)]);
+        let conn = s.library.conn();
+        let other = work_in(&conn, "Other", 1);
+        state::put_progress_at(
+            &conn,
+            s.entry,
+            1,
+            &Progress {
+                edition: "raw".into(),
+                slot: 0,
+            },
+            Some("2026-08-02 09:00:00"),
+            state::Numbering::Store,
+        )
+        .expect("a position on c001's first page");
+        position_at(&conn, other, false, "2026-08-02 10:00:00");
+
+        grow(&conn, &s, c003);
+        let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+        assert_eq!(
+            card_ids(&home.continuing),
+            [other, s.entry],
+            "c003 first seen at {c003}: the entry by its read at 09:00"
+        );
+    }
+}
+
+/// The entry finished at 09:00 on c002's last page, Before read at 08:00 and
+/// After at 10:00. A grant of `raw` and `en` without `more` ends `raw` on
+/// c001, so the evidence proves no end: the entry is continuing, and no file
+/// of `raw` the grant shows arrived after the read, so it sorts by the read.
+/// en's c001, first seen at 11:00, is another edition's file.
+#[test]
+fn an_end_the_grant_no_longer_shows_keeps_its_read_time() {
+    let s = entry_shelf(&[("Before", 1), ("After", 1)]);
+    let conn = s.library.conn();
+    let (before, after) = (work_in(&conn, "Before", 1), work_in(&conn, "After", 1));
+    comic_position(&conn, s.entry, "raw", 3, "2026-08-02 09:00:00");
+    position_at(&conn, before, false, "2026-08-02 08:00:00");
+    position_at(&conn, after, false, "2026-08-02 10:00:00");
+    first_seen(
+        &conn,
+        s.roots[2],
+        "Series/Series - c001",
+        "2026-08-02 11:00:00",
+    );
+
+    let every = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&every.read),
+        [s.entry],
+        "the fixture: the whole library shows the end"
+    );
+
+    let granted =
+        home(&conn, &Access::roots(vec![s.roots[0], s.roots[2]]), 1, None).expect("reads home");
+    assert_eq!(
+        card_ids(&granted.continuing),
+        [after, s.entry, before],
+        "the entry by its read at 09:00, not raw's c001 at its arrival nor en's c001 at 11:00"
+    );
+    assert_eq!(
+        card_ids(&granted.read),
+        Vec::<i64>::new(),
+        "the end is not shown"
+    );
+}
+
+/// Ongoing's twenty volumes read an hour apart, 01:00 to 20:00, and the
+/// entry finished at 00:30, before all of them; c003 first seen at 21:00.
+/// The grown entry is newest by c003's arrival, so it is listed first and
+/// Ongoing 1, the oldest read, is past the cap.
+#[test]
+fn a_grown_entry_takes_a_place_under_the_cap() {
+    let volumes: Vec<(&str, u32)> = (1..=20).map(|v| ("Ongoing", v)).collect();
+    let s = entry_shelf(&volumes);
+    let conn = s.library.conn();
+    let ongoing: Vec<i64> = (1..=20).map(|v| work_in(&conn, "Ongoing", v)).collect();
+    for (hour, work) in (1..).zip(&ongoing) {
+        position_at(&conn, *work, false, &format!("2026-08-02 {hour:02}:00:00"));
+    }
+    comic_position(&conn, s.entry, "raw", 3, "2026-08-02 00:30:00");
+
+    grow(&conn, &s, "2026-08-02 21:00:00");
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    let mut want = vec![s.entry];
+    want.extend(ongoing[1..].iter().rev());
+    assert_eq!(
+        card_ids(&home.continuing),
+        want,
+        "the entry by c003 at 21:00, then Ongoing 20 to 2, and Ongoing 1 past the cap"
+    );
+}
+
 /// A next volume opens its hub and is unread, whichever edition its series
 /// was read in: volume 1 was finished in `en`, and `raw` is the hub.
 #[test]
@@ -4905,25 +5201,81 @@ fn times_from_a_document_and_from_sqlite_sort_as_times() {
 }
 
 /// `names`, each in volumes 1 and 2, with volume 1 of every other one
-/// finished, which brings its volume 2, and of the rest half-read.
+/// finished, which brings its volume 2, and of the rest half-read. Each name
+/// also has a series `{name} Loose` of volume 1 and chapters c001 and c002.
+/// Where the name's volume 1 is finished, so is Loose's, which brings Loose's
+/// chapter entry; elsewhere Loose's entry is finished and then grown by c003.
 fn read_shelves(names: &[&str]) -> Shelves {
+    let loose: Vec<String> = names.iter().map(|name| format!("{name} Loose")).collect();
     let volumes: Vec<(&str, u32)> = names
         .iter()
         .flat_map(|name| [(*name, 1), (*name, 2)])
+        .chain(loose.iter().map(|series| (series.as_str(), 1)))
         .collect();
     let s = shelves(&[volumes.as_slice()]);
+    let chapters = |series: &str, chapters: &[u32]| {
+        for chapter in chapters {
+            write_pages(
+                &s.dirs[0]
+                    .path()
+                    .join(series)
+                    .join(format!("{series} - c{chapter:03}")),
+                2,
+            );
+        }
+        let conn = s.library.conn();
+        for root in scan::roots(&conn).expect("re-reads the roots") {
+            scan::scan_root(&conn, &root).expect("scans the chapters");
+        }
+        derive::derive(&conn).expect("derives the chapters");
+    };
+    for series in &loose {
+        chapters(series, &[1, 2]);
+    }
+    let mut growing = Vec::new();
     {
         let conn = s.library.conn();
-        for (i, name) in names.iter().enumerate() {
+        for (i, (name, series)) in names.iter().zip(&loose).enumerate() {
             position_at(
                 &conn,
                 work_in(&conn, name, 1),
                 i % 2 == 0,
                 "2026-08-02 09:00:00",
             );
+            if i % 2 == 0 {
+                position_at(
+                    &conn,
+                    work_in(&conn, series, 1),
+                    true,
+                    "2026-08-02 09:00:00",
+                );
+            } else {
+                comic_position(
+                    &conn,
+                    entry_of(&conn, series),
+                    "raw",
+                    3,
+                    "2026-08-02 09:00:00",
+                );
+                growing.push(series.as_str());
+            }
         }
     }
+    for series in growing {
+        chapters(series, &[3]);
+    }
     s
+}
+
+/// The chapter entry of the series titled `series`.
+fn entry_of(conn: &Connection, series: &str) -> i64 {
+    conn.query_row(
+        "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id
+          WHERE s.sort_title = ?1 AND w.chapter_entry = 1",
+        [series],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|e| panic!("{series}'s chapter entry: {e}"))
 }
 
 /// How many statements one `home` issues, and how many cards its
@@ -4954,7 +5306,7 @@ fn statements_reading_home(library: &Library) -> (usize, (usize, usize)) {
 }
 
 /// **O85.** `home` costs the same number of statements however many
-/// positions, finished works and next volumes its reader has.
+/// positions, finished works, next items and grown works its reader has.
 #[test]
 fn home_costs_the_same_number_of_statements_however_many_works_it_lists() {
     let small = read_shelves(&["Alpha", "Beta"]);
@@ -4965,20 +5317,22 @@ fn home_costs_the_same_number_of_statements_however_many_works_it_lists() {
 
     assert_eq!(
         small_lists,
-        (2, 1),
-        "the small fixture: Alpha 2 and Beta 1 continuing, Alpha 1 read"
+        (4, 2),
+        "the small fixture: Alpha 2, Beta 1, Alpha Loose's entry next and Beta \
+         Loose's grown continuing, Alpha 1 and Alpha Loose 1 read"
     );
     assert_eq!(
         large_lists,
-        (6, 3),
-        "the large fixture: three next volumes and three half-read continuing, three read"
+        (12, 6),
+        "the large fixture: three next volumes, three half-read, three next \
+         entries and three grown continuing, six read"
     );
     assert!(small_cost > 0, "the trace counted Home's statements");
     assert_eq!(
         small_cost, large_cost,
         "home cost {small_cost} statements over {small_lists:?} cards and \
          {large_cost} over {large_lists:?}: its cost must not grow with the \
-         positions, finished works or next volumes it reads",
+         positions, finished works, next items or grown works it reads",
     );
 }
 

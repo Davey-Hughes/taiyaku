@@ -1572,6 +1572,8 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         lost_positions,
         moved_notes,
         dropped_notes,
+        waiting_rows,
+        read_through,
         moved_truth_pages,
         moved_truth_collisions,
         discarded_rows,
@@ -1654,6 +1656,8 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
     }
     // Not in the first object, which one more key takes past the same limit.
     json["tachidesk_thumbnails"] = serde_json::json!(tachidesk_thumbnails);
+    json["waiting_rows"] = serde_json::json!(waiting_rows);
+    json["read_through"] = serde_json::json!(read_through);
     json["kept_seed_rule"] = kept_seed_rule
         .as_ref()
         .map_or(serde_json::Value::Null, kept_seed_rule_json);

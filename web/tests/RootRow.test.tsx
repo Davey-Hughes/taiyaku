@@ -843,6 +843,8 @@ describe('RootRow', () => {
           lost_positions: 0,
           moved_notes: 0,
           dropped_notes: 0,
+          waiting_rows: 0,
+          read_through: 0,
           moved_truth_pages: 0,
           moved_truth_collisions: 0,
           discarded_rows: 0,
