@@ -258,7 +258,37 @@ public struct TaiyakuClient: Sendable {
         return data
     }
 
+    /// Mints a new API key (`POST /api/keys`) using the client's configured credentials.
+    public func mintAPIKey(name: String) async throws -> String {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw TaiyakuAPIError.httpStatus(400, "Key name cannot be empty")
+        }
+        let url = buildEndpointURL(encodedPath: "/api/keys")
+        var request = authorizedRequest(for: url, method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(CreateAPIKeyRequest(name: trimmedName))
+        let (data, _) = try await performDataRequest(request)
+        let response = try JSONDecoder().decode(CreateAPIKeyResponse.self, from: data)
+        let secret = response.secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard secret.hasPrefix("tyk_"),
+              secret.count > 4,
+              secret.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+        else {
+            throw TaiyakuAPIError.invalidResponse
+        }
+        return secret
+    }
+
     // MARK: - Private Helpers
+
+    private struct CreateAPIKeyRequest: Encodable {
+        let name: String
+    }
+
+    private struct CreateAPIKeyResponse: Decodable {
+        let secret: String
+    }
 
     private func fetchLibraryGridIfAvailable() async throws -> TaiyakuLibraryGridDTO? {
         let url = buildEndpointURL(encodedPath: "/api/library/series")

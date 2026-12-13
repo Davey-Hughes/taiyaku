@@ -234,3 +234,10 @@
 :root {
   --forced-held: GrayText;
 }
+
+/* One-time API key QR code: fixed white ground and black ink so cameras scan
+ * it reliably in both Paper and Ink, and inside the dark reader panel. */
+:root {
+  --qr-ground: #ffffff;
+  --qr-ink: #000000;
+}

@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import CoreModels
 import SwiftUI
+import TaiyakuAPI
 import UniformTypeIdentifiers
 
 /// Manages configured Taiyaku servers, Komga/Stump OPDS catalogs, and local CBZ imports.
@@ -437,10 +438,15 @@ private struct SourceEditorSheet: View {
     @State private var apiKey: String
     @State private var username: String
     @State private var password: String
+    @State private var deviceKeyName: String
+    @State private var isShowingQRScanner = false
+    @State private var didPrefillExisting = false
     @State private var isTesting = false
     @State private var isSaving = false
     @State private var didSave = false
     @State private var testStatus: (isSuccess: Bool, message: String)?
+    @State private var connectionTestTask: Task<Void, Never>?
+    @State private var connectionTestID = UUID()
 
     init(kind: SourceKind, existingSource: Source?, initialDraft: SourceEditorDraft?) {
         self.kind = kind
@@ -452,6 +458,7 @@ private struct SourceEditorSheet: View {
             _apiKey = State(initialValue: "")
             _username = State(initialValue: "")
             _password = State(initialValue: "")
+            _deviceKeyName = State(initialValue: "")
         } else {
             let draft = initialDraft ?? .empty(for: kind)
             _name = State(initialValue: draft.name)
@@ -460,12 +467,41 @@ private struct SourceEditorSheet: View {
             _apiKey = State(initialValue: draft.apiKey)
             _username = State(initialValue: draft.username)
             _password = State(initialValue: draft.password)
+            _deviceKeyName = State(initialValue: draft.deviceKeyName)
         }
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                if kind == .taiyaku {
+                    Section {
+                        Button {
+                            isShowingQRScanner = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "qrcode.viewfinder")
+                                    .font(.title2)
+                                    .foregroundStyle(TaiyakuTheme.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Scan QR Code")
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    Text("Scan from Taiyaku → Account → API Keys")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .disabled(isSaving || isTesting)
+                    }
+                }
+
                 Section("Server") {
                     TextField(
                         kind == .taiyaku ? "Name (e.g. Home Taiyaku)" : "Name (e.g. Komga)",
@@ -476,6 +512,7 @@ private struct SourceEditorSheet: View {
                         text: $urlText
                     )
                     .keyboardType(.URL)
+                    .textContentType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 }
@@ -494,23 +531,31 @@ private struct SourceEditorSheet: View {
                             .autocorrectionDisabled()
                     case .basic:
                         TextField("Username", text: $username)
+                            .textContentType(.username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("Password", text: $password)
+                            .textContentType(.password)
+                        if kind == .taiyaku {
+                            TextField(
+                                "Device Key Name (e.g. \(AppEnvironment.defaultDeviceKeyName))",
+                                text: $deviceKeyName
+                            )
+                        }
                     case .none:
                         EmptyView()
                     }
                 } header: {
                     Text("Credentials")
                 } footer: {
-                    if existingSource != nil {
-                        Text("Leave credential fields empty to keep existing saved credentials.")
+                    if let footer = credentialsFooterText {
+                        Text(footer)
                     }
                 }
 
                 Section {
                     Button {
-                        Task { await runConnectionTest() }
+                        startConnectionTest()
                     } label: {
                         HStack {
                             Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
@@ -549,9 +594,11 @@ private struct SourceEditorSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        cancelConnectionTest()
                         persistDraftIfNeeded()
                         dismiss()
                     }
+                    .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isSaving ? "Saving…" : "Save") {
@@ -565,9 +612,29 @@ private struct SourceEditorSheet: View {
                 prefillExistingCredentialsIfPresent()
             }
             .onDisappear {
+                cancelConnectionTest()
                 persistDraftIfNeeded()
             }
+            .sheet(isPresented: $isShowingQRScanner) {
+                QRScannerSheet { rawPayload in
+                    handleScannedQR(rawPayload)
+                }
+            }
         }
+        .interactiveDismissDisabled(isSaving)
+    }
+
+    private var credentialsFooterText: String? {
+        if kind == .taiyaku && authMode == .basic {
+            if existingSource != nil {
+                return "Signing in mints a revocable API key; your password is never stored. Leave fields empty to keep existing saved credentials."
+            }
+            return "Signing in mints a revocable API key; your password is never stored."
+        }
+        if existingSource != nil {
+            return "Leave credential fields empty to keep existing saved credentials."
+        }
+        return nil
     }
 
     private var navigationTitle: String {
@@ -611,9 +678,10 @@ private struct SourceEditorSheet: View {
     }
 
     private func prefillExistingCredentialsIfPresent() {
-        guard let existingSource else {
+        guard !didPrefillExisting, let existingSource else {
             return
         }
+        didPrefillExisting = true
         guard let creds = environment.credentials(for: existingSource) else {
             authMode = .none
             return
@@ -627,23 +695,75 @@ private struct SourceEditorSheet: View {
         }
     }
 
-    private func runConnectionTest() async {
+    private func handleScannedQR(_ raw: String) {
+        cancelConnectionTest()
+        do {
+            let payload = try TaiyakuConnectPayload.parse(raw)
+            let updated = currentDraft.applyingConnectPayload(payload)
+            name = updated.name
+            urlText = updated.urlText
+            authMode = updated.authMode
+            apiKey = updated.apiKey
+            password = ""
+            testStatus = nil
+            if parsedURL != nil {
+                startConnectionTest()
+            } else {
+                testStatus = (true, "API key filled. Enter your server URL to test connection.")
+            }
+        } catch {
+            testStatus = (false, displayErrorMessage(for: error))
+        }
+    }
+
+    private func cancelConnectionTest() {
+        connectionTestTask?.cancel()
+        connectionTestTask = nil
+        connectionTestID = UUID()
+        isTesting = false
+    }
+
+    private func startConnectionTest() {
+        cancelConnectionTest()
         guard let url = parsedURL else { return }
+        let testID = UUID()
+        connectionTestID = testID
         isTesting = true
         testStatus = nil
-        defer { isTesting = false }
-
         let resolution = resolvedInputCredentials()
+
+        connectionTestTask = Task {
+            await runConnectionTest(
+                id: testID,
+                url: url,
+                credentials: resolution.effectiveCredentials
+            )
+        }
+    }
+
+    private func runConnectionTest(
+        id: UUID,
+        url: URL,
+        credentials: SourceCredentials?
+    ) async {
+        defer {
+            if connectionTestID == id {
+                isTesting = false
+                connectionTestTask = nil
+            }
+        }
 
         do {
             let summary = try await environment.testConnection(
                 kind: kind,
                 baseURL: url,
-                sourceCredentials: resolution.effectiveCredentials
+                sourceCredentials: credentials
             )
+            guard !Task.isCancelled, connectionTestID == id else { return }
             testStatus = (true, summary)
         } catch {
-            testStatus = (false, error.localizedDescription)
+            guard !Task.isCancelled, connectionTestID == id else { return }
+            testStatus = (false, displayErrorMessage(for: error))
         }
     }
 
@@ -654,7 +774,8 @@ private struct SourceEditorSheet: View {
             authMode: authMode,
             apiKey: apiKey,
             username: username,
-            password: password
+            password: password,
+            deviceKeyName: deviceKeyName
         )
     }
 
@@ -664,6 +785,7 @@ private struct SourceEditorSheet: View {
     }
 
     private func clearForm() {
+        cancelConnectionTest()
         let empty = SourceEditorDraft.empty(for: kind)
         name = empty.name
         urlText = empty.urlText
@@ -671,25 +793,41 @@ private struct SourceEditorSheet: View {
         apiKey = empty.apiKey
         username = empty.username
         password = empty.password
+        deviceKeyName = empty.deviceKeyName
         testStatus = nil
         environment.clearSourceEditorDraft(for: kind)
     }
 
     private func save() async {
+        cancelConnectionTest()
         guard let url = parsedURL else { return }
         isSaving = true
         defer { isSaving = false }
 
-        let resolution = resolvedInputCredentials()
         do {
-            let saved = try environment.saveSource(
-                existingID: existingSource?.id,
-                kind: kind,
-                name: name,
-                baseURL: url,
-                sourceCredentials: resolution.effectiveCredentials,
-                replaceCredentials: resolution.shouldReplace
-            )
+            let saved: Source
+            if kind == .taiyaku {
+                saved = try await environment.saveTaiyakuSourceWithAutoMint(
+                    existingID: existingSource?.id,
+                    name: name,
+                    baseURL: url,
+                    authMode: authMode,
+                    apiKey: apiKey,
+                    username: username,
+                    password: password,
+                    deviceKeyName: deviceKeyName
+                )
+            } else {
+                let resolution = resolvedInputCredentials()
+                saved = try environment.saveSource(
+                    existingID: existingSource?.id,
+                    kind: kind,
+                    name: name,
+                    baseURL: url,
+                    sourceCredentials: resolution.effectiveCredentials,
+                    replaceCredentials: resolution.shouldReplace
+                )
+            }
             didSave = true
             if existingSource == nil {
                 environment.clearSourceEditorDraft(for: kind)
@@ -700,8 +838,27 @@ private struct SourceEditorSheet: View {
                 await environment.refreshSourceReportingError(saved)
             }
         } catch {
-            testStatus = (false, error.localizedDescription)
+            testStatus = (false, displayErrorMessage(for: error))
         }
+    }
+
+    private func displayErrorMessage(for error: Error) -> String {
+        if let apiError = error as? TaiyakuAPIError {
+            switch apiError {
+            case .unauthorized:
+                return "Authentication failed. Check your credentials."
+            case .httpStatus(let code, let body):
+                let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? "Server returned HTTP \(code)." : "HTTP \(code): \(trimmed)"
+            case .invalidResponse:
+                return "Unexpected response from server."
+            case .invalidURL(let raw):
+                return "Invalid server URL: \(raw)"
+            case .pageOutOfBounds:
+                return "Requested page is out of bounds."
+            }
+        }
+        return error.localizedDescription
     }
 }
 #endif
