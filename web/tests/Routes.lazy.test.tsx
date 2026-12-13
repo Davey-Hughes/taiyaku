@@ -850,22 +850,20 @@ const LINKS = [
 ]
 
 describe('a link to a reader', () => {
-  /** The chunk `event` on the link fetched, by the reader it is for. */
-  async function fetchedOn(
-    { address, selector, layout }: (typeof LINKS)[number],
-    event: 'pointer' | 'focus',
-  ) {
+  /** The chunk focus reaching the link fetched, by the reader it is for. */
+  async function fetchedOnFocus({
+    address,
+    selector,
+    layout,
+  }: (typeof LINKS)[number]) {
     chunks.app.open()
     chunks.book.open()
     if (layout !== undefined) {
       localStorage.setItem('taiyaku.prefs.browse', JSON.stringify({ layout }))
     }
     const host = await at([address])
-    const link = need<HTMLAnchorElement>(host, selector)
     act(() => {
-      if (event === 'focus') link.focus()
-      else
-        link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+      need<HTMLAnchorElement>(host, selector).focus()
     })
     await settleUntil(
       'a chunk',
@@ -877,22 +875,297 @@ describe('a link to a reader', () => {
   }
 
   it.each(LINKS)(
-    'fetches its reader’s chunk as the pointer reaches $link',
+    'fetches its reader’s chunk as focus reaches $link',
     async (site) => {
-      expect(await fetchedOn(site, 'pointer')).toEqual(
+      expect(await fetchedOnFocus(site)).toEqual(
         site.comic ? { comic: 1, book: 0 } : { comic: 0, book: 1 },
       )
+    },
+  )
+})
+
+describe('the pointer’s dwell on a link to a reader', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /**
+   * `site` drawn, and how often each reader's chunk has been asked for since,
+   * by the reader it is for. Timers are fake from here on. Both chunks land
+   * first, unless the book's is to fail: the comic reader's module, fetched
+   * while the timers are fake, can stall.
+   */
+  async function hovering({
+    address,
+    selector,
+    layout,
+  }: (typeof LINKS)[number]) {
+    chunks.app.open()
+    chunks.book.open()
+    if (layout !== undefined) {
+      localStorage.setItem('taiyaku.prefs.browse', JSON.stringify({ layout }))
+    }
+    const host = await at([address])
+    const { LazyApp, LazyBookReader } = await import('../src/routeChunks')
+    await LazyApp.load()
+    if (!chunks.bookFails) await LazyBookReader.load()
+    const comic = vi.spyOn(LazyApp, 'load')
+    const book = vi.spyOn(LazyBookReader, 'load')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    return {
+      host,
+      link: need<HTMLAnchorElement>(host, selector),
+      asked: () => ({
+        comic: comic.mock.calls.length,
+        book: book.mock.calls.length,
+      }),
+    }
+  }
+
+  const pointer = (
+    link: Element,
+    type: string,
+    init: PointerEventInit = {},
+  ) => {
+    act(() => {
+      link.dispatchEvent(new PointerEvent(type, { bubbles: true, ...init }))
+    })
+  }
+  const enter = (link: Element) => pointer(link, 'pointerover')
+  const leave = (link: Element, to: Element = document.body) =>
+    pointer(link, 'pointerout', { relatedTarget: to })
+  const press = (link: Element, pointerType: string, button = 0) =>
+    pointer(link, 'pointerdown', { pointerType, button })
+  const wait = (ms: number) => {
+    act(() => {
+      vi.advanceTimersByTime(ms)
+    })
+  }
+  const one = (comic: boolean) =>
+    comic ? { comic: 1, book: 0 } : { comic: 0, book: 1 }
+  const none = { comic: 0, book: 0 }
+
+  it.each(LINKS)(
+    'fetches nothing when the pointer leaves $link within 120 ms',
+    async (site) => {
+      const { link, asked } = await hovering(site)
+      enter(link)
+      wait(119)
+      leave(link)
+      wait(1000)
+      expect(asked()).toEqual(none)
     },
   )
 
   it.each(LINKS)(
-    'fetches its reader’s chunk as focus reaches $link',
+    'fetches its reader’s chunk once the pointer has rested on $link for 120 ms',
     async (site) => {
-      expect(await fetchedOn(site, 'focus')).toEqual(
-        site.comic ? { comic: 1, book: 0 } : { comic: 0, book: 1 },
-      )
+      const { link, asked } = await hovering(site)
+      enter(link)
+      wait(119)
+      const early = asked()
+      wait(1)
+      const rested = asked()
+      wait(1000)
+      expect([early, rested, asked()]).toEqual([
+        none,
+        one(site.comic),
+        one(site.comic),
+      ])
     },
   )
+
+  it('fetches at once as focus reaches the link within the dwell, and once', async () => {
+    const { link, asked } = await hovering(LINKS[0])
+    enter(link)
+    wait(50)
+    act(() => {
+      link.focus()
+    })
+    const focused = asked()
+    wait(1000)
+    expect([focused, asked()]).toEqual([one(true), one(true)])
+  })
+
+  it('keeps a dwell running on one link as focus reaches another', async () => {
+    const { host, link, asked } = await hovering(LINKS[0])
+    enter(link)
+    wait(50)
+    act(() => {
+      need<HTMLAnchorElement>(host, LINKS[1].selector).focus()
+    })
+    const focused = asked()
+    wait(70)
+    expect([focused, asked()]).toEqual([one(false), { comic: 1, book: 1 }])
+  })
+
+  it('keeps a dwell running on one link as the pointer leaves another', async () => {
+    const { host, link, asked } = await hovering(LINKS[0])
+    enter(link)
+    wait(50)
+    leave(need<HTMLAnchorElement>(host, LINKS[1].selector))
+    wait(69)
+    const early = asked()
+    wait(1)
+    expect([early, asked()]).toEqual([none, one(true)])
+  })
+
+  it('fetches at once as a press lands within the dwell, and the click opens the reader', async () => {
+    const { host, link, asked } = await hovering(LINKS[0])
+    enter(link)
+    wait(30)
+    press(link, 'mouse')
+    const pressed = asked()
+    wait(1000)
+    vi.useRealTimers()
+    await act(async () => {
+      link.click()
+    })
+    await settleUntil('page 1', () => pages(host).length > 0, WAIT)
+    expect([pressed, asked()]).toEqual([one(true), one(true)])
+  })
+
+  it('fetches only the second link’s reader when the pointer moves on within the dwell', async () => {
+    const { host, link, asked } = await hovering(LINKS[0])
+    const next = need<HTMLAnchorElement>(host, LINKS[1].selector)
+    enter(link)
+    wait(100)
+    leave(link, next)
+    wait(100)
+    const moved = asked()
+    wait(20)
+    expect([moved, asked()]).toEqual([none, one(false)])
+  })
+
+  it.each([
+    ['a touch', 'touch', 0],
+    ['a pen', 'pen', 0],
+    ['a mouse’s middle button', 'mouse', 1],
+  ])(
+    'fetches nothing from the press alone for %s, and a leave within the dwell fetches nothing',
+    async (_, pointerType, button) => {
+      const { link, asked } = await hovering(LINKS[0])
+      enter(link)
+      press(link, pointerType, button)
+      const pressed = asked()
+      wait(100)
+      leave(link)
+      wait(1000)
+      expect([pressed, asked()]).toEqual([none, none])
+    },
+  )
+
+  it.each([
+    ['Ctrl', { ctrlKey: true }],
+    ['Cmd', { metaKey: true }],
+    ['Shift', { shiftKey: true }],
+    ['Alt', { altKey: true }],
+  ])(
+    'fetches nothing from the press alone for a left mouse press with %s held, and a leave within the dwell fetches nothing',
+    async (_, keys) => {
+      const { link, asked } = await hovering(LINKS[0])
+      enter(link)
+      pointer(link, 'pointerdown', { pointerType: 'mouse', button: 0, ...keys })
+      const pressed = asked()
+      wait(100)
+      leave(link)
+      wait(1000)
+      expect([pressed, asked()]).toEqual([none, none])
+    },
+  )
+
+  // A browser that focuses a link at a press sends the focus straight after
+  // the press's pointerdown, so these send both.
+  it.each([
+    [
+      'a mouse with Ctrl held',
+      { pointerType: 'mouse', button: 0, ctrlKey: true },
+    ],
+    ['a mouse’s middle button', { pointerType: 'mouse', button: 1 }],
+    ['a pen', { pointerType: 'pen', button: 0 }],
+  ])(
+    'fetches at once and once as %s presses the link and focus follows, within the dwell',
+    async (_, init) => {
+      const { link, asked } = await hovering(LINKS[0])
+      enter(link)
+      wait(30)
+      act(() => {
+        link.dispatchEvent(
+          new PointerEvent('pointerdown', { bubbles: true, ...init }),
+        )
+        link.focus()
+      })
+      const pressed = asked()
+      wait(1000)
+      expect([pressed, asked()]).toEqual([one(true), one(true)])
+    },
+  )
+
+  it.each(LINKS)(
+    'fetches at once and once as a plain left mouse press lands on $link within the dwell',
+    async (site) => {
+      const { link, asked } = await hovering(site)
+      enter(link)
+      wait(30)
+      press(link, 'mouse')
+      const pressed = asked()
+      wait(1000)
+      expect([pressed, asked()]).toEqual([one(site.comic), one(site.comic)])
+    },
+  )
+
+  it('fetches nothing for a link drawn away under the pointer within the dwell', async () => {
+    const { link, asked } = await hovering(LINKS[0])
+    enter(link)
+    wait(50)
+    await act(async () => {
+      void navigate?.('/series/7')
+    })
+    const gone = !link.isConnected
+    wait(1000)
+    expect([gone, asked()]).toEqual([true, none])
+  })
+
+  it('fetches a reader’s chunk for its route and for a tab’s address with no timer let run', async () => {
+    const draw = await routes()
+    const { preloadReaderForPath } = await import('../src/routeChunks')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const host = mount(draw(['/read/v1']))
+    preloadReaderForPath('/book/v2')
+    // Back to real timers: what the fake ones held never runs.
+    vi.useRealTimers()
+    chunks.app.open()
+    chunks.book.open()
+    await settleUntil('page 1', () => pages(host).length > 0, WAIT)
+    await settleUntil('the book’s chunk', () => chunks.bookAsked > 0, WAIT)
+    expect([chunks.appAsked, chunks.bookAsked]).toEqual([1, 1])
+  })
+
+  it('opens the reader on a click once the fetch the dwell made failed', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    chunks.bookFails = true
+    const { host, link } = await hovering(LINKS[3])
+    enter(link)
+    wait(120)
+    vi.useRealTimers()
+    await settleUntil('the failed fetch', () => chunks.bookAsked > 0, WAIT)
+    await settle()
+    chunks.bookFails = false
+    await act(async () => {
+      link.click()
+    })
+    await settleUntil(
+      'the book',
+      () => host.querySelector('[data-testid="book"]') !== null,
+      WAIT,
+    )
+    expect([
+      chunks.bookAsked,
+      host.querySelector('[role="alert"]'),
+      logged.mock.calls,
+    ]).toEqual([2, null, []])
+    logged.mockRestore()
+  })
 })
 
 describe('ebook body warming from an ordinary reader link', () => {
@@ -953,8 +1226,12 @@ describe('ebook body warming from an ordinary reader link', () => {
       try {
         pointer(link)
         await vi.dynamicImportSettled()
+        expect(chunks.bookAsked).toBe(0)
+        // The reader's chunk waits out the link's 120 ms dwell, the body 200.
+        tick(120)
+        await vi.dynamicImportSettled()
         expect(chunks.bookAsked).toBe(1)
-        tick(199)
+        tick(79)
         expect(requested()).toEqual([])
         pointer(link, 'pointerout')
         tick(200)

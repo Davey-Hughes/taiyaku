@@ -4,8 +4,9 @@
  * Library view, the series page and the shell in the entry chunk, so a tab
  * opened on the library waits on no second fetch before its first paint;
  * each screen here is fetched the first time its route draws it, and a
- * reader's sooner, as the pointer or focus reaches a link to it, or as a
- * tab opens at its address (`preloadReaderForPath`).
+ * reader's sooner, as the pointer rests on a link to it or focus or a press
+ * reaches one (`readerLink.ts`), or as a tab opens at its address
+ * (`preloadReaderForPath`).
  *
  * `Search` stays in the entry chunk: it is a redirect to the Library view,
  * which is there already.
@@ -152,10 +153,10 @@ export function preloadDocumentRoute(page: DocumentStart['page']) {
 
 /**
  * Fetches the chunk of the reader `path` opens, where it is a reader's: a
- * link to a work calls this as the pointer or focus reaches it, so the click
- * that follows finds the reader landed. The chunk alone: what the reader
- * reads is asked for only as it opens. After a preload rejects, the route
- * can attempt the import when it mounts.
+ * link to a work calls this as the pointer rests on it or focus or a press
+ * reaches it, so the click that follows finds the reader landed. The chunk
+ * alone: what the reader reads is asked for only as it opens. After a
+ * preload rejects, the route can attempt the import when it mounts.
  */
 export function preloadReaderForPath(path: string): void {
   const reader = matchPath(COMIC_READER_PATH, path)

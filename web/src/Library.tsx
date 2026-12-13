@@ -857,7 +857,7 @@ export function Library() {
                           onPointerEnter={
                             w === firstBook
                               ? (event) => {
-                                  link.onPointerEnter()
+                                  link.onPointerEnter(event)
                                   if (event.pointerType === 'mouse')
                                     preloadBook(w.slug)
                                 }
@@ -865,8 +865,8 @@ export function Library() {
                           }
                           onFocus={
                             w === firstBook
-                              ? () => {
-                                  link.onFocus()
+                              ? (event) => {
+                                  link.onFocus(event)
                                   if (keyboardLast.current) preloadBook(w.slug)
                                 }
                               : link.onFocus
