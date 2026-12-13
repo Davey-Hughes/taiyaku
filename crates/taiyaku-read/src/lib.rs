@@ -38,10 +38,10 @@ pub use naming::{
 pub use orientation::{exif_orientation, header_exif_segments, unambiguous_exif_orientation};
 pub use page_height::median_page_height;
 pub use pages::{
-    Page, PageEntry, PageGuard, archive_page, archive_page_at, archive_page_bounded,
-    for_each_member_page, is_page_name, member_digest, member_digest_guarded, member_entry,
-    member_page, member_page_entries, member_page_names, member_page_sizes, member_pages,
-    member_unread_entries, read_edition, read_members_in_order, reader_signature,
+    CountFailure, Page, PageEntry, PageGuard, archive_page, archive_page_at, archive_page_bounded,
+    count_member_pages, for_each_member_page, is_page_name, member_digest, member_digest_guarded,
+    member_entry, member_page, member_page_entries, member_page_names, member_page_sizes,
+    member_pages, member_unread_entries, read_edition, read_members_in_order, reader_signature,
 };
 
 /// How much a single image decode may allocate.
@@ -69,21 +69,38 @@ pub use pages::{
 /// `taiyaku-serve` bounds its concurrency separately.
 pub const MAX_DECODE_ALLOC: u64 = 3 * 1024 * 1024 * 1024;
 
-/// The bytes of PDF the process holds open at once when nothing sets it:
-/// 1 GiB. A PDF is parsed whole from bytes held in memory, and the budget
-/// bounds the files held, not their pages.
+/// The budget of the open PDFs when nothing sets it: 1 GiB. Each is a helper
+/// process holding the whole file, and the budget counts the helper whole,
+/// its file, its parse and the process, not the pages it draws.
 pub const DEFAULT_PDF_MEMORY: u64 = 1024 * 1024 * 1024;
 
-/// Sets the bytes of PDF the process holds open at once, at start: a
-/// load that would overrun it waits, letting go of idle documents first, and a
-/// single file larger than it is held alone. Accepted in a build that reads
-/// no PDF, where it changes nothing, so one deployment's settings work with
-/// either build.
+/// Sets the budget of the open PDFs, each helper counted whole, at start: a
+/// load that would overrun it waits, letting go of idle helpers first, and a
+/// single file whose helper is larger than it is held alone. Accepted in a
+/// build that reads no PDF, where it changes nothing, so one deployment's
+/// settings work with either build.
 pub fn set_pdf_memory(bytes: u64) {
     #[cfg(pdf)]
     pdf::set_memory_budget(bytes);
     #[cfg(not(pdf))]
     let _ = bytes;
+}
+
+/// Runs the PDF reader process that a server starts for each PDF it opens,
+/// on this process's stdin and stdout, until stdin ends. The `taiyaku`
+/// binary's hidden `__pdf-helper` subcommand calls it. A build that reads no
+/// PDF says so on stderr and exits with status 1.
+#[doc(hidden)]
+pub fn run_pdf_helper() -> ! {
+    #[cfg(pdf)]
+    pdf::helper::run();
+    #[cfg(not(pdf))]
+    {
+        eprintln!(
+            "taiyaku: this build of taiyaku reads no PDF (it was built without the pdf-hayro feature)"
+        );
+        std::process::exit(1)
+    }
 }
 
 #[cfg(test)]

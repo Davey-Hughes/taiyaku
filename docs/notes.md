@@ -39003,6 +39003,185 @@ section credit hayro, the Foxit fonts and the Adobe CMaps.
   `TAIYAKU_PDF_MEMORY=4G` (spec §4.1), set in the container's environment
   outside the repository. The README's Licence section is done here.
 
+## O862: PDF pages out of process (2026-12-13)
+
+This PR draws PDF pages in a helper process, one for each open PDF, under a
+page deadline and a memory limit, ahead of PDF reading PR 2, which lets a PDF
+into a library; until then no reader meets it. The design is
+`docs/superpowers/specs/2026-12-12-pdf-out-of-process-design.md` and the plan
+`docs/superpowers/plans/2026-12-12-pdf-out-of-process.md`. The logs this
+section cites are under `~/.local/state/agents/taiyaku/pdf-reading-pr2/` (P
+below): the spikes in `scratch/`, summed up in `scratch/SPIKES.md`, and Task
+8's runs on real material in `evidence/t8/`, whose `measurements.md` names
+the log behind each of its figures.
+
+### The decisions
+
+- **One helper per open PDF**, approach (b1), the owner's on 2026-12-12, so
+  a bad page costs only its own file. The shipped `taiyaku` binary runs the
+  helper under a hidden `__pdf-helper` subcommand, started through
+  `/proc/self/exe`; its hello names the crate's version and the reader
+  signature, and a helper whose hello differs is refused rather than misread.
+- **The memory limit is `RLIMIT_DATA`**, which the helper sets through the
+  `rlimit` crate's safe `setrlimit` before it reads its file: the file's
+  footprint plus a drawing allowance of 1 GiB, the owner's figure. Off Linux
+  the memory limit is skipped and the time limit still holds.
+- **No core dump.** The helper sets `RLIMIT_CORE` to 0 beside its memory
+  limit, the controller's ruling in the build. This machine's
+  `core_pattern` hands every SIGABRT to systemd-coredump, so each helper
+  stopped at its memory limit, in a test or not, would leave a dump as large
+  as that limit, and a later reading of the coredump list could take the
+  dumps for crashes. The cost: a real helper bug leaves no core, though its
+  stderr is still logged.
+- **Telling deaths apart.** A helper the server killed at a deadline died of
+  time; one that aborted with `memory allocation of ` in the last 4 KiB of
+  its stderr died of its memory limit; one that exited cleanly after a job
+  made way (below); any other end is "stopped its reader unexpectedly". The
+  helper's stderr reaches the server's own a line at a time, as
+  `taiyaku: PDF reader for {path}: {line}`.
+- **Tests run real helpers.** A `taiyaku-read` test's helper is its own test
+  binary run again (`--exact pdf::process_tests::helper_process --ignored`,
+  with `TAIYAKU_PDF_HELPER_TEST=1`), and `taiyaku-cli`'s tests run the
+  shipped binary, so jemalloc runs under the limit there. Only the cache's
+  bookkeeping (the budget, waiting, sharing, eviction order, the helper cap,
+  the permits and the bound on what is remembered) uses stand-ins. Two
+  fixtures are slow and large on demand: `slow.pdf`'s page 2 draws 5,000,000
+  `q Q` pairs and `heavy.pdf`'s one 4096 × 4096 image, and each test lowers
+  its own cache's limits.
+- **The pixels do not move.** `fixtures/pdf/drawn.tsv` records the sha256 of
+  the JPEG main drew, or its refusal, for every page of each fixture main
+  opened, and page 1's refusal for each fixture main refused at open. The
+  bytes test asks for each page it records but `fan-out-masks.pdf`'s page 2,
+  too slow for a debug build, and its doc says the bytes hold at the AVX2 and
+  AVX-512 levels hayro's SIMD dispatch picks on the two CI runners
+  (`P/evidence/t1/simd-avx2.log`).
+- **A failed open.** A memory death while opening is the file's: it is
+  refused as "not a readable PDF: opening it needed more memory than taiyaku
+  allows". A deadline, any other death, a helper that would not start, or a
+  file that changed while it opened may be the machine's: `count_member_pages`
+  returns `CountFailure::TryLater`, for PR 2's scan to store nothing, and
+  page reads remember it as below, all but a changed file's.
+- **Remembered refusals**, decided in the build on 2026-12-13: a page stopped
+  at its time limit, or at the memory limit of a helper that had taken no job
+  before, is refused at once until its file changes or the server restarts; a
+  page whose helper died any other way, and a failed open, for 10 minutes,
+  since the machine may have caused them, and a failed open is forgotten at
+  once when the file next opens. While it is remembered, a failed open
+  answers every page of its file at once with its sentence, the file's entry
+  still cached or not, and starts no helper. At most 4,096, every file's
+  together.
+- **The parse's overhead is a fixed amount plus a share**, the controller's
+  ruling on Task 8's figures, and **a helper short of room makes way**, the
+  owner's ruling of 2026-12-13: both under "The limits", below.
+- **The scan's wiring is PR 2's.** `scan::pages_of` cannot reach a PDF
+  until `Format::PAGED` admits one, so this PR adds `count_member_pages`
+  and proves the design's three scan rows there; the PDF spec's PR 2 list
+  says what PR 2 wires.
+
+### The spikes
+
+- **Running a helper from a test** (`P/scratch/spike-reexec/`, `out-*.txt`
+  and `log-*.txt`). With cargo 1.100.0 and nextest 0.9.152, a unit test that
+  runs `current_exe()` again with `--exact`, `--ignored` and a variable
+  runs the helper under `cargo test` and `cargo nextest run` alike; libtest
+  prints `\nrunning 1 test\n` before the helper's own bytes. A `--lib` run
+  builds no `[[bin]]`, `CARGO_BIN_EXE_*` is not set when a unit test runs,
+  and the unit test binary sits under `target/debug/build/<pkg>/<hash>/out/`,
+  so no path beside it finds the shipped binary.
+- **The limit under jemalloc** (`P/scratch/spike-rlimit/`, a release build
+  with jemalloc's background threads). Idle, a process held 26,888 kB of
+  `VmData` against 39,776 kB of `VmSize` (`out-status.txt`). `RLIMIT_DATA`
+  and `RLIMIT_AS` both abort an allocation over the limit, exit 134 with
+  `memory allocation of 209715200 bytes failed` (`out-alloc-data-100M-200M.txt`,
+  `out-alloc-as-100M-200M.txt`), and on heavy.pdf's image page at a 91 MB
+  limit (`out-heavy-data-91M.txt`, `out-heavy-as-91M.txt`). `VmData` stays at
+  its peak after a free (`out-alloc-data-100M-50M.txt`).
+- **Pages slow and large** (the same directory). heavy.pdf's image page took
+  353 ms and 379,904 kB more `VmData` in release (`out-heavy-none.txt`) and
+  8,574 ms in debug (`out-debug-heavy-none.txt`); 3,000,000 `q Q` pairs took
+  250 ms and 106,496 kB in release (`out-noop-none.txt`) and 3,327 ms in debug
+  (`out-debug-noop-none.txt`), a slow page of modest memory; 400,000
+  rectangles took 713 ms and 678,912 kB (`out-slow400k-none.txt`).
+
+### What Task 8 measured
+
+On 27 PDFs copied from the owner's NAS library and `colours.pdf`, through a
+harness built twice in release: against main, drawing in process, and
+against this branch, through helpers. Both sides ran at once, each capped at
+8 GiB, while other work shared the machine (`P/evidence/t8/measurements.md`;
+the logs below are in `P/evidence/t8/`).
+
+- **The same bytes, all but one draw.** 8,447 pages over 28 files, with no
+  refusal on either side and every count equal. The diff of the first run's
+  hashes, samples 0 to 19, is empty (`same-bytes-full-main.tsv`,
+  `same-bytes-full-branch.tsv`); the rest run's has one line, sample 20's
+  page 973 (`rest-main.bytes.tsv`, `rest-branch.bytes.tsv`). That branch
+  draw is not explained and did not come back in 9,215 further branch draws
+  of that file: page 973 alone, 5 draws in each of 3 processes
+  (`kepler-p973.log`), the whole file twice more (`kepler1-*`, `kepler2-*`),
+  and twice in each of 3 processes (`kcheck-*.log`). In that last check one
+  main draw's in-process hash was wrong while the bytes it saved were right
+  (`kcheck-main3.log`, `kcheck-p483-cmp.log`), so this machine has hashed
+  right bytes wrongly under load; the branch's one-off was not captured, so
+  it is not shown to be the same fault.
+- **A helper's base.** An idle release helper held 49,696 kB (48.5 MiB) of
+  `VmData` after `colours.pdf`'s count (`full-branch.mem.tsv`).
+- **The parse's overhead**, `VmData` after the count less the base and the
+  file's size (`full-branch.mem.tsv`, `rest-branch.mem.tsv`). As a share of a
+  file of 1 MiB or more it peaked at 110.6 %, 10-born-digital-progit.pdf's
+  8.40 MiB over its 7.60 MiB; every file of 16 MiB or more measured at most
+  27.7 % (19-lang-la-kepler-opera-omnia.pdf, 12.70 MiB over 45.80 MiB), the
+  largest file 7.7 %.
+- **Drawing.** A helper's `VmData` rose 655.0 MiB over 16-lang-fr-en-o-un-amy.pdf's
+  350 pages, in steps through the book (`full-branch.poll.tsv`); next,
+  560.5 MiB over 18-jpx-comic-interdimensional-01.pdf, with one step of
+  336 MiB at its page 21. Past the 512 MiB at which the plan stopped to ask,
+  this led to the owner's ruling below.
+- **The server's side.** The harness standing for the server reached
+  1,665 MiB on main at the largest file (`rest-run-main.log`) and at most
+  69.9 MiB on the branch (`run-branch.log`), the helpers holding the rest.
+- **Times.** The slowest page took 712.2 ms on main and 731.2 ms on the
+  branch, both 18-jpx-comic-interdimensional-01.pdf's page 21. The slowest
+  branch open, a new helper's start, hello, open and count, was the largest
+  file's: 422.2 ms for 633,371,594 bytes, 0.72 s a GiB (main 573.8 ms;
+  `full-*.times.tsv`, `rest-*.times.tsv`). On that file, over 5 fresh
+  processes a side, a cold first page took a median 153 ms on main and
+  150.9 ms on the branch, and a warm page 9.5 ms and 10.6 ms (`cold-warm.log`).
+
+### The limits
+
+`pdf::Limits::DEFAULT`, from those figures (`measurements.md`, "The
+constants" and "After the rulings"):
+
+- **Process base 64 MiB**: 48.5 MiB with a quarter more, rounded up to
+  16 MiB.
+- **Parse overhead 16 MiB plus 35 % of the size** (the controller's ruling).
+  A share alone, 110.6 % with a quarter more, would have made the 633 MB file
+  reserve 1,507.6 MiB, over the 1 GiB default budget, for one 7.6 MiB file's
+  sake. So the share is 27.74 % with a quarter more, rounded up to 35 %; the
+  fixed part is the largest overhead past that share over all 28 files,
+  5.74 MiB on 10-born-digital-progit.pdf, with a quarter more, rounded up to
+  16 MiB. The 633 MB file now reserves 895.4 MiB, so it can be held beside a
+  small one, and its memory limit is 1,919.4 MiB.
+- **Open deadline 30 s plus 64 s a GiB**, rounded up to a whole second:
+  64 s is more than 10 times the slowest branch open's 0.72 s a GiB.
+- **Page deadline 30 s**: the slowest page, 731.2 ms, is under a tenth of it.
+- **Drawing allowance 1 GiB, and a helper short of room makes way** (the
+  owner's ruling of 2026-12-13). After each job, a helper left with less than
+  half the allowance under its limit exits cleanly and the next job starts a
+  fresh one; a job that meets a helper just exited so runs once more on a
+  fresh one. Making way leaves a used helper at least half the allowance, not
+  all of it, so a page that runs past the memory limit of a helper that has
+  taken a job before also runs once more on a fresh one, and only a fresh
+  helper's memory stop refuses the page (the controller's ruling on the final
+  review): so a long book's growing `VmData` cannot refuse a page a fresh
+  helper would draw. Run again under these limits, 16-lang-fr-en-o-un-amy.pdf
+  drew all 350 pages in one helper with no refusal and every hash main's
+  (`ounamy-madeway-run.log`, `ounamy-madeway-branch.*.tsv`): its limit was
+  1,136.3 MiB and its `VmData` peaked at 604.0 MiB, so the least room it had
+  after a job, 532.3 MiB, stayed above half the allowance and it never made
+  way.
+
 ## O872: the pedantic lints in the build without features (2026-12-11)
 
 The `lint` job's pedantic step passes `--all-features`, and

@@ -7,17 +7,26 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use crate::index_cache::FileStamp;
 use crate::pages::Page;
+use frames::NotOpened;
+use process::{JobFailure, OpenFailure, start_reader};
+use remembered::{Lasts, Remembered};
 
+mod frames;
 #[cfg(feature = "pdf-hayro")]
 mod hayro;
+pub(crate) mod helper;
+pub(crate) mod process;
+#[cfg(test)]
+mod process_tests;
+mod remembered;
 #[cfg(test)]
 mod tests;
 
@@ -34,8 +43,7 @@ pub(crate) const CEILING: u32 = 4096;
 /// is refused before it is drawn. It is a count of what the images declare,
 /// not a bound on the memory or time a page takes: a decoder can hold several
 /// bytes a pixel, and drawing a page's patterns and paths takes memory and
-/// time no image declares. That bound needs measuring and rendering out of
-/// process with memory and time limits (O862).
+/// time no image declares. The helper's [`Limits`] bound those (O862).
 pub(crate) const PIXEL_CAP: u64 = 256 * 1024 * 1024;
 /// The JPEG quality every page is encoded at.
 const QUALITY: u8 = 90;
@@ -196,10 +204,54 @@ fn declared_pixels(measure: &Measure) -> u64 {
 /// what `median_page_height` takes for a PDF. `None` for a page the backend
 /// fails to read.
 pub(crate) fn page_height(held: &Held, page: usize) -> Option<u32> {
-    let doc = held.document();
-    let page_box = doc.page_box(page);
-    let measure = limit().run(|| guarded(|| doc.measure(page)))?;
+    held.height(page)
+}
+
+/// Page `index`'s served height, as [`page_height`] gives it, measured in
+/// the calling process with no permit. `None` for no such page too.
+pub(crate) fn measure_height(doc: &dyn Document, index: usize) -> Option<u32> {
+    if index >= doc.page_count() {
+        return None;
+    }
+    let page_box = doc.page_box(index);
+    let measure = guarded(|| doc.measure(index))?;
     Some(drawn_size(page_box, long_edge(page_box, &measure)).1)
+}
+
+/// Page `index`, from 0, of `doc`, read from `path`, drawn and encoded in
+/// the calling process with no permit: the size rule picks its size, and the
+/// cap refuses it before it is drawn. The `Err` is the page's own refusal.
+pub(crate) fn draw_page(doc: &dyn Document, path: &Path, index: usize) -> Result<Vec<u8>, String> {
+    if index >= doc.page_count() {
+        return Err(no_page(path, index));
+    }
+    let number = index + 1;
+    let refused = |cause: &str| format!("{}: page {number}: {cause}", path.display());
+    let page_box = doc.page_box(index);
+    let measure = guarded(|| doc.measure(index)).ok_or_else(|| refused("could not be read"))?;
+    if declared_pixels(&measure) > PIXEL_CAP {
+        return Err(format!(
+            "{}: page {number} draws images of more than {} megapixels, which taiyaku does not render",
+            path.display(),
+            PIXEL_CAP / (1024 * 1024)
+        ));
+    }
+    if measure.too_deep {
+        return Err(format!(
+            "{}: page {number} nests what it draws too deeply to measure, so taiyaku does not render it",
+            path.display()
+        ));
+    }
+    let (width, height) = drawn_size(page_box, long_edge(page_box, &measure));
+    let rgb = guarded(|| doc.render(index, width, height))
+        .ok_or_else(|| refused("could not be drawn"))?
+        .map_err(|e| refused(&e))?;
+    encode(&rgb, width, height).map_err(|e| refused(&e))
+}
+
+/// The refusal of a page `index`, from 0, that the file at `path` lacks.
+pub(crate) fn no_page(path: &Path, index: usize) -> String {
+    format!("{}: no page {index}", path.display())
 }
 
 /// `rgb`, `width` by `height`, as a JPEG at [`QUALITY`]: greyscale where every
@@ -226,59 +278,156 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
+// --- the limits -----------------------------------------------------------------
+
+/// What a helper process, and PDF work as a whole, is held to (the O862
+/// spec's "The limits"): constants, not settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// How long a page job may take before its helper is stopped.
+    pub(crate) page_deadline: Duration,
+    /// How long starting a helper and opening its file may take, before
+    /// what the file's size adds.
+    pub(crate) open_deadline_base: Duration,
+    /// What each GiB of the file adds to the open's deadline: a slow disk
+    /// takes longer over a larger file.
+    pub(crate) open_deadline_per_gib: Duration,
+    /// The memory a helper may take to draw a page, past its footprint.
+    pub(crate) drawing_allowance: u64,
+    /// A helper's own memory, with no file open.
+    pub(crate) process_base: u64,
+    /// What parsing any file takes past its bytes, whatever its size.
+    pub(crate) parse_fixed: u64,
+    /// What parsing a file takes past its bytes besides
+    /// [`Limits::parse_fixed`], in percent of its size.
+    pub(crate) parse_percent_of_size: u64,
+    /// The most helpers alive at once.
+    pub(crate) helpers: usize,
+    /// The most pages drawn or measured at once.
+    pub(crate) pages_at_once: usize,
+    /// How long a refusal the machine may have caused is remembered: an
+    /// open that failed for now, or a page whose helper died other than at
+    /// its limits. Long enough that a file's pages do not each start a
+    /// helper to fail the same way, short enough that a busy spell passes.
+    pub(crate) forget_after: Duration,
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const NANOS_PER_SEC: u32 = 1_000_000_000;
+
+impl Limits {
+    pub(crate) const DEFAULT: Self = Self {
+        page_deadline: Duration::from_secs(30),
+        open_deadline_base: Duration::from_secs(30),
+        open_deadline_per_gib: Duration::from_secs(64),
+        drawing_allowance: GIB,
+        process_base: 64 * 1024 * 1024,
+        parse_fixed: 16 * 1024 * 1024,
+        parse_percent_of_size: 35,
+        helpers: 16,
+        pages_at_once: 4,
+        forget_after: Duration::from_mins(10),
+    };
+
+    /// What a helper holding a file of `size` bytes takes once it has opened
+    /// it, before it draws: the file, what parsing it takes past its bytes,
+    /// and the process. The budget of open PDFs counts this.
+    pub(crate) fn footprint(&self, size: u64) -> u64 {
+        let share = u128::from(size) * u128::from(self.parse_percent_of_size) / 100;
+        size.saturating_add(u64::try_from(share).unwrap_or(u64::MAX))
+            .saturating_add(self.parse_fixed)
+            .saturating_add(self.process_base)
+    }
+
+    /// The memory limit of a helper for a file of `size` bytes: its
+    /// footprint, and room to draw a page.
+    pub(crate) fn memory_limit(&self, size: u64) -> u64 {
+        self.footprint(size).saturating_add(self.drawing_allowance)
+    }
+
+    /// How long a helper may take to start and open a file of `size` bytes,
+    /// in whole seconds rounded up: the sentence of an open stopped at its
+    /// deadline names it, and a fraction of a second there is noise.
+    pub(crate) fn open_deadline(&self, size: u64) -> Duration {
+        let added = self.open_deadline_per_gib.as_nanos() * u128::from(size) / u128::from(GIB);
+        let total = self.open_deadline_base.as_nanos().saturating_add(added);
+        let secs = total.div_ceil(u128::from(NANOS_PER_SEC));
+        Duration::from_secs(u64::try_from(secs).unwrap_or(u64::MAX))
+    }
+
+    /// How many pages draw at once: one a core, at most [`Limits::pages_at_once`],
+    /// and at least one.
+    pub(crate) fn permits(&self) -> usize {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(self.pages_at_once)
+            .max(1)
+    }
+}
+
 // --- open documents -----------------------------------------------------------
+
+/// An open PDF's pages, drawn or measured one job at a time, each under the
+/// limits its cache holds as the job starts. A job stopped at its time limit,
+/// or at the memory limit of a helper that had taken no job before, fails as
+/// [`JobFailure::Stopped`]; one past the memory limit of a helper that had
+/// taken a job runs once more on a fresh helper first. One whose helper dies
+/// any other way fails as [`JobFailure::Died`], one whose fresh helper does
+/// not open the file as [`JobFailure::NotReopened`], and a page's own refusal
+/// is [`JobFailure::Refused`].
+pub(crate) trait Reader: Send {
+    fn page_count(&self) -> usize;
+    /// Page `index`, from 0, as [`draw_page`] draws it.
+    fn page(&mut self, index: usize, limits: &Limits) -> Result<Vec<u8>, JobFailure>;
+    /// Page `index`'s served height, as [`measure_height`] gives it.
+    fn height(&mut self, index: usize, limits: &Limits) -> Result<Option<u32>, JobFailure>;
+    /// The process its helper runs as, where it has one, for the tests.
+    #[cfg(test)]
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+}
 
 /// A document the cache holds for one user, let go when this is dropped.
 pub(crate) struct Held {
     cache: Arc<Documents>,
     key: Key,
-    doc: Arc<dyn Document>,
+    page_count: usize,
 }
 
 impl Held {
-    pub(crate) fn document(&self) -> &dyn Document {
-        &*self.doc
-    }
-
     pub(crate) fn page_count(&self) -> usize {
-        self.doc.page_count()
+        self.page_count
     }
 
-    /// Page `index`, from 0, drawn and encoded: the size rule picks its size,
-    /// and the cap refuses it before it is drawn.
+    /// Page `index`, from 0, as its reader draws it. A page past the count,
+    /// or one remembered as refused, is refused without a job.
     pub(crate) fn page(&self, path: &Path, index: usize) -> Result<Page, String> {
-        let count = self.page_count();
-        if index >= count {
-            return Err(format!("{}: no page {index}", path.display()));
+        if index >= self.page_count {
+            return Err(no_page(path, index));
         }
-        let name = page_name(index, count);
-        let number = index + 1;
-        let refused = |cause: &str| format!("{}: page {number}: {cause}", path.display());
-        let doc = self.document();
-        let page_box = doc.page_box(index);
-        let bytes = limit().run(|| -> Result<Vec<u8>, String> {
-            let measure =
-                guarded(|| doc.measure(index)).ok_or_else(|| refused("could not be read"))?;
-            if declared_pixels(&measure) > PIXEL_CAP {
-                return Err(format!(
-                    "{}: page {number} draws images of more than {} megapixels, which taiyaku does not render",
-                    path.display(),
-                    PIXEL_CAP / (1024 * 1024)
-                ));
-            }
-            if measure.too_deep {
-                return Err(format!(
-                    "{}: page {number} nests what it draws too deeply to measure, so taiyaku does not render it",
-                    path.display()
-                ));
-            }
-            let (width, height) = drawn_size(page_box, long_edge(page_box, &measure));
-            let rgb = guarded(|| doc.render(index, width, height))
-                .ok_or_else(|| refused("could not be drawn"))?
-                .map_err(|e| refused(&e))?;
-            encode(&rgb, width, height).map_err(|e| refused(&e))
+        let bytes = self.cache.job(&self.key, index, |reader, limits| {
+            reader.page(index, limits)
         })?;
-        Ok(Page { name, bytes })
+        Ok(Page {
+            name: page_name(index, self.page_count),
+            bytes,
+        })
+    }
+
+    /// Page `index`'s served height, as its reader measures it: `None` for
+    /// a page it fails to read, or whose job stops it, and without a job for
+    /// a page past the count or one remembered as refused.
+    pub(crate) fn height(&self, index: usize) -> Option<u32> {
+        if index >= self.page_count {
+            return None;
+        }
+        self.cache
+            .job(&self.key, index, |reader, limits| {
+                reader.height(index, limits)
+            })
+            .ok()
+            .flatten()
     }
 }
 
@@ -290,77 +439,145 @@ impl Drop for Held {
 
 /// The PDF in `file`, opened from `path`, whose stamp is `stamp`, through the
 /// process's document cache: a document already open under that stamp is
-/// shared, not parsed again.
+/// shared, not opened again.
 pub(crate) fn open(file: File, path: &Path, stamp: FileStamp) -> Result<Held, String> {
-    documents().hold(path, stamp, file, &|bytes| backend().open(bytes))
+    // A helper opens the file by its path, and refuses it unless it still
+    // has `stamp`, which was taken from this handle: so the two are one file.
+    drop(file);
+    documents()
+        .hold(path, stamp, &start_reader)
+        .map_err(|failure| failure.sentence().to_owned())
 }
 
-/// Sets the bytes of PDF the process holds open at once (spec §4.1). A load
-/// waiting for room looks again at once.
+/// The page count of the PDF at `path`, whose stamp is `stamp`, from a
+/// helper of the process's document cache: the count a scan takes. A failed
+/// open remembered for page reads is tried again here, and forgotten once
+/// the file opens, so the next scan counts a file a busy machine failed.
+pub(crate) fn count(path: &Path, stamp: FileStamp) -> Result<usize, OpenFailure> {
+    documents().count(path, stamp, &start_reader)
+}
+
+/// Sets the budget the open PDFs' helpers are held to, each by its footprint
+/// (spec §4.1). A load waiting for room looks again at once.
 pub(crate) fn set_memory_budget(bytes: u64) {
     documents().set_budget(bytes);
 }
 
 fn documents() -> &'static Arc<Documents> {
     static DOCUMENTS: OnceLock<Arc<Documents>> = OnceLock::new();
-    DOCUMENTS.get_or_init(|| Arc::new(Documents::new(crate::DEFAULT_PDF_MEMORY)))
+    DOCUMENTS.get_or_init(|| Arc::new(Documents::new(crate::DEFAULT_PDF_MEMORY, Limits::DEFAULT)))
 }
 
 /// A document, by the path it was opened from and the stamp of the file.
 type Key = (PathBuf, FileStamp);
 
-/// What opens a document's bytes: the backend, or a test's stand-in.
-type Opener<'a> = dyn Fn(Vec<u8>) -> Result<Box<dyn Document>, Refusal> + 'a;
+/// What starts a document's reader under the limits it is given, with the
+/// page count of the file where one is remembered: helpers, or a test's
+/// stand-in.
+type Opener<'a> =
+    dyn Fn(&Path, FileStamp, &Limits, Option<usize>) -> Result<Box<dyn Reader>, OpenFailure> + 'a;
 
-/// The open documents, under a budget of bytes (spec §4).
+/// What parses a document's bytes: the backend.
+type Parser<'a> = dyn Fn(Vec<u8>) -> Result<Box<dyn Document>, Refusal> + 'a;
+
+/// A reader its document's users share, one job at a time.
+type Shared = Arc<Mutex<Box<dyn Reader>>>;
+
+/// The open documents, each a reader, under a budget of bytes (spec §4).
 ///
-/// A load reserves its file's size first, and waits while the reservation
-/// would overrun the budget, letting go of idle documents least recently used
-/// first. A file larger than the whole budget waits until nothing else is
-/// held, and no other load starts while it waits, so a run of small loads
-/// cannot keep it out; it is let go as soon as its last user lets go of it.
-/// So the process holds at most the budget, or one file larger than it.
+/// A load reserves its reader's footprint, and waits while that would overrun
+/// the budget or pass the cap on helpers, letting go of idle readers least
+/// recently used first. A file over the whole budget waits until nothing else
+/// is held, and no other load starts while it waits, so small loads cannot
+/// keep it out; it is let go with its last user. So the reservations come to
+/// at most the budget, or one file's over it, and no more pages draw at once
+/// than its permits.
 pub(crate) struct Documents {
     state: Mutex<State>,
+    /// Wakes the loads waiting in `hold`.
     changed: Condvar,
+    /// Wakes the jobs waiting for a permit.
+    returned: Condvar,
     /// The callers waiting in `hold`, which a test waits on rather than on a
     /// time that a loaded machine can overrun.
     #[cfg(test)]
     waiting: AtomicUsize,
+    /// Each file's jobs waiting for its reader, and running, for the tests.
+    #[cfg(test)]
+    files: Mutex<HashMap<PathBuf, FileJobs>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FileJobs {
+    queued: usize,
+    running: usize,
 }
 
 struct State {
     budget: u64,
-    /// The bytes reserved, by documents open and loads under way.
+    limits: Limits,
+    /// How many jobs may run at once, from `limits`.
+    permits: usize,
+    /// The jobs running, each holding a permit.
+    jobs: usize,
+    /// The bytes reserved, by readers open, loading or stopping.
     reserved: u64,
+    /// Readers taken out of `entries` and not yet dropped. Each keeps its
+    /// reservation and its place among the helpers until it is, since a
+    /// helper holds its memory until it has exited.
+    stopping: usize,
     /// A count that rises at every release, to order idle documents.
     clock: u64,
     /// Loads of files larger than the whole budget waiting for it to empty.
     oversized_waiting: usize,
     entries: HashMap<Key, Entry>,
+    remembered: Remembered,
 }
 
 struct Entry {
     /// `None` while its load is under way.
-    doc: Option<Arc<dyn Document>>,
-    size: u64,
+    loaded: Option<Loaded>,
+    /// What its load reserved against the budget.
+    footprint: u64,
     users: usize,
     last_used: u64,
 }
 
+/// An entry's reader, and the page count it gave on opening, which a new
+/// user takes without waiting for a job.
+struct Loaded {
+    reader: Shared,
+    page_count: usize,
+}
+
+/// An entry taken out of the cache, whose reader is still to be dropped.
+struct Stopping {
+    reader: Option<Shared>,
+    footprint: u64,
+}
+
 impl Documents {
-    pub(crate) fn new(budget: u64) -> Self {
+    pub(crate) fn new(budget: u64, limits: Limits) -> Self {
         Self {
             state: Mutex::new(State {
                 budget,
+                limits,
+                permits: limits.permits(),
+                jobs: 0,
                 reserved: 0,
+                stopping: 0,
                 clock: 0,
                 oversized_waiting: 0,
                 entries: HashMap::new(),
+                remembered: Remembered::new(remembered::BOUND),
             }),
             changed: Condvar::new(),
+            returned: Condvar::new(),
             #[cfg(test)]
             waiting: AtomicUsize::new(0),
+            #[cfg(test)]
+            files: Mutex::new(HashMap::new()),
         }
     }
 
@@ -385,89 +602,137 @@ impl Documents {
         self.changed.notify_all();
     }
 
-    /// The document in `file`, opened by `opener` unless one is open or
-    /// loading under the same path and stamp, which is shared instead.
+    /// Sets the limits that loads and jobs from now on are held to: a
+    /// helper a job starts again, after one stopped, is held to these.
+    #[cfg(test)]
+    pub(crate) fn set_limits(&self, limits: Limits) {
+        let mut state = self.lock();
+        state.limits = limits;
+        state.permits = limits.permits();
+        drop(state);
+        self.changed.notify_all();
+        self.returned.notify_all();
+    }
+
+    /// A reader of the file at `path`, stamped `stamp`, started by `opener`
+    /// unless one is open or loading under the same path and stamp, which is
+    /// shared instead. A file remembered as failing to open is refused at
+    /// once, and one with a page remembered as refused is given its count,
+    /// so that its reader starts no helper until a job needs one.
     pub(crate) fn hold(
         self: &Arc<Self>,
         path: &Path,
         stamp: FileStamp,
-        mut file: File,
         opener: &Opener<'_>,
-    ) -> Result<Held, String> {
+    ) -> Result<Held, OpenFailure> {
+        self.load(path, stamp, opener, Purpose::Read)
+    }
+
+    /// The page count of the file at `path`, stamped `stamp`, from a reader
+    /// held as [`Documents::hold`] holds one, but opened afresh whatever is
+    /// remembered of the file: a failed open remembered is forgotten once
+    /// the file opens, so a scan counts a file a busy machine failed.
+    pub(crate) fn count(
+        self: &Arc<Self>,
+        path: &Path,
+        stamp: FileStamp,
+        opener: &Opener<'_>,
+    ) -> Result<usize, OpenFailure> {
+        let held = self.load(path, stamp, opener, Purpose::Count)?;
+        self.lock().remembered.forget_open(path, stamp);
+        Ok(held.page_count())
+    }
+
+    fn load(
+        self: &Arc<Self>,
+        path: &Path,
+        stamp: FileStamp,
+        opener: &Opener<'_>,
+        purpose: Purpose,
+    ) -> Result<Held, OpenFailure> {
         let key: Key = (path.to_path_buf(), stamp);
-        let size = stamp.len();
         let mut state = self.lock();
         // Whether this load is counted among those over the budget waiting.
         let mut counted = false;
-        loop {
-            if counted && size <= state.budget {
+        let (footprint, limits, known) = loop {
+            let footprint = state.limits.footprint(stamp.len());
+            if counted && footprint <= state.budget {
                 self.uncount(&mut state, &mut counted);
             }
             if let Some(entry) = state.entries.get_mut(&key) {
-                if let Some(doc) = &entry.doc {
+                if let Some(loaded) = &entry.loaded {
                     entry.users += 1;
-                    let doc = Arc::clone(doc);
+                    let page_count = loaded.page_count;
                     self.uncount(&mut state, &mut counted);
-                    return Ok(self.held(key, doc));
+                    return Ok(self.held(key, page_count));
                 }
                 // Another caller is loading it: share its load.
                 state = self.wait(state);
-            } else if state.fits(size) {
-                break;
-            } else if !state.evict_idle() {
-                if !counted && size > state.budget {
+            } else if purpose == Purpose::Read
+                && let Some(sentence) = state.refused_open(path, stamp)
+            {
+                self.uncount(&mut state, &mut counted);
+                return Err(OpenFailure::TryLater(sentence));
+            } else if state.fits(footprint) && state.under_cap() {
+                let known = match purpose {
+                    Purpose::Read => state.remembered.count(path, stamp),
+                    Purpose::Count => None,
+                };
+                break (footprint, state.limits, known);
+            } else if let Some(stopping) = state.take_idle() {
+                drop(state);
+                self.stop(stopping);
+                state = self.lock();
+            } else {
+                if !counted && footprint > state.budget {
                     state.oversized_waiting += 1;
                     counted = true;
                 }
                 state = self.wait(state);
             }
-        }
+        };
         self.uncount(&mut state, &mut counted);
-        state.reserved += size;
+        state.reserved += footprint;
         state.entries.insert(
             key.clone(),
             Entry {
-                doc: None,
-                size,
+                loaded: None,
+                footprint,
                 users: 1,
                 last_used: 0,
             },
         );
         drop(state);
 
-        let loaded =
-            read_whole(&mut file, path).and_then(|bytes| match guarded(|| opener(bytes)) {
-                Some(Ok(doc)) if doc.page_count() == 0 => {
-                    Err(format!("{}: a PDF with no pages", path.display()))
-                }
-                Some(Ok(doc)) => Ok(doc),
-                Some(Err(Refusal::Password)) => Err(format!(
-                    "{}: this PDF needs a password to open, and taiyaku asks for none",
-                    path.display()
-                )),
-                Some(Err(Refusal::Unreadable(cause))) => {
-                    Err(format!("{}: not a readable PDF: {cause}", path.display()))
-                }
-                None => Err(format!(
-                    "{}: not a readable PDF: the reader failed on it",
-                    path.display()
-                )),
-            });
+        let started = opener(path, stamp, &limits, known);
+        let remember = match &started {
+            Err(OpenFailure::TryLater(sentence)) if still_stamped(path, stamp) => {
+                Some(sentence.clone())
+            }
+            _ => None,
+        };
 
         let mut state = self.lock();
-        let result = match loaded {
-            Ok(doc) => {
-                let doc: Arc<dyn Document> = Arc::from(doc);
+        let result = match started {
+            Ok(reader) => {
+                let page_count = reader.page_count();
                 if let Some(entry) = state.entries.get_mut(&key) {
-                    entry.doc = Some(Arc::clone(&doc));
+                    entry.loaded = Some(Loaded {
+                        reader: Arc::new(Mutex::new(reader)),
+                        page_count,
+                    });
                 }
-                Ok(self.held(key, doc))
+                Ok(self.held(key, page_count))
             }
             Err(e) => {
-                // Not kept: a file that fails is tried again by the next
-                // caller, as a zip is.
+                // Not kept: an unreadable file is tried again by the next
+                // caller, as a zip is. One to try later is remembered, so
+                // its pages do not each start a helper to fail the same way.
                 state.entries.remove(&key);
-                state.reserved -= size;
+                state.reserved -= footprint;
+                if let Some(sentence) = remember {
+                    state.remembered.remember_open(path, stamp, sentence);
+                }
                 Err(e)
             }
         };
@@ -486,11 +751,11 @@ impl Documents {
         }
     }
 
-    fn held(self: &Arc<Self>, key: Key, doc: Arc<dyn Document>) -> Held {
+    fn held(self: &Arc<Self>, key: Key, page_count: usize) -> Held {
         Held {
             cache: Arc::clone(self),
             key,
-            doc,
+            page_count,
         }
     }
 
@@ -499,26 +764,175 @@ impl Documents {
         state.clock += 1;
         let now = state.clock;
         let budget = state.budget;
-        let mut freed = 0;
+        let mut over = false;
         if let Some(entry) = state.entries.get_mut(key) {
             entry.users -= 1;
             entry.last_used = now;
-            if entry.users == 0 && entry.size > budget {
-                freed = entry.size;
-            }
+            over = entry.users == 0 && entry.footprint > budget;
         }
-        if freed > 0 {
-            state.entries.remove(key);
-            state.reserved -= freed;
+        let stopping = if over { state.take(key) } else { None };
+        drop(state);
+        if let Some(stopping) = stopping {
+            self.stop(stopping);
         }
+        self.changed.notify_all();
+    }
+
+    /// Drops `stopping`'s reader with the state unlocked, since dropping a
+    /// helper waits for it to exit; then gives back its reservation and its
+    /// place among the helpers. The wait is bounded: a helper exits once its
+    /// stdin closes, mid-job too, and one that has not within `EXIT_WAIT` is
+    /// killed. It falls on the thread loading or letting go of a file, which
+    /// in the server is a blocking one, never an async worker.
+    fn stop(&self, stopping: Stopping) {
+        drop(stopping.reader);
+        let mut state = self.lock();
+        state.reserved -= stopping.footprint;
+        state.stopping -= 1;
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// `run` for page `index`, from 0, on `key`'s reader once no other job
+    /// has it, under a permit and the limits held as it starts; or, with no
+    /// job, a remembered refusal: the page's, or, once it has the reader, its
+    /// file's failed open. The reader comes first, so a job queued behind
+    /// another on the same file holds no permit while it waits. A page that
+    /// stops its helper is remembered for as long as [`Lasts`] says, and so is
+    /// a fresh helper's open that failed for now; a job a helper took forgets
+    /// a failed open.
+    fn job<T>(
+        &self,
+        key: &Key,
+        index: usize,
+        run: impl FnOnce(&mut dyn Reader, &Limits) -> Result<T, JobFailure>,
+    ) -> Result<T, String> {
+        let (path, stamp) = (&key.0, key.1);
+        let refused = || self.lock().refused_page(path, stamp, index);
+        if let Some(sentence) = refused() {
+            return Err(sentence);
+        }
+        let reader = self.reader(key);
+        #[cfg(test)]
+        self.note(path, |jobs| jobs.queued += 1);
+        let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.note(path, |jobs| jobs.queued -= 1);
+        // Asked again: the job this one waited behind may have been for the
+        // same page, and stopped its helper. And a failed open remembered
+        // answers each job of its file, as it does a load, so that its pages
+        // do not each start a helper to fail the same way while the reader
+        // stays cached; it is asked with the reader held, as every job that
+        // remembers one holds it.
+        let remembered = {
+            let mut state = self.lock();
+            state
+                .refused_page(path, stamp, index)
+                .or_else(|| state.refused_open(path, stamp))
+        };
+        if let Some(sentence) = remembered {
+            return Err(sentence);
+        }
+        let (permit, limits) = self.permit();
+        #[cfg(test)]
+        self.note(path, |jobs| jobs.running += 1);
+        let result = run(&mut **reader, &limits);
+        #[cfg(test)]
+        self.note(path, |jobs| jobs.running -= 1);
+        drop(permit);
+        // Remembered with the reader still held, so a job waiting for it
+        // finds the refusal.
+        match &result {
+            Err(JobFailure::NotReopened(OpenFailure::TryLater(sentence))) => {
+                if still_stamped(path, stamp) {
+                    self.lock()
+                        .remembered
+                        .remember_open(path, stamp, sentence.clone());
+                }
+            }
+            Err(JobFailure::NotReopened(OpenFailure::Unreadable(_))) => {}
+            taken => {
+                let count = reader.page_count();
+                let mut state = self.lock();
+                // A helper had the file open for this job, a fresh one or
+                // not, so an open that failed before was the machine's doing
+                // and has passed.
+                state.remembered.forget_open(path, stamp);
+                if let Err(JobFailure::Stopped(sentence) | JobFailure::Died(sentence)) = taken {
+                    let lasts = if matches!(taken, Err(JobFailure::Stopped(_))) {
+                        Lasts::UntilChanged
+                    } else {
+                        Lasts::AWhile
+                    };
+                    state.remembered.remember_page(
+                        path,
+                        stamp,
+                        index,
+                        count,
+                        sentence.clone(),
+                        lasts,
+                    );
+                }
+            }
+        }
+        result.map_err(|failure| failure.sentence().to_owned())
+    }
+
+    /// `key`'s reader, which its users keep in the cache while they hold it.
+    fn reader(&self, key: &Key) -> Shared {
+        let state = self.lock();
+        let loaded = state
+            .entries
+            .get(key)
+            .and_then(|entry| entry.loaded.as_ref())
+            .expect("a document stays open while it is held");
+        Arc::clone(&loaded.reader)
+    }
+
+    /// One of the permits, given back when the `Permit` is dropped. A page
+    /// read runs on the server's blocking pool, which would otherwise draw as
+    /// many pages at once as there are requests.
+    fn permit(&self) -> (Permit<'_>, Limits) {
+        let mut state = self.lock();
+        while state.jobs >= state.permits {
+            state = self
+                .returned
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.jobs += 1;
+        (Permit(self), state.limits)
     }
 
     /// How many documents are open or loading, for the tests.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().entries.len()
+    }
+
+    /// The refusal remembered for the file at `path`, stamped `stamp`,
+    /// having failed to open, for the tests.
+    #[cfg(test)]
+    pub(crate) fn remembered_open(&self, path: &Path, stamp: FileStamp) -> Option<String> {
+        self.lock().refused_open(path, stamp)
+    }
+
+    /// The refusal remembered for page `index`, from 0, of the file at
+    /// `path`, stamped `stamp`, for the tests.
+    #[cfg(test)]
+    pub(crate) fn remembered_page(
+        &self,
+        path: &Path,
+        stamp: FileStamp,
+        index: usize,
+    ) -> Option<String> {
+        self.lock().refused_page(path, stamp, index)
+    }
+
+    /// The bytes reserved against the budget, for the tests.
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> u64 {
+        self.lock().reserved
     }
 
     /// How many loads of files larger than the budget wait, for the tests.
@@ -532,92 +946,155 @@ impl Documents {
     pub(crate) fn waiting(&self) -> usize {
         self.waiting.load(Ordering::SeqCst)
     }
-}
 
-impl State {
-    /// Whether a load of `size` bytes may start now: within the budget, or, for
-    /// a file larger than the whole budget, with nothing else held. Nothing
-    /// within the budget starts while a file larger than it waits.
-    fn fits(&self, size: u64) -> bool {
-        if size > self.budget {
-            self.reserved == 0
-        } else {
-            self.oversized_waiting == 0 && self.reserved + size <= self.budget
-        }
+    #[cfg(test)]
+    fn note(&self, path: &Path, change: impl FnOnce(&mut FileJobs)) {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        change(files.entry(path.to_path_buf()).or_default());
     }
 
-    /// Lets go of the idle document used least recently, if any is idle.
-    fn evict_idle(&mut self) -> bool {
-        let oldest = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.users == 0 && entry.doc.is_some())
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, entry)| (key.clone(), entry.size));
-        let Some((key, size)) = oldest else {
-            return false;
+    /// Whether a job on the file at `path` runs, for the tests.
+    #[cfg(test)]
+    pub(crate) fn in_job(&self, path: &Path) -> bool {
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.get(path).is_some_and(|jobs| jobs.running > 0)
+    }
+
+    /// How many jobs on the file at `path` wait for its reader, for the
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn queued(&self, path: &Path) -> usize {
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.get(path).map_or(0, |jobs| jobs.queued)
+    }
+
+    /// The process the helper of the file at `path` runs as, if it is open
+    /// and has one, for the tests.
+    #[cfg(test)]
+    pub(crate) fn pid(&self, path: &Path) -> Option<u32> {
+        let reader = {
+            let state = self.lock();
+            let (_, entry) = state.entries.iter().find(|(key, _)| key.0 == path)?;
+            Arc::clone(&entry.loaded.as_ref()?.reader)
         };
-        self.entries.remove(&key);
-        self.reserved -= size;
-        true
+        let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+        reader.pid()
     }
 }
 
-/// The whole of `file`, from its start: its leading bytes were read already,
-/// to name its format.
-fn read_whole(file: &mut File, path: &Path) -> Result<Vec<u8>, String> {
-    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-    file.rewind().map_err(failed)?;
-    let mut bytes = Vec::new();
-    if let Ok(len) = file.metadata().map(|meta| meta.len())
-        && let Ok(len) = usize::try_from(len)
-    {
-        let _ = bytes.try_reserve_exact(len);
-    }
-    file.read_to_end(&mut bytes).map_err(failed)?;
-    Ok(bytes)
+/// What a document is loaded for, which says whether the load heeds what is
+/// remembered of its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Its pages: a failed open remembered is the answer, and a page count
+    /// remembered spares its reader a helper until a job needs one.
+    Read,
+    /// Its count, at a scan: the file is opened whatever is remembered.
+    Count,
 }
 
-// --- the render limit -----------------------------------------------------------
-
-/// How many pages are measured or drawn at once: one a core. A full-size page
-/// read runs on the server's blocking pool, which would otherwise draw as
-/// many pages at once as there are requests.
-struct Limit {
-    free: Mutex<usize>,
-    returned: Condvar,
-}
-
-impl Limit {
-    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
-        while *free == 0 {
-            free = self
-                .returned
-                .wait(free)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *free -= 1;
-        drop(free);
-        let _permit = Permit(self);
-        f()
-    }
+/// Whether the file at `path` still has `stamp`: an open failed for a file
+/// changed or gone since is not remembered, since no later caller asks under
+/// that stamp.
+fn still_stamped(path: &Path, stamp: FileStamp) -> bool {
+    FileStamp::of_path(path).is_ok_and(|now| now == stamp)
 }
 
 /// A permit, given back when dropped, a panic's unwind included.
-struct Permit<'a>(&'a Limit);
+struct Permit<'a>(&'a Documents);
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.lock().jobs -= 1;
         self.0.returned.notify_one();
     }
 }
 
-fn limit() -> &'static Limit {
-    static LIMIT: OnceLock<Limit> = OnceLock::new();
-    LIMIT.get_or_init(|| Limit {
-        free: Mutex::new(std::thread::available_parallelism().map_or(1, usize::from)),
-        returned: Condvar::new(),
-    })
+impl State {
+    /// The refusal remembered for page `index`, from 0, of the file at
+    /// `path` stamped `stamp`, unless it is forgotten by now.
+    fn refused_page(&mut self, path: &Path, stamp: FileStamp, index: usize) -> Option<String> {
+        self.remembered
+            .page(path, stamp, index, self.limits.forget_after)
+    }
+
+    /// The refusal remembered for the file at `path` stamped `stamp`,
+    /// having failed to open, unless it is forgotten by now.
+    fn refused_open(&mut self, path: &Path, stamp: FileStamp) -> Option<String> {
+        self.remembered.open(path, stamp, self.limits.forget_after)
+    }
+
+    /// Whether a load reserving `footprint` fits now: within the budget, or,
+    /// for one larger than the whole budget, with nothing else held. Nothing
+    /// within the budget starts while one larger than it waits.
+    fn fits(&self, footprint: u64) -> bool {
+        if footprint > self.budget {
+            self.reserved == 0
+        } else {
+            self.oversized_waiting == 0 && self.reserved + footprint <= self.budget
+        }
+    }
+
+    /// Whether another reader may start within the cap on helpers: each
+    /// entry, loading or open, is one, and so is each reader stopping.
+    fn under_cap(&self) -> bool {
+        self.entries.len() + self.stopping < self.limits.helpers
+    }
+
+    /// Takes the idle reader used least recently out, if any is idle.
+    fn take_idle(&mut self) -> Option<Stopping> {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.users == 0 && entry.loaded.is_some())
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())?;
+        self.take(&oldest)
+    }
+
+    /// Takes `key`'s entry out, to be stopped: its reservation and its place
+    /// among the helpers stay until [`Documents::stop`] gives them back.
+    fn take(&mut self, key: &Key) -> Option<Stopping> {
+        let entry = self.entries.remove(key)?;
+        self.stopping += 1;
+        Some(Stopping {
+            reader: entry.loaded.map(|loaded| loaded.reader),
+            footprint: entry.footprint,
+        })
+    }
+}
+
+/// The document in `bytes`, read from `path`, as `parser` parses it; or why
+/// it does not open, with the sentence a reader is told. A helper answers
+/// with these, so a file is refused in the same words wherever it opens.
+fn opened(
+    path: &Path,
+    bytes: Vec<u8>,
+    parser: &Parser<'_>,
+) -> Result<Box<dyn Document>, (NotOpened, String)> {
+    match guarded(|| parser(bytes)) {
+        Some(Ok(doc)) if doc.page_count() == 0 => Err((
+            NotOpened::NoPages,
+            format!("{}: a PDF with no pages", path.display()),
+        )),
+        Some(Ok(doc)) => Ok(doc),
+        Some(Err(Refusal::Password)) => Err((
+            NotOpened::Password,
+            format!(
+                "{}: this PDF needs a password to open, and taiyaku asks for none",
+                path.display()
+            ),
+        )),
+        Some(Err(Refusal::Unreadable(cause))) => Err((
+            NotOpened::Unreadable,
+            format!("{}: not a readable PDF: {cause}", path.display()),
+        )),
+        None => Err((
+            NotOpened::Unreadable,
+            format!(
+                "{}: not a readable PDF: the reader failed on it",
+                path.display()
+            ),
+        )),
+    }
 }
