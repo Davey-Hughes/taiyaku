@@ -96,8 +96,8 @@ public enum SourceCredentialResolver {
             }
             if trimmedUser.isEmpty {
                 return Resolution(
-                    effectiveCredentials: existing,
-                    shouldReplace: existing == nil
+                    effectiveCredentials: nil,
+                    shouldReplace: true
                 )
             }
             return Resolution(
@@ -350,6 +350,8 @@ public final class AppEnvironment {
     @ObservationIgnored private var progressSyncGeneration: [String: UInt64] = [:]
     @ObservationIgnored private var workDetailCache: [String: TaiyakuWorkDetail] = [:]
     @ObservationIgnored private var activePendingProgressSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRefreshCount: Int = 0
+    @ObservationIgnored private var isRefreshingAllSources: Bool = false
 
     public init(
         database: DatabaseManager,
@@ -567,9 +569,13 @@ public final class AppEnvironment {
     }
 
     public func refreshAllSources() async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
+        guard !isRefreshingAllSources else { return }
+        isRefreshingAllSources = true
+        beginRefresh()
+        defer {
+            isRefreshingAllSources = false
+            endRefresh()
+        }
 
         let currentSources = sources
         var firstError: String?
@@ -589,10 +595,20 @@ public final class AppEnvironment {
     }
 
     public func refreshSource(_ source: Source) async throws {
-        isRefreshing = true
-        defer { isRefreshing = false }
+        beginRefresh()
+        defer { endRefresh() }
         try await refreshSourceInternal(source)
         reloadFromStore()
+    }
+
+    private func beginRefresh() {
+        activeRefreshCount += 1
+        isRefreshing = activeRefreshCount > 0
+    }
+
+    private func endRefresh() {
+        activeRefreshCount = max(0, activeRefreshCount - 1)
+        isRefreshing = activeRefreshCount > 0
     }
 
     /// Refreshes a single source and surfaces any sync failure on `lastErrorMessage`.

@@ -168,6 +168,44 @@ struct AppUITests {
         #expect(keptKey.effectiveCredentials == existingKey)
     }
 
+    @Test("Switching from API key to Basic auth with empty fields clears the old API key")
+    func testSwitchAPIKeyToBasicWithEmptyFieldsClearsCredentials() {
+        let existingKey = SourceCredentials.apiKey("tyk_old_secret")
+
+        let switchedEmpty = SourceCredentialResolver.resolve(
+            mode: .basic,
+            apiKey: "",
+            username: "   ",
+            password: "",
+            existing: existingKey
+        )
+        #expect(switchedEmpty.effectiveCredentials == nil)
+        #expect(switchedEmpty.shouldReplace == true)
+
+        // Switching from nil to Basic auth with empty fields still yields nil + shouldReplace == true.
+        let fromNil = SourceCredentialResolver.resolve(
+            mode: .basic,
+            apiKey: "",
+            username: "",
+            password: "",
+            existing: nil
+        )
+        #expect(fromNil.effectiveCredentials == nil)
+        #expect(fromNil.shouldReplace == true)
+
+        // Preserving existing Basic credentials with both fields empty remains unchanged.
+        let existingBasic = SourceCredentials.basic(username: "alice", password: "pw")
+        let preservedBasic = SourceCredentialResolver.resolve(
+            mode: .basic,
+            apiKey: "",
+            username: "",
+            password: "",
+            existing: existingBasic
+        )
+        #expect(preservedBasic.effectiveCredentials == existingBasic)
+        #expect(preservedBasic.shouldReplace == false)
+    }
+
     @Test("Non-ASCII local CBZ filenames produce distinct seriesIDs and storage directories")
     @MainActor
     func testNonASCIILocalCBZImportDoesNotCollide() async throws {
@@ -355,6 +393,30 @@ struct AppUITests {
         #expect(keyA != nil)
         #expect(keyA != keyB)
         #expect(CoverImageCacheKey.cacheKey(url: nil, authHeader: authA) == nil)
+    }
+
+    @Test("CoverImageRequestBuilder bypasses URLCache and attaches Authorization header only when non-empty")
+    func testCoverImageRequestBuilderBypassesURLCacheAndSetsAuthHeader() {
+        let url = URL(string: "https://taiyaku.example.com/api/cover/42")!
+        let auth = SourceCredentials.apiKey("tyk_cover_secret").authorizationHeaderValue
+
+        let authed = CoverImageRequestBuilder.makeRequest(url: url, authHeader: auth)
+        #expect(authed.url == url)
+        #expect(authed.httpMethod == "GET")
+        #expect(authed.cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(authed.value(forHTTPHeaderField: "Authorization") == auth)
+
+        let unauthed = CoverImageRequestBuilder.makeRequest(url: url, authHeader: nil)
+        #expect(unauthed.httpMethod == "GET")
+        #expect(unauthed.cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(unauthed.value(forHTTPHeaderField: "Authorization") == nil)
+
+        let emptyAuth = CoverImageRequestBuilder.makeRequest(url: url, authHeader: "")
+        #expect(emptyAuth.cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(emptyAuth.value(forHTTPHeaderField: "Authorization") == nil)
+
+        #expect(CoverImageRequestBuilder.session.configuration.urlCache == nil)
+        #expect(CoverImageRequestBuilder.session.configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
     }
 
     @Test("Indexed OPDS volumes stream online via readingOrder, PSE, or manifest hydration and reset completed pages")
@@ -1232,6 +1294,74 @@ struct AppUITests {
         await bgFlush.value
         try await refreshB.value
         #expect(env.series.first?.unreadCount == 0)
+    }
+
+    @Test("Overlapping refreshSource calls keep isRefreshing true until all active refreshes finish")
+    @MainActor
+    func testOverlappingRefreshSourceCallsMaintainIsRefreshing() async throws {
+        let hostSlow = "refresh-slow-\(UUID().uuidString.lowercased()).local"
+        let hostFast = "refresh-fast-\(UUID().uuidString.lowercased()).local"
+        let (slowStartedStream, slowStartedCont) = AsyncStream<Void>.makeStream()
+        let allowSlowFinish = DispatchSemaphore(value: 0)
+        let emptyCatalogJSON = Data(#"{"series":[],"unfiled":[]}"#.utf8)
+
+        AppUITestURLProtocol.register(host: hostSlow) { request in
+            let url = try #require(request.url)
+            slowStartedCont.yield()
+            _ = allowSlowFinish.wait(timeout: .now() + 5)
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                emptyCatalogJSON
+            )
+        }
+        AppUITestURLProtocol.register(host: hostFast) { request in
+            let url = try #require(request.url)
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                emptyCatalogJSON
+            )
+        }
+        defer {
+            slowStartedCont.finish()
+            AppUITestURLProtocol.unregister(host: hostSlow)
+            AppUITestURLProtocol.unregister(host: hostFast)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            userDefaults: defaults,
+            urlSession: session
+        )
+        let sourceSlow = Source(id: "tyk-slow", kind: .taiyaku, name: "Slow", baseURL: URL(string: "https://\(hostSlow)")!)
+        let sourceFast = Source(id: "tyk-fast", kind: .taiyaku, name: "Fast", baseURL: URL(string: "https://\(hostFast)")!)
+        try env.catalogStore.upsertSources([sourceSlow, sourceFast])
+        env.reloadFromStore()
+
+        #expect(env.isRefreshing == false)
+
+        var slowIterator = slowStartedStream.makeAsyncIterator()
+        let slowTask = Task { @MainActor in
+            try await env.refreshSource(sourceSlow)
+        }
+        _ = await slowIterator.next()
+        #expect(env.isRefreshing == true)
+
+        // Complete a second overlapping refreshSource while the first is still blocked.
+        try await env.refreshSource(sourceFast)
+        #expect(env.isRefreshing == true)
+
+        allowSlowFinish.signal()
+        try await slowTask.value
+        #expect(env.isRefreshing == false)
     }
 }
 

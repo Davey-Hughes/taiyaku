@@ -433,6 +433,67 @@ struct SpreadLayoutTests {
         #expect(await coordinator.inFlightKeys.isEmpty)
     }
 
+    @Test func testCellLoadTaskTrackerGuardsStaleDidEndDisplayingAndCompletion() async {
+        var tracker = CellLoadTaskTracker<IndexPath>()
+        let indexPath = IndexPath(indexes: [0, 3])
+        let tokenA = UUID()
+        let tokenB = UUID()
+
+        let taskA = Task<Void, Never> {
+            try? await Task.sleep(for: .seconds(60))
+        }
+        tracker.register(for: indexPath, token: tokenA, task: taskA)
+        #expect(tracker.activeToken(for: indexPath) == tokenA)
+        #expect(tracker.count == 1)
+
+        // Re-configuring the same indexPath with a new cell token cancels taskA and tracks taskB.
+        let taskB = Task<Void, Never> {
+            try? await Task.sleep(for: .seconds(60))
+        }
+        tracker.register(for: indexPath, token: tokenB, task: taskB)
+        #expect(taskA.isCancelled)
+        #expect(!taskB.isCancelled)
+        #expect(tracker.activeToken(for: indexPath) == tokenB)
+
+        // Late didEndDisplaying from the old cell (tokenA) must NOT cancel or remove taskB.
+        let canceledStale = tracker.cancelIfMatching(for: indexPath, token: tokenA)
+        #expect(canceledStale == false)
+        #expect(!taskB.isCancelled)
+        #expect(tracker.activeToken(for: indexPath) == tokenB)
+
+        // Late completion cleanup from taskA must NOT remove taskB.
+        let completedStale = tracker.completeIfMatching(for: indexPath, token: tokenA)
+        #expect(completedStale == false)
+        #expect(tracker.activeToken(for: indexPath) == tokenB)
+
+        // Matching didEndDisplaying (tokenB) cancels and removes taskB.
+        let canceledActive = tracker.cancelIfMatching(for: indexPath, token: tokenB)
+        #expect(canceledActive == true)
+        #expect(taskB.isCancelled)
+        #expect(tracker.activeToken(for: indexPath) == nil)
+        #expect(tracker.count == 0)
+
+        // Matching completion removes entry without canceling the task.
+        let tokenC = UUID()
+        let taskC = Task<Void, Never> {}
+        tracker.register(for: indexPath, token: tokenC, task: taskC)
+        let completedActive = tracker.completeIfMatching(for: indexPath, token: tokenC)
+        #expect(completedActive == true)
+        #expect(!taskC.isCancelled)
+        #expect(tracker.count == 0)
+
+        // cancelAll cancels and clears all active tasks.
+        let otherIndexPath = IndexPath(indexes: [0, 4])
+        let taskD = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
+        let taskE = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
+        tracker.register(for: indexPath, token: UUID(), task: taskD)
+        tracker.register(for: otherIndexPath, token: UUID(), task: taskE)
+        tracker.cancelAll()
+        #expect(taskD.isCancelled)
+        #expect(taskE.isCancelled)
+        #expect(tracker.count == 0)
+    }
+
     #if canImport(UIKit)
     @Test @MainActor func testReaderControllerDoesNotEmitProgressOnInitialLayoutOrReconcileJump() throws {
         let png = try makePNG(width: 20, height: 30)
