@@ -30,7 +30,7 @@ private final class ReaderControllerBridge {
     }
 
     func toggleHUD() {
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withAnimation(.easeOut(duration: 0.12)) {
             showHUD.toggle()
         }
     }
@@ -80,6 +80,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let initialEditionKey: String?
     let initialPage: Int
     let initialPreferences: ReaderPreferences
+    let instantPageTurns: Bool
     let workDetail: TaiyakuWorkDetail?
     let reconciledTarget: ReconciledReaderTarget?
     let providerFactory: @MainActor (Edition) -> (any PageProvider)?
@@ -103,6 +104,8 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             editionMapper: editionMapper
         )
 
+        controller.instantPageTurns = instantPageTurns
+
         bridge.controller = controller
         bridge.update(from: controller.currentSnapshot)
 
@@ -121,6 +124,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: MangaReaderViewController, context: Context) {
+        uiViewController.instantPageTurns = instantPageTurns
         uiViewController.updateConfiguration(
             editions: editions,
             workDetail: workDetail,
@@ -162,9 +166,11 @@ public struct MangaReaderView: View {
     private let editionMapper: EditionPageMapper?
     private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     private let onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)?
+    private let onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)?
     private let onDismiss: (@MainActor () -> Void)?
 
     @State private var bridge: ReaderControllerBridge
+    @State private var instantPageTurns: Bool
 
     public init(
         volume: Volume,
@@ -172,12 +178,14 @@ public struct MangaReaderView: View {
         initialEditionKey: String? = nil,
         initialPage: Int = 0,
         initialPreferences: ReaderPreferences = .default,
+        initialInstantPageTurns: Bool? = nil,
         workDetail: TaiyakuWorkDetail? = nil,
         reconciledTarget: ReconciledReaderTarget? = nil,
         providerFactory: @escaping @MainActor (Edition) -> (any PageProvider)?,
         editionMapper: EditionPageMapper? = nil,
         onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
         onPreferencesChange: (@MainActor (ReaderPreferences) -> Void)? = nil,
+        onInstantPageTurnsChanged: (@MainActor (Bool) -> Void)? = nil,
         onDismiss: (@MainActor () -> Void)? = nil
     ) {
         self.volume = volume
@@ -191,6 +199,7 @@ public struct MangaReaderView: View {
         self.editionMapper = editionMapper
         self.onProgressChange = onProgressChange
         self.onPreferencesChange = onPreferencesChange
+        self.onInstantPageTurnsChanged = onInstantPageTurnsChanged
         self.onDismiss = onDismiss
 
         let resolvedEdition = editions.first(where: { $0.key == initialEditionKey })
@@ -208,6 +217,9 @@ public struct MangaReaderView: View {
             regroupOffset: initialPreferences.regroupPagesDefault
         )
         _bridge = State(initialValue: ReaderControllerBridge(initialSnapshot: initialSnapshot))
+        _instantPageTurns = State(
+            initialValue: initialInstantPageTurns ?? initialPreferences.instantPageTurns
+        )
     }
 
     public var body: some View {
@@ -220,6 +232,7 @@ public struct MangaReaderView: View {
                 initialEditionKey: initialEditionKey,
                 initialPage: initialPage,
                 initialPreferences: initialPreferences,
+                instantPageTurns: instantPageTurns,
                 workDetail: workDetail,
                 reconciledTarget: reconciledTarget,
                 providerFactory: providerFactory,
@@ -377,13 +390,15 @@ public struct MangaReaderView: View {
                 }
             }
 
-            HStack(spacing: 12) {
-                directionButton
-                layoutModeMenu
-                if bridge.snapshot.layoutMode == .doubleSpread {
-                    regroupButton
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    directionButton
+                    layoutModeMenu
+                    instantPageTurnsButton
+                    if bridge.snapshot.layoutMode == .doubleSpread {
+                        regroupButton
+                    }
                 }
-                Spacer()
             }
         }
         .padding(.horizontal, 16)
@@ -437,6 +452,29 @@ public struct MangaReaderView: View {
         .accessibilityLabel("Layout Mode")
     }
 
+    private var instantPageTurnsButton: some View {
+        let active = instantPageTurns
+        return Button {
+            let next = !active
+            instantPageTurns = next
+            bridge.controller?.instantPageTurns = next
+            onInstantPageTurnsChanged?(next)
+            notifyPreferencesChange(instantPageTurns: next)
+        } label: {
+            Label(
+                "Instant",
+                systemImage: active ? "bolt.fill" : "bolt"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(active ? Color.black : Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(active ? Color.white : Color.white.opacity(0.14), in: Capsule())
+        }
+        .accessibilityLabel("Instant Page Turns")
+        .accessibilityValue(active ? "On" : "Off")
+    }
+
     private var regroupButton: some View {
         let active = bridge.snapshot.regroupOffset
         return Button {
@@ -487,13 +525,15 @@ public struct MangaReaderView: View {
     private func notifyPreferencesChange(
         direction: ReadingDirection? = nil,
         layoutMode: PageLayoutMode? = nil,
-        regroupOffset: Bool? = nil
+        regroupOffset: Bool? = nil,
+        instantPageTurns: Bool? = nil
     ) {
         guard let onPreferencesChange else { return }
         var updated = initialPreferences
         updated.readingDirection = direction ?? bridge.snapshot.readingDirection
         updated.layoutMode = layoutMode ?? bridge.snapshot.layoutMode
         updated.regroupPagesDefault = regroupOffset ?? bridge.snapshot.regroupOffset
+        updated.instantPageTurns = instantPageTurns ?? self.instantPageTurns
         onPreferencesChange(updated)
     }
 

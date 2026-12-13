@@ -26,12 +26,32 @@ public enum TaiyakuCredentials: Sendable, Hashable, Codable {
 }
 
 /// Errors raised by `TaiyakuClient` and `TaiyakuRemotePageProvider`.
-public enum TaiyakuAPIError: Error, Sendable, Equatable {
+public enum TaiyakuAPIError: Error, LocalizedError, Sendable, Equatable {
     case invalidURL(String)
     case invalidResponse
     case unauthorized
     case httpStatus(Int, String)
     case pageOutOfBounds(index: Int, pageCount: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let raw):
+            return "Invalid Taiyaku server URL: \(raw)"
+        case .invalidResponse:
+            return "Received an invalid response from the Taiyaku server."
+        case .unauthorized:
+            return "Authentication failed. Please check your API key or credentials."
+        case .httpStatus(let code, let body):
+            let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return "Taiyaku server returned HTTP \(code)."
+            }
+            let snippet = trimmed.count > 200 ? String(trimmed.prefix(200)) + "…" : trimmed
+            return "Taiyaku server returned HTTP \(code): \(snippet)"
+        case .pageOutOfBounds(let index, let pageCount):
+            return "Page index \(index) is out of bounds for \(pageCount) pages."
+        }
+    }
 }
 
 /// HTTP client for a native `taiyaku serve` instance.
@@ -296,6 +316,7 @@ public struct TaiyakuClient: Sendable {
             }
         }
 
+        let syncTimestamp = Date()
         var seriesList: [Series] = []
         var volumes: [Volume] = []
         var allEditions: [Edition] = []
@@ -336,7 +357,8 @@ public struct TaiyakuClient: Sendable {
                     title: detail.series.title,
                     coverURL: coverURL,
                     volumeCount: volumeCount,
-                    unreadCount: unreadCount
+                    unreadCount: unreadCount,
+                    updatedAt: syncTimestamp
                 )
             )
         }
@@ -356,7 +378,8 @@ public struct TaiyakuClient: Sendable {
                     title: workCard.title,
                     coverURL: volume.coverURL,
                     volumeCount: 1,
-                    unreadCount: workCard.unread ? 1 : 0
+                    unreadCount: workCard.unread ? 1 : 0,
+                    updatedAt: syncTimestamp
                 )
             )
             volumes.append(volume)
@@ -400,6 +423,7 @@ public struct TaiyakuClient: Sendable {
         _ workSummaries: [TaiyakuWorkSummaryDTO],
         sourceID: String
     ) -> (series: [Series], volumes: [Volume], editions: [Edition]) {
+        let syncTimestamp = Date()
         var seriesList: [Series] = []
         var seriesIDByExactTitle: [String: String] = [:]
         var seriesIDByLowerTitle: [String: String] = [:]
@@ -419,6 +443,7 @@ public struct TaiyakuClient: Sendable {
                 fallbackTitle: summary.title,
                 fallbackCoverURL: coverURL,
                 unread: false,
+                syncTimestamp: syncTimestamp,
                 seriesList: &seriesList,
                 seriesIDByExactTitle: &seriesIDByExactTitle,
                 seriesIDByLowerTitle: &seriesIDByLowerTitle,
@@ -534,6 +559,7 @@ public struct TaiyakuClient: Sendable {
         fallbackTitle: String,
         fallbackCoverURL: URL?,
         unread: Bool,
+        syncTimestamp: Date,
         seriesList: inout [Series],
         seriesIDByExactTitle: inout [String: String],
         seriesIDByLowerTitle: inout [String: String],
@@ -562,7 +588,8 @@ public struct TaiyakuClient: Sendable {
                 title: name,
                 coverURL: fallbackCoverURL,
                 volumeCount: 1,
-                unreadCount: unread ? 1 : 0
+                unreadCount: unread ? 1 : 0,
+                updatedAt: syncTimestamp
             )
             seriesIndexByID[synthesizedID] = seriesList.count
             seriesList.append(synthesized)
@@ -580,7 +607,8 @@ public struct TaiyakuClient: Sendable {
                 title: fallbackTitle,
                 coverURL: fallbackCoverURL,
                 volumeCount: 1,
-                unreadCount: unread ? 1 : 0
+                unreadCount: unread ? 1 : 0,
+                updatedAt: syncTimestamp
             )
             seriesIndexByID[standaloneID] = seriesList.count
             seriesList.append(standalone)

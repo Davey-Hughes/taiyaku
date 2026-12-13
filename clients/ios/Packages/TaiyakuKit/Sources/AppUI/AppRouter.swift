@@ -477,6 +477,21 @@ public final class AppEnvironment {
         return false
     }
 
+    public func preferredCoverURL(for record: DownloadRecord, fallback: URL?) -> URL? {
+        downloadManager.thumbnailURL(
+            sourceID: record.sourceID,
+            volumeID: record.volumeID,
+            editionKey: record.editionKey
+        ) ?? fallback
+    }
+
+    public func preferredCoverURL(for volume: Volume) -> URL? {
+        downloadManager.localThumbnailURL(
+            forVolumeID: volume.id,
+            preferredEditionKey: volume.progress?.editionKey ?? volume.editions.first(where: \.isDefault)?.key
+        ) ?? volume.coverURL
+    }
+
     // MARK: - Source Management & Sync
 
     public func testConnection(
@@ -492,6 +507,17 @@ public final class AppEnvironment {
                 session: urlSession
             )
             let catalog = try await client.fetchCatalog(sourceID: "connection-test")
+            let volumesBySeriesID = Dictionary(grouping: catalog.volumes, by: \.seriesID)
+            let comicSeriesCount = catalog.series.filter { series in
+                guard let volumes = volumesBySeriesID[series.id], !volumes.isEmpty else {
+                    return true
+                }
+                return volumes.contains { $0.mediaKind != .epub }
+            }.count
+            let epubOnlySeriesCount = catalog.series.count - comicSeriesCount
+            if epubOnlySeriesCount > 0 {
+                return "Connected • \(comicSeriesCount) comic series (\(epubOnlySeriesCount) EPUB hidden in v1)"
+            }
             return "Connected • \(catalog.series.count) series"
         case .opds:
             let adapter = OPDSAdapter(session: urlSession)
@@ -863,6 +889,64 @@ public final class AppEnvironment {
             editionKey: editionKey
         )
         reloadFromStore()
+    }
+
+    public func deleteDownloads(ids: [String]) throws {
+        defer { reloadFromStore() }
+        try downloadManager.deleteDownloads(ids: ids)
+    }
+
+    public func openDownloadedRecord(_ record: DownloadRecord, catalogVolume: Volume? = nil) {
+        if let catalogVolume {
+            openReader(volume: catalogVolume, editionKey: record.editionKey)
+            return
+        }
+        guard case let .completed(rawLocalPath, byteSize) = record.state else {
+            return
+        }
+        let resolvedPath = rawLocalPath.isEmpty
+            ? downloadManager.destinationURL(
+                sourceID: record.sourceID,
+                volumeID: record.volumeID,
+                editionKey: record.editionKey
+            ).path
+            : rawLocalPath
+        let archiveURL = URL(fileURLWithPath: resolvedPath)
+        let pageCount = (try? CBZArchiveReader(fileURL: archiveURL).pageCount) ?? 0
+        let edition = Edition(
+            id: "\(record.volumeID):\(record.editionKey)",
+            key: record.editionKey,
+            label: record.editionKey == "default" ? "CBZ" : record.editionKey,
+            pageCount: pageCount,
+            isDefault: true,
+            mediaKind: .comic,
+            downloadState: .completed(localPath: resolvedPath, byteSize: byteSize),
+            volumeID: record.volumeID,
+            remoteURL: record.remoteURL ?? archiveURL
+        )
+        let coverURL = preferredCoverURL(for: record, fallback: nil)
+        let fallbackTitle = archiveURL.deletingPathExtension().lastPathComponent
+        let title = record.volumeID.isEmpty ? fallbackTitle : record.volumeID
+        let syntheticVolume = Volume(
+            id: record.volumeID,
+            sourceID: record.sourceID,
+            seriesID: "\(record.sourceID):offline-downloads",
+            title: title,
+            coverURL: coverURL,
+            mediaKind: .comic,
+            editions: [edition]
+        )
+        let saved = try? progressStore.fetchProgress(volumeID: record.volumeID, editionKey: record.editionKey)
+        let initialPage = saved.map { $0.isCompleted ? 0 : max(0, $0.pageIndex) } ?? 0
+        activeReaderSession = ReaderSession(
+            volume: syntheticVolume,
+            editions: [edition],
+            initialEditionKey: record.editionKey,
+            initialPage: initialPage,
+            explicitEditionKey: record.editionKey,
+            explicitPage: nil,
+            source: source(id: record.sourceID)
+        )
     }
 
     public func totalDownloadedBytes() -> Int64 {
@@ -1840,6 +1924,7 @@ private struct ReaderPresentationView: View {
                     initialEditionKey: resolvedEditionKey,
                     initialPage: resolvedInitialPage,
                     initialPreferences: environment.preferences,
+                    initialInstantPageTurns: environment.preferences.instantPageTurns,
                     workDetail: workDetail,
                     reconciledTarget: reconciledTarget,
                     providerFactory: { edition in
@@ -1854,6 +1939,9 @@ private struct ReaderPresentationView: View {
                     },
                     onPreferencesChange: { updated in
                         environment.preferences = updated
+                    },
+                    onInstantPageTurnsChanged: { updated in
+                        environment.preferences.instantPageTurns = updated
                     },
                     onDismiss: {
                         flushPendingUserProgressIfNeeded()

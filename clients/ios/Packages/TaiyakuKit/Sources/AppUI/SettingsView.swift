@@ -40,10 +40,12 @@ public struct SettingsView: View {
                 }
 
                 Toggle("Regroup Spreads by Default", isOn: $env.preferences.regroupPagesDefault)
+
+                Toggle("Instant Page Turns", isOn: $env.preferences.instantPageTurns)
             } header: {
                 Text("Reader Defaults")
             } footer: {
-                Text("Regrouping shifts 2-page spreads by one page so cover-less volumes pair spreads cleanly.")
+                Text("Instant page turns disable slide animations when tapping to turn pages. Regrouping shifts 2-page spreads by one page so cover-less volumes pair spreads cleanly.")
             }
 
             Section {

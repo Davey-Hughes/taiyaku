@@ -8,7 +8,7 @@ public enum OPDSVersion: String, Sendable, Hashable, Codable {
 }
 
 /// Errors raised by OPDS parsing, fetching, normalization, and page streaming.
-public enum OPDSError: Error, Sendable, Equatable {
+public enum OPDSError: Error, LocalizedError, Sendable, Equatable {
     case invalidURL(String)
     case invalidResponse
     case unauthorized
@@ -17,6 +17,32 @@ public enum OPDSError: Error, Sendable, Equatable {
     case unsupportedFormat
     case pageOutOfBounds(index: Int, pageCount: Int)
     case missingStreamTemplate
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let raw):
+            return "Invalid OPDS URL: \(raw)"
+        case .invalidResponse:
+            return "Received an invalid response from the OPDS server."
+        case .unauthorized:
+            return "Authentication failed. Please check your OPDS credentials."
+        case .httpStatus(let code, let body):
+            let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return "OPDS server returned HTTP \(code)."
+            }
+            let snippet = trimmed.count > 200 ? String(trimmed.prefix(200)) + "…" : trimmed
+            return "OPDS server returned HTTP \(code): \(snippet)"
+        case .invalidFeed(let message):
+            return "Invalid OPDS feed: \(message)"
+        case .unsupportedFormat:
+            return "Unsupported OPDS feed format."
+        case .pageOutOfBounds(let index, let pageCount):
+            return "Page index \(index) is out of bounds for \(pageCount) pages."
+        case .missingStreamTemplate:
+            return "Publication does not provide a page streaming endpoint or reading order."
+        }
+    }
 }
 
 /// Normalized OPDS link shared between OPDS 2.0 JSON and OPDS 1.2 Atom XML feeds.

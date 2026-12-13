@@ -1363,6 +1363,620 @@ struct AppUITests {
         try await slowTask.value
         #expect(env.isRefreshing == false)
     }
+
+    @Test("OPDSNavigationLinkFilter strips self links, normalized feed URLs, and duplicate hrefs")
+    func testOPDSNavigationLinkFilterFiltersSelfLinksAndDeduplicates() throws {
+        let currentFeedURL = URL(string: "https://Komga.Example.COM/opds/v2/catalog/")!
+        let feedSelfURL = URL(string: "https://komga.example.com/opds/v2/recommended")!
+
+        // Normalization lowercases scheme/host, strips trailing slash on non-root paths, normalizes empty path to "/", and strips fragments.
+        #expect(
+            OPDSNavigationLinkFilter.normalizedURLString(URL(string: "HTTPS://KOMGA.LOCAL/opds/v2/catalog/#top")!)
+                == "https://komga.local/opds/v2/catalog"
+        )
+        #expect(
+            OPDSNavigationLinkFilter.normalizedURLString(URL(string: "https://KOMGA.LOCAL")!)
+                == "https://komga.local/"
+        )
+        #expect(
+            OPDSNavigationLinkFilter.normalizedURLString(URL(string: "https://komga.local/#section")!)
+                == "https://komga.local/"
+        )
+
+        let relSelfLink = OPDSLink(
+            href: URL(string: "https://komga.example.com/opds/v2/other")!,
+            title: "Self Rel",
+            rels: ["self"]
+        )
+        let matchingFeedURLLink = OPDSLink(
+            href: URL(string: "https://komga.example.com/opds/v2/catalog#frag")!,
+            title: "Catalog Again",
+            rels: ["subsection"]
+        )
+        let matchingFeedSelfLink = OPDSLink(
+            href: URL(string: "HTTPS://KOMGA.EXAMPLE.COM/opds/v2/recommended/")!,
+            title: "Recommended",
+            rels: ["subsection"]
+        )
+        let librariesLink = OPDSLink(
+            href: URL(string: "https://komga.example.com/opds/v2/libraries")!,
+            title: "Libraries",
+            rels: ["subsection"]
+        )
+        let duplicateLibrariesLink = OPDSLink(
+            href: URL(string: "https://KOMGA.EXAMPLE.COM/opds/v2/libraries/")!,
+            title: "Libraries Duplicate",
+            rels: ["subsection"]
+        )
+        let seriesLink = OPDSLink(
+            href: URL(string: "https://komga.example.com/opds/v2/series?page=1")!,
+            title: "All Series",
+            rels: ["subsection"]
+        )
+
+        #expect(OPDSNavigationLinkFilter.isSelfLink(relSelfLink, currentFeedURL: currentFeedURL, feedSelfURL: feedSelfURL))
+        #expect(OPDSNavigationLinkFilter.isSelfLink(matchingFeedURLLink, currentFeedURL: currentFeedURL, feedSelfURL: feedSelfURL))
+        #expect(OPDSNavigationLinkFilter.isSelfLink(matchingFeedSelfLink, currentFeedURL: currentFeedURL, feedSelfURL: feedSelfURL))
+        #expect(!OPDSNavigationLinkFilter.isSelfLink(librariesLink, currentFeedURL: currentFeedURL, feedSelfURL: feedSelfURL))
+        #expect(!OPDSNavigationLinkFilter.isSelfLink(seriesLink, currentFeedURL: currentFeedURL, feedSelfURL: nil))
+
+        let filtered = OPDSNavigationLinkFilter.navigableLinks(
+            from: [
+                relSelfLink,
+                matchingFeedURLLink,
+                librariesLink,
+                matchingFeedSelfLink,
+                duplicateLibrariesLink,
+                seriesLink,
+            ],
+            currentFeedURL: currentFeedURL,
+            feedSelfURL: feedSelfURL
+        )
+        #expect(filtered.map(\.title) == ["Libraries", "All Series"])
+
+        // Ancestor URLs already on the navigation stack (e.g. Recommended -> Browse -> Recommended)
+        // must also be filtered out so multi-hop cycles cannot nest infinitely.
+        let browseURL = URL(string: "https://komga.example.com/opds/v2/libraries")!
+        let nextAncestors = OPDSNavigationLinkFilter.nextAncestorURLs(
+            from: [],
+            currentFeedURL: currentFeedURL,
+            feedSelfURL: feedSelfURL
+        )
+        let backToRecommended = OPDSLink(
+            href: URL(string: "https://komga.example.com/opds/v2/catalog")!,
+            title: "Recommended",
+            rels: ["subsection"]
+        )
+        let backToRecommendedSelf = OPDSLink(
+            href: URL(string: "https://komga.example.com/opds/v2/recommended/")!,
+            title: "Recommended (Self)",
+            rels: ["subsection"]
+        )
+        let mangaLibrary = OPDSLink(
+            href: URL(string: "https://komga.example.com/opds/v2/libraries/1")!,
+            title: "Manga",
+            rels: ["subsection"]
+        )
+        let childFiltered = OPDSNavigationLinkFilter.navigableLinks(
+            from: [backToRecommended, backToRecommendedSelf, librariesLink, mangaLibrary],
+            currentFeedURL: browseURL,
+            feedSelfURL: nil,
+            ancestorURLs: nextAncestors
+        )
+        #expect(childFiltered.map(\.title) == ["Manga"])
+    }
+
+    @Test("OPDSRootSectionTabs builds in-place top-level switcher tabs and excludes them from nested rows")
+    func testOPDSRootSectionTabsBuildsSwitcherTabsWithoutNesting() throws {
+        let rootURL = URL(string: "https://komga.example.com/opds/v2/catalog")!
+        let browseURL = URL(string: "https://komga.example.com/opds/v2/libraries")!
+        let seriesURL = URL(string: "https://komga.example.com/opds/v2/series")!
+        let mangaURL = URL(string: "https://komga.example.com/opds/v2/libraries/1")!
+
+        // Case 1: Komga-style root feed whose navigation already contains Recommended (root) + Browse.
+        let komgaRoot = OPDSFeed(
+            title: "Komga",
+            baseURL: rootURL,
+            links: [OPDSLink(href: rootURL, rels: ["self"])],
+            navigation: [
+                OPDSLink(href: rootURL, title: "Recommended", rels: ["subsection"]),
+                OPDSLink(href: browseURL, title: "Browse", rels: ["subsection"]),
+                OPDSLink(href: browseURL, title: "Browse Duplicate", rels: ["subsection"]),
+            ],
+            groups: [OPDSGroup(title: "Keep Reading")]
+        )
+        let komgaTabs = OPDSRootSectionTabs.buildTabs(rootFeedURL: rootURL, rootFeed: komgaRoot)
+        #expect(komgaTabs.map(\.title) == ["Recommended", "Browse"])
+        #expect(OPDSRootSectionTabs.isActiveTab(komgaTabs[0], activeFeedURL: rootURL, feedSelfURL: rootURL))
+        #expect(!OPDSRootSectionTabs.isActiveTab(komgaTabs[1], activeFeedURL: rootURL, feedSelfURL: rootURL))
+
+        // Switching to Browse keeps tab URLs out of in-list navigation rows so only real child items remain.
+        let tabURLs = OPDSRootSectionTabs.normalizedURLSet(for: komgaTabs)
+        let browseListItems = OPDSNavigationLinkFilter.navigableLinks(
+            from: [
+                OPDSLink(href: rootURL, title: "Recommended", rels: ["subsection"]),
+                OPDSLink(href: browseURL, title: "Browse", rels: ["subsection"]),
+                OPDSLink(href: mangaURL, title: "Manga", rels: ["subsection"]),
+            ],
+            currentFeedURL: browseURL,
+            feedSelfURL: browseURL,
+            ancestorURLs: tabURLs
+        )
+        #expect(browseListItems.map(\.title) == ["Manga"])
+
+        // Case 2: Root feed with groups/publications whose navigation omits the root URL prepends a Home/title tab.
+        let omittedRoot = OPDSFeed(
+            title: "Catalog",
+            baseURL: rootURL,
+            links: [OPDSLink(href: rootURL, rels: ["self"])],
+            navigation: [
+                OPDSLink(href: browseURL, title: "Libraries", rels: ["subsection"]),
+                OPDSLink(href: seriesURL, title: "All Series", rels: ["subsection"]),
+            ],
+            groups: [OPDSGroup(title: "Keep Reading")]
+        )
+        let prependedTabs = OPDSRootSectionTabs.buildTabs(rootFeedURL: rootURL, rootFeed: omittedRoot)
+        #expect(prependedTabs.map(\.title) == ["Catalog", "Libraries", "All Series"])
+
+        // Case 3: Pure navigation-directory root (e.g. OPDS 1.2 root with only navigation links
+        // and no root self-tab or inline content) returns no switcher tabs so links stay in the list.
+        let navDirectoryRoot = OPDSFeed(
+            title: "Library Directory",
+            baseURL: rootURL,
+            links: [OPDSLink(href: rootURL, rels: ["self"])],
+            navigation: [
+                OPDSLink(href: browseURL, title: "Libraries", rels: ["subsection"]),
+                OPDSLink(href: seriesURL, title: "All Series", rels: ["subsection"]),
+            ]
+        )
+        #expect(OPDSRootSectionTabs.buildTabs(rootFeedURL: rootURL, rootFeed: navDirectoryRoot).isEmpty)
+
+        // Case 4: Flat feed with no navigation links produces no section tabs.
+        let flatFeed = OPDSFeed(title: "Flat", baseURL: rootURL)
+        #expect(OPDSRootSectionTabs.buildTabs(rootFeedURL: rootURL, rootFeed: flatFeed).isEmpty)
+    }
+
+    @Test("OPDSRootSectionTabs.shouldLoadFeed avoids reloading an already loaded feed on reappear")
+    func testOPDSRootSectionTabsShouldLoadFeedPolicy() {
+        let rootURL = URL(string: "https://komga.example.com/opds/v2/catalog")!
+        let browseURL = URL(string: "https://komga.example.com/opds/v2/libraries")!
+
+        // Initial load (no feed loaded yet).
+        #expect(OPDSRootSectionTabs.shouldLoadFeed(hasLoadedFeed: false, loadedFeedURL: nil, activeFeedURL: rootURL))
+        // Reappear when the same feed is already loaded: skip reload.
+        #expect(!OPDSRootSectionTabs.shouldLoadFeed(hasLoadedFeed: true, loadedFeedURL: rootURL, activeFeedURL: rootURL))
+        // Switching to a different tab URL: reload.
+        #expect(OPDSRootSectionTabs.shouldLoadFeed(hasLoadedFeed: true, loadedFeedURL: rootURL, activeFeedURL: browseURL))
+        // Previous load failed (feed is nil even if URL was recorded): reload.
+        #expect(OPDSRootSectionTabs.shouldLoadFeed(hasLoadedFeed: false, loadedFeedURL: rootURL, activeFeedURL: rootURL))
+    }
+
+    @Test("Taiyaku testConnection reports comic series count and hidden EPUB series count")
+    @MainActor
+    func testTaiyakuTestConnectionReportsComicAndHiddenEPUBCounts() async throws {
+        let host = "taiyaku-conn-\(UUID().uuidString.lowercased()).local"
+        let includeEPUB = AppUITestBox(true)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/series" {
+                let seriesArray: String
+                if includeEPUB.get() {
+                    seriesArray = """
+                    [
+                      { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
+                      { "id": 2, "title": "Light Novel Series", "works": 1, "editions": 1, "aligned": 0, "added": 101, "unread": 1 },
+                      { "id": 3, "title": "Mixed Series", "works": 2, "editions": 2, "aligned": 0, "added": 102, "unread": 2 }
+                    ]
+                    """
+                } else {
+                    seriesArray = """
+                    [
+                      { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
+                      { "id": 3, "title": "Mixed Series", "works": 1, "editions": 1, "aligned": 0, "added": 102, "unread": 1 }
+                    ]
+                    """
+                }
+                let json = """
+                { "series": \(seriesArray), "unfiled": [] }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            if url.path == "/api/library/series/1" {
+                let json = """
+                {
+                  "series": { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
+                  "works": [
+                    {
+                      "id": 10, "slug": "manga-1", "title": "Manga 1", "volume": 1,
+                      "aligned": false, "pages": 20, "opens": "raw", "unread": true,
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 20, "missing": 0 }]
+                    }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            if url.path == "/api/library/series/2" {
+                let json = """
+                {
+                  "series": { "id": 2, "title": "Light Novel Series", "works": 1, "editions": 1, "aligned": 0, "added": 101, "unread": 1 },
+                  "works": [
+                    {
+                      "id": 20, "slug": "novel-1", "title": "Novel 1", "volume": 1,
+                      "aligned": false, "pages": 300, "opens": "epub", "unread": true,
+                      "editions": [{ "key": "epub", "label": "EPUB", "members": 1, "pages": 300, "missing": 0, "book": true }]
+                    }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            if url.path == "/api/library/series/3" {
+                let worksJSON: String
+                if includeEPUB.get() {
+                    worksJSON = """
+                    [
+                      {
+                        "id": 30, "slug": "mixed-manga", "title": "Mixed Comic", "volume": 1,
+                        "aligned": false, "pages": 25, "opens": "raw", "unread": true,
+                        "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 25, "missing": 0 }]
+                      },
+                      {
+                        "id": 31, "slug": "mixed-novel", "title": "Mixed Novel", "volume": 2,
+                        "aligned": false, "pages": 150, "opens": "epub", "unread": true,
+                        "editions": [{ "key": "epub", "label": "EPUB", "members": 1, "pages": 150, "missing": 0, "book": true }]
+                      }
+                    ]
+                    """
+                } else {
+                    worksJSON = """
+                    [
+                      {
+                        "id": 30, "slug": "mixed-manga", "title": "Mixed Comic", "volume": 1,
+                        "aligned": false, "pages": 25, "opens": "raw", "unread": true,
+                        "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 25, "missing": 0 }]
+                      }
+                    ]
+                    """
+                }
+                let json = """
+                {
+                  "series": { "id": 3, "title": "Mixed Series", "works": 2, "editions": 2, "aligned": 0, "added": 102, "unread": 2 },
+                  "works": \(worksJSON)
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let baseURL = URL(string: "https://\(host)")!
+
+        // Mixed catalog: 2 comic series (series 1 + mixed series 3) and 1 EPUB-only series (series 2).
+        let mixedSummary = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
+        #expect(mixedSummary == "Connected • 2 comic series (1 EPUB hidden in v1)")
+
+        // Comic-only catalog: 2 comic series, 0 EPUB-only series.
+        includeEPUB.set(false)
+        let comicOnlySummary = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
+        #expect(comicOnlySummary == "Connected • 2 series")
+    }
+
+    @Test("preferredCoverURL returns local thumbnail when downloaded and falls back to remote URL otherwise")
+    @MainActor
+    func testPreferredCoverURLUsesLocalThumbnailWhenDownloaded() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-thumb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = CapturingTransport()
+        let tempManager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot
+        )
+
+        let archiveURL = tempManager.destinationURL(sourceID: "src-1", volumeID: "vol-1", editionKey: "jp")
+        try FileManager.default.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeMinimalCBZ(at: archiveURL)
+        let thumbURL = DownloadManager.thumbnailURL(forArchiveURL: archiveURL)
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: thumbURL)
+
+        let remoteDownloadURL = URL(string: "https://example.com/vol-1/jp.cbz")!
+        try downloadStore.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-1",
+            editionKey: "jp",
+            remoteURL: remoteDownloadURL
+        )
+        try downloadStore.updateState(
+            sourceID: "src-1",
+            volumeID: "vol-1",
+            editionKey: "jp",
+            state: .completed(localPath: archiveURL.path, byteSize: 512)
+        )
+
+        // Reload manager so it loads the completed download record from store.
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot
+        )
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: manager,
+            userDefaults: defaults
+        )
+
+        let remoteCover = URL(string: "https://example.com/covers/vol-1.jpg")!
+        let downloadedVol = Volume(
+            id: "vol-1",
+            sourceID: "src-1",
+            seriesID: "ser-1",
+            title: "Vol 1",
+            coverURL: remoteCover,
+            editions: [Edition(id: "vol-1:jp", key: "jp", label: "JP", pageCount: 10, isDefault: true, volumeID: "vol-1")]
+        )
+        let remoteOnlyVol = Volume(
+            id: "vol-2",
+            sourceID: "src-1",
+            seriesID: "ser-1",
+            title: "Vol 2",
+            coverURL: remoteCover,
+            editions: [Edition(id: "vol-2:jp", key: "jp", label: "JP", pageCount: 10, isDefault: true, volumeID: "vol-2")]
+        )
+
+        let recordID = DownloadManager.downloadID(sourceID: "src-1", volumeID: "vol-1", editionKey: "jp")
+        let record = try #require(manager.record(for: recordID))
+
+        #expect(env.preferredCoverURL(for: record, fallback: remoteCover) == thumbURL)
+        #expect(env.preferredCoverURL(for: downloadedVol) == thumbURL)
+        #expect(env.preferredCoverURL(for: remoteOnlyVol) == remoteCover)
+
+        // When the local thumbnail file does not exist, fall back to the remote URL.
+        try FileManager.default.removeItem(at: thumbURL)
+        #expect(env.preferredCoverURL(for: record, fallback: remoteCover) == remoteCover)
+        #expect(env.preferredCoverURL(for: downloadedVol) == remoteCover)
+    }
+
+    @Test("deleteDownloads(ids:) batch-deletes multiple downloads while preserving reading progress")
+    @MainActor
+    func testBatchDeleteDownloadsPreservesReadingProgress() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-batchdel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = CapturingTransport()
+        let pathProbe = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot
+        )
+
+        var idsToDelete: [String] = []
+        var archivePaths: [URL] = []
+        var thumbPaths: [URL] = []
+        for idx in 1...2 {
+            let volID = "vol-\(idx)"
+            let archiveURL = pathProbe.destinationURL(sourceID: "src-1", volumeID: volID, editionKey: "jp")
+            try FileManager.default.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try makeMinimalCBZ(at: archiveURL)
+            let thumbURL = DownloadManager.thumbnailURL(forArchiveURL: archiveURL)
+            try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: thumbURL)
+
+            try downloadStore.enqueue(
+                sourceID: "src-1",
+                volumeID: volID,
+                editionKey: "jp",
+                remoteURL: URL(string: "https://example.com/\(volID).cbz")!
+            )
+            try downloadStore.updateState(
+                sourceID: "src-1",
+                volumeID: volID,
+                editionKey: "jp",
+                state: .completed(localPath: archiveURL.path, byteSize: 256)
+            )
+            idsToDelete.append(DownloadManager.downloadID(sourceID: "src-1", volumeID: volID, editionKey: "jp"))
+            archivePaths.append(archiveURL)
+            thumbPaths.append(thumbURL)
+        }
+
+        // Third download remains untouched.
+        let keptArchiveURL = pathProbe.destinationURL(sourceID: "src-1", volumeID: "vol-3", editionKey: "jp")
+        try FileManager.default.createDirectory(at: keptArchiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeMinimalCBZ(at: keptArchiveURL)
+        try downloadStore.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-3",
+            editionKey: "jp",
+            remoteURL: URL(string: "https://example.com/vol-3.cbz")!
+        )
+        try downloadStore.updateState(
+            sourceID: "src-1",
+            volumeID: "vol-3",
+            editionKey: "jp",
+            state: .completed(localPath: keptArchiveURL.path, byteSize: 256)
+        )
+
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot
+        )
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: manager,
+            userDefaults: defaults
+        )
+
+        // Persist reading progress for the volumes being batch-deleted.
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-1", editionKey: "jp", pageIndex: 7, totalPages: 20),
+            needsSync: false
+        )
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: "vol-2", editionKey: "jp", pageIndex: 12, totalPages: 20),
+            needsSync: false
+        )
+
+        let versionBefore = env.dataVersion
+        try env.deleteDownloads(ids: idsToDelete)
+
+        #expect(env.dataVersion > versionBefore)
+        for path in archivePaths + thumbPaths {
+            #expect(!FileManager.default.fileExists(atPath: path.path))
+        }
+        #expect(env.liveDownloadState(sourceID: "src-1", volumeID: "vol-1", editionKey: "jp") == .remote)
+        #expect(env.liveDownloadState(sourceID: "src-1", volumeID: "vol-2", editionKey: "jp") == .remote)
+        #expect(env.liveDownloadState(sourceID: "src-1", volumeID: "vol-3", editionKey: "jp").isCompleted)
+        #expect(FileManager.default.fileExists(atPath: keptArchiveURL.path))
+
+        // Reading progress survives batch deletion.
+        #expect(try env.progressStore.fetchProgress(volumeID: "vol-1", editionKey: "jp")?.pageIndex == 7)
+        #expect(try env.progressStore.fetchProgress(volumeID: "vol-2", editionKey: "jp")?.pageIndex == 12)
+    }
+
+    @Test("openDownloadedRecord opens both catalog-backed and unindexed completed downloads")
+    @MainActor
+    func testOpenDownloadedRecordHandlesCatalogAndUnindexedRecords() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-opendl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = CapturingTransport()
+        let pathProbe = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot
+        )
+
+        // 1. Catalog-backed completed download (multi-edition volume, user taps the "en" edition).
+        let catalogArchive = pathProbe.destinationURL(sourceID: "tyk-1", volumeID: "tyk-1:work:w1", editionKey: "en")
+        try FileManager.default.createDirectory(at: catalogArchive.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeMinimalCBZ(at: catalogArchive)
+        try downloadStore.enqueue(
+            sourceID: "tyk-1",
+            volumeID: "tyk-1:work:w1",
+            editionKey: "en",
+            remoteURL: URL(string: "https://example.com/w1/en.cbz")!
+        )
+        try downloadStore.updateState(
+            sourceID: "tyk-1",
+            volumeID: "tyk-1:work:w1",
+            editionKey: "en",
+            state: .completed(localPath: catalogArchive.path, byteSize: 400)
+        )
+
+        // 2. Unindexed completed download (e.g. from raw OPDS browse not present in CatalogStore).
+        let unindexedArchive = pathProbe.destinationURL(sourceID: "opds-raw", volumeID: "opds-raw:vol:orphan", editionKey: "default")
+        try FileManager.default.createDirectory(at: unindexedArchive.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeMinimalCBZ(at: unindexedArchive)
+        try downloadStore.enqueue(
+            sourceID: "opds-raw",
+            volumeID: "opds-raw:vol:orphan",
+            editionKey: "default",
+            remoteURL: URL(string: "https://example.com/orphan.cbz")!
+        )
+        try downloadStore.updateState(
+            sourceID: "opds-raw",
+            volumeID: "opds-raw:vol:orphan",
+            editionKey: "default",
+            state: .completed(localPath: unindexedArchive.path, byteSize: 300)
+        )
+
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot
+        )
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: manager,
+            userDefaults: defaults
+        )
+
+        let jpEdition = Edition(id: "tyk-1:work:w1:jp", key: "jp", label: "Japanese", pageCount: 10, isDefault: true, volumeID: "tyk-1:work:w1")
+        let enEdition = Edition(id: "tyk-1:work:w1:en", key: "en", label: "English", pageCount: 10, isDefault: false, volumeID: "tyk-1:work:w1")
+        let catalogVolume = Volume(
+            id: "tyk-1:work:w1",
+            sourceID: "tyk-1",
+            seriesID: "tyk-1:series:1",
+            title: "Catalog Vol 1",
+            editions: [jpEdition, enEdition]
+        )
+
+        let catalogRecordID = DownloadManager.downloadID(sourceID: "tyk-1", volumeID: "tyk-1:work:w1", editionKey: "en")
+        let catalogRecord = try #require(manager.record(for: catalogRecordID))
+        env.openDownloadedRecord(catalogRecord, catalogVolume: catalogVolume)
+
+        let catalogSession = try #require(env.activeReaderSession)
+        #expect(catalogSession.volume.id == "tyk-1:work:w1")
+        #expect(catalogSession.initialEditionKey == "en")
+        #expect(catalogSession.explicitEditionKey == "en")
+
+        // Now open the unindexed completed download (catalogVolume == nil).
+        env.activeReaderSession = nil
+        let unindexedRecordID = DownloadManager.downloadID(sourceID: "opds-raw", volumeID: "opds-raw:vol:orphan", editionKey: "default")
+        let unindexedRecord = try #require(manager.record(for: unindexedRecordID))
+        env.openDownloadedRecord(unindexedRecord, catalogVolume: nil)
+
+        let unindexedSession = try #require(env.activeReaderSession)
+        #expect(unindexedSession.volume.id == "opds-raw:vol:orphan")
+        #expect(unindexedSession.initialEditionKey == "default")
+        let syntheticEdition = try #require(unindexedSession.editions.first)
+        #expect(syntheticEdition.downloadState.isCompleted)
+        #expect(syntheticEdition.downloadState.localPath == unindexedArchive.path)
+
+        // The synthetic edition opens via local CBZArchiveReader even with no configured Source.
+        let provider = env.makePageProvider(for: unindexedSession.volume, edition: syntheticEdition)
+        #expect(provider is CBZArchiveReader)
+        #expect(provider?.pageCount == 1)
+    }
 }
 
 private final class AppUITestBox<Value>: @unchecked Sendable {

@@ -766,6 +766,196 @@ struct TaiyakuAPITests {
         #expect(second.end == TaiyakuEndObservationDTO(kind: "comic", at: second.at))
     }
 
+    @Test func testTaiyakuAPIErrorLocalizedDescriptionsAreHumanReadable() {
+        let http406: Error = TaiyakuAPIError.httpStatus(406, "  Not Acceptable  \n")
+        #expect(http406.localizedDescription.contains("HTTP 406"))
+        #expect(http406.localizedDescription.contains("Not Acceptable"))
+        #expect(!http406.localizedDescription.contains("TaiyakuAPIError"))
+
+        let httpEmpty: Error = TaiyakuAPIError.httpStatus(503, "   ")
+        #expect(httpEmpty.localizedDescription.contains("HTTP 503"))
+        #expect(!httpEmpty.localizedDescription.contains("TaiyakuAPIError"))
+
+        let unauthorized: Error = TaiyakuAPIError.unauthorized
+        #expect(unauthorized.localizedDescription.localizedCaseInsensitiveContains("authentication")
+            || unauthorized.localizedDescription.localizedCaseInsensitiveContains("credentials"))
+        #expect(!unauthorized.localizedDescription.contains("TaiyakuAPIError"))
+
+        let invalidURL: Error = TaiyakuAPIError.invalidURL("bad://host")
+        #expect(invalidURL.localizedDescription.contains("bad://host"))
+        #expect(!invalidURL.localizedDescription.contains("TaiyakuAPIError"))
+
+        let invalidResponse: Error = TaiyakuAPIError.invalidResponse
+        #expect(!invalidResponse.localizedDescription.isEmpty)
+        #expect(!invalidResponse.localizedDescription.contains("TaiyakuAPIError"))
+
+        let outOfBounds: Error = TaiyakuAPIError.pageOutOfBounds(index: 5, pageCount: 3)
+        #expect(outOfBounds.localizedDescription.contains("5"))
+        #expect(outOfBounds.localizedDescription.contains("3"))
+        #expect(!outOfBounds.localizedDescription.contains("TaiyakuAPIError"))
+    }
+
+    @Test func testFetchCatalogSharesUpdatedAtTimestampAcrossAllSeries() async throws {
+        // 1. Library grid path (/api/library/series + /api/library/series/{id}) with both filed series and unfiled works.
+        let seriesTitles = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
+        let unfiledTitles = ["Zebra", "Yankee", "Xray", "Amber"]
+
+        let seriesCardsJSON = seriesTitles.enumerated().map { idx, title in
+            let id = idx + 1
+            return """
+            {
+              "id": \(id),
+              "title": "\(title)",
+              "works": 1,
+              "editions": 1,
+              "aligned": 0,
+              "added": \(id),
+              "unread": 1,
+              "cover": "/api/works/s\(id)/raw/pages/0/thumb"
+            }
+            """
+        }.joined(separator: ",")
+
+        let unfiledCardsJSON = unfiledTitles.enumerated().map { idx, title in
+            let id = 100 + idx
+            return """
+            {
+              "id": \(id),
+              "slug": "unfiled-\(idx)",
+              "title": "\(title)",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 100,
+              "opens": "raw",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "raw",
+                  "label": "Raw",
+                  "members": 1,
+                  "pages": 100,
+                  "missing": 0,
+                  "book": false,
+                  "cover": "/api/works/unfiled-\(idx)/raw/pages/0/thumb"
+                }
+              ]
+            }
+            """
+        }.joined(separator: ",")
+
+        let gridJSON = """
+        {
+          "series": [\(seriesCardsJSON)],
+          "unfiled": [\(unfiledCardsJSON)]
+        }
+        """
+
+        let (gridSession, gridHost, gridCleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/series" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(gridJSON.utf8)
+                )
+            }
+            if url.path.hasPrefix("/api/library/series/"),
+               let id = Int(url.lastPathComponent),
+               id >= 1 && id <= seriesTitles.count
+            {
+                let title = seriesTitles[id - 1]
+                let detailJSON = """
+                {
+                  "series": {
+                    "id": \(id),
+                    "title": "\(title)",
+                    "works": 1,
+                    "editions": 1,
+                    "aligned": 0,
+                    "added": \(id),
+                    "unread": 1,
+                    "cover": "/api/works/s\(id)/raw/pages/0/thumb"
+                  },
+                  "works": [
+                    {
+                      "id": \(id * 10),
+                      "slug": "s\(id)-v1",
+                      "title": "\(title) Vol. 1",
+                      "volume": 1.0,
+                      "volume_end": null,
+                      "aligned": false,
+                      "pages": 120,
+                      "opens": "raw",
+                      "unread": true,
+                      "editions": [
+                        { "key": "raw", "label": "Raw", "members": 1, "pages": 120, "missing": 0, "book": false, "cover": "/api/works/s\(id)/raw/pages/0/thumb" }
+                      ]
+                    }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(detailJSON.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { gridCleanup() }
+
+        let gridClient = TaiyakuClient(baseURL: URL(string: "https://\(gridHost)")!, session: gridSession)
+        let gridCatalog = try await gridClient.fetchCatalog(sourceID: "src-grid")
+
+        #expect(gridCatalog.series.count == seriesTitles.count + unfiledTitles.count)
+        let uniqueGridTimestamps = Set(gridCatalog.series.map(\.updatedAt))
+        #expect(uniqueGridTimestamps.count == 1)
+
+        // Simulating CatalogStore.fetchSeries ordering: updatedAt DESC, title ASC, id ASC.
+        let sortedGridTitles = gridCatalog.series.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            if lhs.title != rhs.title {
+                return lhs.title < rhs.title
+            }
+            return lhs.id < rhs.id
+        }.map(\.title)
+        #expect(sortedGridTitles == (seriesTitles + unfiledTitles).sorted())
+
+        // 2. Fallback /api/works path (buildCatalogFromWorkSummaries + resolveOrSynthesizeSeriesID).
+        let worksJSON = """
+        [
+          { "slug": "a-1", "title": "Alpha Vol. 1", "series": "Alpha", "volume": 1.0, "editions": ["raw"], "cover": "/a.jpg" },
+          { "slug": "b-1", "title": "Bravo Vol. 1", "series": "Bravo", "volume": 1.0, "editions": ["raw"], "cover": "/b.jpg" },
+          { "slug": "c-1", "title": "Charlie Vol. 1", "series": "Charlie", "volume": 1.0, "editions": ["raw"], "cover": "/c.jpg" },
+          { "slug": "u-1", "title": "Zebra Standalone", "series": null, "volume": null, "editions": ["raw"], "cover": "/z.jpg" },
+          { "slug": "u-2", "title": "Amber Standalone", "series": null, "volume": null, "editions": ["raw"], "cover": "/am.jpg" }
+        ]
+        """
+
+        let (worksSession, worksHost, worksCleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/series" {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path == "/api/works" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(worksJSON.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { worksCleanup() }
+
+        let worksClient = TaiyakuClient(baseURL: URL(string: "https://\(worksHost)")!, session: worksSession)
+        let worksCatalog = try await worksClient.fetchCatalog(sourceID: "src-works")
+
+        #expect(worksCatalog.series.count == 5)
+        let uniqueWorksTimestamps = Set(worksCatalog.series.map(\.updatedAt))
+        #expect(uniqueWorksTimestamps.count == 1)
+    }
+
     // MARK: - Helpers
 
     private func makeMockSession(

@@ -1199,6 +1199,90 @@ struct OPDSClientTests {
         #expect(manifestMeta.needsManifestFetch == true)
     }
 
+    // MARK: - 11. Publication Manifest Accept Header & LocalizedError
+
+    @Test func testFetchPublicationManifestSendsOPDSPublicationAndWildcardAcceptHeader() async throws {
+        let capturedAccept = LockedBox<String?>(nil)
+        let manifestJSON = """
+        {
+          "metadata": {
+            "identifier": "komga-book-42",
+            "title": "Komga Book 42",
+            "numberOfPages": 1
+          },
+          "readingOrder": [
+            { "href": "/api/v1/books/42/pages/1", "type": "image/jpeg", "width": 800, "height": 1200 }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            capturedAccept.set(request.value(forHTTPHeaderField: "Accept"))
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/opds-publication+json"]
+            )!
+            return (response, Data(manifestJSON.utf8))
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let pub = try await adapter.fetchPublicationManifest(
+            url: URL(string: "https://\(host)/opds/v2/books/42/manifest")!,
+            authHeader: "Basic dXNlcjpwYXNz"
+        )
+
+        let acceptHeader = try #require(capturedAccept.get())
+        #expect(acceptHeader.contains("application/opds-publication+json"))
+        #expect(acceptHeader.contains("*/*"))
+        #expect(pub.id == "komga-book-42")
+        #expect(pub.readingOrder.count == 1)
+    }
+
+    @Test func testOPDSErrorLocalizedDescriptionsAreHumanReadable() {
+        let http406: Error = OPDSError.httpStatus(406, "  HttpMediaTypeNotAcceptableException  \n")
+        #expect(http406.localizedDescription.contains("HTTP 406"))
+        #expect(http406.localizedDescription.contains("HttpMediaTypeNotAcceptableException"))
+        #expect(!http406.localizedDescription.contains("OPDSError"))
+
+        let httpEmpty: Error = OPDSError.httpStatus(500, "   \n")
+        #expect(httpEmpty.localizedDescription.contains("HTTP 500"))
+        #expect(!httpEmpty.localizedDescription.contains("OPDSError"))
+
+        let unauthorized: Error = OPDSError.unauthorized
+        #expect(unauthorized.localizedDescription.localizedCaseInsensitiveContains("authentication")
+            || unauthorized.localizedDescription.localizedCaseInsensitiveContains("credentials"))
+        #expect(!unauthorized.localizedDescription.contains("OPDSError"))
+
+        let invalidFeed: Error = OPDSError.invalidFeed("missing root element")
+        #expect(invalidFeed.localizedDescription.contains("missing root element"))
+        #expect(!invalidFeed.localizedDescription.contains("OPDSError"))
+
+        let invalidURL: Error = OPDSError.invalidURL("bad://url")
+        #expect(invalidURL.localizedDescription.contains("bad://url"))
+        #expect(!invalidURL.localizedDescription.contains("OPDSError"))
+
+        let invalidResponse: Error = OPDSError.invalidResponse
+        #expect(!invalidResponse.localizedDescription.isEmpty)
+        #expect(!invalidResponse.localizedDescription.contains("OPDSError"))
+
+        let unsupported: Error = OPDSError.unsupportedFormat
+        #expect(!unsupported.localizedDescription.isEmpty)
+        #expect(!unsupported.localizedDescription.contains("OPDSError"))
+
+        let outOfBounds: Error = OPDSError.pageOutOfBounds(index: 12, pageCount: 10)
+        #expect(outOfBounds.localizedDescription.contains("12"))
+        #expect(outOfBounds.localizedDescription.contains("10"))
+        #expect(!outOfBounds.localizedDescription.contains("OPDSError"))
+
+        let missingStream: Error = OPDSError.missingStreamTemplate
+        #expect(!missingStream.localizedDescription.isEmpty)
+        #expect(!missingStream.localizedDescription.contains("OPDSError"))
+    }
+
     // MARK: - Test Helpers
 
     private func makeMockSession(

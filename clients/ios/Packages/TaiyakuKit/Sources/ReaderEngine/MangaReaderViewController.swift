@@ -62,6 +62,13 @@ public struct CellLoadTaskTracker<Key: Hashable> {
     }
 }
 
+/// Policy controlling whether programmatic page turns animate based on user preferences.
+public enum PageTurnAnimationPolicy: Sendable {
+    public static func shouldAnimatePageTurn(instantPageTurns: Bool) -> Bool {
+        !instantPageTurns
+    }
+}
+
 #if canImport(UIKit)
 import ArchiveReader
 import CoreModels
@@ -156,6 +163,8 @@ public final class MangaReaderViewController: UIViewController {
     private var hasPerformedInitialScroll = false
     private var isProgrammaticScroll = false
 
+    public var instantPageTurns: Bool = false
+
     public var onStateChange: ((ReaderSnapshot) -> Void)?
     public var onProgressChange: ((ReadingProgress) -> Void)?
     public var onToggleHUD: (() -> Void)?
@@ -193,6 +202,7 @@ public final class MangaReaderViewController: UIViewController {
         self.readingDirection = preferences.readingDirection
         self.layoutMode = preferences.layoutMode
         self.regroupOffset = preferences.regroupPagesDefault
+        self.instantPageTurns = preferences.instantPageTurns
 
         if let workDetail {
             for (key, sidecarEdition) in workDetail.editions where !sidecarEdition.spreads.isEmpty {
@@ -409,7 +419,11 @@ public final class MangaReaderViewController: UIViewController {
         emitProgress()
     }
 
-    public func stepForward(animated: Bool = true) {
+    public func stepForward() {
+        stepForward(animated: PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns))
+    }
+
+    public func stepForward(animated: Bool) {
         guard !slots.isEmpty else { return }
         let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
         let nextSlot = min(currentSlot + 1, slots.count - 1)
@@ -417,7 +431,11 @@ public final class MangaReaderViewController: UIViewController {
         navigateToSlot(nextSlot, animated: animated)
     }
 
-    public func stepBackward(animated: Bool = true) {
+    public func stepBackward() {
+        stepBackward(animated: PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns))
+    }
+
+    public func stepBackward(animated: Bool) {
         guard !slots.isEmpty else { return }
         let currentSlot = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots) ?? 0
         let prevSlot = max(currentSlot - 1, 0)
@@ -691,26 +709,28 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     private func handleTap(normalizedX: CGFloat) {
-        if normalizedX < 0.28 {
+        let animated = PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: instantPageTurns)
+        let x = Double(normalizedX)
+        if x < ReaderTapZone.leadingEdgeThreshold {
             switch layoutMode {
             case .vertical:
-                stepBackward(animated: true)
+                stepBackward(animated: animated)
             case .single, .doubleSpread:
                 if readingDirection == .rtl {
-                    stepForward(animated: true)
+                    stepForward(animated: animated)
                 } else {
-                    stepBackward(animated: true)
+                    stepBackward(animated: animated)
                 }
             }
-        } else if normalizedX > 0.72 {
+        } else if x > ReaderTapZone.trailingEdgeThreshold {
             switch layoutMode {
             case .vertical:
-                stepForward(animated: true)
+                stepForward(animated: animated)
             case .single, .doubleSpread:
                 if readingDirection == .rtl {
-                    stepBackward(animated: true)
+                    stepBackward(animated: animated)
                 } else {
-                    stepForward(animated: true)
+                    stepForward(animated: animated)
                 }
             }
         } else {

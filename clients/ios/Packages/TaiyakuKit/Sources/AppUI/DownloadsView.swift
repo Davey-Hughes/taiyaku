@@ -21,9 +21,44 @@ public struct DownloadsView: View {
         let items: [(record: DownloadRecord, byteSize: Int64, metadata: VolumeMetadata?)]
     }
 
+    private enum DeleteConfirmation {
+        case selected([String])
+        case series(DownloadedSeriesGroup)
+
+        var title: String {
+            switch self {
+            case let .selected(ids):
+                return "Delete \(ids.count) \(ids.count == 1 ? "Download" : "Downloads")?"
+            case .series:
+                return "Delete All Downloads?"
+            }
+        }
+
+        var actionTitle: String {
+            switch self {
+            case .selected:
+                return "Delete"
+            case .series:
+                return "Delete All"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .selected:
+                return "Offline files will be removed to free storage. Your reading progress will be kept."
+            case let .series(group):
+                return "Remove \(group.items.count) offline \(group.items.count == 1 ? "file" : "files") (\(TaiyakuFormatters.byteCount(group.totalBytes))) for \(group.seriesTitle)? Your reading progress will be kept."
+            }
+        }
+    }
+
     @Environment(AppEnvironment.self) private var environment
 
     @State private var metadataByKey: [String: VolumeMetadata] = [:]
+    @State private var isSelectingDownloads = false
+    @State private var selectedDownloadIDs: Set<String> = []
+    @State private var pendingDeleteConfirmation: DeleteConfirmation?
 
     public init() {}
 
@@ -36,6 +71,89 @@ public struct DownloadsView: View {
             }
         }
         .navigationTitle("Downloads")
+        .toolbar {
+            if !downloadedGroups.isEmpty {
+                if isSelectingDownloads {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(allDownloadsSelected ? "Deselect All" : "Select All") {
+                            if allDownloadsSelected {
+                                selectedDownloadIDs.removeAll()
+                            } else {
+                                selectedDownloadIDs = Set(allCompletedDownloadIDs)
+                            }
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(isSelectingDownloads ? "Done" : "Select") {
+                        if isSelectingDownloads {
+                            isSelectingDownloads = false
+                            selectedDownloadIDs.removeAll()
+                        } else {
+                            isSelectingDownloads = true
+                        }
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if isSelectingDownloads && !downloadedGroups.isEmpty {
+                VStack(spacing: 0) {
+                    Divider()
+                    Button(role: .destructive) {
+                        let ids = Array(selectedDownloadIDs)
+                        if !ids.isEmpty {
+                            pendingDeleteConfirmation = .selected(ids)
+                        }
+                    } label: {
+                        Label(
+                            "Delete Selected (\(selectedDownloadIDs.count))",
+                            systemImage: "trash"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(selectedDownloadIDs.isEmpty)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .background(.bar)
+            }
+        }
+        .alert(
+            pendingDeleteConfirmation?.title ?? "",
+            isPresented: Binding(
+                get: { pendingDeleteConfirmation != nil },
+                set: { if !$0 { pendingDeleteConfirmation = nil } }
+            ),
+            presenting: pendingDeleteConfirmation
+        ) { confirmation in
+            Button(confirmation.actionTitle, role: .destructive) {
+                switch confirmation {
+                case let .selected(ids):
+                    deleteDownloads(ids: ids)
+                    selectedDownloadIDs.removeAll()
+                    isSelectingDownloads = false
+                case let .series(group):
+                    deleteDownloads(ids: group.items.map(\.record.id))
+                }
+                pendingDeleteConfirmation = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDeleteConfirmation = nil
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
+        .onChange(of: allCompletedDownloadIDs) { _, newIDs in
+            let valid = Set(newIDs)
+            selectedDownloadIDs.formIntersection(valid)
+            if valid.isEmpty {
+                isSelectingDownloads = false
+            }
+        }
         .task(id: environment.dataVersion) {
             rebuildMetadataIndex()
         }
@@ -58,6 +176,9 @@ public struct DownloadsView: View {
                 let rhsRank = stateSortRank(rhs.state)
                 if lhsRank != rhsRank {
                     return lhsRank < rhsRank
+                }
+                if lhsRank == 0 {
+                    return lhs.id < rhs.id
                 }
                 return lhs.updatedAt > rhs.updatedAt
             }
@@ -107,6 +228,15 @@ public struct DownloadsView: View {
         downloadedGroups.reduce(0) { $0 + $1.totalBytes }
     }
 
+    private var allCompletedDownloadIDs: [String] {
+        downloadedGroups.flatMap { $0.items.map(\.record.id) }
+    }
+
+    private var allDownloadsSelected: Bool {
+        let allIDs = allCompletedDownloadIDs
+        return !allIDs.isEmpty && selectedDownloadIDs.count == allIDs.count
+    }
+
     // MARK: - List Content
 
     private var downloadsList: some View {
@@ -143,20 +273,33 @@ public struct DownloadsView: View {
                         ForEach(group.items, id: \.record.id) { item in
                             downloadedRow(record: item.record, byteSize: item.byteSize, metadata: item.metadata)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button(role: .destructive) {
-                                        deleteDownload(item.record)
-                                    } label: {
-                                        Label("Delete", systemImage: "trash")
+                                    if !isSelectingDownloads {
+                                        Button(role: .destructive) {
+                                            deleteDownload(item.record)
+                                        } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
                                     }
                                 }
                         }
                     } header: {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(group.seriesTitle)
                                 .lineLimit(1)
                             Spacer()
                             Text(TaiyakuFormatters.byteCount(group.totalBytes))
                                 .monospacedDigit()
+                                .fixedSize()
+                            if !isSelectingDownloads {
+                                Button(role: .destructive) {
+                                    pendingDeleteConfirmation = .series(group)
+                                } label: {
+                                    Label("Delete All", systemImage: "trash")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .textCase(nil)
+                                .fixedSize()
+                            }
                         }
                     }
                 }
@@ -171,9 +314,23 @@ public struct DownloadsView: View {
         let meta = metadata(for: record)
         let title = meta?.volume.title ?? record.volumeID
         let editionLabel = meta?.editionLabel ?? record.editionKey
+        let coverURL = environment.preferredCoverURL(
+            for: record,
+            fallback: meta?.volume.coverURL ?? meta?.series?.coverURL
+        )
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
+                if let coverURL {
+                    AuthenticatedCoverImage(
+                        url: coverURL,
+                        authHeader: environment.authHeader(for: record.sourceID),
+                        title: title,
+                        cornerRadius: 4
+                    )
+                    .frame(width: 34)
+                }
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
@@ -215,8 +372,11 @@ public struct DownloadsView: View {
         case let .downloading(bytesReceived, totalBytes):
             VStack(alignment: .leading, spacing: 4) {
                 if let totalBytes, totalBytes > 0 {
-                    ProgressView(value: Double(bytesReceived), total: Double(totalBytes))
-                        .tint(TaiyakuTheme.accent)
+                    ProgressView(
+                        value: min(max(Double(bytesReceived), 0), Double(totalBytes)),
+                        total: Double(totalBytes)
+                    )
+                    .tint(TaiyakuTheme.accent)
                 } else {
                     ProgressView()
                         .progressViewStyle(.linear)
@@ -225,7 +385,8 @@ public struct DownloadsView: View {
 
                 HStack {
                     if let totalBytes, totalBytes > 0 {
-                        let percent = Int((Double(bytesReceived) / Double(totalBytes) * 100).rounded())
+                        let ratio = min(max(Double(bytesReceived) / Double(totalBytes), 0), 1)
+                        let percent = Int((ratio * 100).rounded())
                         Text("\(TaiyakuFormatters.byteCount(bytesReceived)) / \(TaiyakuFormatters.byteCount(totalBytes))")
                             .monospacedDigit()
                         Spacer()
@@ -238,7 +399,9 @@ public struct DownloadsView: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .transaction { $0.animation = nil }
             }
+            .transaction { $0.animation = nil }
 
         case .paused:
             Label("Paused", systemImage: "pause.circle")
@@ -336,14 +499,32 @@ public struct DownloadsView: View {
         byteSize: Int64,
         metadata: VolumeMetadata?
     ) -> some View {
-        Button {
-            if let volume = metadata?.volume {
-                environment.openReader(volume: volume, editionKey: record.editionKey)
+        let isSelected = selectedDownloadIDs.contains(record.id)
+        let coverURL = environment.preferredCoverURL(
+            for: record,
+            fallback: metadata?.volume.coverURL ?? metadata?.series?.coverURL
+        )
+
+        return Button {
+            if isSelectingDownloads {
+                if isSelected {
+                    selectedDownloadIDs.remove(record.id)
+                } else {
+                    selectedDownloadIDs.insert(record.id)
+                }
+            } else {
+                environment.openDownloadedRecord(record, catalogVolume: metadata?.volume)
             }
         } label: {
             HStack(spacing: 12) {
+                if isSelectingDownloads {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? TaiyakuTheme.accent : .secondary)
+                }
+
                 AuthenticatedCoverImage(
-                    url: metadata?.volume.coverURL ?? metadata?.series?.coverURL,
+                    url: coverURL,
                     authHeader: environment.authHeader(for: record.sourceID),
                     title: metadata?.volume.title ?? record.volumeID,
                     cornerRadius: 5
@@ -368,14 +549,23 @@ public struct DownloadsView: View {
 
                 Spacer(minLength: 8)
 
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.green)
+                if !isSelectingDownloads {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.green)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
             }
             .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(metadata?.volume == nil)
+        .disabled(!isSelectingDownloads && !record.state.isCompleted)
     }
 
     // MARK: - Empty State
@@ -399,6 +589,15 @@ public struct DownloadsView: View {
                 volumeID: record.volumeID,
                 editionKey: record.editionKey
             )
+        } catch {
+            environment.lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteDownloads(ids: [String]) {
+        guard !ids.isEmpty else { return }
+        do {
+            try environment.deleteDownloads(ids: ids)
         } catch {
             environment.lastErrorMessage = error.localizedDescription
         }

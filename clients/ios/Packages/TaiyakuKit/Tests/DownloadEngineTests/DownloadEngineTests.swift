@@ -1,5 +1,8 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 import ZIPFoundation
 @testable import ArchiveReader
 @testable import CoreModels
@@ -1128,6 +1131,272 @@ struct DownloadEngineTests {
         #expect(thirdCompletionCalled.get())
     }
 
+    // MARK: - Test 14: In-memory progress publishing is throttled
+
+    @Test @MainActor func testInMemoryProgressPublishingIsThrottled() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = MockDownloadTransport()
+        let clock = MutableClock(Date(timeIntervalSince1970: 2_000))
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: downloadsDir,
+            maxConcurrentDownloads: 2,
+            progressPersistInterval: 0.75,
+            progressPublishInterval: 0.25,
+            now: { clock.now }
+        )
+
+        #expect(DownloadManager.defaultProgressPublishInterval == 0.25)
+        #expect(manager.progressPublishInterval == 0.25)
+
+        let id = try manager.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-throttle",
+            editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/throttle.cbz")!
+        )
+
+        // First progress event publishes immediately even right after start.
+        clock.advance(by: 0.0625)
+        transport.emitProgress(id: id, bytesReceived: 100, totalBytes: 1000)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-throttle", editionKey: "raw") == .downloading(bytesReceived: 100, totalBytes: 1000))
+        let firstPublishTimestamp = manager.record(for: id)?.updatedAt
+
+        // Rapid progress events within progressPublishInterval (< 0.25s) must NOT churn in-memory state.
+        clock.advance(by: 0.0625) // 0.0625s since last publish
+        transport.emitProgress(id: id, bytesReceived: 200, totalBytes: 1000)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-throttle", editionKey: "raw") == .downloading(bytesReceived: 100, totalBytes: 1000))
+        #expect(manager.record(for: id)?.updatedAt == firstPublishTimestamp)
+
+        clock.advance(by: 0.125) // 0.1875s since last publish (< 0.25s)
+        transport.emitProgress(id: id, bytesReceived: 400, totalBytes: 1000)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-throttle", editionKey: "raw") == .downloading(bytesReceived: 100, totalBytes: 1000))
+        #expect(manager.record(for: id)?.updatedAt == firstPublishTimestamp)
+
+        // Reaching >= progressPublishInterval publishes immediately.
+        clock.advance(by: 0.0625) // exact 0.25s since last publish
+        transport.emitProgress(id: id, bytesReceived: 600, totalBytes: 1000)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-throttle", editionKey: "raw") == .downloading(bytesReceived: 600, totalBytes: 1000))
+        #expect(manager.record(for: id)?.updatedAt == clock.now)
+
+        // 100% completion flushes immediately even within < 0.25s of last publish.
+        clock.advance(by: 0.03)
+        transport.emitProgress(id: id, bytesReceived: 1000, totalBytes: 1000)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-throttle", editionKey: "raw") == .downloading(bytesReceived: 1000, totalBytes: 1000))
+
+        // Pause + resume clears throttle timestamp so first progress after resume publishes immediately.
+        try manager.pause(id: id)
+        try manager.resume(id: id)
+        clock.advance(by: 0.01)
+        transport.emitProgress(id: id, bytesReceived: 50, totalBytes: 1000)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-throttle", editionKey: "raw") == .downloading(bytesReceived: 50, totalBytes: 1000))
+
+        // If persistence fires before progressPublishInterval elapses, in-memory state also updates.
+        let transport2 = MockDownloadTransport()
+        let store2 = DownloadStore(database: try DatabaseManager.inMemory())
+        let manager2 = DownloadManager(
+            downloadStore: store2,
+            transport: transport2,
+            downloadsDirectory: downloadsDir,
+            maxConcurrentDownloads: 2,
+            progressPersistInterval: 0.20,
+            progressPublishInterval: 0.60,
+            now: { clock.now }
+        )
+        let id2 = try manager2.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-persist-sync",
+            editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/persist-sync.cbz")!
+        )
+        clock.advance(by: 0.01)
+        transport2.emitProgress(id: id2, bytesReceived: 100, totalBytes: 1000)
+        #expect(manager2.state(sourceID: "src-1", volumeID: "vol-persist-sync", editionKey: "raw") == .downloading(bytesReceived: 100, totalBytes: 1000))
+
+        clock.advance(by: 0.25) // >= 0.20s persist interval, < 0.60s publish interval
+        transport2.emitProgress(id: id2, bytesReceived: 350, totalBytes: 1000)
+        #expect(manager2.state(sourceID: "src-1", volumeID: "vol-persist-sync", editionKey: "raw") == .downloading(bytesReceived: 350, totalBytes: 1000))
+        #expect(try store2.fetchDownload(sourceID: "src-1", volumeID: "vol-persist-sync", editionKey: "raw")?.state == .downloading(bytesReceived: 350, totalBytes: 1000))
+    }
+
+    // MARK: - Test 15: Cover thumbnail generation and cleanup on delete
+
+    @Test @MainActor func testCoverThumbnailGenerationAndCleanupOnDelete() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let stagingDir = tempDir.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: downloadsDir,
+            maxConcurrentDownloads: 2
+        )
+
+        // Verify static sibling thumbnail URL helper (including edition keys containing dots).
+        let sampleArchive = downloadsDir.appendingPathComponent("src-1/vol-1/raw_2.0.cbz")
+        let expectedSampleThumb = downloadsDir.appendingPathComponent("src-1/vol-1/raw_2.0.thumb.jpg")
+        #expect(DownloadManager.thumbnailURL(forArchiveURL: sampleArchive) == expectedSampleThumb)
+
+        // Download 1: valid CBZ with a real 1200x800 PNG page 0 -> produces resized JPEG thumbnail <= 600px.
+        let idRaw = try manager.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-cover",
+            editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/vol-cover/raw.cbz")!
+        )
+        let pngData = try makePNGData(width: 1200, height: 800)
+        let zipRaw = stagingDir.appendingPathComponent("vol-cover-raw.tmp")
+        try makeValidZIP(at: zipRaw, entries: [("001.png", pngData)])
+        transport.emitFinished(id: idRaw, temporaryFileURL: zipRaw, statusCode: 200)
+        await manager.waitForPendingCommits()
+
+        let destRaw = manager.destinationURL(sourceID: "src-1", volumeID: "vol-cover", editionKey: "raw")
+        let expectedThumbRaw = DownloadManager.thumbnailURL(forArchiveURL: destRaw)
+        #expect(FileManager.default.fileExists(atPath: destRaw.path))
+        #expect(FileManager.default.fileExists(atPath: expectedThumbRaw.path))
+
+        let resolvedThumbRaw = try #require(
+            manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-cover", editionKey: "raw")
+        )
+        #expect(resolvedThumbRaw.isFileURL)
+        #expect(resolvedThumbRaw.standardizedFileURL == expectedThumbRaw.standardizedFileURL)
+
+        // Verify the generated file is a valid JPEG resized to <= 600px on the long edge.
+        let thumbSource = try #require(CGImageSourceCreateWithURL(resolvedThumbRaw as CFURL, nil))
+        #expect(CGImageSourceGetType(thumbSource) as String? == UTType.jpeg.identifier)
+        let thumbProps = try #require(CGImageSourceCopyPropertiesAtIndex(thumbSource, 0, nil) as? [CFString: Any])
+        let thumbWidth = try #require((thumbProps[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue)
+        let thumbHeight = try #require((thumbProps[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue)
+        #expect(max(thumbWidth, thumbHeight) == 600)
+        #expect(min(thumbWidth, thumbHeight) == 400)
+
+        // Download 2: second edition for the same volume with a real 1x1 PNG -> localThumbnailURL preference works.
+        let idEn = try manager.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-cover",
+            editionKey: "en",
+            remoteURL: URL(string: "https://example.com/vol-cover/en.cbz")!
+        )
+        let tinyPNG = try makePNGData(width: 1, height: 1)
+        let zipEn = stagingDir.appendingPathComponent("vol-cover-en.tmp")
+        try makeValidZIP(at: zipEn, entries: [("001.png", tinyPNG)])
+        transport.emitFinished(id: idEn, temporaryFileURL: zipEn, statusCode: 200)
+        await manager.waitForPendingCommits()
+
+        let resolvedThumbEn = try #require(
+            manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-cover", editionKey: "en")
+        )
+        #expect(
+            manager.localThumbnailURL(forVolumeID: "vol-cover", preferredEditionKey: "en")?.standardizedFileURL
+                == resolvedThumbEn.standardizedFileURL
+        )
+        #expect(
+            manager.localThumbnailURL(forVolumeID: "vol-cover", preferredEditionKey: "raw")?.standardizedFileURL
+                == resolvedThumbRaw.standardizedFileURL
+        )
+        #expect(manager.localThumbnailURL(forVolumeID: "vol-cover", preferredEditionKey: "missing") != nil)
+
+        // Download 3: valid ZIP whose page 0 is undecodable bytes -> download STILL completes (best-effort thumbnail).
+        let idBadImg = try manager.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-bad-img",
+            editionKey: "raw",
+            remoteURL: URL(string: "https://example.com/vol-bad-img/raw.cbz")!
+        )
+        let zipBadImg = stagingDir.appendingPathComponent("vol-bad-img.tmp")
+        try makeValidZIP(at: zipBadImg, entries: [("001.png", Data("not-a-valid-png".utf8))])
+        transport.emitFinished(id: idBadImg, temporaryFileURL: zipBadImg, statusCode: 200)
+        await manager.waitForPendingCommits()
+
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-bad-img", editionKey: "raw").isCompleted)
+        #expect(manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-bad-img", editionKey: "raw") == nil)
+        #expect(manager.localThumbnailURL(forVolumeID: "vol-bad-img") == nil)
+
+        // Deleting `raw` removes both `.cbz` and `.thumb.jpg`; `localThumbnailURL` falls back to `en`.
+        try manager.deleteDownload(sourceID: "src-1", volumeID: "vol-cover", editionKey: "raw")
+        #expect(!FileManager.default.fileExists(atPath: destRaw.path))
+        #expect(!FileManager.default.fileExists(atPath: expectedThumbRaw.path))
+        #expect(manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-cover", editionKey: "raw") == nil)
+        #expect(
+            manager.localThumbnailURL(forVolumeID: "vol-cover", preferredEditionKey: "raw")?.standardizedFileURL
+                == resolvedThumbEn.standardizedFileURL
+        )
+    }
+
+    // MARK: - Test 16: Batch deleteDownloads removes CBZ + thumbnail and skips missing IDs
+
+    @Test @MainActor func testBatchDeleteDownloadsRemovesArchivesThumbnailsAndSkipsMissingIDs() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let stagingDir = tempDir.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: downloadsDir,
+            maxConcurrentDownloads: 3
+        )
+
+        let pngData = try makePNGData(width: 1, height: 1)
+
+        let id1 = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: URL(string: "https://example.com/1.cbz")!)
+        let id2 = try manager.enqueue(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw", remoteURL: URL(string: "https://example.com/2.cbz")!)
+        let id3 = try manager.enqueue(sourceID: "src-1", volumeID: "vol-3", editionKey: "raw", remoteURL: URL(string: "https://example.com/3.cbz")!)
+
+        for (index, id) in [id1, id2, id3].enumerated() {
+            let zipURL = stagingDir.appendingPathComponent("batch-\(index).tmp")
+            try makeValidZIP(at: zipURL, entries: [("001.png", pngData)])
+            transport.emitFinished(id: id, temporaryFileURL: zipURL, statusCode: 200)
+        }
+        await manager.waitForPendingCommits()
+
+        let dest1 = manager.destinationURL(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")
+        let dest2 = manager.destinationURL(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw")
+        let dest3 = manager.destinationURL(sourceID: "src-1", volumeID: "vol-3", editionKey: "raw")
+        let thumb1 = DownloadManager.thumbnailURL(forArchiveURL: dest1)
+        let thumb2 = DownloadManager.thumbnailURL(forArchiveURL: dest2)
+        let thumb3 = DownloadManager.thumbnailURL(forArchiveURL: dest3)
+
+        #expect(FileManager.default.fileExists(atPath: thumb1.path))
+        #expect(FileManager.default.fileExists(atPath: thumb2.path))
+        #expect(FileManager.default.fileExists(atPath: thumb3.path))
+
+        // Batch-delete id1 and id2 along with a missing ID and a duplicate ID.
+        try manager.deleteDownloads(ids: [id1, "src-1:does-not-exist:raw", id2, id1])
+
+        #expect(!FileManager.default.fileExists(atPath: dest1.path))
+        #expect(!FileManager.default.fileExists(atPath: thumb1.path))
+        #expect(!FileManager.default.fileExists(atPath: dest2.path))
+        #expect(!FileManager.default.fileExists(atPath: thumb2.path))
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw") == .remote)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw") == .remote)
+        #expect(try downloadStore.fetchDownload(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw")?.state == .remote)
+        #expect(try downloadStore.fetchDownload(sourceID: "src-1", volumeID: "vol-2", editionKey: "raw")?.state == .remote)
+
+        // Untargeted download 3 remains intact.
+        #expect(FileManager.default.fileExists(atPath: dest3.path))
+        #expect(FileManager.default.fileExists(atPath: thumb3.path))
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-3", editionKey: "raw").isCompleted)
+        #expect(manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-3", editionKey: "raw") != nil)
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory() throws -> URL {
@@ -1135,6 +1404,41 @@ struct DownloadEngineTests {
             .appendingPathComponent("taiyaku-download-engine-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    private func makePNGData(width: Int, height: Int) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else {
+            throw NSError(domain: "DownloadEngineTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGContext"])
+        }
+        context.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let cgImage = context.makeImage() else {
+            throw NSError(domain: "DownloadEngineTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGImage"])
+        }
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw NSError(domain: "DownloadEngineTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to create PNG destination"])
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(domain: "DownloadEngineTests", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to finalize PNG"])
+        }
+        return mutableData as Data
     }
 
     private func makeValidZIP(at url: URL, entries: [(String, Data)]) throws {

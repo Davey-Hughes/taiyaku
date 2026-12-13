@@ -87,7 +87,7 @@ public struct SeriesDetailView: View {
     private var headerSection: some View {
         HStack(alignment: .top, spacing: 16) {
             AuthenticatedCoverImage(
-                url: series.coverURL ?? volumes.first?.coverURL,
+                url: series.coverURL ?? volumes.first.flatMap { environment.preferredCoverURL(for: $0) },
                 authHeader: environment.authHeader(for: series.sourceID),
                 title: series.title,
                 cornerRadius: TaiyakuTheme.heroCornerRadius
@@ -238,7 +238,7 @@ public struct SeriesDetailView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
-                        url: volume.coverURL ?? series.coverURL,
+                        url: environment.preferredCoverURL(for: volume) ?? series.coverURL,
                         authHeader: environment.authHeader(for: volume.sourceID),
                         title: volume.title,
                         cornerRadius: TaiyakuTheme.cardCornerRadius
@@ -305,7 +305,7 @@ public struct SeriesDetailView: View {
             HStack(spacing: 12) {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
-                        url: volume.coverURL ?? series.coverURL,
+                        url: environment.preferredCoverURL(for: volume) ?? series.coverURL,
                         authHeader: environment.authHeader(for: volume.sourceID),
                         title: volume.title,
                         cornerRadius: 6

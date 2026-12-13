@@ -128,6 +128,7 @@ public struct LibraryView: View {
                     ForEach(filteredContinueReading) { volume in
                         ContinueReadingCard(
                             volume: volume,
+                            coverURL: environment.preferredCoverURL(for: volume),
                             authHeader: environment.authHeader(for: volume.sourceID),
                             isOffline: volume.editions.contains {
                                 environment.isEditionAvailableOffline(volume: volume, edition: $0)
@@ -276,6 +277,7 @@ public struct LibraryView: View {
 @MainActor
 private struct ContinueReadingCard: View {
     let volume: Volume
+    let coverURL: URL?
     let authHeader: String?
     let isOffline: Bool
     let onTap: () -> Void
@@ -298,7 +300,7 @@ private struct ContinueReadingCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
-                        url: volume.coverURL,
+                        url: coverURL,
                         authHeader: authHeader,
                         title: volume.title,
                         cornerRadius: TaiyakuTheme.cardCornerRadius
