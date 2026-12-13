@@ -579,12 +579,22 @@ pub(crate) fn from_cookie(
     // from elsewhere" can be told apart — the whole point of the distinction.
     let checked = {
         let conn = state.library.read();
-        match taiyaku_library::account::session_owner_checked(&conn, token) {
+        // One snapshot for the session and its grants, so a change committed
+        // between the two reads is seen whole or not at all. Dropped
+        // unfinished, it rolls back; a connection already in a transaction
+        // reads one state already.
+        let Ok(snapshot) = taiyaku_library::one_snapshot(&conn) else {
+            return FromCookie::Unknown;
+        };
+        let snapshot: &rusqlite::Connection = snapshot.as_deref().unwrap_or(&conn);
+        match taiyaku_library::account::session_owner_checked(snapshot, token) {
             Ok(Some(check)) => {
                 if !origin_is_acceptable(method, origin, host) {
                     return FromCookie::CrossSite;
                 }
-                let Ok(access) = taiyaku_library::account::access_for(&conn, check.account.id)
+                #[cfg(test)]
+                tests::between_the_session_and_its_grants();
+                let Ok(access) = taiyaku_library::account::access_for(snapshot, check.account.id)
                 else {
                     return FromCookie::Unknown;
                 };

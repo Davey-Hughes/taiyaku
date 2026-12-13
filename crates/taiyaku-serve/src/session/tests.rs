@@ -4377,3 +4377,167 @@ async fn whoami_includes_asset_versions() {
         })
     );
 }
+
+std::thread_local! {
+    /// What [`between_the_session_and_its_grants`] runs once, on this thread.
+    static BETWEEN_THE_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The seam `from_cookie` calls once it has read a live session and before it
+/// reads that account's grants: whatever a test set on this thread, once.
+pub(super) fn between_the_session_and_its_grants() {
+    if let Some(run) = BETWEEN_THE_READS.with(|slot| slot.borrow_mut().take()) {
+        run();
+    }
+}
+
+/// `run` at [`between_the_session_and_its_grants`], the next time this
+/// thread's `from_cookie` reaches it.
+fn between_the_reads(run: impl FnOnce() + 'static) {
+    BETWEEN_THE_READS.with(|slot| *slot.borrow_mut() = Some(Box::new(run)));
+}
+
+/// A reader limited to libraries, granted the first of two new ones, with a
+/// live session: (its id, the granted library, the other, its token).
+fn a_reader_granted_one_of_two(state: &crate::ServeState) -> (i64, i64, i64, String) {
+    let conn = state.library.conn();
+    let library = |name: &str| {
+        conn.execute("INSERT INTO library (name) VALUES (?1)", [name])
+            .expect("adds a library");
+        conn.last_insert_rowid()
+    };
+    let (granted, other) = (library("Snapshot granted"), library("Snapshot other"));
+    conn.execute(
+        "INSERT INTO user (name, password_hash, role, every_library)
+         VALUES ('snapshot-reader', 'never verified', 'user', 0)",
+        [],
+    )
+    .expect("adds a reader");
+    let reader = conn.last_insert_rowid();
+    account::grant_library(&conn, reader, granted).expect("grants the first library");
+    let token = credential::mint_token();
+    account::open_session(&conn, reader, &token, None, None).expect("opens a session");
+    (reader, granted, other, token)
+}
+
+/// The libraries a resolved cookie's principal was granted, or what the cookie
+/// came to instead.
+fn granted_by(answered: FromCookie) -> Result<Vec<i64>, &'static str> {
+    match answered {
+        FromCookie::Resolved { principal, .. } => match principal.access {
+            account::Access::Only { libraries, .. } => Ok(libraries),
+            account::Access::Every => Err("every library"),
+        },
+        FromCookie::Unknown => Err("unknown"),
+        FromCookie::CrossSite => Err("cross-site"),
+    }
+}
+
+fn a_read(state: &crate::ServeState, token: &str) -> FromCookie {
+    from_cookie(state, token, &Method::GET, None, Some("test"))
+}
+
+/// O42: an administrator who ends a session and moves its account's grant
+/// in one transaction, committed after the request has read the session, is
+/// seen entirely after that request. The request is answered by the session
+/// and the grant as they stood together, through the read pool, and the next
+/// one by neither.
+#[test]
+fn a_change_committed_after_the_session_is_read_is_not_mixed_into_its_grants() {
+    let (_router, state, _fixture) = crate::test_support::router_over_a_file_backed_library();
+    assert!(
+        state.library.path().is_some(),
+        "a store in a file, so the session is read on a pooled connection"
+    );
+    let (reader, granted, other, token) = a_reader_granted_one_of_two(&state);
+    let writer = Arc::clone(&state);
+    let ending = token.clone();
+    between_the_reads(move || {
+        let mut conn = writer.library.conn();
+        let change = conn
+            .transaction()
+            .expect("begins the administrator's change");
+        account::close_session(&change, &ending).expect("ends the session");
+        account::revoke_library(&change, reader, granted).expect("revokes the grant");
+        account::grant_library(&change, reader, other).expect("grants the other library");
+        change.commit().expect("commits the change");
+    });
+
+    assert_eq!(
+        granted_by(a_read(&state, &token)),
+        Ok(vec![granted]),
+        "the request read a live session beside grants written after it"
+    );
+    assert_eq!(
+        granted_by(a_read(&state, &token)),
+        Err("unknown"),
+        "the next request still read the ended session"
+    );
+}
+
+/// O42: a change committed before the request reads anything is the one the
+/// request is answered by: an ended session is unknown, and a moved grant is
+/// the one it sees.
+#[test]
+fn a_change_committed_before_the_session_is_read_answers_the_request() {
+    let (_router, state, _fixture) = crate::test_support::router_over_a_file_backed_library();
+    let (reader, granted, other, token) = a_reader_granted_one_of_two(&state);
+    {
+        let conn = state.library.conn();
+        account::revoke_library(&conn, reader, granted).expect("revokes the grant");
+        account::grant_library(&conn, reader, other).expect("grants the other library");
+    }
+    assert_eq!(granted_by(a_read(&state, &token)), Ok(vec![other]));
+
+    account::close_session(&state.library.conn(), &token).expect("ends the session");
+    assert_eq!(granted_by(a_read(&state, &token)), Err("unknown"));
+}
+
+/// O42: on the shared connection, where an in-memory store reads, a cookie
+/// is still resolved, refused across sites and refused when unknown, its slide
+/// still written, and no snapshot is left open on the connection every write
+/// shares after any of the three.
+#[test]
+fn the_snapshot_leaves_the_shared_connection_as_it_found_it() {
+    let fixture = crate::test_support::Fixture::new("snapshot-shared");
+    let state = crate::test_support::state(&fixture);
+    assert!(
+        state.library.path().is_none(),
+        "reads on the shared connection"
+    );
+    let (_, granted, _, token) = a_reader_granted_one_of_two(&state);
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE session SET last_seen = datetime('now', '-16 minutes')",
+            [],
+        )
+        .expect("puts the session past the slide window");
+    let idle = |state: &crate::ServeState| state.library.conn().is_autocommit();
+
+    let answered = a_read(&state, &token);
+    assert!(
+        matches!(answered, FromCookie::Resolved { slid: true, .. }),
+        "the session was not resolved and slid"
+    );
+    assert_eq!(granted_by(answered), Ok(vec![granted]));
+    assert!(idle(&state), "a resolved cookie left a transaction open");
+
+    let elsewhere = from_cookie(
+        &state,
+        &token,
+        &Method::POST,
+        Some("https://elsewhere.example"),
+        Some("test"),
+    );
+    assert_eq!(granted_by(elsewhere), Err("cross-site"));
+    assert!(idle(&state), "a cross-site cookie left a transaction open");
+
+    assert_eq!(
+        granted_by(a_read(&state, &credential::mint_token())),
+        Err("unknown")
+    );
+    assert!(idle(&state), "an unknown cookie left a transaction open");
+}
