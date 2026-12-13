@@ -1,14 +1,18 @@
 //! What `main` itself does, which no unit test can reach.
 //!
-//! Everything below `run` is tested in place. `main` is the four lines around
-//! it — take the arguments, call it, print the message, set the exit code —
-//! and each of those four is a contract something outside this repository
-//! depends on: `scripts/margin-survey.sh` and the collectors beside it read
-//! stdout and branch on the status. A `main` that did nothing at all would
-//! leave every other test in the crate green.
+//! Everything below `run` is tested in place. `main` first hands
+//! `__pdf-helper` to the PDF reader process a server starts, which the
+//! helper tests here run as the server does; the rest is the lines around
+//! `run` — take the arguments, call it, print the message, set the exit
+//! code — each a contract something outside this repository depends on:
+//! `scripts/margin-survey.sh` and the collectors beside it read stdout and
+//! branch on the status. A `main` that did nothing at all would leave every
+//! other test in the crate green.
 
 use std::path::Path;
 use std::process::Command;
+#[cfg(feature = "pdf-hayro")]
+use taiyaku_read::test_support::{Drawn, drawn_on_main, pdf_fixture, sha256_hex};
 use taiyaku_read::test_support::{TempDir, cbz_pages};
 
 /// The binary this crate builds, resolved by Cargo rather than by guessing at
@@ -274,6 +278,110 @@ fn a_command_refuses_a_pdf_budget_that_is_not_one() {
         String::from_utf8_lossy(&run.stderr),
         "taiyaku: TAIYAKU_PDF_MEMORY `0` is not a budget: give a size above 0\n"
     );
+}
+
+/// Page `index`, from 0, of the PDF at `pdf`, drawn by this binary run as
+/// the helper a server starts, with `drawing_allowance` bytes to draw in.
+#[cfg(feature = "pdf-hayro")]
+fn drawn_by_the_binary(
+    pdf: &Path,
+    index: usize,
+    drawing_allowance: u64,
+) -> Result<Vec<u8>, String> {
+    taiyaku_read::test_support::draw_pdf_page_with(
+        Path::new(env!("CARGO_BIN_EXE_taiyaku")),
+        &["__pdf-helper"],
+        pdf,
+        index,
+        drawing_allowance,
+    )
+}
+
+/// The binary run as a PDF helper draws a page to the JPEG main drew, under
+/// the limits and the allocator it ships with.
+#[cfg(feature = "pdf-hayro")]
+#[test]
+fn the_binary_draws_a_pdf_page_as_main_did() {
+    let fixture = pdf_fixture("colours.pdf");
+    let main = drawn_on_main()
+        .into_iter()
+        .find(|(file, page, _)| file == "colours.pdf" && *page == 1)
+        .map(|(.., drawn)| drawn);
+    let shipped_allowance = 1024 * 1024 * 1024;
+    let jpeg = drawn_by_the_binary(&fixture.path, 0, shipped_allowance).unwrap();
+    assert_eq!(Some(Drawn::Jpeg(sha256_hex(&jpeg))), main);
+}
+
+/// A page that needs more than its helper may take stops that helper, and
+/// the reader is told memory was why: the limit holds jemalloc, the
+/// binary's allocator, as it holds the system's. Page 2 of `heavy.pdf`
+/// takes several times 64 MiB to draw.
+#[cfg(feature = "pdf-hayro")]
+#[test]
+fn the_binary_holds_a_page_to_its_memory_limit() {
+    let fixture = pdf_fixture("heavy.pdf");
+    assert_eq!(
+        drawn_by_the_binary(&fixture.path, 1, 64 * 1024 * 1024).map(|jpeg| jpeg.len()),
+        Err(format!(
+            "{}: page 2 needed more memory than taiyaku allows a page, so taiyaku stopped it",
+            fixture.path.display()
+        ))
+    );
+}
+
+/// The budget of open PDFs is the server's to read: a helper starts and says
+/// its hello whatever `TAIYAKU_PDF_MEMORY` holds, as a server given
+/// `--pdf-memory` never reads the variable its helpers inherit.
+#[cfg(feature = "pdf-hayro")]
+#[test]
+fn the_helper_starts_whatever_the_pdf_budget_says() {
+    let run = taiyaku()
+        .arg("__pdf-helper")
+        .env("TAIYAKU_PDF_MEMORY", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("the binary runs");
+
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{:?}: {stderr}", run.status);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        format!(
+            "taiyaku-pdf-helper {} {}\n",
+            env!("CARGO_PKG_VERSION"),
+            taiyaku_read::reader_signature("pdf").expect("a PDF signature")
+        ),
+        "{stderr}"
+    );
+}
+
+/// The helper's subcommand is for the server alone: the usage, for no
+/// arguments or for `--help`, never names it.
+#[test]
+fn the_usage_never_names_the_helper() {
+    for args in [&[][..], &["--help"]] {
+        let printed = taiyaku_output(args);
+        assert!(printed.contains("usage: taiyaku"), "{args:?}: {printed}");
+        assert!(!printed.contains("__pdf-helper"), "{args:?}: {printed}");
+    }
+}
+
+/// A build without the PDF backend has no helper: run as one, it refuses on
+/// stderr and exits 1.
+#[cfg(not(feature = "pdf-hayro"))]
+#[test]
+fn a_build_without_pdf_runs_no_helper() {
+    let run = taiyaku()
+        .arg("__pdf-helper")
+        .output()
+        .expect("the binary runs");
+
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr),
+        "taiyaku: this build of taiyaku reads no PDF (it was built without the pdf-hayro feature)\n"
+    );
+    assert!(run.stdout.is_empty());
 }
 
 #[test]

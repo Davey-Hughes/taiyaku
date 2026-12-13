@@ -32,6 +32,69 @@ impl FileStamp {
         self.len
     }
 
+    /// The stamp as bytes, which [`FileStamp::from_bytes`] reads back: how
+    /// the server names to a PDF helper the file it means.
+    #[cfg(pdf)]
+    pub(crate) fn to_bytes(self) -> Vec<u8> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let (when, since) = match self.modified.map(|time| time.duration_since(UNIX_EPOCH)) {
+            None => (0, Duration::ZERO),
+            Some(Ok(after)) => (1, after),
+            Some(Err(before)) => (2, before.duration()),
+        };
+        let mut bytes = Vec::new();
+        bytes.extend(self.len.to_le_bytes());
+        bytes.push(when);
+        bytes.extend(since.as_secs().to_le_bytes());
+        bytes.extend(since.subsec_nanos().to_le_bytes());
+        #[cfg(unix)]
+        {
+            bytes.extend(self.ino.to_le_bytes());
+            bytes.extend(self.dev.to_le_bytes());
+            bytes.extend(self.changed.0.to_le_bytes());
+            bytes.extend(self.changed.1.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The stamp [`FileStamp::to_bytes`] gave `bytes`, or `None` where they
+    /// are not one.
+    #[cfg(pdf)]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        use std::time::{Duration, UNIX_EPOCH};
+        fn next<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
+            let (head, tail) = rest.split_first_chunk::<N>()?;
+            *rest = tail;
+            Some(*head)
+        }
+        let mut rest = bytes;
+        let len = u64::from_le_bytes(next(&mut rest)?);
+        let [when] = next(&mut rest)?;
+        let secs = u64::from_le_bytes(next(&mut rest)?);
+        let nanos = u32::from_le_bytes(next(&mut rest)?);
+        let since = (nanos < 1_000_000_000).then(|| Duration::new(secs, nanos))?;
+        let modified = match when {
+            0 => None,
+            1 => Some(UNIX_EPOCH.checked_add(since)?),
+            2 => Some(UNIX_EPOCH.checked_sub(since)?),
+            _ => return None,
+        };
+        let stamp = Self {
+            len,
+            modified,
+            #[cfg(unix)]
+            ino: u64::from_le_bytes(next(&mut rest)?),
+            #[cfg(unix)]
+            dev: u64::from_le_bytes(next(&mut rest)?),
+            #[cfg(unix)]
+            changed: (
+                i64::from_le_bytes(next(&mut rest)?),
+                i64::from_le_bytes(next(&mut rest)?),
+            ),
+        };
+        rest.is_empty().then_some(stamp)
+    }
+
     pub(crate) fn from_metadata(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;

@@ -444,7 +444,7 @@ pub struct ServeOptions {
     /// deletes the least recently used renderings until the cache is at or
     /// under it; between sweeps the cache may grow past it.
     pub cache_max: u64,
-    /// The bytes of PDF held open at once, handed to `taiyaku_read` before the
+    /// The budget of the open PDFs' helpers, handed to `taiyaku_read` before the
     /// listener binds. `taiyaku` reads it from `--pdf-memory` or
     /// `TAIYAKU_PDF_MEMORY` and never passes 0; 0, as `Default` gives it, leaves
     /// the process's budget as it stands.

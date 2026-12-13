@@ -125,10 +125,14 @@ class Document:
     def add(self, number, dictionary, stream=None):
         self.objects.append((number, dictionary, stream))
 
-    def page(self, box, content, resources=b"<< >>", extra=b""):
-        """Adds a page drawing `content` and returns its object number."""
+    def page(self, box, content, resources=b"<< >>", extra=b"", compress=False):
+        """Adds a page drawing `content`, behind `/FlateDecode` when
+        `compress`, and returns its object number."""
         stream = self.number()
-        self.add(stream, b"<< >>", content)
+        if compress:
+            self.add(stream, b"<< /Filter /FlateDecode >>", zlib.compress(content, 9))
+        else:
+            self.add(stream, b"<< >>", content)
         page = self.number()
         self.add(
             page,
@@ -146,6 +150,19 @@ class Document:
             b" /ColorSpace /DeviceGray /BitsPerComponent %d /Filter /FlateDecode >>"
             % (width, height, bits),
             zlib.compress(data, 9),
+        )
+        return number
+
+    def flat_image(self, width, height, rgb):
+        """Adds a `width` x `height` RGB image all of the colour `rgb`."""
+        number = self.number()
+        pixel = bytes(round(c * 255) for c in rgb)
+        self.add(
+            number,
+            b"<< /Type /XObject /Subtype /Image /Width %d /Height %d"
+            b" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode >>"
+            % (width, height),
+            zlib.compress(pixel * (width * height), 9),
         )
         return number
 
@@ -311,6 +328,55 @@ def over_cap():
         ),
     ]
     return doc.bytes([first, capped, last]), facts
+
+
+FLAT_BOX = (600, 800)
+
+
+def around(middle, middle_size):
+    """Three pages: page 2 added by `middle(doc)`, which returns its object
+    number, and served at `middle_size`; pages 1 and 3 each covered by an
+    8 x 8 image of one colour, red and then blue, so a swap of pages shows,
+    and each cheap to draw beside page 2."""
+    doc = Document()
+    facts = [("pages", 3)]
+    pages = []
+    for page, rgb in ((1, (1, 0, 0)), (2, None), (3, (0, 0, 1))):
+        if rgb is None:
+            pages.append(middle(doc))
+            facts.append(("size", page, *middle_size))
+            continue
+        flat = doc.flat_image(8, 8, rgb)
+        pages.append(doc.page(FLAT_BOX, draw(b"Flat", *FLAT_BOX), images(Flat=flat)))
+        facts.append(("colour", page, hex_colour(rgb)))
+        facts.append(("size", page, *served(FLAT_BOX, [(8, 8, *FLAT_BOX)], False)))
+    return doc.bytes(pages), facts
+
+
+def heavy():
+    """Page 2 draws a 4096 x 4096 image over the whole page, under the pixel
+    cap, and is served at the ceiling: a page the cap lets through that needs
+    much memory to draw, for the tests of the drawing allowance."""
+    box = (1000, 1000)
+
+    def middle(doc):
+        image = doc.flat_image(4096, 4096, (0, 0.5, 0))
+        return doc.page(box, draw(b"Image", *box), images(Image=image))
+
+    return around(middle, served(box, [(4096, 4096, *box)], False))
+
+
+def slow():
+    """Page 2's content is 5,000,000 `q Q` pairs and then one small filled
+    rectangle: a page slow to draw that needs little memory, from a small
+    file, for the tests of the page deadline."""
+    box = (1000, 1000)
+
+    def middle(doc):
+        content = b"q Q\n" * 5_000_000 + fill((0, 0, 0), (50, 50))
+        return doc.page(box, content, compress=True)
+
+    return around(middle, served(box, [], True))
 
 
 def masked(doc, entry, mask):
@@ -998,6 +1064,8 @@ def main():
         "boxes.pdf": boxes(),
         "sizes.pdf": sizes(),
         "over-cap.pdf": over_cap(),
+        "heavy.pdf": heavy(),
+        "slow.pdf": slow(),
         "hidden-images.pdf": hidden_images(),
         "both-keys.pdf": both_keys(),
         "untyped-masks.pdf": untyped_masks(),

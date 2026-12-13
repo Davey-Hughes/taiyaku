@@ -1544,3 +1544,81 @@ fn pdf_fixture_from(manifest: &Path) -> PdfFixture {
     );
     fixture
 }
+
+/// A page as main read it, recorded in `fixtures/pdf/drawn.tsv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Drawn {
+    /// The sha256, in lower-case hex, of the JPEG main drew.
+    Jpeg(String),
+    /// What followed `"{path}: "` in main's refusal.
+    Refused(String),
+}
+
+/// Every line of `drawn.tsv`: by file and page from 1, each page of each
+/// fixture main opened, and page 1's refusal for a file refused at open.
+///
+/// # Panics
+///
+/// Naming the line, on a line it cannot read.
+#[must_use]
+pub fn drawn_on_main() -> Vec<(String, usize, Drawn)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/pdf/drawn.tsv");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    let line_of = |index: usize, line: &str| -> (String, usize, Drawn) {
+        let malformed = || format!("{}:{}: {line:?}", path.display(), index + 1);
+        let page = |text: &str| -> usize {
+            text.parse()
+                .unwrap_or_else(|_| panic!("{}: not a page", malformed()))
+        };
+        match line.split('\t').collect::<Vec<_>>()[..] {
+            [file, number, "refused", text] => (
+                file.to_owned(),
+                page(number),
+                Drawn::Refused(text.to_owned()),
+            ),
+            [file, number, sha] if is_sha256(sha) => {
+                (file.to_owned(), page(number), Drawn::Jpeg(sha.to_owned()))
+            }
+            _ => panic!("{}: not a drawn line", malformed()),
+        }
+    };
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| line_of(index, line))
+        .collect()
+}
+
+/// Page `index`, from 0, of the PDF at `pdf`, drawn by a helper started as
+/// `program` with `args`, under the shipped limits but for a drawing
+/// allowance of `drawing_allowance` bytes: the JPEG a server reading
+/// through that helper serves. The helper is let go after the one page.
+///
+/// # Errors
+///
+/// The sentence a reader is told, from the stamp, the open or the page.
+#[cfg(pdf)]
+pub fn draw_pdf_page_with(
+    program: &Path,
+    args: &[&str],
+    pdf: &Path,
+    index: usize,
+    drawing_allowance: u64,
+) -> Result<Vec<u8>, String> {
+    use crate::pdf::Limits;
+    use crate::pdf::process::{Helper, HelperCommand};
+    let limits = Limits {
+        drawing_allowance,
+        ..Limits::DEFAULT
+    };
+    let command = HelperCommand::new(
+        program.to_path_buf(),
+        args.iter().map(std::ffi::OsString::from).collect(),
+    );
+    let stamp = crate::FileStamp::of_path(pdf)?;
+    let (mut helper, _) = Helper::open(&command, pdf, stamp, &limits)
+        .map_err(|failure| failure.sentence().to_owned())?;
+    helper
+        .page(pdf, index, limits.page_deadline)
+        .map_err(|failure| failure.sentence().to_owned())
+}
