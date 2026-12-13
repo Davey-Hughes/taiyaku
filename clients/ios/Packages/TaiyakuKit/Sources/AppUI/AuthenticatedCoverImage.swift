@@ -29,6 +29,27 @@ public enum CoverImageCacheKey {
     }
 }
 
+/// Builds cover fetch `URLRequest`s and provides a non-caching `URLSession` so `URLCache.shared`
+/// never serves stale cover responses across credential changes (`CoverImageCache` caches decoded images).
+public enum CoverImageRequestBuilder {
+    public static func makeRequest(url: URL, authHeader: String?) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let authHeader, !authHeader.isEmpty {
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    public static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+}
+
 /// Thread-safe in-memory cache for cover thumbnails fetched with optional authentication headers.
 public final class CoverImageCache: @unchecked Sendable {
     public static let shared = CoverImageCache()
@@ -237,13 +258,8 @@ public struct AuthenticatedCoverImage: View {
                     try Data(contentsOf: url)
                 }.value
             } else {
-                var request = URLRequest(url: url)
-                request.httpMethod = "GET"
-                request.cachePolicy = .returnCacheDataElseLoad
-                if let authHeader, !authHeader.isEmpty {
-                    request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-                }
-                let (responseData, response) = try await URLSession.shared.data(for: request)
+                let request = CoverImageRequestBuilder.makeRequest(url: url, authHeader: authHeader)
+                let (responseData, response) = try await CoverImageRequestBuilder.session.data(for: request)
                 guard let http = response as? HTTPURLResponse,
                       (200...299).contains(http.statusCode)
                 else {
