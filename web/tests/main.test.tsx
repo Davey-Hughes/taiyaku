@@ -196,4 +196,31 @@ describe('a reader’s address opened directly', () => {
     },
     60_000,
   )
+
+  // A reader link waits out a dwell before it fetches (`readerLink.ts`); an
+  // address opened directly has no dwell to wait on.
+  it.each([
+    ['/read/v1', { app: 1, book: 0 }],
+    ['/book/v2', { app: 0, book: 1 }],
+  ])(
+    'at %s, asks for its reader’s chunk with no timer let run',
+    async (path, fetched) => {
+      vi.stubGlobal('fetch', () => new Promise<Response>(() => {}))
+      window.history.replaceState(null, '', path)
+      const root = document.createElement('div')
+      root.id = 'root'
+      document.body.append(root)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        await act(async () => {
+          await import('../src/main')
+        })
+        await vi.dynamicImportSettled()
+        expect(asked).toEqual(fetched)
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+    60_000,
+  )
 })

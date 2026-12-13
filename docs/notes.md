@@ -39438,3 +39438,61 @@ What made a book item positioned or a layer on main, and what replaced it:
 - **Not in this PR.** O645's fix and any change to the gutter, O849, O850 and
   the peek's opacity. On main as here, WebKit still cuts an unnumbered
   compared line across a page break; O876 tracks it.
+
+## The reader link's hover dwell (2026-12-07)
+
+The owner approved T10.m9 from the reader tidy-up triage on 2026-12-07: a
+link to a reader fetches the reader's chunk only once the pointer has rested
+on it for 120 ms, where it used to fetch as the pointer reached it.
+
+- **What changed.** `readerLink.ts`'s `readerLinkProps`, which every link to
+  a reader takes (the Continue row's cards, a volume's tile in the series
+  page's grid, in the library's grid and in the search hits, and the series
+  page's table), starts a 120 ms timer as the pointer enters the link
+  (`READER_LINK_DWELL_MS`). The pointer leaving cancels it, and so does the
+  pointer entering another link, since one pointer rests on one link. When
+  it runs out, the chunk is fetched, unless the link is no longer in the
+  document. Focus reaching the link and a plain left mouse press on it
+  (`pointerdown`) fetch at once and end that link's timer. The press handler
+  leaves the timer running for any other press, but a press that focuses the
+  link fetches at once through focus, as the owner accepted on 2026-12-12. A
+  touch swipe across the Continue row moves no focus and waits out the dwell,
+  and the route a tap reaches fetches as it mounts. A tab opened at a reader's
+  address still fetches at once from `main.tsx`, and the route a click reaches
+  still fetches as it mounts. A failed fetch is forgotten as before, so the
+  route fetches again. A link left in a page hidden under an open reader is
+  still in the document, so a dwell can still run out on it, as when a reader
+  opens some other way within the 120 ms; that costs at most one chunk fetch,
+  which every hover spent before the dwell, and is left as it is.
+- **Why.** The browser measurement found that the dwell avoided the entry
+  module's download on brief wheel sweeps over Continue and the series table,
+  while a pointer landing on a link, in the grid too, still fetched. Across
+  twelve quick Continue click pairs, the median paired module completion delay
+  was 5.8 ms. That measurement was taken before the press fetched at once, and
+  is not in the repository.
+- **Beside the ebook body's warming (2026-12-12).** The body keeps its own
+  timings: the first readable Continue ebook's is fetched at once on a mouse
+  enter or a keyboard focus (#374), the Continue row's other ebook cards fetch
+  none, and an ebook's link in the library grid, the search hits and the
+  series page fetches its body, for a viewer who can stream, after 200 ms of
+  mouse rest (#376, `bookHover.ts`). `Library.tsx`'s Continue card and
+  `VolumeReaderLink.tsx` pass each event on to `readerLinkProps`'
+  handlers, and on a volume's link a leave or a press reaches the dwell's
+  handler as well as cancelling the body's timer. #376's body-warming tests
+  in `Routes.lazy.test.tsx` and #374's "Continue ebook intent" in
+  `Library.test.tsx` hold those timings.
+- **Tests.** `Routes.lazy.test.tsx`, "the pointer’s dwell on a link to a
+  reader", with fake timers: leaving within 119 ms fetches nothing and 120 ms
+  fetches, at each of the five links; a plain left mouse press within the
+  dwell fetches at once and once at each link, and so does focus within the
+  dwell at one link, the comic's Continue card (focus with no dwell running
+  fetches at each link, in "a link to a reader"); the press alone fetches
+  nothing for a touch, a pen, a middle-button press or a left press with Ctrl,
+  Cmd, Shift or Alt held, and a Ctrl, a middle-button or a pen press followed
+  by focus, as a browser that focuses a link at a press sends them, fetches at
+  once and once; focus on another link, or the pointer leaving another link,
+  keeps the dwell; the pointer moving on to a second link fetches only the
+  second's reader; a link drawn away fetches nothing; a reader's route and
+  `preloadReaderForPath` fetch with no timer let run, and so does `main.tsx`
+  for an address opened directly (`main.test.tsx`); and a click after a failed
+  fetch on the dwell opens the reader.
