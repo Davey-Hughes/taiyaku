@@ -431,21 +431,8 @@ public enum FilmstripPresentationBuilder: Sendable {
 #if canImport(UIKit)
 import ArchiveReader
 import SwiftUI
+import TaiyakuDesign
 import UIKit
-
-/// Taiyaku dark reader palette mirroring `web/src/styles/tokens.css` (`.reader` tokens).
-enum TaiyakuReaderPalette {
-    /// Reader vermilion-coral accent (`rgb(232 113 90)` / `#e8715a`).
-    static let accent = Color(red: 232 / 255, green: 113 / 255, blue: 90 / 255)
-    /// Warm Ink primary text (`#ece4d4`).
-    static let text = Color(red: 236 / 255, green: 228 / 255, blue: 212 / 255)
-    /// Warm muted reader caption text (`rgb(166 155 135)` / `#a69b87`).
-    static let muted = Color(red: 166 / 255, green: 155 / 255, blue: 135 / 255)
-    /// Subtle hairline / progress rail track (`rgb(53 49 42)` / `#35312a`).
-    static let line = Color(red: 53 / 255, green: 49 / 255, blue: 42 / 255)
-    /// Deep warm Ink backdrop (`#15130f`).
-    static let ink = Color(red: 21 / 255, green: 19 / 255, blue: 15 / 255)
-}
 
 /// Visual horizontal thumbnail filmstrip scrubber displayed inside the reader bottom HUD.
 ///
@@ -702,10 +689,10 @@ private struct FilmstripSlotCard: View {
 
     private var borderColor: Color {
         if presentation.showsRegroupIndicator {
-            return TaiyakuReaderPalette.accent
+            return TaiyakuPalette.readerAccent
         }
         if isActive {
-            return TaiyakuReaderPalette.text
+            return TaiyakuPalette.text
         }
         return Color.white.opacity(0.32)
     }
@@ -723,20 +710,20 @@ private struct FilmstripSlotCard: View {
     private var activeGlowColor: Color {
         guard isActive else { return Color.black.opacity(0.35) }
         return presentation.showsRegroupIndicator
-            ? TaiyakuReaderPalette.accent.opacity(0.45)
+            ? TaiyakuPalette.readerAccent.opacity(0.45)
             : Color.white.opacity(0.28)
     }
 
     private var labelColor: Color {
         if isActive {
             return presentation.showsRegroupIndicator
-                ? TaiyakuReaderPalette.accent
-                : TaiyakuReaderPalette.text
+                ? TaiyakuPalette.readerAccent
+                : TaiyakuPalette.text
         }
         if presentation.showsRegroupIndicator {
-            return TaiyakuReaderPalette.accent
+            return TaiyakuPalette.readerAccent
         }
-        return TaiyakuReaderPalette.text.opacity(0.82)
+        return TaiyakuPalette.text.opacity(0.82)
     }
 
     private var accessibilityTitle: String {
@@ -858,7 +845,7 @@ private struct FilmstripRegroupPopoverContent: View {
                     .font(.subheadline)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .foregroundStyle(action.isDestructive ? Color.red : TaiyakuReaderPalette.text)
+            .foregroundStyle(action.isDestructive ? Color.red : TaiyakuPalette.text)
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
             .contentShape(Rectangle())

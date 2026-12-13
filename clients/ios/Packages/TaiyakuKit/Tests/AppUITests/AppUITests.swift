@@ -2354,19 +2354,151 @@ struct AppUITests {
         #expect(rotated.name == "Rotated")
         #expect(env.credentials(for: rotated) == .apiKey("tyk_rotated_999"))
     }
+
+    @Test("AppTab preserves canonical tab order and non-empty metadata")
+    func testAppTabOrderingAndMetadata() {
+        #expect(AppTab.allCases == [.library, .downloads, .sources, .settings])
+        for tab in AppTab.allCases {
+            #expect(!tab.title.isEmpty)
+            #expect(!tab.systemImage.isEmpty)
+        }
+    }
+
+    @Test("AppEnvironment caches credential lookups, handles nil vs error, and invalidates on save/reload/delete")
+    @MainActor
+    func testAuthHeaderCachesCredentialsAndInvalidatesOnMutation() throws {
+        let db = try DatabaseManager.inMemory()
+        let creds = RecordingCredentialProvider()
+        let env = AppEnvironment(database: db, credentials: creds)
+
+        let source = try env.saveSource(
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://taiyaku.example.com"),
+            sourceCredentials: .apiKey("tyk_cached_1")
+        )
+        creds.resetReadCount()
+
+        let expectedHeader = SourceCredentials.apiKey("tyk_cached_1").authorizationHeaderValue
+        for _ in 0..<10 {
+            #expect(env.authHeader(for: source.id) == expectedHeader)
+        }
+        // Only the first lookup after save/reload should touch the underlying credential store.
+        #expect(creds.readCount == 1)
+
+        // reloadFromStore() invalidates the cache so the next lookup hits the store once.
+        env.reloadFromStore()
+        #expect(env.authHeader(for: source.id) == expectedHeader)
+        #expect(env.authHeader(for: source.id) == expectedHeader)
+        #expect(creds.readCount == 2)
+
+        // Updating credentials invalidates the cache and serves the new value immediately.
+        let updatedSource = try env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://taiyaku.example.com"),
+            sourceCredentials: .apiKey("tyk_cached_2")
+        )
+        creds.resetReadCount()
+        let updatedHeader = SourceCredentials.apiKey("tyk_cached_2").authorizationHeaderValue
+        #expect(env.authHeader(for: updatedSource.id) == updatedHeader)
+        #expect(env.authHeader(for: updatedSource.id) == updatedHeader)
+        #expect(creds.readCount == 1)
+
+        // Clearing credentials via saveSource(..., sourceCredentials: nil) evicts the cached entry.
+        let clearedSource = try env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://taiyaku.example.com"),
+            sourceCredentials: nil
+        )
+        #expect(env.credentials(for: clearedSource) == nil)
+        #expect(env.credentials(for: updatedSource) == nil)
+
+        // Re-save with credentials, warm the cache, then deleteSource and verify direct authRef eviction.
+        let restoredSource = try env.saveSource(
+            existingID: source.id,
+            kind: .taiyaku,
+            name: "Home",
+            baseURL: URL(string: "https://taiyaku.example.com"),
+            sourceCredentials: .apiKey("tyk_cached_3")
+        )
+        #expect(env.credentials(for: restoredSource) == .apiKey("tyk_cached_3"))
+        try env.deleteSource(restoredSource)
+        #expect(env.authHeader(for: restoredSource.id) == nil)
+        #expect(env.credentials(for: restoredSource) == nil)
+
+        // Negative caching: missing item is cached; transient throw is NOT cached and retries on recovery.
+        let orphanSource = Source(
+            id: "taiyaku-orphan",
+            kind: .taiyaku,
+            name: "Orphan",
+            baseURL: URL(string: "https://orphan.example.com"),
+            authRef: "source.taiyaku-orphan"
+        )
+        creds.resetReadCount()
+        #expect(env.credentials(for: orphanSource) == nil)
+        #expect(env.credentials(for: orphanSource) == nil)
+        #expect(creds.readCount == 1)
+
+        env.reloadFromStore()
+        creds.resetReadCount()
+        creds.setFailReads(true)
+        #expect(env.credentials(for: orphanSource) == nil)
+        #expect(creds.readCount == 1)
+        creds.setFailReads(false)
+        try creds.saveCredentials(.apiKey("tyk_recovered"), for: "source.taiyaku-orphan")
+        #expect(env.credentials(for: orphanSource) == .apiKey("tyk_recovered"))
+        #expect(creds.readCount == 2)
+    }
+
+    @Test("CoverImageCacheKey.authFingerprint matches exact SHA-256 lowercase hex digest")
+    func testCoverImageAuthFingerprintMatchesSHA256Vector() {
+        // Known SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        #expect(
+            CoverImageCacheKey.authFingerprint(for: "abc")
+                == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+        #expect(CoverImageCacheKey.authFingerprint(for: nil) == "none")
+        #expect(CoverImageCacheKey.authFingerprint(for: "") == "none")
+    }
 }
 
 private final class RecordingCredentialProvider: CredentialProvider, @unchecked Sendable {
+    private struct TransientReadError: Error {}
+
     private let lock = NSLock()
     private var storage: [String: SourceCredentials] = [:]
     private var _savedEntries: [(String, SourceCredentials)] = []
+    private var _readCount: Int = 0
+    private var _failReads: Bool = false
 
     var savedEntries: [(String, SourceCredentials)] {
         lock.withLock { _savedEntries }
     }
 
+    var readCount: Int {
+        lock.withLock { _readCount }
+    }
+
+    func resetReadCount() {
+        lock.withLock { _readCount = 0 }
+    }
+
+    func setFailReads(_ shouldFail: Bool) {
+        lock.withLock { _failReads = shouldFail }
+    }
+
     func credentials(for authRef: String) throws -> SourceCredentials? {
-        lock.withLock { storage[authRef] }
+        try lock.withLock {
+            _readCount += 1
+            if _failReads {
+                throw TransientReadError()
+            }
+            return storage[authRef]
+        }
     }
 
     func saveCredentials(_ credentials: SourceCredentials, for authRef: String) throws {

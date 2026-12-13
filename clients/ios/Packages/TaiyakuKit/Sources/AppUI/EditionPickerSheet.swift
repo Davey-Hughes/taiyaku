@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import CoreModels
 import SwiftUI
+import TaiyakuDesign
 
 /// Represents a selectable edition choice inside `EditionPickerSheet`.
 public struct EditionPickerOption: Identifiable, Hashable, Sendable {

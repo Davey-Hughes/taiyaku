@@ -163,6 +163,7 @@ public enum OPDSRootSectionTabs: Sendable {
 #if canImport(UIKit)
 import CoreModels
 import SwiftUI
+import TaiyakuDesign
 
 /// Raw OPDS 2.0 / OPDS 1.2 feed browser allowing direct drill-down into arbitrary Komga, Stump,
 /// or standard OPDS hierarchies, with on-demand streaming and offline download triggers.
@@ -222,33 +223,31 @@ public struct OPDSCatalogBrowserView: View {
     }
 
     private var browserContent: some View {
-        VStack(spacing: 0) {
+        Group {
+            if isLoading && feed == nil {
+                ProgressView("Loading OPDS feed…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
+            } else if let errorMessage, feed == nil {
+                ContentUnavailableView {
+                    Label("Unable to Load Feed", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button("Try Again") {
+                        Task { await loadFeed(for: activeFeedURL) }
+                    }
+                    .taiyakuGlassButtonStyle(prominent: true)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
+            } else {
+                feedContentList
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
             if isRootBrowser && rootSectionTabs.count >= 2 {
                 sectionSwitcherBar
-                Divider()
-            }
-
-            Group {
-                if isLoading && feed == nil {
-                    ProgressView("Loading OPDS feed…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(TaiyakuTheme.surfaceGrouped)
-                } else if let errorMessage, feed == nil {
-                    ContentUnavailableView {
-                        Label("Unable to Load Feed", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(errorMessage)
-                    } actions: {
-                        Button("Try Again") {
-                            Task { await loadFeed(for: activeFeedURL) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(TaiyakuTheme.surfaceGrouped)
-                } else {
-                    feedContentList
-                }
             }
         }
         .navigationTitle(feed?.title.isEmpty == false ? (feed?.title ?? initialTitle) : initialTitle)
@@ -257,11 +256,8 @@ public struct OPDSCatalogBrowserView: View {
             if let detectedVersion {
                 ToolbarItem(placement: .topBarTrailing) {
                     Text(detectedVersion == .v2 ? "OPDS 2.0" : "OPDS 1.2")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(TaiyakuTheme.surfaceSecondary, in: Capsule())
                 }
             }
         }
@@ -279,35 +275,39 @@ public struct OPDSCatalogBrowserView: View {
 
     private var sectionSwitcherBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Array(rootSectionTabs.enumerated()), id: \.offset) { _, tab in
-                    let title = (tab.title?.isEmpty == false ? tab.title! : tab.href.lastPathComponent)
-                    let isSelected = OPDSRootSectionTabs.isActiveTab(
-                        tab,
-                        activeFeedURL: activeFeedURL,
-                        feedSelfURL: feedSelfURL
-                    )
-                    Button {
-                        guard !isSelected else { return }
-                        activeFeedURL = tab.href
-                    } label: {
-                        Text(title)
-                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(
-                                isSelected ? TaiyakuTheme.accent : TaiyakuTheme.surfaceSecondary,
-                                in: Capsule()
-                            )
-                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            TaiyakuGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(Array(rootSectionTabs.enumerated()), id: \.offset) { _, tab in
+                        let title = (tab.title?.isEmpty == false ? tab.title! : tab.href.lastPathComponent)
+                        let isSelected = OPDSRootSectionTabs.isActiveTab(
+                            tab,
+                            activeFeedURL: activeFeedURL,
+                            feedSelfURL: feedSelfURL
+                        )
+                        Button {
+                            guard !isSelected else { return }
+                            activeFeedURL = tab.href
+                        } label: {
+                            Text(title)
+                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .taiyakuGlassSurface(
+                                    in: Capsule(),
+                                    role: .regularChrome,
+                                    interactive: true,
+                                    tint: isSelected ? TaiyakuTheme.accent : nil
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
         }
-        .background(TaiyakuTheme.surfaceGrouped)
     }
 
     @ViewBuilder
