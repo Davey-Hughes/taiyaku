@@ -2130,7 +2130,10 @@ pub(crate) async fn put_pin(
         Ok(books) => books,
         Err(refusal) => return refusal,
     };
-    let sidecar = work.sidecar_async().await;
+    let sidecar = match work.sidecar_async().await {
+        Ok(sidecar) => sidecar,
+        Err(refusal) => return refusal,
+    };
     let blocks = |key: &str| {
         sidecar
             .editions

@@ -2388,3 +2388,432 @@ fn a_read_connection_handed_back_inside_a_transaction_is_closed() {
     one_more_library(&library, "Manga");
     assert_eq!(libraries_in(&library.read()), before + 1);
 }
+
+/// How many times a reader has been opened, or tried, since
+/// it was set by [`opens_answered_by`].
+type Opens = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+/// Every open from now on counted, and answered by `answer` for its count,
+/// starting at 1: an `Err` fails it.
+fn opens_answered_by(
+    library: &Library,
+    answer: impl Fn(usize) -> Result<(), String> + Send + Sync + 'static,
+) -> Opens {
+    let opens = Opens::default();
+    let counted = std::sync::Arc::clone(&opens);
+    *library
+        .read_seams
+        .before_open
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(std::sync::Arc::new(move || {
+        answer(counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+    }));
+    opens
+}
+
+fn opens_that_fail(library: &Library) -> Opens {
+    opens_answered_by(library, |_| Err("a refused open".to_string()))
+}
+
+fn opens_that_succeed(library: &Library) -> Opens {
+    opens_answered_by(library, |_| Ok(()))
+}
+
+/// Whether `conn` answers a query.
+fn answers(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0)) == Ok(1)
+}
+
+fn tried(opens: &Opens) -> usize {
+    opens.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// [`Library::read`]'s clock moved on by `by`.
+fn later(library: &Library, by: Duration) {
+    *library
+        .read_seams
+        .later
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) += by;
+}
+
+fn failures_said(library: &Library) -> usize {
+    library
+        .read_seams
+        .said
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Returns once `count` reads have waited for a reader to come back.
+fn until_reads_wait(library: &Library, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while library
+        .read_seams
+        .waits
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < count
+    {
+        assert!(Instant::now() < deadline, "{count} reads did not wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// O42: while opens fail, an idle reader is still handed out, and a read
+/// with none takes the shared connection without trying to open another.
+#[test]
+fn a_failed_open_leaves_idle_readers_in_use_and_opens_nothing_in_its_cooldown() {
+    let (_dir, library) = a_store_in_a_file("read-cooldown");
+    let held = library.read();
+    assert!(held.is_pooled());
+    let opens = opens_that_fail(&library);
+
+    let refused = library.read();
+    assert!(!refused.is_pooled(), "a failed open gave a pooled reader");
+    assert!(answers(&refused), "the shared connection does not answer");
+    drop(refused);
+    assert_eq!((tried(&opens), failures_said(&library)), (1, 1));
+
+    for _ in 0..3 {
+        let read = library.read();
+        assert!(!read.is_pooled());
+        assert!(answers(&read));
+    }
+    assert_eq!(tried(&opens), 1, "a read in the cooldown tried to open one");
+    assert_eq!(failures_said(&library), 1, "the episode was said twice");
+
+    drop(held);
+    let idle = library.read();
+    assert!(idle.is_pooled(), "the idle reader was passed over");
+    assert_eq!(tried(&opens), 1);
+    assert_eq!(library.readers_open(), 1);
+}
+
+/// O42: a read that finds the episode's one retry under way takes the shared
+/// connection at once, though the retry holds the last place under the cap:
+/// it does not wait for a reader to come back.
+#[test]
+fn a_read_at_the_cap_during_the_retry_does_not_wait_for_a_reader_to_come_back() {
+    let (_dir, library) = a_store_in_a_file("read-retry-at-the-cap");
+    let held: Vec<_> = (0..MAX_READERS - 1).map(|_| library.read()).collect();
+    let (entered, entering) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let entered = Mutex::new(entered);
+    // The first open fails, and the second, the retry, waits to be let go and
+    // fails. With no timeout of its own, since its failure would wake a read
+    // waiting at the cap before the test gave up on it.
+    let opens = opens_answered_by(&library, move |count| {
+        if count == 2 {
+            let _ = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+            let _ = released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv();
+        }
+        Err("a refused open".to_string())
+    });
+    assert!(!library.read().is_pooled());
+    later(&library, READ_RETRY_FIRST);
+    let retrier = std::sync::Arc::clone(&library);
+    let retry = std::thread::spawn(move || retrier.read().is_pooled());
+    entering
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the retry began");
+    assert_eq!(library.readers_open(), MAX_READERS);
+
+    let (answered, answer) = std::sync::mpsc::channel();
+    let reader = std::sync::Arc::clone(&library);
+    let thread = std::thread::spawn(move || {
+        let read = reader.read();
+        let _ = answered.send((read.is_pooled(), answers(&read)));
+    });
+    assert_eq!(
+        answer.recv_timeout(Duration::from_secs(5)),
+        Ok((false, true)),
+        "a read during the retry was not answered by the shared connection"
+    );
+    release.send(()).expect("the retry is waiting");
+    thread.join().expect("the reader does not panic");
+    assert!(!retry.join().expect("the retry does not panic"));
+    assert_eq!(tried(&opens), 2);
+    drop(held);
+}
+
+/// O42: an open that fails wakes every read waiting at the cap, and each takes
+/// the shared connection rather than waiting on for a reader to come back.
+#[test]
+fn reads_waiting_at_the_cap_when_an_open_fails_all_take_the_shared_connection() {
+    let (_dir, library) = a_store_in_a_file("read-fails-at-the-cap");
+    let held: Vec<_> = (0..MAX_READERS - 1).map(|_| library.read()).collect();
+    let (entered, entering) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let entered = Mutex::new(entered);
+    // The open waits to be let go and fails. With no timeout of its own, since
+    // failing before both reads wait would let them pass without waking.
+    let opens = opens_answered_by(&library, move |_| {
+        let _ = entered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(());
+        let _ = released
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv();
+        Err("a refused open".to_string())
+    });
+    let opener = std::sync::Arc::clone(&library);
+    let open = std::thread::spawn(move || opener.read().is_pooled());
+    entering
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the open began");
+
+    let (answered, answer) = std::sync::mpsc::channel();
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let reader = std::sync::Arc::clone(&library);
+            let answered = answered.clone();
+            std::thread::spawn(move || {
+                let read = reader.read();
+                let _ = answered.send((read.is_pooled(), answers(&read)));
+            })
+        })
+        .collect();
+    until_reads_wait(&library, 2);
+    release.send(()).expect("the open is waiting");
+    for _ in 0..2 {
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)),
+            Ok((false, true)),
+            "a read waiting at the cap was not woken to the shared connection"
+        );
+    }
+    for read in waiting {
+        read.join().expect("a waiting read does not panic");
+    }
+    assert!(!open.join().expect("the open does not panic"));
+    assert_eq!(tried(&opens), 1);
+    drop(held);
+}
+
+/// O42: once the cooldown has passed one read tries again, an open that
+/// succeeds ends the episode, and a later failure is said again and starts
+/// the cooldown again from its first length.
+#[test]
+fn a_read_after_the_cooldown_recovers_the_pool_and_a_later_failure_is_said_again() {
+    let (_dir, library) = a_store_in_a_file("read-recovers");
+    let opens = opens_that_fail(&library);
+    assert!(!library.read().is_pooled());
+    later(&library, READ_RETRY_FIRST - Duration::from_millis(1));
+    assert!(!library.read().is_pooled());
+    assert_eq!(tried(&opens), 1, "a read tried before the cooldown passed");
+
+    let opens = opens_that_succeed(&library);
+    later(&library, Duration::from_millis(1));
+    let recovered = library.read();
+    assert!(
+        recovered.is_pooled(),
+        "the read after the cooldown did not open"
+    );
+    assert_eq!(tried(&opens), 1);
+
+    let opens = opens_that_fail(&library);
+    assert!(!library.read().is_pooled());
+    assert_eq!(failures_said(&library), 2, "the later failure was not said");
+    later(&library, READ_RETRY_FIRST);
+    assert!(!library.read().is_pooled());
+    assert_eq!(
+        tried(&opens),
+        2,
+        "the later failure's cooldown did not start again from its first length"
+    );
+    drop(recovered);
+}
+
+/// O42: a retry that fails again doubles the cooldown, up to
+/// [`READ_RETRY_MOST`] and then no further, and is not said again, since its
+/// episode has been.
+#[test]
+fn a_failed_retry_doubles_the_cooldown_up_to_the_longest() {
+    let (_dir, library) = a_store_in_a_file("read-retry-fails");
+    let opens = opens_that_fail(&library);
+    assert!(!library.read().is_pooled());
+    later(&library, READ_RETRY_FIRST);
+    assert!(!library.read().is_pooled());
+    assert_eq!(tried(&opens), 2, "no read retried after the cooldown");
+
+    later(&library, READ_RETRY_FIRST);
+    assert!(!library.read().is_pooled());
+    assert_eq!(tried(&opens), 2, "the second cooldown was not doubled");
+    later(&library, READ_RETRY_FIRST);
+    assert!(!library.read().is_pooled());
+    assert_eq!(tried(&opens), 3);
+
+    let mut cooldown = READ_RETRY_FIRST * 4;
+    let mut at_the_longest = 0;
+    while at_the_longest < 3 {
+        let before = tried(&opens);
+        later(&library, cooldown - Duration::from_millis(1));
+        assert!(!library.read().is_pooled());
+        assert_eq!(
+            tried(&opens),
+            before,
+            "a read retried inside a {cooldown:?} cooldown"
+        );
+        later(&library, Duration::from_millis(1));
+        assert!(!library.read().is_pooled());
+        assert_eq!(
+            tried(&opens),
+            before + 1,
+            "no read retried after a {cooldown:?} cooldown"
+        );
+        if cooldown == READ_RETRY_MOST {
+            at_the_longest += 1;
+        }
+        cooldown = (cooldown * 2).min(READ_RETRY_MOST);
+    }
+    assert_eq!(failures_said(&library), 1);
+}
+
+/// O42: a retry that panics is counted out as a failed one, so it holds
+/// neither the episode's one retry nor a place under the cap.
+#[test]
+fn a_retry_that_panics_leaves_the_pool_able_to_retry() {
+    let (_dir, library) = a_store_in_a_file("read-retry-panics");
+    let opens = opens_answered_by(&library, |count| match count {
+        1 => Err("a refused open".to_string()),
+        2 => panic!("a test's open panics"),
+        _ => Ok(()),
+    });
+    assert!(!library.read().is_pooled());
+    later(&library, READ_RETRY_FIRST);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(library.read());
+    }));
+    assert!(panicked.is_err(), "the retry's open did not panic");
+    assert_eq!(
+        library.readers_open(),
+        0,
+        "the panicked open is still counted"
+    );
+
+    assert!(!library.read().is_pooled());
+    later(&library, READ_RETRY_FIRST * 2);
+    assert!(
+        library.read().is_pooled(),
+        "no read retried after the panic"
+    );
+    assert_eq!(tried(&opens), 3);
+}
+
+/// O42: an open that panics and so starts the episode says it, as an open
+/// that fails does, since none of the episode's later failures will.
+#[test]
+fn an_open_that_panics_says_the_episode_it_starts() {
+    let (_dir, library) = a_store_in_a_file("read-open-panics");
+    let opens = opens_answered_by(&library, |_| panic!("a test's open panics"));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(library.read());
+    }));
+    assert!(panicked.is_err(), "the open did not panic");
+    assert_eq!(
+        failures_said(&library),
+        1,
+        "the episode the panic started was not said"
+    );
+    assert!(!library.read().is_pooled());
+    assert_eq!(tried(&opens), 1, "the panic started no cooldown");
+}
+
+/// O42: an open begun before the episode, failing in it, neither lengthens
+/// the cooldown nor is said again.
+#[test]
+fn an_open_begun_before_the_episode_leaves_its_cooldown_as_it_is() {
+    let (_dir, library) = a_store_in_a_file("read-open-before");
+    let (entered, entering) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let entered = Mutex::new(entered);
+    // The first open waits to be let go, and then every open fails.
+    let opens = opens_answered_by(&library, move |count| {
+        if count == 1 {
+            let _ = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+            let _ = released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(5));
+        }
+        Err("a refused open".to_string())
+    });
+    let slow = std::sync::Arc::clone(&library);
+    let first = std::thread::spawn(move || slow.read().is_pooled());
+    entering
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first open began");
+    assert!(!library.read().is_pooled());
+    release.send(()).expect("the first open is waiting");
+    assert!(!first.join().expect("the first read does not panic"));
+    assert_eq!(failures_said(&library), 1, "the episode was said twice");
+
+    later(&library, READ_RETRY_FIRST);
+    assert!(!library.read().is_pooled());
+    assert_eq!(tried(&opens), 3, "the cooldown was lengthened");
+}
+
+/// O42: of reads arriving while one retries, none tries too: each takes the
+/// shared connection, and the retry's reader joins the pool.
+#[test]
+fn one_read_retries_while_the_others_take_the_shared_connection() {
+    let (_dir, library) = a_store_in_a_file("read-one-retry");
+    let (entered, entering) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let entered = Mutex::new(entered);
+    // The first open fails, the second, the retry, waits to be let go and
+    // succeeds, and any other fails at once.
+    let opens = opens_answered_by(&library, move |count| match count {
+        2 => {
+            let _ = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+            let _ = released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(5));
+            Ok(())
+        }
+        _ => Err("a refused open".to_string()),
+    });
+    assert!(!library.read().is_pooled());
+    later(&library, READ_RETRY_FIRST);
+
+    let retrier = std::sync::Arc::clone(&library);
+    let retry = std::thread::spawn(move || retrier.read().is_pooled());
+    entering
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the retry began");
+    for _ in 0..3 {
+        let read = library.read();
+        assert!(!read.is_pooled());
+        assert!(answers(&read));
+    }
+    assert_eq!(tried(&opens), 2, "a second read tried during the retry");
+
+    release.send(()).expect("the retry is waiting");
+    assert!(
+        retry.join().expect("the retry does not panic"),
+        "the retry opened none"
+    );
+    assert!(
+        library.read().is_pooled(),
+        "the retry's reader did not join the pool"
+    );
+    assert_eq!(tried(&opens), 2);
+}

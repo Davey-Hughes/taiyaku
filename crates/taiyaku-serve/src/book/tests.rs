@@ -427,6 +427,111 @@ async fn pins_hold_only_against_the_works_own_hub() {
     assert_eq!(to_ko["pins"], serde_json::json!([]), "{book}");
 }
 
+/// `call`'s answer while `work`'s document is held for writing, and whether
+/// the async worker stalled meanwhile: the hold is let go once the worker has
+/// slept `settle` beside `call`, or with no `settle` once `call` answers, and
+/// gives up if the worker never did either. A `settle` lets the pin handler's
+/// library read finish first; were it slower, the document would be read
+/// uncontended and the test would prove less, never fail.
+#[expect(
+    clippy::result_large_err,
+    reason = "the closure `update` takes answers a `Response` for its refusal, as at its \
+              other call sites"
+)]
+async fn while_the_document_is_held<T: Send + 'static>(
+    work: &Arc<crate::Work>,
+    settle: Option<std::time::Duration>,
+    call: impl std::future::Future<Output = T> + Send + 'static,
+) -> (bool, T) {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let work = Arc::clone(work);
+        std::thread::spawn(move || {
+            let mut gave_up = false;
+            let _ = work.update(|held| {
+                held_tx.send(()).expect("the test is waiting for the hold");
+                gave_up = release_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_err();
+                Ok((Arc::clone(held), ()))
+            });
+            gave_up
+        })
+    };
+    held_rx.recv().expect("the holder is running");
+    let request = tokio::spawn(call);
+    let answer = if let Some(settle) = settle {
+        tokio::time::sleep(settle).await;
+        let _ = release_tx.send(());
+        request.await
+    } else {
+        let answer = request.await;
+        let _ = release_tx.send(());
+        answer
+    }
+    .expect("the call did not panic");
+    (holder.join().expect("the holder does not panic"), answer)
+}
+
+/// O122: a pin whose work's document is held by a writer waits for it on
+/// the blocking pool and is written once the writer lets go, and the async
+/// worker runs other tasks meanwhile.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pin_waits_for_a_held_document_off_the_async_worker() {
+    let tmp = crate::test_support::Fixture::new("book-pin-held");
+    let state = books(&tmp, "en", false);
+    let work = state.works.get("t").unwrap();
+    let pin = r#"{"edition": "ko", "hub": "en", "hub_block": 2, "block": 1}"#;
+    let (stalled, status) =
+        while_the_document_is_held(&work, Some(std::time::Duration::from_millis(200)), {
+            let state = Arc::clone(&state);
+            async move { put(&state, reader(), pin).await }
+        })
+        .await;
+    assert!(
+        !stalled,
+        "put_pin waited for the document on the async worker"
+    );
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(pins_held(&state), vec![("ko".to_string(), 2, 1)]);
+}
+
+/// O122: a pin whose trip to the blocking pool for its work's document fails
+/// is a 500 saying where to look, and writes nothing, rather than waiting for
+/// the writer on the async worker.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pin_whose_document_cannot_be_read_off_the_async_worker_is_a_500() {
+    let tmp = crate::test_support::Fixture::new("book-pin-offload-fails");
+    let state = books(&tmp, "en", false);
+    let work = state.works.get("t").unwrap();
+    work.fail_the_offload();
+    let pin = r#"{"edition": "ko", "hub": "en", "hub_block": 2, "block": 1}"#;
+    let (stalled, response) = while_the_document_is_held(&work, None, {
+        let state = Arc::clone(&state);
+        async move {
+            let mut extensions = axum::http::Extensions::new();
+            extensions.insert(reader());
+            extensions.insert(crate::auth::By::Cookie);
+            put_pin(
+                State(state),
+                AxPath("t".to_string()),
+                extensions,
+                axum::body::Bytes::from(pin),
+            )
+            .await
+        }
+    })
+    .await;
+    assert!(!stalled, "put_pin read the document on the async worker");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        crate::test_support::body_string(response).await,
+        "work `t` could not be read; the server's log says why"
+    );
+    assert_eq!(pins_held(&state), Vec::new());
+}
+
 /// The `characters` field `book` sends on edition `key`, `None` where it
 /// sends none.
 fn flag_of<'a>(book: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
