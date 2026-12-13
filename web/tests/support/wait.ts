@@ -21,10 +21,23 @@ afterEach(() => {
  * Hand the clock of `useDrawnWait`'s timer to the test, so that what is
  * drawn 1 ms before `WAIT_DRAWN_AFTER_MS` and at it is read with no race
  * against the time the test itself takes. Only the timeouts are faked: the
- * answers are promises the test settles.
+ * answers are promises the test settles. In a real browser a click, fill or
+ * hover made while it is held moves it on (`holdTheClockAsPressed`).
  */
 export function holdTheClock() {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+}
+
+/**
+ * `holdTheClock` from a real click's `pointerdown` on `el`. Vitest moves a
+ * held clock on while an element command (a click, fill, hover) is out, so a clock
+ * held before the click would run past what the test passed it by, and a
+ * wait the click starts could be drawn early. Held from `pointerdown`, the
+ * command began on the real clock and the click's timers are on the held
+ * one. Press while it is held with `press` (`input.ts`) or a key (O874).
+ */
+export function holdTheClockAsPressed(el: Element) {
+  el.addEventListener('pointerdown', () => holdTheClock(), { once: true })
 }
 
 /** Move the held clock on by `ms`, and let React draw what that set. */

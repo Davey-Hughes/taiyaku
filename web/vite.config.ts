@@ -186,6 +186,20 @@ export default defineConfig(({ isSsrBuild }) => ({
                 browser: 'firefox',
                 name: 'browser (firefox)',
                 include: [TWO_PAGES, LAZY_FIGURES, IN_EVERY_ENGINE],
+                // Vitest 5.1 turns Firefox's multiple import maps on, then
+                // adds an import map after a modulepreloaded module has
+                // linked: that trips an assertion in Playwright 1.62.1's
+                // Firefox, and the page crashes. Off, Vitest finds late import
+                // maps unsupported and mocks by request interception (O874).
+                // An instance's provider replaces the project's whole, so a
+                // project provider option has to be set here too.
+                provider: playwright({
+                  launchOptions: {
+                    firefoxUserPrefs: {
+                      'dom.multiple_import_maps.enabled': false,
+                    },
+                  },
+                }),
               },
             ],
           },

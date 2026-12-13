@@ -39235,6 +39235,8 @@ sizes the test frame from `--viewport-width` and `--viewport-height` on
 `document.body`, and its Playwright `viewport` command calls
 `page.setViewportSize`, as 5.1.2 does. Every later figure in this section
 is on 5.0.5, unless it names another version.
+*O874 has since lifted the pin, to `^5.1.2` with Firefox's multiple import
+maps off: see "O874: Vitest 5.1.2 and Firefox's import maps (2026-12-13)".*
 
 5.x sizes the test frame from `--viewport-width` and `--viewport-height`,
 which its orchestrator writes on the page's `document.body` each time
@@ -40039,3 +40041,114 @@ start and its exit. Each exited 0 but reseat's first run.
 PR's code, the browser project included: 96 files, 3675 tests passed and 56
 skipped, which is `status.md`'s browser count with the guard's two tests in
 Chromium (`gate1/gate.log`, `gate1/gate.exit`).
+
+## O874: Vitest 5.1.2 and Firefox's import maps (2026-12-13)
+
+Every log this section cites is under
+`~/.local/state/agents/taiyaku/o873-o874-browser-harness/evidence/o874/`:
+the investigation's in `logs/` and `repro/`, and this PR's runs in
+`impl/`. Each test-run log in `impl/` starts with the load its run began
+at, every one above 110, and its exit code is in the `.exit` file beside it;
+they ran on this PR's code before it was committed. `impl/coverage-compare.log`
+is the per-file comparison, not a run. The investigation's
+report, `~/.local/state/agents/taiyaku/o873-o874-browser-harness/reports/o874-firefox-crash.md`,
+gives the upstream links.
+
+**The cause.** Vitest 5.1 mocks a module through an import map in a browser
+that takes one after its modules have loaded (Vitest PR #11534, first
+released in 5.1.0-beta.1). For Firefox, `@vitest/browser-playwright` turns
+on `dom.multiple_import_maps.enabled`, and the orchestrator page probes for
+support by appending an import map once its socket connects. By then the
+page's modulepreloaded chunk has linked, and Firefox fails
+`MOZ_RELEASE_ASSERT(!ModuleIsLinked(module))`: its content process dies and
+Vitest reports "The firefox page crashed". All four core dumps name
+that assertion (`logs/gdb-core-*.log`). Without Vitest, a page Playwright
+serves, holding a modulepreload link for a chunk its entry imports and
+running the probe inside that chunk, crashes the same way with the pref on
+and not with it off (`repro/pwrepro.mjs`, scenario M:
+`logs/pw162-ff1538-M-prefon*.log`, `logs/pw162-ff1538-M-prefoff.log`).
+Playwright 1.62.1 ships that Firefox as firefox-1538, Firefox 153.0
+(`playwright-core`'s `browsers.json`).
+
+**The bisect.** O844's one-test Firefox project, with Playwright 1.62.1,
+passed 3 runs of 3 in Firefox on 5.0.5 and crashed 3 runs of 3 on each of
+5.1.0-beta.1, 5.1.0, 5.1.1, 5.1.2 and 5.2.0-beta.2; Chromium passed on each
+(`logs/bisect-v*.log`). No Vitest issue or release note found on
+2026-12-12 names a fix.
+
+**The workaround.** The Firefox instance in `web/vite.config.ts` launches
+Firefox with the pref off. The provider spreads an instance's
+`firefoxUserPrefs` after its own, so the instance's value wins. With the
+pref off the probe finds no support, and Vitest mocks Firefox's modules by
+request interception, as 5.0 did. `browser.importMapMocks: false` alone
+does not do it: the probe runs whatever that option says, and the one-test
+project crashed 2 runs of 2 with it (`logs/wa-v5.1.2-imapfalse-*.log`).
+
+**On this PR's tree.**
+
+- The Firefox instance alone passed 6 files, with 152 tests passed and 47
+  skipped (`impl/browser-firefox.log`). With `web/vite.config.ts` as it
+  was before this PR and 5.1.2 installed, its page crashed and the run
+  exited 1 (`impl/browser-firefox-no-override.log`).
+- A probe file, not shipped, mocks `src/about` and lists the test frame's
+  import maps (`impl/o874ImportMapProbe.engines.browser.test.tsx`). In
+  Chromium and WebKit the frame held one, mapping `/src/about.ts` to the
+  mock; in Firefox it held none; and the mock took in all three
+  (`impl/probe-importmaps.log`).
+- So Chromium and WebKit now mock through import maps, and 5.1 refuses that
+  for a module loaded before its `vi.mock` registered, such as one a setup
+  file imports. `browser-setup.ts` imports `src/reads` and
+  `src/scrollKeeper` at its top, and no browser test file mocks either of
+  them or a module they import; it imports `src/scanFeed` only inside a hook,
+  once the test file's mocks apply. Six files that call `vi.mock`, each run alone in the
+  plain Chromium instance, passed every test (`impl/chromium-*.log`).
+  They were picked for the mocks most likely to behave differently: `back`
+  builds its `App` mock from `importOriginal` and imports two modules
+  inside that factory, beside nine other mocks; `App` mocks
+  `taiyaku-wasm`, a linked package, and loads `App` with `await import`
+  after its mocks; `Library.continue.panel.follow` mocks three modules in
+  part, each spreading its original; `Config`'s factory wraps the real
+  `listRoots`; `reseat`'s reads `/src/reseat.ts` in a stack trace; and
+  `scrollKeeper` tests the module the setup file loads before any mock
+  registers.
+- The WebKit instance alone passed 6 files, with 193 tests passed and 6
+  skipped (`impl/browser-webkit.log`), and the Chromium instance that shows
+  scrollbars passed 7 files and 58 tests
+  (`impl/browser-chromium-scrollbars.log`).
+- The `node` and `jsdom` projects passed with the counts `status.md`
+  gives (`impl/node.log`, `impl/jsdom.log`). `test:coverage` passed and
+  `scripts/coverage-floor.mjs` exited 0 (`impl/coverage.log`,
+  `impl/coverage-floor.log`). The same coverage run with 5.0.5 installed
+  over the same tree (`impl/coverage-5.0.5-baseline.log`) gives every file
+  the same covered and total statements, branches, functions and lines
+  (`impl/coverage-compare.log`, from `impl/coverage-summary-5.0.5.json`
+  and `impl/coverage-summary-5.1.2.json`).
+- Lint, typecheck, the lockfile check and the comment guard exited 0
+  (`impl/lint.log`, `impl/typecheck.log`, `impl/lockfile-only.log`,
+  `impl/comments.log`).
+
+**The lockfile.** Beside the four packages and the `@vitest` packages they
+are built from (`mocker`, `pretty-format`, `spy`, `ui` and `utils`, each
+to 5.1.2), `@vitest/istanbul-lib-coverage` and `@vitest/istanbul-lib-report`
+move from 1.0.2 to 2.1.2, as `@vitest/coverage-v8` 5.1.2 asks for
+`^2.1.1`. Nothing else moves, and Playwright stays at 1.62.1, whose WebKit
+launches on the development machine that runs the local gate.
+
+**Fake timers held across a click.** 5.1.0-beta.1 also moves a test's
+fake clock on while a click, fill or hover it waits for is out (Vitest PR
+#11242), so a clock held before a click ran on by 50 ms for each 50 ms the
+click was out. The gate's browser run on 5.1.2 failed Libraries.shell's "draws a save
+still out after a while as waiting" at 390 and 1280, which fail alone on
+5.1.2 and pass on 5.0.5, and Account's "keeps focus on Change password …
+through its wait" (`gate2/gate.log`; the runs are in `libshell/`). Its other
+two failures, Filmstrip's Tab case and a Library.continue drag, passed with
+their files run alone (`gate2/alone-*.log`).
+`tests/support/wait.ts`'s `holdTheClockAsPressed` holds the clock from the
+click's `pointerdown` instead, so the click starts on the real clock, which
+Vitest leaves alone; Account's second press inside the delay is a dispatched
+`press`. With it both files pass alone on 5.1.2 (`libshell/after-commit/`).
+
+**The full gate.** `scripts/check-all.sh` on the branch with that fix passed
+the Rust jobs and the web job on 5.1.2; the browser project failed only
+restyle's 60,000-element case, a known load flake, which passed with its file
+run alone (`gate4/gate.log`, `gate4/alone-*.log`).

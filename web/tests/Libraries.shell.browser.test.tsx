@@ -28,7 +28,7 @@ import { boxOf, expectKept } from './support/kept'
 import { feedJob, serveFeed } from './support/scanFeed'
 import { mount, rerender } from './support/mount'
 import {
-  holdTheClock,
+  holdTheClockAsPressed,
   pass,
   WAIT_DRAWN_AFTER_MS,
   watchDrawn,
@@ -2419,7 +2419,7 @@ describe('Rename… over the title’s place, in the real Shell', () => {
       // The wait's timer on a clock the test moves, so that the save is
       // read not yet waiting a millisecond before the wait is drawn, with no
       // race against the time the click itself takes.
-      holdTheClock()
+      holdTheClockAsPressed(save)
       await click(save)
       pass(WAIT_DRAWN_AFTER_MS - 1)
       expect([save.textContent, save.disabled, cancel.disabled]).toEqual([
