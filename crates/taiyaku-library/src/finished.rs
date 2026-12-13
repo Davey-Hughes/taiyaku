@@ -270,6 +270,14 @@ pub(crate) struct Newest {
     pub read_at: String,
 }
 
+impl Newest {
+    /// The end the newest position was saved with, whether or not it still
+    /// proves one: [`finished`] reads that against the edition as it is now.
+    pub(crate) fn end(&self) -> Option<&EndObservation> {
+        self.end.as_ref()
+    }
+}
+
 /// Each work `user_id` holds a position on, with its newest position.
 ///
 /// **`opens_by_work`'s `ORDER BY`, string for string** (`updated DESC,

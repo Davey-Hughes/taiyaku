@@ -30,6 +30,7 @@ pub mod finished;
 // mitigation rather than a guarantee, so `absorb` guards its own
 // invariants regardless.
 mod fold;
+mod follow;
 pub mod hand;
 pub mod identity;
 pub mod import;

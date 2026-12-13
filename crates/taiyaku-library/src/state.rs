@@ -652,7 +652,8 @@ pub(crate) fn resolve_note(
 /// `at`'s number in that whole copy, clamped, on `at`'s half; `None` otherwise.
 /// A copy holds the same volume, so that number is the nearest page to the one
 /// read. The anchor is never rewritten, so a place goes back to its file once
-/// it shows; no note comes here, as a note never moves off its page.
+/// it shows. A note never reads through here, as `resolve_note` keeps it on
+/// its page: one `follow::follow` carried here is stale until its file shows.
 ///
 /// # Errors
 ///

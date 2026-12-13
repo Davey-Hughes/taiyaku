@@ -1640,6 +1640,70 @@ fn derive_summary_says_what_a_fold_moved_and_what_its_delete_took() {
     assert!(!quiet.contains("dropped"), "{quiet}");
 }
 
+/// Rows a chapter left behind are counted on every derive that finds them, so
+/// the clause prints on each, and only where there are any.
+#[test]
+fn derive_summary_names_rows_left_waiting_only_where_there_are_any() {
+    let mut report = derive_report();
+    report.waiting_rows = 3;
+    let line = derive_summary(&report, 0);
+    assert!(
+        line.contains(", 3 position(s) and note(s) left waiting where their chapter was"),
+        "{line}"
+    );
+    let quiet = derive_summary(&derive_report(), 0);
+    assert!(!quiet.contains("waiting"), "{quiet}");
+}
+
+/// A volume read through is marked once, so the clause prints where a derive
+/// marked any, and only there.
+#[test]
+fn derive_summary_names_volumes_read_through_only_where_there_are_any() {
+    let mut report = derive_report();
+    report.read_through = 3;
+    let line = derive_summary(&report, 0);
+    assert!(
+        line.contains(", 3 volume(s) counted as read, their chapters read past"),
+        "{line}"
+    );
+    let quiet = derive_summary(&derive_report(), 0);
+    assert!(!quiet.contains("counted as read"), "{quiet}");
+}
+
+/// A row that followed its chapter to another work is counted as moved with no
+/// fold or edition move, so the counts print on their own where neither
+/// happened, each where it is the only one, and only inside the fold's clause,
+/// not twice, where one did.
+#[test]
+fn derive_summary_names_rows_that_followed_their_chapter_without_a_fold() {
+    for (positions, notes) in [(3, 5), (3, 0), (0, 5)] {
+        let mut report = derive_report();
+        report.moved_positions = positions;
+        report.moved_notes = notes;
+        let line = derive_summary(&report, 0);
+        assert!(
+            line.contains(&format!(
+                ", {positions} position(s) and {notes} note(s) followed their chapter to \
+                 another work"
+            )),
+            "{line}"
+        );
+        assert!(!line.contains("folded"), "{line}");
+        assert!(!line.contains("moved to the work"), "{line}");
+    }
+    let mut folded = derive_report();
+    folded.emptied_works = 2;
+    folded.moved_positions = 3;
+    let line = derive_summary(&folded, 0);
+    assert!(
+        line.contains("2 work(s) folded away (3 position(s) written,"),
+        "{line}"
+    );
+    assert!(!line.contains("followed their chapter"), "{line}");
+    let quiet = derive_summary(&derive_report(), 0);
+    assert!(!quiet.contains("followed their chapter"), "{quiet}");
+}
+
 /// A superseded work the fold could not map is left standing and duplicated,
 /// and a series holding no work is left standing and invisible. Both are
 /// silent outcomes by construction — nothing on screen changes — so this line

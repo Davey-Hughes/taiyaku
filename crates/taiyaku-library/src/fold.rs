@@ -2210,7 +2210,7 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     }
     // Equal slot sequences can still divide their pages among members differently.
     for key in map.values().collect::<BTreeSet<_>>() {
-        keep_position_end_identity(&tx, into_work, key)?;
+        keep_position_end_identity(&tx, into_work, key, None)?;
     }
 
     // `saturating_sub` rather than a bare `-`, and it can only ever be a
@@ -2356,7 +2356,7 @@ pub(crate) fn move_edition(
         .and_then(|count| usize::try_from(count).map_err(|e| format!("counting: {e}")))?;
     let held = positions_on(&tx, into_work)?;
     moved.positions = move_positions(&tx, from_work, into_work, key, key)?;
-    keep_position_end_identity(&tx, into_work, key)?;
+    keep_position_end_identity(&tx, into_work, key, None)?;
     moved.notes = move_notes(&tx, from_work, into_work, key, key)?;
     (moved.truth_pages, moved.collisions) = move_truth(&tx, from_work, into_work, key, key)?;
     moved.aliases = move_aliases(&tx, from_work, into_work, key, key)?;
@@ -2490,7 +2490,15 @@ fn move_positions(
 
 // A fold can keep a resume position using a whole-page or spare-copy fallback.
 // The original observation can only be kept on the content it actually named.
-fn keep_position_end_identity(conn: &Connection, work: i64, key: &str) -> Result<(), String> {
+// `readers`, where given, are the only readers whose rows are checked: a
+// per-row move writes no row it did not carry, and a row already on the
+// edition keeps evidence that would name its page again if the layout returns.
+pub(crate) fn keep_position_end_identity(
+    conn: &Connection,
+    work: i64,
+    key: &str,
+    readers: Option<&BTreeSet<i64>>,
+) -> Result<(), String> {
     let failed = |e| format!("keeping observed ends on `{key}` of work {work}: {e}");
     let marked = conn
         .prepare(
@@ -2509,6 +2517,10 @@ fn keep_position_end_identity(conn: &Connection, work: i64, key: &str) -> Result
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(failed)?;
+    let marked: Vec<_> = marked
+        .into_iter()
+        .filter(|(user, ..)| readers.is_none_or(|readers| readers.contains(user)))
+        .collect();
     if marked.is_empty() {
         return Ok(());
     }

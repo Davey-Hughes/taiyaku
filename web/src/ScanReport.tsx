@@ -597,6 +597,16 @@ export function DeriveSection({
         />
         <Count field="moved_notes" label="Notes moved" n={derive.moved_notes} />
         <Count
+          field="waiting_rows"
+          label="Reading positions and notes left waiting"
+          n={derive.waiting_rows}
+        />
+        <Count
+          field="read_through"
+          label="Volumes counted as read"
+          n={derive.read_through}
+        />
+        <Count
           field="dropped_notes"
           label="Identical notes dropped"
           n={derive.dropped_notes}

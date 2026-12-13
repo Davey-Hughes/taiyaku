@@ -1609,22 +1609,20 @@ fn ids(conn: &Connection, sql: &str, needle: &str, doing: &str) -> Result<Vec<i6
 /// The three lists the library screen opens on, for one reader.
 ///
 /// `read` is every present work the reader holds a position on and has
-/// finished. `continuing` is the rest of them and each series' next volume
-/// ([`crate::next_volume`]), a work dated by its last read and a next volume
-/// by its `since`. `added` is the newest works. Each is newest first, filtered
-/// by the same grant, narrowed by `library` as [`series`] is, and capped at
-/// [`LIST_CAP`], `continuing` after the merge, so that a next volume newer
-/// than the twentieth work being read is listed in its place.
+/// finished. `continuing` is the rest of them and each series' next item, a
+/// volume or its chapter entry ([`crate::next_volume`]), dated as
+/// [`with_next_volumes`] says. `added` is the newest works. Each is newest
+/// first, filtered by the same grant, narrowed by `library` as [`series`] is,
+/// and capped at [`LIST_CAP`], `continuing` after the merge, so that a next
+/// item or a grown work newer than the twentieth work being read is listed.
 ///
 /// **Finished is derived from the newest saved position** ([`opens_by_work`]'s
-/// order) and its current end observation ([`crate::finished`]). A comic
-/// needs an exact terminal anchor; an EPUB needs the visible book's revision.
-/// A position without current evidence can still resume in Continue.
-/// `completed_at` decides nothing (O809).
+/// order) and its current end observation ([`crate::finished`]), never
+/// `completed_at` (O809). A comic needs an exact terminal anchor; an EPUB the
+/// visible book's revision; a position without that still resumes in Continue.
 ///
 /// **Ends are checked under `access`, the account's grant, never `library`:**
-/// the library filter decides which cards appear. Selection and hydration
-/// share one read snapshot.
+/// the library filter decides which cards appear.
 ///
 /// **The ordering is `MAX(datetime(updated))` over `progress`:** without the
 /// `MAX`, a scalar subquery over a work's positions, one per edition, would
@@ -1694,12 +1692,15 @@ pub fn home(
     })
 }
 
-/// `continuing` and the cards of `nexts` in one list, newest first: a
-/// continuing work by its last read, a next volume by its `since`.
+/// `continuing` and the cards of `nexts` in one list, newest first: a next
+/// item by its `since`, a continuing work by its last read, and a grown one by
+/// the later of that and the newest arrival `account` sees on its newest
+/// position's edition ([`crate::next_volume::arrived`]).
 ///
-/// The next volumes' cards are read through `listed`, so a page that does not
-/// hold one drops it there. The sort is stable over `continuing` first, so a
-/// tie keeps the work already being read ahead of the one not yet begun.
+/// **Grown is a newest position saved with an end it no longer proves**: the
+/// edition grew past the reader, or the grant hides the end, so only a file
+/// arriving after the read brings it back. A position saved with no end dates
+/// by its read alone, so a chapter landing mid-read does not move it.
 fn with_next_volumes(
     conn: &Connection,
     listed: &Access,
@@ -1710,6 +1711,8 @@ fn with_next_volumes(
     nexts: &[Next],
 ) -> Result<Vec<WorkCard>, String> {
     let ids: Vec<i64> = nexts.iter().map(|next| next.work_id).collect();
+    // The next items' cards are read through `listed`, so a page that does
+    // not hold one drops it.
     let cards = if ids.is_empty() {
         Vec::new()
     } else {
@@ -1729,13 +1732,22 @@ fn with_next_volumes(
         .iter()
         .map(|next| (next.work_id, next.since.as_str()))
         .collect();
+    let grown: Vec<(i64, Option<String>)> = continuing
+        .iter()
+        .filter_map(|card| {
+            let at = newest.get(&card.id)?;
+            at.end()
+                .is_some()
+                .then(|| (card.id, Some(at.edition.clone())))
+        })
+        .collect();
+    let arrivals = crate::next_volume::arrived(conn, account, &grown)?;
     let mut merged: Vec<(&str, WorkCard)> = continuing
         .into_iter()
         .map(|card| {
-            (
-                newest.get(&card.id).map_or("", |at| at.read_at.as_str()),
-                card,
-            )
+            let read_at = newest.get(&card.id).map_or("", |at| at.read_at.as_str());
+            let arrival = arrivals.get(&card.id).map_or("", String::as_str);
+            (read_at.max(arrival), card)
         })
         .chain(
             cards
@@ -1743,6 +1755,8 @@ fn with_next_volumes(
                 .map(|card| (since.get(&card.id).copied().unwrap_or_default(), card)),
         )
         .collect();
+    // Stable over `continuing` first, so a tie keeps the work already being
+    // read ahead of the one not yet begun.
     merged.sort_by(|a, b| b.0.cmp(a.0));
     Ok(merged.into_iter().map(|(_, card)| card).collect())
 }

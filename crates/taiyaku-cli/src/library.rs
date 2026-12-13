@@ -1086,6 +1086,28 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
             report.discarded_rows,
             report.uncarried_alignments,
         );
+    } else if report.moved_positions > 0 || report.moved_notes > 0 {
+        // A row that followed its chapter counts as moved without a fold or a
+        // move, and the clause above, which sums it, prints only after one.
+        let _ = write!(
+            line,
+            ", {} position(s) and {} note(s) followed their chapter to another work",
+            report.moved_positions, report.moved_notes
+        );
+    }
+    if report.waiting_rows > 0 {
+        let _ = write!(
+            line,
+            ", {} position(s) and note(s) left waiting where their chapter was",
+            report.waiting_rows
+        );
+    }
+    if report.read_through > 0 {
+        let _ = write!(
+            line,
+            ", {} volume(s) counted as read, their chapters read past",
+            report.read_through
+        );
     }
     let standing = match (report.unfolded_works, report.unmoved_editions) {
         (0, 0) => None,
