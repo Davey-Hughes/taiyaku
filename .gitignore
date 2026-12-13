@@ -249,6 +249,21 @@ web/.vitest/
 # The outlined wordmark seal is the source for the generated browser ICO.
 !web/public/favicon.svg
 
+# The iOS app icon vector sources (rendered to gitignored opaque PNGs at
+# project generation time by clients/ios/scripts/render-app-icon.sh).
+!clients/ios/Resources/AppIcon/shubun/light.svg
+!clients/ios/Resources/AppIcon/shubun/dark.svg
+!clients/ios/Resources/AppIcon/shubun/tinted.svg
+!clients/ios/Resources/AppIcon/hakubun/light.svg
+!clients/ios/Resources/AppIcon/hakubun/dark.svg
+!clients/ios/Resources/AppIcon/hakubun/tinted.svg
+!clients/ios/Resources/AppIcon/shuhaku/light.svg
+!clients/ios/Resources/AppIcon/shuhaku/dark.svg
+!clients/ios/Resources/AppIcon/shuhaku/tinted.svg
+!clients/ios/Resources/AppIcon/bookplate/light.svg
+!clients/ios/Resources/AppIcon/bookplate/dark.svg
+!clients/ios/Resources/AppIcon/bookplate/tinted.svg
+
 # The JPEG XL decoder's pages, references and sources, drawn by
 # crates/taiyaku-serve/fixtures/jxl/make.sh from fixed seeds: no published page.
 !crates/taiyaku-serve/fixtures/jxl/alpha.djxl.png
