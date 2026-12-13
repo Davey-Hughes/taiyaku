@@ -601,6 +601,55 @@ async fn no_view_of_a_work_waits_on_its_document_on_the_async_worker() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// O122: a view of a work whose trip to the blocking pool for its document
+/// fails is a 500 saying where to look, from `view::of_edition` and
+/// `view::of_work` alike, rather than a wait for the writer on the async
+/// worker.
+#[tokio::test(flavor = "current_thread")]
+async fn a_view_whose_document_cannot_be_read_off_the_async_worker_is_a_500() {
+    use crate::test_support::{body_string, the_runtime_stalls_on_the_work};
+
+    let (state, _fixture) = crate::test_support::state_whose_pages_wait_on_the_library();
+    let work = Arc::clone(&state.works.snapshot()[0]);
+    work.fail_the_offload();
+
+    let (stalled, refused) = the_runtime_stalls_on_the_work(&work, {
+        let state = Arc::clone(&state);
+        async move {
+            crate::view::of_edition(&state, &as_the_fixture_account(), "w", "raw")
+                .await
+                .err()
+        }
+    })
+    .await;
+    assert!(
+        !stalled,
+        "view::of_edition read the document on the async worker"
+    );
+    let refused = refused.expect("view::of_edition built a view");
+    assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body_string(refused).await,
+        "work `w` could not be read; the server's log says why"
+    );
+
+    let (stalled, refused) = the_runtime_stalls_on_the_work(&work, {
+        let state = Arc::clone(&state);
+        async move {
+            crate::view::of_work(&state, &as_the_fixture_account(), "w")
+                .await
+                .err()
+        }
+    })
+    .await;
+    assert!(
+        !stalled,
+        "view::of_work read the document on the async worker"
+    );
+    let refused = refused.expect("view::of_work built a view");
+    assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
 /// **No `/api/works` route does its blocking work on the async worker** — O12's
 /// property, held for all ten handlers that have a closure to hold it in.
 ///
@@ -8333,6 +8382,43 @@ mod narrowing {
                 );
             }
         }
+    }
+
+    /// O122: `view::of_edition` reads the account's flags and then the
+    /// document, so a refresh between the two can leave a document whose
+    /// members the flags were not read of. The edition is then refused as one
+    /// the account cannot see is, a 404; a 500 would answer an ordinary
+    /// refresh as a server fault.
+    #[tokio::test]
+    async fn a_view_of_an_edition_a_refresh_changed_under_it_is_a_404() {
+        let merged = test_support::router_over_an_edition_merged_from_two_libraries();
+        the_administrators_document(&merged).await;
+        let mut extensions = axum::http::Extensions::new();
+        {
+            let conn = merged.state.library.conn();
+            let id = merged.user_id(Reader::MangaOnly);
+            let account = taiyaku_library::account::by_id(&conn, id)
+                .expect("reads the account")
+                .expect("Manga's account");
+            let access = taiyaku_library::account::access_for(&conn, id).expect("Manga's grant");
+            extensions.insert(crate::auth::Principal::from_account(&account, access));
+        }
+        let view = || crate::view::of_edition(&merged.state, &extensions, &merged.slug, "raw");
+        assert!(view().await.is_ok(), "the fixture: Manga is sent raw");
+        let mut refreshed = (*the_sidecar(&merged)).clone();
+        let part3 = &mut refreshed.editions.get_mut("raw").expect("raw").members[2];
+        part3.path = format!("{}.moved", part3.path);
+        the_work(&merged)
+            .reproject(|| Ok(refreshed))
+            .expect("refreshes");
+        let refused = view()
+            .await
+            .expect_err("raw is refused once its document disagrees with its rows");
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            test_support::body_string(refused).await,
+            format!("no work `{}`", merged.slug)
+        );
     }
 
     #[tokio::test]

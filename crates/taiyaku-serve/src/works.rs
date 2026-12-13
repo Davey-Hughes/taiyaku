@@ -39,6 +39,10 @@ pub struct Work {
     /// every request in flight holds (`Work::reproject`'s reason); atomic
     /// because a refresh writes it while requests read it.
     missing: std::sync::atomic::AtomicBool,
+    /// Whether [`Self::sidecar_async`]'s trip to the blocking pool fails, for
+    /// a test of what a handler answers then.
+    #[cfg(test)]
+    offload_fails: std::sync::atomic::AtomicBool,
 }
 
 impl Work {
@@ -52,6 +56,8 @@ impl Work {
             sidecar: std::sync::RwLock::new(std::sync::Arc::new(sidecar)),
             notes: std::sync::Mutex::new(()),
             missing: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            offload_fails: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -127,19 +133,56 @@ impl Work {
     /// Async-safe sidecar read (O122): takes the uncontended `try_read()` fast
     /// path directly, offloading to `spawn_blocking` only if a writer currently
     /// holds the lock.
-    pub(crate) async fn sidecar_async(self: &std::sync::Arc<Self>) -> std::sync::Arc<Sidecar> {
+    ///
+    /// # Errors
+    ///
+    /// **A 500 when that trip itself fails**, the blocking task cancelled or
+    /// panicking, and its cause in the log ([`crate::routes::answered_and_logged`]).
+    /// Reading the document here instead would wait for the writer on the async
+    /// worker, which is what the trip is for.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the `Err` carries a `Response`, for `routes::on_the_grant`'s reason"
+    )]
+    pub(crate) async fn sidecar_async(
+        self: &std::sync::Arc<Self>,
+    ) -> Result<std::sync::Arc<Sidecar>, axum::response::Response> {
         let fast = match self.sidecar.try_read() {
             Ok(held) => Some(held.clone()),
             Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().clone()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
         if let Some(sc) = fast {
-            return sc;
+            return Ok(sc);
         }
         let work = std::sync::Arc::clone(self);
-        tokio::task::spawn_blocking(move || work.sidecar())
-            .await
-            .unwrap_or_else(|_| self.sidecar())
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            assert!(
+                !work.offload_fails.load(std::sync::atomic::Ordering::SeqCst),
+                "a test fails this work's offloaded read"
+            );
+            work.sidecar()
+        })
+        .await
+        .map_err(|why| {
+            crate::routes::answered_and_logged(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("work `{}` could not be read", self.id),
+                &format!(
+                    "reading work `{}`'s document off the async worker: {why}",
+                    self.id
+                ),
+            )
+        })
+    }
+
+    /// Fail every trip [`Self::sidecar_async`] takes to the blocking pool
+    /// from now on.
+    #[cfg(test)]
+    pub(crate) fn fail_the_offload(&self) {
+        self.offload_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Read, change and replace under one exclusive lock.

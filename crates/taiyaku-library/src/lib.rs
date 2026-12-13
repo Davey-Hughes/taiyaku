@@ -446,9 +446,13 @@ pub struct Library {
     /// Signalled as a reader is returned or fails to open, for a
     /// [`Self::read`] waiting at [`MAX_READERS`].
     reader_freed: Condvar,
-    /// Whether a read connection has failed to open, so a pool that cannot
-    /// open says so once rather than on every request.
+    /// Whether this episode of failed opens has been said, so a pool that
+    /// cannot open says so once rather than on every request. An open that
+    /// succeeds ends the episode and rearms it, so the next failure is said.
     read_failure_said: AtomicBool,
+    /// What tests put in place of the clock, and run before opening a reader.
+    #[cfg(test)]
+    read_seams: ReadSeams,
     /// Where this library was opened from, or `None` for `:memory:`.
     ///
     /// Held so [`Self::working`] can open a *second* connection to the same
@@ -550,6 +554,8 @@ impl Library {
             readers: Mutex::new(Readers::default()),
             reader_freed: Condvar::new(),
             read_failure_said: AtomicBool::new(false),
+            #[cfg(test)]
+            read_seams: ReadSeams::default(),
             path,
             deriving: AtomicBool::new(false),
             progress_order: state::ProgressOrder::default(),
@@ -738,10 +744,10 @@ impl Library {
     /// next one returned.
     ///
     /// **The shared [`Self::conn`] where the pool has none to give**: for
-    /// `:memory:`, which a second connection cannot reach, and where one cannot
-    /// be opened, since the shared one may still answer and a refused session
-    /// read signs its reader out. So never call it holding `conn()` or another
-    /// `ReadGuard`, which may be that mutex or the last connection under the cap.
+    /// `:memory:`, which no second connection reaches, and after an open fails,
+    /// for up to [`READ_RETRY_MOST`], as the shared one may still answer and a
+    /// refused session read signs its reader out. Never call it holding `conn()`
+    /// or another `ReadGuard`, which may be that mutex or the last under the cap.
     pub fn read(&self) -> ReadGuard<'_> {
         let Some(path) = &self.path else {
             return ReadGuard(Held::Shared(self.conn()));
@@ -754,40 +760,156 @@ impl Library {
                     library: self,
                 });
             }
-            if readers.open < MAX_READERS {
+            let room = readers.open < MAX_READERS;
+            if let Some(failing) = &mut readers.failing {
+                // A failed open starts a cooldown, `READ_RETRY_FIRST` doubling
+                // to `READ_RETRY_MOST` while retries fail. Through it a read
+                // with no idle reader takes the shared connection at once,
+                // neither opening nor waiting; after it one read tries again,
+                // and reads meanwhile take the shared connection.
+                if failing.retrying || self.read_now() < failing.retry_at {
+                    drop(readers);
+                    return ReadGuard(Held::Shared(self.conn()));
+                }
+                if room {
+                    failing.retrying = true;
+                    break;
+                }
+            } else if room {
                 break;
             }
+            #[cfg(test)]
+            self.read_seams
+                .waits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             readers = self
                 .reader_freed
                 .wait(readers)
                 .unwrap_or_else(PoisonError::into_inner);
         }
         readers.open += 1;
+        let opening = Opening {
+            library: self,
+            retry: readers.failing.is_some(),
+        };
         drop(readers);
-        match Self::open_read(path) {
-            Ok(conn) => ReadGuard(Held::Pooled {
-                conn: Some(conn),
-                library: self,
-            }),
-            Err(why) => {
-                self.readers
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .open -= 1;
-                self.reader_freed.notify_one();
-                if !self
-                    .read_failure_said
-                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+        let opened = self.open_pooled(path);
+        let retry = opening.retry;
+        std::mem::forget(opening);
+        match opened {
+            Ok(conn) => {
                 {
-                    // Not `eprintln!`, which panics when nothing reads stderr.
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "taiyaku: {why}; reading through the shared connection instead"
-                    );
+                    // The episode ends: a later failure starts it again, and
+                    // is said. Under the lock, so no failure falls between.
+                    let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+                    readers.failing = None;
+                    self.read_failure_said
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                 }
+                ReadGuard(Held::Pooled {
+                    conn: Some(conn),
+                    library: self,
+                })
+            }
+            Err(why) => {
+                self.report_failed_open(retry, &why);
                 ReadGuard(Held::Shared(self.conn()))
             }
         }
+    }
+
+    /// Counts a failed open out through [`Self::open_failed`] and says on
+    /// stderr the episode it starts, for an open that fails and one that
+    /// panics alike: an episode is said only by the failure that starts it.
+    fn report_failed_open(&self, retry: bool, why: &str) {
+        if let Some(wait) = self.open_failed(retry) {
+            #[cfg(test)]
+            self.read_seams
+                .said
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Not `eprintln!`, which panics when nothing reads stderr.
+            let _ = writeln!(
+                std::io::stderr(),
+                "taiyaku: {why}; reading through the shared connection instead, \
+                 and trying again in {wait:.0?}",
+            );
+        }
+    }
+
+    /// Counts a failed open out and starts the cooldown, or doubles it where
+    /// `retry`, the one read let through after it, failed. An open begun
+    /// before the episode leaves it as it is. The cooldown's length where the
+    /// episode is still to be said, else `None`.
+    fn open_failed(&self, retry: bool) -> Option<Duration> {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        readers.open -= 1;
+        let wait = match (&readers.failing, retry) {
+            (None, _) => Some(READ_RETRY_FIRST),
+            (Some(failing), true) => Some(failing.waited.saturating_mul(2).min(READ_RETRY_MOST)),
+            (Some(_), false) => None,
+        };
+        if let Some(wait) = wait {
+            readers.failing = Some(Failing {
+                retry_at: self.read_now() + wait,
+                waited: wait,
+                retrying: false,
+            });
+        }
+        let first = !self
+            .read_failure_said
+            .swap(true, std::sync::atomic::Ordering::SeqCst);
+        drop(readers);
+        // Every waiter, since in the cooldown none of them waits: each takes
+        // the shared connection, or a reader returned meanwhile.
+        self.reader_freed.notify_all();
+        wait.filter(|_| first)
+    }
+
+    /// A new read connection to `path`, or why not.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "only the test build's seam reads `self`"
+        )
+    )]
+    fn open_pooled(&self, path: &Path) -> Result<Connection, String> {
+        #[cfg(test)]
+        {
+            // Called outside the seam's lock, so that opens overlap as they
+            // would without it.
+            let seam = self
+                .read_seams
+                .before_open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(seam) = seam {
+                seam()?;
+            }
+        }
+        Self::open_read(path)
+    }
+
+    /// The clock a cooldown is read against: in a test, one that stands still
+    /// until moved on with `ReadSeams::later`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "only the test build's clock reads `self`"
+        )
+    )]
+    fn read_now(&self) -> Instant {
+        #[cfg(test)]
+        return *self.read_seams.start.get_or_init(Instant::now)
+            + *self
+                .read_seams
+                .later
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(not(test))]
+        Instant::now()
     }
 
     /// How many read connections are open, idle or not.
@@ -931,12 +1053,78 @@ impl Library {
 /// holding a file and a schema of its own.
 pub const MAX_READERS: usize = 6;
 
+/// How long [`Library::read`] takes the shared connection after a reader
+/// first fails to open before it tries to open one again. A decision, not a
+/// measurement: long enough that a store which cannot be opened is not asked
+/// on every request, short enough that a passing fault costs little.
+pub const READ_RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest cooldown, which each failed retry doubles towards.
+pub const READ_RETRY_MOST: Duration = Duration::from_secs(60);
+
 /// [`Library::read`]'s pool.
 #[derive(Debug, Default)]
 struct Readers {
     idle: Vec<Connection>,
     /// Idle, checked out, or being opened.
     open: usize,
+    /// Set from a failed open until one succeeds.
+    failing: Option<Failing>,
+}
+
+/// An episode of failed opens.
+#[derive(Debug)]
+struct Failing {
+    /// When a read that would open a reader may try once more.
+    retry_at: Instant,
+    /// How long this cooldown is, which a failed retry doubles.
+    waited: Duration,
+    /// Whether a read is trying now, so that no other does meanwhile.
+    retrying: bool,
+}
+
+/// What a test runs before every open of a reader: an `Err` fails the open
+/// with that reason.
+#[cfg(test)]
+pub(crate) type BeforeOpen = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// What a test puts in place of [`Library::read`]'s clock, and runs before it
+/// opens a reader.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReadSeams {
+    pub(crate) before_open: Mutex<Option<BeforeOpen>>,
+    /// When [`Library::read`]'s clock starts, the first time it is read.
+    pub(crate) start: std::sync::OnceLock<Instant>,
+    /// How far past `start` that clock reads.
+    pub(crate) later: Mutex<Duration>,
+    /// How many failures were said.
+    pub(crate) said: std::sync::atomic::AtomicUsize,
+    /// How many times a read has waited for a reader to come back: counted
+    /// under the pool's lock, so each read counted is waiting once it is free.
+    pub(crate) waits: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for ReadSeams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadSeams").finish_non_exhaustive()
+    }
+}
+
+/// An open under way in [`Library::read`], counted in `open` and perhaps the
+/// episode's one retry: forgotten once the open answers, and counted out and
+/// said as a failure if the open panics instead, so that neither stays held.
+struct Opening<'a> {
+    library: &'a Library,
+    retry: bool,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.library
+            .report_failed_open(self.retry, "opening a read connection panicked");
+    }
 }
 
 /// A connection from [`Library::read`]; a pooled one goes back on drop.
@@ -951,6 +1139,15 @@ enum Held<'a> {
         library: &'a Library,
     },
     Shared(MutexGuard<'a, Connection>),
+}
+
+impl ReadGuard<'_> {
+    /// Whether this is one of the pool's own connections rather than the
+    /// shared one.
+    #[cfg(test)]
+    pub(crate) fn is_pooled(&self) -> bool {
+        matches!(self.0, Held::Pooled { .. })
+    }
 }
 
 impl std::ops::Deref for ReadGuard<'_> {

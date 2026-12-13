@@ -528,7 +528,7 @@ pub(crate) async fn of_edition(
     let found = work(state, slug)
         .await
         .map_err(IntoResponse::into_response)?;
-    let sidecar = found.sidecar_async().await;
+    let sidecar = found.sidecar_async().await?;
     EditionView::build_with_sidecar(found, sidecar, edition, flags.as_ref())
         .ok_or_else(|| not_found(format!("no work `{slug}`")))
 }
@@ -545,6 +545,6 @@ async fn built(
     let found = work(state, slug)
         .await
         .map_err(IntoResponse::into_response)?;
-    let sidecar = found.sidecar_async().await;
+    let sidecar = found.sidecar_async().await?;
     View::build(sidecar, flags).ok_or_else(|| not_found(format!("no work `{slug}`")))
 }
