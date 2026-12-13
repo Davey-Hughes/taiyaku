@@ -31,6 +31,8 @@ targets:
       - package: TaiyakuKit
         product: CoreModels
       - package: TaiyakuKit
+        product: TaiyakuDesign
+      - package: TaiyakuKit
         product: Storage
       - package: TaiyakuKit
         product: ArchiveReader

@@ -2,6 +2,7 @@
 import CoreModels
 import DownloadEngine
 import SwiftUI
+import TaiyakuDesign
 
 /// Editorial series detail view with cover header, batch download actions honoring
 /// `MultiEditionDownloadPolicy`, and a volume grid/list with progress, offline badges,
@@ -47,18 +48,18 @@ public struct SeriesDetailView: View {
             }
             .padding(.bottom, 28)
         }
-        .background(TaiyakuTheme.surfaceGrouped)
+        .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .navigationTitle(series.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Picker("Layout", selection: $displayStyle) {
-                    Image(systemName: "square.grid.2x2").tag(DisplayStyle.grid)
-                    Image(systemName: "list.bullet").tag(DisplayStyle.list)
+                Button {
+                    displayStyle = (displayStyle == .grid ? .list : .grid)
+                } label: {
+                    Image(systemName: displayStyle == .grid ? "list.bullet" : "square.grid.2x2")
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 84)
-                .accessibilityLabel("Volume Layout")
+                .accessibilityLabel("Switch Volume Layout")
+                .accessibilityValue(displayStyle == .grid ? "Grid" : "List")
             }
         }
         .sheet(item: $pickerRequest) { request in
@@ -149,40 +150,42 @@ public struct SeriesDetailView: View {
     // MARK: - Batch Download Actions
 
     private var actionButtonsSection: some View {
-        HStack(spacing: 10) {
-            if let nextToRead = nextReadableVolume {
-                Button {
-                    environment.openReader(volume: nextToRead)
-                } label: {
-                    Label(nextToRead.progress != nil ? "Continue" : "Read", systemImage: "book.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+        TaiyakuGlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                if let nextToRead = nextReadableVolume {
+                    Button {
+                        environment.openReader(volume: nextToRead)
+                    } label: {
+                        Label(nextToRead.progress != nil ? "Continue" : "Read", systemImage: "book.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .taiyakuGlassButtonStyle(prominent: true)
+                    .controlSize(.regular)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-            }
 
-            if canDownloadRemote {
-                Button {
-                    requestBatchDownload(for: volumes, label: "Download All")
-                } label: {
-                    Label("Download All", systemImage: "arrow.down.circle")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .disabled(!hasDownloadableEditions(in: volumes))
+                if canDownloadRemote {
+                    Button {
+                        requestBatchDownload(for: volumes, label: "Download All")
+                    } label: {
+                        Label("Download All", systemImage: "arrow.down.circle")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .taiyakuGlassButtonStyle(prominent: false)
+                    .controlSize(.regular)
+                    .disabled(!hasDownloadableEditions(in: volumes))
 
-                Button {
-                    requestBatchDownload(for: unreadVolumes, label: "Download Unread")
-                } label: {
-                    Label("Unread", systemImage: "arrow.down.to.line")
-                        .font(.subheadline.weight(.medium))
+                    Button {
+                        requestBatchDownload(for: unreadVolumes, label: "Download Unread")
+                    } label: {
+                        Label("Unread", systemImage: "arrow.down.to.line")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .taiyakuGlassButtonStyle(prominent: false)
+                    .controlSize(.regular)
+                    .disabled(!hasDownloadableEditions(in: unreadVolumes))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .disabled(!hasDownloadableEditions(in: unreadVolumes))
             }
         }
         .padding(.horizontal, 16)
@@ -247,7 +250,7 @@ public struct SeriesDetailView: View {
                     volumeProgressBar(for: volume)
                 }
                 .overlay(alignment: .topTrailing) {
-                    downloadBadge(isOffline: isOffline, isDownloading: isDownloading)
+                    coverDownloadBadge(isOffline: isOffline, isDownloading: isDownloading)
                         .padding(6)
                 }
                 .overlay(alignment: .topLeading) {
@@ -255,9 +258,10 @@ public struct SeriesDetailView: View {
                         Text("\(editions.count) ed.")
                             .font(.system(size: 10, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2.5)
-                            .background(Color.black.opacity(0.72), in: Capsule())
+                            .taiyakuCoverBadge(in: Capsule())
                             .padding(6)
                     }
                 }
@@ -345,7 +349,7 @@ public struct SeriesDetailView: View {
                             .foregroundStyle(TaiyakuTheme.accent)
                             .font(.subheadline)
                     }
-                    downloadBadge(isOffline: isOffline, isDownloading: isDownloading)
+                    inlineDownloadBadge(isOffline: isOffline, isDownloading: isDownloading)
                 }
             }
             .padding(10)
@@ -380,13 +384,25 @@ public struct SeriesDetailView: View {
     }
 
     @ViewBuilder
-    private func downloadBadge(isOffline: Bool, isDownloading: Bool) -> some View {
+    private func coverDownloadBadge(isOffline: Bool, isDownloading: Bool) -> some View {
         if isDownloading {
             ProgressView()
                 .controlSize(.mini)
                 .tint(.white)
                 .padding(5)
-                .background(Color.black.opacity(0.72), in: Circle())
+                .taiyakuCoverBadge(in: Circle())
+        } else if isOffline {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white, Color.green)
+        }
+    }
+
+    @ViewBuilder
+    private func inlineDownloadBadge(isOffline: Bool, isDownloading: Bool) -> some View {
+        if isDownloading {
+            ProgressView()
+                .controlSize(.small)
         } else if isOffline {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.caption.weight(.semibold))

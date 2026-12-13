@@ -13,6 +13,10 @@ let package = Package(
             targets: ["CoreModels"]
         ),
         .library(
+            name: "TaiyakuDesign",
+            targets: ["TaiyakuDesign"]
+        ),
+        .library(
             name: "Storage",
             targets: ["Storage"]
         ),
@@ -48,6 +52,9 @@ let package = Package(
     targets: [
         .target(
             name: "CoreModels"
+        ),
+        .target(
+            name: "TaiyakuDesign"
         ),
         .target(
             name: "Storage",
@@ -90,6 +97,7 @@ let package = Package(
                 "CoreModels",
                 "ArchiveReader",
                 "TaiyakuAPI",
+                "TaiyakuDesign",
             ]
         ),
         .target(
@@ -102,11 +110,16 @@ let package = Package(
                 "OPDSClient",
                 "DownloadEngine",
                 "ReaderEngine",
+                "TaiyakuDesign",
             ]
         ),
         .testTarget(
             name: "CoreModelsTests",
             dependencies: ["CoreModels"]
+        ),
+        .testTarget(
+            name: "TaiyakuDesignTests",
+            dependencies: ["TaiyakuDesign"]
         ),
         .testTarget(
             name: "StorageTests",

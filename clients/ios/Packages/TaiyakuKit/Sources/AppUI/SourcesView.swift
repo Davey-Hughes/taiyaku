@@ -2,6 +2,7 @@
 import CoreModels
 import SwiftUI
 import TaiyakuAPI
+import TaiyakuDesign
 import UniformTypeIdentifiers
 
 /// Manages configured Taiyaku servers, Komga/Stump OPDS catalogs, and local CBZ imports.

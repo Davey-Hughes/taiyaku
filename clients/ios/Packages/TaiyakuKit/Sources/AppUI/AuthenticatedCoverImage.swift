@@ -3,18 +3,27 @@ import Foundation
 
 #if canImport(UIKit)
 import SwiftUI
+import TaiyakuDesign
 import UIKit
 #endif
 
 /// Computes deterministic, non-secret cache and task identifiers incorporating credential fingerprints.
 public enum CoverImageCacheKey {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     /// Returns a stable SHA-256 hex fingerprint of `authHeader`, or `"none"` when absent.
     public static func authFingerprint(for authHeader: String?) -> String {
         guard let authHeader, !authHeader.isEmpty else {
             return "none"
         }
         let digest = SHA256.hash(data: Data(authHeader.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(hexDigits[Int(byte >> 4)])
+            bytes.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Returns the cache key for `(url, authHeader)`, or `nil` when `url` is absent.
@@ -115,17 +124,6 @@ enum TaiyakuFormatters {
 }
 
 #if canImport(UIKit)
-/// Shared editorial visual constants for the Taiyaku iOS interface.
-enum TaiyakuTheme {
-    static let coverAspectRatio: CGFloat = 2.0 / 3.0
-    static let cardCornerRadius: CGFloat = 8
-    static let heroCornerRadius: CGFloat = 12
-    static let accent = Color(red: 0.85, green: 0.34, blue: 0.24)
-    static let surfaceSecondary = Color(uiColor: .secondarySystemGroupedBackground)
-    static let surfaceGrouped = Color(uiColor: .systemGroupedBackground)
-    static let coverBorder = Color.primary.opacity(0.10)
-}
-
 /// Editorial 2:3 cover image view that supports `Authorization` headers and local `file://` covers.
 @MainActor
 public struct AuthenticatedCoverImage: View {
