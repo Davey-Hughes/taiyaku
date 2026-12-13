@@ -28,11 +28,13 @@ export function VolumeReaderLink({
     if (book !== undefined && viewer !== undefined) return cancel
   }, [book, viewer, cancel])
 
+  // The reader link's own handlers run first: dropped, a leave would not end
+  // the chunk's dwell.
   return (
     <Link
       {...link}
       onPointerEnter={(event) => {
-        link.onPointerEnter()
+        link.onPointerEnter(event)
         if (
           book === undefined ||
           event.pointerType !== 'mouse' ||
@@ -41,8 +43,14 @@ export function VolumeReaderLink({
           return
         pending.current = scheduleBookHover(book)
       }}
-      onPointerLeave={cancel}
-      onPointerDown={cancel}
+      onPointerLeave={(event) => {
+        link.onPointerLeave(event)
+        cancel()
+      }}
+      onPointerDown={(event) => {
+        link.onPointerDown(event)
+        cancel()
+      }}
       onPointerCancel={cancel}
       onClick={cancel}
     >

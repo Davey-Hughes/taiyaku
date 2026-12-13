@@ -182,8 +182,8 @@ and, for libraries whose directories overlap,
 
 ## What is built
 
-Six crates, 6302 tests, plus 7,014 in `web/`'s TypeScript — 2,398 in the `node`
-project and 4,616 in the `jsdom` one — and three thousand six hundred and
+Six crates, 6302 tests, plus 7,044 in `web/`'s TypeScript — 2,398 in the `node`
+project and 4,646 in the `jsdom` one — and three thousand six hundred and
 seventy-three more in a **browser** project of its own (each two-page,
 lazy-figure and `*.engines` test counted once for each of Chromium, WebKit
 and Firefox that runs it, and the three cases of a test that needs two pages

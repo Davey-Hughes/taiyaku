@@ -37,6 +37,7 @@ import { invalidateLibraryViews } from '../src/pageReads'
 import { Reveals } from '../src/pageSlot'
 import { PHONE_LAYOUT_PARTS } from '../src/phoneLayout'
 import { NAMESPACE } from '../src/prefs'
+import { READER_LINK_DWELL_MS } from '../src/readerLink'
 import { preloadReaderForPath } from '../src/routeChunks'
 import { SCAN_POLL_MS } from '../src/config'
 import type { ScanFeed } from '../src/scanFeed'
@@ -2848,12 +2849,16 @@ describe('Continue ebook intent', () => {
       enter(link('/book/first'))
       enter(link('/book/first'))
     })
+    // The reader's chunk waits out the link's dwell, which each enter starts
+    // again; the ebook is warmed at once (`readerLink.ts`).
+    expect(preloadReaderForPath).not.toHaveBeenCalled()
+    expect(bookGets()).toEqual(['/api/works/first/book'])
+    await act(
+      () => new Promise((done) => setTimeout(done, READER_LINK_DWELL_MS + 10)),
+    )
     expect(
       vi.mocked(preloadReaderForPath).mock.calls.map(([path]) => path),
-    ).toEqual(
-      expect.arrayContaining(['/read/comic', '/book/second', '/book/first']),
-    )
-    expect(bookGets()).toEqual(['/api/works/first/book'])
+    ).toEqual(['/book/first'])
 
     clearBookPreload()
     fetch.mockClear()
