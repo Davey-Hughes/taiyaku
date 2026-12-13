@@ -3685,6 +3685,7 @@ const BookBlock = memo(function BookBlock({
   const highlights = notes
     .filter(({ note, own }) => own && note.text)
     .map(({ note }) => note)
+  const dots = notes.filter(({ note, own }) => !own || !note.text)
   return (
     <>
       <Figures
@@ -3697,18 +3698,17 @@ const BookBlock = memo(function BookBlock({
         data-block={index}
         data-line={block.line ?? undefined}
         data-lit={lit || undefined}
+        data-note-mark={dots.length > 0 || undefined}
       >
-        {notes
-          .filter(({ note, own }) => !own || !note.text)
-          .map(({ note }) => (
-            <span
-              key={note.id}
-              className="book-note-mark"
-              data-note={note.id}
-              title={note.body || 'a note'}
-              style={{ background: noteColour(note.color).edge }}
-            />
-          ))}
+        {dots.map(({ note }) => (
+          <span
+            key={note.id}
+            className="book-note-mark"
+            data-note={note.id}
+            title={note.body || 'a note'}
+            style={{ background: noteColour(note.color).edge }}
+          />
+        ))}
         <span data-text>
           <Sentences
             block={block}
