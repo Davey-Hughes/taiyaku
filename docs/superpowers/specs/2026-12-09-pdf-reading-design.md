@@ -35,8 +35,8 @@ manage.
 - A damaged page refuses itself and nothing else.
 - Memory stays bounded however large the PDFs are: the largest under Comics is
   633 MB, and sample 21's whole file is 1.6 GB. The budget (§4) bounds the
-  files held; what measuring and drawing one page take is bounded only once
-  both run out of process (O862, §4).
+  files held, each with the helper process that holds it, and the page
+  limits (§4) bound what measuring and drawing one page take.
 - A build without the feature behaves as `main` does now, but in three ways:
   a PDF is refused by a sentence naming the feature, `serve` takes
   `--pdf-memory`, and every command checks `TAIYAKU_PDF_MEMORY` (`serve`
@@ -270,27 +270,37 @@ encoder is pure Rust, so the same pixels give the same bytes.
 ### 4. Memory, concurrency and caps
 
 hayro parses from a byte slice it holds for the document's life, and the
-workspace forbids the `unsafe` a memory map would need. So `pdf.rs` keeps the
-bytes, not the server:
+workspace forbids the `unsafe` a memory map would need. So the bytes are kept
+by a helper process, one for each open file, which makes every call into
+hayro: the open, `measure`, `render` and the JPEG encode (the O862 design,
+`2026-12-12-pdf-out-of-process-design.md`). `pdf.rs` keeps the helpers, not
+the server:
 
-- **A document cache** keyed by path and `FileStamp`, holding `Arc`
-  documents under a byte budget, 1 GiB by default and settable (§4.1,
-  decision D3). A load first reserves its file's size against the budget and
-  waits while the reservation would overrun it, evicting idle documents
-  least recently used first. A file larger than the whole budget waits until
-  nothing else is held and is dropped as soon as its last user lets go. Two callers wanting the
-  same file share one load. So the process holds at most the budget, or one
-  file larger than it.
-- **A render limit**: a semaphore of `std::thread::available_parallelism()`
-  permits around `render` and `measure`. Today a full-size page read takes no
-  permit and runs on tokio's blocking pool, which would otherwise run as many
-  renders as requests.
+- **A document cache** keyed by path and `FileStamp`, each entry owning the
+  helper that holds its file, under a byte budget, 1 GiB by default and
+  settable (§4.1, decision D3). A load first reserves its file's footprint
+  against the budget, the file's size and what its parse and its helper
+  process take besides (see "Limits on a page" below), and waits while the
+  reservation would overrun it, stopping idle helpers least recently used
+  first. At most 16 helpers live at once, and a load past that stops an
+  idle one the same way. A file whose footprint is larger than the whole
+  budget waits until nothing else is held and is dropped as soon as its last
+  user lets go. Two callers wanting the same file share one load. So the
+  helpers' reservations come to at most the budget, or one helper larger than
+  it; between pages a helper may hold up to half its drawing allowance past
+  its footprint, since one that holds more makes way (below).
+- **A render limit**: `min(available_parallelism, 4)` permits, one held by
+  each helper running a job, a page or a measure, so at most 4 pages draw at
+  once across every file. A helper runs one job at a time, so a second
+  request for the same file waits for the first. Today a full-size page read
+  takes no permit and runs on tokio's blocking pool, which would otherwise
+  run as many renders as requests.
 - **Pixel caps**, checked by `measure` before `render`: a page is refused
   when the images it draws declare more than 256 megapixels in all. The cap
   is a count of what a page's images declare, not a bound on the memory or
   time a page takes: a decoder can hold several bytes a pixel while it works,
   and drawing a page's patterns and paths takes memory and time no image
-  declares (see "No time or memory cap on a page" below). Each image counts
+  declares (see "Limits on a page" below). Each image counts
   at no less than the size hayro decodes it at:
   - the larger of `/W` and `/Width` by the larger of `/H` and `/Height`,
     since hayro reads the short key where a stream holds both;
@@ -331,16 +341,31 @@ bytes, not the server:
   most 4096 × 4096, 64 MiB of RGBA. The largest drawn image on any sample is
   about 31 megapixels (sample 11's 600 dpi JBIG2 pages, 02's 600 dpi
   images).
-- **No time or memory cap on a page.** hayro offers no way to stop a render,
-  and a thread cannot be killed. The render limit bounds how many threads a
-  slow page can hold. The spike's slowest page took 555 ms, and none of 100
-  corrupted files took over 0.5 s to open and draw five pages, but nothing
-  bounds how long a render runs or how much memory it takes. A bound on the
-  memory and time a page takes needs rendering out of process with memory
-  and time limits (O862), which by the owner's ruling lands before or with
-  PR 2, the PR that lets a PDF reach the server. That step must take
-  `measure` too: it interprets the page in process, before a render and,
-  for `median_page_height`, with none, and nothing stops it either.
+- **Limits on a page** (the O862 design's "The limits"). hayro offers no way
+  to stop a render and a thread cannot be killed, but a process can. A page
+  job, a draw or a measure, has 30 s; at its deadline the server kills the
+  file's helper and refuses that page (§7). A helper sets its own memory
+  limit, `RLIMIT_DATA`, before it reads its file: the file's footprint plus
+  a drawing allowance of 1 GiB, so a page whose drawing needs more aborts the
+  helper and is refused the same way. The footprint is the file's size, plus
+  16 MiB and 35 % of the size for its parse, plus 64 MiB for the process,
+  set from 27 of the owner's PDFs (`docs/notes.md`, "O862: PDF pages out of
+  process"). The helper also sets its core-dump limit, `RLIMIT_CORE`, to 0,
+  so a helper stopped at its limit leaves no dump as large as that limit. An
+  open has 30 s and 64 s more per GiB of the file, rounded up to a whole
+  second. A page that stops its helper costs its own file alone: other
+  files' helpers and their pages go on, and the file's next job starts a
+  fresh helper, which opens the file again. Memory a helper frees after a
+  page still counts against its limit, so after each job a helper left with
+  less than half the drawing allowance under its limit exits cleanly, and
+  the next job starts a fresh helper; a job that meets a helper just exited
+  so runs once more on a fresh one (the owner's ruling, 2026-12-13). A page
+  that runs past the memory limit of a helper that has taken a job before
+  runs once more on a fresh one too, so a page is refused for memory only
+  when a fresh helper cannot draw it. The spike's slowest page took 555 ms,
+  and none of 100 corrupted files took over 0.5 s to open and draw five
+  pages; the slowest of the 8,447 pages drawn to set the limits took
+  731.2 ms.
 
 #### 4.1 Setting the budget
 
@@ -364,11 +389,13 @@ The budget is set as the page cache's cap is, by the same rules
 - Both are accepted in a build without `pdf-hayro` and change nothing there,
   so one deployment's settings work with either build.
 - `README.md` documents both beside `--cache-max` (L710), with the
-  guidance that the budget bounds the files held, not their pages: set it
-  above the largest PDF a reader opens often. A file over the budget is
+  guidance that the budget bounds the helpers held, each counted whole (its
+  file, its parse and its process, §4), not the pages they draw: set it
+  above the footprint of the largest PDF a reader opens often, its size and
+  35 % more, plus 80 MiB. A file whose footprint is over the budget is
   dropped as soon as its last user lets go, so every page request that does
-  not overlap another on that file reads and parses it whole again, and
-  first empties the cache of idle documents (O860).
+  not overlap another on that file starts a helper that reads and parses it
+  whole again, and first empties the cache of idle helpers (O860).
 - Tests as `--cache-max` has them in `taiyaku-cli/src/tests.rs`
   (~L3184–3245): the flag, the variable, the flag over the variable, the
   default, a bad size from each source, `0`, and a flag with nothing after
@@ -422,11 +449,32 @@ renderer counted it) and changes the cache tag (§5).
 | Opens with no pages | Refused at the count, "{path}: a PDF with no pages", by the path a zip with no pages takes |
 | One page over the pixel cap, or whose render errors | `member_page` refuses that page alone. Its route answers the existing 404, the reader shows what it shows for a damaged zip page today, and every other page reads. The page count, and so every place in the volume, is unchanged |
 | One page whose content drawn through a tiling pattern, a soft mask or a Type 3 glyph comes within reach of hayro's nesting limit (§4) | `member_page` refuses that page alone, as it does one over the cap: "{path}: page {n} nests what it draws too deeply to measure, so taiyaku does not render it" |
+| A page still drawing or measuring at its deadline (§4) | `member_page` refuses that page alone, as it does one over the cap: "{path}: page {n} took longer than {s} s to draw, so taiyaku stopped it" |
+| A page that runs past the memory limit of a helper that had taken no job before (§4) | The same, as "{path}: page {n} needed more memory than taiyaku allows a page, so taiyaku stopped it" |
+| A helper that stops any other way during a page | The same, as "{path}: page {n} stopped its reader unexpectedly" |
 | A page that is slow | Served late. See §4 |
 
 A recount that fails stores the new signature with no pages (§What exists),
 so a damaged PDF is listed on every derive's report until the file changes.
-That is the existing behaviour for any uncounted file, kept as it is.
+That is the existing behaviour for any uncounted file, kept as it is. Once
+PR 2 wires the scan, an open that may have failed for the machine's sake,
+stopped by its deadline or by a death other than memory, or whose helper
+would not start, is not stored, so the next scan counts the file; an open
+that dies of memory is stored as uncounted, as "{path}: not a readable PDF:
+opening it needed more memory than taiyaku allows".
+
+A page that stopped its helper at its time limit, or at the memory limit of
+a helper that had taken no job before, is remembered in memory, by path,
+stamp and page, and refused at once without starting a helper until the file
+changes or the server restarts; a page past the memory limit of a helper
+that has taken a job before runs once more on a fresh one first (§4). A page
+whose helper stopped any other way, and an open that failed for the
+machine's sake, are the machine's as likely as the file's, so each is
+remembered for 10 minutes and then tried again; a failed open is forgotten
+at once when the file next opens, and while it is remembered each page of
+its file is refused at once with the open's sentence, without starting a
+helper. At most 4,096 are remembered, every file's together, the oldest
+forgotten first.
 
 ### 8. Reading direction and spreads
 
@@ -532,7 +580,8 @@ that.
 - **D3. A 1 GiB document budget by default**, set by `--pdf-memory` or
   `TAIYAKU_PDF_MEMORY` (§4.1). The
   largest Comics PDF is 633 MB, so it fits beside small ones; sample 21's
-  1.6 GB opens alone.
+  1.6 GB opens alone. Counted as its helper's footprint (§4), the 633 MB
+  file reserves 895.4 MiB, which leaves room for one small file beside it.
 - **D4. No new full-size page cache** (§5). The fitted sizes the reader asks
   for are cached already; a full-size cache would duplicate every PDF's
   pages on disk for OPDS alone.
@@ -570,7 +619,17 @@ in this PR, since the feature exists from it.
 **PR 2, the system.** `PAGED` and admission, `libraries::books` and the
 library page's sentence, direction and spread flags in derive and import,
 the cache tag and the sweep, the download refusal, the fingerprint
-exclusion, and the docs.
+exclusion, and the docs. `scan::pages_of` counts a PDF with
+`count_member_pages`, not `member_pages`: `member_pages` answers a failed
+open remembered for page reads at once, as a bare `String` the scan would
+store as uncounted, where `count_member_pages` tries the file again. A
+`CountFailure::TryLater` is stored as nothing the next scan trusts: the row
+keeps no `counted_by`, and `counted_by` NULL makes the next scan count the
+file again. The O862 design's three scan rows join the table below, proven
+at the scan; the O862 PR proves them at `count_member_pages`. From PR 2,
+`taiyaku-library`'s and `taiyaku-serve`'s tests reach a PDF page, and run
+helpers as `taiyaku-read`'s do, by re-executing their own test binary,
+through a `test_support` installer and an entry macro added then.
 
 **Tests that fail first.** Each watched red against a hand-applied defect,
 then restored:
@@ -592,6 +651,9 @@ then restored:
 | A PDF unit is not due for fingerprinting | drop the filter |
 | The signature's hayro version matches `Cargo.lock` | edit the constant |
 | Two loads of one file share one document, and the budget waits | load per call |
+| The page count at scan comes from a helper | open in process |
+| An open killed at its deadline is not stored as uncounted, and the next scan counts the file | store it as unreadable |
+| An open that dies of memory is stored as unreadable | treat it as passing |
 
 ## Checks on real material (PR 2)
 

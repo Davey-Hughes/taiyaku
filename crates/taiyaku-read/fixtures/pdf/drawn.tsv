@@ -1,0 +1,63 @@
+both-keys.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+both-keys.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+both-keys.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+boxes.pdf	1	c80f22bf02d3dc79755338675d6dff249ac9af62b8c7007084f963bf08c717a3
+boxes.pdf	2	10a6928c7d7727c3aaf6cc8fac9c68235a62a00f2720c0120313f948244613d6
+ccitt-columns.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+ccitt-columns.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+ccitt-columns.pdf	3	refused	page 3 draws images of more than 256 megapixels, which taiyaku does not render
+ccitt-columns.pdf	4	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+chained-codestream.pdf	1	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+chained-codestream.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+chained-codestream.pdf	3	refused	page 3 draws images of more than 256 megapixels, which taiyaku does not render
+coded-images.pdf	1	ea7e0069a7c0f2630ca3dc7f1e4dfb19cbce8c00f03bb0f3c2d4c26607e58302
+coded-images.pdf	2	acde835d22e357fbc419ec3400a697e57323dd601e166c8d5aa04e842d96da04
+coded-images.pdf	3	ea7e0069a7c0f2630ca3dc7f1e4dfb19cbce8c00f03bb0f3c2d4c26607e58302
+codestreams.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+codestreams.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+codestreams.pdf	3	refused	page 3 draws images of more than 256 megapixels, which taiyaku does not render
+codestreams.pdf	4	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+colours.pdf	1	63306875e7000daf0441fed081cc9bc0872b8d26c6e5a0aeb5eedef2d7acf98d
+colours.pdf	2	c600920823fbeef851d5c1178de4b0e14a5a3d33ad7ab14fedd852a222dbe927
+colours.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+colours.pdf	4	ba86fc32d14e46d34372a747a68e08a8cee62c2a2de57c36c826be6fc8f7f4a2
+colours.pdf	5	7af4b52c47290136e2e106abed5981f969f2e0295369092810305976f986078b
+cut-short.pdf	1	refused	not a readable PDF: invalid PDF
+deep-nesting.pdf	1	refused	page 1 nests what it draws too deeply to measure, so taiyaku does not render it
+deep-nesting.pdf	2	refused	page 2 nests what it draws too deeply to measure, so taiyaku does not render it
+deep-nesting.pdf	3	refused	page 3 nests what it draws too deeply to measure, so taiyaku does not render it
+deep-nesting.pdf	4	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+fan-out-masks.pdf	1	refused	page 1 nests what it draws too deeply to measure, so taiyaku does not render it
+fan-out-masks.pdf	2	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+fan-out-masks.pdf	3	refused	page 3 nests what it draws too deeply to measure, so taiyaku does not render it
+hidden-images.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+hidden-images.pdf	2	686aac51f2d3d207aad35f638cbf8582b0ce315e1a6b937f15210c09879e211b
+hidden-images.pdf	3	refused	page 3 draws images of more than 256 megapixels, which taiyaku does not render
+hidden-images.pdf	4	refused	page 4 draws images of more than 256 megapixels, which taiyaku does not render
+hidden-images.pdf	5	e2167ea991dce0e2c2a5399cdefa5e14b4367174d4b3e012a4fb5dd581bd8b2f
+hidden-inline.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+hidden-inline.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+hidden-inline.pdf	3	refused	page 3 draws images of more than 256 megapixels, which taiyaku does not render
+hidden-inline.pdf	4	refused	page 4 draws images of more than 256 megapixels, which taiyaku does not render
+hidden-inline.pdf	5	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+inherited-resources.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+inherited-resources.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+inherited-resources.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+no-pages.pdf	1	refused	a PDF with no pages
+not-a-pdf.pdf	1	refused	not a readable PDF: invalid PDF
+over-cap.pdf	1	63306875e7000daf0441fed081cc9bc0872b8d26c6e5a0aeb5eedef2d7acf98d
+over-cap.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+over-cap.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+owner-password.pdf	1	63306875e7000daf0441fed081cc9bc0872b8d26c6e5a0aeb5eedef2d7acf98d
+owner-password.pdf	2	c600920823fbeef851d5c1178de4b0e14a5a3d33ad7ab14fedd852a222dbe927
+owner-password.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+owner-password.pdf	4	ba86fc32d14e46d34372a747a68e08a8cee62c2a2de57c36c826be6fc8f7f4a2
+owner-password.pdf	5	7af4b52c47290136e2e106abed5981f969f2e0295369092810305976f986078b
+sizes.pdf	1	52a864a1f798265d436abb66bab4caaef80f7b0b0e61d39b8178faece5225660
+sizes.pdf	2	2156d0d5600befb1e152fb266092b5445d6d391a2bf14fbf53650dc82c807f0a
+sizes.pdf	3	ed61a277fc0aa09d85dc30ec16cf3fcd81410db5286255163a8c0b66590689f0
+sizes.pdf	4	3b7a1315b12c305b6b8d587e1e592737d341045de4f7776ba7e2f26defcc8ee4
+untyped-masks.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
+untyped-masks.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
+untyped-masks.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+user-password.pdf	1	refused	this PDF needs a password to open, and taiyaku asks for none

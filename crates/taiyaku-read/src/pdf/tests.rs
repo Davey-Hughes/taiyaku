@@ -1,9 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use super::process::helpers_started;
+use super::remembered::{Lasts, Remembered};
 use super::*;
-use crate::test_support::{PdfFixture, TempDir, pdf_fixture, pdf_fixtures, sha256_hex};
+use crate::test_support::{
+    Drawn, PdfFixture, TempDir, drawn_on_main, pdf_fixture, pdf_fixtures, sha256_hex,
+};
 use crate::{
     Format, archive_page, for_each_member_page, median_page_height, member_entry, member_page,
     member_page_entries, member_page_names, member_page_sizes, member_pages, member_unread_entries,
@@ -30,16 +35,113 @@ fn middle(image: &image::DynamicImage) -> [u8; 3] {
     rgb.get_pixel(rgb.width() / 2, rgb.height() / 2).0
 }
 
+/// The one page `drawn.tsv` records that no test draws: make.py's rule for
+/// `fan-out-masks.pdf`, whose page 2 hayro draws mask by mask at the page's
+/// size, far past nextest's slow mark in a debug build.
+const NOT_DRAWN: (&str, usize) = ("fan-out-masks.pdf", 2);
+
 /// Each fixture is the file `make.py` wrote: a fixture edited by hand, or
 /// regenerated without its manifest, fails here rather than in a test that
 /// leans on it.
 #[test]
 fn every_fixture_is_the_file_its_manifest_names() {
     let fixtures = pdf_fixtures();
-    assert_eq!(fixtures.len(), 20, "{fixtures:?}");
+    assert_eq!(fixtures.len(), 22, "{fixtures:?}");
     for fixture in fixtures {
         let bytes = std::fs::read(&fixture.path).unwrap();
         assert_eq!(sha256_hex(&bytes), fixture.sha256, "{}", fixture.file);
+    }
+}
+
+/// Every page main drew but `NOT_DRAWN` is drawn to the same JPEG bytes, and
+/// every page main refused is refused with the same sentence, so no reader
+/// change moves a pixel or a refusal unseen. The bytes are the same at the
+/// AVX2 and AVX-512 levels hayro's SIMD dispatch picks on the two CI
+/// runners. Four threads read the pages, which keeps the test within
+/// nextest's slow mark.
+#[test]
+fn every_fixture_page_is_the_jpeg_main_drew() {
+    let fixtures = pdf_fixtures();
+    let drawn = drawn_on_main();
+    for fixture in &fixtures {
+        if !["heavy.pdf", "slow.pdf"].contains(&fixture.file.as_str()) {
+            assert!(
+                drawn.iter().any(|(file, ..)| *file == fixture.file),
+                "{}: no page in drawn.tsv",
+                fixture.file
+            );
+        }
+    }
+    let (skipped, lines): (Vec<_>, Vec<_>) = drawn
+        .into_iter()
+        .partition(|(file, page, _)| (file.as_str(), *page) == NOT_DRAWN);
+    let skipped: Vec<_> = skipped.iter().map(|(f, p, _)| (f.as_str(), *p)).collect();
+    assert_eq!(skipped, [NOT_DRAWN]);
+    let next = AtomicUsize::new(0);
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut failures = Vec::new();
+                    while let Some((file, page, drawn)) =
+                        lines.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let path = &fixtures
+                            .iter()
+                            .find(|fixture| fixture.file == *file)
+                            .unwrap_or_else(|| panic!("no PDF fixture {file}"))
+                            .path;
+                        let want = match drawn {
+                            Drawn::Jpeg(sha) => Ok(sha.clone()),
+                            Drawn::Refused(text) => Err(format!("{}: {text}", path.display())),
+                        };
+                        let got = member_page(path, u32::try_from(page - 1).unwrap())
+                            .map(|read| sha256_hex(&read.bytes));
+                        if got != want {
+                            failures.push(format!("{file}: page {page}: {got:?}, main {want:?}"));
+                        }
+                    }
+                    failures
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let mut read: Vec<&str> = lines.iter().map(|(file, ..)| file.as_str()).collect();
+    read.sort_unstable();
+    read.dedup();
+    for file in read {
+        let fixture = fixtures.iter().find(|fixture| fixture.file == file);
+        let path = &fixture.expect("a fixture read above").path;
+        assert!(helpers_started(path) >= 1, "{file}: read by no helper");
+    }
+}
+
+/// Pages 1 and 3 of `heavy.pdf` and `slow.pdf` read at their manifest's
+/// size and colour; page 2 of each is drawn only by the tests of the limits
+/// it is made to reach.
+#[test]
+fn heavy_and_slow_read_at_their_manifest_sizes() {
+    for file in ["heavy.pdf", "slow.pdf"] {
+        let fixture = pdf_fixture(file);
+        assert_eq!(member_pages(&fixture.path), Ok(3), "{file}");
+        let pages: Vec<usize> = fixture.colours.iter().map(|&(page, _)| page).collect();
+        assert_eq!(pages, [1, 3], "{file}");
+        for &(page, colour) in &fixture.colours {
+            let image = decoded(&fixture, page);
+            let got = middle(&image);
+            assert!(near(got, colour), "{file}: page {page}: {got:?}");
+            let &(_, width, height) = fixture.sizes.iter().find(|size| size.0 == page).unwrap();
+            assert_eq!(
+                (image.width(), image.height()),
+                (width, height),
+                "{file}: page {page}"
+            );
+        }
     }
 }
 
@@ -422,22 +524,147 @@ fn the_codestream_sizes_are_read_by_hayros_own_decoders() {
 
 // --- the document cache ----------------------------------------------------------
 
-/// A stand-in document of one page, which draws nothing.
-struct Blank;
+/// The limits the cache's bookkeeping tests hold their readers to: a
+/// reader's footprint is its file's size, so a budget counts the bytes a
+/// test writes.
+const SIZES_ONLY: Limits = Limits {
+    process_base: 0,
+    parse_fixed: 0,
+    parse_percent_of_size: 0,
+    ..Limits::DEFAULT
+};
 
-impl Document for Blank {
+/// What a test's stand-in readers record: each file opened and each reader
+/// stopped, in order, and how many pages draw at once where that is given.
+#[derive(Clone, Default)]
+struct Log {
+    opens: Arc<Mutex<Vec<String>>>,
+    stopped: Arc<Mutex<Vec<String>>>,
+    drawing: Option<Arc<AtOnce>>,
+}
+
+/// A stand-in reader of one page, which draws nothing. It adds its file's
+/// name to its log's stopped readers when dropped, as a helper is stopped.
+struct Blank {
+    name: String,
+    log: Log,
+}
+
+impl Reader for Blank {
     fn page_count(&self) -> usize {
         1
     }
-    fn page_box(&self, _: usize) -> (f64, f64) {
-        (1.0, 1.0)
+    fn page(&mut self, _: usize, _: &Limits) -> Result<Vec<u8>, JobFailure> {
+        if let Some(drawing) = &self.log.drawing {
+            drawing.draw();
+        }
+        Ok(Vec::new())
     }
-    fn measure(&self, _: usize) -> Measure {
-        Measure::default()
+    fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
+        Ok(None)
     }
-    fn render(&self, _: usize, width: u32, height: u32) -> Result<Vec<u8>, String> {
-        Ok(vec![255; (width * height * 3) as usize])
+}
+
+impl Drop for Blank {
+    fn drop(&mut self) {
+        let mut stopped = self
+            .log
+            .stopped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        stopped.push(self.name.clone());
     }
+}
+
+/// How many stand-in pages draw at once, and the most that ever did. A page
+/// draws until as many draw as `permits`, or as are left where fewer are,
+/// so the most reaches the permits however the threads are timed; then a
+/// moment more, so that a page let in past the permits is counted with it.
+struct AtOnce {
+    permits: usize,
+    counts: Mutex<Counts>,
+    changed: Condvar,
+}
+
+struct Counts {
+    now: usize,
+    most: usize,
+    /// The pages not yet drawn, those drawing included.
+    left: usize,
+}
+
+impl AtOnce {
+    fn new(permits: usize, pages: usize) -> Self {
+        Self {
+            permits,
+            counts: Mutex::new(Counts {
+                now: 0,
+                most: 0,
+                left: pages,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn draw(&self) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.now += 1;
+        counts.most = counts.most.max(counts.now);
+        self.changed.notify_all();
+        let deadline = Instant::now() + SETTLE;
+        while counts.now < self.permits.min(counts.left) && Instant::now() < deadline {
+            counts = self
+                .changed
+                .wait_timeout(counts, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+        drop(counts);
+        std::thread::sleep(Duration::from_millis(200));
+        let mut counts = self.counts.lock().unwrap();
+        counts.now -= 1;
+        counts.left -= 1;
+        self.changed.notify_all();
+    }
+
+    fn most(&self) -> usize {
+        self.counts.lock().unwrap().most
+    }
+}
+
+/// Past their bound, the remembered refusals forget the oldest first, pages
+/// and failed opens counted together (Review Focus 5); a failed open
+/// forgotten leaves its room.
+#[test]
+fn remembered_refusals_forget_the_oldest_past_their_bound() {
+    let dir = TempDir::new("pdf-remembered-bound");
+    let path = make(dir.path(), "a.pdf", 1);
+    let stamp = FileStamp::of_path(&path).unwrap();
+    // Nothing fades within the test: only the bound forgets.
+    let never = Duration::MAX;
+    let mut remembered = Remembered::new(2);
+    let kept = |remembered: &mut Remembered| -> Vec<Option<String>> {
+        (0..3)
+            .map(|index| remembered.page(&path, stamp, index, never))
+            .collect()
+    };
+    let page = |n: usize| Some(format!("page {n}"));
+    let lasts = Lasts::UntilChanged;
+    for index in 0..3 {
+        remembered.remember_page(&path, stamp, index, 3, format!("page {}", index + 1), lasts);
+    }
+    assert_eq!(kept(&mut remembered), [None, page(2), page(3)]);
+    assert_eq!(remembered.count(&path, stamp), Some(3));
+    remembered.remember_open(&path, stamp, "open".to_owned());
+    assert_eq!(kept(&mut remembered), [None, None, page(3)]);
+    assert_eq!(
+        remembered.open(&path, stamp, never),
+        Some("open".to_owned())
+    );
+    remembered.forget_open(&path, stamp);
+    assert_eq!(remembered.open(&path, stamp, never), None);
+    remembered.remember_page(&path, stamp, 0, 3, "page 1".to_owned(), lasts);
+    assert_eq!(kept(&mut remembered), [page(1), None, page(3)]);
 }
 
 /// Writes a file of `size` bytes at `dir`/`name`.
@@ -449,16 +676,27 @@ fn make(dir: &Path, name: &str, size: usize) -> PathBuf {
 
 /// Holds the file at `path` from `cache`, counting each open in `opens`.
 fn hold(cache: &Arc<Documents>, path: &Path, opens: &Arc<Mutex<Vec<String>>>) -> Held {
-    let file = File::open(path).unwrap();
-    let stamp = FileStamp::from_metadata(&file.metadata().unwrap());
-    let opens = Arc::clone(opens);
+    let log = Log {
+        opens: Arc::clone(opens),
+        ..Log::default()
+    };
+    hold_logged(cache, path, &log)
+}
+
+/// Holds the file at `path` from `cache` through a stand-in reader that
+/// records in `log`.
+fn hold_logged(cache: &Arc<Documents>, path: &Path, log: &Log) -> Held {
+    let stamp = FileStamp::of_path(path).unwrap();
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     cache
-        .hold(path, stamp, file, &move |_| {
-            opens.lock().unwrap().push(name.clone());
+        .hold(path, stamp, &|_, _, _, _| {
+            log.opens.lock().unwrap().push(name.clone());
             // Slow enough that a second caller arrives while this one loads.
             std::thread::sleep(Duration::from_millis(50));
-            Ok(Box::new(Blank) as Box<dyn Document>)
+            Ok(Box::new(Blank {
+                name: name.clone(),
+                log: log.clone(),
+            }) as Box<dyn Reader>)
         })
         .unwrap()
 }
@@ -484,11 +722,11 @@ fn arrives(rx: &mpsc::Receiver<Held>) -> Option<Held> {
 /// How long a test waits for what must happen, as `taiyaku-serve`'s
 /// `test_support::SETTLE` does, short of nextest's kill: a thread started on
 /// a loaded machine can take far longer than [`arrives`] waits to run.
-const SETTLE: Duration = Duration::from_secs(60);
+pub(super) const SETTLE: Duration = Duration::from_secs(60);
 
 /// Waits until `holds` answers true, failing as `what` once [`SETTLE`] has
 /// passed.
-fn until(what: &str, holds: impl Fn() -> bool) {
+pub(super) fn until(what: &str, holds: impl Fn() -> bool) {
     let deadline = Instant::now() + SETTLE;
     while !holds() {
         assert!(Instant::now() < deadline, "{what}: not within {SETTLE:?}");
@@ -502,7 +740,7 @@ fn until(what: &str, holds: impl Fn() -> bool) {
 fn two_loads_of_one_file_share_one_document() {
     let dir = TempDir::new("pdf-cache-shared");
     let a = make(dir.path(), "a.pdf", 10);
-    let cache = Arc::new(Documents::new(100));
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
     let opens = Arc::new(Mutex::new(Vec::new()));
     let callers = [
         hold_elsewhere(&cache, a.clone(), &opens),
@@ -537,7 +775,7 @@ fn two_loads_of_one_file_share_one_document() {
 #[test]
 fn a_load_waits_for_room_in_the_budget() {
     let dir = TempDir::new("pdf-cache-budget");
-    let cache = Arc::new(Documents::new(100));
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
     let opens = Arc::new(Mutex::new(Vec::new()));
     let a = hold(&cache, &make(dir.path(), "a.pdf", 60), &opens);
 
@@ -564,7 +802,7 @@ fn a_load_waits_for_room_in_the_budget() {
 #[test]
 fn a_file_over_the_budget_is_held_alone() {
     let dir = TempDir::new("pdf-cache-over");
-    let cache = Arc::new(Documents::new(100));
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
     let opens = Arc::new(Mutex::new(Vec::new()));
     let a = hold(&cache, &make(dir.path(), "a.pdf", 10), &opens);
 
@@ -584,7 +822,7 @@ fn a_file_over_the_budget_is_held_alone() {
 #[test]
 fn a_file_over_the_budget_is_not_kept_out_by_smaller_loads() {
     let dir = TempDir::new("pdf-cache-starved");
-    let cache = Arc::new(Documents::new(100));
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
     let opens = Arc::new(Mutex::new(Vec::new()));
     let a = hold(&cache, &make(dir.path(), "a.pdf", 60), &opens);
 
@@ -618,7 +856,7 @@ fn a_file_over_the_budget_is_not_kept_out_by_smaller_loads() {
 #[test]
 fn a_raised_budget_lets_a_waiting_load_start() {
     let dir = TempDir::new("pdf-cache-raised");
-    let cache = Arc::new(Documents::new(100));
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
     let opens = Arc::new(Mutex::new(Vec::new()));
     let a = hold(&cache, &make(dir.path(), "a.pdf", 60), &opens);
 
@@ -643,7 +881,7 @@ fn a_raised_budget_lets_a_waiting_load_start() {
 #[test]
 fn a_shared_load_over_the_budget_leaves_no_load_waiting() {
     let dir = TempDir::new("pdf-cache-shared-over");
-    let cache = Arc::new(Documents::new(100));
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
     let opens = Arc::new(Mutex::new(Vec::new()));
     let a = hold(&cache, &make(dir.path(), "a.pdf", 60), &opens);
 
@@ -691,7 +929,7 @@ fn a_shared_load_over_the_budget_leaves_no_load_waiting() {
 #[test]
 fn a_budget_raised_past_a_waiting_file_lets_it_start() {
     let dir = TempDir::new("pdf-cache-raised-over");
-    let cache = Arc::new(Documents::new(100));
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
     let opens = Arc::new(Mutex::new(Vec::new()));
     let a = hold(&cache, &make(dir.path(), "a.pdf", 60), &opens);
 
@@ -712,4 +950,514 @@ fn a_budget_raised_past_a_waiting_file_lets_it_start() {
     assert_eq!(cache.len(), 1, "a, idle, was let go for big");
     drop(big);
     assert_eq!(cache.len(), 1, "big, within the raised budget, is kept");
+}
+
+/// A load reserves its reader's footprint, not its file's size: the file,
+/// the parse's share of it and its fixed amount, and the process. So a
+/// second file that the budget would hold beside the first by their sizes
+/// waits for it.
+#[test]
+fn a_load_reserves_its_footprint() {
+    let dir = TempDir::new("pdf-cache-footprint");
+    let limits = Limits {
+        parse_percent_of_size: 25,
+        parse_fixed: 6,
+        process_base: 14,
+        ..Limits::DEFAULT
+    };
+    let cache = Arc::new(Documents::new(100, limits));
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let a = hold(&cache, &make(dir.path(), "a.pdf", 40), &opens);
+    assert_eq!(
+        cache.reserved(),
+        70,
+        "40 bytes, a quarter more, the parse's fixed amount and the process"
+    );
+
+    let (waiting, rx) = hold_elsewhere(&cache, make(dir.path(), "b.pdf", 40), &opens);
+    until("b waits", || cache.waiting() == 1);
+    assert!(arrives(&rx).is_none(), "b loaded beside a in use");
+    drop(a);
+    let b = rx.recv_timeout(SETTLE).expect("b loads once a is let go");
+    waiting.join().unwrap();
+    assert_eq!(cache.len(), 1, "a, idle, was let go for b");
+    assert_eq!(cache.reserved(), 70);
+    drop(b);
+}
+
+/// Over the budget, the idle reader used least recently is stopped, and no
+/// more than the load needs; a reader in use is not stopped.
+#[test]
+fn over_the_budget_the_least_recent_idle_reader_is_stopped_and_a_busy_one_is_not() {
+    let dir = TempDir::new("pdf-cache-stopped");
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
+    let log = Log::default();
+    let [a, b, c] = ["a.pdf", "b.pdf", "c.pdf"]
+        .map(|name| hold_logged(&cache, &make(dir.path(), name, 30), &log));
+    drop(b);
+    drop(a);
+    let d = hold_logged(&cache, &make(dir.path(), "d.pdf", 30), &log);
+    assert_eq!(
+        *log.stopped.lock().unwrap(),
+        ["b.pdf"],
+        "b, idle longest, alone"
+    );
+    let e = hold_logged(&cache, &make(dir.path(), "e.pdf", 30), &log);
+    assert_eq!(
+        *log.stopped.lock().unwrap(),
+        ["b.pdf", "a.pdf"],
+        "then a, and not c, in use"
+    );
+    drop((c, d, e));
+}
+
+/// No more readers are open than the cap on helpers, whatever room the
+/// budget has: a load past it stops the idle reader used least recently,
+/// and with none idle it waits until one is let go.
+#[test]
+fn the_seventeenth_file_stops_an_idle_reader() {
+    let dir = TempDir::new("pdf-cache-cap");
+    let files: Vec<PathBuf> = (1..=17)
+        .map(|n| make(dir.path(), &format!("{n:02}.pdf"), 1))
+        .collect();
+    let cache = Arc::new(Documents::new(1000, SIZES_ONLY));
+    let log = Log::default();
+    for file in &files[..16] {
+        drop(hold_logged(&cache, file, &log));
+    }
+    let seventeenth = hold_logged(&cache, &files[16], &log);
+    assert_eq!(
+        *log.stopped.lock().unwrap(),
+        ["01.pdf"],
+        "the one idle longest"
+    );
+    assert_eq!(cache.len(), 16);
+    drop(seventeenth);
+
+    let cache = Arc::new(Documents::new(1000, SIZES_ONLY));
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let mut in_use: Vec<Held> = files[..16]
+        .iter()
+        .map(|file| hold(&cache, file, &opens))
+        .collect();
+    let (waiting, rx) = hold_elsewhere(&cache, files[16].clone(), &opens);
+    until("the seventeenth waits", || cache.waiting() == 1);
+    assert!(
+        arrives(&rx).is_none(),
+        "a seventeenth loaded beside sixteen in use"
+    );
+    drop(in_use.remove(0));
+    let seventeenth = rx
+        .recv_timeout(SETTLE)
+        .expect("the seventeenth loads once one is let go");
+    waiting.join().unwrap();
+    assert_eq!(cache.len(), 16);
+    drop((in_use, seventeenth));
+}
+
+/// No more pages draw at once than the permits, one a core and at most four,
+/// however many are asked for: eight files' pages, asked for together.
+#[test]
+fn no_more_than_four_pages_draw_at_once() {
+    const FILES: usize = 8;
+    let permits = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    let dir = TempDir::new("pdf-cache-permits");
+    let cache = Arc::new(Documents::new(1000, SIZES_ONLY));
+    let drawing = Arc::new(AtOnce::new(permits, FILES));
+    let log = Log {
+        drawing: Some(Arc::clone(&drawing)),
+        ..Log::default()
+    };
+    let all_held = Arc::new(Barrier::new(FILES));
+    let threads: Vec<_> = (0..FILES)
+        .map(|n| {
+            let path = make(dir.path(), &format!("{n}.pdf"), 1);
+            let (cache, log, all_held) = (Arc::clone(&cache), log.clone(), Arc::clone(&all_held));
+            std::thread::spawn(move || {
+                let held = hold_logged(&cache, &path, &log);
+                all_held.wait();
+                held.page(&path, 0).map(|_| ())
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap().unwrap();
+    }
+    assert_eq!(drawing.most(), permits, "the most pages drawing at once");
+}
+
+/// A stand-in reader of one page, which waits to draw it until its test
+/// lets it, by sending or by hanging up.
+struct Gated(mpsc::Receiver<()>);
+
+impl Reader for Gated {
+    fn page_count(&self) -> usize {
+        1
+    }
+    fn page(&mut self, _: usize, _: &Limits) -> Result<Vec<u8>, JobFailure> {
+        let _ = self.0.recv_timeout(SETTLE);
+        Ok(Vec::new())
+    }
+    fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
+        Ok(None)
+    }
+}
+
+/// A job waiting for its file's reader holds no permit, so it keeps no other
+/// file's job waiting: with two permits, while one job draws a page of x and
+/// a second waits for x's reader, a page of y draws.
+#[test]
+fn a_job_waiting_for_its_files_reader_holds_no_permit() {
+    let limits = Limits {
+        pages_at_once: 2,
+        ..SIZES_ONLY
+    };
+    assert_eq!(limits.permits(), 2, "two permits need two cores");
+    let dir = TempDir::new("pdf-cache-reader-first");
+    let (x, y) = (make(dir.path(), "x.pdf", 1), make(dir.path(), "y.pdf", 1));
+    let cache = Arc::new(Documents::new(1000, limits));
+    let (go, gate) = mpsc::channel();
+    let gate = Mutex::new(Some(gate));
+    let held_x = cache
+        .hold(&x, FileStamp::of_path(&x).unwrap(), &|_, _, _, _| {
+            let gate = gate.lock().unwrap().take().expect("x opens once");
+            Ok(Box::new(Gated(gate)) as Box<dyn Reader>)
+        })
+        .unwrap();
+    let held_y = hold_logged(&cache, &y, &Log::default());
+    std::thread::scope(|scope| {
+        // Dropped by a failed assertion's unwind too, which lets x's jobs end.
+        let go = go;
+        let first = scope.spawn(|| held_x.page(&x, 0).map(|_| ()));
+        until("the first job on x draws", || cache.in_job(&x));
+        let second = scope.spawn(|| held_x.page(&x, 0).map(|_| ()));
+        until("the second job waits for x's reader", || {
+            cache.queued(&x) == 1
+        });
+        let (done, other) = mpsc::channel();
+        scope.spawn(move || done.send(held_y.page(&y, 0).map(|_| ())));
+        assert_eq!(
+            other.recv_timeout(SETTLE),
+            Ok(Ok(())),
+            "y's page waited for a permit"
+        );
+        assert!(cache.in_job(&x), "x's first job ended before y's page drew");
+        drop(go);
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+    });
+}
+
+/// A stand-in reader of one page that no job may reach.
+struct Unasked;
+
+impl Reader for Unasked {
+    fn page_count(&self) -> usize {
+        1
+    }
+    fn page(&mut self, _: usize, _: &Limits) -> Result<Vec<u8>, JobFailure> {
+        panic!("a job asked for a page")
+    }
+    fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
+        panic!("a job asked for a height")
+    }
+}
+
+/// A page past the count is refused, and has no height, without a job.
+#[test]
+fn a_page_past_the_count_reaches_no_reader() {
+    let dir = TempDir::new("pdf-cache-past-the-count");
+    let path = make(dir.path(), "a.pdf", 1);
+    let cache = Arc::new(Documents::new(1000, SIZES_ONLY));
+    let held = cache
+        .hold(&path, FileStamp::of_path(&path).unwrap(), &|_, _, _, _| {
+            Ok(Box::new(Unasked) as Box<dyn Reader>)
+        })
+        .unwrap();
+    assert_eq!(held.page(&path, 1).map(|_| ()), Err(no_page(&path, 1)));
+    assert_eq!(held.height(1), None);
+}
+
+/// What stand-in readers saw of their cache as each was dropped: `None`
+/// where its state was locked, else the readers stopping and the bytes
+/// reserved.
+type Seen = Arc<Mutex<Vec<Option<(usize, u64)>>>>;
+
+/// A stand-in reader of one page that records in [`Seen`] as it is dropped.
+struct Watched {
+    cache: Weak<Documents>,
+    seen: Seen,
+}
+
+impl Reader for Watched {
+    fn page_count(&self) -> usize {
+        1
+    }
+    fn page(&mut self, _: usize, _: &Limits) -> Result<Vec<u8>, JobFailure> {
+        Ok(Vec::new())
+    }
+    fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
+        Ok(None)
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        let seen = self.cache.upgrade().and_then(|cache| {
+            cache
+                .state
+                .try_lock()
+                .ok()
+                .map(|state| (state.stopping, state.reserved))
+        });
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(seen);
+    }
+}
+
+/// A reader is dropped with its cache's state unlocked, since a helper's
+/// drop waits for it to exit, and keeps its reservation and its place among
+/// the helpers until its drop has ended: both when it is stopped for room
+/// and when it is let go over the budget.
+#[test]
+fn a_reader_is_dropped_unlocked_and_keeps_its_room_until_dropped() {
+    let dir = TempDir::new("pdf-cache-dropped");
+    let seen = Seen::default();
+    let watched = |cache: &Arc<Documents>, path: &Path| {
+        let weak = Arc::downgrade(cache);
+        cache
+            .hold(path, FileStamp::of_path(path).unwrap(), &|_, _, _, _| {
+                Ok(Box::new(Watched {
+                    cache: weak.clone(),
+                    seen: Arc::clone(&seen),
+                }) as Box<dyn Reader>)
+            })
+            .unwrap()
+    };
+
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
+    drop(watched(&cache, &make(dir.path(), "a.pdf", 60)));
+    let b = watched(&cache, &make(dir.path(), "b.pdf", 60));
+    assert_eq!(*seen.lock().unwrap(), [Some((1, 60))], "a, stopped for b");
+    assert_eq!((cache.reserved(), cache.lock().stopping), (60, 0));
+    drop(b);
+
+    let cache = Arc::new(Documents::new(100, SIZES_ONLY));
+    seen.lock().unwrap().clear();
+    drop(watched(&cache, &make(dir.path(), "c.pdf", 150)));
+    assert_eq!(*seen.lock().unwrap(), [Some((1, 150))], "c, let go");
+    assert_eq!((cache.reserved(), cache.lock().stopping), (0, 0));
+}
+
+/// Every request and reply reads back as it was written, in order: an open
+/// with a real file's stamp and a path that is not UTF-8, each refusal kind,
+/// an empty JPEG and a height of none among them. A stream ends cleanly only
+/// between frames, and a frame over [`MAX_FRAME`] is refused both ways.
+#[test]
+fn every_frame_reads_back_as_written() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use super::frames::{
+        self, MAX_FRAME, NotOpened, Reply, Request, read_reply, read_request, write_reply,
+        write_request,
+    };
+
+    let fixture = pdf_fixture("colours.pdf");
+    let stamp = FileStamp::of_path(&fixture.path).unwrap();
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/library/caf\xe9/v01.pdf"));
+    let requests = [
+        Request::Open {
+            memory_limit: 5 << 30,
+            drawing_allowance: 1 << 30,
+            stamp,
+            path,
+        },
+        Request::Open {
+            memory_limit: 0,
+            drawing_allowance: u64::MAX,
+            stamp,
+            path: fixture.path.clone(),
+        },
+        Request::Page(0),
+        Request::Page(u32::MAX),
+        Request::Height(7),
+    ];
+    let mut stream = Vec::new();
+    for request in &requests {
+        write_request(&mut stream, request).unwrap();
+    }
+    let mut input = stream.as_slice();
+    for request in &requests {
+        assert_eq!(read_request(&mut input).unwrap().as_ref(), Some(request));
+    }
+    assert_eq!(read_request(&mut input).unwrap(), None);
+
+    let replies = [
+        Reply::Opened(5),
+        Reply::NotOpened(NotOpened::Password, "a.pdf: needs a password".into()),
+        Reply::NotOpened(NotOpened::Unreadable, "b.pdf: not a readable PDF".into()),
+        Reply::NotOpened(NotOpened::NoPages, "c.pdf: a PDF with no pages".into()),
+        Reply::NotOpened(NotOpened::Changed, "d.pdf: changed".into()),
+        Reply::Drawn(vec![0xff, 0xd8, b'\n', 0, 0xff, 0xd9]),
+        Reply::Drawn(Vec::new()),
+        Reply::Refused("café.pdf: page 2 could not be drawn".into()),
+        Reply::Height(Some(2400)),
+        Reply::Height(None),
+    ];
+    let mut stream = Vec::new();
+    for reply in &replies {
+        write_reply(&mut stream, reply).unwrap();
+    }
+    let mut input = stream.as_slice();
+    for reply in &replies {
+        assert_eq!(read_reply(&mut input).unwrap().as_ref(), Some(reply));
+    }
+    assert_eq!(read_reply(&mut input).unwrap(), None);
+
+    let mut one = Vec::new();
+    write_reply(&mut one, &Reply::Opened(5)).unwrap();
+    for cut in 1..one.len() {
+        assert!(read_reply(&mut &one[..cut]).is_err(), "cut to {cut} bytes");
+    }
+    let unknown = [1, 0, 0, 0, b'Z'];
+    assert!(read_reply(&mut &unknown[..]).is_err());
+    for code in [0, 5] {
+        let no_such_kind = [3, 0, 0, 0, b'N', code, b'x'];
+        assert!(read_reply(&mut &no_such_kind[..]).is_err(), "kind {code}");
+    }
+    let neither = [6, 0, 0, 0, b'Y', 2, 7, 0, 0, 0];
+    assert!(read_reply(&mut &neither[..]).is_err());
+    let short = [3, 0, 0, 0, b'P', 1, 0];
+    assert!(read_request(&mut &short[..]).is_err());
+
+    let most = usize::try_from(MAX_FRAME).unwrap();
+    let largest = Reply::Drawn(vec![7; most - 1]);
+    let mut stream = Vec::new();
+    write_reply(&mut stream, &largest).unwrap();
+    assert_eq!(read_reply(&mut stream.as_slice()).unwrap(), Some(largest));
+    let mut stream = Vec::new();
+    assert!(write_reply(&mut stream, &Reply::Drawn(vec![7; most])).is_err());
+    assert!(stream.is_empty(), "{} bytes written", stream.len());
+    let over = [&(MAX_FRAME + 1).to_le_bytes()[..], b"J"].concat();
+    assert!(read_reply(&mut over.as_slice()).is_err());
+    assert!(frames::hello().ends_with('\n'));
+}
+
+/// A stamp reads back from its bytes as it was, two files' stamps differ, and
+/// bytes cut short or run long are no stamp.
+#[test]
+fn a_stamp_reads_back_from_its_bytes() {
+    let dir = TempDir::new("stamp-bytes");
+    let stamps = [
+        FileStamp::of_path(&make(&dir, "one.pdf", 10)).unwrap(),
+        FileStamp::of_path(&make(&dir, "two.pdf", 10)).unwrap(),
+    ];
+    assert_ne!(stamps[0], stamps[1]);
+    assert_ne!(stamps[0].to_bytes(), stamps[1].to_bytes());
+    for stamp in stamps {
+        let bytes = stamp.to_bytes();
+        assert_eq!(FileStamp::from_bytes(&bytes), Some(stamp));
+        for cut in 0..bytes.len() {
+            assert_eq!(FileStamp::from_bytes(&bytes[..cut]), None, "cut to {cut}");
+        }
+        assert_eq!(FileStamp::from_bytes(&[&bytes[..], &[0]].concat()), None);
+    }
+    // After the size, a byte says how the modified time was read, 0 to 2;
+    // past its seconds, its nanoseconds are under one second.
+    let bytes = stamps[0].to_bytes();
+    let mut when = bytes.clone();
+    when[8] = 3;
+    assert_eq!(FileStamp::from_bytes(&when), None);
+    let mut nanos = bytes;
+    nanos[17..21].copy_from_slice(&1_000_000_000_u32.to_le_bytes());
+    assert_eq!(FileStamp::from_bytes(&nanos), None);
+    nanos[17..21].copy_from_slice(&999_999_999_u32.to_le_bytes());
+    assert!(FileStamp::from_bytes(&nanos).is_some());
+}
+
+/// A page whose JPEG is too large for a frame is refused rather than sent,
+/// since a reply that cannot be sent ends its helper; the largest JPEG a
+/// frame holds is sent.
+#[test]
+fn a_jpeg_too_large_for_a_frame_is_refused() {
+    use super::frames::{MAX_FRAME, Reply, write_reply};
+    use super::helper::drawn;
+
+    let path = Path::new("/library/v01.pdf");
+    let most = usize::try_from(MAX_FRAME).unwrap();
+    let largest = drawn(vec![7; most - 1], path, 1);
+    assert!(matches!(&largest, Reply::Drawn(jpeg) if jpeg.len() == most - 1));
+    write_reply(&mut std::io::sink(), &largest).unwrap();
+    // Matched rather than compared whole, so a failure prints no 64 MiB.
+    match drawn(vec![7; most], path, 1) {
+        Reply::Refused(sentence) => assert_eq!(
+            sentence,
+            "/library/v01.pdf: page 2 draws to a JPEG of 64 MiB or more, which taiyaku does not serve"
+        ),
+        Reply::Drawn(jpeg) => panic!("a JPEG of {} bytes was sent", jpeg.len()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Each limit is the spec's figure, and each sum follows its formula: a
+/// footprint is the file, 35 % of it, the parse's fixed 16 MiB and the
+/// process base, saturating; the memory limit adds the drawing allowance; an
+/// open's deadline grows by 64 s a GiB; and pages draw one a core, at most
+/// four, at least one.
+#[test]
+fn the_limits_follow_their_formulas() {
+    const MIB: u64 = 1024 * 1024;
+    let limits = Limits::DEFAULT;
+    assert_eq!(limits.page_deadline, Duration::from_secs(30));
+    assert_eq!(limits.helpers, 16);
+    assert_eq!(limits.forget_after, Duration::from_secs(600));
+    assert_eq!(limits.footprint(0), 16 * MIB + 64 * MIB);
+    assert_eq!(limits.footprint(400), 400 + 140 + 16 * MIB + 64 * MIB);
+    assert_eq!(limits.footprint(u64::MAX), u64::MAX);
+    assert_eq!(
+        limits.memory_limit(400),
+        400 + 140 + 16 * MIB + 64 * MIB + 1024 * MIB
+    );
+    assert_eq!(limits.memory_limit(u64::MAX), u64::MAX);
+    assert_eq!(limits.open_deadline(0), Duration::from_secs(30));
+    assert_eq!(limits.open_deadline(512 * MIB), Duration::from_secs(62));
+    assert_eq!(
+        limits.open_deadline(3 * 1024 * MIB),
+        Duration::from_secs(222)
+    );
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(limits.permits(), cores.min(4));
+    let none = Limits {
+        pages_at_once: 0,
+        ..limits
+    };
+    assert_eq!(none.permits(), 1);
+}
+
+/// An open's deadline is whole seconds, rounded up, so the sentence of an
+/// open stopped at it never names a fraction of a second: a file a byte
+/// past a whole second's worth adds the next second.
+#[test]
+fn an_open_deadline_is_whole_seconds() {
+    const MIB: u64 = 1024 * 1024;
+    let limits = Limits {
+        open_deadline_base: Duration::from_secs(30),
+        open_deadline_per_gib: Duration::from_secs(64),
+        ..Limits::DEFAULT
+    };
+    assert_eq!(limits.open_deadline(0), Duration::from_secs(30));
+    assert_eq!(limits.open_deadline(1), Duration::from_secs(31));
+    assert_eq!(limits.open_deadline(MIB), Duration::from_secs(31));
+    assert_eq!(limits.open_deadline(16 * MIB), Duration::from_secs(31));
+    assert_eq!(limits.open_deadline(16 * MIB + 1), Duration::from_secs(32));
+    let fractional = Limits {
+        open_deadline_base: Duration::from_millis(200),
+        open_deadline_per_gib: Duration::ZERO,
+        ..limits
+    };
+    assert_eq!(fractional.open_deadline(0), Duration::from_secs(1));
 }

@@ -715,19 +715,33 @@ holds at each sweep, so between two sweeps the cache can grow past it by what a
 day's reading writes. Each sweep prints one line saying what it deleted and what
 is left, or why it could not sweep.
 
-A build with the `pdf-hayro` feature reads a PDF whole into memory to draw its
-pages, and keeps the documents it has open under a budget: 1 GiB unless
-`TAIYAKU_PDF_MEMORY`, or `serve --pdf-memory`, which wins over it, sets
-another, in the same form as the cache's cap but above 0. A PDF that would
-overrun the budget waits for the documents in use to be let go, and one larger
-than the whole budget is held alone. The budget bounds the files held, not
-their pages, so set it above the largest PDF read often: a file larger than the
-budget is let go once no page of it is being read, so each later page read
-loads and parses the whole file again, and first clears every other PDF not in
-use out of memory. A server with memory to spare can raise it, as
-`TAIYAKU_PDF_MEMORY=4G`. Every command takes the variable, and a value that is
-not a size, or is 0, refuses to start. A build without the feature accepts both
-and reads no PDF.
+A build with the `pdf-hayro` feature draws a PDF's pages in a helper process,
+one for each PDF open, which reads the whole file into memory. It keeps the
+open PDFs under a budget: 1 GiB unless `TAIYAKU_PDF_MEMORY`, or
+`serve --pdf-memory`, which wins over it, sets another, in the same form as the
+cache's cap but above 0. The budget counts each helper whole: its file, what
+parsing the file takes and the process, which comes to the file's size and
+35 % more, plus 80 MiB. A PDF that would overrun the budget waits for the
+helpers in use to be let go, and one whose helper is larger than the whole
+budget is held alone. The budget bounds the helpers held, not the pages they
+draw, so set it above the largest PDF read often, plus its 35 % and 80 MiB: a
+file whose helper is larger than the budget is let go once no page of it is
+being read, so each later page read starts a helper that loads and parses the
+whole file again, and first clears every other PDF not in use out of memory.
+A server with memory to spare can raise it, as `TAIYAKU_PDF_MEMORY=4G`. A
+page's draw is stopped at 30 s, or at 1 GiB of memory past what the budget
+counts for its file's helper, and stopping it costs that file's helper alone:
+the rest of its file still reads. A page stopped at the memory limit of a helper
+that has taken a job before is drawn once more on a fresh one. Besides any wait
+for room in the budget or among the helpers, or for its turn, a page read that
+has to start its file's helper first waits up to 30 s plus 64 s for each GiB of
+the file, rounded up to a whole second, for the helper to open the file, then up
+to 30 s for the draw, and a page drawn once more on a fresh helper, because a
+used one ran short of memory in this draw or after its last, can take both
+again. At most 4 pages draw at once, fewer on a machine with fewer cores, and at
+most 16 helpers run. Every command takes the variable, and a value that is not a
+size, or is 0, refuses to start. A build without the feature accepts both and
+reads no PDF.
 
 Each library database needs a cache root of its own. Every server started
 without `--cache` uses the default, `$XDG_CACHE_HOME/taiyaku`, and every one

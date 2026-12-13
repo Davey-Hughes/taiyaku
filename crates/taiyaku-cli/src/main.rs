@@ -153,6 +153,15 @@ use crate::fingerprint::variant::Variant;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() {
+    // The PDF reader process a server starts for each PDF it opens (O862),
+    // dispatched before anything below: it needs none of it, and the PDF
+    // budget and the flags are the server's, which must not stop a helper.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "__pdf-helper")
+    {
+        taiyaku_read::run_pdf_helper();
+    }
     // Every image decode in this binary guesses its format, and JPEG XL is
     // recognised only once the hooks are installed.
     taiyaku_serve::jxl::register();
@@ -1534,7 +1543,7 @@ fn serve_options(
     })
 }
 
-/// The bytes of PDF held open at once (PDF spec §4.1): `flag`, the value
+/// The budget of the open PDFs' helpers (PDF spec §4.1): `flag`, the value
 /// given to `serve --pdf-memory`, or else `TAIYAKU_PDF_MEMORY`, which is not
 /// read beside the flag, or else `taiyaku_read::DEFAULT_PDF_MEMORY`. Read as
 /// `--cache-max` is, and refused as it is, naming its source, so a budget

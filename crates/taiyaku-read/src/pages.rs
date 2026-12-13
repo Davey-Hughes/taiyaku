@@ -495,8 +495,9 @@ fn archive_of(mut file: File, path: &Path) -> Result<(Archive, FileStamp), Strin
     match refuse_unsupported_container(&mut file, path)? {
         #[cfg(rar)]
         crate::Format::Rar => Ok((Archive::Rar, stamp)),
-        // Parsed from this handle's bytes, under this handle's stamp, so the
-        // document and the stamp it is cached under are one file's.
+        // Cached under this handle's stamp, which the helper opening the file
+        // checks, so the document and the stamp it is cached under are one
+        // file's.
         #[cfg(pdf)]
         crate::Format::Pdf => {
             crate::pdf::open(file, path, stamp).map(|held| (Archive::Pdf(held), stamp))
@@ -1012,6 +1013,71 @@ pub fn member_pages(path: &Path) -> Result<u32, String> {
         read_member(path)?;
     }
     Ok(page_count(names.len()))
+}
+
+/// Why [`count_member_pages`] gave no count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountFailure {
+    /// The member is the cause, as with any member that does not read: a
+    /// scan stores it as uncounted.
+    Unreadable(String),
+    /// The machine may be the cause, not the member: a PDF whose reader ran
+    /// out of time or stopped while it opened the file, or that changed
+    /// while it did. A scan stores nothing, and counts it again next time.
+    TryLater(String),
+}
+
+impl CountFailure {
+    /// The sentence a reader is told.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unreadable(message) | Self::TryLater(message) => message,
+        }
+    }
+}
+
+#[cfg(pdf)]
+impl From<crate::pdf::process::OpenFailure> for CountFailure {
+    fn from(failure: crate::pdf::process::OpenFailure) -> Self {
+        use crate::pdf::process::OpenFailure;
+        match failure {
+            OpenFailure::Unreadable(sentence) => Self::Unreadable(sentence),
+            OpenFailure::TryLater(sentence) => Self::TryLater(sentence),
+        }
+    }
+}
+
+/// A member's page count, as [`member_pages`] gives it, telling a member
+/// that does not read from one that may read later: the count a scan
+/// stores. A PDF is counted by a helper process (O862), which may run out
+/// of time or stop while it opens the file because the machine is busy.
+///
+/// # Errors
+///
+/// [`CountFailure::TryLater`] for a PDF whose helper ran out of time or
+/// stopped while it opened the file, or that changed while it did; and
+/// [`CountFailure::Unreadable`] for any other member that gives no count,
+/// with `member_pages`' error for it.
+pub fn count_member_pages(path: &Path) -> Result<u32, CountFailure> {
+    #[cfg(pdf)]
+    if let Some(stamp) = pdf_stamp(path) {
+        return crate::pdf::count(path, stamp)
+            .map(page_count)
+            .map_err(CountFailure::from);
+    }
+    member_pages(path).map_err(CountFailure::Unreadable)
+}
+
+/// The stamp of the file at `path` where its first bytes are a PDF's, taken
+/// from the handle they were read through, as [`archive_of`] takes one;
+/// `None` for anything else, which [`member_pages`] then names.
+#[cfg(pdf)]
+fn pdf_stamp(path: &Path) -> Option<FileStamp> {
+    let mut file = File::open(path).ok()?;
+    let stamp = FileStamp::of_file(&file).ok()?;
+    let format = refuse_unsupported_container(&mut file, path).ok()?;
+    (format == Format::Pdf).then_some(stamp)
 }
 
 /// The uncompressed byte size of each of a member's pages, in reading order,
