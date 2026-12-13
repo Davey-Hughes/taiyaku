@@ -494,6 +494,34 @@ struct SpreadLayoutTests {
         #expect(tracker.count == 0)
     }
 
+    @Test func testPageTurnAnimationPolicy() {
+        #expect(PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: false) == true)
+        #expect(PageTurnAnimationPolicy.shouldAnimatePageTurn(instantPageTurns: true) == false)
+    }
+
+    @Test func testReaderTapZoneDoubleTapExclusionEliminatesEdgeDelay() {
+        // Unzoomed page-turn edge zones must reject double-tap so single-tap page turns fire with zero delay.
+        #expect(ReaderTapZone.isPageTurnEdge(normalizedX: 0.0) == true)
+        #expect(ReaderTapZone.isPageTurnEdge(normalizedX: 0.27) == true)
+        #expect(ReaderTapZone.isPageTurnEdge(normalizedX: 0.28) == false)
+        #expect(ReaderTapZone.isPageTurnEdge(normalizedX: 0.50) == false)
+        #expect(ReaderTapZone.isPageTurnEdge(normalizedX: 0.72) == false)
+        #expect(ReaderTapZone.isPageTurnEdge(normalizedX: 0.73) == true)
+        #expect(ReaderTapZone.isPageTurnEdge(normalizedX: 1.0) == true)
+
+        #expect(ReaderTapZone.shouldAcceptDoubleTap(normalizedX: 0.10, isZoomedIn: false) == false)
+        #expect(ReaderTapZone.shouldAcceptDoubleTap(normalizedX: 0.90, isZoomedIn: false) == false)
+        #expect(ReaderTapZone.shouldAcceptDoubleTap(normalizedX: 0.50, isZoomedIn: false) == true)
+
+        // While zoomed in, double-tap anywhere zooms back out.
+        #expect(ReaderTapZone.shouldAcceptDoubleTap(normalizedX: 0.10, isZoomedIn: true) == true)
+        #expect(ReaderTapZone.shouldAcceptDoubleTap(normalizedX: 0.90, isZoomedIn: true) == true)
+        #expect(ReaderTapZone.shouldAcceptDoubleTap(normalizedX: 0.50, isZoomedIn: true) == true)
+
+        // Center-tap HUD debounce must stay well below UIKit's ~350 ms double-tap timeout.
+        #expect(ReaderTapZone.centerTapDebounceMilliseconds == 160)
+    }
+
     #if canImport(UIKit)
     @Test @MainActor func testReaderControllerDoesNotEmitProgressOnInitialLayoutOrReconcileJump() throws {
         let png = try makePNG(width: 20, height: 30)

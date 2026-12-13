@@ -119,7 +119,7 @@ public struct OPDSAdapter: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue(
-            "application/divina+json, application/webpub+json, application/json;q=0.8",
+            "application/opds-publication+json, application/divina+json, application/webpub+json, application/json;q=0.8, */*;q=0.5",
             forHTTPHeaderField: "Accept"
         )
         if let authHeader, !authHeader.isEmpty {
