@@ -30,9 +30,14 @@ import {
 } from './support/callout'
 import { clipboardContext } from './support/clipboard'
 import { tokenColour } from './support/colour'
-import { typeInto } from './support/input'
+import { press, typeInto } from './support/input'
 import { mount, rerender } from './support/mount'
-import { holdTheClock, pass, WAIT_DRAWN_AFTER_MS } from './support/wait'
+import {
+  holdTheClock,
+  holdTheClockAsPressed,
+  pass,
+  WAIT_DRAWN_AFTER_MS,
+} from './support/wait'
 
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), {
@@ -247,7 +252,7 @@ async function pressedThroughItsWait(
   // The wait's timer on a clock the test moves, so that the button is read
   // a millisecond before its hold is drawn with no race against the time
   // the click itself takes.
-  holdTheClock()
+  holdTheClockAsPressed(button)
   await click(button)
   expect(write.sent()).toBe(1)
   expect(document.activeElement).toBe(button)
@@ -256,8 +261,9 @@ async function pressedThroughItsWait(
   expect([holdOf(button), holdOf(otherButton)]).toEqual(['free', 'free'])
   expect(look(button)).toEqual(free)
   // Inside the delay only the handler's guard stands between a press and a
-  // second write.
-  await click(button)
+  // second write. A click the page dispatches: a real one would move the
+  // held clock on (`holdTheClockAsPressed`).
+  await press(button)
   expect(write.sent()).toBe(1)
 
   pass(1)
