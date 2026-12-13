@@ -1,3 +1,67 @@
+import Foundation
+
+/// Tracks in-flight cell page-load tasks keyed by item identifier and configuration token so a
+/// stale `didEndDisplaying` callback or late task completion never cancels or removes a reused
+/// cell's newer load task.
+public struct CellLoadTaskTracker<Key: Hashable> {
+    private struct Entry {
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
+    private var entries: [Key: Entry] = [:]
+
+    public init() {}
+
+    public var count: Int {
+        entries.count
+    }
+
+    public func activeToken(for key: Key) -> UUID? {
+        entries[key]?.token
+    }
+
+    /// Registers `task` for `(key, token)`, canceling any previously registered task for `key`.
+    public mutating func register(for key: Key, token: UUID, task: Task<Void, Never>) {
+        entries[key]?.task.cancel()
+        entries[key] = Entry(token: token, task: task)
+    }
+
+    /// Cancels and removes any task registered for `key`, regardless of token.
+    public mutating func cancel(for key: Key) {
+        entries.removeValue(forKey: key)?.task.cancel()
+    }
+
+    /// Cancels and removes the task for `key` only if its token matches `token`.
+    @discardableResult
+    public mutating func cancelIfMatching(for key: Key, token: UUID) -> Bool {
+        guard let existing = entries[key], existing.token == token else {
+            return false
+        }
+        entries.removeValue(forKey: key)
+        existing.task.cancel()
+        return true
+    }
+
+    /// Removes the completed task entry for `key` only if its token still matches `token`.
+    @discardableResult
+    public mutating func completeIfMatching(for key: Key, token: UUID) -> Bool {
+        guard let existing = entries[key], existing.token == token else {
+            return false
+        }
+        entries.removeValue(forKey: key)
+        return true
+    }
+
+    /// Cancels and removes all tracked tasks.
+    public mutating func cancelAll() {
+        for entry in entries.values {
+            entry.task.cancel()
+        }
+        entries.removeAll()
+    }
+}
+
 #if canImport(UIKit)
 import ArchiveReader
 import CoreModels
@@ -87,7 +151,7 @@ public final class MangaReaderViewController: UIViewController {
 
     private var isSwappingEdition = false
     private var swapTask: Task<Void, Never>?
-    private var cellLoadTasks: [IndexPath: Task<Void, Never>] = [:]
+    private var cellLoadTasks = CellLoadTaskTracker<IndexPath>()
     private var lastLayoutSize: CGSize = .zero
     private var hasPerformedInitialScroll = false
     private var isProgrammaticScroll = false
@@ -765,10 +829,7 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     private func cancelCellLoadTasks() {
-        for task in cellLoadTasks.values {
-            task.cancel()
-        }
-        cellLoadTasks.removeAll()
+        cellLoadTasks.cancelAll()
     }
 
     private func emitState() {
@@ -866,10 +927,13 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             prefetchCache.cachedImage(editionKey: editionKey, pageIndex: page) == nil
         }
 
-        cellLoadTasks[indexPath]?.cancel()
+        cellLoadTasks.cancel(for: indexPath)
         if !missingPages.isEmpty, let provider = currentProvider {
             let cache = prefetchCache
-            cellLoadTasks[indexPath] = Task { @MainActor [weak self, weak cell] in
+            let loadTask = Task { @MainActor [weak self, weak cell] in
+                defer {
+                    self?.cellLoadTasks.completeIfMatching(for: indexPath, token: token)
+                }
                 await withTaskGroup(of: (Int, Result<UIImage, Error>).self) { group in
                     for page in missingPages {
                         group.addTask {
@@ -901,6 +965,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                     }
                 }
             }
+            cellLoadTasks.register(for: indexPath, token: token, task: loadTask)
         }
 
         return cell
@@ -966,9 +1031,8 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         didEndDisplaying cell: UICollectionViewCell,
         forItemAt indexPath: IndexPath
     ) {
-        cellLoadTasks[indexPath]?.cancel()
-        cellLoadTasks.removeValue(forKey: indexPath)
         if let mangaCell = cell as? MangaPageCell {
+            cellLoadTasks.cancelIfMatching(for: indexPath, token: mangaCell.configurationToken)
             mangaCell.resetZoom(animated: false)
         }
     }
