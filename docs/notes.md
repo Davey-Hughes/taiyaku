@@ -36844,7 +36844,8 @@ a chapter name seating a stored volume pair. The fixes translate a whole
 entry's places by member where safe, refuse to collapse competing progress
 into a true volume, keep held copy classifications, and keep chapter files
 out of stored volume joins. O801 records the reader rows still waiting for
-relocation.
+relocation. *O801 has since closed: see "Content matching PR 5d: reading
+(2026-12-12)".*
 
 The whole-branch review and the re-review of its fixes found more. A volume
 arriving at a hand-numbered entry's number took the entry's row, with its
@@ -36864,8 +36865,11 @@ whose grant hides a work's hub still opens its first visible edition by
 key. Switching matching back on leaves the chapters' edition on the volume
 beside the entry, as
 `switching_matching_back_on_leaves_the_chapters_edition_on_its_volume_o243`
-pins; O243 records it. A declared chapter number does not decide whether a
-`vN cM` file joins its volume by name; O799 records that limit.
+pins; O243 records it. *Since content matching PR 5d the edition goes, as
+that test, renamed
+`switching_matching_back_on_retires_the_chapters_edition_on_its_volume`,
+pins.* A declared chapter number does not decide whether a `vN cM` file joins
+its volume by name; O799 records that limit.
 
 The archived branch-diff mutation sweep, on the branch as stacked on
 `4adaddff` (#380), completed 403 candidates: 332 caught, 70 rejected by the
@@ -37012,7 +37016,8 @@ that left stays on the row with its anchor (O801). Where the chapters that
 left sit under another edition key, their edition stays on the row as a kept
 edition, O243's shape (c). From records and a name listing of the NAS, the
 live layout has no route to a spanning entry; the live store itself was not
-read.
+read. *Since content matching PR 5d, the place on a chapter that left follows
+it to its new entry, and the edition left under another key goes.*
 
 **A re-filing under an edition key of its own** reaches shape (c), as under
 the lowest-id rule. Where every chapter of an edition key on an entry goes to
@@ -37021,13 +37026,17 @@ which stays on it, and every derive counts it in `kept_editions`. So a grant
 of a library the chapters' new set adds lists the old row beside the new
 entry, titled by a chapter it cannot see (O835). Two tests run it with that
 edition the row's hub, which it stays: a Move
-(`a_move_under_another_edition_key_leaves_the_departed_key_stale_o243`) and a
+(`a_move_under_another_edition_key_leaves_the_departed_key_stale_o243`, since
+renamed `a_move_under_another_edition_key_retires_the_departed_key`) and a
 link of the directory into a second library
-(`a_link_under_another_edition_key_leaves_the_departed_key_stale_o243`), which
+(`a_link_under_another_edition_key_leaves_the_departed_key_stale_o243`, since
+renamed `a_link_under_another_edition_key_retires_the_departed_key`), which
 failed with the stale edition dropped by hand. The lowest-id rule's re-reviews
 ran the other routes in probes, not committed; under the set they are by
 reading. O243's per-edition supersede would fix them all; this PR leaves them
-open.
+open. *Since content matching PR 5d, a chapter edition each of whose files a
+derive wrote on another work under its key goes, as the two renamed tests now
+pin.*
 
 **A library's removal.** Under the lowest-id rule, a probe of the branch's
 second re-review, not committed, left a removed library's row addressed to no
@@ -39496,3 +39505,268 @@ on it for 120 ms, where it used to fetch as the pointer reached it.
   `preloadReaderForPath` fetch with no timer let run, and so does `main.tsx`
   for an address opened directly (`main.test.tsx`); and a click after a failed
   fetch on the dwell opens the reader.
+
+## Content matching PR 5d: reading (2026-12-12)
+
+The chapters design's §7 and §8, for chapter material
+(`docs/superpowers/plans/2026-12-12-content-chapters-5d-reading.md`). A
+reader's place and notes on a chapter follow its page when a derive files the
+chapter on another work; a volume whose chapters a reader read past on the
+entry counts as read; a chapter edition each of whose files another work now
+holds under its key goes; and Continue offers a series' chapter entry next
+and brings back an entry grown past a finished reader. The scan report counts
+the rows left waiting and the volumes counted as read. The PR closes O801,
+narrows O243 and O835, adds a line to O811 and O815, and opens O875 and O881
+to O884.
+
+### What follows, and what waits
+
+A crate-private module, `follow`, moves a reader's rows from one work's
+edition to another's by the page they name, and derive calls it through
+`derive::reading`. `reading::before` reads, before a full derive writes,
+each chapter edition (`copy_chapter = 1`) a place or a note stands on; each
+edition that holds a chapter's file only as a copy aside, as a volume holds a
+chapter filed by name beside it, with only the rows naming such a file; and
+each key a work holds no edition under where a row's anchor names a chapter's
+file, as a member or a copy aside. After the folds and the retirement,
+`reading::follow_chapters` hands each to `follow::follow`, or an edition
+holding chapters only aside to `follow::follow_naming`, which carries only
+the rows naming such a file, with every edition the derive wrote under that
+key on another work that holds a file its rows name.
+
+- **What moves** (the plan's decision 1). A row whose own edition no longer
+  holds its page lands on the one edition that holds it as a member or, where
+  none does, the one that holds it as a copy aside, since a member shows the
+  page itself. Its anchor is untouched, and its slot is the one `state::`
+  reads it at there. A note on a page that is a copy aside lands at the shown
+  copy's page and reads stale until its file shows, as a whole fold places
+  one; the owner took that answer on 2026-12-12 (the plan's open question 3).
+  A position that lands keeps its end evidence only where the target
+  edition shows, as a member, the page that evidence names; on a copy aside
+  the evidence is cleared
+  (`end_evidence_stays_only_where_its_page_is_a_member`), so a finished place
+  that lands there reads unfinished until its reader reaches the end again,
+  as `finished` takes only a position with evidence.
+  Only the readers whose positions landed are checked, so another reader's
+  row on the target keeps its evidence.
+- **What waits** (decisions 2 and 3). A row naming no page on a key its
+  work no longer holds an edition under, a row no such edition holds or two
+  do, a position whose reader holds one on the target edition, and a note
+  whose id the reader holds on the target work stay exactly as they were.
+  Nothing is overwritten, re-keyed or dropped, and each derive that finds a
+  waiting row counts it in `DeriveReport::waiting_rows`, so a steady number is
+  rows still waiting. A row with no anchor names no file, so nothing says which
+  work its page went to; a whole fold still carries one as its number. Such a
+  row, alone on a key its work no longer holds an edition under, is counted
+  only on the derive that empties the key, since `before` finds a key with no
+  edition through a row's anchor. A row on such a key whose chapter file has
+  left the store is counted no more once the file has gone, since `before`
+  finds the key only through a chapter's file that holds the page a row names.
+  A row that waits on a volume's edition when the chapter copy aside it names
+  leaves that edition is counted only on that derive; the owner's ruling of
+  2026-12-13 accepts that. A row whose page left the library rather than
+  moved, a chapter replaced in place by a file of other bytes or deleted,
+  waits like any other and is counted in `waiting_rows`: a position until its
+  reader saves a new place on that edition, a note until its reader moves or
+  deletes it. The owner's ruling of 2026-12-13 keeps that: "left waiting"
+  counts such rows too, not only rows waiting on a move.
+- **What does not follow** (decision 4). Ground-truth pages, spread flags and
+  alignment spans stay on their work and key: a truth page's boxes were drawn
+  against its edition's archives, and a flag or a span numbers slots of its
+  own edition. Where `retire` takes the edition, its spread flags go with
+  it, counted in `discarded_rows`, while its ground-truth pages and any
+  alignment naming its key stay on the work under a key it holds no edition
+  of, though a solver's alignment no person answered for goes once a derive
+  changes the shown copy of the other key it names. O243 keeps that limit.
+- **Chapter material only** (decision 5). A volume whose file joins another
+  work keeps its readers' rows, as the copies design keeps a mover's. A
+  volume's edition that holds a chapter's file as a copy aside is read for the
+  rows naming that file alone, so a place that followed a chapter onto a
+  volume with matching off follows it back to the entry when matching is
+  switched on again
+  (`switching_matching_back_on_takes_a_place_on_a_volumes_chapter_copy_back_to_the_entry`),
+  and the volume's own rows stay
+  (`only_the_rows_on_a_chapters_copy_aside_follow_off_a_volume`).
+- **Rulings made while building it.** A followed row may land on a work in a
+  library the reader's grant does not reach: the row is the reader's own,
+  every read of it goes through the grant, and before it followed it named a
+  page its work no longer held, so the cost is a place that shows only once
+  the grant reaches that work. The owner's ruling of 2026-12-13 keeps this:
+  the old entry's Continue card goes, and the place shows again when the grant
+  widens. A place on an entry's last chapter that a rule turns into a book
+  follows the file to the book, since §7 moves a place to the same page of the
+  same file and the edition it left is a chapter's.
+
+### A chapter edition left standing (O243)
+
+`derive::retire` takes a chapter edition the derive did not write once each
+of its files is a member the derive wrote on another work under that
+edition's key: standing, it would show those chapters on two works. Its
+readers' rows follow on the same derive. `derive::may_retire` sends
+`retire` looking where an edition the derive did not write holds a chapter,
+and not wherever a library holds chapters, which would cost `retire`'s
+member read on every derive. Four cases stand apart, the last two rules older
+than this PR that take an edition the first two would leave standing:
+
+- A chapter edition with a file the derive wrote under another key stands,
+  and the places on it stay
+  (`a_chapter_edition_one_of_whose_files_left_under_another_key_stands`).
+- So does one with a file gone, by reading: the rule asks for every file on
+  another work. That is O243's shape (c) for that case, and O835's.
+- One holding a file the derive filed as a spare goes by the spare rule
+  older than this PR, whatever the spare's key; a row on it whose page no
+  edition under its key holds then waits there.
+- On a work no group wrote, every edition goes by O698's rule, also older,
+  once each of its files still scanned is a member of other works, two or
+  more, whatever their keys.
+
+### Read through
+
+`reading::read_through_volumes` runs after the rows follow, so a place
+inside a collected chapter has already landed on the volume. For each
+position on a chapter entry, as `before` read it, each volume the derive
+filed some of that edition's files on under the same key is marked read where
+every page of those files lies before the position's page, in the entry's
+page order as it stood, and the position's own page is not one of them
+(decision 6). The mark (`follow::mark_read`) is a position at the last page
+of that volume's edition the reader can see, with end evidence, dated with
+the entry position's `updated`, so a volume read long ago does not jump to
+the top of Continue. A reader who already holds a position there keeps it, and
+where the grant sees no page of it, or a visible member is not paged, nothing
+is written. Each mark counts in `DeriveReport::read_through`.
+
+Only a chapter entry's positions read a volume through. The plan's decision 6
+named any source edition, and the review of this part found a volume's own
+chapter edition read through as well; design §7 speaks of "a reader whose
+position on the entry", so `before` records whether the work was an entry
+(`only_a_chapter_entrys_position_reads_a_volume_through`).
+
+A derive cancelled after its writes and before its tail marks nothing for the
+chapters it moved out of an entry that keeps others, since the next derive's
+snapshot is taken after the entry was rewritten (O875, by reading).
+
+### Continue
+
+- **The chapter entry is next** (decision 7) where no volume lies above the
+  furthest-read volume, the reader holds no position on any of the series'
+  chapter entries, and an entry exists for the account. Since O837 a series
+  holds one entry per set of libraries reaching its loose chapters. The
+  review of this part found the rule choosing among them, and the ruling was
+  that a position on any of them means none is next, since §8 speaks of "the
+  chapter entry" and another entry's chapters are the same series' chapters
+  (`no_entry_is_next_while_the_reader_is_in_any_of_the_series_entries`). The
+  owner kept that rule on 2026-12-13; O881 records the later entry it hides. A
+  position on an entry the account's grant hides holds nothing back, by the
+  module's rule; no test pins it. With none read, the first entry the account
+  sees in series order is next. It sorts by the later of its newest visible
+  file's arrival and the series' last read. Its hand number places it
+  nowhere, and a positioned entry is never the series' furthest read, so a
+  reader who finished volume 1 and reads the entry is still offered volume 2
+  (the owner, 2026-12-12, the plan's open question 1).
+- **A grown work comes back** (decision 8). A continuing work whose newest
+  position carries end evidence it no longer proves sorts by the later of its
+  last read and the arrival of the newest file in that position's edition the
+  account sees (`an_entry_grown_past_a_finished_reader_comes_back_first`). A
+  position saved with no end keeps its read time
+  (`a_work_read_without_evidence_keeps_its_read_time_when_it_grows`), and an
+  end the grant no longer shows sorts the same way as a grown one, by its read
+  where no file arrived after it
+  (`an_end_the_grant_no_longer_shows_keeps_its_read_time`). A replaced end
+  file or a new EPUB revision leaves an end unproven too (O882).
+
+### The scan report
+
+The derive's JSON carries `waiting_rows` and `read_through`, and the scan
+report draws them after "Notes moved" as **Reading positions and notes left
+waiting** and **Volumes counted as read**, the owner's labels (2026-12-12).
+They are drawn at 0, marked zero, as the rows beside them are: the plan said
+"absent at 0 as the neighbouring rows are", which describes those rows
+wrongly, and the neighbours decided it. The CLI's derive line names rows that
+followed their chapter even where no fold or move ran, and the waiting rows
+and the volumes counted read where there are any.
+
+### The tests that changed their answer
+
+Each pinned, on `main`, a row or an edition that stayed; each now pins the
+follow, the retirement or the mark.
+
+- `an_entry_whose_chapters_all_join_their_volumes_leaves_the_series_page_and_its_readers_rows_follow_their_pages`
+  (was `..._and_keeps_its_readers_rows`): with matching off, the place and the
+  note on c180's second page are on volume 19, at the page of `v19.cbz` it
+  opens where c180 is a copy aside under `raw`, and at c180's own page where
+  the chapters sit under `en`; volume 18, whose c170 the place lay past, is
+  read under the same key; nothing waits.
+- `competing_progress_stays_on_both_works_when_an_entry_empties_into_a_volume`:
+  every assertion kept, and a note on the entry follows to the volume while
+  the entry's place waits, the reader holding one on the volume; a second
+  derive moves nothing and counts the place waiting again.
+- `a_book_holding_an_emptied_entrys_last_file_takes_a_row_of_its_own`: the
+  entry keeps its row, and the place on c011 follows it to the book.
+- `a_volume_hashing_to_an_entrys_key_takes_a_row_of_its_own`: the place on
+  c171's second page is on volume 18, at the page it named.
+- `a_spanning_entry_splits_on_the_next_derive_and_its_library_keeps_the_row`:
+  the place on the kept library's chapter stays on the row, and the one on
+  the other library's chapter follows it to that library's new entry.
+- `a_spanning_entry_keeps_its_row_though_its_content_key_is_the_other_librarys`:
+  the other library's `en` edition, the row's hub, goes, and the row's hub is
+  its own library's `raw`.
+- `switching_matching_back_on_retires_the_chapters_edition_on_its_volume`,
+  `a_spanning_entry_under_two_edition_keys_retires_the_departed_key`,
+  `a_move_under_another_edition_key_retires_the_departed_key` and
+  `a_link_under_another_edition_key_retires_the_departed_key`, each renamed
+  off `_o243`: the edition the chapters left goes on the first derive, a place
+  on them follows on the page it named, and in the last three a grant of the
+  new library lists only the entry they joined. In the toggle test's second
+  case the reader already holds a place on the entry's `en`, so the volume's
+  waits under a key it holds no edition of, counted on each of three derives.
+
+The plan named six of these.
+`a_volume_hashing_to_an_entrys_key_takes_a_row_of_its_own`,
+`a_spanning_entry_splits_on_the_next_derive_and_its_library_keeps_the_row`,
+`a_spanning_entry_keeps_its_row_though_its_content_key_is_the_other_librarys`
+and `a_book_holding_an_emptied_entrys_last_file_takes_a_row_of_its_own` went
+red on the build and are O801's and O243's own cases. A partial series move,
+O801's first case, has tests of its own:
+`a_rule_taking_some_chapters_to_another_series_takes_their_readers_rows` and
+`a_move_taking_one_directory_of_an_entry_takes_its_readers_rows`.
+
+### Two predictions the defects did not bear out
+
+The plan listed defects to apply by hand for the read-through, and two did
+not go red where it said:
+
+- "Inside counted as through" fails only `follow`'s unit test,
+  `a_position_reads_through_only_a_piece_wholly_before_it`. At derive level
+  the place inside a collected chapter has already followed it onto the
+  volume, so `mark_read` finds a position held there and writes nothing.
+- The snapshot taken after the writes fails
+  `an_entry_whose_chapters_all_join_their_volumes_leaves_the_series_page_and_its_readers_rows_follow_their_pages`
+  and four read-through tests
+  (`a_position_past_the_chapters_a_volume_collected_counts_that_volume_read`,
+  `a_position_inside_a_collected_chapter_counts_only_the_volumes_before_it`,
+  `a_position_the_reader_holds_on_the_volume_is_kept`,
+  `a_second_derive_marks_nothing`), but not the matching-toggle test the plan
+  named, since `before` still finds that place's key through its anchor.
+
+### What pack cuts B calls
+
+No code for it here. On a cut, `follow::follow(conn, (uncut, key), &pieces,
+How::Copy)` copies each place and note onto the piece holding its page and
+leaves the uncut book's rows where they are (pack §7); for each position on
+the uncut book, `follow::read_through(&uncut_edition, &at, |page|
+piece_holds(page))`, then `follow::mark_read(conn, user, piece, key,
+&updated)`. On an un-cut, `follow::follow(conn, (piece, key), &[uncut],
+How::Move)` for each piece; a collision with the waiting row leaves the
+piece's row waiting on the piece, so B must not delete a piece's work while a
+row waits on it. `follow` finds a page through `Edition::slot_of`, so B makes
+a piece's part-of-file member answer it for the pack pages it holds.
+`How::Copy` has no caller but its tests until then.
+
+### Not measured here
+
+No derive's follow or marks were timed. The review of the read-through
+reasoned that `read_through` rebuilds the edition's page list on every call,
+which a large entry with many readers and volumes would feel; that was not
+measured. 5e, whose placement can collect many volumes at once, should build
+that list once per source edition first. The design's browser checks for 5d
+and a real-material run are not recorded in this section.

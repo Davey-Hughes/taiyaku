@@ -16207,8 +16207,9 @@ fn a_rule_made_key_n_whose_file_shows_changed_under_its_key_again_is_retired() {
 
 /// A library holding no copies, its one work written, gives retire nothing to
 /// look for, so it reads no member row; a stored key shaped as a copy's own, a
-/// spare this derive filed, a file a content move brought, or a work no group
-/// wrote holding an edition, sends it looking.
+/// spare this derive filed, a file a content move brought, a work no group
+/// wrote holding an edition, or an edition holding a chapter that this derive
+/// did not write, sends it looking. One it wrote does not.
 #[test]
 fn retire_looks_only_where_a_copy_can_be() {
     let dir = crate::tests::tempdir("retire-looks");
@@ -16218,21 +16219,31 @@ fn retire_looks_only_where_a_copy_can_be() {
     scanned_root(&conn, dir.path(), None);
     derive::derive(&conn).expect("derives");
     let written: BTreeMap<i64, String> = [(the_work(&conn), "raw".to_owned())].into();
-    let asks = |wrote: &super::Wrote, hubs: &BTreeMap<i64, String>| {
-        super::may_retire(&conn, wrote, hubs).expect("asks")
-    };
+    let editions: BTreeSet<(i64, String)> = [(the_work(&conn), "raw".to_owned())].into();
+    let asks =
+        |wrote: &super::Wrote, hubs: &BTreeMap<i64, String>, editions: &BTreeSet<(i64, String)>| {
+            super::may_retire(&conn, editions, wrote, hubs).expect("asks")
+        };
 
-    let none = asks(&super::Wrote::default(), &written);
+    let none = asks(&super::Wrote::default(), &written, &editions);
     let mut spared = super::Wrote::default();
-    spared.spare_paths.insert("/a/spare".to_owned(), 1);
-    let with_a_spare = asks(&spared, &written);
+    spared
+        .spare_paths
+        .insert("/a/spare".to_owned(), (1, "raw".to_owned()));
+    let with_a_spare = asks(&spared, &written, &editions);
     let mut moved = super::Wrote::default();
     moved.moved.insert("/a/moved".to_owned(), "raw".to_owned());
-    let with_a_move = asks(&moved, &written);
-    let with_a_work_unwritten = asks(&super::Wrote::default(), &BTreeMap::new());
+    let with_a_move = asks(&moved, &written, &editions);
+    let with_a_work_unwritten = asks(&super::Wrote::default(), &BTreeMap::new(), &editions);
+    conn.execute("UPDATE member SET copy_chapter = 1", [])
+        .expect("files the volume's file as a chapter");
+    let with_a_chapter_written = asks(&super::Wrote::default(), &written, &editions);
+    let with_a_chapter_unwritten = asks(&super::Wrote::default(), &written, &BTreeSet::new());
+    conn.execute("UPDATE member SET copy_chapter = 0", [])
+        .expect("files the file as a volume's again");
     conn.execute("UPDATE edition SET key = 'raw-2'", [])
         .expect("keys the edition as a copy's own");
-    let with_a_copy_key = asks(&super::Wrote::default(), &written);
+    let with_a_copy_key = asks(&super::Wrote::default(), &written, &editions);
 
     assert_eq!(
         (
@@ -16240,10 +16251,13 @@ fn retire_looks_only_where_a_copy_can_be() {
             with_a_spare,
             with_a_move,
             with_a_work_unwritten,
+            with_a_chapter_written,
+            with_a_chapter_unwritten,
             with_a_copy_key
         ),
-        (false, true, true, true, true),
-        "no copy, a spare written, a content move, a work no group wrote, a copy's key stored"
+        (false, true, true, true, false, true, true),
+        "no copy, a spare written, a content move, a work no group wrote, a chapter edition \
+         written and not, a copy's key stored"
     );
 }
 
@@ -16266,8 +16280,9 @@ fn a_key_is_a_copys_own_only_where_may_retire_looks() {
             .map(|key| {
                 conn.execute("UPDATE edition SET key = ?1", [key])
                     .expect("keys the edition");
-                let looks =
-                    super::may_retire(&conn, &super::Wrote::default(), &written).expect("asks");
+                let editions = BTreeSet::from([(the_work(&conn), key.to_owned())]);
+                let looks = super::may_retire(&conn, &editions, &super::Wrote::default(), &written)
+                    .expect("asks");
                 (key, super::copy_set_of(key), looks)
             })
             .collect();

@@ -8,6 +8,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::tests::{commits_during, pause, recorded, scalar, scanned_root, standing};
+use crate::follow::tests::{a_mark, column, moved, table};
 use crate::scan::tests::{write_archive, write_pages};
 use crate::state::{put_notes, put_progress};
 use crate::{Library, NOTES_VERSION, Note, Notes, Progress, derive, scan};
@@ -56,7 +57,7 @@ pub(super) fn entry_of(conn: &Connection, series: &str) -> Vec<String> {
 }
 
 /// `series`' chapter entry's id, of which there is one.
-fn entry_id(conn: &Connection, series: &str) -> i64 {
+pub(super) fn entry_id(conn: &Connection, series: &str) -> i64 {
     let ids: Vec<i64> = conn
         .prepare(
             "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id
@@ -104,7 +105,7 @@ pub(super) fn digest_at(conn: &Connection, root: &scan::Root, rel_path: &str) ->
     .unwrap_or_else(|e| panic!("{rel_path} has a row: {e}"))
 }
 
-fn digest_of(conn: &Connection, name: &str) -> String {
+pub(super) fn digest_of(conn: &Connection, name: &str) -> String {
     conn.query_row(
         "SELECT sha256 FROM member WHERE path LIKE '%/' || ?1",
         [name],
@@ -786,7 +787,12 @@ fn a_paused_directorys_chapter_keeps_its_entry_beneath_a_volume_that_waits() {
 /// The page `slot` names in `work`'s `edition`, as (file name, page within
 /// it). Slot n is the edition's page n where no spread flag stands, which is
 /// every edition a derive writes.
-fn page_at(conn: &Connection, work: i64, edition: &str, slot: i64) -> Option<(String, i64)> {
+pub(super) fn page_at(
+    conn: &Connection,
+    work: i64,
+    edition: &str,
+    slot: i64,
+) -> Option<(String, i64)> {
     let members: Vec<(String, i64)> = conn
         .prepare(
             "SELECT m.path, m.pages FROM member m JOIN edition e ON e.id = m.edition_id
@@ -813,7 +819,7 @@ fn page_at(conn: &Connection, work: i64, edition: &str, slot: i64) -> Option<(St
 type ReadersRow = (&'static str, i64, Option<(String, i64)>);
 
 /// Every reader's place and note.
-fn readers_rows(conn: &Connection) -> Vec<ReadersRow> {
+pub(super) fn readers_rows(conn: &Connection) -> Vec<ReadersRow> {
     let mut rows = Vec::new();
     for table in ["note", "progress"] {
         let read: Vec<(i64, String, i64)> = conn
@@ -1088,7 +1094,7 @@ fn the_match_pass_lists_the_same_chapters_derive_puts_in_entries() {
 
 /// `tree`'s directory `name` in each library of `libraries`, made where
 /// there is none, keyed `key` where one is given, and walked.
-fn shelved_in(
+pub(super) fn shelved_in(
     conn: &Connection,
     tree: &Path,
     name: &str,
@@ -1881,6 +1887,30 @@ fn competing_progress_stays_on_both_works_when_an_entry_empties_into_a_volume() 
                 rusqlite::params![work, updated, read_count],
             ).expect("sets distinct reading history");
         }
+        put_notes(
+            &conn,
+            entry,
+            1,
+            &Notes {
+                taiyaku_notes: NOTES_VERSION,
+                work: "ignored".to_string(),
+                notes: vec![Note {
+                    text: None,
+                    id: "01JEXAMPLE0000000000000000".to_string(),
+                    edition: key.to_string(),
+                    slot: 3,
+                    region: None,
+                    color: None,
+                    body: "c171's last page".to_string(),
+                    created: "2026-12-06T09:00:00Z".to_string(),
+                    updated: "2026-12-06T09:00:00Z".to_string(),
+                    stale: false,
+                    at: None,
+                }],
+            },
+        )
+        .expect("a reader's note");
+        let notes = table(&conn, "note");
         let positions = || {
             conn.prepare("SELECT * FROM progress ORDER BY work_id")
                 .and_then(|mut stmt| {
@@ -1912,6 +1942,32 @@ fn competing_progress_stays_on_both_works_when_an_entry_empties_into_a_volume() 
             ),
             (0, 1, 0)
         );
+        assert_eq!(
+            table(&conn, "note"),
+            vec![moved(&notes[0], volume, 3)],
+            "{key}: the note follows c171 to volume 18"
+        );
+        assert_eq!(
+            (
+                report.moved_positions,
+                report.moved_notes,
+                report.waiting_rows
+            ),
+            (0, 1, 1),
+            "{key}: the entry's position waits, as the reader holds one on volume 18's `{key}`"
+        );
+        let again = derive::derive(&conn).expect("derives again");
+        assert_eq!(
+            (
+                positions(),
+                table(&conn, "note"),
+                again.moved_positions,
+                again.moved_notes,
+                again.waiting_rows
+            ),
+            (before, vec![moved(&notes[0], volume, 3)], 0, 0, 1),
+            "{key}: a second derive moves nothing and finds the position waiting again"
+        );
         let (_, cards) =
             crate::browse::one_series(&conn, &crate::account::Access::Every, 1, series, None)
                 .expect("opens the series")
@@ -1924,95 +1980,156 @@ fn competing_progress_stays_on_both_works_when_an_entry_empties_into_a_volume() 
 }
 
 /// Chapters joining different volumes have no single fold target. The entry
-/// leaves the series page, but its work keeps the reader's rows.
+/// leaves the series page, and the place and the note on c180's second page
+/// follow it to volume 19, each as it was but its work and slot: where c180 is
+/// v19's copy aside under `raw`, to the page of v19's file it opens on; where
+/// it makes v19's `en`, to its own page there. Volume 18, whose c170 the place
+/// lay past, is read under the same key, to the last page that key shows.
 #[test]
-fn an_entry_whose_chapters_all_join_their_volumes_leaves_the_series_page_and_keeps_its_readers_rows()
+fn an_entry_whose_chapters_all_join_their_volumes_leaves_the_series_page_and_its_readers_rows_follow_their_pages()
  {
-    let tree = crate::tests::tempdir("chapters-vc-entry-joins-two");
-    archives(
-        tree.path(),
-        &["raw/Series/Series - v18.cbz", "raw/Series/Series - v19.cbz"],
-        4,
-    );
-    archives(
-        tree.path(),
-        &[
-            "raw/Series/Series - v18 c170.cbz",
-            "raw/Series/Series - v19 c180.cbz",
-        ],
-        2,
-    );
-    let library = Library::open_in_memory().expect("open");
-    let conn = library.conn();
-    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
-    derive::derive(&conn).expect("derives");
-    let entry = entry_id(&conn, "Series");
-    assert_eq!(
-        page_at(&conn, entry, "raw", 3),
-        Some(("Series - v19 c180.cbz".to_string(), 1)),
-        "the fixture: slot 3 is c180's second page"
-    );
-    put_progress(
-        &conn,
-        entry,
-        1,
-        &Progress {
-            edition: "raw".to_string(),
-            slot: 3,
-        },
-    )
-    .expect("a reader's place");
-    put_notes(
-        &conn,
-        entry,
-        1,
-        &Notes {
-            taiyaku_notes: NOTES_VERSION,
-            work: "ignored".to_string(),
-            notes: vec![Note {
-                text: None,
-                id: "01JEXAMPLE0000000000000000".to_string(),
-                edition: "raw".to_string(),
+    for chapter_key in [None, Some("en")] {
+        let tree = crate::tests::tempdir("chapters-vc-entry-joins-two");
+        let key = chapter_key.unwrap_or("raw");
+        archives(
+            tree.path(),
+            &["raw/Series/Series - v18.cbz", "raw/Series/Series - v19.cbz"],
+            4,
+        );
+        archives(
+            tree.path(),
+            &[
+                &format!("{key}/Series/Series - v18 c170.cbz"),
+                &format!("{key}/Series/Series - v19 c180.cbz"),
+            ],
+            2,
+        );
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+        if chapter_key.is_some() {
+            shelved_in(&conn, tree.path(), "en", &["Manga"], chapter_key);
+        }
+        derive::derive(&conn).expect("derives");
+        let entry = entry_id(&conn, "Series");
+        assert_eq!(
+            page_at(&conn, entry, key, 3),
+            Some(("Series - v19 c180.cbz".to_string(), 1)),
+            "the fixture: slot 3 is c180's second page"
+        );
+        put_progress(
+            &conn,
+            entry,
+            1,
+            &Progress {
+                edition: key.to_string(),
                 slot: 3,
-                region: None,
-                color: None,
-                body: "c180's second page".to_string(),
-                created: "2026-12-06T09:00:00Z".to_string(),
-                updated: "2026-12-06T09:00:00Z".to_string(),
-                stale: false,
-                at: None,
-            }],
-        },
-    )
-    .expect("a reader's note");
-    matching_off(&conn, "Manga");
-
-    derive::derive(&conn).expect("derives");
-
-    let series: i64 = conn
-        .query_row(
-            "SELECT id FROM series WHERE sort_title = 'Series'",
-            [],
-            |r| r.get(0),
+            },
         )
-        .expect("the series");
-    let (_, cards) =
-        crate::browse::one_series(&conn, &crate::account::Access::Every, 1, series, None)
-            .expect("opens the series")
-            .expect("series is visible");
-    assert_eq!(
-        cards.iter().map(|card| card.volume).collect::<Vec<_>>(),
-        [Some(18.0), Some(19.0)],
-        "only the two volumes appear on the series page"
-    );
-    let rows = readers_rows(&conn);
-    assert_eq!(
-        rows.iter()
-            .map(|(table, work, _)| (*table, *work))
-            .collect::<Vec<_>>(),
-        [("note", entry), ("progress", entry)],
-        "both rows remain on the hidden entry"
-    );
+        .expect("a reader's place");
+        put_notes(
+            &conn,
+            entry,
+            1,
+            &Notes {
+                taiyaku_notes: NOTES_VERSION,
+                work: "ignored".to_string(),
+                notes: vec![Note {
+                    text: None,
+                    id: "01JEXAMPLE0000000000000000".to_string(),
+                    edition: key.to_string(),
+                    slot: 3,
+                    region: None,
+                    color: None,
+                    body: "c180's second page".to_string(),
+                    created: "2026-12-06T09:00:00Z".to_string(),
+                    updated: "2026-12-06T09:00:00Z".to_string(),
+                    stale: false,
+                    at: None,
+                }],
+            },
+        )
+        .expect("a reader's note");
+        let rows = (table(&conn, "progress"), table(&conn, "note"));
+        matching_off(&conn, "Manga");
+
+        let report = derive::derive(&conn).expect("derives");
+
+        let series: i64 = conn
+            .query_row(
+                "SELECT id FROM series WHERE sort_title = 'Series'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("the series");
+        let (_, cards) =
+            crate::browse::one_series(&conn, &crate::account::Access::Every, 1, series, None)
+                .expect("opens the series")
+                .expect("series is visible");
+        assert_eq!(
+            cards.iter().map(|card| card.volume).collect::<Vec<_>>(),
+            [Some(18.0), Some(19.0)],
+            "chapters under {chapter_key:?}: only the two volumes appear on the series page"
+        );
+        let v19: i64 = conn
+            .query_row("SELECT id FROM work WHERE volume = 19", [], |r| r.get(0))
+            .expect("volume 19");
+        let v18: i64 = conn
+            .query_row("SELECT id FROM work WHERE volume = 18", [], |r| r.get(0))
+            .expect("volume 18");
+        let (page, read_to) = if chapter_key.is_some() {
+            (
+                Some(("Series - v19 c180.cbz".to_string(), 1)),
+                ("Series - v18 c170.cbz", 1),
+            )
+        } else {
+            (
+                Some(("Series - v19.cbz".to_string(), 1)),
+                ("Series - v18.cbz", 3),
+            )
+        };
+        assert_eq!(
+            readers_rows(&conn),
+            [
+                ("note", v19, page.clone()),
+                ("progress", v18, Some((read_to.0.to_string(), read_to.1))),
+                ("progress", v19, page)
+            ],
+            "chapters under {chapter_key:?}: the place and the note on volume 19, volume 18 \
+             read"
+        );
+        let rusqlite::types::Value::Text(updated) = column(&rows.0[0], "updated") else {
+            panic!("the place's time");
+        };
+        let read_at = taiyaku_core::MemberPage {
+            sha256: digest_of(&conn, read_to.0),
+            nth: 0,
+            page: u32::try_from(read_to.1).expect("a page"),
+            half: None,
+        };
+        assert_eq!(
+            (table(&conn, "progress"), table(&conn, "note")),
+            (
+                vec![
+                    a_mark(1, v18, key, read_to.1, &read_at, updated),
+                    moved(&rows.0[0], v19, 1)
+                ],
+                vec![moved(&rows.1[0], v19, 1)]
+            ),
+            "chapters under {chapter_key:?}: each row as it was but its work and slot, its \
+             anchor untouched; volume 18 read when the place was"
+        );
+        assert_eq!(
+            (
+                report.moved_positions,
+                report.moved_notes,
+                report.waiting_rows,
+                report.read_through
+            ),
+            (1, 1, 0, 1),
+            "chapters under {chapter_key:?}"
+        );
+    }
 }
 
 /// A hand volume number on the entry says where it sits in its series, not
@@ -2193,6 +2310,8 @@ fn an_entry_with_no_row_takes_the_row_of_a_book_holding_its_chapter() {
 
 /// Found by its path in an edition other than the entry's hub: where every
 /// other file the entry held is gone, the book still takes no entry's row.
+/// The entry's edition c011 left goes, and the reader's place on c011
+/// follows it to the book's row.
 #[test]
 fn a_book_holding_an_emptied_entrys_last_file_takes_a_row_of_its_own() {
     let tree = crate::tests::tempdir("chapters-unmade");
@@ -2215,6 +2334,7 @@ fn a_book_holding_an_emptied_entrys_last_file_takes_a_row_of_its_own() {
         slot: 1,
     };
     put_progress(&conn, entry, 1, &place).expect("saves the reader's place");
+    let before = table(&conn, "progress");
     std::fs::remove_file(tree.path().join("en/S/S - c010.cbz")).expect("c010 goes");
     scan::scan_root(&conn, &en_root).expect("rescans");
     only_c010_is_a_chapter(&conn);
@@ -2227,10 +2347,11 @@ fn a_book_holding_an_emptied_entrys_last_file_takes_a_row_of_its_own() {
         [(s.clone(), None, true), (s, None, false)],
         "the entry's row is still an entry, and c011 a second work"
     );
+    let book = scalar(&conn, "SELECT id FROM work WHERE chapter_entry = 0");
     assert_eq!(
-        scalar(&conn, "SELECT work_id FROM progress"),
-        entry,
-        "the reader's place stays on the entry"
+        (entry_id(&conn, "S"), table(&conn, "progress")),
+        (entry, vec![moved(&before[0], book, 1)]),
+        "the entry keeps its row, and the reader's place follows c011 to the book's"
     );
 }
 
@@ -2343,7 +2464,8 @@ fn a_hand_numbered_entry_whose_one_file_is_now_a_book_is_titled_by_it() {
 
 /// A volume whose file was a chapter of the entry, with the entry's other
 /// chapter joined to it by name, hashes its files to the entry's key: it is
-/// still a book of its own, and the entry keeps its row and reader's place.
+/// still a book of its own, and the entry keeps its row, while the reader's
+/// place on c171's second page follows it to the volume's file.
 #[test]
 fn a_volume_hashing_to_an_entrys_key_takes_a_row_of_its_own() {
     let tree = crate::tests::tempdir("chapters-renamed-volume");
@@ -2390,70 +2512,269 @@ fn a_volume_hashing_to_an_entrys_key_takes_a_row_of_its_own() {
         "each keeps a slug of its own"
     );
     assert_eq!(
-        scalar(&conn, "SELECT work_id FROM progress"),
-        entry,
-        "the reader's place stays on the entry"
+        readers_rows(&conn),
+        [(
+            "progress",
+            volume,
+            Some(("Series - v18.cbz".to_string(), 1))
+        )],
+        "the reader's place on volume 18, at the page it named"
     );
 }
 
-/// O243(c) reached by the matching toggle, pinned as it stands. With matching
-/// off, c170 and c171 join volume 18 by name under a key of their own, beside
-/// an entry holding c172; switched back on, they join that entry, and the
-/// volume keeps the edition they leave, since a derive supersedes no edition
-/// left on a work it writes. Every derive counts it in `kept_editions`.
+/// O243(c) reached by the matching toggle. With matching off, c170 and c171
+/// join volume 18 by name under a key of their own, beside an entry holding
+/// c169 and c172; switched back on, they join that entry, and the edition
+/// they leave on the volume goes, as a Split back will take it (design §7).
+/// A place on c171 follows it to the entry, on the page it named. Where the
+/// reader already holds a place on the entry's `en`, the volume's waits
+/// under its key as it was, found again on every derive.
 #[test]
-fn switching_matching_back_on_leaves_the_chapters_edition_on_its_volume_o243() {
-    let tree = crate::tests::tempdir("chapters-toggle-o243");
+fn switching_matching_back_on_retires_the_chapters_edition_on_its_volume() {
+    for reading_the_entry in [false, true] {
+        let tree = crate::tests::tempdir("chapters-toggle");
+        archives(tree.path(), &["raw/Series/Series - v18.cbz"], 4);
+        archives(
+            tree.path(),
+            &[
+                "en/Series/Series - c169.cbz",
+                "en/Series/Series - v18 c170.cbz",
+                "en/Series/Series - v18 c171.cbz",
+                "en/Series/Series - c172.cbz",
+            ],
+            3,
+        );
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+        shelved_in(&conn, tree.path(), "en", &["Manga"], Some("en"));
+        matching_off(&conn, "Manga");
+        derive::derive(&conn).expect("derives");
+        let sorted = |mut files: Vec<Held>| {
+            files.sort_by(|a, b| a.partial_cmp(b).expect("no NaN volume"));
+            files
+        };
+        assert_eq!(
+            sorted(held_files(&conn)),
+            [
+                held("Series - c169.cbz", "member", "en", None, true),
+                held("Series - c172.cbz", "member", "en", None, true),
+                held("Series - v18 c170.cbz", "member", "en", Some(18.0), false),
+                held("Series - v18 c171.cbz", "member", "en", Some(18.0), false),
+                held("Series - v18.cbz", "member", "raw", Some(18.0), false),
+            ],
+            "the fixture: c170 and c171 joined volume 18 by name"
+        );
+        let entry = entry_id(&conn, "Series");
+        let volume = scalar(&conn, "SELECT id FROM work WHERE volume = 18");
+        assert_eq!(
+            (
+                page_at(&conn, volume, "en", 4),
+                page_at(&conn, entry, "en", 1)
+            ),
+            (
+                Some(("Series - v18 c171.cbz".to_string(), 1)),
+                Some(("Series - c169.cbz".to_string(), 1))
+            ),
+            "the fixture: slot 4 of volume 18's `en` is c171's second page, slot 1 of the \
+             entry's c169's"
+        );
+        put_progress(
+            &conn,
+            volume,
+            1,
+            &Progress {
+                edition: "en".to_string(),
+                slot: 4,
+            },
+        )
+        .expect("a reader's place on c171");
+        if reading_the_entry {
+            put_progress(
+                &conn,
+                entry,
+                1,
+                &Progress {
+                    edition: "en".to_string(),
+                    slot: 1,
+                },
+            )
+            .expect("a reader's place on c169");
+        }
+        let before = table(&conn, "progress");
+        let id = scalar(&conn, "SELECT id FROM library WHERE name = 'Manga'");
+        crate::libraries::set_match_by_content(&conn, id, true).expect("switches matching on");
+
+        for pass in 1..=3 {
+            let report = derive::derive(&conn).expect("derives");
+
+            assert_eq!(
+                (
+                    sorted(held_files(&conn)),
+                    report.retired_editions,
+                    report.kept_editions
+                ),
+                (
+                    vec![
+                        held("Series - c169.cbz", "member", "en", None, true),
+                        held("Series - c172.cbz", "member", "en", None, true),
+                        held("Series - v18 c170.cbz", "member", "en", None, true),
+                        held("Series - v18 c171.cbz", "member", "en", None, true),
+                        held("Series - v18.cbz", "member", "raw", Some(18.0), false),
+                    ],
+                    usize::from(pass == 1),
+                    0
+                ),
+                "reading the entry: {reading_the_entry}, derive {pass}: the entry holds every \
+                 chapter, and volume 18 its own file alone"
+            );
+            if reading_the_entry {
+                assert_eq!(
+                    (
+                        table(&conn, "progress"),
+                        report.moved_positions,
+                        report.waiting_rows
+                    ),
+                    (before.clone(), 0, 1),
+                    "derive {pass}: the volume's place waits under `en`, which it holds no \
+                     edition of, as the reader holds one on the entry's"
+                );
+            } else {
+                assert_eq!(
+                    (
+                        table(&conn, "progress"),
+                        readers_rows(&conn),
+                        report.moved_positions,
+                        report.waiting_rows
+                    ),
+                    (
+                        vec![moved(&before[0], entry, 7)],
+                        vec![(
+                            "progress",
+                            entry,
+                            Some(("Series - v18 c171.cbz".to_string(), 1))
+                        )],
+                        usize::from(pass == 1),
+                        0
+                    ),
+                    "derive {pass}: the place on c171 is on the entry's `en`, on the page it \
+                     named, its anchor untouched"
+                );
+            }
+        }
+    }
+}
+
+/// The toggle with the chapters beside volume 18's file, under `raw`. With
+/// matching off, c170 and c171 join volume 18 by name as copies aside of its
+/// own file, and the place on c171's second page follows onto the volume, at
+/// the page of `v18.cbz` it opens; switched back on, they rejoin the entry,
+/// and the place follows c171 back to its page there. Another reader's place
+/// on the volume's own file stays.
+#[test]
+fn switching_matching_back_on_takes_a_place_on_a_volumes_chapter_copy_back_to_the_entry() {
+    let tree = crate::tests::tempdir("chapters-toggle-aside");
     archives(tree.path(), &["raw/Series/Series - v18.cbz"], 4);
     archives(
         tree.path(),
         &[
-            "en/Series/Series - v18 c170.cbz",
-            "en/Series/Series - v18 c171.cbz",
-            "en/Series/Series - c172.cbz",
+            "raw/Series/Series - c169.cbz",
+            "raw/Series/Series - v18 c170.cbz",
+            "raw/Series/Series - v18 c171.cbz",
+            "raw/Series/Series - c172.cbz",
         ],
         3,
     );
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
-    shelved_in(&conn, tree.path(), "en", &["Manga"], Some("en"));
-    matching_off(&conn, "Manga");
     derive::derive(&conn).expect("derives");
-    let sorted = |mut files: Vec<Held>| {
-        files.sort_by(|a, b| a.partial_cmp(b).expect("no NaN volume"));
-        files
-    };
+    let entry = entry_id(&conn, "Series");
+    let volume = scalar(&conn, "SELECT id FROM work WHERE volume = 18");
     assert_eq!(
-        sorted(held_files(&conn)),
+        (
+            page_at(&conn, entry, "raw", 7),
+            page_at(&conn, volume, "raw", 2)
+        ),
+        (
+            Some(("Series - v18 c171.cbz".to_string(), 1)),
+            Some(("Series - v18.cbz".to_string(), 2))
+        ),
+        "the fixture: slot 7 of the entry's `raw` is c171's second page, slot 2 of volume \
+         18's v18.cbz's third"
+    );
+    conn.execute(
+        "INSERT INTO user (id, name, password_hash, role) VALUES (2, 'second', '!', 'user')",
+        [],
+    )
+    .expect("a second reader");
+    for (work, user, slot) in [(entry, 1, 7), (volume, 2, 2)] {
+        put_progress(
+            &conn,
+            work,
+            user,
+            &Progress {
+                edition: "raw".to_string(),
+                slot,
+            },
+        )
+        .expect("a reader's place");
+    }
+    let rows = table(&conn, "progress");
+    matching_off(&conn, "Manga");
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        held_files(&conn),
         [
-            held("Series - c172.cbz", "member", "en", None, true),
-            held("Series - v18 c170.cbz", "member", "en", Some(18.0), false),
-            held("Series - v18 c171.cbz", "member", "en", Some(18.0), false),
+            held("Series - c169.cbz", "member", "raw", None, true),
+            held("Series - c172.cbz", "member", "raw", None, true),
+            held("Series - v18 c170.cbz", "spare", "raw", Some(18.0), false),
+            held("Series - v18 c171.cbz", "spare", "raw", Some(18.0), false),
             held("Series - v18.cbz", "member", "raw", Some(18.0), false),
         ],
-        "the fixture: c170 and c171 joined volume 18 by name"
+        "the fixture: c170 and c171 joined volume 18 by name, aside"
+    );
+    assert_eq!(
+        table(&conn, "progress"),
+        [moved(&rows[0], volume, 3), rows[1].clone()],
+        "matching off: the place on c171 is on volume 18, at the page of v18.cbz it opens"
     );
     let id = scalar(&conn, "SELECT id FROM library WHERE name = 'Manga'");
     crate::libraries::set_match_by_content(&conn, id, true).expect("switches matching on");
 
-    for pass in 1..=3 {
+    for pass in 1..=2 {
         let report = derive::derive(&conn).expect("derives");
 
+        let mut pages = readers_rows(&conn);
+        pages.sort();
         assert_eq!(
-            (sorted(held_files(&conn)), report.kept_editions),
             (
-                vec![
-                    held("Series - c172.cbz", "member", "en", None, true),
-                    held("Series - v18 c170.cbz", "member", "en", None, true),
-                    held("Series - v18 c170.cbz", "member", "en", Some(18.0), false),
-                    held("Series - v18 c171.cbz", "member", "en", None, true),
-                    held("Series - v18 c171.cbz", "member", "en", Some(18.0), false),
-                    held("Series - v18.cbz", "member", "raw", Some(18.0), false),
-                ],
-                1
+                table(&conn, "progress"),
+                pages,
+                report.moved_positions,
+                report.waiting_rows
             ),
-            "derive {pass}: the entry holds every chapter, and volume 18 keeps their edition"
+            (
+                vec![moved(&rows[0], entry, 7), rows[1].clone()],
+                vec![
+                    (
+                        "progress",
+                        entry,
+                        Some(("Series - v18 c171.cbz".to_string(), 1))
+                    ),
+                    (
+                        "progress",
+                        volume,
+                        Some(("Series - v18.cbz".to_string(), 2))
+                    ),
+                ],
+                usize::from(pass == 1),
+                0
+            ),
+            "derive {pass}: the place on c171 is back on the entry, on the page it named, its \
+             anchor untouched, and the place on v18.cbz stays"
         );
     }
 }
@@ -2471,7 +2792,7 @@ fn library_id(conn: &Connection, name: &str) -> i64 {
 type LibraryEntry = (Option<String>, Vec<String>);
 
 /// `series`' chapter entries, oldest row first, with their ids.
-fn entries_of(conn: &Connection, series: &str) -> Vec<(i64, LibraryEntry)> {
+pub(super) fn entries_of(conn: &Connection, series: &str) -> Vec<(i64, LibraryEntry)> {
     let rows: Vec<(i64, Option<String>)> = conn
         .prepare(
             "SELECT w.id, w.entry_libraries FROM work w
@@ -2509,7 +2830,7 @@ fn entries(conn: &Connection, series: &str) -> Vec<LibraryEntry> {
         .collect()
 }
 
-fn in_library(library: &str, members: &[&str]) -> LibraryEntry {
+pub(super) fn in_library(library: &str, members: &[&str]) -> LibraryEntry {
     in_libraries(&[library], members)
 }
 
@@ -2522,7 +2843,7 @@ fn in_libraries(libraries: &[&str], members: &[&str]) -> LibraryEntry {
 }
 
 /// `root` moved from library Source to library Target.
-fn moved_to_target(conn: &Connection, root: &scan::Root) {
+pub(super) fn moved_to_target(conn: &Connection, root: &scan::Root) {
     crate::relocate::move_root(
         conn,
         root.id,
@@ -3092,7 +3413,7 @@ fn places(conn: &Connection) -> Vec<(i64, i64, String)> {
 /// its row, slug, hand title and readers, and the other library's chapters
 /// take a new entry. One, the older library, is written first, so an address
 /// blind to the library would hand it the row. A place on a departed chapter
-/// stays on the row unresolved, for 5d (O801).
+/// follows it to One's entry.
 #[test]
 fn a_spanning_entry_splits_on_the_next_derive_and_its_library_keeps_the_row() {
     let tree = crate::tests::tempdir("chapters-spanning-entry");
@@ -3155,70 +3476,88 @@ fn a_spanning_entry_splits_on_the_next_derive_and_its_library_keeps_the_row() {
         ),
         "the row keeps its slug and hand title, and One's entry is titled by its chapters"
     );
-    let kept = crate::state::progress(&conn, row, 1).expect("reads the kept place");
-    let [kept] = kept.as_slice() else {
-        panic!("expected one place for reader 1: {kept:?}");
+    let one = after[1].0;
+    let at = |work: i64, user: i64| {
+        let read = crate::state::progress(&conn, work, user).expect("reads the place");
+        let [place] = read.as_slice() else {
+            panic!("expected one place for reader {user}: {read:?}");
+        };
+        page_at(&conn, work, &place.edition, i64::from(place.slot))
     };
     assert_eq!(
-        (
-            places(&conn),
-            page_at(&conn, row, &kept.edition, i64::from(kept.slot))
-        ),
+        (places(&conn), at(row, 1), at(one, 2)),
         (
             vec![
                 (1, row, digest_of(&conn, "S - c004.cbz")),
-                (2, row, digest_of(&conn, "S - c002.cbz")),
+                (2, one, digest_of(&conn, "S - c002.cbz")),
             ],
-            Some(("S - c004.cbz".to_string(), 1))
+            Some(("S - c004.cbz".to_string(), 1)),
+            Some(("S - c002.cbz".to_string(), 1))
         ),
-        "both places stay on the row naming their pages, and the one on Two's chapter finds it"
+        "the place on Two's chapter stays on the row, and the one on One's follows it to One's \
+         entry; each names its page"
     );
 }
 
 /// The edition keys work `id` holds.
-fn keys_of(conn: &Connection, id: i64) -> Vec<String> {
+pub(super) fn keys_of(conn: &Connection, id: i64) -> Vec<String> {
     conn.prepare("SELECT key FROM edition WHERE work_id = ?1 ORDER BY key")
         .and_then(|mut stmt| stmt.query_map([id], |r| r.get(0))?.collect())
         .expect("reads the edition keys")
 }
 
 /// O243's shape (c) by the upgrade: where One's chapters sit under a key of
-/// their own, Two's group writes the row without that edition, which stays
-/// on it beside One's new entry, and every derive counts it in
-/// `kept_editions`.
+/// their own, Two's group writes the row without that edition, which goes
+/// once One's new entry holds them: the row keeps Two's `raw`, its hub, a
+/// grant of One alone lists One's entry alone, and a place on One's chapter
+/// follows it there, on the page it named.
 #[test]
-fn a_spanning_entry_under_two_edition_keys_leaves_the_departed_key_stale_o243() {
+fn a_spanning_entry_under_two_edition_keys_retires_the_departed_key() {
     let tree = crate::tests::tempdir("chapters-spanning-entry-keys");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let row = spanning_entry(&conn, tree.path(), Some("en"));
+    let page = Some(("S - c002.cbz".to_string(), 1));
+    assert_eq!(
+        page_at(&conn, row, "en", 3),
+        page,
+        "the fixture: slot 3 of the row's `en` is c002's second page"
+    );
+    put_progress(
+        &conn,
+        row,
+        1,
+        &Progress {
+            edition: "en".to_string(),
+            slot: 3,
+        },
+    )
+    .expect("a reader's place on c002");
+    let before = table(&conn, "progress");
 
     for pass in 1..=3 {
         let report = derive::derive(&conn).expect("derives");
 
+        let entries = entries_of(&conn, "S");
         assert_eq!(
             (
-                entries_of(&conn, "S")
-                    .into_iter()
-                    .map(|(id, entry)| (id == row, keys_of(&conn, id), entry))
+                entries
+                    .iter()
+                    .map(|(id, entry)| (*id == row, keys_of(&conn, *id), entry.clone()))
                     .collect::<Vec<_>>(),
-                report.kept_editions
+                hub_and_key(&conn, row).0,
+                (
+                    report.retired_editions,
+                    report.kept_editions,
+                    report.moved_positions
+                )
             ),
             (
                 vec![
                     (
                         true,
-                        vec!["en".to_string(), "raw".to_string()],
-                        in_library(
-                            "Two",
-                            &[
-                                "S - c001.cbz",
-                                "S - c002.cbz",
-                                "S - c003.cbz",
-                                "S - c004.cbz",
-                                "S - c005.cbz"
-                            ]
-                        )
+                        vec!["raw".to_string()],
+                        in_library("Two", &["S - c003.cbz", "S - c004.cbz", "S - c005.cbz"])
                     ),
                     (
                         false,
@@ -3226,12 +3565,47 @@ fn a_spanning_entry_under_two_edition_keys_leaves_the_departed_key_stale_o243() 
                         in_library("One", &["S - c001.cbz", "S - c002.cbz"])
                     ),
                 ],
-                1
+                "raw".to_string(),
+                (usize::from(pass == 1), 0, usize::from(pass == 1))
             ),
-            "derive {pass}: Two keeps the row, One's chapters are a new entry, and their `en` \
-             edition stays on the row"
+            "derive {pass}: Two keeps the row with its own chapters, and One's chapters are a \
+             new entry"
+        );
+        let one = entries[1].0;
+        assert_eq!(
+            (table(&conn, "progress"), readers_rows(&conn)),
+            (
+                vec![moved(&before[0], one, 3)],
+                vec![("progress", one, page.clone())]
+            ),
+            "derive {pass}: the place on c002 is on One's entry, on the page it named, its \
+             anchor untouched"
         );
     }
+    let one_only = crate::account::Access::Only {
+        roots: conn
+            .prepare("SELECT root_id FROM library_root WHERE library_id = ?1 ORDER BY root_id")
+            .and_then(|mut stmt| {
+                stmt.query_map([library_id(&conn, "One")], |r| r.get(0))?
+                    .collect()
+            })
+            .expect("reads One's directories"),
+        libraries: vec![library_id(&conn, "One")],
+    };
+    let series = scalar(&conn, "SELECT id FROM series");
+    let listed = crate::browse::one_series(&conn, &one_only, 1, series, None)
+        .expect("reads the series")
+        .map(|(_, works)| {
+            works
+                .iter()
+                .map(|work| (work.id == row, work.title.clone()))
+                .collect::<Vec<_>>()
+        });
+    assert_eq!(
+        listed,
+        Some(vec![(false, "Chapters 1–2".to_string())]),
+        "One's grant lists its own entry alone"
+    );
 }
 
 /// `work`'s hub and `content_key`.
@@ -3254,8 +3628,9 @@ fn key_of_files(conn: &Connection, names: &[&str]) -> String {
 /// chapters alone: derived at once, the hub is the first key, One's `en`. The
 /// import would find the row by content for One, the older library, written
 /// first; One waits for Two, whose group takes the row by its address, so Two
-/// keeps its id, slug and the place on its chapter. The `en` edition stays
-/// on the row (O243).
+/// keeps its id, slug and the place on its chapter. One's `en` edition, the
+/// row's hub, goes once One's entry holds its chapters, and the row's hub is
+/// Two's `raw`.
 #[test]
 fn a_spanning_entry_keeps_its_row_though_its_content_key_is_the_other_librarys() {
     let tree = crate::tests::tempdir("chapters-spanning-entry-hub");
@@ -3316,6 +3691,7 @@ fn a_spanning_entry_keeps_its_row_though_its_content_key_is_the_other_librarys()
                     .into_iter()
                     .map(|(id, entry)| (id == row, titles_of(&conn, id).2, entry))
                     .collect::<Vec<_>>(),
+                hub_and_key(&conn, row).0,
                 places(&conn),
                 page_at(&conn, row, &kept.edition, i64::from(kept.slot)),
             ),
@@ -3324,16 +3700,7 @@ fn a_spanning_entry_keeps_its_row_though_its_content_key_is_the_other_librarys()
                     (
                         true,
                         slug.clone(),
-                        in_library(
-                            "Two",
-                            &[
-                                "S - c001.cbz",
-                                "S - c002.cbz",
-                                "S - c003.cbz",
-                                "S - c004.cbz",
-                                "S - c005.cbz"
-                            ]
-                        )
+                        in_library("Two", &["S - c003.cbz", "S - c004.cbz", "S - c005.cbz"])
                     ),
                     (
                         false,
@@ -3341,11 +3708,12 @@ fn a_spanning_entry_keeps_its_row_though_its_content_key_is_the_other_librarys()
                         in_library("One", &["S - c001.cbz", "S - c002.cbz"])
                     ),
                 ],
+                "raw".to_string(),
                 vec![(1, row, digest_of(&conn, "S - c004.cbz"))],
                 page.clone(),
             ),
-            "derive {pass}: Two keeps the row, its slug and the place on its chapter, and \
-             One's chapters are a new entry"
+            "derive {pass}: Two keeps the row with its own chapters, `raw` its hub, its slug \
+             and the place on its chapter, and One's chapters are a new entry"
         );
     }
 }
@@ -3427,37 +3795,59 @@ fn a_moved_directory_holding_the_hub_edition_leaves_the_row_to_its_library() {
 }
 
 /// O243's shape (c) by a Move: `d`'s chapters, under a key of their own, make
-/// Target's new entry, but Source's group writes the row without their `en`
-/// edition, which stays on it as its hub, counted in `kept_editions` on every
-/// derive. So a grant of Target alone lists Source's row beside its own entry,
-/// titled by a chapter Target cannot see (O835).
+/// Target's new entry, and Source's group writes the row without their `en`
+/// edition, its hub, which goes: the row's hub is its `raw`, a grant of
+/// Target alone lists Target's entry alone, and a place on `d`'s chapter
+/// follows it there, on the page it named.
 #[test]
-fn a_move_under_another_edition_key_leaves_the_departed_key_stale_o243() {
-    let tree = crate::tests::tempdir("chapters-moved-stale-key");
+fn a_move_under_another_edition_key_retires_the_departed_key() {
+    let tree = crate::tests::tempdir("chapters-moved-departed-key");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (t, d) = hub_directory_in_source(&conn, tree.path());
     let row = entry_id(&conn, "S");
+    let page = Some(("S - c002.cbz".to_string(), 1));
+    assert_eq!(
+        page_at(&conn, row, "en", 3),
+        page,
+        "the fixture: slot 3 of the row's `en` is c002's second page"
+    );
+    put_progress(
+        &conn,
+        row,
+        1,
+        &Progress {
+            edition: "en".to_string(),
+            slot: 3,
+        },
+    )
+    .expect("a reader's place on c002");
+    let before = table(&conn, "progress");
     moved_to_target(&conn, &d);
 
     for pass in 1..=2 {
         let report = derive::derive(&conn).expect("derives after the move");
 
+        let entries = entries_of(&conn, "S");
         assert_eq!(
             (
-                entries_of(&conn, "S")
-                    .into_iter()
-                    .map(|(id, entry)| (id == row, keys_of(&conn, id), entry))
+                entries
+                    .iter()
+                    .map(|(id, entry)| (*id == row, keys_of(&conn, *id), entry.clone()))
                     .collect::<Vec<_>>(),
                 hub_and_key(&conn, row).0,
-                report.kept_editions
+                (
+                    report.retired_editions,
+                    report.kept_editions,
+                    report.moved_positions
+                )
             ),
             (
                 vec![
                     (
                         true,
-                        vec!["en".to_string(), "raw".to_string()],
-                        in_library("Source", &["S - c001.cbz", "S - c002.cbz", "S - c003.cbz"])
+                        vec!["raw".to_string()],
+                        in_library("Source", &["S - c003.cbz"])
                     ),
                     (
                         false,
@@ -3465,11 +3855,21 @@ fn a_move_under_another_edition_key_leaves_the_departed_key_stale_o243() {
                         in_library("Target", &["S - c001.cbz", "S - c002.cbz"])
                     ),
                 ],
-                "en".to_string(),
-                1
+                "raw".to_string(),
+                (usize::from(pass == 1), 0, usize::from(pass == 1))
             ),
-            "derive {pass}: Source's row keeps d's `en` edition, its hub, beside Target's new \
-             entry of d's chapters"
+            "derive {pass}: Source's row keeps e's chapter alone, its `raw` its hub, beside \
+             Target's new entry of d's chapters"
+        );
+        let target = entries[1].0;
+        assert_eq!(
+            (table(&conn, "progress"), readers_rows(&conn)),
+            (
+                vec![moved(&before[0], target, 3)],
+                vec![("progress", target, page.clone())]
+            ),
+            "derive {pass}: the place on c002 is on Target's entry, on the page it named, its \
+             anchor untouched"
         );
     }
     let target_only = crate::account::Access::Only {
@@ -3487,12 +3887,102 @@ fn a_move_under_another_edition_key_leaves_the_departed_key_stale_o243() {
         });
     assert_eq!(
         listed,
-        Some(vec![
-            (true, "Chapter 3".to_string()),
-            (false, "Chapters 1–2".to_string())
-        ]),
-        "Target's grant lists Source's row, titled by e's chapter, beside its own entry"
+        Some(vec![(false, "Chapters 1–2".to_string())]),
+        "Target's grant lists its own entry alone"
     );
+}
+
+/// A chapter edition goes only once each of its files is on another work
+/// under its key: where a rule keys `d`'s c002 `fr` as `d` moves, Target's
+/// entry holds c001 under `en` and c002 under `fr`, so Source's row keeps
+/// its `en` edition whole, counted in `kept_editions`, and the places on
+/// both chapters stay where they were.
+#[test]
+fn a_chapter_edition_one_of_whose_files_left_under_another_key_stands() {
+    let tree = crate::tests::tempdir("chapters-moved-two-keys");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (_, d) = hub_directory_in_source(&conn, tree.path());
+    let row = entry_id(&conn, "S");
+    conn.execute(
+        "INSERT INTO user (id, name, password_hash, role) VALUES (2, 'second', '!', 'user')",
+        [],
+    )
+    .expect("a second reader");
+    for (user, slot, page) in [(1, 3, "S - c002.cbz"), (2, 1, "S - c001.cbz")] {
+        assert_eq!(
+            page_at(&conn, row, "en", i64::from(slot)),
+            Some((page.to_string(), 1)),
+            "the fixture: slot {slot} of the row's `en` is {page}'s second page"
+        );
+        put_progress(
+            &conn,
+            row,
+            user,
+            &Progress {
+                edition: "en".to_string(),
+                slot,
+            },
+        )
+        .expect("a reader's place");
+    }
+    let before = table(&conn, "progress");
+    crate::rules::create(
+        &conn,
+        &crate::rules::NewRule {
+            ordinal: None,
+            enabled: true,
+            root_id: Some(d.id),
+            kind: crate::rules::RuleKind::Prefix,
+            pattern: "S/S - c002".to_string(),
+            match_on: crate::rules::MatchOn::Path,
+            set_edition_key: Some("fr".to_string()),
+            set_kind: None,
+            set_language: None,
+            set_series: None,
+            note: None,
+        },
+    )
+    .expect("a rule keying c002 `fr`");
+    moved_to_target(&conn, &d);
+
+    for pass in 1..=2 {
+        let report = derive::derive(&conn).expect("derives after the move");
+
+        assert_eq!(
+            (
+                entries_of(&conn, "S")
+                    .into_iter()
+                    .map(|(id, entry)| (id == row, keys_of(&conn, id), entry))
+                    .collect::<Vec<_>>(),
+                (
+                    report.retired_editions,
+                    report.kept_editions,
+                    report.moved_positions,
+                    report.waiting_rows
+                ),
+                table(&conn, "progress"),
+            ),
+            (
+                vec![
+                    (
+                        true,
+                        vec!["en".to_string(), "raw".to_string()],
+                        in_library("Source", &["S - c001.cbz", "S - c002.cbz", "S - c003.cbz"])
+                    ),
+                    (
+                        false,
+                        vec!["en".to_string(), "fr".to_string()],
+                        in_library("Target", &["S - c001.cbz", "S - c002.cbz"])
+                    ),
+                ],
+                (0, 1, 0, 0),
+                before.clone(),
+            ),
+            "derive {pass}: Source's row keeps its `en` edition whole beside Target's entry \
+             of c001 under `en` and c002 under `fr`, and both places stay"
+        );
+    }
 }
 
 /// `root` linked into library `name` as well, as a person adds a directory
@@ -3633,38 +4123,60 @@ fn an_entry_row_stays_with_the_group_at_its_address_though_another_holds_all_its
 }
 
 /// O243's shape (c) by a link: `d` linked into Target as well files its
-/// chapters, under a key of their own, in the entry of both libraries, but
-/// Source's group writes the row without their `en` edition, which stays on
-/// it as its hub, counted in `kept_editions` on every derive. So a grant of
-/// Target alone lists Source's row beside the shared entry, titled by a
-/// chapter Target cannot see (O835).
+/// chapters, under a key of their own, in the entry of both libraries, and
+/// Source's group writes the row without their `en` edition, its hub, which
+/// goes: the row's hub is its `raw`, a grant of Target alone lists the
+/// shared entry alone, and a place on `d`'s chapter follows it there, on the
+/// page it named.
 #[test]
-fn a_link_under_another_edition_key_leaves_the_departed_key_stale_o243() {
-    let tree = crate::tests::tempdir("chapters-linked-stale-key");
+fn a_link_under_another_edition_key_retires_the_departed_key() {
+    let tree = crate::tests::tempdir("chapters-linked-departed-key");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (t, d) = hub_directory_in_source(&conn, tree.path());
     let row = entry_id(&conn, "S");
+    let page = Some(("S - c002.cbz".to_string(), 1));
+    assert_eq!(
+        page_at(&conn, row, "en", 3),
+        page,
+        "the fixture: slot 3 of the row's `en` is c002's second page"
+    );
+    put_progress(
+        &conn,
+        row,
+        1,
+        &Progress {
+            edition: "en".to_string(),
+            slot: 3,
+        },
+    )
+    .expect("a reader's place on c002");
+    let before = table(&conn, "progress");
     linked_to(&conn, &d, "Target");
 
     for pass in 1..=2 {
         let report = derive::derive(&conn).expect("derives after the link");
 
+        let entries = entries_of(&conn, "S");
         assert_eq!(
             (
-                entries_of(&conn, "S")
-                    .into_iter()
-                    .map(|(id, entry)| (id == row, keys_of(&conn, id), entry))
+                entries
+                    .iter()
+                    .map(|(id, entry)| (*id == row, keys_of(&conn, *id), entry.clone()))
                     .collect::<Vec<_>>(),
                 hub_and_key(&conn, row).0,
-                report.kept_editions
+                (
+                    report.retired_editions,
+                    report.kept_editions,
+                    report.moved_positions
+                )
             ),
             (
                 vec![
                     (
                         true,
-                        vec!["en".to_string(), "raw".to_string()],
-                        in_library("Source", &["S - c001.cbz", "S - c002.cbz", "S - c003.cbz"])
+                        vec!["raw".to_string()],
+                        in_library("Source", &["S - c003.cbz"])
                     ),
                     (
                         false,
@@ -3672,11 +4184,21 @@ fn a_link_under_another_edition_key_leaves_the_departed_key_stale_o243() {
                         in_libraries(&["Target", "Source"], &["S - c001.cbz", "S - c002.cbz"])
                     ),
                 ],
-                "en".to_string(),
-                1
+                "raw".to_string(),
+                (usize::from(pass == 1), 0, usize::from(pass == 1))
             ),
-            "derive {pass}: Source's row keeps d's `en` edition, its hub, beside the shared \
-             entry of d's chapters"
+            "derive {pass}: Source's row keeps e's chapter alone, its `raw` its hub, beside \
+             the shared entry of d's chapters"
+        );
+        let shared = entries[1].0;
+        assert_eq!(
+            (table(&conn, "progress"), readers_rows(&conn)),
+            (
+                vec![moved(&before[0], shared, 3)],
+                vec![("progress", shared, page.clone())]
+            ),
+            "derive {pass}: the place on c002 is on the shared entry, on the page it named, \
+             its anchor untouched"
         );
     }
     let target_only = crate::account::Access::Only {
@@ -3694,11 +4216,8 @@ fn a_link_under_another_edition_key_leaves_the_departed_key_stale_o243() {
         });
     assert_eq!(
         listed,
-        Some(vec![
-            (true, "Chapter 3".to_string()),
-            (false, "Chapters 1–2".to_string())
-        ]),
-        "Target's grant lists Source's row, titled by e's chapter, beside the shared entry"
+        Some(vec![(false, "Chapters 1–2".to_string())]),
+        "Target's grant lists the shared entry alone"
     );
 }
 

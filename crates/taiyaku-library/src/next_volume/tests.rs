@@ -6,19 +6,24 @@ use crate::finished::{finished, newest_positions};
 use crate::scan::tests::write_pages;
 use crate::{Library, derive, scan};
 
-/// Every work's arrival unless a test moves it: before every read here, so a
-/// `since` is the series' newest read.
+/// Every work's arrival, and every file's, unless a test moves it: before
+/// every read here, so a `since` is the series' newest read.
 const ARRIVED: &str = "2026-08-01 00:00:00";
+/// After every arrival and before every read.
+const T0: &str = "2026-08-02 08:00:00";
 const T1: &str = "2026-08-02 09:00:00";
 const T2: &str = "2026-08-02 10:00:00";
 
-/// One library whose directories each hold some volumes of `Series`, two
+/// Directories, each in a library, holding some volumes of `Series` and some
+/// of its loose chapters, which derive files as its chapter entries: two
 /// pages each, so a volume's end is slot 1. Every edition is `raw`.
 struct Shelf {
     library: Library,
     roots: Vec<i64>,
     /// Each volume's work, by the number its directory's name carries.
     works: BTreeMap<u32, i64>,
+    /// The chapter entries, one per library holding a chapter, oldest first.
+    entries: Vec<i64>,
     _dirs: Vec<crate::tests::TempDir>,
 }
 
@@ -27,34 +32,62 @@ impl Shelf {
     fn v(&self, n: u32) -> i64 {
         self.works[&n]
     }
+
+    fn entry(&self) -> i64 {
+        let [entry] = self.entries[..] else {
+            panic!("the fixture: one chapter entry, not {:?}", self.entries);
+        };
+        entry
+    }
 }
 
 /// A [`Shelf`] whose directories hold `directories`' volumes, in order.
 fn shelf(directories: &[&[u32]]) -> Shelf {
+    let volumes_only: Vec<(&[u32], &[u32])> = directories
+        .iter()
+        .map(|volumes| (*volumes, &[][..]))
+        .collect();
+    shelf_with_chapters(&volumes_only)
+}
+
+/// A [`Shelf`] whose directories, all in library `Manga`, hold, in order,
+/// the volumes and then the chapters (`Series - c001` and so on) each pair
+/// names.
+fn shelf_with_chapters(directories: &[(&[u32], &[u32])]) -> Shelf {
+    let in_manga: Vec<(&str, &[u32], &[u32])> = directories
+        .iter()
+        .map(|(volumes, chapters)| ("Manga", *volumes, *chapters))
+        .collect();
+    shelf_across_libraries(&in_manga)
+}
+
+/// A [`Shelf`] whose directories are added, in order, to the libraries named
+/// and hold the volumes and then the chapters each triple names.
+fn shelf_across_libraries(directories: &[(&str, &[u32], &[u32])]) -> Shelf {
     let dirs: Vec<_> = directories
         .iter()
         .enumerate()
-        .map(|(i, volumes)| {
+        .map(|(i, (_, volumes, chapters))| {
             let dir = crate::tests::tempdir(&format!("next-volume-{i}"));
+            let series = dir.path().join("Series");
             for volume in *volumes {
-                write_pages(
-                    &dir.path()
-                        .join("Series")
-                        .join(format!("Series - v{volume:02}")),
-                    2,
-                );
+                write_pages(&series.join(format!("Series - v{volume:02}")), 2);
+            }
+            for chapter in *chapters {
+                write_pages(&series.join(format!("Series - c{chapter:03}")), 2);
             }
             dir
         })
         .collect();
 
     let library = Library::open_in_memory().expect("in-memory");
-    let (roots, works) = {
+    let (roots, works, entries) = {
         let conn = library.conn();
         let roots: Vec<i64> = dirs
             .iter()
-            .map(|dir| {
-                let root = scan::add_root_in(&conn, dir.path(), scan::InLibrary::Named("Manga"))
+            .zip(directories)
+            .map(|(dir, (named, _, _))| {
+                let root = scan::add_root_in(&conn, dir.path(), scan::InLibrary::Named(named))
                     .expect("adds a directory");
                 scan::scan_root(&conn, &root).expect("scans");
                 root.id
@@ -63,10 +96,12 @@ fn shelf(directories: &[&[u32]]) -> Shelf {
         derive::derive(&conn).expect("derives");
         conn.execute("UPDATE work SET imported = ?1", [ARRIVED])
             .expect("dates every arrival");
+        conn.execute("UPDATE scan_entry SET first_seen = ?1", [ARRIVED])
+            .expect("dates every file's arrival");
 
         let works: BTreeMap<u32, i64> = directories
             .iter()
-            .flat_map(|volumes| volumes.iter().copied())
+            .flat_map(|(_, volumes, _)| volumes.iter().copied())
             .map(|volume| {
                 let id = conn
                     .query_row(
@@ -78,6 +113,20 @@ fn shelf(directories: &[&[u32]]) -> Shelf {
                 (volume, id)
             })
             .collect();
+        let entries: Vec<i64> = conn
+            .prepare("SELECT id FROM work WHERE chapter_entry = 1 ORDER BY id")
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+            .expect("reads the chapter entries");
+        let holding_chapters: std::collections::BTreeSet<&str> = directories
+            .iter()
+            .filter(|(_, _, chapters)| !chapters.is_empty())
+            .map(|(named, _, _)| *named)
+            .collect();
+        assert_eq!(
+            entries.len(),
+            holding_chapters.len(),
+            "one chapter entry per library holding a chapter"
+        );
         let (count, series): (i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*), COUNT(DISTINCT series_id) FROM work",
@@ -87,17 +136,51 @@ fn shelf(directories: &[&[u32]]) -> Shelf {
             .expect("counts the works");
         assert_eq!(
             (usize::try_from(count).expect("a count"), series),
-            (works.len(), 1),
-            "one work per volume, all in one series"
+            (works.len() + entries.len(), 1),
+            "one work per volume, and the entries, all in one series"
         );
-        (roots, works)
+        (roots, works, entries)
     };
     Shelf {
         library,
         roots,
         works,
+        entries,
         _dirs: dirs,
     }
+}
+
+/// The chapter entry holding a member in directory `root`.
+fn entry_in(conn: &Connection, root: i64) -> i64 {
+    conn.query_row(
+        "SELECT DISTINCT w.id
+           FROM work w
+           JOIN edition e ON e.work_id = w.id
+           JOIN member m ON m.edition_id = e.id
+          WHERE w.chapter_entry = 1 AND m.root_id = ?1",
+        [root],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|e| panic!("the entry in directory {root}: {e}"))
+}
+
+/// Dates chapter `chapter`'s file in directory `directory` as first seen
+/// at `at`.
+fn chapter_seen(conn: &Connection, s: &Shelf, directory: usize, chapter: u32, at: &str) {
+    let dated = conn
+        .execute(
+            "UPDATE scan_entry SET first_seen = ?1 WHERE root_id = ?2 AND rel_path = ?3",
+            rusqlite::params![
+                at,
+                s.roots[directory],
+                format!("Series/Series - c{chapter:03}")
+            ],
+        )
+        .expect("dates the chapter's file");
+    assert_eq!(
+        dated, 1,
+        "the fixture: chapter {chapter}'s scan row in directory {directory}"
+    );
 }
 
 /// Reader 1's position on `work`'s `raw` edition, saved at `at`: on its
@@ -385,14 +468,46 @@ fn hand_numbered_entry(conn: &Connection, work: i64, volume: f64) {
     );
 }
 
-#[test]
-fn an_unread_hand_numbered_chapter_entry_is_not_a_next_volume() {
-    let s = shelf(&[&[1, 3]]);
-    let conn = s.library.conn();
-    hand_numbered_entry(&conn, s.v(3), 2.0);
-    position(&conn, s.v(1), true, T1);
+/// What follows volume `finished`, finished at T1, on a [`shelf`] of
+/// `volumes` whose volume `entry` is made the chapter entry numbered
+/// `number` by hand.
+fn after_a_numbered_entry(
+    volumes: &[u32],
+    entry: u32,
+    number: f64,
+    finished: u32,
+) -> (Shelf, Vec<Next>) {
+    let s = shelf(&[volumes]);
+    let offered = {
+        let conn = s.library.conn();
+        hand_numbered_entry(&conn, s.v(entry), number);
+        position(&conn, s.v(finished), true, T1);
+        nexts(&conn, &Access::Every)
+    };
+    (s, offered)
+}
 
-    assert!(nexts(&conn, &Access::Every).is_empty());
+/// The entry's hand number places it nowhere: it lists last in series order.
+/// Numbered 2 after 1 finished, it waits behind 3; with no volume above 1 it
+/// is next; numbered 1, below the finished 2, it is next all the same.
+#[test]
+fn a_hand_numbered_entry_is_next_only_by_its_place() {
+    let (s, offered) = after_a_numbered_entry(&[1, 3, 4], 4, 2.0, 1);
+    assert_eq!(offered, [next(s.v(3), T1)], "3 lies above 1");
+
+    let (s, offered) = after_a_numbered_entry(&[1, 3], 3, 2.0, 1);
+    assert_eq!(
+        offered,
+        [next(s.v(3), T1)],
+        "the entry: nothing lies above 1"
+    );
+
+    let (s, offered) = after_a_numbered_entry(&[1, 2, 3], 3, 1.0, 2);
+    assert_eq!(
+        offered,
+        [next(s.v(3), T1)],
+        "the entry: numbered below the finished 2"
+    );
 }
 
 #[test]
@@ -404,4 +519,193 @@ fn a_hand_numbered_chapter_entry_dates_the_series_without_becoming_furthest_read
     position(&conn, s.v(3), false, T2);
 
     assert_eq!(nexts(&conn, &Access::Every), [next(s.v(2), T2)]);
+}
+
+/// Volume 2, the last, finished at T1, and the entry's newer file, c002,
+/// first seen at T2: the entry is next by c002's arrival. Seen at T0, before
+/// the read, it is next by the read. c001 and the entry's work arrived first,
+/// so either would date it by the read both times.
+#[test]
+fn after_the_last_volume_finished_the_chapter_entry_is_next() {
+    let s = shelf_with_chapters(&[(&[1, 2], &[1, 2])]);
+    let conn = s.library.conn();
+    position(&conn, s.v(2), true, T1);
+
+    for (seen, since) in [(T2, T2), (T0, T1)] {
+        chapter_seen(&conn, &s, 0, 2, seen);
+        assert_eq!(
+            nexts(&conn, &Access::Every),
+            [next(s.entry(), since)],
+            "c002 first seen at {seen}"
+        );
+    }
+}
+
+/// 1 finished, and 2 and the entry unread: 2 is next.
+#[test]
+fn a_volume_above_comes_before_the_entry() {
+    let s = shelf_with_chapters(&[(&[1, 2], &[1])]);
+    let conn = s.library.conn();
+    position(&conn, s.v(1), true, T1);
+
+    assert_eq!(nexts(&conn, &Access::Every), [next(s.v(2), T1)]);
+}
+
+/// 2, the last volume, finished: the entry is next until the reader holds a
+/// position on it, finished or mid-way, and then the series has no next.
+#[test]
+fn an_entry_holding_a_position_is_never_next() {
+    let s = shelf_with_chapters(&[(&[1, 2], &[1])]);
+    let conn = s.library.conn();
+    position(&conn, s.v(2), true, T1);
+    assert_eq!(
+        nexts(&conn, &Access::Every),
+        [next(s.entry(), T1)],
+        "the fixture: the entry unread is next"
+    );
+
+    for to_end in [true, false] {
+        conn.execute("DELETE FROM progress WHERE work_id = ?1", [s.entry()])
+            .expect("clears the entry's position");
+        position(&conn, s.entry(), to_end, T2);
+        let newest = newest_positions(&conn, 1).expect("reads the positions");
+        assert_eq!(
+            finished(&conn, &Access::Every, &newest)
+                .expect("reads the finished works")
+                .contains(&s.entry()),
+            to_end,
+            "the fixture: the entry finished: {to_end}"
+        );
+        assert_eq!(
+            nexts(&conn, &Access::Every),
+            Vec::<Next>::new(),
+            "the entry finished: {to_end}"
+        );
+    }
+}
+
+/// The entry's one file sits in a directory the account is not granted, so
+/// the entry does not exist here: after 2, the last volume, nothing is next,
+/// where the whole library is offered the entry.
+#[test]
+fn an_entry_the_grant_hides_is_not_next() {
+    let s = shelf_with_chapters(&[(&[1, 2], &[]), (&[], &[1])]);
+    let conn = s.library.conn();
+    position(&conn, s.v(2), true, T1);
+
+    assert_eq!(
+        nexts(&conn, &Access::roots(vec![s.roots[0]])),
+        Vec::<Next>::new(),
+        "granted the volumes' directory only"
+    );
+    assert_eq!(
+        nexts(&conn, &Access::Every),
+        [next(s.entry(), T1)],
+        "the whole library"
+    );
+}
+
+/// c001 in the granted directory and c002, first seen at T2, after the read
+/// at T1, in the other: the grant sees c001 alone, so the entry is next by the
+/// read, where the whole library sees c002 arrive.
+#[test]
+fn a_file_the_grant_hides_does_not_date_the_entry() {
+    let s = shelf_with_chapters(&[(&[1, 2], &[1]), (&[], &[2])]);
+    let conn = s.library.conn();
+    position(&conn, s.v(2), true, T1);
+    chapter_seen(&conn, &s, 1, 2, T2);
+
+    assert_eq!(
+        nexts(&conn, &Access::roots(vec![s.roots[0]])),
+        [next(s.entry(), T1)],
+        "granted c001's directory only"
+    );
+    assert_eq!(
+        nexts(&conn, &Access::Every),
+        [next(s.entry(), T2)],
+        "the whole library"
+    );
+}
+
+/// Libraries Manga and Other each reach one of the series' loose chapters,
+/// so the series holds an entry for each (O837). 2 finished: with neither
+/// entry read, the first in series order the account sees is the one next;
+/// while the reader holds a position on either, neither is.
+#[test]
+fn no_entry_is_next_while_the_reader_is_in_any_of_the_series_entries() {
+    let s = shelf_across_libraries(&[
+        ("Manga", &[1, 2], &[]),
+        ("Manga", &[], &[1]),
+        ("Other", &[], &[2]),
+    ]);
+    let conn = s.library.conn();
+    // Neither entry carries a number, so series order is id order.
+    let mut in_order = [1, 2].map(|directory| {
+        let root = s.roots[directory];
+        (entry_in(&conn, root), root)
+    });
+    in_order.sort_unstable();
+    let [(first, _), (second, second_root)] = in_order;
+    position(&conn, s.v(2), true, T1);
+
+    assert_eq!(
+        nexts(&conn, &Access::Every),
+        [next(first, T1)],
+        "neither read: the first"
+    );
+    assert_eq!(
+        nexts(&conn, &Access::roots(vec![s.roots[0], second_root])),
+        [next(second, T1)],
+        "neither read, the first outside the grant: the second"
+    );
+    for (read, which) in [(first, "first"), (second, "second")] {
+        conn.execute(
+            "DELETE FROM progress WHERE work_id IN (?1, ?2)",
+            [first, second],
+        )
+        .expect("clears the entries' positions");
+        position(&conn, read, false, T2);
+        assert_eq!(
+            nexts(&conn, &Access::Every),
+            Vec::<Next>::new(),
+            "the {which} entry mid-way"
+        );
+    }
+}
+
+/// One work with `en` and `raw` editions, a volume file each, `raw`'s first
+/// seen at T1 and `en`'s at T2: named, `raw` dates the work by its own file;
+/// unnamed, any edition does, so by `en`'s.
+#[test]
+fn a_newer_file_in_another_edition_dates_a_work_only_when_no_edition_is_named() {
+    let (library, en_root, raw_root, _en, _raw) = crate::browse::tests::two_root_library();
+    let conn = library.conn();
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |row| row.get(0))
+        .expect("the one work");
+    for (root, at) in [(raw_root, T1), (en_root, T2)] {
+        let dated = conn
+            .execute(
+                "UPDATE scan_entry SET first_seen = ?1
+                  WHERE root_id = ?2 AND rel_path = 'Series/Series - v01'",
+                rusqlite::params![at, root],
+            )
+            .expect("dates the volume's file");
+        assert_eq!(dated, 1, "the fixture: the volume's scan row in {root}");
+    }
+
+    let arrival = |key: Option<&str>| {
+        arrived(&conn, &Access::Every, &[(work, key.map(str::to_owned))])
+            .expect("reads the arrival")
+    };
+    assert_eq!(
+        arrival(Some("raw")),
+        HashMap::from([(work, T1.to_owned())]),
+        "raw named: en's newer file is ignored"
+    );
+    assert_eq!(
+        arrival(None),
+        HashMap::from([(work, T2.to_owned())]),
+        "none named: en's newer file counts"
+    );
 }
