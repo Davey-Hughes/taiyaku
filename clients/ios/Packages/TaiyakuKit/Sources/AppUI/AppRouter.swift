@@ -404,7 +404,7 @@ public final class AppEnvironment {
     @ObservationIgnored private var credentialsCache: [String: CachedSourceAuth] = [:]
     @ObservationIgnored private var activePendingProgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var activeRefreshCount: Int = 0
-    @ObservationIgnored private var isRefreshingAllSources: Bool = false
+    @ObservationIgnored private var activeRefreshAllTask: Task<Void, Never>?
     @ObservationIgnored private var inFlightEPUBCacheTasks: [String: InFlightEPUBCacheDownload] = [:]
 
     public init(
@@ -803,14 +803,54 @@ public final class AppEnvironment {
         reloadFromStore()
     }
 
-    public func refreshAllSources() async {
-        guard !isRefreshingAllSources else { return }
-        isRefreshingAllSources = true
-        beginRefresh()
-        defer {
-            isRefreshingAllSources = false
-            endRefresh()
+    /// Returns `true` when an error represents Swift concurrency or `URLSession` task cancellation.
+    nonisolated public static func isCancellationError(_ error: Error) -> Bool {
+        var stack: [Error] = [error]
+        var remainingSteps = 16
+        while let current = stack.popLast(), remainingSteps > 0 {
+            remainingSteps -= 1
+            if current is CancellationError {
+                return true
+            }
+            if let urlError = current as? URLError, urlError.code == .cancelled {
+                return true
+            }
+            let nsError = current as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                return true
+            }
+            if nsError.domain == String(reflecting: CancellationError.self) {
+                return true
+            }
+            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+                stack.append(underlying)
+            }
+            for underlying in nsError.underlyingErrors {
+                stack.append(underlying)
+            }
         }
+        return false
+    }
+
+    public func refreshAllSources() async {
+        let task: Task<Void, Never>
+        if let existing = activeRefreshAllTask {
+            task = existing
+        } else {
+            let newTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.activeRefreshAllTask = nil }
+                await self.runRefreshAllSources()
+            }
+            activeRefreshAllTask = newTask
+            task = newTask
+        }
+        await task.value
+    }
+
+    private func runRefreshAllSources() async {
+        beginRefresh()
+        defer { endRefresh() }
 
         let currentSources = sources
         var firstError: String?
@@ -818,7 +858,7 @@ public final class AppEnvironment {
             do {
                 try await refreshSourceInternal(source)
             } catch {
-                if firstError == nil {
+                if !Self.isCancellationError(error), firstError == nil {
                     firstError = "\(source.name): \(error.localizedDescription)"
                 }
             }
@@ -851,6 +891,7 @@ public final class AppEnvironment {
         do {
             try await refreshSource(source)
         } catch {
+            guard !Self.isCancellationError(error) else { return }
             lastErrorMessage = "\(source.name): \(error.localizedDescription)"
         }
     }
