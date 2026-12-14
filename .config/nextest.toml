@@ -19,8 +19,10 @@
 # fingerprint pass for at most `test_support::SETTLE`, and a wait that runs out
 # fails naming what it waited for. A kill at or before `SETTLE` ends the test
 # first, so the run shows a bare `TIMEOUT` with nothing to say which wait hung.
-# Three periods put the kill at 90 s, past it; lowering `terminate-after`, or
-# raising `SETTLE` to meet it, loses the message.
+# `test_support::HOLD_THE_SHARED_CONNECTION`, how long a test's holder keeps
+# the shared connection before it gives up, is bounded the same way. Three
+# periods put the kill at 90 s, past both; lowering `terminate-after`, or
+# raising either to meet it, loses the message.
 #
 # `report_the_argon2_cost` is `#[ignore]`d: it is a measurement tool that
 # asserts nothing, and it has no business spending the budget a timeout is
