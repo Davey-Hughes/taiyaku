@@ -7,7 +7,7 @@ const ICO_FILE = 'favicon.ico'
 const ICO_SIZES = [16, 32, 48] as const
 
 /** Rasterize each frame at its native size so the smallest keeps its detail. */
-function faviconIco(svg: string): Buffer {
+export function faviconIco(svg: string): Buffer {
   const frames = ICO_SIZES.map((size) => ({
     size,
     data: new Resvg(svg, { fitTo: { mode: 'width', value: size } }).render().asPng(),
