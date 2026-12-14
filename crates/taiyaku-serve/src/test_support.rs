@@ -931,19 +931,32 @@ impl crate::PageSource for GatedSource {
 
 /// What a [`GatedSource`] waits on, until [`Gate::open`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Gate(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+pub(crate) struct Gate(
+    std::sync::Arc<(
+        std::sync::Mutex<bool>,
+        std::sync::Condvar,
+        std::sync::atomic::AtomicBool,
+    )>,
+);
 
 impl Gate {
     pub(crate) fn open(&self) {
-        let (open, opened) = &*self.0;
+        let (open, opened, _) = &*self.0;
         *open
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         opened.notify_all();
     }
 
+    /// Whether a read has come to the gate, open or shut, so a test can see
+    /// a read begin without counting a queue other tests share.
+    pub(crate) fn reached(&self) -> bool {
+        self.0.2.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn wait(&self) {
-        let (open, opened) = &*self.0;
+        let (open, opened, reached) = &*self.0;
+        reached.store(true, std::sync::atomic::Ordering::SeqCst);
         let guard = open
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

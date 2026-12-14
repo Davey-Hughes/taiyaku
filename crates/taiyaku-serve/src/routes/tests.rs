@@ -14570,6 +14570,93 @@ async fn a_page_whose_remembered_size_fits_is_sent_as_stored_without_a_permit() 
     );
 }
 
+/// A page whose tile or OPDS cover was made is then sent as stored at a width
+/// it fits, by the size that decode remembered: no header read and no cache
+/// probe. A resized page planted in the cache at that width shows which path
+/// answered, since a probe would send it.
+#[tokio::test]
+async fn a_page_whose_tile_or_cover_was_made_is_sent_by_its_remembered_size() {
+    for (made, page) in [
+        ("/api/works/w/a/pages/1/thumb", 1),
+        ("/opds/v1.2/works/w/a/cover", 0),
+    ] {
+        let sha = format!("tile-then-page-{page}");
+        let (state, _fixture) = crate::test_support::state_with_tall_pages_hashed(&sha);
+        let planted = crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha, page, 900);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, crate::test_support::marked_jpeg(8, 8)).unwrap();
+        let app = build_router(state);
+
+        let (status, _, _) = fetch(&app, made, None).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        assert_eq!(
+            crate::cover::cached_dimensions(&sha, page),
+            Some((600, 900)),
+            "{made}: the size its header gives"
+        );
+
+        let (status, headers, body) =
+            fetch(&app, &format!("/api/works/w/a/pages/{page}?w=900"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "image/png",
+            "{made}: as stored"
+        );
+        assert_eq!(long_edge_of(&body), 900, "{made}: the page, not the cache");
+    }
+}
+
+/// A library cover takes its permit before it reads page 0 even when the
+/// page's size is remembered to fit, as a cold one does, so a grid of covers
+/// reads its pages only as permits come free.
+///
+/// Page 0's read is watched at its gate while every permit is held, so no
+/// other test in the process can hand the cover one: a cover that read before
+/// it queued reaches the gate then. The page is too large for the cover, so it
+/// is resized under that one permit and never queues twice inside another
+/// test's count; sent by its remembered size, it would be the stored PNG.
+#[tokio::test]
+async fn a_cover_whose_page_size_is_remembered_queues_before_it_reads() {
+    let (state, _fixture, gate) =
+        crate::test_support::state_with_tall_pages_gated_at_page_0("cover-remembered-to-fit");
+    crate::cover::remember_dimensions("cover-remembered-to-fit", 0, (96, 128));
+    let app = build_router(state);
+    let held = crate::test_support::HeldPermits::every();
+    let cover = tokio::spawn(fetch_owned(app, "/api/works/w/a/pages/0/thumb?w=256"));
+
+    let read_while_held = reaches(&gate).await;
+    drop(held);
+    gate.open();
+    let (status, headers, _) = cover.await.unwrap();
+
+    assert!(!read_while_held, "the cover read page 0 before it queued");
+    assert!(gate.reached(), "the cover answered without reading page 0");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg", "resized");
+}
+
+/// Whether a read reaches `gate` within a second: a read that needs no permit
+/// comes at once, and other tests wait out the bound for the permits the
+/// caller holds.
+async fn reaches(gate: &crate::test_support::Gate) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !gate.reached() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// [`fetch`] on a router it owns, for a request spawned onto its own task.
+async fn fetch_owned(
+    router: axum::Router,
+    uri: &'static str,
+) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+    fetch(&router, uri, None).await
+}
+
 /// `uri` asked with `Accept-Encoding: gzip`, as every browser asks.
 async fn fetch_accepting_gzip(
     router: &axum::Router,

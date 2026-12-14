@@ -1290,7 +1290,7 @@ fn channel(v: u32) -> u8 {
 /// as `sidecar.md` specifies. The second member's entries have to be
 /// real, decodable images (like `cover::tests::real_page_bytes`) rather
 /// than the shared fixture's plain-ASCII placeholders, because this test
-/// exercises the cover route all the way through `thumbnail`'s decode.
+/// exercises the cover route all the way through `thumbnail_at`'s decode.
 fn work_with_a_pageless_first_member(dir: &std::path::Path) -> crate::Work {
     use std::io::Write;
 
