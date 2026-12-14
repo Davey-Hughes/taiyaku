@@ -178,6 +178,103 @@ public struct SourceEditorDraft: Sendable, Hashable {
     }
 }
 
+/// Resolved initial form state and lifecycle flags for `SourceEditorSheet`.
+public struct SourceEditorInitialState: Sendable, Equatable {
+    public let name: String
+    public let urlText: String
+    public let authMode: SourceAuthMode
+    public let apiKey: String
+    public let username: String
+    public let password: String
+    public let deviceKeyName: String
+    public let shouldPrefillExistingCredentials: Bool
+    public let shouldAutoTestOnAppear: Bool
+
+    public init(
+        name: String,
+        urlText: String,
+        authMode: SourceAuthMode,
+        apiKey: String,
+        username: String,
+        password: String,
+        deviceKeyName: String,
+        shouldPrefillExistingCredentials: Bool,
+        shouldAutoTestOnAppear: Bool
+    ) {
+        self.name = name
+        self.urlText = urlText
+        self.authMode = authMode
+        self.apiKey = apiKey
+        self.username = username
+        self.password = password
+        self.deviceKeyName = deviceKeyName
+        self.shouldPrefillExistingCredentials = shouldPrefillExistingCredentials
+        self.shouldAutoTestOnAppear = shouldAutoTestOnAppear
+    }
+
+    public static func resolve(
+        kind: SourceKind,
+        existingSource: Source?,
+        initialDraft: SourceEditorDraft?,
+        incomingConnectPayload: TaiyakuConnectPayload?
+    ) -> SourceEditorInitialState {
+        if let existingSource {
+            if let payload = incomingConnectPayload {
+                return SourceEditorInitialState(
+                    name: existingSource.name,
+                    urlText: existingSource.baseURL?.absoluteString ?? payload.serverURL?.absoluteString ?? "",
+                    authMode: .apiKey,
+                    apiKey: payload.apiKey,
+                    username: "",
+                    password: "",
+                    deviceKeyName: "",
+                    shouldPrefillExistingCredentials: false,
+                    shouldAutoTestOnAppear: true
+                )
+            }
+            return SourceEditorInitialState(
+                name: existingSource.name,
+                urlText: existingSource.baseURL?.absoluteString ?? "",
+                authMode: SourceEditorDraft.defaultAuthMode(for: kind),
+                apiKey: "",
+                username: "",
+                password: "",
+                deviceKeyName: "",
+                shouldPrefillExistingCredentials: true,
+                shouldAutoTestOnAppear: false
+            )
+        }
+
+        let baseDraft = initialDraft ?? .empty(for: kind)
+        if let payload = incomingConnectPayload {
+            let applied = baseDraft.applyingConnectPayload(payload)
+            return SourceEditorInitialState(
+                name: applied.name,
+                urlText: applied.urlText,
+                authMode: applied.authMode,
+                apiKey: applied.apiKey,
+                username: applied.username,
+                password: applied.password,
+                deviceKeyName: applied.deviceKeyName,
+                shouldPrefillExistingCredentials: false,
+                shouldAutoTestOnAppear: true
+            )
+        }
+
+        return SourceEditorInitialState(
+            name: baseDraft.name,
+            urlText: baseDraft.urlText,
+            authMode: baseDraft.authMode,
+            apiKey: baseDraft.apiKey,
+            username: baseDraft.username,
+            password: baseDraft.password,
+            deviceKeyName: baseDraft.deviceKeyName,
+            shouldPrefillExistingCredentials: false,
+            shouldAutoTestOnAppear: false
+        )
+    }
+}
+
 /// Injectable secret storage abstraction so the app shell can wire iOS Keychain without `AppUI`
 /// coupling directly to Security framework APIs.
 public protocol CredentialProvider: Sendable {
@@ -336,6 +433,26 @@ public struct TaiyakuReaderPreparation: Sendable {
     }
 }
 
+/// Pending `taiyaku://connect` deep-link request queued for user confirmation in the source editor.
+public struct PendingConnectRequest: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let payload: TaiyakuConnectPayload
+    public let existingSource: Source?
+    public let draft: SourceEditorDraft
+
+    public init(
+        id: UUID = UUID(),
+        payload: TaiyakuConnectPayload,
+        existingSource: Source?,
+        draft: SourceEditorDraft
+    ) {
+        self.id = id
+        self.payload = payload
+        self.existingSource = existingSource
+        self.draft = draft
+    }
+}
+
 /// Central observable application state coordinating storage, sync, downloads, and reader launch.
 @MainActor
 @Observable
@@ -370,6 +487,14 @@ public final class AppEnvironment {
     public var activeReaderSession: ReaderSession?
     public var progressSyncDebounceInterval: Duration
     public private(set) var sourceEditorDrafts: [SourceKind: SourceEditorDraft] = [:]
+    public var pendingConnectRequest: PendingConnectRequest?
+    public private(set) var deferredConnectRequest: PendingConnectRequest?
+    public private(set) var modalDismissGeneration: UInt64 = 0
+    public private(set) var activeChildModalIDs: Set<UUID> = []
+    public private(set) var isAwaitingReaderDismiss: Bool = false
+    public private(set) var isAwaitingConnectSheetDismiss: Bool = false
+    public private(set) var isAwaitingRootAlertDismiss: Bool = false
+    public var rootAlertDismissDelay: Duration = .milliseconds(350)
 
     public func sourceEditorDraft(for kind: SourceKind) -> SourceEditorDraft {
         sourceEditorDrafts[kind] ?? .empty(for: kind)
@@ -391,6 +516,237 @@ public final class AppEnvironment {
         sourceEditorDrafts.removeValue(forKey: kind)
     }
 
+    // MARK: - Deep Link Routing
+
+    /// Normalizes a server URL into a canonical comparison key for matching existing Taiyaku sources.
+    public nonisolated static func normalizedServerURLKey(_ url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let scheme = components.scheme?.lowercased(),
+              !scheme.isEmpty,
+              let host = components.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return nil
+        }
+
+        let portSuffix: String
+        if let port = components.port,
+           !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+        {
+            portSuffix = ":\(port)"
+        } else {
+            portSuffix = ""
+        }
+
+        var path = components.percentEncodedPath
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+
+        let querySuffix: String
+        if let query = components.percentEncodedQuery, !query.isEmpty {
+            querySuffix = "?\(query)"
+        } else {
+            querySuffix = ""
+        }
+
+        return "\(scheme)://\(host)\(portSuffix)\(path)\(querySuffix)"
+    }
+
+    /// Finds the first configured `.taiyaku` source whose `baseURL` matches `serverURL` after normalization.
+    public func matchingTaiyakuSource(for serverURL: URL) -> Source? {
+        guard let targetKey = Self.normalizedServerURLKey(serverURL) else {
+            return nil
+        }
+        return sources.first { source in
+            guard source.kind == .taiyaku, let baseURL = source.baseURL else {
+                return false
+            }
+            return Self.normalizedServerURLKey(baseURL) == targetKey
+        }
+    }
+
+    /// Whether `RootNavigationView` can safely present the root error alert without colliding
+    /// with active or dismissing covers, connect sheets, root alerts, or child modal sheets.
+    public var canPresentRootAlert: Bool {
+        lastErrorMessage != nil
+            && activeReaderSession == nil
+            && pendingConnectRequest == nil
+            && deferredConnectRequest == nil
+            && !isAwaitingReaderDismiss
+            && !isAwaitingConnectSheetDismiss
+            && !isAwaitingRootAlertDismiss
+            && activeChildModalIDs.isEmpty
+    }
+
+    /// Registers an active child modal sheet so root deep-link sheets and alerts wait until it dismisses.
+    public func registerChildModal(_ id: UUID) {
+        activeChildModalIDs.insert(id)
+    }
+
+    /// Unregisters a child modal sheet after dismissal and promotes any deferred connect request.
+    public func unregisterChildModal(_ id: UUID) {
+        activeChildModalIDs.remove(id)
+        presentDeferredConnectRequestIfNeeded()
+    }
+
+    func registerChildModal(into slot: inout UUID?) {
+        guard slot == nil else { return }
+        let id = UUID()
+        slot = id
+        registerChildModal(id)
+    }
+
+    func unregisterChildModal(from slot: inout UUID?) {
+        guard let id = slot else { return }
+        slot = nil
+        unregisterChildModal(id)
+    }
+
+    /// Arms reader dismissal tracking when `RootNavigationView` presents `activeReaderSession`.
+    public func didPresentReaderSession() {
+        isAwaitingReaderDismiss = true
+    }
+
+    /// Marks the full-screen reader cover dismissal complete and promotes any deferred connect request.
+    public func didDismissReaderSession() {
+        isAwaitingReaderDismiss = false
+        presentDeferredConnectRequestIfNeeded()
+    }
+
+    /// Arms connect sheet dismissal tracking when `RootNavigationView` presents `pendingConnectRequest`.
+    public func didPresentConnectSheet() {
+        isAwaitingConnectSheetDismiss = true
+    }
+
+    /// Marks the root connect sheet dismissal complete and promotes any deferred connect request.
+    public func didDismissConnectSheet() {
+        isAwaitingConnectSheetDismiss = false
+        presentDeferredConnectRequestIfNeeded()
+    }
+
+    /// Marks root error alert dismissal complete and promotes any deferred connect request.
+    public func didDismissRootAlert() {
+        rootAlertDismissTask?.cancel()
+        rootAlertDismissTask = nil
+        isAwaitingRootAlertDismiss = false
+        presentDeferredConnectRequestIfNeeded()
+    }
+
+    private func scheduleRootAlertDismissCompletion() {
+        rootAlertDismissTask?.cancel()
+        let delay = rootAlertDismissDelay
+        rootAlertDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.didDismissRootAlert()
+        }
+    }
+
+    /// Routes an incoming `taiyaku://` deep link into a pending or deferred connect confirmation request.
+    @discardableResult
+    public func handleIncomingURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "taiyaku" else {
+            return false
+        }
+
+        let payload: TaiyakuConnectPayload
+        let serverURL: URL
+        do {
+            let parsed = try TaiyakuConnectPayload.parse(url.absoluteString)
+            guard let parsedServerURL = parsed.serverURL else {
+                throw TaiyakuConnectPayloadError.invalidServerURL
+            }
+            payload = parsed
+            serverURL = parsedServerURL
+        } catch {
+            deferredConnectRequest = nil
+            if activeReaderSession != nil {
+                isAwaitingReaderDismiss = true
+                activeReaderSession = nil
+            }
+            if pendingConnectRequest != nil {
+                isAwaitingConnectSheetDismiss = true
+                pendingConnectRequest = nil
+            }
+            if !activeChildModalIDs.isEmpty {
+                modalDismissGeneration &+= 1
+            }
+            lastErrorMessage = error.localizedDescription
+            return true
+        }
+
+        let wasShowingRootAlert = canPresentRootAlert
+        lastErrorMessage = nil
+        if wasShowingRootAlert {
+            isAwaitingRootAlertDismiss = true
+            scheduleRootAlertDismissCompletion()
+        }
+
+        let existingSource = matchingTaiyakuSource(for: serverURL)
+        let draft: SourceEditorDraft
+        if let existingSource {
+            draft = SourceEditorDraft(
+                name: existingSource.name,
+                urlText: existingSource.baseURL?.absoluteString ?? serverURL.absoluteString,
+                authMode: .apiKey,
+                apiKey: payload.apiKey
+            )
+        } else {
+            draft = SourceEditorDraft.empty(for: .taiyaku).applyingConnectPayload(payload)
+        }
+
+        let request = PendingConnectRequest(
+            payload: payload,
+            existingSource: existingSource,
+            draft: draft
+        )
+
+        let isConnectSheetDismissing = isAwaitingConnectSheetDismiss && pendingConnectRequest == nil
+
+        if activeChildModalIDs.isEmpty {
+            selectedTab = .sources
+        }
+        if activeReaderSession != nil
+            || isAwaitingReaderDismiss
+            || isConnectSheetDismissing
+            || isAwaitingRootAlertDismiss
+            || !activeChildModalIDs.isEmpty
+            || deferredConnectRequest != nil
+        {
+            deferredConnectRequest = request
+            if activeReaderSession != nil {
+                isAwaitingReaderDismiss = true
+                activeReaderSession = nil
+            }
+            if !activeChildModalIDs.isEmpty {
+                modalDismissGeneration &+= 1
+            }
+        } else {
+            deferredConnectRequest = nil
+            pendingConnectRequest = request
+        }
+        return true
+    }
+
+    /// Promotes any deferred connect request once all active or dismissing modals have cleared.
+    public func presentDeferredConnectRequestIfNeeded() {
+        guard activeReaderSession == nil,
+              !isAwaitingReaderDismiss,
+              !isAwaitingConnectSheetDismiss,
+              !isAwaitingRootAlertDismiss,
+              activeChildModalIDs.isEmpty,
+              pendingConnectRequest == nil,
+              let deferred = deferredConnectRequest
+        else {
+            return
+        }
+        selectedTab = .sources
+        deferredConnectRequest = nil
+        pendingConnectRequest = deferred
+    }
+
+    @ObservationIgnored private var rootAlertDismissTask: Task<Void, Never>?
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let urlSession: URLSession
     @ObservationIgnored private var progressSyncTasks: [String: Task<Void, Never>] = [:]
@@ -2736,15 +3092,50 @@ public struct RootNavigationView: View {
         }
         .environment(environment)
         .tint(TaiyakuTheme.accent)
-        .fullScreenCover(item: $environment.activeReaderSession) { session in
+        .fullScreenCover(
+            item: $environment.activeReaderSession,
+            onDismiss: {
+                environment.didDismissReaderSession()
+            }
+        ) { session in
             ReaderPresentationView(session: session)
                 .environment(environment)
+        }
+        .onChange(of: environment.activeReaderSession != nil, initial: true) { _, isPresented in
+            if isPresented {
+                environment.didPresentReaderSession()
+            }
+        }
+        .sheet(
+            item: $environment.pendingConnectRequest,
+            onDismiss: {
+                environment.didDismissConnectSheet()
+            }
+        ) { request in
+            SourceEditorSheet(
+                kind: .taiyaku,
+                existingSource: request.existingSource,
+                initialDraft: request.draft,
+                incomingConnectPayload: request.payload,
+                persistsDraft: false
+            )
+            .id(request.id)
+            .environment(environment)
+        }
+        .onChange(of: environment.pendingConnectRequest != nil, initial: true) { _, isPresented in
+            if isPresented {
+                environment.didPresentConnectSheet()
+            }
         }
         .alert(
             "Something Went Wrong",
             isPresented: Binding(
-                get: { environment.lastErrorMessage != nil },
-                set: { if !$0 { environment.lastErrorMessage = nil } }
+                get: { environment.canPresentRootAlert },
+                set: { isPresented in
+                    if !isPresented, environment.canPresentRootAlert {
+                        environment.lastErrorMessage = nil
+                    }
+                }
             )
         ) {
             Button("OK", role: .cancel) {
@@ -3365,6 +3756,99 @@ private struct ReaderPresentationView: View {
             loadError = "Could not load OPDS stream. \(error.localizedDescription)"
             isAwaitingHydration = false
         }
+    }
+}
+
+extension View {
+    /// Coordinates a child `.sheet(item:)` with `AppEnvironment` so incoming deep links and root alerts
+    /// dismiss the child modal and wait for its UIKit dismissal before presenting root UI.
+    @MainActor
+    func coordinatedChildSheet<Item: Identifiable, SheetContent: View>(
+        item: Binding<Item?>,
+        activeModalID: Binding<UUID?>,
+        environment: AppEnvironment,
+        @ViewBuilder content: @escaping (Item) -> SheetContent
+    ) -> some View {
+        sheet(
+            item: item,
+            onDismiss: {
+                environment.unregisterChildModal(from: &activeModalID.wrappedValue)
+            },
+            content: content
+        )
+        .onChange(of: item.wrappedValue != nil) { _, isPresented in
+            if isPresented {
+                environment.registerChildModal(into: &activeModalID.wrappedValue)
+            }
+        }
+        .onChange(of: environment.modalDismissGeneration) { _, _ in
+            item.wrappedValue = nil
+        }
+        .onDisappear {
+            item.wrappedValue = nil
+            environment.unregisterChildModal(from: &activeModalID.wrappedValue)
+        }
+    }
+
+    /// Coordinates a child modal lacking an `onDismiss` callback (such as `.fileImporter` or `.alert`)
+    /// with `AppEnvironment` so incoming deep links dismiss it and wait one UIKit transition beat
+    /// before switching tabs or presenting root UI.
+    @MainActor
+    func coordinatedChildModal(
+        isPresented: Binding<Bool>,
+        activeModalID: Binding<UUID?>,
+        environment: AppEnvironment?,
+        dismissDelay: Duration = .milliseconds(350)
+    ) -> some View {
+        modifier(
+            CoordinatedChildModalModifier(
+                isPresented: isPresented,
+                activeModalID: activeModalID,
+                environment: environment,
+                dismissDelay: dismissDelay
+            )
+        )
+    }
+}
+
+@MainActor
+private struct CoordinatedChildModalModifier: ViewModifier {
+    @Binding var isPresented: Bool
+    @Binding var activeModalID: UUID?
+    let environment: AppEnvironment?
+    let dismissDelay: Duration
+
+    @State private var unregisterTask: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isPresented, initial: true) { _, presented in
+                guard let environment else { return }
+                unregisterTask?.cancel()
+                unregisterTask = nil
+                if presented {
+                    environment.registerChildModal(into: &activeModalID)
+                } else if activeModalID != nil {
+                    let delay = dismissDelay
+                    unregisterTask = Task { @MainActor in
+                        try? await Task.sleep(for: delay)
+                        guard !Task.isCancelled else { return }
+                        environment.unregisterChildModal(from: &activeModalID)
+                        unregisterTask = nil
+                    }
+                }
+            }
+            .onChange(of: environment?.modalDismissGeneration ?? 0) { _, _ in
+                if isPresented {
+                    isPresented = false
+                }
+            }
+            .onDisappear {
+                unregisterTask?.cancel()
+                unregisterTask = nil
+                isPresented = false
+                environment?.unregisterChildModal(from: &activeModalID)
+            }
     }
 }
 #endif

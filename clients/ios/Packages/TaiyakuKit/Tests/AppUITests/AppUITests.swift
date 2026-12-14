@@ -4246,6 +4246,683 @@ struct AppUITests {
         #expect(FileManager.default.fileExists(atPath: inFlightTemp.path))
         #expect(FileManager.default.fileExists(atPath: downloadedEPUB.path))
     }
+
+    // MARK: - Connect Deep-Link Tests
+
+    @Test("handleIncomingURL prepares add-source request without auto-saving or clobbering existing draft")
+    @MainActor
+    func testHandleIncomingConnectURLPreparesAddWithoutAutoSavingOrClobberingDraft() throws {
+        let db = try DatabaseManager.inMemory()
+        let creds = RecordingCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
+        let manualDraft = SourceEditorDraft(
+            name: "Manual Draft",
+            urlText: "https://manual.example.com",
+            authMode: .basic,
+            username: "alice",
+            password: "secret",
+            deviceKeyName: "My iPad"
+        )
+        env.saveSourceEditorDraft(manualDraft, for: .taiyaku)
+
+        let url = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_deep_01")!
+        let handled = env.handleIncomingURL(url)
+
+        #expect(handled == true)
+        #expect(env.selectedTab == .sources)
+        #expect(env.sources.isEmpty)
+        #expect(creds.savedEntries.isEmpty)
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.sourceEditorDraft(for: .taiyaku) == manualDraft)
+
+        let request = try #require(env.pendingConnectRequest)
+        #expect(request.existingSource == nil)
+        #expect(request.payload.apiKey == "tyk_deep_01")
+        #expect(request.payload.serverURL?.absoluteString == "https://taiyaku.example.com")
+        #expect(request.draft.name == "taiyaku.example.com")
+        #expect(request.draft.urlText == "https://taiyaku.example.com")
+        #expect(request.draft.authMode == .apiKey)
+        #expect(request.draft.apiKey == "tyk_deep_01")
+    }
+
+    @Test("handleIncomingURL matches existing Taiyaku source by normalized server URL")
+    @MainActor
+    func testHandleIncomingConnectURLMatchesExistingTaiyakuSourceByNormalizedURL() throws {
+        let db = try DatabaseManager.inMemory()
+        let creds = RecordingCredentialProvider()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
+
+        _ = try env.saveSource(
+            kind: .opds,
+            name: "OPDS Mirror",
+            baseURL: URL(string: "https://taiyaku.example.com")!,
+            sourceCredentials: nil
+        )
+        _ = try env.saveSource(
+            kind: .taiyaku,
+            name: "Alt Port",
+            baseURL: URL(string: "https://taiyaku.example.com:8080")!,
+            sourceCredentials: .apiKey("tyk_port_8080")
+        )
+        _ = try env.saveSource(
+            kind: .taiyaku,
+            name: "Subpath",
+            baseURL: URL(string: "https://taiyaku.example.com/sub")!,
+            sourceCredentials: .apiKey("tyk_subpath")
+        )
+        let homeSource = try env.saveSource(
+            kind: .taiyaku,
+            name: "Home Server",
+            baseURL: URL(string: "https://taiyaku.example.com/")!,
+            sourceCredentials: .apiKey("tyk_old_key")
+        )
+        let savedCountBefore = creds.savedEntries.count
+
+        let url = URL(string: "taiyaku://connect?url=HTTPS%3A%2F%2FTAIYAKU.EXAMPLE.COM%3A443%2F&key=tyk_rotate_02")!
+        let handled = env.handleIncomingURL(url)
+
+        #expect(handled == true)
+        let request = try #require(env.pendingConnectRequest)
+        #expect(request.existingSource?.id == homeSource.id)
+        #expect(request.draft.name == "Home Server")
+        #expect(request.draft.urlText == "https://taiyaku.example.com/")
+        #expect(request.draft.authMode == .apiKey)
+        #expect(request.draft.apiKey == "tyk_rotate_02")
+        #expect(request.payload.apiKey == "tyk_rotate_02")
+        #expect(env.credentials(for: homeSource) == .apiKey("tyk_old_key"))
+        #expect(creds.savedEntries.count == savedCountBefore)
+
+        // Default HTTP port 80 and non-default port 8080 normalization checks.
+        #expect(
+            AppEnvironment.normalizedServerURLKey(URL(string: "http://lan.local:80/")!)
+                == AppEnvironment.normalizedServerURLKey(URL(string: "http://lan.local")!)
+        )
+        #expect(
+            AppEnvironment.normalizedServerURLKey(URL(string: "https://taiyaku.example.com:8080")!)
+                != AppEnvironment.normalizedServerURLKey(URL(string: "https://taiyaku.example.com")!)
+        )
+        let lanSource = try env.saveSource(
+            kind: .taiyaku,
+            name: "LAN Server",
+            baseURL: URL(string: "http://lan.local")!,
+            sourceCredentials: .apiKey("tyk_lan")
+        )
+        #expect(env.matchingTaiyakuSource(for: URL(string: "http://lan.local:80/")!)?.id == lanSource.id)
+        #expect(env.matchingTaiyakuSource(for: URL(string: "https://taiyaku.example.com:8080")!)?.id != homeSource.id)
+    }
+
+    @Test("handleIncomingURL ignores non-taiyaku schemes and reports malformed taiyaku URLs")
+    @MainActor
+    func testHandleIncomingURLIgnoresNonTaiyakuSchemeAndReportsMalformedTaiyakuURLs() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+
+        let webURL = URL(string: "https://taiyaku.example.com")!
+        #expect(env.handleIncomingURL(webURL) == false)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.lastErrorMessage == nil)
+
+        let malformedURLs = [
+            "taiyaku://unknown",
+            "taiyaku://connect?key=tyk_abc",
+            "taiyaku://connect?url=ftp%3A%2F%2Fexample.com&key=tyk_abc",
+            "taiyaku://connect?url=https%3A%2F%2Fexample.com&key=bad",
+        ]
+        for raw in malformedURLs {
+            env.lastErrorMessage = nil
+            let url = try #require(URL(string: raw))
+            #expect(env.handleIncomingURL(url) == true)
+            #expect(env.pendingConnectRequest == nil)
+            #expect(env.lastErrorMessage != nil)
+        }
+    }
+
+    @Test("handleIncomingURL defers presentation while reader session is open")
+    @MainActor
+    func testHandleIncomingConnectURLDefersPresentationWhileReaderIsOpen() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let edition = Edition(id: "v1:jp", key: "jp", label: "JP", pageCount: 10, isDefault: true, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: "local-1", seriesID: "s1", title: "Vol 1", editions: [edition])
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+        env.selectedTab = .library
+
+        let validURL = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_reader_01")!
+        #expect(env.handleIncomingURL(validURL) == true)
+        #expect(env.selectedTab == .sources)
+        #expect(env.activeReaderSession == nil)
+        #expect(env.isAwaitingReaderDismiss == true)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest != nil)
+
+        // Calling presentDeferredConnectRequestIfNeeded directly while UIKit dismissal is still in-flight must not promote prematurely.
+        env.presentDeferredConnectRequestIfNeeded()
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest != nil)
+
+        env.didDismissReaderSession()
+        #expect(env.isAwaitingReaderDismiss == false)
+        #expect(env.deferredConnectRequest == nil)
+        #expect(env.pendingConnectRequest?.payload.apiKey == "tyk_reader_01")
+    }
+
+    @Test("Child modal registration defers connect presentation, bumps dismiss generation, and promotes on unregister")
+    @MainActor
+    func testChildModalRegistrationDefersConnectPresentationAndBumpsDismissGeneration() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        #expect(env.selectedTab == .library)
+        let modalID1 = UUID()
+        let modalID2 = UUID()
+        env.registerChildModal(modalID1)
+        env.registerChildModal(modalID2)
+        #expect(env.activeChildModalIDs == Set([modalID1, modalID2]))
+
+        let genBefore = env.modalDismissGeneration
+        let url = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_child_01")!
+        #expect(env.handleIncomingURL(url) == true)
+        // Stay on the current tab while child modals dismiss so SwiftUI does not tear down the presenting view prematurely.
+        #expect(env.selectedTab == .library)
+        #expect(env.modalDismissGeneration == genBefore + 1)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest?.payload.apiKey == "tyk_child_01")
+
+        env.presentDeferredConnectRequestIfNeeded()
+        #expect(env.selectedTab == .library)
+        #expect(env.pendingConnectRequest == nil)
+
+        env.unregisterChildModal(modalID1)
+        #expect(env.activeChildModalIDs == Set([modalID2]))
+        #expect(env.selectedTab == .library)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest != nil)
+
+        env.unregisterChildModal(modalID2)
+        #expect(env.activeChildModalIDs.isEmpty)
+        #expect(env.selectedTab == .sources)
+        #expect(env.deferredConnectRequest == nil)
+        #expect(env.pendingConnectRequest?.payload.apiKey == "tyk_child_01")
+    }
+
+    @Test("Malformed taiyaku URL dismisses active modals, gates root alert until dismissal finishes, and valid link clears prior error")
+    @MainActor
+    func testMalformedTaiyakuURLDismissesActiveModalsAndGatesRootAlert() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let edition = Edition(id: "v1:jp", key: "jp", label: "JP", pageCount: 10, isDefault: true, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: "local-1", seriesID: "s1", title: "Vol 1", editions: [edition])
+        let validURL = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_valid_01")!
+        let malformedURL = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=bad")!
+
+        // 1. Reader open: malformed link dismisses reader, clears any deferred request, and gates root alert until didDismissReaderSession().
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+        #expect(env.handleIncomingURL(validURL) == true)
+        #expect(env.deferredConnectRequest != nil)
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+
+        #expect(env.handleIncomingURL(malformedURL) == true)
+        #expect(env.activeReaderSession == nil)
+        #expect(env.isAwaitingReaderDismiss == true)
+        #expect(env.deferredConnectRequest == nil)
+        #expect(env.lastErrorMessage != nil)
+        #expect(env.canPresentRootAlert == false)
+
+        env.didDismissReaderSession()
+        #expect(env.isAwaitingReaderDismiss == false)
+        #expect(env.canPresentRootAlert == true)
+
+        // Valid link while root alert is actively showing clears lastErrorMessage and defers connect sheet
+        // until UIAlertController dismissal finishes (preventing a UIKit presentation collision).
+        #expect(env.handleIncomingURL(validURL) == true)
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.canPresentRootAlert == false)
+        #expect(env.isAwaitingRootAlertDismiss == true)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest?.payload.apiKey == "tyk_valid_01")
+
+        env.didDismissRootAlert()
+        #expect(env.isAwaitingRootAlertDismiss == false)
+        #expect(env.deferredConnectRequest == nil)
+        #expect(env.pendingConnectRequest != nil)
+
+        // 2. Connect sheet open: malformed link dismisses sheet and gates root alert until didDismissConnectSheet().
+        #expect(env.handleIncomingURL(malformedURL) == true)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.isAwaitingConnectSheetDismiss == true)
+        #expect(env.lastErrorMessage != nil)
+        #expect(env.canPresentRootAlert == false)
+
+        env.didDismissConnectSheet()
+        #expect(env.isAwaitingConnectSheetDismiss == false)
+        #expect(env.canPresentRootAlert == true)
+
+        // 3. Child modal open: malformed link bumps dismiss generation and gates root alert until unregisterChildModal(_:).
+        env.lastErrorMessage = nil
+        let childID = UUID()
+        env.registerChildModal(childID)
+        let genBefore = env.modalDismissGeneration
+
+        #expect(env.handleIncomingURL(malformedURL) == true)
+        #expect(env.modalDismissGeneration == genBefore + 1)
+        #expect(env.lastErrorMessage != nil)
+        #expect(env.canPresentRootAlert == false)
+
+        env.unregisterChildModal(childID)
+        #expect(env.activeChildModalIDs.isEmpty)
+        #expect(env.canPresentRootAlert == true)
+
+        // Valid link while reader is open also clears prior lastErrorMessage before deferring.
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+        #expect(env.handleIncomingURL(validURL) == true)
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.deferredConnectRequest != nil)
+    }
+
+    @Test("Mid-dismissal second link replaces deferredConnectRequest without premature promotion")
+    @MainActor
+    func testMidDismissalSecondLinkReplacesDeferredWithoutPrematurePromotion() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let edition = Edition(id: "v1:jp", key: "jp", label: "JP", pageCount: 10, isDefault: true, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: "local-1", seriesID: "s1", title: "Vol 1", editions: [edition])
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+
+        let url1 = URL(string: "taiyaku://connect?url=https%3A%2F%2Fone.example.com&key=tyk_first_reader")!
+        let url2 = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftwo.example.com&key=tyk_second_reader")!
+
+        #expect(env.handleIncomingURL(url1) == true)
+        #expect(env.activeReaderSession == nil)
+        #expect(env.isAwaitingReaderDismiss == true)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest?.payload.apiKey == "tyk_first_reader")
+
+        // Second link arrives during UIKit dismissal window (activeReaderSession == nil, isAwaitingReaderDismiss == true).
+        #expect(env.handleIncomingURL(url2) == true)
+        #expect(env.isAwaitingReaderDismiss == true)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest?.payload.apiKey == "tyk_second_reader")
+
+        env.presentDeferredConnectRequestIfNeeded()
+        #expect(env.pendingConnectRequest == nil)
+
+        env.didDismissReaderSession()
+        #expect(env.isAwaitingReaderDismiss == false)
+        #expect(env.deferredConnectRequest == nil)
+        #expect(env.pendingConnectRequest?.payload.apiKey == "tyk_second_reader")
+
+        // Also verify mid-connect-sheet-dismissal window after a malformed link.
+        let malformedURL = URL(string: "taiyaku://unknown")!
+        #expect(env.handleIncomingURL(malformedURL) == true)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.isAwaitingConnectSheetDismiss == true)
+
+        let url3 = URL(string: "taiyaku://connect?url=https%3A%2F%2Fthree.example.com&key=tyk_after_malformed")!
+        #expect(env.handleIncomingURL(url3) == true)
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest?.payload.apiKey == "tyk_after_malformed")
+
+        env.didDismissConnectSheet()
+        #expect(env.isAwaitingConnectSheetDismiss == false)
+        #expect(env.deferredConnectRequest == nil)
+        #expect(env.pendingConnectRequest?.payload.apiKey == "tyk_after_malformed")
+    }
+
+    @Test("presentDeferredConnectRequestIfNeeded is a no-op while activeReaderSession is non-nil")
+    @MainActor
+    func testPresentDeferredConnectRequestIsNoOpWhileReaderIsActive() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let edition = Edition(id: "v1:jp", key: "jp", label: "JP", pageCount: 10, isDefault: true, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: "local-1", seriesID: "s1", title: "Vol 1", editions: [edition])
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+
+        let url = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_reader_active")!
+        #expect(env.handleIncomingURL(url) == true)
+        #expect(env.deferredConnectRequest != nil)
+
+        // Simulate a new reader session opening before deferred request promotes.
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+        env.didDismissReaderSession()
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest != nil)
+
+        env.presentDeferredConnectRequestIfNeeded()
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest != nil)
+    }
+
+    @Test("User-initiated sheet and reader dismissals gate root alerts and deep links until onDismiss fires")
+    @MainActor
+    func testUserInitiatedDismissalsGateRootAlertsAndDeepLinksUntilOnDismiss() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let url1 = URL(string: "taiyaku://connect?url=https%3A%2F%2Fone.example.com&key=tyk_u1")!
+        let url2 = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftwo.example.com&key=tyk_u2")!
+        let url3 = URL(string: "taiyaku://connect?url=https%3A%2F%2Fthree.example.com&key=tyk_u3")!
+
+        // 1. Connect sheet presented via RootNavigationView arms dismissal tracking while keeping back-to-back replacement working.
+        #expect(env.handleIncomingURL(url1) == true)
+        let first = try #require(env.pendingConnectRequest)
+        env.didPresentConnectSheet()
+        #expect(env.isAwaitingConnectSheetDismiss == true)
+
+        #expect(env.handleIncomingURL(url2) == true)
+        let second = try #require(env.pendingConnectRequest)
+        #expect(second.id != first.id)
+        #expect(second.payload.apiKey == "tyk_u2")
+
+        // User taps Save/Cancel -> pendingConnectRequest becomes nil while UIKit dismissal animates.
+        env.pendingConnectRequest = nil
+        env.lastErrorMessage = "Connection refused"
+        #expect(env.canPresentRootAlert == false)
+
+        // A deep link arriving mid-dismissal stays deferred until didDismissConnectSheet().
+        #expect(env.handleIncomingURL(url3) == true)
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.pendingConnectRequest == nil)
+        #expect(env.deferredConnectRequest?.payload.apiKey == "tyk_u3")
+
+        env.didDismissConnectSheet()
+        #expect(env.isAwaitingConnectSheetDismiss == false)
+        #expect(env.deferredConnectRequest == nil)
+        #expect(env.pendingConnectRequest?.payload.apiKey == "tyk_u3")
+        env.pendingConnectRequest = nil
+        env.didDismissConnectSheet()
+
+        // 2. User closes reader -> fast error or deep link waits until didDismissReaderSession().
+        let edition = Edition(id: "v1:jp", key: "jp", label: "JP", pageCount: 10, isDefault: true, volumeID: "v1")
+        let volume = Volume(id: "v1", sourceID: "local-1", seriesID: "s1", title: "Vol 1", editions: [edition])
+        env.activeReaderSession = ReaderSession(volume: volume, editions: [edition])
+        env.didPresentReaderSession()
+        env.activeReaderSession = nil
+        env.lastErrorMessage = "Sync failed"
+        #expect(env.canPresentRootAlert == false)
+
+        env.didDismissReaderSession()
+        #expect(env.canPresentRootAlert == true)
+    }
+
+    @Test("normalizedServerURLKey is callable off MainActor and preserves query components")
+    func testNormalizedServerURLKeyOffMainActor() {
+        let url = URL(string: "HTTPS://TAIYAKU.EXAMPLE.COM:443/app/?tenant=alpha")!
+        #expect(AppEnvironment.normalizedServerURLKey(url) == "https://taiyaku.example.com/app?tenant=alpha")
+    }
+
+    @Test("normalizedServerURLKey preserves query components")
+    @MainActor
+    func testNormalizedServerURLKeyPreservesQueryComponents() throws {
+        let alpha = URL(string: "https://taiyaku.example.com/app?tenant=alpha")!
+        let beta = URL(string: "https://taiyaku.example.com/app?tenant=beta")!
+        let alphaUpperPortSlash = URL(string: "HTTPS://TAIYAKU.EXAMPLE.COM:443/app/?tenant=alpha")!
+        let rootWithoutQuery = URL(string: "https://taiyaku.example.com")!
+        let rootWithQuery = URL(string: "https://taiyaku.example.com/?tenant=alpha")!
+
+        #expect(AppEnvironment.normalizedServerURLKey(alpha) == "https://taiyaku.example.com/app?tenant=alpha")
+        #expect(AppEnvironment.normalizedServerURLKey(alpha) == AppEnvironment.normalizedServerURLKey(alphaUpperPortSlash))
+        #expect(AppEnvironment.normalizedServerURLKey(alpha) != AppEnvironment.normalizedServerURLKey(beta))
+        #expect(AppEnvironment.normalizedServerURLKey(rootWithQuery) != AppEnvironment.normalizedServerURLKey(rootWithoutQuery))
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let sourceAlpha = try env.saveSource(kind: .taiyaku, name: "Alpha", baseURL: alpha, sourceCredentials: .apiKey("tyk_a"))
+        _ = try env.saveSource(kind: .taiyaku, name: "Beta", baseURL: beta, sourceCredentials: .apiKey("tyk_b"))
+
+        #expect(env.matchingTaiyakuSource(for: alphaUpperPortSlash)?.id == sourceAlpha.id)
+        #expect(env.matchingTaiyakuSource(for: URL(string: "https://taiyaku.example.com/app")!) == nil)
+    }
+
+    @Test("SourceEditorInitialState resolves add with non-empty initialDraft and incoming connect payload")
+    func testSourceEditorInitialStateAddWithNonEmptyDraftAndIncomingConnectPayload() {
+        let payload = TaiyakuConnectPayload(
+            serverURL: URL(string: "https://new.example.com:8443"),
+            apiKey: "tyk_fresh_999"
+        )
+        let nonEmptyDraft = SourceEditorDraft(
+            name: "Custom Label",
+            urlText: "https://old.example.com",
+            authMode: .basic,
+            apiKey: "tyk_old",
+            username: "alice",
+            password: "secret",
+            deviceKeyName: "My iPad"
+        )
+
+        let state = SourceEditorInitialState.resolve(
+            kind: .taiyaku,
+            existingSource: nil,
+            initialDraft: nonEmptyDraft,
+            incomingConnectPayload: payload
+        )
+
+        #expect(state.name == "Custom Label")
+        #expect(state.urlText == "https://new.example.com:8443")
+        #expect(state.authMode == .apiKey)
+        #expect(state.apiKey == "tyk_fresh_999")
+        #expect(state.username == "alice")
+        #expect(state.password == "")
+        #expect(state.deviceKeyName == "My iPad")
+        #expect(state.shouldPrefillExistingCredentials == false)
+        #expect(state.shouldAutoTestOnAppear == true)
+
+        let blankNameDraft = SourceEditorDraft(
+            name: "   ",
+            urlText: "https://old.example.com",
+            authMode: .basic,
+            username: "alice",
+            password: "secret"
+        )
+        let blankNameState = SourceEditorInitialState.resolve(
+            kind: .taiyaku,
+            existingSource: nil,
+            initialDraft: blankNameDraft,
+            incomingConnectPayload: payload
+        )
+        #expect(blankNameState.name == "new.example.com")
+        #expect(blankNameState.password == "")
+        #expect(blankNameState.authMode == .apiKey)
+        #expect(blankNameState.apiKey == "tyk_fresh_999")
+        #expect(blankNameState.shouldAutoTestOnAppear == true)
+    }
+
+    @Test("Back-to-back handleIncomingURL calls replace pending request with distinct IDs")
+    @MainActor
+    func testBackToBackIncomingConnectURLsReplaceRequestWithDistinctID() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let url1 = URL(string: "taiyaku://connect?url=https%3A%2F%2Fone.example.com&key=tyk_first")!
+        let url2 = URL(string: "taiyaku://connect?url=https%3A%2F%2Ftwo.example.com&key=tyk_second")!
+
+        #expect(env.handleIncomingURL(url1) == true)
+        let first = try #require(env.pendingConnectRequest)
+
+        #expect(env.handleIncomingURL(url2) == true)
+        let second = try #require(env.pendingConnectRequest)
+
+        #expect(second.id != first.id)
+        #expect(second.payload.apiKey == "tyk_second")
+    }
+
+    @Test("SourceEditorInitialState resolves edit with incoming connect payload")
+    func testSourceEditorInitialStateEditWithIncomingConnectPayload() {
+        let existingSource = Source(
+            id: "src-1",
+            kind: .taiyaku,
+            name: "Home Server",
+            baseURL: URL(string: "https://taiyaku.example.com/"),
+            authRef: "source.src-1"
+        )
+        let payload = TaiyakuConnectPayload(
+            serverURL: URL(string: "https://taiyaku.example.com"),
+            apiKey: "tyk_rotated_123"
+        )
+
+        let state = SourceEditorInitialState.resolve(
+            kind: .taiyaku,
+            existingSource: existingSource,
+            initialDraft: nil,
+            incomingConnectPayload: payload
+        )
+
+        #expect(state.name == "Home Server")
+        #expect(state.urlText == "https://taiyaku.example.com/")
+        #expect(state.authMode == .apiKey)
+        #expect(state.apiKey == "tyk_rotated_123")
+        #expect(state.username == "")
+        #expect(state.password == "")
+        #expect(state.deviceKeyName == "")
+        #expect(state.shouldPrefillExistingCredentials == false)
+        #expect(state.shouldAutoTestOnAppear == true)
+
+        let sourceWithoutBaseURL = Source(
+            id: "src-2",
+            kind: .taiyaku,
+            name: "Fallback Name",
+            baseURL: nil,
+            authRef: "source.src-2"
+        )
+        let fallbackState = SourceEditorInitialState.resolve(
+            kind: .taiyaku,
+            existingSource: sourceWithoutBaseURL,
+            initialDraft: nil,
+            incomingConnectPayload: payload
+        )
+        #expect(fallbackState.name == "Fallback Name")
+        #expect(fallbackState.urlText == "https://taiyaku.example.com")
+        #expect(fallbackState.shouldPrefillExistingCredentials == false)
+        #expect(fallbackState.shouldAutoTestOnAppear == true)
+    }
+
+    @Test("SourceEditorInitialState resolves add with incoming connect payload")
+    func testSourceEditorInitialStateAddWithIncomingConnectPayload() {
+        let payload = TaiyakuConnectPayload(
+            serverURL: URL(string: "https://manga.local:8443"),
+            apiKey: "tyk_new_456"
+        )
+
+        let state = SourceEditorInitialState.resolve(
+            kind: .taiyaku,
+            existingSource: nil,
+            initialDraft: nil,
+            incomingConnectPayload: payload
+        )
+
+        #expect(state.name == "manga.local")
+        #expect(state.urlText == "https://manga.local:8443")
+        #expect(state.authMode == .apiKey)
+        #expect(state.apiKey == "tyk_new_456")
+        #expect(state.username == "")
+        #expect(state.password == "")
+        #expect(state.deviceKeyName == "")
+        #expect(state.shouldPrefillExistingCredentials == false)
+        #expect(state.shouldAutoTestOnAppear == true)
+    }
+
+    @Test("SourceEditorInitialState preserves normal edit and add behavior without payload")
+    func testSourceEditorInitialStateNormalEditAndAddWithoutPayload() {
+        let existingSource = Source(
+            id: "src-opds",
+            kind: .opds,
+            name: "Komga",
+            baseURL: URL(string: "https://komga.example.com/opds"),
+            authRef: "source.src-opds"
+        )
+        let editState = SourceEditorInitialState.resolve(
+            kind: .opds,
+            existingSource: existingSource,
+            initialDraft: nil,
+            incomingConnectPayload: nil
+        )
+        #expect(editState.name == "Komga")
+        #expect(editState.urlText == "https://komga.example.com/opds")
+        #expect(editState.authMode == .none)
+        #expect(editState.apiKey == "")
+        #expect(editState.username == "")
+        #expect(editState.password == "")
+        #expect(editState.deviceKeyName == "")
+        #expect(editState.shouldPrefillExistingCredentials == true)
+        #expect(editState.shouldAutoTestOnAppear == false)
+
+        let draft = SourceEditorDraft(
+            name: "Draft Server",
+            urlText: "https://draft.example.com",
+            authMode: .basic,
+            apiKey: "",
+            username: "alice",
+            password: "secret",
+            deviceKeyName: "iPad"
+        )
+        let addWithDraftState = SourceEditorInitialState.resolve(
+            kind: .taiyaku,
+            existingSource: nil,
+            initialDraft: draft,
+            incomingConnectPayload: nil
+        )
+        #expect(addWithDraftState.name == "Draft Server")
+        #expect(addWithDraftState.urlText == "https://draft.example.com")
+        #expect(addWithDraftState.authMode == .basic)
+        #expect(addWithDraftState.username == "alice")
+        #expect(addWithDraftState.password == "secret")
+        #expect(addWithDraftState.deviceKeyName == "iPad")
+        #expect(addWithDraftState.shouldPrefillExistingCredentials == false)
+        #expect(addWithDraftState.shouldAutoTestOnAppear == false)
+
+        let addEmptyState = SourceEditorInitialState.resolve(
+            kind: .taiyaku,
+            existingSource: nil,
+            initialDraft: nil,
+            incomingConnectPayload: nil
+        )
+        #expect(addEmptyState.name == "")
+        #expect(addEmptyState.urlText == "")
+        #expect(addEmptyState.authMode == .apiKey)
+        #expect(addEmptyState.shouldPrefillExistingCredentials == false)
+        #expect(addEmptyState.shouldAutoTestOnAppear == false)
+    }
 }
 
 private final class RecordingCredentialProvider: CredentialProvider, @unchecked Sendable {
