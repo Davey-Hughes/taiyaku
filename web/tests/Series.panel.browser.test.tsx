@@ -1691,6 +1691,7 @@ describe('a volume’s copies, chosen with real keys and a real mouse', () => {
     ...(shown ? { shown_by: 'name' as const } : {}),
     how: 'name',
     pair: null,
+    placed: null,
     picked: false,
     chapter: false,
   })

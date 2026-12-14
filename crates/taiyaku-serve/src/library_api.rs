@@ -431,9 +431,11 @@ fn with_marks(body: &mut serde_json::Value, marks: &matches::Marks) {
 }
 
 /// `copies` written into `body`, a work as [`work_json`] renders it: on each
-/// edition holding a spare, `copies`, the shown copy's files and then its
-/// spares as [`copy_json`] renders each. An edition with no spare gets no
-/// key, as it has no copy to choose.
+/// edition [`copies::copies_of`] lists, one holding a spare or, in a work
+/// that is no chapter entry, one of no set holding a chapter, `copies`, the
+/// shown copy's files and then its spares as [`copy_json`] renders each. Any
+/// other edition gets no key, as it has no copy to choose and no chapter to
+/// account for, or its set's row draws its copy.
 fn with_copies(
     body: &mut serde_json::Value,
     copies: &std::collections::BTreeMap<String, Vec<copies::CopyCard>>,
@@ -493,8 +495,10 @@ fn with_automatic(
 }
 
 /// One copy:
-/// `{sha256, path, pages, height, shown, chapter, how, pair, picked}`, with
-/// `pair` `{id, score}` or `null`, and on a shown file `shown_by` too.
+/// `{sha256, path, pages, height, shown, chapter, how, pair, placed, picked}`,
+/// with `pair` `{id, score}` or `null`, `placed` the chapter pair placing a
+/// chapter found by its name, `{id, c}`, or `null`, and on a shown file
+/// `shown_by` too.
 fn copy_json(copy: &copies::CopyCard) -> serde_json::Value {
     let mut json = serde_json::json!({
         "sha256": copy.sha256,
@@ -505,6 +509,7 @@ fn copy_json(copy: &copies::CopyCard) -> serde_json::Value {
         "chapter": copy.chapter,
         "how": copy.how.as_str(),
         "pair": copy.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+        "placed": copy.placed.map(|(id, c)| serde_json::json!({"id": id, "c": c})),
         "picked": copy.picked,
     });
     if copy.shown {

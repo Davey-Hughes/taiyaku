@@ -3,11 +3,13 @@
 //! derive their pairs started has ended, each chapter due is looked up on the
 //! same workers, over the volume files and the chapters reading its number. Its
 //! pairs from [`FLOOR`] up are stored apart from `content_match`
-//! ([`chapter_matches`]): no derive reads them, so none counts towards the
-//! pass's derive.
+//! ([`chapter_matches`]), and those that place their chapter in a volume
+//! ([`chapter_matches::anchors`]) are counted towards the pass's derive after
+//! the chapters.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use rusqlite::Connection;
 use taiyaku_core::{Direction, Slot};
@@ -264,8 +266,15 @@ impl Looking<'_> {
         let stored = (self.state.library.working()).and_then(|conn| {
             chapter_matches::store(&conn, &entry.key, &found, &scored_against, &mark)
         });
-        if let Err(why) = stored {
-            say(&why);
+        match stored {
+            // Only a pair that places its chapter starts a derive.
+            Ok(()) => {
+                let anchoring = (found.iter())
+                    .filter(|pair| chapter_matches::anchors(pair))
+                    .count();
+                self.anchoring.fetch_add(anchoring, Ordering::SeqCst);
+            }
+            Err(why) => say(&why),
         }
         self.settings.looked_up(&entry.key);
     }

@@ -256,7 +256,7 @@ export interface Unreadable {
 /**
  * `derive::DeriveReport` — what derivation made of the walk.
  *
- * **All forty-eight fields, because the server sends all forty-eight.** The
+ * **Every field, because the server sends every one.** The
  * route destructures both reports with no `..` precisely so a field cannot go
  * missing on the way out; a client type that omitted one would undo that at
  * the last step. C4 §3's discipline is that a scan names what it did not do.
@@ -267,6 +267,8 @@ export interface Derived {
   editions: number
   members: number
   chapters_in_entries: number
+  /** Chapters placed in a volume by their pages, as a member or a spare. */
+  chapters_by_pages: number
   chapters_by_name: number
   /**
    * Entries left unread as Tachidesk's covers: a `thumbnails` directory

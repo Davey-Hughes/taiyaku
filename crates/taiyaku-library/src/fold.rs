@@ -173,13 +173,13 @@ pub struct Moved {
     pub uncarried_alignments: usize,
     /// Work-level hand values — a title, a volume, a series — that only
     /// `from_work` held and this fold wrote onto `into_work`, between zero
-    /// and three.
+    /// and three; zero where a chapter entry folds into a volume's work, as
+    /// the entry's values name the entry, not the volume.
     ///
     /// **Carried, not counted in [`Self::discarded`].** These are a person's
     /// answer about the work itself, and the target is that work, so a value
     /// the target lacks has one place to go. Where both hold one and they
-    /// differ, [`absorb`] refuses instead: choosing one person's answer over
-    /// another's is not this fold's to do.
+    /// differ, [`absorb`] refuses: choosing one person's answer is not its to do.
     pub hand_carried: usize,
 }
 
@@ -1904,9 +1904,8 @@ fn carry_hand_values(
 /// costs the database nothing however long the list grows:
 ///
 /// 1. **`from_work == into_work`.** Every edition would map to itself, every
-///    move would be a no-op, and the `DELETE` would take the work whole. See
-///    the first statement of the body for why the guard is here rather than
-///    only in `derive`.
+///    move would be a no-op, and the `DELETE` would take the work whole; the
+///    body's first statement says why the guard is here, not only in `derive`.
 /// 2. **An edition of `from_work` with no digest-identical counterpart on
 ///    `into_work`.** `derive::superseded` guarantees that the *set* of digests
 ///    is covered, not that the editions line up: a work holding `[X, Y]` as
@@ -1941,7 +1940,8 @@ fn carry_hand_values(
 ///    boxes and **no** list, which the fold would otherwise hand the other
 ///    side's — a claim those boxes never had.
 /// 7. **A hand-set title, volume or series both works hold, with two values**
-///    — see [`hand_clashes`]. One only `from_work` holds is carried instead.
+///    — see [`hand_clashes`]; one only `from_work` holds is carried. Neither
+///    applies from a chapter entry to a volume's work: its values name the entry.
 ///
 /// **Arms 4 to 7 refuse over a state neither side can be told to fix from
 /// here, which is the point.** Each leaves the duplicate work visibly
@@ -2031,16 +2031,15 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         )));
     }
 
-    if is_entry(&tx, from_work)?
+    let entry_into_volume = is_entry(&tx, from_work)?
         && tx
             .query_row(
                 "SELECT volume IS NOT NULL AND chapter_entry = 0 FROM work WHERE id = ?1",
                 [into_work],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(|e| format!("reading whether work {into_work} is a volume: {e}"))?
-        && competing_positions(&tx, from_work, into_work, &map)?
-    {
+            .map_err(|e| format!("reading whether work {into_work} is a volume: {e}"))?;
+    if entry_into_volume && competing_positions(&tx, from_work, into_work, &map)? {
         return Ok(Outcome::EntryProgressConflict(format!(
             "folding chapter entry {from_work} into volume work {into_work} would leave two \
              reading positions on one reader's edition; nothing was moved and nothing was deleted",
@@ -2157,7 +2156,16 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     // between here and there writes `work`.
     let from_hand = hand_values(&tx, from_work)?;
     let into_hand = hand_values(&tx, into_work)?;
-    let clashes = hand_clashes(&tx, from_work, into_work, &from_hand, &into_hand)?;
+    // An entry's hand title, number and series name the entry, not the volume
+    // its chapters went into: carried, they would retitle, renumber or move
+    // the volume, and any of them would hold its files against content joins
+    // (`derive::joins::held`) on a value no admin set for it. So none carries
+    // into a volume's work (the carry below), and none can clash with its own.
+    let clashes = if entry_into_volume {
+        Vec::new()
+    } else {
+        hand_clashes(&tx, from_work, into_work, &from_hand, &into_hand)?
+    };
     if !clashes.is_empty() {
         return Ok(Outcome::Refused(format!(
             "work {from_work} and work {into_work} hold different hand-set values — {}; \
@@ -2244,7 +2252,11 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     // armed marker makes the target owe one: `hand::reconcile` writes it if
     // missing, and reports it stale if present. A target that took nothing
     // owes no new document.
-    moved.hand_carried = carry_hand_values(&tx, into_work, &from_hand, &into_hand)?;
+    //
+    // An entry's values never carry into a volume's work: see the clash check.
+    if !entry_into_volume {
+        moved.hand_carried = carry_hand_values(&tx, into_work, &from_hand, &into_hand)?;
+    }
     if moved.hand_carried > 0 && crate::migrate::absorbed(&tx, from_work, crate::migrate::LIBRARY)?
     {
         crate::migrate::record_absorbed(&tx, into_work, crate::migrate::LIBRARY, true)?;

@@ -1042,3 +1042,235 @@ fn a_chapter_in_no_series_takes_part() {
         "it takes part, read from its path"
     );
 }
+
+/// Chapter `digest`'s mark set to these versions by SQL, its pairs left as
+/// they are: a lookup of other versions leaves a mark so, and [`store`] would
+/// replace the pairs naming it.
+fn mark_at(conn: &Connection, digest: &str, (fingerprint_version, scorer_version): (u32, u32)) {
+    conn.execute(
+        "INSERT INTO chapter_lookup (sha256, reading, volumes, fingerprint_version, scorer_version)
+         VALUES (?1, '12', 'volumes', ?2, ?3)
+         ON CONFLICT (sha256) DO UPDATE SET
+           fingerprint_version = excluded.fingerprint_version,
+           scorer_version = excluded.scorer_version",
+        rusqlite::params![digest, fingerprint_version, scorer_version],
+    )
+    .unwrap_or_else(|e| panic!("marks {digest}: {e}"));
+}
+
+/// The pair of `chapter` and `other` set to these versions by SQL, as a
+/// lookup of other versions left it.
+fn pair_at(
+    conn: &Connection,
+    chapter: &str,
+    other: &str,
+    (fingerprint_version, scorer_version): (u32, u32),
+) {
+    let changed = conn
+        .execute(
+            "UPDATE chapter_match SET fingerprint_version = ?3, scorer_version = ?4
+              WHERE chapter = ?1 AND other = ?2",
+            rusqlite::params![chapter, other, fingerprint_version, scorer_version],
+        )
+        .unwrap_or_else(|e| panic!("sets {chapter} and {other}'s versions: {e}"));
+    assert_eq!(changed, 1, "the fixture: {chapter} and {other} are a pair");
+}
+
+/// The stored pairs named by their `chapter` and `other`, in the order named,
+/// each whole as [`pairs`] reads it.
+fn pair_rows(conn: &Connection, named: &[(&str, &str)]) -> Vec<ChapterPair> {
+    let stored = pairs(conn).expect("reads the chapter pairs");
+    named
+        .iter()
+        .map(|&(chapter, other)| {
+            stored
+                .iter()
+                .find(|pair| pair.new.chapter == chapter && pair.new.other == other)
+                .unwrap_or_else(|| panic!("the fixture: {chapter} and {other} are stored"))
+                .clone()
+        })
+        .collect()
+}
+
+/// A pair scored under its chapter's mark's versions is read, a
+/// `same_number` pair under both its chapters' marks', each row whole as
+/// stored.
+#[test]
+fn a_pair_under_its_chapters_mark_is_readable() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v-a", 0.95),
+            a_pair(Kind::SameNumber, "c-a", "c-b", 0.7),
+        ],
+        &["v-a"],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-a's lookup");
+    store(&conn, "c-b", &[], &[], &a_mark(VERSION, 1)).expect("stores c-b's lookup");
+
+    assert_eq!(
+        readable(&conn),
+        Ok(pair_rows(&conn, &[("c-a", "v-a"), ("c-a", "c-b")])),
+        "both pairs, by id, every field as stored"
+    );
+}
+
+/// A `volume` row of other versions than its chapter's mark waits on a lookup
+/// still to come, as one whose volume is not printed again yet: it is not
+/// read, and the chapter's row under its mark is.
+#[test]
+fn a_waiting_row_of_other_versions_is_not_readable() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v-waiting", 0.95),
+            a_pair(Kind::Volume, "c-a", "v-now", 0.96),
+        ],
+        &["v-waiting", "v-now"],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-a's lookup");
+    pair_at(&conn, "c-a", "v-waiting", (VERSION - 1, 1));
+
+    assert_eq!(
+        readable(&conn),
+        Ok(pair_rows(&conn, &[("c-a", "v-now")])),
+        "only the row under the mark's prints"
+    );
+}
+
+/// A row scored under another scorer than its chapter's mark's is not read,
+/// its prints the mark's all the same.
+#[test]
+fn a_row_scored_under_another_scorer_is_not_readable() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v-other-scorer", 0.95),
+            a_pair(Kind::Volume, "c-a", "v-now", 0.96),
+        ],
+        &["v-other-scorer", "v-now"],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-a's lookup");
+    pair_at(&conn, "c-a", "v-other-scorer", (VERSION, 2));
+
+    assert_eq!(
+        readable(&conn),
+        Ok(pair_rows(&conn, &[("c-a", "v-now")])),
+        "only the row under the mark's scorer"
+    );
+}
+
+/// A chapter forgotten has no mark, so none of its pairs is read; another
+/// chapter's still are.
+#[test]
+fn a_chapter_with_no_mark_has_no_readable_pair() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::Volume, "c-a", "v-a", 0.95)],
+        &["v-a"],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-a's lookup");
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::Volume, "c-b", "v-b", 0.96)],
+        &["v-b"],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-b's lookup");
+
+    forget(&conn, &["c-a".to_owned()]).expect("forgets c-a");
+
+    assert_eq!(
+        readable(&conn),
+        Ok(pair_rows(&conn, &[("c-b", "v-b")])),
+        "c-b's pair alone; c-a's stays stored, unread"
+    );
+}
+
+/// Either chapter's lookup writes a `same_number` pair, so the other's mark
+/// may be of older versions: the pair is read only once both marks are at its
+/// versions. The row names the smaller digest `chapter`, so a mark of older
+/// versions on either side is tried.
+#[test]
+fn a_same_number_pair_needs_both_marks_at_its_versions() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::SameNumber, "c-a", "c-b", 0.7)],
+        &[],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-a's lookup");
+    let pair = pair_rows(&conn, &[("c-a", "c-b")]);
+
+    mark_at(&conn, "c-b", (VERSION - 1, 1));
+    assert_eq!(
+        readable(&conn),
+        Ok(vec![]),
+        "c-b, its other side, marked under older prints: none"
+    );
+
+    mark_at(&conn, "c-b", (VERSION, 1));
+    assert_eq!(
+        readable(&conn),
+        Ok(pair),
+        "both marks at the pair's versions: the pair"
+    );
+
+    mark_at(&conn, "c-a", (VERSION - 1, 1));
+    assert_eq!(
+        readable(&conn),
+        Ok(vec![]),
+        "c-a, its chapter side, marked under older prints: none"
+    );
+}
+
+/// A chapter no lookup has reached since a new print keeps its pairs under
+/// its own mark: the versions current for a pair are its chapter's, never the
+/// newest in the store.
+#[test]
+fn a_chapter_not_looked_up_since_a_new_print_keeps_its_pairs() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    store(
+        &conn,
+        "c-a",
+        &[a_pair(Kind::Volume, "c-a", "v-a", 0.95)],
+        &["v-a"],
+        &a_mark(VERSION - 1, 1),
+    )
+    .expect("stores c-a's lookup under older prints");
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::Volume, "c-b", "v-b", 0.96)],
+        &["v-b"],
+        &a_mark(VERSION, 1),
+    )
+    .expect("stores c-b's lookup under the new prints");
+
+    assert_eq!(
+        readable(&conn),
+        Ok(pair_rows(&conn, &[("c-a", "v-a"), ("c-b", "v-b")])),
+        "both chapters' pairs, each under its own mark"
+    );
+}

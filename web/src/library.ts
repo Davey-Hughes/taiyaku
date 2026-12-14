@@ -46,7 +46,10 @@ export interface EditionCard {
   /**
    * The copies of this edition's volume: the shown copy's files, then its
    * spares in pick order. Sent to an administrator by `work()` alone, and
-   * only on an edition holding a spare.
+   * only on an edition holding a spare or, in a work that is no chapter
+   * entry, an edition of no set holding a chapter: there the shown copy's
+   * files alone, where it holds no spare, so the panel can say how each
+   * chapter came to the volume. A set's row draws each of its copies.
    */
   copies?: CopyCard[]
   /**
@@ -88,6 +91,12 @@ export interface ContentMatch {
   score: number
 }
 
+/** A chapter pair whose pages place a chapter in a volume: its id and its C. */
+export interface ChapterPlacement {
+  id: number
+  c: number
+}
+
 /** The step of the pick that put an edition's shown copy ahead of the next. */
 export type ShownBy = 'pick' | 'height' | 'pages' | 'name'
 
@@ -114,6 +123,12 @@ export interface CopyCard {
    * it, including a file a linked set brought whose pair names another.
    */
   pair: ContentMatch | null
+  /**
+   * On a chapter found by its name: the chapter pair whose pages place it in
+   * this volume; `null` on every other file, and on a chapter its name alone
+   * put here.
+   */
+  placed: ChapterPlacement | null
   /** Whether an administrator's pick names this file's bytes. */
   picked: boolean
 }

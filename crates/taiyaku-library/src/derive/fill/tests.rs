@@ -6617,3 +6617,98 @@ fn a_derive_marks_the_directory_of_each_copy_of_a_set_a_pair_grew() {
          after the last under none"
     );
 }
+
+/// A work holding c001, as (work id, its volume, whether it is an entry, the
+/// edition's key, `member` or `spare`, file name).
+type ChapterRow = (i64, Option<f64>, bool, String, String, String);
+
+/// Every row holding `S - c001.cbz`, in work order, members first.
+fn c001_rows(conn: &Connection) -> Vec<ChapterRow> {
+    conn.prepare(
+        "SELECT e.work_id, w.volume, w.chapter_entry, e.key, 'member', m.path FROM member m
+           JOIN edition e ON e.id = m.edition_id JOIN work w ON w.id = e.work_id
+          WHERE m.path LIKE '%/S - c001.cbz'
+         UNION ALL
+         SELECT e.work_id, w.volume, w.chapter_entry, e.key, 'spare', s.path FROM spare s
+           JOIN edition e ON e.id = s.edition_id JOIN work w ON w.id = e.work_id
+          WHERE s.path LIKE '%/S - c001.cbz'
+         ORDER BY 1, 5",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| {
+            let path: String = r.get(5)?;
+            let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, name))
+        })?
+        .collect()
+    })
+    .expect("reads c001's rows")
+}
+
+/// Decision 2 of the placement plan, in a scan job: an early pass places a
+/// chapter as the full derive does and writes none of the groups the
+/// placement changes. c001's stored pair places it in v01, whose bytes a
+/// member holds, so rule 2 of [`super::early_writes`] leaves v01's group to
+/// the full derive, and c001's entry, emptied, is no group to write. It
+/// guards placement's move written by an early pass for a group rule 2 would
+/// skip, which would file c001 in v01's work while its entry, which only the
+/// full derive retires, still holds it.
+#[test]
+fn an_early_pass_writes_no_chapter_placement() {
+    let (tree, library) = derive::beside_its_volume("fill-early-placement");
+    // Two new volumes of another series: the first completes a group while
+    // the second is still to hash, so an early pass runs between them.
+    for file in ["raw/T/T v01.cbz", "raw/T/T v02.cbz"] {
+        write_archive(&tree.path().join(file), 2);
+    }
+    let conn = library.conn();
+    let raw = scan::roots(&conn)
+        .expect("lists")
+        .into_iter()
+        .find(|root| root.path.ends_with("raw"))
+        .expect("raw");
+    scan::scan_root(&conn, &raw).expect("scans");
+    let v01: i64 = conn
+        .query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path LIKE '%/S v01.cbz'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("v01's work");
+    let before = c001_rows(&conn);
+    assert!(
+        matches!(
+            before.as_slice(),
+            [(work, None, true, _, kind, _)] if *work != v01 && kind == "member"
+        ),
+        "the fixture: c001 is its entry's member, its pair not yet derived: {before:?}"
+    );
+    let shots = RefCell::new(Vec::new());
+    let probe = Probe::new(&conn).on_written(|conn| shots.borrow_mut().push(c001_rows(conn)));
+
+    fill(&conn, &probe, Duration::ZERO);
+
+    assert_eq!(
+        *shots.borrow(),
+        [before],
+        "the early pass left c001 where it stood"
+    );
+    assert_eq!(
+        probe.recording.written_so_far(),
+        [1],
+        "the fixture: one early pass ran and wrote T's first volume alone"
+    );
+    assert_eq!(
+        c001_rows(&conn),
+        [(
+            v01,
+            Some(1.0),
+            false,
+            "raw".to_owned(),
+            "spare".to_owned(),
+            "S - c001.cbz".to_owned()
+        )],
+        "the full derive placed c001 in v01, as its spare by name"
+    );
+}

@@ -18,7 +18,11 @@
 //! derives: a pair joins only at a derive (spec §2, "After").
 //!
 //! Loose chapters are listed beside the volumes and looked up after them
-//! ([`chapters`]); their pairs are stored apart, and no derive reads them.
+//! ([`chapters`]); their pairs are stored apart. Where a listing stored a
+//! pair that places its chapter in a volume ([`chapter_matches::anchors`]),
+//! the pass derives once every chapter is looked up, after the volumes' own
+//! derive where one ran, so the placement waits on no scan. A pair scored
+//! again under its bar is read off at the next derive.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
@@ -349,9 +353,9 @@ pub(crate) fn after_a_route_derive(state: &Arc<ServeState>) {
 }
 
 /// The coordinator: list what is due, look the volumes up, derive where a
-/// pair reached the bar, look the chapters up, list again at a kick or after
-/// its own derive, and end the job once a listing that neither has outdated
-/// is done.
+/// pair reached the bar, look the chapters up, derive where a chapter pair
+/// places its chapter, list again at a kick or after its own derive, and end
+/// the job once a listing that neither has outdated is done.
 fn coordinate(state: &Arc<ServeState>) {
     let pass = &state.matches;
     let mut ending = Ending {
@@ -381,21 +385,29 @@ fn coordinate(state: &Arc<ServeState>) {
                     next: AtomicUsize::new(0),
                     next_chapter: AtomicUsize::new(0),
                     at_bar: AtomicUsize::new(0),
+                    anchoring: AtomicUsize::new(0),
                     kept: Mutex::default(),
                     unmarked: Mutex::default(),
                 };
                 looking.all();
                 looking.close();
-                // Before the chapters, which no derive reads, so a volume
-                // pair at the bar joins without waiting on every chapter's
-                // lookup. A change the derive makes to a chapter's volume
-                // files reaches the next listing's due rule, as a volume
-                // arriving does.
+                // Before the chapters, so a volume pair at the bar joins
+                // without waiting on every chapter's lookup. A change the
+                // derive makes to a chapter's volume files reaches the next
+                // listing's due rule, as a volume arriving does.
                 let at_bar = looking.at_bar.load(Ordering::SeqCst);
                 if at_bar > 0 {
-                    derived = derive_aside(state, &job, at_bar);
+                    derived = derive_aside(state, &job, Stored::AtTheBar(at_bar));
                 }
                 looking.chapters();
+                // Once every chapter is looked up, so one derive places them
+                // all. Or'd into `derived`, never assigned over it: the volume
+                // derive's join can make files due, which only listing again
+                // looks up.
+                let anchoring = looking.anchoring.load(Ordering::SeqCst);
+                if anchoring > 0 {
+                    derived |= derive_aside(state, &job, Stored::Placing(anchoring));
+                }
             }
         }
         match ending.what_next(derived) {
@@ -667,6 +679,9 @@ struct Looking<'a> {
     /// The pairs from [`BAR`] up that this listing's lookups and its closing
     /// stored.
     at_bar: AtomicUsize,
+    /// The chapter pairs this listing's lookups stored that place their
+    /// chapter in a volume ([`chapter_matches::anchors`]).
+    anchoring: AtomicUsize,
     /// Each pair this listing's lookups stored, by entry, for the closing.
     kept: Mutex<Vec<(usize, usize)>>,
     /// The copies whose lookups stored their pairs and left their marks to
@@ -944,13 +959,66 @@ impl Looking<'_> {
     }
 }
 
+/// What a listing stored that starts one of the pass's derives. The derive
+/// after the volumes reads volume pairs from [`BAR`] up and the one after the
+/// chapters reads chapter pairs that place their chapter
+/// ([`chapter_matches::anchors`]), so each line the pass says names its own
+/// pairs and the count of the report that shows they took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// Volume pairs from [`BAR`] up, which join their files at the derive.
+    AtTheBar(usize),
+    /// Chapter pairs that place their chapter in a volume, which the derive
+    /// places by its pages.
+    Placing(usize),
+}
+
+impl Stored {
+    /// What was stored, as each line about the derive it started begins.
+    fn said(self) -> String {
+        match self {
+            Self::AtTheBar(count) => format!("stored {count} {} at the bar", pairs(count)),
+            Self::Placing(1) => {
+                "stored 1 chapter pair that places a chapter in a volume".to_owned()
+            }
+            Self::Placing(count) => {
+                format!("stored {count} chapter pairs that place a chapter in a volume")
+            }
+        }
+    }
+
+    /// What `report` counts of the pairs taking: the files standing joined by
+    /// content, or the chapters standing placed by their pages.
+    fn took(self, report: &derive::DeriveReport) -> String {
+        match self {
+            Self::AtTheBar(_) => format!(
+                "{} {} joined by content",
+                report.joined,
+                if report.joined == 1 { "file" } else { "files" }
+            ),
+            Self::Placing(_) => match report.chapters_by_pages {
+                1 => "1 chapter placed by its pages".to_owned(),
+                count => format!("{count} chapters placed by their pages"),
+            },
+        }
+    }
+
+    /// When the pairs take where no thread runs the pass's derive.
+    fn waiting(self) -> &'static str {
+        match self {
+            Self::AtTheBar(_) => "they join at the next derive",
+            Self::Placing(_) => "the placement waits for the next derive",
+        }
+    }
+}
+
 /// [`derive_after`] on the pass's [`Deriver`], returning once it has ended,
 /// so the coordinator lists again only after the derive; whether one ran.
-fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, at_bar: usize) -> bool {
+fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, stored: Stored) -> bool {
     let (deriving, job) = (Arc::clone(state), Arc::clone(job));
     let (done, ended) = mpsc::channel::<()>();
     let work: Work = Box::new(move || {
-        derive_after(&deriving, &job, at_bar);
+        derive_after(&deriving, &job, stored);
         let _ = done.send(());
     });
     let sent = match &state.matches.deriver {
@@ -959,9 +1027,9 @@ fn derive_aside(state: &Arc<ServeState>, job: &Arc<Job>, at_bar: usize) -> bool 
     };
     if !sent {
         say(&format!(
-            "stored {at_bar} {} at the bar, but no thread runs the pass's derive, so they \
-             join at the next derive",
-            pairs(at_bar)
+            "{}, but no thread runs the pass's derive, so {}",
+            stored.said(),
+            stored.waiting()
         ));
         return false;
     }
@@ -986,15 +1054,15 @@ fn pairs(count: usize) -> &'static str {
     if count == 1 { "pair" } else { "pairs" }
 }
 
-/// Derive the whole store, where this listing stored `at_bar` pairs from the
-/// bar up, once the job lock and the derive lease are held, as a scan's derive
+/// Derive the whole store, where this listing stored the pairs `stored`
+/// counts, once the job lock and the derive lease are held, as a scan's derive
 /// takes them: a derive beside another's, or beside a rule save's, would write
 /// works from a store the other is rewriting. Each wait reads `job`'s cancel
 /// between tries, so a cancel during either ends the job with no derive, and
 /// the pairs wait for the next. A cancel during the derive is read once it
 /// has ended. The registry reads the works again, then the feed's `ended`
 /// moves, so a page that reads again is served the works it joined (O587).
-fn derive_after(state: &ServeState, job: &Job, at_bar: usize) {
+fn derive_after(state: &ServeState, job: &Job, stored: Stored) {
     let Some(settings) = &state.matches.settings else {
         return;
     };
@@ -1011,34 +1079,31 @@ fn derive_after(state: &ServeState, job: &Job, at_bar: usize) {
     crate::registry::refresh_before_a_job_says_it_wrote(state);
     state.jobs_ended.ended.fetch_add(1, Ordering::SeqCst);
     settings.derived();
-    settings.say_derived(&derived_line(at_bar, &derived));
+    settings.say_derived(&derived_line(stored, &derived));
 }
 
-/// What the pass says once a derive after storing `at_bar` pairs from the
-/// bar up has ended: what it derived and how many files stand joined by
-/// content, the count an admin reads to see the pairs did join; or why it
+/// What the pass says once a derive after storing the pairs `stored` counts
+/// has ended: what it derived and the count an admin reads to see the pairs
+/// took, the files standing joined by content after volume pairs or the
+/// chapters standing placed by their pages after chapter pairs; or why it
 /// failed; or that it panicked, and what the panic said.
 fn derived_line(
-    at_bar: usize,
+    stored: Stored,
     derived: &std::thread::Result<Result<derive::DeriveReport, String>>,
 ) -> String {
-    let pairs = pairs(at_bar);
+    let said = stored.said();
     match derived {
         Ok(Ok(report)) => format!(
-            "stored {at_bar} {pairs} at the bar, then derived {} series, {} works, {} editions \
-             and {} members; {} {} joined by content",
+            "{said}, then derived {} series, {} works, {} editions and {} members; {}",
             report.series,
             report.works,
             report.editions,
             report.members,
-            report.joined,
-            if report.joined == 1 { "file" } else { "files" }
+            stored.took(report)
         ),
-        Ok(Err(why)) => {
-            format!("stored {at_bar} {pairs} at the bar, then the derive failed: {why}")
-        }
+        Ok(Err(why)) => format!("{said}, then the derive failed: {why}"),
         Err(payload) => format!(
-            "stored {at_bar} {pairs} at the bar, then the derive panicked: {}",
+            "{said}, then the derive panicked: {}",
             panic_message(payload.as_ref())
         ),
     }
@@ -1127,8 +1192,8 @@ enum Next {
 impl Ending<'_> {
     /// What comes next, decided under the one lock, so a kick either finds the
     /// pass busy and is read here, or finds it idle and starts another;
-    /// `derived`, whether the listing just looked up ended in the pass's own
-    /// derive.
+    /// `derived`, whether the pass ran a derive of its own after the listing
+    /// just looked up.
     fn what_next(&mut self, derived: bool) -> Next {
         let mut held = locked(&self.pass.state);
         // Under the lock [`Pass::cancel`] takes, so a cancel lands wholly

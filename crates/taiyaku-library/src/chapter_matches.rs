@@ -63,8 +63,8 @@ pub struct Chapter {
 /// ([`matches::reach`]), where a name's volume number is only a hint. One per
 /// digest, from the first such entry by directory id and then path, in every
 /// library reaching a loose path of it: the lookup and the store know a chapter
-/// by its digest. Bytes a volume's member holds take no part as a chapter: they
-/// are that volume, and would find themselves among the volumes they ask.
+/// by its digest. Bytes a volume's own member holds take no part as a chapter:
+/// they are that volume, and would find themselves among the volumes they ask.
 ///
 /// # Errors
 ///
@@ -74,14 +74,19 @@ pub fn chapters(conn: &Connection, fingerprint_version: u32) -> Result<Vec<Chapt
     let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
     let reach = matches::reach(conn)?;
     // An entry's hand number only places it in its series: its chapters are
-    // no volume's bytes.
+    // no volume's bytes. A member that is a chapter by its own reading is none
+    // either, whatever work it sits in: `matches::participants` reads a
+    // chapter the same way, so no digest is listed as both. A placed chapter
+    // still takes part: its placement rests on its own lookup's pairs, and
+    // one this listing lacked would have its mark forgotten, and with it every
+    // pair `readable` returns.
     let volumes: HashSet<String> = conn
         .prepare(
             "SELECT m.sha256 FROM member m
                JOIN edition e ON e.id = m.edition_id
                JOIN work w ON w.id = e.work_id
               WHERE w.volume IS NOT NULL AND w.chapter_entry = 0
-                AND m.sha256 IS NOT NULL",
+                AND m.copy_chapter IS NOT 1 AND m.sha256 IS NOT NULL",
         )
         .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
         .map_err(failed)?;
@@ -484,6 +489,12 @@ fn under_versions(
         .collect()
 }
 
+/// The columns [`read_pairs`] reads a pair from, in its order, of
+/// `chapter_match` named `p`.
+const PAIR_COLUMNS: &str = "p.id, p.kind, p.chapter, p.other, p.c, p.long_paired, p.span,
+    p.chapter_slots, p.other_slots, p.chapter_pages, p.other_pages, p.floor, p.runs,
+    p.volume_first, p.volume_last, p.fingerprint_version, p.scorer_version";
+
 /// Every stored chapter pair, by id.
 ///
 /// # Errors
@@ -491,16 +502,74 @@ fn under_versions(
 /// If the store refuses the read, or a row holds a kind or runs this build
 /// does not read.
 pub fn pairs(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
+    read_pairs(
+        conn,
+        &format!("SELECT {PAIR_COLUMNS} FROM chapter_match p ORDER BY p.id"),
+        [],
+    )
+}
+
+/// Every stored chapter pair derive may read, by id: each scored under the
+/// versions of its chapter's own mark, as a lookup writes its pairs and mark
+/// under one set of versions in one transaction ([`store`]), so a pair of
+/// other versions waits on a lookup still to come; a [`Kind::SameNumber`] pair
+/// under both its chapters' marks', as either one's lookup writes it while the
+/// other's mark may be older. Never the newest versions in the store: a chapter
+/// no lookup has reached since a new print keeps its pairs, and one with no
+/// mark, forgotten, has none. The caller checks bars, slots, readings and libraries.
+///
+/// # Errors
+///
+/// As [`pairs`].
+pub fn readable(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
+    // One statement, so one snapshot: `store` does not hold the job lock and
+    // can commit beside a derive, and two reads could pair one lookup's marks
+    // with another's pairs.
+    read_pairs(
+        conn,
+        &format!(
+            "SELECT {PAIR_COLUMNS} FROM chapter_match p
+               JOIN chapter_lookup a
+                 ON a.sha256 = p.chapter
+                AND a.fingerprint_version = p.fingerprint_version
+                AND a.scorer_version = p.scorer_version
+              WHERE p.kind = ?1
+                 OR EXISTS (SELECT 1 FROM chapter_lookup b
+                             WHERE b.sha256 = p.other
+                               AND b.fingerprint_version = p.fingerprint_version
+                               AND b.scorer_version = p.scorer_version)
+              ORDER BY p.id"
+        ),
+        [Kind::Volume.as_str()],
+    )
+}
+
+/// Whether `pair` places its chapter in its volume: a [`Kind::Volume`] pair at
+/// or above [`IN_VOLUME_BAR`] whose chapter has [`MIN_SLOTS`] or more and is
+/// no longer than the volume, as the match pass's own anchor reads it. A
+/// shorter chapter always finds somewhere to align, and one longer than its
+/// volume holds the volume rather than sitting in it, so placed there it would
+/// be due again at every change of its volumes. The one definition of the
+/// pair's half of an anchor, which derive's placement reads; where the
+/// volume's file sits is derive's to check.
+#[must_use]
+pub fn anchors(pair: &NewChapterPair) -> bool {
+    pair.kind == Kind::Volume
+        && pair.c >= IN_VOLUME_BAR
+        && pair.chapter_slots >= MIN_SLOTS
+        && pair.chapter_slots <= pair.other_slots
+}
+
+/// The pairs `sql`, a statement selecting [`PAIR_COLUMNS`], reads under
+/// `params`, in its order.
+fn read_pairs(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<ChapterPair>, String> {
     let failed = |e: rusqlite::Error| format!("reading the chapter pairs scored: {e}");
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
-                    chapter_pages, other_pages, floor, runs, volume_first, volume_last,
-                    fingerprint_version, scorer_version
-               FROM chapter_match ORDER BY id",
-        )
-        .map_err(failed)?;
-    let mut rows = stmt.query([]).map_err(failed)?;
+    let mut stmt = conn.prepare(sql).map_err(failed)?;
+    let mut rows = stmt.query(params).map_err(failed)?;
     let mut pairs = Vec::new();
     while let Some(row) = rows.next().map_err(failed)? {
         let id: i64 = row.get(0).map_err(failed)?;
