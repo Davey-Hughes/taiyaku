@@ -65,7 +65,7 @@ afterAll(() => {
 })
 
 /** A Japanese edition set vertically, as it is printed. */
-const VERTICAL = { vertical: true }
+const VERTICAL = { writingDirection: 'vertical' }
 
 /**
  * *Botchan*'s words twice over, without its headings or readings, cut into

@@ -33,7 +33,7 @@ The reader is for learning a language and comparing translations.
 - **Saved positions or notes moving.** Neither feature changes block text, block numbering or offsets.
 - **Search counting a furigana reading as text.** A match must be in the block's own text, as selection is.
 - **Vertical layout breaking the reader's place.** Switching to it, resizing, or images loading must not lose the paragraph the reader was on.
-- **A Japanese learner meeting vertical text without choosing it.** It is off by default.
+- **A Japanese learner meeting vertical text unexpectedly on non-RTL books.** _(Superseded on 2026-12-13: `writingDirection` now defaults to `auto`, opening Japanese EPUBs whose OPF `<spine>` declares `page-progression-direction="rtl"` vertically by default while keeping LTR/omitted EPUBs horizontal, with `horizontal` and `vertical` overrides in Text settings.)_
 
 ## Approaches
 
@@ -79,8 +79,8 @@ The reader is for learning a language and comparing translations.
 ### Vertical Japanese (web only)
 
 **The setting**
-- `BookTextPrefs.vertical: boolean`, default `false`, in the Text module, labelled like the others.
-- It applies only when the edition shown is Japanese (Settled 1).
+- `BookTextPrefs.writingDirection: 'auto' | 'horizontal' | 'vertical'`, default `'auto'`, in the Text module, labelled like the others (updated 2026-12-13 from `vertical: boolean`).
+- `'auto'` sets vertical when the edition is Japanese (Settled 1) **and** its EPUB OPF `<spine>` declares `page-progression-direction="rtl"`; `'vertical'` sets any Japanese edition vertically; `'horizontal'` keeps it horizontal.
 - In compare or interlinear layout it has no effect.
 
 **Drawing**
@@ -132,7 +132,7 @@ The functions affected:
 - Search is case-insensitive and NFKC-folded.
 - Results are grouped by chapter, and the display is capped at 500.
 - The search light is temporary and never saved.
-- Vertical is off by default and applies only to Japanese editions.
+- Vertical defaults to `auto` (on for Japanese editions with OPF `page-progression-direction="rtl"`, off otherwise; updated 2026-12-13) and applies only to Japanese editions.
 - In vertical, ← turns forward, and paged, so does a tap on the left third.
 
 ## Settled after the builder check (my calls)

@@ -234,7 +234,7 @@ const CASES = [
     view: SIDEWAYS,
     language: 'ja',
     layout: { paged: true },
-    typeset: { vertical: true },
+    typeset: { writingDirection: 'vertical' },
   },
   {
     name: `compared, ${PHONE.name}`,
@@ -291,7 +291,10 @@ describe('an open paged book', () => {
       if ('twoPages' in layout) {
         expect(text.matches('[data-spread]'), 'two pages').toBe(true)
       }
-      if ('vertical' in typeset) {
+      if (
+        'writingDirection' in typeset &&
+        typeset.writingDirection === 'vertical'
+      ) {
         expect(text.matches('[data-vertical]'), 'vertical').toBe(true)
       }
       if ('mode' in layout && layout.mode === 'interlinear') {

@@ -1104,14 +1104,24 @@ async function clicked(el: Element | null | undefined) {
   await settled()
 }
 
-/** The settings' vertical switch flipped, the settings closed again. */
+/** The settings' writing direction switched between vertical and horizontal, the settings closed again. */
 async function flipVertical(host: HTMLElement) {
   await pressed('s')
   const settings = host.querySelector('[aria-label="Settings"]')
   const row = [...(settings?.querySelectorAll('label') ?? [])].find(
-    (label) => label.textContent === 'vertical',
+    (label) => label.querySelector('span')?.textContent === 'writing direction',
   )
-  await clicked(row?.querySelector('input[type="checkbox"]'))
+  const select = row?.querySelector('select')
+  if (!select) throw new Error('missing writing direction select')
+  const next = select.value === 'vertical' ? 'horizontal' : 'vertical'
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLSelectElement.prototype,
+      'value',
+    )?.set?.call(select, next)
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await settled()
   await pressed('Escape')
 }
 
@@ -1175,7 +1185,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
         pair,
         { edition: 'ja', slot: 15 },
         { mode: 'scroll', paged },
-        { vertical: true },
+        { writingDirection: 'vertical' },
       )
       expect(textOf(host).dataset.vertical).toBe('true')
       expect(topBlock(textOf(host))).toBe(15)
@@ -1194,7 +1204,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
       pair,
       { edition: 'ja', slot: 15 },
       { mode: 'scroll' },
-      { vertical: true },
+      { writingDirection: 'vertical' },
     )
     expect(topBlock(textOf(host))).toBe(15)
     await resetText(host)
@@ -1233,7 +1243,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
       pair,
       { edition: 'ja', slot: 15 },
       { mode: 'scroll' },
-      { vertical: true },
+      { writingDirection: 'vertical' },
     )
     await act(async () => {
       textOf(host).scrollBy({ left: 150 })
@@ -1252,7 +1262,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
       pair,
       { edition: 'ja', slot: 15 },
       { mode: 'scroll' },
-      { vertical: true },
+      { writingDirection: 'vertical' },
     )
     expect(topBlock(textOf(host))).toBe(15)
     await layoutTo(host, 'Each sentence over its translation')
@@ -1269,7 +1279,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
       pair,
       { edition: 'ja', slot: 2 },
       { mode: 'scroll', paged: true },
-      { vertical: true },
+      { writingDirection: 'vertical' },
     )
     await pressed('/')
     const search = host.querySelector('[role="dialog"][aria-label="Search"]')
@@ -1341,7 +1351,7 @@ describe('an image loading after a vertical text is drawn, scrolled', () => {
       illustratedJa,
       { edition: 'ja', slot: 5 },
       { mode: 'scroll', paged: false },
-      { vertical: true },
+      { writingDirection: 'vertical' },
     )
     const text = textOf(host)
     expect(text.dataset.vertical).toBe('true')

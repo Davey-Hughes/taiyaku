@@ -24,7 +24,7 @@ mod rar;
 
 pub use book::{
     Block, BlockId, BlockKind, Book, BookImages, Figure, ImageLink, LinkTarget, Mark, MarkKind,
-    book_with_images, open_book_with_images, read_book,
+    PageProgressionDirection, book_with_images, open_book_with_images, read_book,
 };
 pub use chapter_name::{
     ChapterName, read_chapter_name, read_chapter_name_from, same_chapter_number,

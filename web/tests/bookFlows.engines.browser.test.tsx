@@ -606,7 +606,7 @@ const COMPARED = { ...ONE_PAGE, mode: 'compare' }
 
 /** The largest text the reader draws, which takes the most flow a character. */
 const LARGEST_TEXT = { textSize: LARGEST }
-const LARGEST_VERTICAL = { ...LARGEST_TEXT, vertical: true }
+const LARGEST_VERTICAL = { ...LARGEST_TEXT, writingDirection: 'vertical' }
 
 /**
  * The line boxes of `item`'s text, every text node's in order, or where it
