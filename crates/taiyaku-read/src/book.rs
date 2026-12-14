@@ -132,6 +132,15 @@ pub enum BlockKind {
     Paragraph,
 }
 
+/// The package spine's `page-progression-direction` when it names one (`ltr`
+/// or `rtl`); `default`, absent or unknown values leave it `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageProgressionDirection {
+    Ltr,
+    Rtl,
+}
+
 /// An EPUB's text, in reading order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Book {
@@ -139,6 +148,8 @@ pub struct Book {
     pub title: Option<String>,
     /// The package's first `dc:language`, as written, or `None` if it has none.
     pub language: Option<String>,
+    /// The package spine's `page-progression-direction`, where it declares `ltr` or `rtl`.
+    pub page_progression_direction: Option<PageProgressionDirection>,
     pub blocks: Vec<Block>,
     /// The images standing between blocks, in reading order.
     pub figures: Vec<Figure>,
@@ -330,6 +341,7 @@ fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book
     Ok(Book {
         title: package.title,
         language: package.language,
+        page_progression_direction: package.page_progression_direction,
         blocks,
         figures,
     })
@@ -579,6 +591,7 @@ fn package_path(container: &str) -> Result<String, String> {
 struct Package {
     title: Option<String>,
     language: Option<String>,
+    page_progression_direction: Option<PageProgressionDirection>,
     /// Each readable spine document's path inside the archive, in spine order.
     spine: Vec<String>,
 }
@@ -614,6 +627,21 @@ impl Package {
             }
         }
 
+        let page_progression_direction = doc
+            .descendants()
+            .find(|n| is_named(n, "spine"))
+            .and_then(|n| n.attribute("page-progression-direction"))
+            .and_then(|value| {
+                let value = value.trim();
+                if value.eq_ignore_ascii_case("ltr") {
+                    Some(PageProgressionDirection::Ltr)
+                } else if value.eq_ignore_ascii_case("rtl") {
+                    Some(PageProgressionDirection::Rtl)
+                } else {
+                    None
+                }
+            });
+
         let first = |name: &str| {
             doc.descendants()
                 .find(|n| is_named(n, name))
@@ -624,6 +652,7 @@ impl Package {
         Ok(Self {
             title: first("title"),
             language: first("language"),
+            page_progression_direction,
             spine,
         })
     }

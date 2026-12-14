@@ -834,7 +834,7 @@ describe('the click a tap leaves behind', () => {
     await windowOf(...SET_IN)
     // Set vertically, whose columns run on under where the panel docks.
     const { host, asked } = await openReader(kanjiBook, {
-      prefs: { 'book-text': { vertical: true } },
+      prefs: { 'book-text': { writingDirection: 'vertical' } },
       found: { length: 2, entries: [] },
     })
     await tapThenWait(...across(characterBox(host, 0, 0), 0.5))
@@ -1008,7 +1008,7 @@ describe('a double tap with the look-up mode on', () => {
 
 /** The prefs that set a text vertical, scrolled or `paged`. */
 const verticalPrefs = (paged: boolean) => ({
-  'book-text': { vertical: true },
+  'book-text': { writingDirection: 'vertical' },
   'book-layout': { mode: 'scroll', paged },
 })
 
@@ -1421,7 +1421,12 @@ describe.each([
           editions: { ja: { ...book.editions.ja, blocks: [block(MOUSE)] } },
         },
         {
-          prefs: { 'book-text': { vertical, indent: false } },
+          prefs: {
+            'book-text': {
+              writingDirection: vertical ? 'vertical' : 'horizontal',
+              indent: false,
+            },
+          },
           found: { length: 2, entries: [] },
         },
       )
@@ -1451,7 +1456,7 @@ describe('a tap on a number set upright', () => {
         ...book,
         editions: { ja: { ...book.editions.ja, blocks: [block(NUMBERS)] } },
       },
-      { prefs: { 'book-text': { vertical: true } } },
+      { prefs: { 'book-text': { writingDirection: 'vertical' } } },
     )
     const upright = (n: number) =>
       host
@@ -1532,7 +1537,7 @@ describe('a wheel over vertical scrolled text with the look-up mode on', () => {
   it('scrolls the text on and looks nothing up', async () => {
     await windowOf(1366, 768)
     const { host, asked } = await openReader(kanjiBook, {
-      prefs: { 'book-text': { vertical: true } },
+      prefs: { 'book-text': { writingDirection: 'vertical' } },
     })
     const text = host.querySelector('.book-text') as HTMLElement
     const box = text.getBoundingClientRect()
@@ -1590,7 +1595,7 @@ async function openFlow(
   await windowOf(...size)
   const { host, asked } = await openReader(longBook, {
     prefs: {
-      'book-text': { vertical },
+      'book-text': { writingDirection: vertical ? 'vertical' : 'horizontal' },
       'book-layout': { mode: 'scroll', paged },
     },
     ...answer,
@@ -2302,7 +2307,7 @@ describe('the selection bar, after a jump away from its selection', () => {
     await windowOf(1440, 900)
     const { host } = await openReader(chaptered, {
       prefs: {
-        'book-text': { vertical },
+        'book-text': { writingDirection: vertical ? 'vertical' : 'horizontal' },
         'book-layout': { mode: 'scroll', paged },
       },
     })
@@ -2387,7 +2392,7 @@ describe('a look-up that opens under the finger', () => {
     await windowOf(...size)
     const { host, asked } = await openReader(cats, {
       prefs: {
-        'book-text': { vertical },
+        'book-text': { writingDirection: vertical ? 'vertical' : 'horizontal' },
         'book-layout': { mode: 'scroll', paged },
       },
       admin,

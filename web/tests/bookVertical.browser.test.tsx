@@ -269,7 +269,7 @@ const japanese = {
  */
 async function reader(
   sent: unknown,
-  typeset: object = { vertical: true },
+  typeset: object = { writingDirection: 'vertical' },
   notes: unknown[] = [],
 ): Promise<HTMLElement> {
   localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
@@ -477,7 +477,7 @@ describe('a number in vertical text', () => {
   })
 
   it('keeps its block’s text, a note’s run, a match and a selection’s count as they were', async () => {
-    const text = await reader(numbered, { vertical: true }, [
+    const text = await reader(numbered, { writingDirection: 'vertical' }, [
       {
         id: '01JAAAAAAAAAAAAAAAAAAAAAAA',
         edition: 'ja',
@@ -543,7 +543,10 @@ describe('a number in vertical text', () => {
   })
 
   it('inside a ruby’s base is set upright with furigana off, as any other is', async () => {
-    const text = await reader(based, { vertical: true, furigana: false })
+    const text = await reader(based, {
+      writingDirection: 'vertical',
+      furigana: false,
+    })
     expect(text.dataset.vertical).toBe('true')
     expect(text.querySelector('[data-block="0"] rt')).toBeNull()
     expect(across(nodeOf(text, 0, '20')), 'the 20 of 20歳').toBe(true)
@@ -564,6 +567,21 @@ describe('a number in vertical text', () => {
     expect(wordsIn(text).map((node) => node.data)).toEqual([
       numbered.editions.ja.blocks[0].text,
     ])
+  })
+
+  it('auto-opens vertical for an RTL Japanese edition under default auto prefs', async () => {
+    const rtlNumbered = {
+      ...numbered,
+      editions: {
+        ja: {
+          ...numbered.editions.ja,
+          page_progression_direction: 'rtl' as const,
+        },
+      },
+    }
+    const text = await reader(rtlNumbered, {})
+    expect(text.dataset.vertical).toBe('true')
+    expect(getComputedStyle(text).writingMode).toBe('vertical-rl')
   })
 })
 

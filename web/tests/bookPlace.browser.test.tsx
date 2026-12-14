@@ -351,7 +351,7 @@ describe('the reader’s place, through a docked panel opened and closed', () =>
           flow.edition,
           10,
           { paged: flow.paged },
-          { vertical: flow.vertical },
+          { writingDirection: flow.vertical ? 'vertical' : 'horizontal' },
         )
         const text = textOf(host)
         expect(text.dataset.vertical !== undefined).toBe(flow.vertical)
@@ -442,7 +442,7 @@ describe('the reader’s place, through a docked panel opened and closed', () =>
           vertical ? 'ja' : 'en',
           5,
           {},
-          { vertical },
+          { writingDirection: vertical ? 'vertical' : 'horizontal' },
         )
         const text = textOf(host)
         const figure = text.querySelector('.book-figure') as HTMLElement
@@ -505,7 +505,10 @@ describe('the reader’s place, through a Reset of the text’s size', () => {
         flow.edition,
         8,
         { paged: flow.paged },
-        { textSize: 26, vertical: flow.vertical },
+        {
+          textSize: 26,
+          writingDirection: flow.vertical ? 'vertical' : 'horizontal',
+        },
       )
       const text = textOf(host)
       await readOn(text, flow)
@@ -559,7 +562,7 @@ describe('the reader’s place, from one layout to another', () => {
         flow.edition,
         10,
         {},
-        { vertical: flow.vertical },
+        { writingDirection: flow.vertical ? 'vertical' : 'horizontal' },
       )
       const text = textOf(host)
       const first = await partWay(text, flow)
@@ -1035,7 +1038,7 @@ const READINGS = [
     edition: flow.edition,
     paged: flow.paged,
     layout: { paged: flow.paged },
-    typeset: { vertical: flow.vertical },
+    typeset: { writingDirection: flow.vertical ? 'vertical' : 'horizontal' },
   })),
   {
     name: 'compared and paged',
@@ -2991,7 +2994,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
       name: 'vertical',
       edition: 'ja',
       layout: { mode: 'scroll', paged: true },
-      typeset: { vertical: true },
+      typeset: { writingDirection: 'vertical' },
     },
   ]
   const carriedOver = (text: HTMLElement) => firstShown(text).at > 0
@@ -4311,7 +4314,7 @@ describe('the look-up’s own scroll, with no match gone to', () => {
 })
 
 describe('the look-up’s own scroll, vertical and paged', () => {
-  const VERTICAL = { vertical: true }
+  const VERTICAL = { writingDirection: 'vertical' }
   for (const view of [
     SET_IN,
     { name: '1280 by 800', width: 1280, height: 800, setIn: true },
@@ -4361,7 +4364,10 @@ describe('the look-up’s own scroll, the text laid out again with the panel ope
       await settled()
     },
   }
-  const VERTICAL = { edition: 'ja', typeset: { vertical: true } }
+  const VERTICAL = {
+    edition: 'ja',
+    typeset: { writingDirection: 'vertical' },
+  }
   const HORIZONTAL = { edition: 'en', typeset: {} }
   // Not a size step five pages into horizontal text, nor a resize five pages
   // into vertical: there the step saves a block of the narrowed layout, which
@@ -4548,7 +4554,7 @@ async function heldAtInJapanese(block: number): Promise<HTMLElement> {
     'ja',
     20,
     PAGED,
-    { vertical: true },
+    { writingDirection: 'vertical' },
     everyMarked,
   )
   const text = textOf(host)
@@ -4581,7 +4587,7 @@ const PAGED_MODES = [
     name: 'vertical',
     edition: 'ja',
     layout: PAGED,
-    typeset: { vertical: true },
+    typeset: { writingDirection: 'vertical' },
   },
 ]
 const [SINGLE, COMPARED, INTERLINEAR] = PAGED_MODES
@@ -4707,7 +4713,7 @@ describe('the place a look-up moved the text to, vertical and scrolled, with the
     it(`is saved, and the book reopens at its block, ${view.name}`, async () => {
       lookUpOn()
       answersAt()
-      const vertical = { vertical: true }
+      const vertical = { writingDirection: 'vertical' }
       const host = await opened(view, 'ja', 2, SCROLLED, vertical, uneven)
       const text = textOf(host)
       for (let i = 0; i < 2; i++) {
@@ -4982,7 +4988,9 @@ describe('a book opened afresh, scrolled, as the figures set before its first bl
       )
       localStorage.setItem(
         'taiyaku.prefs.book-text',
-        JSON.stringify({ vertical: flow.vertical }),
+        JSON.stringify({
+          writingDirection: flow.vertical ? 'vertical' : 'horizontal',
+        }),
       )
       const answers = served(flow.edition, 0, covered)
       // No place saved, so the book opens afresh.
