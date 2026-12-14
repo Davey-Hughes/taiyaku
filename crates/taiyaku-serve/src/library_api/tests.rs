@@ -391,7 +391,7 @@ async fn one_series_carries_the_series_and_its_works() {
         body["series"]["cover"],
         format!(
             "/api/works/{slug}/{key}/pages/0/thumb?v={}",
-            crate::cover::cover_version(&sha256, 0)
+            crate::cover::cover_version(&sha256, 0, None)
         )
     );
 
@@ -2282,16 +2282,83 @@ async fn every_cover_address_the_list_answers_carry_is_kept_for_good_by_the_thum
     }
 }
 
+/// A PDF edition's cover addresses, its series row's and its edition card's,
+/// are versioned with its page 0 member's render tag (PDF spec §5), and the
+/// thumbnail route keeps each for good: without the tag the route would
+/// revalidate it, and with it a changed renderer is a new address. A build
+/// that reads no PDF makes no work of one.
+#[tokio::test]
+async fn a_pdf_editions_cover_addresses_carry_its_render_tag_and_are_kept_for_good() {
+    let (router, state, _fixture) = test_support::router_over_a_scanned_pdf();
+    let held = test_support::edition_holding(&state, "Colours v01.pdf");
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(held, None, "a build that reads no PDF makes no work of one");
+        return;
+    }
+    let (slug, key) = held.expect("the PDF is an edition");
+    let work = state.works.get(&slug).expect("the work is served");
+    let member = work.sidecar().editions[&key].members[0].clone();
+    let signature =
+        taiyaku_read::reader_signature("pdf").expect("a build that reads PDFs signs them");
+    let tag = format!(
+        "x{}",
+        &taiyaku_read::test_support::sha256_hex(signature.as_bytes())[..8]
+    );
+    let series_id: i64 = {
+        let conn = state.library.conn();
+        conn.query_row("SELECT id FROM series", [], |row| row.get(0))
+            .expect("the fixture's one series")
+    };
+    let grid = get_json(&router, "/api/library/series").await;
+    let one = get_json(&router, &format!("/api/library/series/{series_id}")).await;
+    for (what, address) in [
+        ("the grid's row", &grid["series"][0]["cover"]),
+        (
+            "the series page's card",
+            &one["works"][0]["editions"][0]["cover"],
+        ),
+    ] {
+        let address = address
+            .as_str()
+            .unwrap_or_else(|| panic!("{what}: a cover address, not {address}"));
+        assert!(
+            address.ends_with(&format!("-{tag}")),
+            "{what}: {address} ends with the render tag"
+        );
+        assert_eq!(
+            address,
+            super::cover_address(&slug, &key, &member.sha256, Some(&tag)),
+            "{what}"
+        );
+        let uri = at_a_cover_size(address);
+        let response = get(&router, &uri).await;
+        let cache = response
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            (response.status(), cache.as_str()),
+            (
+                axum::http::StatusCode::OK,
+                crate::routes::COVER_CACHE_CONTROL
+            ),
+            "{what}: {uri}"
+        );
+    }
+}
+
 /// A cover address's segments are encoded as `encodeURIComponent` encodes a
 /// component, which leaves `-_.!~*'()` as they are, and its `v` is the cover
 /// version of page 0 of the member named.
 #[test]
 fn a_cover_address_encodes_its_segments_as_encode_uri_component_does() {
     assert_eq!(
-        super::cover_address("a b_c.d-e", "en (scan)/é!*'~", "abc"),
+        super::cover_address("a b_c.d-e", "en (scan)/é!*'~", "abc", None),
         format!(
             "/api/works/a%20b_c.d-e/en%20(scan)%2F%C3%A9!*'~/pages/0/thumb?v={}",
-            crate::cover::cover_version("abc", 0)
+            crate::cover::cover_version("abc", 0, None)
         )
     );
 }
@@ -2301,9 +2368,9 @@ fn a_cover_address_encodes_its_segments_as_encode_uri_component_does() {
 /// `v`, or the query, early, or read as other text.
 #[test]
 fn a_cover_address_encodes_its_version() {
-    let version = crate::cover::cover_version("x&y+z #", 0);
+    let version = crate::cover::cover_version("x&y+z #", 0, None);
     assert_eq!(
-        super::cover_address("w", "en", "x&y+z #"),
+        super::cover_address("w", "en", "x&y+z #", None),
         format!(
             "/api/works/w/en/pages/0/thumb?v={}",
             version
@@ -2322,7 +2389,7 @@ fn a_cover_address_encodes_its_version() {
 async fn a_cover_address_for_a_hash_that_is_not_hex_is_kept_for_good() {
     let (state, _fixture) = test_support::state_with_tall_pages_hashed("x&y+z");
     let router = test_support::authenticating(crate::build_router(state.clone()), &state.library);
-    let uri = at_a_cover_size(&super::cover_address("w", "a", "x&y+z"));
+    let uri = at_a_cover_size(&super::cover_address("w", "a", "x&y+z", None));
     let response = get(&router, &uri).await;
     let cache = response
         .headers()
@@ -2378,6 +2445,7 @@ fn a_cover_with_no_page_zero_is_null() {
         slug: "w".into(),
         edition: "en".into(),
         page_zero_sha256: page.map(str::to_string),
+        page_zero_path: page.map(|_| "w/en/W v01.cbz".to_string()),
     };
     let row = |cover: Option<CoverTarget>| SeriesCard {
         id: 1,
@@ -2400,7 +2468,7 @@ fn a_cover_with_no_page_zero_is_null() {
     );
     assert_eq!(
         super::series_json(&row(Some(target(Some("abc")))))["cover"],
-        super::cover_address("w", "en", "abc")
+        super::cover_address("w", "en", "abc", None)
     );
 
     let card = |key: &str, page: Option<&str>| EditionCard {
@@ -2410,6 +2478,7 @@ fn a_cover_with_no_page_zero_is_null() {
         pages: 2,
         missing: 0,
         page_zero_sha256: page.map(str::to_string),
+        page_zero_path: page.map(|_| format!("w/{key}/W v01.cbz")),
         book: false,
     };
     let work = WorkCard {
@@ -2430,10 +2499,13 @@ fn a_cover_with_no_page_zero_is_null() {
     };
     let editions = &super::work_json(&work)["editions"];
     assert_eq!(editions[0]["cover"], serde_json::Value::Null);
-    assert_eq!(editions[1]["cover"], super::cover_address("w", "fr", "abc"));
+    assert_eq!(
+        editions[1]["cover"],
+        super::cover_address("w", "fr", "abc", None)
+    );
     assert_eq!(
         editions[2]["cover"],
-        super::cover_address("w", "raw", "def")
+        super::cover_address("w", "raw", "def", None)
     );
 }
 
@@ -2848,8 +2920,8 @@ mod narrowing {
     #[tokio::test]
     async fn each_cover_address_names_the_page_zero_its_account_is_served() {
         let merged = test_support::router_over_an_edition_merged_from_two_libraries();
-        let part1 = crate::cover::cover_version(&sha_of(&merged, "Foo v01 part1.cbz"), 0);
-        let part2 = crate::cover::cover_version(&sha_of(&merged, "Foo v01 part2.cbz"), 0);
+        let part1 = crate::cover::cover_version(&sha_of(&merged, "Foo v01 part1.cbz"), 0, None);
+        let part2 = crate::cover::cover_version(&sha_of(&merged, "Foo v01 part2.cbz"), 0, None);
         assert_ne!(
             part1, part2,
             "the fixture: part1's and part2's first pages differ"

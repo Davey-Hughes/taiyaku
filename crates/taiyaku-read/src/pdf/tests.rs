@@ -7,7 +7,8 @@ use super::process::helpers_started;
 use super::remembered::{Lasts, Remembered};
 use super::*;
 use crate::test_support::{
-    Drawn, PdfFixture, TempDir, drawn_on_main, pdf_fixture, pdf_fixtures, sha256_hex,
+    Drawn, PdfFixture, TempDir, copy_pdf_fixture, drawn_on_main, pdf_fixture, pdf_fixtures,
+    sha256_hex,
 };
 use crate::{
     Format, archive_page, for_each_member_page, median_page_height, member_entry, member_page,
@@ -46,7 +47,7 @@ const NOT_DRAWN: (&str, usize) = ("fan-out-masks.pdf", 2);
 #[test]
 fn every_fixture_is_the_file_its_manifest_names() {
     let fixtures = pdf_fixtures();
-    assert_eq!(fixtures.len(), 22, "{fixtures:?}");
+    assert_eq!(fixtures.len(), 25, "{fixtures:?}");
     for fixture in fixtures {
         let bytes = std::fs::read(&fixture.path).unwrap();
         assert_eq!(sha256_hex(&bytes), fixture.sha256, "{}", fixture.file);
@@ -480,6 +481,17 @@ fn a_pdf_holds_its_pages_and_nothing_else() {
     assert!(archive_page(path, "page-0001.jpg").is_err());
 }
 
+/// Asked for an entry, a PDF answers from its leading bytes that it holds
+/// none, with no helper started: `taiyaku credits` asks every member for its
+/// `ComicInfo.xml`, and a helper parses the whole file as it opens it.
+#[test]
+fn a_pdf_answers_it_holds_no_entry_without_starting_a_helper() {
+    let dir = TempDir::new("pdf-entry");
+    let path = copy_pdf_fixture("colours.pdf", &dir.join("colours.pdf"));
+    assert_eq!(member_entry(&path, "ComicInfo.xml"), Ok(None));
+    assert_eq!(helpers_started(&path), 0);
+}
+
 /// The signature names the hayro that `Cargo.lock` holds, so a version bump
 /// that leaves the constant behind counts no PDF again and keys no cache anew.
 #[test]
@@ -543,6 +555,14 @@ struct Log {
     drawing: Option<Arc<AtOnce>>,
 }
 
+/// The layout the stand-in readers of one page answer.
+fn one_page_layout() -> MemberLayout {
+    MemberLayout {
+        declares_right_to_left: false,
+        page_boxes: vec![(60000, 80000)],
+    }
+}
+
 /// A stand-in reader of one page, which draws nothing. It adds its file's
 /// name to its log's stopped readers when dropped, as a helper is stopped.
 struct Blank {
@@ -562,6 +582,9 @@ impl Reader for Blank {
     }
     fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
         Ok(None)
+    }
+    fn layout(&mut self, _: &Limits) -> Result<MemberLayout, JobFailure> {
+        Ok(one_page_layout())
     }
 }
 
@@ -1103,6 +1126,9 @@ impl Reader for Gated {
     fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
         Ok(None)
     }
+    fn layout(&mut self, _: &Limits) -> Result<MemberLayout, JobFailure> {
+        Ok(one_page_layout())
+    }
 }
 
 /// A job waiting for its file's reader holds no permit, so it keeps no other
@@ -1150,6 +1176,151 @@ fn a_job_waiting_for_its_files_reader_holds_no_permit() {
     });
 }
 
+/// A stand-in reader of one page whose page jobs fail as `page` says and
+/// whose layout job fails as `layout` says.
+#[derive(Clone)]
+struct Failing {
+    page: JobFailure,
+    layout: JobFailure,
+}
+
+impl Reader for Failing {
+    fn page_count(&self) -> usize {
+        1
+    }
+    fn page(&mut self, _: usize, _: &Limits) -> Result<Vec<u8>, JobFailure> {
+        Err(self.page.clone())
+    }
+    fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
+        panic!("a job asked for a height")
+    }
+    fn layout(&mut self, _: &Limits) -> Result<MemberLayout, JobFailure> {
+        Err(self.layout.clone())
+    }
+}
+
+/// A count whose layout job meets a fresh helper that does not open the
+/// file is refused as that open is, so an unreadable file is not tried again
+/// at every scan; one to try later stays one.
+#[test]
+fn a_count_whose_layout_job_cannot_reopen_is_refused_as_the_open_is() {
+    let dir = TempDir::new("pdf-cache-layout-not-reopened");
+    let path = make(dir.path(), "a.pdf", 1);
+    let stamp = FileStamp::of_path(&path).unwrap();
+    for failure in [
+        OpenFailure::Unreadable("a.pdf: not a readable PDF".into()),
+        OpenFailure::TryLater("a.pdf: changed".into()),
+    ] {
+        let cache = Arc::new(Documents::new(1000, SIZES_ONLY));
+        let not_reopened = JobFailure::NotReopened(failure.clone());
+        let counted = cache.count(&path, stamp, &|_, _, _, _| {
+            Ok(Box::new(Failing {
+                page: not_reopened.clone(),
+                layout: not_reopened.clone(),
+            }) as Box<dyn Reader>)
+        });
+        assert_eq!(counted, Err(failure));
+    }
+}
+
+/// A count whose layout job fails is refused as an open failing so is (the
+/// O862 design, "A helper that fails to open its file"): a refusal, or a
+/// memory stop on its helper's first job, is the file's own doing and leaves
+/// it unreadable; a deadline, any other death, or a helper short of room or
+/// making way may be the machine's, and is one to try later.
+#[test]
+fn a_count_whose_layout_job_fails_is_refused_as_an_open_failing_so_is() {
+    let dir = TempDir::new("pdf-cache-layout-failed");
+    let path = make(dir.path(), "a.pdf", 1);
+    let stamp = FileStamp::of_path(&path).unwrap();
+    let unreadable =
+        |why: &str| -> Result<(), OpenFailure> { Err(OpenFailure::Unreadable(why.to_owned())) };
+    let try_later =
+        |why: &str| -> Result<(), OpenFailure> { Err(OpenFailure::TryLater(why.to_owned())) };
+    let cases = [
+        (JobFailure::Refused("refused".into()), unreadable("refused")),
+        (
+            JobFailure::Stopped(Limit::Memory, "memory".into()),
+            unreadable("memory"),
+        ),
+        (
+            JobFailure::Stopped(Limit::Time, "time".into()),
+            try_later("time"),
+        ),
+        (JobFailure::Died("died".into()), try_later("died")),
+        (JobFailure::ShortOfRoom("short".into()), try_later("short")),
+        (
+            JobFailure::MadeWay("made way".into()),
+            try_later("made way"),
+        ),
+    ];
+    let counted: Vec<_> = cases
+        .iter()
+        .map(|(layout, _)| {
+            let cache = Arc::new(Documents::new(1000, SIZES_ONLY));
+            let reader = Failing {
+                page: layout.clone(),
+                layout: layout.clone(),
+            };
+            cache
+                .count(&path, stamp, &|_, _, _, _| {
+                    Ok(Box::new(reader.clone()) as Box<dyn Reader>)
+                })
+                .map(|_| ())
+        })
+        .collect();
+    let want: Vec<_> = cases.into_iter().map(|(_, want)| want).collect();
+    assert_eq!(counted, want);
+}
+
+/// A count that shares a reader whose fresh helper did not open the file
+/// for now, as a page job found, forgets that failed open only where its
+/// layout job's helper had the file open: one that stopped it, not a fresh
+/// one that did not open it either.
+#[test]
+fn a_count_forgets_a_failed_open_only_where_its_layout_job_had_the_file_open() {
+    let dir = TempDir::new("pdf-cache-count-forgets-open");
+    let path = make(dir.path(), "a.pdf", 1);
+    let stamp = FileStamp::of_path(&path).unwrap();
+    let busy = OpenFailure::TryLater("a.pdf: busy".into());
+    let slow = "a.pdf: slow".to_owned();
+    let cases = [
+        (
+            JobFailure::NotReopened(busy.clone()),
+            busy.clone(),
+            Some(busy.sentence().to_owned()),
+        ),
+        (
+            JobFailure::Stopped(Limit::Time, slow.clone()),
+            OpenFailure::TryLater(slow),
+            None,
+        ),
+    ];
+    for (layout, counted, remembered) in cases {
+        let cache = Arc::new(Documents::new(1000, SIZES_ONLY));
+        let reader = Failing {
+            page: JobFailure::NotReopened(busy.clone()),
+            layout,
+        };
+        let opener = |_: &Path, _: FileStamp, _: &Limits, _: Option<usize>| {
+            Ok(Box::new(reader.clone()) as Box<dyn Reader>)
+        };
+        let held = cache.hold(&path, stamp, &opener).unwrap();
+        let page = held.page(&path, 0).map(|_| ());
+        assert_eq!(page, Err(busy.sentence().to_owned()));
+        drop(held);
+        let before = cache.remembered_open(&path, stamp);
+        assert_eq!(before.as_deref(), Some(busy.sentence()));
+        let count = cache.count(&path, stamp, &opener).map(|_| ());
+        assert_eq!(count, Err(counted.clone()), "{counted:?}");
+        assert_eq!(
+            cache.remembered_open(&path, stamp),
+            remembered,
+            "{counted:?}"
+        );
+    }
+}
+
 /// A stand-in reader of one page that no job may reach.
 struct Unasked;
 
@@ -1162,6 +1333,9 @@ impl Reader for Unasked {
     }
     fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
         panic!("a job asked for a height")
+    }
+    fn layout(&mut self, _: &Limits) -> Result<MemberLayout, JobFailure> {
+        panic!("a job asked for a layout")
     }
 }
 
@@ -1200,6 +1374,9 @@ impl Reader for Watched {
     }
     fn height(&mut self, _: usize, _: &Limits) -> Result<Option<u32>, JobFailure> {
         Ok(None)
+    }
+    fn layout(&mut self, _: &Limits) -> Result<MemberLayout, JobFailure> {
+        Ok(one_page_layout())
     }
 }
 
@@ -1345,6 +1522,80 @@ fn every_frame_reads_back_as_written() {
     let over = [&(MAX_FRAME + 1).to_le_bytes()[..], b"J"].concat();
     assert!(read_reply(&mut over.as_slice()).is_err());
     assert!(frames::hello().ends_with('\n'));
+}
+
+/// A box's edge is in hundredths of a point, rounded half away from zero,
+/// and at least 1, whatever the backend gives: none is taken as no width.
+#[test]
+fn a_box_edge_is_in_hundredths_of_a_point_and_at_least_1() {
+    let cases = [
+        (600.0, 60000),
+        (0.125, 13),
+        (0.124, 12),
+        (0.004, 1),
+        (0.0, 1),
+        (-5.0, 1),
+        (f64::NAN, 1),
+        (f64::INFINITY, u32::MAX),
+    ];
+    for (points, want) in cases {
+        assert_eq!(hundredths(points), want, "{points}");
+    }
+}
+
+/// A layout request is its tag alone, and a layout reply its tag, the
+/// direction as one byte, 1 for right to left, and each page's box as two
+/// `u32`s: each reads back as written. A direction neither 0 nor 1, and a
+/// box cut short, are refused.
+#[test]
+fn a_layout_frame_reads_back() {
+    use std::io::ErrorKind;
+
+    use super::frames::{Reply, Request, read_reply, read_request, write_reply, write_request};
+
+    let mut stream = Vec::new();
+    write_request(&mut stream, &Request::Layout).unwrap();
+    assert_eq!(stream, [1, 0, 0, 0, b'L']);
+    assert_eq!(
+        read_request(&mut stream.as_slice()).unwrap(),
+        Some(Request::Layout)
+    );
+
+    let right_to_left = MemberLayout {
+        declares_right_to_left: true,
+        page_boxes: vec![(60000, 80000), (1, u32::MAX)],
+    };
+    let mut stream = Vec::new();
+    write_reply(&mut stream, &Reply::Layout(right_to_left.clone())).unwrap();
+    let boxes = [60000_u32, 80000, 1, u32::MAX]
+        .map(u32::to_le_bytes)
+        .concat();
+    assert_eq!(stream, [&[18, 0, 0, 0, b'L', 1][..], &boxes].concat());
+    assert_eq!(
+        read_reply(&mut stream.as_slice()).unwrap(),
+        Some(Reply::Layout(right_to_left))
+    );
+    let none_declared = MemberLayout {
+        declares_right_to_left: false,
+        page_boxes: Vec::new(),
+    };
+    let mut stream = Vec::new();
+    write_reply(&mut stream, &Reply::Layout(none_declared.clone())).unwrap();
+    assert_eq!(stream, [2, 0, 0, 0, b'L', 0]);
+    assert_eq!(
+        read_reply(&mut stream.as_slice()).unwrap(),
+        Some(Reply::Layout(none_declared))
+    );
+
+    let cut_short = [9, 0, 0, 0, b'L', 1, 0, 0, 0, 0, 0, 0, 0];
+    let neither = [2, 0, 0, 0, b'L', 2];
+    for (frame, what) in [(&cut_short[..], "cut short"), (&neither[..], "neither")] {
+        let read = read_reply(&mut &frame[..]);
+        assert!(
+            matches!(&read, Err(e) if e.kind() == ErrorKind::InvalidData),
+            "{what}: {read:?}"
+        );
+    }
 }
 
 /// A stamp reads back from its bytes as it was, two files' stamps differ, and

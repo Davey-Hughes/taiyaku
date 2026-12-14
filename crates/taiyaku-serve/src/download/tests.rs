@@ -1444,29 +1444,38 @@ fn a_slow_but_progressing_consumer_is_not_cut_off() {
 
 // --- What type the feed advertises is what the route sends (addendum §2.2). ---
 
-/// A work of one member, written the way `test_support::work` writes its
-/// fixture — from JSON through `Sidecar::from_json`, since none of these
-/// types derives `Default`.
+/// [`document_work`] of the one member `member`, first written where
+/// `write_it` as the start of a PDF: enough for a sniff, which is all that
+/// typing it reads.
 fn one_member_work(dir: &std::path::Path, member: &str, write_it: bool) -> crate::Work {
-    let root = dir;
     if write_it {
-        std::fs::write(root.join(member), b"%PDF-1.4\n").unwrap();
+        std::fs::write(dir.join(member), b"%PDF-1.4\n").unwrap();
     }
+    document_work(dir, &[member])
+}
 
+/// A work, slug `t`, of one edition, `raw`, of `members` under `dir` in
+/// that order, written the way `test_support::work` writes its fixture —
+/// from JSON through `Sidecar::from_json`, since none of these types derives
+/// `Default`.
+fn document_work(dir: &std::path::Path, members: &[&str]) -> crate::Work {
+    let members = members
+        .iter()
+        .map(|member| format!(r#"{{ "path": "{member}", "sha256": "x", "pages": 1 }}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
     let json = format!(
         r#"{{
           "taiyaku": 1,
           "work": {{ "title": "T", "reading": "rtl" }},
           "editions": {{
-            "raw": {{ "label": "Raw", "members": [
-              {{ "path": "{member}", "sha256": "x", "pages": 1 }}
-            ], "spreads": [] }}
+            "raw": {{ "label": "Raw", "members": [ {members} ], "spreads": [] }}
           }},
           "hub": "raw",
           "alignments": []
         }}"#
     );
-    let path = root.join("taiyaku.json");
+    let path = dir.join("taiyaku.json");
     std::fs::write(&path, &json).unwrap();
     crate::Work::new(
         "t".into(),
@@ -1503,6 +1512,11 @@ fn a_single_pdf_member_advertises_the_pdf_type() {
         "application/pdf",
         "the route serves this passthrough as application/pdf, so the feed \
          must not advertise it as a comic archive"
+    );
+    assert_eq!(
+        taiyaku_read::test_support::pdf_helpers_started(&tmp.join("volume.pdf")),
+        0,
+        "typing a PDF sniffs it and draws nothing"
     );
 }
 
@@ -1592,6 +1606,133 @@ fn a_member_named_as_another_format_takes_the_extension_it_is_sent_with() {
     ] {
         assert_eq!(renamed(name, extension), sent, "{name} sent as {extension}");
     }
+}
+
+// --- An edition holding a PDF beside another member (PDF spec §9, D5). ---
+
+/// Row 12: the whole edition is refused before its body, the PDF named by its
+/// member number (O267), and before any member is described, which for a PDF
+/// would start a helper to draw every page. The OPDS acquisition route is the
+/// same handler and refuses it alike, and the feed still offers the edition,
+/// as a comic archive. The member route sends the PDF whole, typed as a PDF
+/// (O295), and draws nothing either. A build that reads no PDF refuses it the
+/// same way: a sniff tells a PDF in every build.
+#[tokio::test]
+async fn a_whole_edition_holding_a_pdf_beside_another_member_is_refused_before_its_body() {
+    use axum::http::header;
+    let tmp = crate::test_support::Fixture::new("download-pdf-beside-a-cbz");
+    // `state` writes `c1.cbz`, a comic archive of two pages, beside the PDF.
+    let mut state = crate::test_support::state(&tmp);
+    let pdf = taiyaku_read::test_support::copy_pdf_fixture("colours.pdf", &tmp.join("v02.pdf"));
+    state.works = crate::Works::fixed(vec![document_work(&tmp, &["c1.cbz", "v02.pdf"])]);
+    let state = std::sync::Arc::new(state);
+    let router =
+        crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
+
+    for uri in [
+        "/api/works/t/raw/download",
+        "/opds/v1.2/works/t/raw/download",
+    ] {
+        let response = crate::test_support::get(&router, uri).await;
+        assert_eq!(response.status(), 404, "{uri}");
+        assert_eq!(
+            response.headers().get(header::CONTENT_DISPOSITION),
+            None,
+            "{uri}: no file is sent"
+        );
+        assert_eq!(
+            crate::test_support::body_string(response).await,
+            "member 1 of `raw` is a PDF, and a PDF is not packed into a whole \
+             edition's download; download each member on its own instead",
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        taiyaku_read::test_support::pdf_helpers_started(&pdf),
+        0,
+        "refused before a page of the PDF is drawn"
+    );
+
+    let feed = crate::test_support::get(&router, "/opds/v1.2/works/t").await;
+    let feed = crate::test_support::body_string(feed).await;
+    assert!(
+        feed.contains(&format!(
+            r#"rel="http://opds-spec.org/acquisition" type="{}""#,
+            crate::download::CBZ_TYPE
+        )),
+        "{feed}"
+    );
+
+    let response = crate::test_support::get(&router, "/api/works/t/raw/members/1/download").await;
+    assert_eq!(response.status(), 200);
+    let header_of = |name: header::HeaderName| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_string())
+    };
+    assert_eq!(
+        header_of(header::CONTENT_TYPE).as_deref(),
+        Some("application/pdf")
+    );
+    let disposition = header_of(header::CONTENT_DISPOSITION).unwrap_or_default();
+    assert!(
+        disposition.contains("filename=\"v02.pdf\""),
+        "a member keeps its own name: {disposition}"
+    );
+    assert!(
+        all_of(response).await == std::fs::read(&pdf).unwrap(),
+        "the member is the PDF byte for byte"
+    );
+    assert_eq!(
+        taiyaku_read::test_support::pdf_helpers_started(&pdf),
+        0,
+        "a member is passed through, never drawn"
+    );
+}
+
+/// PDF spec §9: a one-member PDF edition is passed through whole, its bytes
+/// unchanged, typed and named as a PDF (O295), before the PDF refusal and the
+/// description of members a generated download starts with, which would refuse
+/// it or draw its pages. Built from a document, not scanned, so a helper started
+/// is this download's own. A build that reads no PDF sends it the same way.
+#[tokio::test]
+async fn a_one_member_pdf_edition_is_passed_through_before_any_member_is_described() {
+    use axum::http::header;
+    let tmp = crate::test_support::Fixture::new("download-one-member-pdf");
+    let mut state = crate::test_support::state(&tmp);
+    let pdf = taiyaku_read::test_support::copy_pdf_fixture("colours.pdf", &tmp.join("v01.pdf"));
+    state.works = crate::Works::fixed(vec![document_work(&tmp, &["v01.pdf"])]);
+    let state = std::sync::Arc::new(state);
+    let router =
+        crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
+
+    let response = crate::test_support::get(&router, "/api/works/t/raw/download").await;
+    assert_eq!(response.status(), 200);
+    let header_of = |name: header::HeaderName| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_string())
+    };
+    assert_eq!(
+        header_of(header::CONTENT_TYPE).as_deref(),
+        Some("application/pdf")
+    );
+    let disposition = header_of(header::CONTENT_DISPOSITION).unwrap_or_default();
+    assert!(
+        disposition.contains("filename=\"T (Raw).pdf\""),
+        "{disposition}"
+    );
+    assert!(
+        all_of(response).await == std::fs::read(&pdf).unwrap(),
+        "the edition is the PDF byte for byte"
+    );
+    assert_eq!(
+        taiyaku_read::test_support::pdf_helpers_started(&pdf),
+        0,
+        "passed through before a page of the PDF is drawn"
+    );
 }
 
 /// Spec §3.8's downloads, over
@@ -1838,11 +1979,12 @@ async fn a_generated_download_keeps_jpeg_xl_pages_as_stored() {
     }
 }
 
-/// RAR members, scanned in a build with a RAR backend, download as zip members
-/// do, and a member passed through is typed and named by what the scan sniffed
-/// it as, not by its name (plan D6), over
+/// What a member's format makes of a download: RAR members, scanned in a
+/// build with a RAR backend, download as zip members do, and a member passed
+/// through, a RAR, a PDF or a misnamed file, is typed and named by what the
+/// scan sniffed it as, not by its name (plan D6), mostly over
 /// [`crate::test_support::router_over_scanned_rar_archives`].
-mod rar_members {
+mod member_formats {
     use axum::http::{StatusCode, header};
 
     use crate::download::CBZ_TYPE;
@@ -2228,6 +2370,37 @@ mod rar_members {
                 "{uri}: {disposition}"
             );
         }
+    }
+
+    /// PDF spec §9: a one-member PDF edition is passed through as its file,
+    /// typed and named as a PDF (O295) by the edition download, the member
+    /// download and the feed alike, and by the OPDS acquisition route, the
+    /// edition download's own handler. A build that reads no PDF makes no work
+    /// of one.
+    #[tokio::test]
+    async fn a_one_member_pdf_edition_downloads_as_its_pdf() {
+        let (router, state, fixture) = test_support::router_over_a_scanned_pdf();
+        let file = "Colours v01.pdf";
+        let held = edition_holding(&state, file);
+        if !taiyaku_read::Format::Pdf.is_readable() {
+            assert_eq!(held, None, "a build that reads no PDF makes no work of one");
+            return;
+        }
+        let (slug, key) = held.expect("the PDF is an edition");
+        let pdf = "application/pdf".to_string();
+        let typed = passed_through(&router, &state, &fixture, file).await;
+        let want = [
+            ("edition", pdf.clone(), "pdf".to_string()),
+            ("member", pdf.clone(), "pdf".to_string()),
+            ("feed", pdf.clone(), String::new()),
+        ];
+        assert_eq!(typed, want);
+        let uri = format!("/opds/v1.2/works/{slug}/{key}/download");
+        let (status, content_type, _, body) = sent(&router, &uri).await;
+        assert_eq!((status, content_type), (StatusCode::OK, pdf), "{uri}");
+        let on_disk =
+            std::fs::read(fixture.join("tree").join("Colours").join(file)).expect("reads");
+        assert!(body == on_disk, "{uri} sends the file byte for byte");
     }
 }
 

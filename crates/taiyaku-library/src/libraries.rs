@@ -340,9 +340,9 @@ pub fn each_copy_an_edition_of(conn: &Connection, id: i64) -> Result<Option<bool
 
 /// How many entries the scans of the directories library `id` reaches
 /// recorded as an EPUB with no text counted (fixed-layout, or reflowable and
-/// all pictures) or a PDF, which derivation does not admit. Entries in other
-/// formats it does not admit, such as 7z, tar, and rar in a build without a
-/// RAR backend, are not counted.
+/// all pictures), or as a PDF in a build that reads none, which derivation
+/// does not admit. Entries in other formats it does not admit, such as 7z,
+/// tar, and rar in a build without a RAR backend, are not counted.
 ///
 /// The Libraries screen says "no readable files yet" on this, for a library
 /// that holds such files and no work.
@@ -356,19 +356,23 @@ pub fn books(conn: &Connection, id: i64) -> Result<usize, String> {
     if dirs.is_empty() {
         return Ok(0);
     }
-    let formats = [
-        Format::EpubFixed.token(),
-        Format::Pdf.token(),
-        Format::EpubReflow.token(),
-    ];
-    let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(formats.len() + dirs.len());
-    bound.extend(formats.iter().map(|token| token as &dyn rusqlite::ToSql));
+    // A build that reads PDFs admits them, so the screen names only the
+    // fixed-layout EPUB as still unread (PDF spec §11).
+    let mut unread = vec![Format::EpubFixed.token()];
+    if !Format::Pdf.is_readable() {
+        unread.push(Format::Pdf.token());
+    }
+    let reflow = Format::EpubReflow.token();
+    let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(unread.len() + 1 + dirs.len());
+    bound.extend(unread.iter().map(|token| token as &dyn rusqlite::ToSql));
+    bound.push(&reflow);
     bound.extend(dirs.iter().map(|dir| dir as &dyn rusqlite::ToSql));
     conn.query_row(
         &format!(
             "SELECT count(*) FROM scan_entry e
-              WHERE (e.format IN (?, ?) OR (e.format = ? AND e.pages IS NULL))
+              WHERE (e.format IN ({}) OR (e.format = ? AND e.pages IS NULL))
                 AND e.root_id IN ({})",
+            crate::browse::holes(unread.len()),
             crate::browse::holes(dirs.len())
         ),
         bound.as_slice(),

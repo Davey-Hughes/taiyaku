@@ -196,10 +196,23 @@ fn passthrough_as(
     (paths.len() == 1 && paths[0].is_file()).then(|| sent_as(library, &paths[0]))
 }
 
-/// The extension and the type the file at `path` is sent with: those of the
-/// format a scan sniffed it as (plan D6), where the file has the size and mtime
-/// that scan saw, or else of what it sniffs as now. Not the name's, because
-/// names lie both ways: a RAR is often named `.cbz` and a zip `.cbr`.
+/// The format of the file at `path`: the one a scan sniffed it as (plan D6),
+/// where the file has the size and mtime that scan saw, or else what it sniffs
+/// as now. Not the name's, because names lie both ways: a RAR is often named
+/// `.cbz` and a zip `.cbr`. `None` where it cannot be read.
+fn format_of(
+    library: &taiyaku_library::Library,
+    path: &std::path::Path,
+) -> Option<taiyaku_read::Format> {
+    // The connection is held for neither the stat nor a sniff, which may each
+    // wait on a network share.
+    let stamp = taiyaku_library::fingerprints::stamp_of(path);
+    let stored = stamp.and_then(|stamp| stored_format(&library.conn(), path, stamp));
+    stored.or_else(|| taiyaku_read::sniff(path).ok())
+}
+
+/// The extension and the type the file at `path` is sent with: those of its
+/// [`format_of`].
 ///
 /// Its own extension is kept where it names that format, as `.zip` names a zip,
 /// and otherwise replaced. Only bytes that match no signature take their type
@@ -207,11 +220,7 @@ fn passthrough_as(
 /// is sent as bytes under its own name.
 fn sent_as(library: &taiyaku_library::Library, path: &std::path::Path) -> (String, &'static str) {
     use taiyaku_read::Format;
-    // The connection is held for neither the stat nor a sniff, which may each
-    // wait on a network share.
-    let stamp = taiyaku_library::fingerprints::stamp_of(path);
-    let stored = stamp.and_then(|stamp| stored_format(&library.conn(), path, stamp));
-    let format = stored.or_else(|| taiyaku_read::sniff(path).ok());
+    let format = format_of(library, path);
     let own = path
         .extension()
         .and_then(|e| e.to_str())
@@ -235,7 +244,7 @@ fn sent_as(library: &taiyaku_library::Library, path: &std::path::Path) -> (Strin
 /// The format a scan sniffed the file at `path` as, from the row of its
 /// `stamp`, its size and mtime, under the latest seen library directory to
 /// hold it: a file converted in place is not what an older row describes.
-/// `None` where there is none or the store fails; [`sent_as`] then sniffs.
+/// `None` where there is none or the store fails; [`format_of`] then sniffs.
 ///
 /// A scanned member's path is its directory's with the entry's joined on
 /// (`derive`'s `Candidate`), so taking the directory back off finds the entry
@@ -289,6 +298,9 @@ pub(crate) fn advertised_type(
 ) -> &'static str {
     match passthrough_as(library, &member_paths(work, edition)) {
         Some((_, content_type)) => content_type,
+        // An edition of several holding a PDF too, though `prepare` refuses
+        // it (PDF spec §9): an OPDS entry must carry an acquisition link, and
+        // that one's refusal names the member downloads instead.
         None => CBZ_TYPE,
     }
 }
@@ -653,7 +665,7 @@ fn streamed(
 /// in the middle of one.
 ///
 /// A bare `Response` in the `Err` rather than a named type like `NoSuchWork`:
-/// this function's refusals are worded five different ways, which a shared
+/// this function's refusals are each worded their own way, which a shared
 /// wrapper type would not shorten. `#[expect(clippy::result_large_err)]` for
 /// the same reason `one_slot` in `routes.rs` carries it.
 #[expect(
@@ -728,6 +740,19 @@ fn prepare(
             },
             name,
         ));
+    }
+
+    // PDF spec §9, D5: a PDF's pages have no bytes until each is drawn, so
+    // planning an edition holding one would draw every page twice before the
+    // first byte, and describing it below starts the drawing. Named by the
+    // member route's ordinal (O267), which passes a PDF through whole.
+    if let Some(ordinal) = paths
+        .iter()
+        .position(|path| format_of(&state.library, path) == Some(taiyaku_read::Format::Pdf))
+    {
+        return Err(crate::routes::not_found(format!(
+            "member {ordinal} of `{edition_key}` is a PDF, and a PDF is not packed into a whole edition's download; download each member on its own instead"
+        )));
     }
 
     // Generated. Describe every page first — for an archive member this reads

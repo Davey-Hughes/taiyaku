@@ -786,7 +786,7 @@ fn a_paused_directorys_chapter_keeps_its_entry_beneath_a_volume_that_waits() {
 
 /// The page `slot` names in `work`'s `edition`, as (file name, page within
 /// it). Slot n is the edition's page n where no spread flag stands, which is
-/// every edition a derive writes.
+/// every edition a derive writes that holds no PDF.
 pub(super) fn page_at(
     conn: &Connection,
     work: i64,

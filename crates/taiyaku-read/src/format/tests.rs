@@ -172,8 +172,8 @@ fn a_file_shorter_than_the_header_buffer_still_answers() {
 /// `token`'s own doc says the strings are the schema's vocabulary and "a
 /// change here is a migration, not a rename", and `is_readable` decides
 /// whether a member is offered to a reader that can open it — a `Pdf`
-/// slipping into the readable set is a reader failing on material the library
-/// told it to expect.
+/// slipping into the readable set of a build without a PDF backend is a
+/// reader failing on material the library told it to expect.
 #[test]
 fn every_format_names_its_schema_token_and_says_whether_it_can_be_read() {
     for (format, token, readable) in [
@@ -181,7 +181,7 @@ fn every_format_names_its_schema_token_and_says_whether_it_can_be_read() {
         (Format::Zip, Some("zip"), true),
         (Format::EpubFixed, Some("epub-fixed"), false),
         (Format::EpubReflow, Some("epub-reflow"), true),
-        (Format::Pdf, Some("pdf"), false),
+        (Format::Pdf, Some("pdf"), cfg!(pdf)),
         (Format::Rar, Some("rar"), cfg!(rar)),
         (Format::SevenZip, Some("7z"), false),
         (Format::Tar, Some("tar"), false),
@@ -220,6 +220,11 @@ fn paged_formats_are_the_readable_ones_less_reflowable_books() {
         "the derive admits RAR exactly in a build with a RAR backend"
     );
     assert_eq!(Format::PAGED.contains(&Format::Rar), cfg!(rar), "as pages");
+    assert_eq!(
+        Format::PAGED.contains(&Format::Pdf),
+        cfg!(pdf),
+        "a PDF's pages, exactly in a build with a PDF backend"
+    );
 }
 
 #[test]

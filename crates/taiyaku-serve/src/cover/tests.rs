@@ -33,6 +33,7 @@ fn cached_or_generated(
         dir,
         sha256,
         0,
+        None,
         Priority::Background,
         page,
     )))
@@ -51,6 +52,7 @@ fn cached_or_generated_thumb(
         sha256,
         offset,
         long_edge,
+        None,
         Priority::Background,
         page,
     )))
@@ -69,6 +71,7 @@ fn cached_or_generated_page<P: AsRef<[u8]> + Send + 'static>(
         sha256,
         offset,
         long_edge,
+        None,
         Priority::Active,
         page,
     )))
@@ -104,6 +107,7 @@ fn page_resized_by(
         sha256,
         offset,
         long_edge,
+        None,
         Priority::Active,
         page,
         resize,
@@ -215,8 +219,8 @@ fn bytes_that_are_not_an_image_fail_by_name() {
 #[test]
 fn the_cache_path_is_keyed_by_the_member_hash() {
     let dir = Path::new("/tmp/covers");
-    let one = cache_path(dir, "abc123");
-    let two = cache_path(dir, "def456");
+    let one = cache_path(dir, "abc123", None);
+    let two = cache_path(dir, "def456", None);
 
     assert_ne!(one, two);
     assert!(one.to_string_lossy().contains("abc123"));
@@ -234,15 +238,15 @@ fn changing_a_generation_parameter_changes_the_cache_path() {
     let dir = Path::new("/tmp/covers");
     let sha = "abc123";
 
-    let current = cache_path(dir, sha);
+    let current = cache_path(dir, sha, None);
     assert_eq!(
         current,
-        keyed_path(dir, sha, LONG_EDGE, FORMAT_VERSION),
+        keyed_path(dir, sha, LONG_EDGE, FORMAT_VERSION, None),
         "cache_path must be derived from the real constants, not a copy of them"
     );
 
-    let bigger_edge = keyed_path(dir, sha, LONG_EDGE + 1, FORMAT_VERSION);
-    let newer_format = keyed_path(dir, sha, LONG_EDGE, FORMAT_VERSION + 1);
+    let bigger_edge = keyed_path(dir, sha, LONG_EDGE + 1, FORMAT_VERSION, None);
+    let newer_format = keyed_path(dir, sha, LONG_EDGE, FORMAT_VERSION + 1, None);
 
     assert_ne!(
         current, bigger_edge,
@@ -268,7 +272,7 @@ fn changing_a_generation_parameter_changes_the_cache_path() {
 /// Exercises `taiyaku_read::atomic::temp_path` directly.
 #[test]
 fn temp_paths_for_the_same_key_never_collide_or_look_like_a_cover() {
-    let path = cache_path(Path::new("/tmp/covers"), "abc123");
+    let path = cache_path(Path::new("/tmp/covers"), "abc123", None);
 
     let one = taiyaku_read::atomic::temp_path(&path, "jpg");
     let two = taiyaku_read::atomic::temp_path(&path, "jpg");
@@ -332,7 +336,7 @@ fn a_cache_hit_reads_back_the_same_bytes_without_regenerating() {
 /// A whole JPEG at a cover's cache path in `dir`, last modified at `used`.
 fn cached_cover_used(dir: &Path, used: std::time::SystemTime) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    let path = cache_path(dir, "deadbeef");
+    let path = cache_path(dir, "deadbeef", None);
     std::fs::write(&path, thumbnail(&real_page_bytes()).unwrap()).unwrap();
     std::fs::File::options()
         .write(true)
@@ -438,8 +442,8 @@ fn tempdir_for_test() -> crate::test_support::Fixture {
 fn a_thumb_is_smaller_than_a_cover_and_keyed_apart() {
     let dir = std::path::Path::new("/tmp/does-not-matter");
     assert_ne!(
-        cache_path(dir, "abc"),
-        thumb_cache_path(dir, "abc", 0, THUMB_LONG_EDGE)
+        cache_path(dir, "abc", None),
+        thumb_cache_path(dir, "abc", 0, THUMB_LONG_EDGE, None)
     );
 
     let page = page_of(900, 1400, image::ImageFormat::Png);
@@ -460,8 +464,8 @@ fn a_thumb_is_smaller_than_a_cover_and_keyed_apart() {
 fn each_page_of_a_member_gets_its_own_tile() {
     let dir = std::path::Path::new("/tmp/does-not-matter");
     assert_ne!(
-        thumb_cache_path(dir, "abc", 0, THUMB_LONG_EDGE),
-        thumb_cache_path(dir, "abc", 1, THUMB_LONG_EDGE)
+        thumb_cache_path(dir, "abc", 0, THUMB_LONG_EDGE, None),
+        thumb_cache_path(dir, "abc", 1, THUMB_LONG_EDGE, None)
     );
 }
 
@@ -476,11 +480,11 @@ fn each_page_of_a_member_gets_its_own_tile() {
 #[test]
 fn changing_any_tile_parameter_changes_the_tile_path() {
     let dir = Path::new("/cache");
-    let current = thumb_keyed_path(dir, "abc", 7, THUMB_LONG_EDGE, FORMAT_VERSION);
+    let current = thumb_keyed_path(dir, "abc", 7, THUMB_LONG_EDGE, FORMAT_VERSION, None);
 
     assert_eq!(
         current,
-        thumb_cache_path(dir, "abc", 7, THUMB_LONG_EDGE),
+        thumb_cache_path(dir, "abc", 7, THUMB_LONG_EDGE, None),
         "thumb_cache_path must use the real constants, not copies of them"
     );
     assert_eq!(
@@ -491,19 +495,19 @@ fn changing_any_tile_parameter_changes_the_tile_path() {
     for (changed, other) in [
         (
             "sha256",
-            thumb_keyed_path(dir, "abd", 7, THUMB_LONG_EDGE, FORMAT_VERSION),
+            thumb_keyed_path(dir, "abd", 7, THUMB_LONG_EDGE, FORMAT_VERSION, None),
         ),
         (
             "offset",
-            thumb_keyed_path(dir, "abc", 8, THUMB_LONG_EDGE, FORMAT_VERSION),
+            thumb_keyed_path(dir, "abc", 8, THUMB_LONG_EDGE, FORMAT_VERSION, None),
         ),
         (
             "long edge",
-            thumb_keyed_path(dir, "abc", 7, THUMB_LONG_EDGE + 1, FORMAT_VERSION),
+            thumb_keyed_path(dir, "abc", 7, THUMB_LONG_EDGE + 1, FORMAT_VERSION, None),
         ),
         (
             "format version",
-            thumb_keyed_path(dir, "abc", 7, THUMB_LONG_EDGE, FORMAT_VERSION + 1),
+            thumb_keyed_path(dir, "abc", 7, THUMB_LONG_EDGE, FORMAT_VERSION + 1, None),
         ),
     ] {
         assert_ne!(
@@ -585,7 +589,7 @@ fn a_broken_cached_cover_is_regenerated_and_replaced() {
     let expected = thumbnail(&real_page_bytes()).unwrap();
     for (kind, broken) in broken_cache_files() {
         let dir = tempdir_for_test();
-        let path = cache_path(dir.path(), "abc");
+        let path = cache_path(dir.path(), "abc", None);
         std::fs::write(&path, &broken).unwrap();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -619,7 +623,7 @@ fn a_broken_cached_tile_is_regenerated_and_replaced() {
     let expected = thumbnail_at(&real_page_bytes(), THUMB_LONG_EDGE).unwrap();
     for (kind, broken) in broken_cache_files() {
         let dir = tempdir_for_test();
-        let path = thumb_cache_path(dir.path(), "abc", 7, THUMB_LONG_EDGE);
+        let path = thumb_cache_path(dir.path(), "abc", 7, THUMB_LONG_EDGE, None);
         std::fs::write(&path, &broken).unwrap();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -655,7 +659,7 @@ fn a_broken_cached_reading_page_is_regenerated_and_replaced() {
     let expected = resize_to_long_edge(&real_page_bytes(), 8).unwrap();
     for (kind, broken) in broken_cache_files() {
         let dir = tempdir_for_test();
-        let path = page_cache_path(dir.path(), "abc", 3, 8);
+        let path = page_cache_path(dir.path(), "abc", 3, 8, None);
         std::fs::write(&path, &broken).unwrap();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -917,6 +921,7 @@ fn a_cold_background_page_waits_for_a_permit_before_it_fetches() {
             "abc",
             3,
             8,
+            None,
             Priority::Background,
             move || {
                 fetched.store(true, Ordering::SeqCst);
@@ -1055,7 +1060,7 @@ fn a_page_that_already_fits_is_fetched_once_and_handed_back() {
         "a 16x16 page fits a long edge of 16 and comes back as it was fetched"
     );
     assert!(
-        !page_cache_path(dir.path(), "abc", 3, 16).exists(),
+        !page_cache_path(dir.path(), "abc", 3, 16, None).exists(),
         "and nothing is cached for it"
     );
 }
@@ -1082,15 +1087,15 @@ fn a_page_that_already_fits_is_fetched_once_and_handed_back() {
 #[test]
 fn changing_any_rendering_parameter_changes_the_page_key() {
     let dir = std::path::Path::new("/cache");
-    let current = page_key_at("abc", 3, 800, PAGE_FORMAT_VERSION);
+    let current = page_key_at("abc", 3, 800, PAGE_FORMAT_VERSION, None);
 
     assert_eq!(
         current,
-        page_key("abc", 3, 800),
+        page_key("abc", 3, 800, None),
         "page_key must use the real constant, not a copy of it"
     );
     assert_eq!(
-        page_cache_path(dir, "abc", 3, 800),
+        page_cache_path(dir, "abc", 3, 800, None),
         dir.join(format!("{current}.jpg")),
         "the cache file is named by the key"
     );
@@ -1099,12 +1104,21 @@ fn changing_any_rendering_parameter_changes_the_page_key() {
         "the name every cached page already has: {current}"
     );
     for (changed, other) in [
-        ("sha256", page_key_at("abd", 3, 800, PAGE_FORMAT_VERSION)),
-        ("offset", page_key_at("abc", 4, 800, PAGE_FORMAT_VERSION)),
-        ("long edge", page_key_at("abc", 3, 801, PAGE_FORMAT_VERSION)),
+        (
+            "sha256",
+            page_key_at("abd", 3, 800, PAGE_FORMAT_VERSION, None),
+        ),
+        (
+            "offset",
+            page_key_at("abc", 4, 800, PAGE_FORMAT_VERSION, None),
+        ),
+        (
+            "long edge",
+            page_key_at("abc", 3, 801, PAGE_FORMAT_VERSION, None),
+        ),
         (
             "format version",
-            page_key_at("abc", 3, 800, PAGE_FORMAT_VERSION + 1),
+            page_key_at("abc", 3, 800, PAGE_FORMAT_VERSION + 1, None),
         ),
     ] {
         assert_ne!(current, other, "a changed {changed} must change the key");
@@ -1128,10 +1142,10 @@ fn changing_any_rendering_parameter_changes_the_page_key() {
 fn a_cover_version_changes_exactly_when_a_cover_tag_does_at_every_size() {
     let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
     let other_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    let current = cover_version_at(sha, 0, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION);
+    let current = cover_version_at(sha, 0, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION, None);
     assert_eq!(
         current,
-        cover_version(sha, 0),
+        cover_version(sha, 0, None),
         "cover_version must use the real constants, not copies of them"
     );
     assert!(
@@ -1146,7 +1160,7 @@ fn a_cover_version_changes_exactly_when_a_cover_tag_does_at_every_size() {
     // the route's tags and not a copy of them.
     let cover_tag = |sha: &str, offset: u32, edge: u32, format_version: u32, jpeg_version: u32| {
         jxl_variant_at(
-            &page_key_at(sha, offset, edge, format_version),
+            &page_key_at(sha, offset, edge, format_version, None),
             jpeg_version,
         )
     };
@@ -1156,7 +1170,13 @@ fn a_cover_version_changes_exactly_when_a_cover_tag_does_at_every_size() {
                 "\"{}\"",
                 cover_tag(sha, 0, edge, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION)
             ),
-            crate::routes::page_etag(sha, 0, Some(edge), crate::routes::PageVariant::JxlAsJpeg),
+            crate::routes::page_etag(
+                sha,
+                0,
+                Some(edge),
+                crate::routes::PageVariant::JxlAsJpeg,
+                None
+            ),
             "the tag a cover is sent at {edge} px"
         );
     }
@@ -1188,8 +1208,8 @@ fn a_cover_version_changes_exactly_when_a_cover_tag_does_at_every_size() {
     ];
     for (a_name, a_sha, a_offset, a_format, a_jpeg) in inputs {
         for (b_name, b_sha, b_offset, b_format, b_jpeg) in inputs {
-            let versions_differ = cover_version_at(a_sha, a_offset, a_format, a_jpeg)
-                != cover_version_at(b_sha, b_offset, b_format, b_jpeg);
+            let versions_differ = cover_version_at(a_sha, a_offset, a_format, a_jpeg, None)
+                != cover_version_at(b_sha, b_offset, b_format, b_jpeg, None);
             for edge in COVER_LONG_EDGES {
                 let tags_differ = cover_tag(a_sha, a_offset, edge, a_format, a_jpeg)
                     != cover_tag(b_sha, b_offset, edge, b_format, b_jpeg);
@@ -1217,8 +1237,8 @@ fn a_reading_page_and_a_tile_never_share_a_cache_path() {
     let dir = std::path::Path::new("/cache");
     // At the tile's own long edge, so the two differ by the `r` in the
     // name rather than by the size — which is the case the doc calls out.
-    let page = page_cache_path(dir, "abc", 3, THUMB_LONG_EDGE);
-    let tile = thumb_cache_path(dir, "abc", 3, THUMB_LONG_EDGE);
+    let page = page_cache_path(dir, "abc", 3, THUMB_LONG_EDGE, None);
+    let tile = thumb_cache_path(dir, "abc", 3, THUMB_LONG_EDGE, None);
 
     assert_ne!(page, tile, "same inputs, two different outputs");
     assert!(page.starts_with(dir), "under the cache directory");
@@ -1228,12 +1248,12 @@ fn a_reading_page_and_a_tile_never_share_a_cache_path() {
     );
     assert_ne!(
         page,
-        page_cache_path(dir, "abc", 4, 1600),
+        page_cache_path(dir, "abc", 4, 1600, None),
         "a different offset is a different page"
     );
     assert_ne!(
         page,
-        page_cache_path(dir, "abc", 3, 800),
+        page_cache_path(dir, "abc", 3, 800, None),
         "and a different size is a different rendering"
     );
 }
@@ -1256,16 +1276,23 @@ fn a_tile_is_cached_and_generated_at_the_long_edge_it_was_asked_for() {
     assert_eq!(long_edge_of(&small), THUMB_LONG_EDGE, "the 160 px tile");
     assert_eq!(long_edge_of(&large), 480, "the 480 px tile");
     assert!(
-        thumb_cache_path(dir.path(), "abc", 7, THUMB_LONG_EDGE).exists(),
+        thumb_cache_path(dir.path(), "abc", 7, THUMB_LONG_EDGE, None).exists(),
         "the 160 px file is still there"
     );
     assert!(
-        thumb_cache_path(dir.path(), "abc", 7, 480).exists(),
+        thumb_cache_path(dir.path(), "abc", 7, 480, None).exists(),
         "and the 480 px file is beside it"
     );
     assert_ne!(
-        std::fs::read(thumb_cache_path(dir.path(), "abc", 7, THUMB_LONG_EDGE)).unwrap(),
-        std::fs::read(thumb_cache_path(dir.path(), "abc", 7, 480)).unwrap(),
+        std::fs::read(thumb_cache_path(
+            dir.path(),
+            "abc",
+            7,
+            THUMB_LONG_EDGE,
+            None
+        ))
+        .unwrap(),
+        std::fs::read(thumb_cache_path(dir.path(), "abc", 7, 480, None)).unwrap(),
         "two sizes are two images, not one file written twice"
     );
 }
@@ -1614,13 +1641,13 @@ fn a_cover_version_names_the_jpeg_xl_rendering() {
     let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
     assert_ne!(
-        cover_version_at(sha, 0, 2, 1),
-        cover_version_at(sha, 0, 2, 2),
+        cover_version_at(sha, 0, 2, 1, None),
+        cover_version_at(sha, 0, 2, 2, None),
         "a changed JPEG version changes the cover version"
     );
     assert_eq!(
-        cover_version(sha, 0),
-        cover_version_at(sha, 0, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION),
+        cover_version(sha, 0, None),
+        cover_version_at(sha, 0, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION, None),
         "cover_version must use the real constants, not copies of them"
     );
 }
@@ -2054,9 +2081,9 @@ fn a_rendering_cached_before_orientation_was_applied_is_not_served() {
     let unturned = marked_jpeg(48, 80);
     std::fs::create_dir_all(dir).unwrap();
     for old in [
-        keyed_path(dir, sha, LONG_EDGE, 1),
-        thumb_keyed_path(dir, sha, 0, 80, 1),
-        dir.join(format!("{}.jpg", page_key_at(sha, 0, 80, 2))),
+        keyed_path(dir, sha, LONG_EDGE, 1, None),
+        thumb_keyed_path(dir, sha, 0, 80, 1, None),
+        dir.join(format!("{}.jpg", page_key_at(sha, 0, 80, 2, None))),
     ] {
         std::fs::write(old, &unturned).unwrap();
     }
@@ -2083,8 +2110,8 @@ fn a_rendering_cached_before_orientation_was_applied_is_not_served() {
     };
     assert_eq!(marks_of(&reading), drawn_marks(6), "the reading page");
     assert_ne!(
-        cover_version(sha, 0),
-        cover_version_at(sha, 0, 2, JXL_JPEG_VERSION),
+        cover_version(sha, 0, None),
+        cover_version_at(sha, 0, 2, JXL_JPEG_VERSION, None),
         "a library cover's address"
     );
 }
@@ -2225,7 +2252,7 @@ fn a_tile_rung_above_its_page_caches_the_page_at_its_own_size() {
         cached_or_generated_thumb(dir.path(), "abc", 2, 480, move || Ok(jpeg_page)).unwrap();
 
     assert!(
-        std::fs::read(thumb_cache_path(dir.path(), "abc", 1, 480)).unwrap() == from_png,
+        std::fs::read(thumb_cache_path(dir.path(), "abc", 1, 480, None)).unwrap() == from_png,
         "png: the cached file is what was served"
     );
     let decoded = image::load_from_memory(&from_png).unwrap();
@@ -2233,7 +2260,7 @@ fn a_tile_rung_above_its_page_caches_the_page_at_its_own_size() {
     assert_eq!(decoded.height(), 20, "png: and its own height");
 
     assert!(
-        std::fs::read(thumb_cache_path(dir.path(), "abc", 2, 480)).unwrap() == from_jpeg,
+        std::fs::read(thumb_cache_path(dir.path(), "abc", 2, 480, None)).unwrap() == from_jpeg,
         "jpeg: the cached file is what was served"
     );
     assert_the_page(&from_jpeg, &jpeg, "jpeg");
@@ -2340,6 +2367,7 @@ fn a_made_tile_or_cover_remembers_the_size_the_header_gives() {
             dir.path(),
             &cover_sha,
             2,
+            None,
             Priority::Background,
             move || Ok(page),
         )))
@@ -2367,7 +2395,11 @@ fn a_made_tile_or_cover_remembers_the_size_the_header_gives() {
 
     let warm = "remembered-tile-hit";
     std::fs::create_dir_all(dir.path()).unwrap();
-    std::fs::write(thumb_cache_path(dir.path(), warm, 0, 80), marked_jpeg(8, 8)).unwrap();
+    std::fs::write(
+        thumb_cache_path(dir.path(), warm, 0, 80, None),
+        marked_jpeg(8, 8),
+    )
+    .unwrap();
     cached_or_generated_thumb(dir.path(), warm, 0, 80, || Err("not read".into())).unwrap();
     assert_eq!(cached_dimensions(warm, 0), None, "a hit decodes nothing");
 }
@@ -2390,18 +2422,134 @@ fn the_versions_the_reader_builds_from_api_me_are_the_ones_the_routes_check() {
     for (sha, offset) in [("abc", 0), ("0f".repeat(32).as_str(), 41)] {
         assert_eq!(
             format!("{sha}-{offset}-{}", page_version_suffix()),
-            cover_version(sha, offset)
+            cover_version(sha, offset, None)
         );
         assert_eq!(
             format!("{sha}-{offset}-{}", tile_version_suffix()),
-            tile_version(sha, offset)
+            tile_version(sha, offset, None)
         );
     }
     assert_eq!(
-        tile_version("abc", 7),
-        cover_version_at("abc", 7, FORMAT_VERSION, JXL_JPEG_VERSION),
+        tile_version("abc", 7, None),
+        cover_version_at("abc", 7, FORMAT_VERSION, JXL_JPEG_VERSION, None),
         "a tile is versioned by how tiles are made, not by how pages are"
     );
+}
+
+/// Row 11's first half (PDF spec §5): a member whose path ends `.pdf`, in any
+/// case, is tagged with its renderer's signature, `x` and eight lowercase hex
+/// digits, a new one for a new signature; a CBZ, a PDF not named `.pdf` (the
+/// spec's accepted residual) and a build with no PDF signature are not. A tag
+/// ends every key, file name, version and `ETag` it reaches, so each differs
+/// from the untagged one, the full-size `ETag` among them.
+#[test]
+fn a_pdf_members_keys_carry_its_renderers_tag() {
+    let one = render_tag_at("v/a.pdf", Some("s1")).expect("a PDF is tagged");
+    let two = render_tag_at("v/a.pdf", Some("s2")).expect("a PDF is tagged");
+    assert_ne!(one, two, "a new signature is a new tag");
+    for tag in [&one, &two] {
+        let digits = tag.strip_prefix('x').unwrap_or_default();
+        assert!(
+            digits.len() == 8
+                && digits
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "{tag}: `x` and eight lowercase hex digits"
+        );
+    }
+    assert_eq!(
+        render_tag_at("v/a.PDF", Some("s1")),
+        Some(one.clone()),
+        "a PDF named `.PDF`"
+    );
+    for (path, signature) in [
+        ("v/a.cbz", Some("s1")),
+        ("v/a.bin", Some("s1")),
+        ("v/a.pdf", None),
+    ] {
+        assert_eq!(
+            render_tag_at(path, signature),
+            None,
+            "{path} under {signature:?}"
+        );
+    }
+    assert_eq!(
+        render_tag("v/a.pdf"),
+        render_tag_at("v/a.pdf", taiyaku_read::reader_signature("pdf").as_deref()),
+        "render_tag reads this build's PDF signature"
+    );
+
+    let dir = Path::new("/cache");
+    let tag = Some(one.as_str());
+    let stem = |path: PathBuf| -> String {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.and_then(|name| name.strip_suffix(".jpg"))
+            .unwrap_or_else(|| panic!("{}: a `.jpg`", path.display()))
+            .to_owned()
+    };
+    let etag = |long_edge: Option<u32>, variant, tag: Option<&str>| {
+        crate::routes::page_etag("abc", 7, long_edge, variant, tag)
+            .trim_matches('"')
+            .to_owned()
+    };
+    let stored = crate::routes::PageVariant::Stored;
+    let jpeg = crate::routes::PageVariant::JxlAsJpeg;
+    for (what, tagged, untagged) in [
+        (
+            "a cover's file",
+            stem(cache_path(dir, "abc", tag)),
+            stem(cache_path(dir, "abc", None)),
+        ),
+        (
+            "a tile's file",
+            stem(thumb_cache_path(dir, "abc", 7, 320, tag)),
+            stem(thumb_cache_path(dir, "abc", 7, 320, None)),
+        ),
+        (
+            "a reading page's file",
+            stem(page_cache_path(dir, "abc", 7, 800, tag)),
+            stem(page_cache_path(dir, "abc", 7, 800, None)),
+        ),
+        (
+            "a tile's key",
+            tile_key("abc", 7, 320, tag),
+            tile_key("abc", 7, 320, None),
+        ),
+        (
+            "a reading page's key",
+            page_key("abc", 7, 800, tag),
+            page_key("abc", 7, 800, None),
+        ),
+        (
+            "a cover's version",
+            cover_version("abc", 0, tag),
+            cover_version("abc", 0, None),
+        ),
+        (
+            "a tile's version",
+            tile_version("abc", 7, tag),
+            tile_version("abc", 7, None),
+        ),
+        (
+            "a resized page's tag",
+            etag(Some(800), stored, tag),
+            etag(Some(800), stored, None),
+        ),
+        (
+            "a full-size page's tag",
+            etag(None, stored, tag),
+            etag(None, stored, None),
+        ),
+    ] {
+        assert_eq!(tagged, format!("{untagged}-{one}"), "{what}");
+    }
+    for long_edge in [Some(800), None] {
+        assert_eq!(
+            etag(long_edge, jpeg, tag),
+            jxl_variant_at(&etag(long_edge, stored, tag), JXL_JPEG_VERSION),
+            "the JPEG variant's tag at {long_edge:?} is the tagged one's"
+        );
+    }
 }
 
 /// O106 for a tile: its tag is its cache file's name, so every parameter of the
@@ -2410,15 +2558,15 @@ fn the_versions_the_reader_builds_from_api_me_are_the_ones_the_routes_check() {
 fn a_tile_tag_is_its_cache_file_name() {
     let dir = Path::new("/cache");
     assert_eq!(
-        thumb_cache_path(dir, "abc", 7, 320),
-        dir.join(format!("{}.jpg", tile_key("abc", 7, 320)))
+        thumb_cache_path(dir, "abc", 7, 320, None),
+        dir.join(format!("{}.jpg", tile_key("abc", 7, 320, None)))
     );
-    let current = tile_key_at("abc", 7, 320, FORMAT_VERSION);
+    let current = tile_key_at("abc", 7, 320, FORMAT_VERSION, None);
     for changed in [
-        tile_key_at("abd", 7, 320, FORMAT_VERSION),
-        tile_key_at("abc", 8, 320, FORMAT_VERSION),
-        tile_key_at("abc", 7, 480, FORMAT_VERSION),
-        tile_key_at("abc", 7, 320, FORMAT_VERSION + 1),
+        tile_key_at("abd", 7, 320, FORMAT_VERSION, None),
+        tile_key_at("abc", 8, 320, FORMAT_VERSION, None),
+        tile_key_at("abc", 7, 480, FORMAT_VERSION, None),
+        tile_key_at("abc", 7, 320, FORMAT_VERSION + 1, None),
     ] {
         assert_ne!(changed, current);
     }

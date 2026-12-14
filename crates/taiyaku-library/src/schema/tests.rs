@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_four() {
-    assert_eq!(SCHEMA_VERSION, 44);
+fn the_schema_version_is_forty_five() {
+    assert_eq!(SCHEMA_VERSION, 45);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3791,6 +3791,56 @@ fn the_migration_gives_every_entry_a_counted_by_of_null() {
         ),
         [[r#"Text("")"#, "Null"], [r#"Text("a.cbz")"#, "Null"]],
         "no entry was counted under a signature"
+    );
+}
+
+/// A build that read PDFs before it admitted them stored each under the PDF
+/// signature with no count, which a scan reads as counted, so the file would
+/// stay uncounted until it changed. The migration frees those rows and no
+/// other: a zip's signature, a counted PDF's, and a PDF stored under none are
+/// as they were. Neither layout column holds anything yet.
+#[test]
+fn the_layout_migration_frees_the_pdf_rows_earlier_builds_stamped() {
+    let pdf = crate::scan::tests::PDF_SIGNATURE;
+    let zip = taiyaku_read::reader_signature("zip").expect("every build counts a zip");
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..44]).expect("migrates to the version before");
+    conn.execute_batch(&format!(
+        "INSERT INTO root (id, path) VALUES (7, '/srv/manga');
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, pages, counted_by)
+         VALUES (7, 'a.pdf', 'file', 'pdf', 10, 100, NULL, '{pdf}'),
+                (7, 'b.cbz', 'file', 'zip', 10, 100, NULL, '{zip}'),
+                (7, 'c.pdf', 'file', 'pdf', 10, 100, NULL, NULL),
+                (7, 'd.pdf', 'file', 'pdf', 10, 100, 5, '{pdf}');"
+    ))
+    .expect("seeds four schema-44 entries");
+
+    migrate_with(&conn, &MIGRATIONS[..45]).expect("migrates through the layout columns");
+
+    assert_eq!(version(&conn).expect("reads the version"), 45);
+    // A row as `rows_of` reads it: its path, its signature, and two empty layouts.
+    let row = |rel_path: &str, counted_by: Option<&str>| {
+        let text = |value: &str| format!("Text({value:?})");
+        vec![
+            text(rel_path),
+            counted_by.map_or_else(|| "Null".to_owned(), text),
+            "Null".to_owned(),
+            "Null".to_owned(),
+        ]
+    };
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT rel_path, counted_by, layout, held_layout FROM scan_entry ORDER BY rel_path"
+        ),
+        [
+            row("a.pdf", None),
+            row("b.cbz", Some(&zip)),
+            row("c.pdf", None),
+            row("d.pdf", Some(pdf)),
+        ]
     );
 }
 

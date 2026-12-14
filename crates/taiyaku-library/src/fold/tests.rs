@@ -2246,10 +2246,10 @@ fn page_at(conn: &Connection, work_id: i64, key: &str, slot: i64) -> Option<taiy
 /// **O121: a slot is only a number inside one edition's spread flags.** The
 /// superseded work's `colour` edition holds a joined spread at page 2 — slots
 /// `0, 1, 2R, 2L, 3, 4, 5` — and its digest-identical twin on the target was
-/// built by a scan, which never writes a spread flag, so there slot 5 is page
-/// 5 and slot 3 is page 3. A place on page 4 and a note on the left half of
-/// page 2 must still name page 4 and the left half of page 2 once they live on
-/// the target.
+/// built by a scan, which writes no spread flag on an archive's edition, so
+/// there slot 5 is page 5 and slot 3 is page 3. A place on page 4 and a note
+/// on the left half of page 2 must still name page 4 and the left half of
+/// page 2 once they live on the target.
 #[test]
 fn a_carried_position_and_note_name_the_page_they_named_before_the_fold() {
     let conn = open();
@@ -3325,9 +3325,10 @@ fn a_row_naming_no_page_is_carried_as_it_was_and_only_a_row_naming_one_refuses()
 /// **A folded edition holding no spread flags is unmeasured, and does not
 /// disagree with one that holds them.** Two copies of one archive meet on a
 /// twin holding none: `colour` measured a spread at page 2, `colour-copy` holds
-/// nothing, because a scan never writes a flag. The twin takes `[2]`. A note on
-/// the unmeasured copy on page 4 is placed under it; one on page 2 — a whole
-/// page there, half of a spread under the flags — refuses the fold.
+/// nothing, because a scan writes none on an archive's edition. The twin takes
+/// `[2]`. A note on the unmeasured copy on page 4 is placed under it; one on
+/// page 2 — a whole page there, half of a spread under the flags — refuses the
+/// fold.
 #[test]
 fn a_folded_edition_holding_no_flags_does_not_disagree_with_one_that_holds_them() {
     for note_page_number in [4_u32, 2] {

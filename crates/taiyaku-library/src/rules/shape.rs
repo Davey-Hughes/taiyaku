@@ -13,7 +13,8 @@
 //!
 //! **A book** is a readable book file the scan admits (one whose format
 //! [`Format::is_readable`]), a directory of page images, or a directory whose
-//! name reads a volume. A loose image or sidecar does not count: a PDF, a
+//! name reads a volume. A PDF is a book in a build that reads PDFs. A loose
+//! image or sidecar does not count: a PDF in a build that reads none, a
 //! fixed-layout EPUB or an unknown file is no book, so it leaves a one-shot's
 //! directory the book's own, and it makes no container of the directory of
 //! images it sits in. A directory with a directory or a readable file beneath

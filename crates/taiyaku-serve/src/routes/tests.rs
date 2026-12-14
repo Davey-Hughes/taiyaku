@@ -1436,8 +1436,8 @@ async fn a_hidden_work_is_refused_before_its_validator_is_answered() {
         .map(|(member, offset)| (member.sha256.clone(), offset))
         .expect("page 0 of `raw`");
     // Each route's tag for a request that sends no `Accept`.
-    let page_tag = page_etag(&sha256, offset, None, PageVariant::JxlAsJpeg);
-    let stream_tag = page_etag(&sha256, offset, None, PageVariant::JxlAsJpeg);
+    let page_tag = page_etag(&sha256, offset, None, PageVariant::JxlAsJpeg, None);
+    let stream_tag = page_etag(&sha256, offset, None, PageVariant::JxlAsJpeg, None);
     let sidecar_tag = sidecar_etag(&found.sidecar());
     let if_none_match = |tag: &str| {
         let mut headers = HeaderMap::new();
@@ -1662,6 +1662,204 @@ async fn an_edition_of_rar_members_serves_its_pages_resized_and_as_thumbs() {
     image::load_from_memory(&thumb).expect("the thumb decodes");
 }
 
+/// A GET sending `accept` and `if_none_match` where given: its status,
+/// headers and body.
+async fn fetch_accepting(
+    router: &axum::Router,
+    uri: &str,
+    accept: Option<&str>,
+    if_none_match: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+    let mut request = Request::get(uri);
+    if let Some(accept) = accept {
+        request = request.header(header::ACCEPT, accept);
+    }
+    if let Some(tag) = if_none_match {
+        request = request.header(header::IF_NONE_MATCH, tag);
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    (status, headers, body)
+}
+
+/// Row 2 at the route (PDF spec §5): every page of a scanned PDF, fitted, is
+/// that page, its middle its manifest colour, under `cover::page_key`'s tag
+/// with the member's render tag, and that with the JPEG variant's suffix for a
+/// client that names no JPEG XL. The full-size tag ends with the render tag, as
+/// a `304` to it shows, here and over OPDS. A reader-built `v` has no tag and
+/// is revalidated (O886); the tagged `cover_version` is kept for good. Each
+/// fitted page, the tile, the copy thumb and the OPDS cover are cached under
+/// the render tag too. A build that reads no PDF makes no work of one.
+#[tokio::test]
+async fn a_pdf_page_is_served_as_its_page_under_a_tagged_etag() {
+    use crate::test_support::SAFARI_ACCEPT;
+    let (router, state, _fixture) = crate::test_support::router_over_a_scanned_pdf();
+    let held = crate::test_support::edition_holding(&state, "Colours v01.pdf");
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(held, None, "a build that reads no PDF makes no work of one");
+        return;
+    }
+    let (slug, key) = held.expect("the PDF is an edition");
+    let work = state.works.get(&slug).expect("the work is served");
+    let member = work.sidecar().editions[&key].members[0].clone();
+    let sha = member.sha256.as_str();
+    let signature =
+        taiyaku_read::reader_signature("pdf").expect("a build that reads PDFs signs them");
+    let render = format!(
+        "x{}",
+        &taiyaku_read::test_support::sha256_hex(signature.as_bytes())[..8]
+    );
+    let tag = Some(render.as_str());
+    let opds = crate::test_support::key_authenticating(crate::build_router(Arc::clone(&state)));
+    // Wider than JPEG moves a flat colour by twice over, and far narrower than
+    // the distance between any two of the fixture's colours.
+    let middle_is = |body: &[u8], want: [u8; 3]| {
+        let rgb = image::load_from_memory(body)
+            .expect("a page decodes")
+            .to_rgb8();
+        let got = rgb.get_pixel(rgb.width() / 2, rgb.height() / 2).0;
+        (got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 16), got)
+    };
+    let fixture = taiyaku_read::test_support::pdf_fixture("colours.pdf");
+    assert_eq!(fixture.colours.len(), 5, "a colour for each page");
+    for &(number, colour) in &fixture.colours {
+        let offset = u32::try_from(number - 1).expect("a page number");
+        let page = format!("/api/works/{slug}/{key}/pages/{offset}");
+        let fitted = format!("{page}?w=64");
+
+        let (status, headers, body) =
+            fetch_accepting(&router, &fitted, Some(SAFARI_ACCEPT), None).await;
+        assert_eq!(status, StatusCode::OK, "page {offset} fitted");
+        let (near, got) = middle_is(&body, colour);
+        assert!(
+            near,
+            "page {offset} fitted: {got:?}, not page {number}'s {colour:?}"
+        );
+        assert_eq!(
+            headers[header::ETAG],
+            format!("\"{}\"", crate::cover::page_key(sha, offset, 64, tag)),
+            "page {offset} fitted, for a client that names JPEG XL"
+        );
+        // The file is tagged too: an untagged one would serve the old
+        // renderer's pixels under the new renderer's tag.
+        let cached = crate::cover::page_cache_path(&state.thumb_cache_dir(), sha, offset, 64, tag);
+        assert!(
+            cached.is_file(),
+            "page {offset} fitted: {}",
+            cached.display()
+        );
+        let (_, headers, _) = fetch_accepting(&router, &fitted, None, None).await;
+        assert_eq!(
+            headers[header::ETAG],
+            format!(
+                "\"{}-j{}\"",
+                crate::cover::page_key(sha, offset, 64, tag),
+                crate::cover::JXL_JPEG_VERSION
+            ),
+            "page {offset} fitted, for a client that does not"
+        );
+
+        let full_size = format!("\"{sha}-p{offset}-{render}\"");
+        let (status, headers, _) =
+            fetch_accepting(&router, &page, Some(SAFARI_ACCEPT), Some(&full_size)).await;
+        assert_eq!(
+            (
+                status,
+                headers.get(header::ETAG).and_then(|tag| tag.to_str().ok())
+            ),
+            (StatusCode::NOT_MODIFIED, Some(full_size.as_str())),
+            "page {offset} at full size"
+        );
+        let streamed = format!("/opds/v1.2/works/{slug}/{key}/pages/{offset}");
+        let (status, headers, _) =
+            fetch_accepting(&opds, &streamed, Some(SAFARI_ACCEPT), Some(&full_size)).await;
+        assert_eq!(
+            (
+                status,
+                headers.get(header::ETAG).and_then(|tag| tag.to_str().ok())
+            ),
+            (StatusCode::NOT_MODIFIED, Some(full_size.as_str())),
+            "page {offset} streamed over OPDS"
+        );
+
+        let as_the_reader_builds =
+            format!("{sha}-{offset}-{}", crate::cover::page_version_suffix());
+        for (v, policy) in [
+            (as_the_reader_builds, PAGE_CACHE_CONTROL),
+            (
+                crate::cover::cover_version(sha, offset, tag),
+                COVER_CACHE_CONTROL,
+            ),
+        ] {
+            let (status, headers, _) =
+                fetch_accepting(&router, &format!("{fitted}&v={v}"), None, None).await;
+            assert_eq!(status, StatusCode::OK, "page {offset} under {v}");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                policy,
+                "page {offset} under {v}"
+            );
+        }
+    }
+    let (status, headers, _) = fetch_accepting(
+        &router,
+        &format!("/api/works/{slug}/{key}/pages/0/thumb"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "page 0's tile");
+    assert_eq!(
+        headers[header::ETAG],
+        format!(
+            "\"{}\"",
+            crate::cover::tile_key(sha, 0, crate::cover::THUMB_LONG_EDGE, tag)
+        ),
+        "page 0's tile"
+    );
+    let tile = crate::cover::thumb_cache_path(
+        &state.thumb_cache_dir(),
+        sha,
+        0,
+        crate::cover::THUMB_LONG_EDGE,
+        tag,
+    );
+    assert!(tile.is_file(), "page 0's tile: {}", tile.display());
+    // Removed so the copy thumb draws the tile again: one that dropped the tag
+    // would cache it under an untagged name, which outlives a renderer change.
+    std::fs::remove_file(&tile).expect("the tile's file is removed");
+    let copy_thumb = format!("/api/library/copies/{sha}/thumb");
+    let (status, _, _) = fetch_accepting(&router, &copy_thumb, None, None).await;
+    assert_eq!(status, StatusCode::OK, "the copy's thumb");
+    assert!(tile.is_file(), "the copy's thumb: {}", tile.display());
+    let untagged = crate::cover::thumb_cache_path(
+        &state.thumb_cache_dir(),
+        sha,
+        0,
+        crate::cover::THUMB_LONG_EDGE,
+        None,
+    );
+    assert!(
+        !untagged.exists(),
+        "the copy's thumb, untagged: {}",
+        untagged.display()
+    );
+
+    let cover = format!("/opds/v1.2/works/{slug}/{key}/cover");
+    let (status, _, _) = fetch_accepting(&opds, &cover, None, None).await;
+    assert_eq!(status, StatusCode::OK, "the OPDS cover");
+    let cached = crate::cover::cache_path(&state.cache_dir, sha, tag);
+    assert!(cached.is_file(), "the OPDS cover: {}", cached.display());
+}
+
 /// The half that makes this safe on every edition: a page already within
 /// the requested edge is handed back untouched rather than re-encoded, so
 /// asking for a size no larger than the source costs nothing and loses no
@@ -1764,10 +1962,10 @@ async fn a_validator_from_one_size_does_not_satisfy_a_request_for_another() {
 /// parameter later added to one side must reach the other.
 #[test]
 fn a_resized_page_tag_is_the_cache_key_it_was_rendered_under() {
-    let path = crate::cover::page_cache_path(std::path::Path::new("/cache"), "abc", 3, 800);
+    let path = crate::cover::page_cache_path(std::path::Path::new("/cache"), "abc", 3, 800, None);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap();
     assert_eq!(
-        page_etag("abc", 3, Some(800), PageVariant::Stored),
+        page_etag("abc", 3, Some(800), PageVariant::Stored, None),
         format!("\"{stem}\"")
     );
 }
@@ -2053,7 +2251,7 @@ async fn a_resized_page_is_cached_under_its_offset_in_its_member_not_its_index()
     );
 
     for (offset, colour) in [(0, "red"), (2, "blue")] {
-        let path = crate::cover::page_cache_path(&dir, "sha-b", offset, 8);
+        let path = crate::cover::page_cache_path(&dir, "sha-b", offset, 8, None);
         let cached = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(colour_of(&cached), colour, "{}", path.display());
     }
@@ -2097,7 +2295,8 @@ async fn a_tile_is_cached_under_its_offset_in_its_member_not_its_index() {
         ("sha-b", 2, "blue"),
         ("sha-a", 0, "grey"),
     ] {
-        let path = crate::cover::thumb_cache_path(&dir, sha, offset, crate::cover::THUMB_LONG_EDGE);
+        let path =
+            crate::cover::thumb_cache_path(&dir, sha, offset, crate::cover::THUMB_LONG_EDGE, None);
         let cached = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(colour_of(&cached), colour, "{}", path.display());
     }
@@ -2131,7 +2330,7 @@ async fn a_width_above_the_ceiling_is_resized_and_cached_at_the_ceiling() {
     let decoded = image::load_from_memory(&body).expect("a decodable page");
     assert_eq!(decoded.width().max(decoded.height()), ceiling, "{uri}");
 
-    let path = crate::cover::page_cache_path(&dir, "sha-a", 1, ceiling);
+    let path = crate::cover::page_cache_path(&dir, "sha-a", 1, ceiling, None);
     let cached = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(
         cached, body,
@@ -2575,7 +2774,9 @@ async fn a_page_fetch_through_the_router_logs_a_line_with_real_byte_count() {
 }
 
 /// O68's fixture: a router logging to its own file, serving one work whose
-/// one member is `len` bytes, so its download takes several chunks.
+/// one member is `len` bytes, so its download takes several chunks. Its bytes
+/// match no format's signature, so it is typed by its name and never drawn as
+/// a PDF.
 fn a_logged_download_of(
     tmp: &crate::test_support::Fixture,
     len: usize,
@@ -6058,7 +6259,7 @@ async fn the_tile_route_sizes_any_page_to_a_tile_rung() {
         );
         assert_eq!(
             headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
-            Some(format!("\"{}\"", crate::cover::tile_key("tall", 0, edge)).as_str()),
+            Some(format!("\"{}\"", crate::cover::tile_key("tall", 0, edge, None)).as_str()),
             "{uri}: a tile's tag; `page_etag`'s here means page 0 was served as a cover"
         );
     }
@@ -6206,7 +6407,7 @@ fn assert_kept_for_good_privately(policy: &str, what: &str) {
 async fn a_cover_whose_version_matches_is_kept_for_good_on_the_200_and_the_304() {
     let (state, _fixture) = crate::test_support::state_with_tall_pages();
     let app = build_router(state);
-    let v = crate::cover::cover_version("tall", 0);
+    let v = crate::cover::cover_version("tall", 0, None);
 
     for edge in crate::cover::COVER_LONG_EDGES {
         let (_, plain_headers, plain_body) = fetch(
@@ -6268,12 +6469,13 @@ async fn a_cover_whose_version_does_not_match_is_the_current_image_revalidated()
         .to_str()
         .expect("ascii")
         .to_owned();
-    let v = crate::cover::cover_version("tall", 0);
+    let v = crate::cover::cover_version("tall", 0, None);
     let stale = crate::cover::cover_version(
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         0,
+        None,
     );
-    let other_offset = crate::cover::cover_version("tall", 1);
+    let other_offset = crate::cover::cover_version("tall", 1, None);
 
     for query in [
         format!("v={stale}"),
@@ -6333,10 +6535,10 @@ async fn a_cover_without_a_version_is_revalidated_on_the_200_and_the_304() {
 async fn a_version_that_names_other_bytes_is_ignored() {
     let (state, _fixture) = crate::test_support::state_with_tall_pages();
     let app = build_router(state);
-    let v0 = crate::cover::cover_version("tall", 0);
-    let v1 = crate::cover::cover_version("tall", 1);
-    let t0 = crate::cover::tile_version("tall", 0);
-    let t1 = crate::cover::tile_version("tall", 1);
+    let v0 = crate::cover::cover_version("tall", 0, None);
+    let v1 = crate::cover::cover_version("tall", 1, None);
+    let t0 = crate::cover::tile_version("tall", 0, None);
+    let t1 = crate::cover::tile_version("tall", 1, None);
 
     for (plain, with_v) in [
         (
@@ -6387,7 +6589,7 @@ async fn a_download_only_account_keeps_its_covers_with_a_matching_version_and_st
     let (state, _fixture) = crate::test_support::state_with_tall_pages();
     without_can_stream(&state);
     let app = crate::test_support::authenticating(build_router(state.clone()), &state.library);
-    let v = crate::cover::cover_version("tall", 0);
+    let v = crate::cover::cover_version("tall", 0, None);
 
     for edge in crate::cover::COVER_LONG_EDGES {
         let uri = format!("/api/works/w/a/pages/0/thumb?v={v}&w={edge}");
@@ -12807,34 +13009,6 @@ mod jpeg_xl_by_what_the_client_accepts {
         format!("/api/works/{WORK}/raw/pages/{index}{query}")
     }
 
-    /// A GET sending `accept` and `if_none_match` where given: its status,
-    /// headers and body.
-    async fn fetch_accepting(
-        router: &axum::Router,
-        uri: &str,
-        accept: Option<&str>,
-        if_none_match: Option<&str>,
-    ) -> (StatusCode, HeaderMap, axum::body::Bytes) {
-        let mut request = Request::get(uri);
-        if let Some(accept) = accept {
-            request = request.header(header::ACCEPT, accept);
-        }
-        if let Some(tag) = if_none_match {
-            request = request.header(header::IF_NONE_MATCH, tag);
-        }
-        let response = router
-            .clone()
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 22)
-            .await
-            .unwrap();
-        (status, headers, body)
-    }
-
     /// Page `index`'s member digest and offset: what its tags and cache files
     /// are named by.
     fn located(state: &crate::ServeState, index: u32) -> (String, u32) {
@@ -12914,7 +13088,7 @@ mod jpeg_xl_by_what_the_client_accepts {
     #[test]
     fn the_jpeg_variants_full_size_tag_is_its_cache_key() {
         assert_eq!(
-            page_etag("abc", 3, None, JxlAsJpeg),
+            page_etag("abc", 3, None, JxlAsJpeg, None),
             format!("\"{}\"", crate::cover::jxl_jpeg_key("abc", 3))
         );
     }
@@ -12946,7 +13120,7 @@ mod jpeg_xl_by_what_the_client_accepts {
         );
         assert_eq!(
             headers[header::ETAG],
-            page_etag(&sha, offset, None, Stored).as_str()
+            page_etag(&sha, offset, None, Stored, None).as_str()
         );
     }
 
@@ -12970,11 +13144,11 @@ mod jpeg_xl_by_what_the_client_accepts {
                 "Accept: {accept:?}"
             );
             assert_eq!(dimensions(&body), (96, 128), "Accept: {accept:?}");
-            let tag = page_etag(&sha, offset, None, JxlAsJpeg);
+            let tag = page_etag(&sha, offset, None, JxlAsJpeg, None);
             assert_eq!(headers[header::ETAG], tag.as_str(), "Accept: {accept:?}");
             assert_ne!(
                 tag,
-                page_etag(&sha, offset, None, Stored),
+                page_etag(&sha, offset, None, Stored, None),
                 "unlike the stored page's tag"
             );
             assert!(varies_on_accept(&headers), "Accept: {accept:?}");
@@ -12986,8 +13160,8 @@ mod jpeg_xl_by_what_the_client_accepts {
     async fn neither_variant_is_revalidated_with_the_others_tag() {
         let (router, state, _fixture) = router_over_a_scanned_jxl_cbz();
         let (sha, offset) = located(&state, 0);
-        let stored = page_etag(&sha, offset, None, Stored);
-        let jpeg = page_etag(&sha, offset, None, JxlAsJpeg);
+        let stored = page_etag(&sha, offset, None, Stored, None);
+        let jpeg = page_etag(&sha, offset, None, JxlAsJpeg, None);
         let uri = page_uri(0, "");
 
         let (status, headers, _) =
@@ -13030,7 +13204,7 @@ mod jpeg_xl_by_what_the_client_accepts {
         );
         assert_eq!(
             stored[header::ETAG],
-            page_etag(&sha, offset, Some(4096), Stored).as_str()
+            page_etag(&sha, offset, Some(4096), Stored, None).as_str()
         );
 
         let (status, jpeg, body) = fetch_accepting(&router, &uri, Some(CHROME_ACCEPT), None).await;
@@ -13043,7 +13217,7 @@ mod jpeg_xl_by_what_the_client_accepts {
         );
         assert_eq!(
             jpeg[header::ETAG],
-            page_etag(&sha, offset, Some(4096), JxlAsJpeg).as_str()
+            page_etag(&sha, offset, Some(4096), JxlAsJpeg, None).as_str()
         );
         assert_ne!(stored[header::ETAG], jpeg[header::ETAG]);
     }
@@ -13056,7 +13230,7 @@ mod jpeg_xl_by_what_the_client_accepts {
             "the fixture: page 0 is larger than 32 px"
         );
         let (sha, offset) = located(&state, 0);
-        let key = crate::cover::page_key(&sha, offset, 32);
+        let key = crate::cover::page_key(&sha, offset, 32, None);
         let jpeg_version = crate::cover::JXL_JPEG_VERSION;
 
         for (accept, tag) in [
@@ -13121,7 +13295,7 @@ mod jpeg_xl_by_what_the_client_accepts {
             "the fixture: page 0 fits a 256 px cover"
         );
         let (sha, offset) = located(&state, 0);
-        let v = crate::cover::cover_version(&sha, offset);
+        let v = crate::cover::cover_version(&sha, offset, None);
         let uri = format!("/api/works/{WORK}/raw/pages/0/thumb?w=256&v={v}");
 
         let (status, headers, body) =
@@ -13137,7 +13311,7 @@ mod jpeg_xl_by_what_the_client_accepts {
         );
         assert_eq!(
             headers[header::ETAG],
-            page_etag(&sha, offset, Some(256), JxlAsJpeg).as_str(),
+            page_etag(&sha, offset, Some(256), JxlAsJpeg, None).as_str(),
             "{uri}"
         );
         assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL, "{uri}");
@@ -14582,7 +14756,8 @@ async fn a_page_whose_tile_or_cover_was_made_is_sent_by_its_remembered_size() {
     ] {
         let sha = format!("tile-then-page-{page}");
         let (state, _fixture) = crate::test_support::state_with_tall_pages_hashed(&sha);
-        let planted = crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha, page, 900);
+        let planted =
+            crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha, page, 900, None);
         std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
         std::fs::write(&planted, crate::test_support::marked_jpeg(8, 8)).unwrap();
         let app = build_router(state);
@@ -14842,8 +15017,8 @@ async fn sidecar_uses_private_no_cache_and_revalidates_with_304() {
 async fn page_and_tile_v_param_upgrades_to_immutable_and_falls_back_on_mismatch() {
     let (state, _fixture) = crate::test_support::state_with_tall_pages();
     let app = build_router(state);
-    let page_v = crate::cover::cover_version("tall", 1);
-    let tile_v = crate::cover::tile_version("tall", 1);
+    let page_v = crate::cover::cover_version("tall", 1, None);
+    let tile_v = crate::cover::tile_version("tall", 1, None);
     let page = |query: &str| format!("/api/works/w/a/pages/1{query}");
     let tile = |query: &str| format!("/api/works/w/a/pages/1/thumb{query}");
 
@@ -14890,7 +15065,7 @@ async fn page_and_tile_v_param_upgrades_to_immutable_and_falls_back_on_mismatch(
         .to_string();
     assert_eq!(
         tile_tag,
-        format!("\"{}\"", crate::cover::tile_key("tall", 1, 160)),
+        format!("\"{}\"", crate::cover::tile_key("tall", 1, 160, None)),
         "the tile's tag is its cache file's name"
     );
 
@@ -14931,7 +15106,7 @@ async fn a_tile_sent_smaller_than_its_rung_is_not_kept_for_good() {
     let (state, _fixture) = crate::test_support::state_with_tall_pages();
     without_can_stream(&state);
     let app = build_router(state);
-    let tile_v = crate::cover::tile_version("tall", 1);
+    let tile_v = crate::cover::tile_version("tall", 1, None);
 
     let (status, headers, body) = fetch(
         &app,

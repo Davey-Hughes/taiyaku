@@ -482,8 +482,10 @@ fn a_rename_that_fails_for_another_reason_is_the_stores_fault() {
 }
 
 /// Two libraries, so a count that forgot the library reads the other's rows.
+/// No PDF, which only a build reading none counts
+/// ([`books_counts_a_pdf_only_where_this_build_reads_none`]).
 #[test]
-fn books_counts_the_librarys_own_unreadable_epub_and_pdf_entries() {
+fn books_counts_the_librarys_own_unreadable_epub_entries() {
     let parent = crate::tests::tempdir("libraries-books");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
@@ -496,12 +498,11 @@ fn books_counts_the_librarys_own_unreadable_epub_and_pdf_entries() {
     for (root, rel_path, format, pages) in [
         (&roots[0], "a.epub", Some("epub-reflow"), Some(3)),
         (&roots[0], "b.epub", Some("epub-fixed"), None),
-        (&roots[0], "c.pdf", Some("pdf"), None),
         (&roots[0], "d.cbz", Some("zip"), None),
         (&roots[0], "e.bin", None, None),
         (&roots[0], "g.epub", Some("epub-reflow"), None),
         (&roots[0], "h.epub", Some("epub-reflow"), Some(7)),
-        (&roots[1], "f.pdf", Some("pdf"), None),
+        (&roots[1], "f.epub", Some("epub-fixed"), None),
     ] {
         conn.execute(
             "INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, pages)
@@ -513,10 +514,36 @@ fn books_counts_the_librarys_own_unreadable_epub_and_pdf_entries() {
 
     assert_eq!(
         books(&conn, roots[0].libraries[0]).expect("counts"),
-        3,
-        "b, c, and g, a reflowable EPUB with no text counted; not a or h, books"
+        2,
+        "b, a fixed-layout EPUB, and g, a reflowable one with no text counted; not a or h, books"
     );
     assert_eq!(books(&conn, roots[1].libraries[0]).expect("counts"), 1);
+}
+
+/// PDF spec §11: a build that reads PDFs admits them, so the Libraries
+/// screen's count of what nothing reads yet holds the fixed-layout EPUB and
+/// not the PDF beside it; a build that reads none counts both.
+#[test]
+fn books_counts_a_pdf_only_where_this_build_reads_none() {
+    let dir = crate::tests::tempdir("libraries-books-pdf");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root_in(&conn, dir.path(), InLibrary::Named("Books")).expect("adds");
+    for (rel_path, format) in [("a.pdf", "pdf"), ("b.epub", "epub-fixed")] {
+        conn.execute(
+            "INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+             VALUES (?1, ?2, 'file', ?3, 1, 1)",
+            rusqlite::params![root.id, rel_path, format],
+        )
+        .expect("a scanned entry");
+    }
+
+    let reads_pdf = taiyaku_read::Format::Pdf.is_readable();
+    assert_eq!(
+        books(&conn, root.libraries[0]).expect("counts"),
+        if reads_pdf { 1 } else { 2 },
+        "reads PDFs: {reads_pdf}"
+    );
 }
 
 /// A copy held under a directory of each of two libraries is counted in both,
@@ -843,19 +870,19 @@ fn a_library_counts_the_works_of_the_directories_it_reaches() {
     );
 }
 
-/// Manga's own directory holds no EPUB or PDF entry; the PDF under Kids'
-/// directory nested in it is counted for both, so Manga is not "no readable
-/// files yet".
+/// Manga's own directory holds no EPUB or PDF entry; the fixed-layout EPUB
+/// under Kids' directory nested in it is counted for both, so Manga is not "no
+/// readable files yet".
 #[test]
 fn books_counts_the_entries_of_the_directories_a_library_reaches() {
     let n = crate::reach::tests::nested_libraries(false);
     let conn = n.library.conn();
     conn.execute(
         "INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
-         VALUES (?1, 'k.pdf', 'file', 'pdf', 1, 1)",
+         VALUES (?1, 'k.epub', 'file', 'epub-fixed', 1, 1)",
         [n.m_kids],
     )
-    .expect("a PDF under Kids' directory");
+    .expect("a fixed-layout EPUB under Kids' directory");
 
     assert_eq!(books(&conn, n.manga).expect("counts"), 1);
     assert_eq!(books(&conn, n.kids).expect("counts"), 1);

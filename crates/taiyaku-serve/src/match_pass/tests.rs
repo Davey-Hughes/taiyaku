@@ -761,6 +761,60 @@ fn a_file_marked_under_another_print_is_looked_up_again_once() {
     );
 }
 
+/// A mark of the scorer before this one says nothing to a pass of this one, as
+/// a mark of another print says nothing: each file is looked up again, once,
+/// and marked under the current versions, and a second kick looks nothing up.
+#[test]
+fn a_file_marked_under_the_scorer_before_this_one_is_looked_up_again_once() {
+    let fixture = Fixture::new("match-pass-marked-by-the-scorer-before");
+    let files = four();
+    let library = planted(&files);
+    let alone = matches::Under {
+        copies: Vec::new(),
+        range: None,
+    };
+    let marks: Vec<matches::Mark<'_>> = (files.iter())
+        .map(|file| (file.digest, Some(&alone)))
+        .collect();
+    matches::store_marking(
+        &library.conn(),
+        &[],
+        &marks,
+        fingerprint::VERSION,
+        SCORER_VERSION - 1,
+    )
+    .expect("marks each file under the scorer before this one");
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let settings = PassSettings {
+        after_lookup: Some(noting_digests(&seen)),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    let mut looked = seen.lock().expect("the digests looked up").clone();
+    looked.sort();
+    assert_eq!(
+        looked,
+        ["d-a", "d-b", "d-c", "d-d"],
+        "each file looked up again, once"
+    );
+    assert_eq!(
+        lookups(&library),
+        every_lookup(&files),
+        "each marked under the current versions"
+    );
+
+    kicked(&state);
+
+    assert_eq!(
+        seen.lock().expect("the digests looked up").len(),
+        4,
+        "a second kick looks nothing up"
+    );
+}
+
 /// A file whose bytes change, as on a re-download, is known by its new digest,
 /// which no lookup has marked: the next pass looks it up, and it alone.
 #[test]

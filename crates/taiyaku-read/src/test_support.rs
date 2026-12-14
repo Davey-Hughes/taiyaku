@@ -1458,7 +1458,7 @@ pub struct PdfFixture {
 /// Naming the manifest and the line, on a line it cannot read.
 #[must_use]
 pub fn pdf_fixtures() -> Vec<PdfFixture> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/pdf");
+    let dir = pdf_fixtures_dir();
     let mut manifests: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
         .map(|entry| entry.expect("a directory entry").path())
@@ -1562,7 +1562,7 @@ pub enum Drawn {
 /// Naming the line, on a line it cannot read.
 #[must_use]
 pub fn drawn_on_main() -> Vec<(String, usize, Drawn)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/pdf/drawn.tsv");
+    let path = pdf_fixtures_dir().join("drawn.tsv");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     let line_of = |index: usize, line: &str| -> (String, usize, Drawn) {
@@ -1621,4 +1621,126 @@ pub fn draw_pdf_page_with(
     helper
         .page(pdf, index, limits.page_deadline)
         .map_err(|failure| failure.sentence().to_owned())
+}
+
+/// The variable under which a test binary run as a PDF helper runs one: the
+/// test [`crate::pdf_helper_entry`] writes reads it.
+pub const PDF_HELPER_TEST: &str = "TAIYAKU_PDF_HELPER_TEST";
+
+/// Writes `pdf_helper_process`, the test another crate's PDF helpers run
+/// as, into the module it is invoked in. That must be the crate's
+/// `src/tests.rs`: [`use_this_test_binary_as_pdf_helper`] names the test
+/// `tests::pdf_helper_process`. Run any other way, the test does nothing.
+#[macro_export]
+macro_rules! pdf_helper_entry {
+    () => {
+        /// The PDF helper this crate's tests start: this binary, run with
+        /// only this test and the variable set.
+        #[test]
+        #[ignore = "the PDF helper process the other tests start, run by them alone"]
+        fn pdf_helper_process() {
+            if ::std::env::var_os($crate::test_support::PDF_HELPER_TEST).is_some() {
+                $crate::run_pdf_helper();
+            }
+        }
+    };
+}
+
+/// Makes this test binary, from now on in this process, the program every
+/// PDF helper starts as: run with only `tests::pdf_helper_process`, the test
+/// [`crate::pdf_helper_entry`] writes, and [`PDF_HELPER_TEST`] set. Another
+/// crate's test binary has no `__pdf-helper` subcommand, so a helper started
+/// as the shipped one never says hello, and its open is one to try later.
+/// This crate's own tests start their helpers as their own binary whatever
+/// this says. Does nothing in a build that reads no PDF.
+pub fn use_this_test_binary_as_pdf_helper() {
+    #[cfg(pdf)]
+    crate::pdf::process::use_this_test_binary();
+}
+
+/// How the helpers started for the files under a directory open them: see
+/// [`pdf_opens_under`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfOpens {
+    /// Under the limits any other file's open is held to.
+    AsUsual,
+    /// With no time to: the open is stopped at its deadline, one to try
+    /// later.
+    TimeOut,
+    /// Held to no memory past the file's bytes: an open that needs more dies
+    /// of memory, and the file is unreadable. Known to refuse
+    /// [`copy_padded_pdf_fixture`]'s copy, where a small file's open may fit.
+    RunOutOfMemory,
+}
+
+/// Has the helper the document cache starts as it opens a file under `dir`
+/// open it as `opens` says, where [`PdfOpens::AsUsual`] forgets `dir`; a
+/// test names its own, so tests at once in one process stay apart. The
+/// cache starts one so for a count, as a scan's is, and for a read of a
+/// file whose page count it does not remember. Any other helper, a job's
+/// after a stop or where the read started none, opens under the cache's
+/// limits. Does nothing in a build that reads no PDF.
+pub fn pdf_opens_under(dir: &Path, opens: PdfOpens) {
+    #[cfg(pdf)]
+    crate::pdf::process::open_under(dir, opens);
+    #[cfg(not(pdf))]
+    let _ = (dir, opens);
+}
+
+/// How many PDF helpers this process has started for the file at `path`:
+/// none in a build that reads no PDF.
+#[must_use]
+pub fn pdf_helpers_started(path: &Path) -> usize {
+    #[cfg(pdf)]
+    let started = crate::pdf::process::helpers_started(path);
+    #[cfg(not(pdf))]
+    let started = {
+        let _ = path;
+        0
+    };
+    started
+}
+
+/// `fixtures/pdf/<file>` copied to `to`, its directories made, and read
+/// from now on by helpers started as this test binary
+/// ([`use_this_test_binary_as_pdf_helper`]). A fresh copy's stamp, and the
+/// helpers started for it, are its test's own.
+///
+/// # Panics
+///
+/// If the fixture does not copy.
+#[must_use]
+pub fn copy_pdf_fixture(file: &str, to: &Path) -> PathBuf {
+    copy_pdf_fixture_with_blanks(file, to, 0)
+}
+
+/// [`copy_pdf_fixture`], with 8 MiB of blanks after the file's end: a file
+/// that opens under the usual limits and needs more than its own bytes to,
+/// so [`PdfOpens::RunOutOfMemory`] refuses it.
+///
+/// # Panics
+///
+/// If the fixture does not copy.
+#[must_use]
+pub fn copy_padded_pdf_fixture(file: &str, to: &Path) -> PathBuf {
+    copy_pdf_fixture_with_blanks(file, to, 8 * 1024 * 1024)
+}
+
+/// `fixtures/pdf`, where every PDF fixture and `drawn.tsv` are.
+fn pdf_fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/pdf")
+}
+
+fn copy_pdf_fixture_with_blanks(file: &str, to: &Path, blanks: usize) -> PathBuf {
+    let from = pdf_fixtures_dir().join(file);
+    let mut bytes =
+        std::fs::read(&from).unwrap_or_else(|e| panic!("reading {}: {e}", from.display()));
+    bytes.resize(bytes.len() + blanks, b' ');
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .unwrap_or_else(|e| panic!("creating {}: {e}", parent.display()));
+    }
+    std::fs::write(to, &bytes).unwrap_or_else(|e| panic!("writing {}: {e}", to.display()));
+    use_this_test_binary_as_pdf_helper();
+    to.to_path_buf()
 }

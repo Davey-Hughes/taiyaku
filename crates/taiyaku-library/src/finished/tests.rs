@@ -407,6 +407,42 @@ fn a_position_past_the_end_the_grant_now_shows_is_not_finished() {
     }
 }
 
+/// A comic end is proved on a member whose row says PDF in a build that reads
+/// PDFs, whose pages are paged as a directory's are; a build without a PDF
+/// backend has no paged member there, so no end. The volume is a directory of
+/// pages, scanned as one, whose row is then stored as a PDF.
+#[test]
+fn a_pdf_edition_is_finished_as_a_paged_one_in_a_build_that_reads_pdfs() {
+    let (library, _dir) = one_directory(&[("Series", 3)]);
+    let conn = library.conn();
+    let (_, (work, key)) = edition_with_pages(&conn, 3);
+    comic_position(&conn, work, &key, 2, "2026-12-13 09:00:00");
+    let done = || {
+        let newest = newest_positions(&conn, 1).expect("reads");
+        finished(&conn, &Access::Every, &newest)
+            .expect("reads")
+            .contains(&work)
+    };
+    let as_a_directory = done();
+    let stored = conn
+        .execute(
+            "UPDATE scan_entry SET format = 'pdf' WHERE rel_path = 'Series/Series - v01'",
+            [],
+        )
+        .expect("stores the volume as a PDF");
+    assert_eq!(stored, 1, "the fixture: the volume's row");
+
+    assert_eq!(
+        taiyaku_read::Format::Pdf.is_readable(),
+        taiyaku_read::reader_signature("pdf").is_some(),
+        "a build admits PDFs exactly where it reads them"
+    );
+    assert_eq!(
+        (as_a_directory, done()),
+        (true, taiyaku_read::Format::Pdf.is_readable())
+    );
+}
+
 fn scanned_book() -> (Library, scan::Root, crate::tests::TempDir) {
     let dir = crate::tests::tempdir("finished-book");
     let _ = taiyaku_read::test_support::epub(dir.path(), "Story.epub", &["First.", "Last."]);

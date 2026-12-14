@@ -165,6 +165,43 @@ fn due_takes_paged_units_of_covered_roots() {
     );
 }
 
+/// PDF spec row 13 (§10, owner answer 1): no PDF is fingerprinted. Where this
+/// build reads PDFs the derive claims the PDF beside the CBZ, so only the due
+/// rule's own filter keeps it out; a build that reads none claims it not.
+#[test]
+fn a_pdf_unit_is_never_due() {
+    const PDF: &str = "Alpha/Alpha v01.pdf";
+    let tree = crate::tests::tempdir("fingerprints-pdf");
+    let top = tree.path();
+    let _ = taiyaku_read::test_support::copy_pdf_fixture("colours.pdf", &top.join(PDF));
+    write_archive(&top.join("Beta").join("Beta v01.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned(&conn, top);
+    derive::derive(&conn).expect("derives");
+    let claimed = derive::claimed_units(&conn).expect("lists the claims");
+    assert_eq!(
+        claimed.iter().any(|claim| claim.rel_path == PDF),
+        Format::Pdf.is_readable(),
+        "the fixture: the derive claims the PDF where this build reads PDFs"
+    );
+    assert!(
+        libraries::list(&conn)
+            .expect("lists the libraries")
+            .iter()
+            .all(|listed| listed.match_by_content),
+        "the fixture: its library matches by content"
+    );
+
+    let due = due_by_path(&conn, None);
+
+    assert_eq!(
+        due.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["Beta/Beta v01.cbz"],
+        "the CBZ is due and the PDF is not"
+    );
+}
+
 /// Directory D is in libraries A and B, and Inner, nested in D, is in C alone.
 #[test]
 fn a_directory_is_covered_when_any_library_with_it_matches() {

@@ -26,7 +26,9 @@
 //! directory is cleared by hand.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use sha2::Digest as _;
 use taiyaku_read::{MAX_DECODE_ALLOC, exif_orientation};
 
 use crate::limit::{Priority, PriorityPermit, PrioritySemaphore};
@@ -100,14 +102,53 @@ const _: () = {
 /// this covers everything else about how a cover is produced.
 const FORMAT_VERSION: u32 = 2;
 
+/// A member's render tag (PDF spec §5): `x` and the first eight hex digits of
+/// the sha256 of `reader_signature("pdf")` for a path ending `.pdf` in any
+/// case, in a build that reads PDFs; `None` for any other member.
+///
+/// A PDF's pages are drawn, so every key and version of its renderings ends
+/// with it and a new renderer names new files and tags. Read from the name so
+/// a `304` reads nothing. A PDF named otherwise stays untagged (the spec's
+/// accepted residual): its renderings stay stale after a change until evicted
+/// or the cache is cleared.
+pub(crate) fn render_tag(member_path: &str) -> Option<String> {
+    static SIGNATURE: LazyLock<Option<String>> =
+        LazyLock::new(|| taiyaku_read::reader_signature("pdf"));
+    render_tag_at(member_path, SIGNATURE.as_deref())
+}
+
+/// `render_tag`, with the signature as an argument, for `keyed_path`'s
+/// reason: a test can change the signature, and hold one in a build with none.
+fn render_tag_at(member_path: &str, signature: Option<&str>) -> Option<String> {
+    let named_pdf = member_path
+        .get(member_path.len().saturating_sub(4)..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(".pdf"));
+    let digest = sha2::Sha256::digest(signature.filter(|_| named_pdf)?.as_bytes());
+    Some(format!(
+        "x{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    ))
+}
+
+/// `key` ended by `tag`, a member's [`render_tag`], where it has one: the one
+/// spelling of a tagged name or version, which `cache_sweep`'s `key` reads
+/// back.
+fn tagged(key: String, tag: Option<&str>) -> String {
+    match tag {
+        Some(tag) => format!("{key}-{tag}"),
+        None => key,
+    }
+}
+
 /// Where a cover for this member is cached.
 ///
 /// The path itself is the cache invalidation: changing `LONG_EDGE` or bumping
 /// `FORMAT_VERSION` changes every path this produces, so a file cached under
 /// the old parameters is simply never looked up again rather than served as a
-/// stale size or format.
-pub fn cache_path(dir: &Path, sha256: &str) -> PathBuf {
-    keyed_path(dir, sha256, LONG_EDGE, FORMAT_VERSION)
+/// stale size or format. `tag` is the member's [`render_tag`], for the same
+/// reason.
+pub fn cache_path(dir: &Path, sha256: &str, tag: Option<&str>) -> PathBuf {
+    keyed_path(dir, sha256, LONG_EDGE, FORMAT_VERSION, tag)
 }
 
 /// Where a filmstrip tile for one page of one member is cached, at
@@ -118,8 +159,14 @@ pub fn cache_path(dir: &Path, sha256: &str) -> PathBuf {
 /// edition-flat index, so a tile survives the edition gaining a member ahead
 /// of this one. The long edge is an argument rather than the constant: one
 /// page has a file per size a screen has asked for (O134).
-pub fn thumb_cache_path(dir: &Path, sha256: &str, offset: u32, long_edge: u32) -> PathBuf {
-    thumb_keyed_path(dir, sha256, offset, long_edge, FORMAT_VERSION)
+pub fn thumb_cache_path(
+    dir: &Path,
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    tag: Option<&str>,
+) -> PathBuf {
+    thumb_keyed_path(dir, sha256, offset, long_edge, FORMAT_VERSION, tag)
 }
 
 /// `thumb_cache_path`, with the generation parameters as arguments, for
@@ -131,34 +178,53 @@ fn thumb_keyed_path(
     offset: u32,
     long_edge: u32,
     format_version: u32,
+    tag: Option<&str>,
 ) -> PathBuf {
     dir.join(format!(
         "{}.jpg",
-        tile_key_at(sha256, offset, long_edge, format_version)
+        tile_key_at(sha256, offset, long_edge, format_version, tag)
     ))
 }
 
 /// The name of one filmstrip tile: the member, the page's offset within it,
-/// the long edge and `FORMAT_VERSION`. Both the tile's cache file name and,
-/// quoted, its `ETag` (`routes::get_thumb`), for `page_key`'s reason (O106):
-/// a parameter added here reaches both, so a bump that regenerates every tile
-/// also changes every tag a client holds.
-pub(crate) fn tile_key(sha256: &str, offset: u32, long_edge: u32) -> String {
-    tile_key_at(sha256, offset, long_edge, FORMAT_VERSION)
+/// the long edge, `FORMAT_VERSION` and the member's [`render_tag`]. Both the
+/// tile's cache file name and, quoted, its `ETag` (`routes::get_thumb`), for
+/// `page_key`'s reason (O106): a parameter added here reaches both, so a bump
+/// that regenerates every tile also changes every tag a client holds.
+pub(crate) fn tile_key(sha256: &str, offset: u32, long_edge: u32, tag: Option<&str>) -> String {
+    tile_key_at(sha256, offset, long_edge, FORMAT_VERSION, tag)
 }
 
 /// `tile_key`, with the format version as an argument, for `keyed_path`'s
 /// reason.
-fn tile_key_at(sha256: &str, offset: u32, long_edge: u32, format_version: u32) -> String {
-    format!("{sha256}-p{offset}-{long_edge}v{format_version}")
+fn tile_key_at(
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    format_version: u32,
+    tag: Option<&str>,
+) -> String {
+    tagged(
+        format!("{sha256}-p{offset}-{long_edge}v{format_version}"),
+        tag,
+    )
 }
 
 /// `cache_path`'s logic, taking the generation parameters as arguments rather
 /// than reading the module constants directly, so a test can hold `sha256`
 /// fixed and vary only the parameters without needing a second copy of
 /// `LONG_EDGE` to change.
-fn keyed_path(dir: &Path, sha256: &str, long_edge: u32, format_version: u32) -> PathBuf {
-    dir.join(format!("{sha256}-{long_edge}v{format_version}.jpg"))
+fn keyed_path(
+    dir: &Path,
+    sha256: &str,
+    long_edge: u32,
+    format_version: u32,
+    tag: Option<&str>,
+) -> PathBuf {
+    dir.join(format!(
+        "{}.jpg",
+        tagged(format!("{sha256}-{long_edge}v{format_version}"), tag)
+    ))
 }
 
 /// Where a **reading-sized** page is cached — one per member, offset and long
@@ -169,12 +235,18 @@ fn keyed_path(dir: &Path, sha256: &str, long_edge: u32, format_version: u32) -> 
 /// same long edge, and two different outputs sharing one path is the one
 /// failure a content-addressed cache must not have. A tile is cropped to a
 /// strip's proportions in the reader; this is the whole page.
-pub fn page_cache_path(dir: &Path, sha256: &str, offset: u32, long_edge: u32) -> PathBuf {
-    dir.join(format!("{}.jpg", page_key(sha256, offset, long_edge)))
+pub fn page_cache_path(
+    dir: &Path,
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    tag: Option<&str>,
+) -> PathBuf {
+    dir.join(format!("{}.jpg", page_key(sha256, offset, long_edge, tag)))
 }
 
 /// The name of one reading-sized rendering of a page: the member, the page's
-/// offset within it, the long edge and the format version.
+/// offset within it, the long edge, the format version and [`render_tag`].
 ///
 /// **It is both the cache file's name and the page's `ETag`** (see
 /// `routes::page_etag`), and O106 is why there is one function for both.
@@ -184,14 +256,32 @@ pub fn page_cache_path(dir: &Path, sha256: &str, offset: u32, long_edge: u32) ->
 /// it. A parameter added here reaches both. One that is not the long edge
 /// belongs in `cover_version` too, or a cover's versioned address goes on
 /// being kept for good over bytes it no longer names.
-pub(crate) fn page_key(sha256: &str, offset: u32, long_edge: u32) -> String {
-    page_key_at(sha256, offset, long_edge, PAGE_FORMAT_VERSION)
+pub(crate) fn page_key(sha256: &str, offset: u32, long_edge: u32, tag: Option<&str>) -> String {
+    page_key_at(sha256, offset, long_edge, PAGE_FORMAT_VERSION, tag)
 }
 
 /// `page_key`, with the format version as an argument, for `keyed_path`'s
 /// reason: a test can vary the version without a second copy of the constant.
-fn page_key_at(sha256: &str, offset: u32, long_edge: u32, format_version: u32) -> String {
-    format!("{sha256}-p{offset}-r{long_edge}v{format_version}")
+fn page_key_at(
+    sha256: &str,
+    offset: u32,
+    long_edge: u32,
+    format_version: u32,
+    tag: Option<&str>,
+) -> String {
+    tagged(
+        format!("{sha256}-p{offset}-r{long_edge}v{format_version}"),
+        tag,
+    )
+}
+
+/// The name of a page at full size: the member, the page's offset within it
+/// and the member's [`render_tag`]. Not a cache file's name: a full-size page
+/// is read, or for a PDF drawn, for each request (O879). It is the stored
+/// variant's `ETag`, and the stem [`jxl_jpeg_key`] names the JPEG made for a
+/// JPEG XL page by.
+pub(crate) fn full_size_key(sha256: &str, offset: u32, tag: Option<&str>) -> String {
+    tagged(format!("{sha256}-p{offset}"), tag)
 }
 
 /// What a cover's `ETag` is made of but its long edge: so it changes exactly
@@ -202,8 +292,8 @@ fn page_key_at(sha256: &str, offset: u32, long_edge: u32, format_version: u32) -
 /// Without the edge because one address per edition carries it and the client
 /// adds the size, one per screen density. Its alphabet is free:
 /// `cover_address` encodes it into the query string.
-pub(crate) fn cover_version(sha256: &str, offset: u32) -> String {
-    cover_version_at(sha256, offset, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION)
+pub(crate) fn cover_version(sha256: &str, offset: u32, tag: Option<&str>) -> String {
+    cover_version_at(sha256, offset, PAGE_FORMAT_VERSION, JXL_JPEG_VERSION, tag)
 }
 
 /// What follows `{sha256}-{offset}-` in `cover_version`: the part of a
@@ -229,8 +319,8 @@ pub(crate) fn tile_version_suffix() -> String {
 /// `ETag` ([`tile_key`]) but the long edge, so it changes whenever the tag of
 /// any size would. `FORMAT_VERSION` rather than `PAGE_FORMAT_VERSION`,
 /// because a tile is made by `thumbnail_at`, not as a reading-sized page is.
-pub(crate) fn tile_version(sha256: &str, offset: u32) -> String {
-    cover_version_at(sha256, offset, FORMAT_VERSION, JXL_JPEG_VERSION)
+pub(crate) fn tile_version(sha256: &str, offset: u32, tag: Option<&str>) -> String {
+    cover_version_at(sha256, offset, FORMAT_VERSION, JXL_JPEG_VERSION, tag)
 }
 
 /// The `?v=` of every image of a book edition whose one member has
@@ -249,10 +339,14 @@ fn cover_version_at(
     offset: u32,
     format_version: u32,
     jxl_jpeg_version: u32,
+    tag: Option<&str>,
 ) -> String {
-    format!(
-        "{sha256}-{offset}-{}",
-        version_suffix_at(format_version, jxl_jpeg_version)
+    tagged(
+        format!(
+            "{sha256}-{offset}-{}",
+            version_suffix_at(format_version, jxl_jpeg_version)
+        ),
+        tag,
     )
 }
 
@@ -282,9 +376,10 @@ const JXL_JPEG_QUALITY: u8 = 90;
 
 /// The name of the JPEG made for one JPEG XL page: the member, the page's
 /// offset within it and `JXL_JPEG_VERSION`. Both the cache file's stem and the
-/// page's full-size JPEG-variant tag, for `page_key`'s reason (O106).
+/// page's full-size JPEG-variant tag, for `page_key`'s reason (O106). No
+/// [`render_tag`]: a page that is drawn is drawn as a JPEG, never JPEG XL.
 pub(crate) fn jxl_jpeg_key(sha256: &str, offset: u32) -> String {
-    jxl_variant_at(&format!("{sha256}-p{offset}"), JXL_JPEG_VERSION)
+    jxl_variant_at(&full_size_key(sha256, offset, None), JXL_JPEG_VERSION)
 }
 
 /// Where the JPEG made for one JPEG XL page is cached.
@@ -423,6 +518,7 @@ pub(crate) async fn cached_or_generated_page<P>(
     sha256: &str,
     offset: u32,
     long_edge: u32,
+    tag: Option<&str>,
     priority: Priority,
     page: impl FnOnce() -> Result<P, String> + Send + 'static,
 ) -> Offloaded<Fitted<P>>
@@ -434,6 +530,7 @@ where
         sha256,
         offset,
         long_edge,
+        tag,
         priority,
         page,
         resize_to_long_edge,
@@ -448,11 +545,14 @@ where
 /// resize part-way through and asking for the permit it should still hold.
 /// `resize_to_long_edge` takes no closure to hold, so the resize is passed in
 /// here; `at_path` already takes its generation the same way.
+// Every argument `cached_or_generated_page` takes, and the resize.
+#[expect(clippy::too_many_arguments)]
 async fn page_resized_by<P>(
     dir: &Path,
     sha256: &str,
     offset: u32,
     long_edge: u32,
+    tag: Option<&str>,
     priority: Priority,
     page: impl FnOnce() -> Result<P, String> + Send + 'static,
     resize: impl FnOnce(&[u8], u32) -> Result<Vec<u8>, String> + Send + 'static,
@@ -460,7 +560,7 @@ async fn page_resized_by<P>(
 where
     P: AsRef<[u8]> + Send + 'static,
 {
-    let path = page_cache_path(dir, sha256, offset, long_edge);
+    let path = page_cache_path(dir, sha256, offset, long_edge, tag);
     let dir = dir.to_path_buf();
     let sha256 = sha256.to_string();
     if priority == Priority::Background {
@@ -870,18 +970,19 @@ fn onto_white(image: image::DynamicImage) -> image::RgbImage {
 /// and the client should get it. Failing here would make a read-only cache
 /// directory break the feed rather than merely slow it.
 ///
-/// The cover is cached by the member alone; `offset`, the cover page's offset
-/// within it, names only whose size a made cover remembers.
+/// The cover is cached by the member and its `tag` alone; `offset`, the cover
+/// page's offset within it, names only whose size a made cover remembers.
 pub(crate) async fn cached_or_generated(
     dir: &Path,
     sha256: &str,
     offset: u32,
+    tag: Option<&str>,
     priority: Priority,
     page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
 ) -> Offloaded<Vec<u8>> {
     let remembered = sha256.to_string();
     at_path(
-        cache_path(dir, sha256),
+        cache_path(dir, sha256, tag),
         dir.to_path_buf(),
         priority,
         page,
@@ -908,12 +1009,13 @@ pub(crate) async fn cached_or_generated_thumb(
     sha256: &str,
     offset: u32,
     long_edge: u32,
+    tag: Option<&str>,
     priority: Priority,
     page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
 ) -> Offloaded<Vec<u8>> {
     let remembered = sha256.to_string();
     at_path(
-        thumb_cache_path(dir, sha256, offset, long_edge),
+        thumb_cache_path(dir, sha256, offset, long_edge, tag),
         dir.to_path_buf(),
         priority,
         page,

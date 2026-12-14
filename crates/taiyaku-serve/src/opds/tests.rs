@@ -399,7 +399,7 @@ async fn each_edition_s_cover_is_cached_under_the_member_its_first_page_is_in() 
             .unwrap();
         assert_eq!(colour_of(&body), colour, "`{edition}`'s cover");
 
-        let path = crate::cover::cache_path(&dir, sha);
+        let path = crate::cover::cache_path(&dir, sha, None);
         let cached = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(colour_of(&cached), colour, "{}", path.display());
     }
@@ -815,6 +815,32 @@ async fn the_acquisition_link_declares_the_type_the_route_will_send() {
         !feed_body.contains(r#"rel="http://opds-spec.org/acquisition" type="image/jpeg""#),
         "the acquisition link is no longer a page: {feed_body}"
     );
+}
+
+/// PDF spec §9: a scanned PDF's entry offers the file whole as a PDF, the type
+/// the download route sends it as (O295), and streams its five pages. A build
+/// that reads no PDF makes no work of one.
+#[tokio::test]
+async fn a_pdf_editions_entry_is_acquired_as_a_pdf_and_streams_its_pages() {
+    let (router, state, _fixture) = crate::test_support::router_over_a_scanned_pdf();
+    let held = crate::test_support::edition_holding(&state, "Colours v01.pdf");
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(held, None, "a build that reads no PDF makes no work of one");
+        return;
+    }
+    let (slug, key) = held.expect("the PDF is an edition");
+    let response = crate::test_support::get(&router, &format!("/opds/v1.2/works/{slug}")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let feed = crate::test_support::body_string(response).await;
+    let entry = feed
+        .split("<entry>")
+        .find(|entry| entry.contains(&format!(":{key}</id>")))
+        .unwrap_or_else(|| panic!("no entry for `{key}`: {feed}"));
+    assert!(
+        entry.contains(r#"rel="http://opds-spec.org/acquisition" type="application/pdf""#),
+        "{entry}"
+    );
+    assert!(entry.contains(r#"pse:count="5""#), "{entry}");
 }
 
 /// A book edition streams no pages, so its entry carries the download alone,
@@ -1259,7 +1285,7 @@ async fn the_cover_cache_key_follows_locate_past_a_pageless_first_member() {
     let status = response.status();
     // `cache_dir` sits inside the work's own fixture directory, which goes
     // when `tmp` is dropped at the end of the test.
-    let expected = crate::cover::cache_path(&dir, "sha-of-real-second-member");
+    let expected = crate::cover::cache_path(&dir, "sha-of-real-second-member", None);
     let cached_under_the_right_member = expected.exists();
 
     assert_eq!(status, StatusCode::OK);
@@ -2902,14 +2928,14 @@ mod jpeg_xl_by_what_the_client_accepts {
         );
         assert_eq!(
             headers[header::ETAG],
-            page_etag(&sha, offset, None, PageVariant::Stored).as_str()
+            page_etag(&sha, offset, None, PageVariant::Stored, None).as_str()
         );
 
         let (status, headers, body) = fetch(
             &router,
             PAGE_0,
             Some(PANELS_ACCEPT),
-            Some(&page_etag(&sha, offset, None, PageVariant::Stored)),
+            Some(&page_etag(&sha, offset, None, PageVariant::Stored, None)),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_MODIFIED);
@@ -2921,8 +2947,8 @@ mod jpeg_xl_by_what_the_client_accepts {
     async fn the_pse_stream_sends_jpeg_xl_as_a_jpeg_to_any_other_client() {
         let (router, state, _fixture) = router_over_a_scanned_jxl_cbz();
         let (sha, offset) = located(&state);
-        let jpeg = page_etag(&sha, offset, None, PageVariant::JxlAsJpeg);
-        let stored = page_etag(&sha, offset, None, PageVariant::Stored);
+        let jpeg = page_etag(&sha, offset, None, PageVariant::JxlAsJpeg, None);
+        let stored = page_etag(&sha, offset, None, PageVariant::Stored, None);
         assert_ne!(jpeg, stored, "the fixture: the two variants' tags differ");
 
         let (status, headers, body) = fetch(&router, PAGE_0, None, None).await;

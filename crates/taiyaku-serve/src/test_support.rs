@@ -2199,6 +2199,19 @@ pub(crate) fn router_over_scanned_rar_archives()
     router_over_a_written_tree(fixture)
 }
 
+/// A scanned tree of one copy of the `colours.pdf` fixture,
+/// `Colours/Colours v01.pdf`, its pages drawn by PDF helpers started as this
+/// test binary. In a build that reads no PDF, the derive makes no work of it.
+pub(crate) fn router_over_a_scanned_pdf() -> (axum::Router, std::sync::Arc<ServeState>, Fixture) {
+    let fixture = Fixture::new("scanned-pdf");
+    let copied = taiyaku_read::test_support::copy_pdf_fixture(
+        "colours.pdf",
+        &fixture.join("tree").join("Colours").join("Colours v01.pdf"),
+    );
+    assert!(copied.is_file(), "{}: copied", copied.display());
+    router_over_a_written_tree(fixture)
+}
+
 /// The slug and key of the edition in `state`'s library one of whose members
 /// is a file named `name`, if there is one.
 pub(crate) fn edition_holding(state: &ServeState, name: &str) -> Option<(String, String)> {

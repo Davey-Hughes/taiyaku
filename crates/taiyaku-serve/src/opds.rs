@@ -775,8 +775,12 @@ pub(crate) async fn stream_page(
     // only the other route is worth. `EditionView::locate` reads nothing but
     // the sidecar the view checked, so a match is answered before the
     // decompression or Stump round trip below ever runs.
-    let (sha256, offset) = match view.locate(index) {
-        Ok((member, offset)) => (member.sha256.clone(), offset),
+    let (sha256, offset, render_tag) = match view.locate(index) {
+        Ok((member, offset)) => (
+            member.sha256.clone(),
+            offset,
+            crate::cover::render_tag(&member.path),
+        ),
         Err(e) => return missing(e),
     };
     // `None`: the OPDS stream serves the member's own bytes at full size and
@@ -786,7 +790,7 @@ pub(crate) async fn stream_page(
     // is the reader route's rule, so a client sees one rendering of a JPEG XL
     // page whichever of the two routes it asks.
     let variant = crate::routes::page_variant(&headers);
-    let tag = crate::routes::page_etag(&sha256, offset, None, variant);
+    let tag = crate::routes::page_etag(&sha256, offset, None, variant, render_tag.as_deref());
     if crate::routes::if_none_match_hits(&headers, &tag) {
         return crate::routes::vary_on_accept(crate::routes::not_modified(
             &tag,
@@ -851,8 +855,12 @@ pub(crate) async fn cover(
     // below actually reads bytes from — caching the generated cover under the
     // wrong member's hash. A narrowed edition's page 0 is the first page of
     // its first visible member, so the member's hash still names its cover.
-    let (sha256, within) = match view.locate(first) {
-        Ok((member, within)) => (member.sha256.clone(), within),
+    let (sha256, within, render_tag) = match view.locate(first) {
+        Ok((member, within)) => (
+            member.sha256.clone(),
+            within,
+            crate::cover::render_tag(&member.path),
+        ),
         Err(message) => return missing(message),
     };
     let reading = Arc::clone(&state);
@@ -860,6 +868,7 @@ pub(crate) async fn cover(
         &state.cache_dir,
         &sha256,
         within,
+        render_tag.as_deref(),
         crate::limit::Priority::Background,
         move || reading.page(&view, first).map(|p| p.bytes),
     )

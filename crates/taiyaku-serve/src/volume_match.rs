@@ -25,7 +25,7 @@ pub const LONG_RUN: u32 = 4;
 
 /// Recorded with each file looked up, so a scorer that no longer gives the
 /// same V can tell which files were scored by the old one.
-pub const SCORER_VERSION: u32 = 1;
+pub const SCORER_VERSION: u32 = 2;
 
 /// Bits differing between two hashes, 0 to 256.
 #[must_use]
@@ -57,6 +57,8 @@ pub struct Slots {
 /// without halves keeps its whole hash rather than giving nothing. A slot
 /// names its page by the page's first archive entry, so the runs and spans
 /// stored from it name what a reader opens, as the file's page count does.
+/// Both lookups slot with this, so a change to it or to `spread_flags` must
+/// raise both [`SCORER_VERSION`] and `chapter_match::CHAPTER_SCORER_VERSION`.
 #[must_use]
 pub fn slots(prints: &[PagePrint], direction: Direction) -> Slots {
     let dimensions: Vec<(u32, u32)> = prints.iter().map(|p| (p.width, p.height)).collect();
@@ -323,10 +325,10 @@ pub fn page_entries(table: &[Slot], at: usize, entries: u32) -> (u32, u32) {
 ///
 /// A page pair is kept where the runs pair every slot of each page with a
 /// slot of the other: both whole, or both split with their halves paired in
-/// reading order. Editions a scan makes carry no spread flags, and a run
-/// naming half a page is refused on them, so any other page a paired slot
-/// touches is left unpaired, on both sides. Kept pairs consecutive in entries
-/// on both sides form one run.
+/// reading order. A scan writes spread flags on no edition but a PDF's, a match
+/// pairs no PDF, and a run naming half a page is refused on an edition holding
+/// none, so any other page a paired slot touches is left unpaired, on both
+/// sides. Kept pairs consecutive in entries on both sides form one run.
 #[must_use]
 pub fn page_runs(
     runs: &[Run],

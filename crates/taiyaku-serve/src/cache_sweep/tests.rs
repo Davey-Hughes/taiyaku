@@ -91,9 +91,9 @@ impl Store {
     /// A cover, a tile and a reading page of `digest`.
     fn rendered(&self, digest: &str) -> [PathBuf; 3] {
         [
-            cover::cache_path(&self.covers, digest),
-            cover::thumb_cache_path(&self.thumbs, digest, 1, cover::THUMB_LONG_EDGE),
-            cover::page_cache_path(&self.thumbs, digest, 1, 1536),
+            cover::cache_path(&self.covers, digest, None),
+            cover::thumb_cache_path(&self.thumbs, digest, 1, cover::THUMB_LONG_EDGE, None),
+            cover::page_cache_path(&self.thumbs, digest, 1, 1536, None),
         ]
     }
 }
@@ -134,9 +134,11 @@ fn name(path: &Path) -> &str {
 #[test]
 fn every_name_the_cache_mints_parses_with_its_digest() {
     let dir = Path::new("/cache/taiyaku/thumbs");
-    let mut minted = vec![cover::cache_path(dir, UNHELD)];
-    minted.extend(cover::TILE_LONG_EDGES.map(|edge| cover::thumb_cache_path(dir, UNHELD, 7, edge)));
-    minted.push(cover::page_cache_path(dir, UNHELD, 7, 1536));
+    let mut minted = vec![cover::cache_path(dir, UNHELD, None)];
+    minted.extend(
+        cover::TILE_LONG_EDGES.map(|edge| cover::thumb_cache_path(dir, UNHELD, 7, edge, None)),
+    );
+    minted.push(cover::page_cache_path(dir, UNHELD, 7, 1536, None));
     minted.push(cover::jxl_jpeg_cache_path(dir, UNHELD, 7));
     for path in &minted {
         assert_eq!(
@@ -170,6 +172,54 @@ fn the_jpeg_of_a_jpeg_xl_page_parses_and_a_version_not_digits_does_not() {
         (format!("{UNHELD}-p3-jx.jpg"), None),
     ] {
         assert_eq!(parse(&file), parsed, "{file}");
+    }
+}
+
+/// Row 11's second half (PDF spec §5): a PDF's cover, tile and reading page
+/// are named with its render tag, and each, as its staging file, is read as its
+/// digest's, so the sweep counts and evicts it as any other; a stem ending in
+/// `-x` and what is not eight lowercase hex digits is no key, and an untagged
+/// name reads as before.
+#[test]
+fn the_sweep_reads_a_tagged_name() {
+    const TAG: &str = "x0a1b2c3d";
+    let dir = Path::new("/cache/taiyaku/thumbs");
+    for (tagged, untagged) in [
+        (
+            cover::cache_path(dir, UNHELD, Some(TAG)),
+            cover::cache_path(dir, UNHELD, None),
+        ),
+        (
+            cover::thumb_cache_path(dir, UNHELD, 7, cover::THUMB_LONG_EDGE, Some(TAG)),
+            cover::thumb_cache_path(dir, UNHELD, 7, cover::THUMB_LONG_EDGE, None),
+        ),
+        (
+            cover::page_cache_path(dir, UNHELD, 7, 1536, Some(TAG)),
+            cover::page_cache_path(dir, UNHELD, 7, 1536, None),
+        ),
+    ] {
+        let stem = name(&untagged)
+            .strip_suffix(".jpg")
+            .expect("a rendering is a `.jpg`");
+        assert_eq!(name(&tagged), format!("{stem}-{TAG}.jpg"));
+        let staging = taiyaku_read::atomic::temp_path(&tagged, "jpg");
+        for (file, parsed) in [
+            (
+                name(&tagged).to_owned(),
+                Some(Parsed::Key { digest: UNHELD }),
+            ),
+            (name(&staging).to_owned(), Some(Parsed::Staging)),
+            (
+                name(&untagged).to_owned(),
+                Some(Parsed::Key { digest: UNHELD }),
+            ),
+            (format!("{stem}-xZZZZZZZZ.jpg"), None),
+            (format!("{stem}-x0A1B2C3D.jpg"), None),
+            (format!("{stem}-x0a1b2c3.jpg"), None),
+            (format!("{stem}-x0a1b2c3d4.jpg"), None),
+        ] {
+            assert_eq!(parse(&file), parsed, "{file}");
+        }
     }
 }
 
@@ -282,7 +332,7 @@ fn a_member_whose_file_has_gone_keeps_its_renderings() {
 fn a_staging_file_older_than_the_process_goes_and_a_newer_one_stays() {
     let store = store("sweep-leftovers");
     let started = started();
-    let key = cover::cache_path(&store.covers, &store.held);
+    let key = cover::cache_path(&store.covers, &store.held, None);
     let old = taiyaku_read::atomic::temp_path(&key, "jpg");
     let young = taiyaku_read::atomic::temp_path(&key, "jpg");
     let pid = format!(".tmp.{}.", std::process::id());
@@ -353,11 +403,11 @@ fn a_name_that_does_not_parse_stays_and_is_counted() {
 #[test]
 fn an_entry_that_is_not_a_regular_file_is_left_and_not_counted() {
     let store = store("sweep-not-files");
-    let held = cover::cache_path(&store.covers, &store.held);
+    let held = cover::cache_path(&store.covers, &store.held, None);
     plant(&held, 10);
-    let dir = cover::thumb_cache_path(&store.thumbs, UNHELD, 0, cover::THUMB_LONG_EDGE);
+    let dir = cover::thumb_cache_path(&store.thumbs, UNHELD, 0, cover::THUMB_LONG_EDGE, None);
     std::fs::create_dir(&dir).expect("makes a directory named as a key");
-    let link = cover::cache_path(&store.thumbs, UNHELD);
+    let link = cover::cache_path(&store.thumbs, UNHELD, None);
     std::os::unix::fs::symlink(&held, &link).expect("links a key's name to a file");
 
     let swept = store.sweep(started()).expect("sweeps");
@@ -378,7 +428,7 @@ fn an_entry_that_is_not_a_regular_file_is_left_and_not_counted() {
 fn a_file_written_after_the_listing_stays_though_its_digest_is_new() {
     const ADDED: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
     let store = store("sweep-listing-first");
-    let written = cover::thumb_cache_path(&store.thumbs, ADDED, 0, cover::THUMB_LONG_EDGE);
+    let written = cover::thumb_cache_path(&store.thumbs, ADDED, 0, cover::THUMB_LONG_EDGE, None);
 
     let swept = store
         .sweep_after(started(), || {
@@ -399,7 +449,7 @@ fn a_file_written_after_the_listing_stays_though_its_digest_is_new() {
 fn a_cache_directory_not_made_yet_is_an_empty_one() {
     let store = store("sweep-no-thumbs");
     std::fs::remove_dir(&store.thumbs).expect("removes the empty thumbs");
-    let orphan = cover::cache_path(&store.covers, UNHELD);
+    let orphan = cover::cache_path(&store.covers, UNHELD, None);
     plant(&orphan, 10);
 
     let swept = store
@@ -421,7 +471,7 @@ fn a_listing_that_fails_deletes_nothing() {
     let store = store("sweep-unlistable");
     std::fs::remove_dir(&store.covers).expect("removes the empty covers");
     plant(&store.covers, 1);
-    let orphan = cover::thumb_cache_path(&store.thumbs, UNHELD, 0, cover::THUMB_LONG_EDGE);
+    let orphan = cover::thumb_cache_path(&store.thumbs, UNHELD, 0, cover::THUMB_LONG_EDGE, None);
     plant(&orphan, 10);
 
     let error = store
@@ -441,7 +491,7 @@ fn a_listing_that_fails_deletes_nothing() {
 #[test]
 fn a_digest_read_that_fails_deletes_nothing() {
     let store = store("sweep-no-member");
-    let orphan = cover::cache_path(&store.covers, UNHELD);
+    let orphan = cover::cache_path(&store.covers, UNHELD, None);
     plant(&orphan, 10);
     store
         .library
@@ -465,8 +515,8 @@ fn a_digest_read_that_fails_deletes_nothing() {
 #[test]
 fn a_delete_that_fails_leaves_its_file_counted_and_one_already_gone_counts_as_done() {
     let store = store("sweep-undeletable");
-    let gone = cover::cache_path(&store.covers, UNHELD);
-    let stuck = cover::thumb_cache_path(&store.thumbs, UNHELD, 0, cover::THUMB_LONG_EDGE);
+    let gone = cover::cache_path(&store.covers, UNHELD, None);
+    let stuck = cover::thumb_cache_path(&store.thumbs, UNHELD, 0, cover::THUMB_LONG_EDGE, None);
     plant(&gone, 10);
     plant(&stuck, 20);
 
@@ -499,10 +549,10 @@ fn the_cap_evicts_the_least_recently_used_down_to_the_cap_and_no_further() {
     let started = started();
     let held = &store.held;
     let oldest_first = [
-        cover::cache_path(&store.covers, held),
-        cover::thumb_cache_path(&store.thumbs, held, 1, cover::THUMB_LONG_EDGE),
-        cover::page_cache_path(&store.thumbs, held, 1, 1536),
-        cover::thumb_cache_path(&store.thumbs, held, 2, cover::THUMB_LONG_EDGE),
+        cover::cache_path(&store.covers, held, None),
+        cover::thumb_cache_path(&store.thumbs, held, 1, cover::THUMB_LONG_EDGE, None),
+        cover::page_cache_path(&store.thumbs, held, 1, 1536, None),
+        cover::thumb_cache_path(&store.thumbs, held, 2, cover::THUMB_LONG_EDGE, None),
     ];
     for (path, (bytes, hours)) in oldest_first
         .iter()
@@ -540,11 +590,11 @@ fn a_key_of_an_old_version_or_rung_is_evicted_like_any_other() {
     let old_page = store.thumbs.join(format!("{held}-p1-r1536v1.jpg"));
     assert_ne!(
         old_page,
-        cover::page_cache_path(&store.thumbs, held, 1, 1536)
+        cover::page_cache_path(&store.thumbs, held, 1, 1536, None)
     );
     assert!(!cover::TILE_LONG_EDGES.contains(&200) && !cover::COVER_LONG_EDGES.contains(&200));
-    let old_rung = cover::thumb_cache_path(&store.thumbs, held, 1, 200);
-    let current = cover::cache_path(&store.covers, held);
+    let old_rung = cover::thumb_cache_path(&store.thumbs, held, 1, 200, None);
+    let current = cover::cache_path(&store.covers, held, None);
     plant_used(&old_page, 100, started, 3);
     plant_used(&old_rung, 200, started, 2);
     plant_used(&current, 300, started, 1);
@@ -572,8 +622,8 @@ fn a_cap_held_up_by_files_it_may_not_evict_evicts_every_key_and_ends() {
     let store = store("sweep-held-up");
     let started = started();
     let keys = [
-        cover::cache_path(&store.covers, &store.held),
-        cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE),
+        cover::cache_path(&store.covers, &store.held, None),
+        cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None),
     ];
     for (path, hours) in keys.iter().zip([2, 1]) {
         plant_used(path, 50, started, hours);
@@ -606,8 +656,8 @@ fn a_cap_of_zero_is_no_cap() {
     let store = store("sweep-no-cap");
     let started = started();
     let keys = [
-        cover::cache_path(&store.covers, &store.held),
-        cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE),
+        cover::cache_path(&store.covers, &store.held, None),
+        cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None),
     ];
     for (path, hours) in keys.iter().zip([2, 1]) {
         plant_used(path, 100, started, hours);
@@ -633,8 +683,9 @@ fn a_cap_of_zero_is_no_cap() {
 fn a_tie_in_use_is_broken_by_name() {
     let store = store("sweep-tie");
     let started = started();
-    let first = cover::cache_path(&store.covers, &store.held);
-    let second = cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE);
+    let first = cover::cache_path(&store.covers, &store.held, None);
+    let second =
+        cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None);
     assert!(name(&first) < name(&second));
     for path in [&first, &second] {
         plant_used(path, 100, started, 1);
@@ -667,9 +718,9 @@ fn an_eviction_that_fails_is_counted_and_the_next_oldest_goes() {
     let store = store("sweep-evict-fails");
     let started = started();
     let oldest_first = [
-        cover::cache_path(&store.covers, &store.held),
-        cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE),
-        cover::thumb_cache_path(&store.thumbs, &store.held, 2, cover::THUMB_LONG_EDGE),
+        cover::cache_path(&store.covers, &store.held, None),
+        cover::thumb_cache_path(&store.thumbs, &store.held, 1, cover::THUMB_LONG_EDGE, None),
+        cover::thumb_cache_path(&store.thumbs, &store.held, 2, cover::THUMB_LONG_EDGE, None),
     ];
     for (path, hours) in oldest_first.iter().zip([3, 2, 1]) {
         plant_used(path, 100, started, hours);
@@ -751,7 +802,7 @@ async fn gone_soon(path: &Path) -> bool {
 async fn the_spawned_sweep_runs_at_once_and_then_a_day_later() {
     let (_router, state, _fixture) = crate::test_support::router_over_a_live_library();
     std::fs::create_dir_all(&state.cache_dir).expect("makes the covers directory");
-    let orphan = cover::cache_path(&state.cache_dir, UNHELD);
+    let orphan = cover::cache_path(&state.cache_dir, UNHELD, None);
     plant(&orphan, 1);
     let begun = tokio::time::Instant::now();
 
@@ -837,9 +888,9 @@ async fn the_sweep_of_a_state_reads_both_its_cache_directories() {
     let started = SystemTime::now() - Duration::from_secs(2 * 3600);
     std::fs::create_dir_all(&state.cache_dir).expect("makes the covers directory");
     let orphans = [
-        cover::cache_path(&state.cache_dir, UNHELD),
-        cover::thumb_cache_path(&thumbs, UNHELD, 1, cover::THUMB_LONG_EDGE),
-        cover::page_cache_path(&thumbs, UNHELD, 1, 1536),
+        cover::cache_path(&state.cache_dir, UNHELD, None),
+        cover::thumb_cache_path(&thumbs, UNHELD, 1, cover::THUMB_LONG_EDGE, None),
+        cover::page_cache_path(&thumbs, UNHELD, 1, 1536, None),
     ];
     for (path, bytes) in orphans.iter().zip([100, 200, 400]) {
         plant(path, bytes);

@@ -118,7 +118,9 @@ fn roots_if_held(conn: &rusqlite::Connection, id: i64) -> Result<Vec<scan::Root>
 }
 
 /// Every library as the screen draws it, by name: its id, name, works, the
-/// EPUB and PDF entries its scans recorded, and each directory in
+/// entries its scans recorded that this build cannot read
+/// ([`libraries::books`]) and whether it reads PDFs (`reads_pdf`), which
+/// tells the screen what those entries are, and each directory in
 /// [`crate::config_api::root_json`]'s shape, oldest first, with `libraries`,
 /// every library holding it as `{id, name}`, ascending by id, this one too,
 /// and [`nesting_json`]'s two keys. A directory among `waiting` reads `waiting`
@@ -161,6 +163,7 @@ pub(crate) fn libraries_json(
             "name": listed.name,
             "works": listed.works,
             "books": libraries::books(conn, listed.id)?,
+            "reads_pdf": taiyaku_read::Format::Pdf.is_readable(),
             "dirs": dirs,
             "match_by_content": listed.match_by_content,
             "each_copy_an_edition": listed.each_copy_an_edition,

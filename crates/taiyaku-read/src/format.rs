@@ -5,11 +5,11 @@
 //! and a real RAR frequently `.cbz`. The scanner's §3 makes that a rule —
 //! `scan_entry.format` is sniffed, never derived from a suffix.
 //!
-//! **Recognising a format is not a step towards reading it.** `Pdf`,
-//! `SevenZip`, `Tar` and the fixed-layout EPUB exist so a scan can record what
-//! it met and a reader can be told why nothing opens it, and so does `Rar` in
-//! a build without a RAR backend. `Zip` and `Dir` are readable as pages, as
-//! `Rar` is in a build with a RAR backend, and the reflowable EPUB as text
+//! **Recognising a format is not a step towards reading it.** `SevenZip`,
+//! `Tar` and the fixed-layout EPUB exist so a scan can record what it met and
+//! a reader can be told why nothing opens it, and so do `Rar` and `Pdf` in a
+//! build without their backend. `Zip` and `Dir` are readable as pages, as `Rar`
+//! and `Pdf` are in a build with theirs, and the reflowable EPUB as text
 //! (`book.rs`); [`Format::is_readable`] is the statement of that, and
 //! `pages.rs` is what enforces it for pages — `unsupported_container` and
 //! `read_member` are where a caller actually meets the refusal, and they answer
@@ -47,12 +47,15 @@ pub enum Format {
 impl Format {
     /// The containers a library's derive admits as pages, and so what a scan
     /// counts and a fingerprint pass reads. RAR only in a build with a RAR
-    /// backend, the one build whose `pages.rs` opens it.
+    /// backend, and PDF only in a build with a PDF backend: the one build whose
+    /// `pages.rs` opens each.
     pub const PAGED: &'static [Self] = &[
         Self::Dir,
         Self::Zip,
         #[cfg(rar)]
         Self::Rar,
+        #[cfg(pdf)]
+        Self::Pdf,
     ];
 
     /// The `scan_entry.format` value, or `None` for a file nothing recognised.
@@ -101,13 +104,13 @@ impl Format {
     ///
     /// **The `false`s are a decision, not a backlog — O90.** [`sniff`]
     /// names eight containers so a scan can say what it met, and this admits
-    /// three, or four in a build with a RAR backend; the last `false` is
-    /// `Unknown`, which is no container at all. **RAR is refused on licence,
-    /// not on difficulty**, so only a build with the `rar-libarchive` feature
-    /// admits it, through libarchive's own BSD-2-Clause RAR readers: taiyaku is
-    /// GPL-3.0-or-later, and RARLAB's `UnRAR` source, which `unrar` builds and
-    /// `unrar-rs` incorporates, carries a restriction the GPL does not allow a
-    /// distributor to add.
+    /// three, and RAR and PDF each in a build with its backend; the last
+    /// `false` is `Unknown`, which is no container at all. **RAR is refused on
+    /// licence, not on difficulty**, so only a build with the `rar-libarchive`
+    /// feature admits it, through libarchive's own BSD-2-Clause RAR readers:
+    /// taiyaku is GPL-3.0-or-later, and RARLAB's `UnRAR` source, which `unrar`
+    /// builds and `unrar-rs` incorporates, carries a restriction the GPL does
+    /// not allow a distributor to add.
     /// `docs/superpowers/specs/2026-09-15-o90-unreadable-attribution-design.md`
     /// §1 and `docs/superpowers/specs/2026-11-17-rar-libarchive-design.md`
     /// ("Readability") are the record.

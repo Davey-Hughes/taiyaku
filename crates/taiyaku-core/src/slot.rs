@@ -84,14 +84,21 @@ pub fn is_spread(page_aspect: f64, ordinary_aspect: f64) -> bool {
     (1.7..=2.8).contains(&doubling)
 }
 
+/// The least aspect at which a page of an edition with no portrait page can
+/// be a joined spread. That edition's ordinary page is half its median, which
+/// every page of an edition of near-square single pages doubles; two portrait
+/// pages side by side are usually well wider than tall.
+const CLEARLY_WIDE: f64 = 1.2;
+
 /// Decide which pages of an edition are joined spreads, from every page's
 /// dimensions.
 ///
 /// The baseline is what an ordinary page of *this* edition looks like, which is
-/// why it cannot be judged page by page. Taking the median of the portrait pages
-/// is the obvious choice and fails on an edition that has none: some scans are
-/// published two facing pages per image throughout, so every page is landscape
-/// and there is no portrait baseline to measure against.
+/// why it cannot be judged page by page: its median portrait page, or half its
+/// median page where it has no portrait page, as a scan of two facing pages per
+/// image has none. Without a portrait page, a page must also be at least 1.2
+/// times as wide as it is tall, since an edition of near-square single pages
+/// has none either.
 pub fn spread_flags(dimensions: &[(u32, u32)]) -> Vec<bool> {
     // w and h are a page's pixel dimensions (the largest the corpus holds is
     // at crates/taiyaku-read/src/lib.rs's MAX_DECODE_ALLOC), far below 2^24
@@ -110,9 +117,11 @@ pub fn spread_flags(dimensions: &[(u32, u32)]) -> Vec<bool> {
         .collect();
     portrait.sort_by(f64::total_cmp);
 
-    let ordinary = if portrait.is_empty() {
-        // No portrait page anywhere: the typical page of this edition is itself
-        // a joined spread, so an ordinary single page is half of one.
+    let all_landscape = portrait.is_empty();
+    let ordinary = if all_landscape {
+        // No portrait page anywhere: the typical page may be a joined spread,
+        // making an ordinary page half of one; `CLEARLY_WIDE` keeps a
+        // near-square page whole.
         let mut all: Vec<f64> = dimensions.iter().copied().map(aspect).collect();
         all.sort_by(f64::total_cmp);
         if all.is_empty() {
@@ -126,7 +135,8 @@ pub fn spread_flags(dimensions: &[(u32, u32)]) -> Vec<bool> {
     dimensions
         .iter()
         .copied()
-        .map(|d| is_spread(aspect(d), ordinary))
+        .map(aspect)
+        .map(|page| is_spread(page, ordinary) && (!all_landscape || page >= CLEARLY_WIDE))
         .collect()
 }
 

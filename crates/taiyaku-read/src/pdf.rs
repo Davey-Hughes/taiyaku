@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use crate::MemberLayout;
 use crate::index_cache::FileStamp;
 use crate::pages::Page;
 use frames::NotOpened;
-use process::{JobFailure, OpenFailure, start_reader};
+use process::{JobFailure, Limit, OpenFailure, start_reader};
 use remembered::{Lasts, Remembered};
 
 mod frames;
@@ -105,6 +106,8 @@ pub(crate) trait Document: Send + Sync {
     fn measure(&self, page: usize) -> Measure;
     /// The page drawn on white at exactly `width` by `height` pixels, as RGB.
     fn render(&self, page: usize, width: u32, height: u32) -> Result<Vec<u8>, String>;
+    /// Whether its catalog's `/ViewerPreferences` `/Direction` is `/R2L`.
+    fn declares_right_to_left(&self) -> bool;
 }
 
 /// Every compiled PDF backend, the one the library uses first.
@@ -216,6 +219,37 @@ pub(crate) fn measure_height(doc: &dyn Document, index: usize) -> Option<u32> {
     let page_box = doc.page_box(index);
     let measure = guarded(|| doc.measure(index))?;
     Some(drawn_size(page_box, long_edge(page_box, &measure)).1)
+}
+
+/// The layout of `doc`, read in the calling process with no permit: the
+/// direction it declares, and each page's box as [`MemberLayout`] gives it.
+pub(crate) fn read_layout(doc: &dyn Document) -> MemberLayout {
+    MemberLayout {
+        declares_right_to_left: doc.declares_right_to_left(),
+        page_boxes: (0..doc.page_count())
+            .map(|page| {
+                let (width, height) = doc.page_box(page);
+                (hundredths(width), hundredths(height))
+            })
+            .collect(),
+    }
+}
+
+/// `points` in hundredths of a point, rounded, and at least 1: a box no
+/// wider than that, or one that does not read as a number, is not taken as
+/// no width, which a ratio of its edges would divide by.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "cast only at 1 or more, and a float cast saturates at u32::MAX"
+)]
+fn hundredths(points: f64) -> u32 {
+    let hundredths = (points * 100.0).round();
+    if hundredths >= 1.0 {
+        hundredths as u32
+    } else {
+        1
+    }
 }
 
 /// Page `index`, from 0, of `doc`, read from `path`, drawn and encoded in
@@ -381,6 +415,8 @@ pub(crate) trait Reader: Send {
     fn page(&mut self, index: usize, limits: &Limits) -> Result<Vec<u8>, JobFailure>;
     /// Page `index`'s served height, as [`measure_height`] gives it.
     fn height(&mut self, index: usize, limits: &Limits) -> Result<Option<u32>, JobFailure>;
+    /// The file's layout, as [`read_layout`] reads it.
+    fn layout(&mut self, limits: &Limits) -> Result<MemberLayout, JobFailure>;
     /// The process its helper runs as, where it has one, for the tests.
     #[cfg(test)]
     fn pid(&self) -> Option<u32> {
@@ -449,11 +485,12 @@ pub(crate) fn open(file: File, path: &Path, stamp: FileStamp) -> Result<Held, St
         .map_err(|failure| failure.sentence().to_owned())
 }
 
-/// The page count of the PDF at `path`, whose stamp is `stamp`, from a
-/// helper of the process's document cache: the count a scan takes. A failed
-/// open remembered for page reads is tried again here, and forgotten once
-/// the file opens, so the next scan counts a file a busy machine failed.
-pub(crate) fn count(path: &Path, stamp: FileStamp) -> Result<usize, OpenFailure> {
+/// The page count of the PDF at `path`, whose stamp is `stamp`, and its
+/// layout, from one helper of the process's document cache: the count a scan
+/// takes. A failed open remembered for page reads is tried again here, and
+/// forgotten once the file opens, so the next scan retries a file a busy
+/// machine failed.
+pub(crate) fn count(path: &Path, stamp: FileStamp) -> Result<(usize, MemberLayout), OpenFailure> {
     documents().count(path, stamp, &start_reader)
 }
 
@@ -631,16 +668,33 @@ impl Documents {
     /// The page count of the file at `path`, stamped `stamp`, from a reader
     /// held as [`Documents::hold`] holds one, but opened afresh whatever is
     /// remembered of the file: a failed open remembered is forgotten once
-    /// the file opens, so a scan counts a file a busy machine failed.
+    /// a helper has had the file open for the count. With the file's layout,
+    /// from one job on that reader. A layout job that fails, which reads no
+    /// page, is refused as an open failing so is, and is not remembered; a
+    /// fresh helper that does not open the file is refused as its open is.
     pub(crate) fn count(
         self: &Arc<Self>,
         path: &Path,
         stamp: FileStamp,
         opener: &Opener<'_>,
-    ) -> Result<usize, OpenFailure> {
+    ) -> Result<(usize, MemberLayout), OpenFailure> {
         let held = self.load(path, stamp, opener, Purpose::Count)?;
-        self.lock().remembered.forget_open(path, stamp);
-        Ok(held.page_count())
+        let layout = self.layout(&held.key);
+        // A shared reader may have no helper, and a layout job whose fresh
+        // helper did not open the file either shows no helper had it open.
+        if !matches!(layout, Err(JobFailure::NotReopened(_))) {
+            self.lock().remembered.forget_open(path, stamp);
+        }
+        let layout = layout.map_err(|failure| match failure {
+            JobFailure::NotReopened(open) => open,
+            // The file's own doing, as a memory death while it opens is:
+            // the O862 design's "A helper that fails to open its file".
+            JobFailure::Refused(sentence) | JobFailure::Stopped(Limit::Memory, sentence) => {
+                OpenFailure::Unreadable(sentence)
+            }
+            failure => OpenFailure::TryLater(failure.sentence().to_owned()),
+        })?;
+        Ok((held.page_count(), layout))
     }
 
     fn load(
@@ -858,8 +912,8 @@ impl Documents {
                 // not, so an open that failed before was the machine's doing
                 // and has passed.
                 state.remembered.forget_open(path, stamp);
-                if let Err(JobFailure::Stopped(sentence) | JobFailure::Died(sentence)) = taken {
-                    let lasts = if matches!(taken, Err(JobFailure::Stopped(_))) {
+                if let Err(JobFailure::Stopped(_, sentence) | JobFailure::Died(sentence)) = taken {
+                    let lasts = if matches!(taken, Err(JobFailure::Stopped(..))) {
                         Lasts::UntilChanged
                     } else {
                         Lasts::AWhile
@@ -876,6 +930,19 @@ impl Documents {
             }
         }
         result.map_err(|failure| failure.sentence().to_owned())
+    }
+
+    /// The layout of `key`'s file, from a job on its reader once no other
+    /// job has it, under a permit and the limits held as it starts. Nothing
+    /// remembered of the file answers it, and nothing it meets is
+    /// remembered: it is a count's, which heeds neither.
+    fn layout(&self, key: &Key) -> Result<MemberLayout, JobFailure> {
+        let reader = self.reader(key);
+        let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+        let (permit, limits) = self.permit();
+        let layout = reader.layout(&limits);
+        drop(permit);
+        layout
     }
 
     /// `key`'s reader, which its users keep in the cache while they hold it.

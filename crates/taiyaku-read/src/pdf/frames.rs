@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
+use crate::MemberLayout;
 use crate::index_cache::FileStamp;
 
 /// The most bytes a frame holds, its tag included. A length past it is
@@ -47,6 +48,8 @@ pub(crate) enum Request {
     Page(u32),
     /// Measure the height page `index`, from 0, is served at.
     Height(u32),
+    /// Read the file's layout.
+    Layout,
 }
 
 /// Why a helper did not open its file.
@@ -72,6 +75,8 @@ pub(crate) enum Reply {
     Refused(String),
     /// The page's served height, or `None` where it cannot be read.
     Height(Option<u32>),
+    /// The file's layout.
+    Layout(MemberLayout),
 }
 
 impl NotOpened {
@@ -120,6 +125,7 @@ pub(crate) fn write_request(out: &mut impl Write, request: &Request) -> io::Resu
         }
         Request::Page(index) => write_frame(out, b'P', &[&index.to_le_bytes()]),
         Request::Height(index) => write_frame(out, b'H', &[&index.to_le_bytes()]),
+        Request::Layout => write_frame(out, b'L', &[]),
     }
 }
 
@@ -140,6 +146,19 @@ pub(crate) fn write_reply(out: &mut impl Write, reply: &Reply) -> io::Result<()>
                 &height.unwrap_or(0).to_le_bytes(),
             ],
         ),
+        Reply::Layout(layout) => {
+            let boxes: Vec<u8> = layout
+                .page_boxes
+                .iter()
+                .flat_map(|&(width, height)| [width.to_le_bytes(), height.to_le_bytes()])
+                .flatten()
+                .collect();
+            write_frame(
+                out,
+                b'L',
+                &[&[u8::from(layout.declares_right_to_left)], &boxes],
+            )
+        }
     }
 }
 
@@ -166,6 +185,7 @@ pub(crate) fn read_request(input: &mut impl Read) -> io::Result<Option<Request>>
         }
         b'P' => Request::Page(u32::from_le_bytes(body.array()?)),
         b'H' => Request::Height(u32::from_le_bytes(body.array()?)),
+        b'L' => Request::Layout,
         _ => return Err(unknown(tag)),
     };
     body.end()?;
@@ -198,6 +218,30 @@ pub(crate) fn read_reply(input: &mut impl Read) -> io::Result<Option<Reply>> {
                 1 => Reply::Height(Some(height)),
                 _ => return Err(invalid("a height neither there nor not")),
             }
+        }
+        b'L' => {
+            let declares_right_to_left = match body.array()? {
+                [0] => false,
+                [1] => true,
+                _ => return Err(invalid("a direction neither right to left nor not")),
+            };
+            let (boxes, cut) = body.rest().as_chunks::<8>();
+            if !cut.is_empty() {
+                return Err(invalid("a page's box cut short"));
+            }
+            let page_boxes = boxes
+                .iter()
+                .map(|&[w0, w1, w2, w3, h0, h1, h2, h3]| {
+                    (
+                        u32::from_le_bytes([w0, w1, w2, w3]),
+                        u32::from_le_bytes([h0, h1, h2, h3]),
+                    )
+                })
+                .collect();
+            Reply::Layout(MemberLayout {
+                declares_right_to_left,
+                page_boxes,
+            })
         }
         _ => return Err(unknown(tag)),
     };

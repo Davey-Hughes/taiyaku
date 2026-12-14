@@ -241,7 +241,7 @@ fn unreadable_files_do_not_count() {
     let entries = [
         dir("Lone", 0),
         file("Lone/Book.epub", "epub-reflow"),
-        file("Lone/Book.pdf", "pdf"),
+        file("Lone/Book.7z", "7z"),
         file("Lone/Book (fixed).epub", "epub-fixed"),
         unknown("Lone/notes"),
     ];
@@ -250,7 +250,7 @@ fn unreadable_files_do_not_count() {
         [
             ("Lone", None),
             ("Lone/Book.epub", None),
-            ("Lone/Book.pdf", None),
+            ("Lone/Book.7z", None),
             ("Lone/Book (fixed).epub", None),
             ("Lone/notes", None),
         ]
@@ -301,7 +301,7 @@ fn a_sidecar_beside_page_images_leaves_them_a_book() {
         dir("P/Side A", 2),
         unknown("P/Side A/ComicInfo.xml"),
         dir("P/Side B", 3),
-        file("P/Side B/Side B.pdf", "pdf"),
+        file("P/Side B/Side B.7z", "7z"),
         file("P/Side B/Side B (fixed).epub", "epub-fixed"),
     ];
     assert_eq!(
@@ -316,7 +316,7 @@ fn a_sidecar_beside_page_images_leaves_them_a_book() {
             ("P/Side A", series("P")),
             ("P/Side A/ComicInfo.xml", None),
             ("P/Side B", series("P")),
-            ("P/Side B/Side B.pdf", None),
+            ("P/Side B/Side B.7z", None),
             ("P/Side B/Side B (fixed).epub", None),
         ]
     );

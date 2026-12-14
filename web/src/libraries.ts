@@ -21,8 +21,17 @@ export interface Library {
   name: string
   /** The works with a file under a directory it shows. */
   works: number
-  /** EPUB and PDF entries its scans recorded, which nothing reads yet. */
+  /**
+   * The entries its scans recorded that nothing reads yet: EPUBs with no
+   * text counted, fixed-layout or all pictures, and PDFs where this build
+   * reads none (`reads_pdf`).
+   */
   books: number
+  /**
+   * Whether this build reads PDFs, so that `books` holds none. Absent reads
+   * as off.
+   */
+  reads_pdf?: boolean
   /** Its directories, oldest first. */
   dirs: LibraryDir[]
   /**

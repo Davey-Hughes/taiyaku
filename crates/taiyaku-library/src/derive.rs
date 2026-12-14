@@ -64,9 +64,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension};
-use taiyaku_core::{Direction, Edition, Member, Sidecar, Work};
+use taiyaku_core::{Edition, Member, Sidecar, Work};
 
 use crate::chapter_entry::{self, Place};
+use crate::layout::Layout;
 use crate::progress::{Outcome, Step, Unwatched, Watch};
 use crate::proposals;
 use crate::rules::Engine;
@@ -1819,6 +1820,9 @@ struct Entry {
     /// `scan_entry.size`: an archive's bytes, and for a folder the
     /// directory's own size, which [`bytes_to_hash`] does not count by.
     size: u64,
+    /// The direction and spreads a PDF's count read, `scan_entry.layout`;
+    /// `None` for any other file.
+    layout: Option<Layout>,
 }
 
 /// A resolved entry that will become one member.
@@ -1855,6 +1859,9 @@ struct Candidate {
     /// Where a loose chapter (a chapter with no volume) sits among its entry's
     /// chapters, or alone in no series; `None` for anything else.
     place: Option<Place>,
+    /// What [`document`] reads its work's direction and its edition's
+    /// spreads from: [`Entry::layout`].
+    layout: Option<Layout>,
     /// The part of its volume the file name marks
     /// ([`taiyaku_read::part_number`]): a piece of the volume, merged in
     /// order like a chapter rather than kept as a copy ([`copy_sets`]).
@@ -2089,7 +2096,7 @@ struct Sorting<'a> {
 }
 
 /// The `scan_entry` columns [`entry_of`] reads, first in a select and in order.
-const ENTRY_COLUMNS: &str = "rel_path, format, pages, sha256, title, size";
+const ENTRY_COLUMNS: &str = "rel_path, format, pages, sha256, title, size, layout";
 
 fn entry_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
@@ -2099,6 +2106,10 @@ fn entry_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         sha256: r.get(3)?,
         title: r.get(4)?,
         size: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+        layout: r
+            .get::<_, Option<String>>(6)?
+            .as_deref()
+            .and_then(Layout::from_column),
     })
 }
 
@@ -2175,6 +2186,7 @@ fn frozen_entries(conn: &Connection, root: &Root) -> Result<Vec<Entry>, String> 
         Option<String>,
         Option<u32>,
         Option<String>,
+        Option<String>,
     );
     let failed = |e: rusqlite::Error| format!("reading what root {}'s works hold: {e}", root.id);
     let held: HashSet<String> = conn
@@ -2188,25 +2200,44 @@ fn frozen_entries(conn: &Connection, root: &Root) -> Result<Vec<Entry>, String> 
         .map_err(failed)?;
     let rows: Vec<Row> = conn
         .prepare(&format!(
-            "SELECT {ENTRY_COLUMNS}, held_sha256, held_format, held_pages, held_title
+            "SELECT {ENTRY_COLUMNS}, held_sha256, held_format, held_pages, held_title,
+                    held_layout
                FROM scan_entry WHERE root_id = ?1 ORDER BY rel_path"
         ))
         .and_then(|mut stmt| {
             stmt.query_map([root.id], |r| {
-                Ok((entry_of(r)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+                Ok((
+                    entry_of(r)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                ))
             })?
             .collect()
         })
         .map_err(failed)?;
     let mut kept = Vec::with_capacity(rows.len());
-    for (mut entry, held_sha256, format, pages, title) in rows {
+    for (mut entry, held_sha256, format, pages, title, layout) in rows {
         match held_sha256.filter(|sha256| held.contains(sha256)) {
             // Before the digest: by the drop, a held reading the root holds
             // is what its works hold for this row, and bytes hashed since
             // may equal another member's.
             Some(sha256) => {
-                (entry.sha256, entry.format, entry.pages, entry.title) =
-                    (Some(sha256), format, pages, title);
+                (
+                    entry.sha256,
+                    entry.format,
+                    entry.pages,
+                    entry.title,
+                    entry.layout,
+                ) = (
+                    Some(sha256),
+                    format,
+                    pages,
+                    title,
+                    layout.as_deref().and_then(Layout::from_column),
+                );
             }
             None if entry
                 .sha256
@@ -2699,6 +2730,7 @@ fn classify(
                 .unwrap_or(taiyaku_read::Format::Unknown),
             chapter,
             place,
+            layout: entry.layout,
             part,
             title: resolved.title.or(entry.title),
             kind: resolved.kind,
@@ -3000,7 +3032,8 @@ fn digest(conn: &Connection, root: &Root, entry: &Entry) -> Result<Option<String
     // alone does not cause (O320).
     conn.execute(
         "UPDATE scan_entry
-            SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL
+            SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL,
+                held_layout = NULL
           WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 = ?3",
         rusqlite::params![root.id, entry.rel_path, hash],
     )
@@ -3113,6 +3146,12 @@ fn document(group: &Group, held_hub: Option<&str>) -> Sidecar {
     let mut editions = BTreeMap::new();
     for (key, candidates) in &group.editions {
         let ordered = in_page_order(candidates);
+        let spreads = crate::layout::edition_spreads(
+            &ordered
+                .iter()
+                .map(|c| (c.pages, c.layout.as_ref()))
+                .collect::<Vec<_>>(),
+        );
         editions.insert(
             key.clone(),
             Edition {
@@ -3129,7 +3168,7 @@ fn document(group: &Group, held_hub: Option<&str>) -> Sidecar {
                         pages: c.pages,
                     })
                     .collect(),
-                spreads: Vec::new(),
+                spreads,
                 credits: Vec::new(),
             },
         );
@@ -3184,12 +3223,18 @@ fn document(group: &Group, held_hub: Option<&str>) -> Sidecar {
         taiyaku: taiyaku_core::VERSION,
         work: Work {
             title,
-            // Every edition in this corpus is manga, and neither `root` nor
-            // `rule` carries a reading direction to set. A rule field for it is
-            // spec C4's business; until something in the library reads
-            // left-to-right this is a default rather than a guess, and it is
-            // recorded here so the next person does not read it as one.
-            reading: Direction::RightToLeft,
+            // Neither `root` nor `rule` carries a direction to set (a rule
+            // field for it is spec C4's business), so a PDF's own declaration
+            // decides and anything else keeps manga's right to left (spec §8).
+            // Only a new work takes it: `import::update_work` writes none
+            // under a scan, as a held work's may be a person's.
+            reading: crate::layout::reading_of(
+                group
+                    .editions
+                    .values()
+                    .flatten()
+                    .map(|c| (c.format, c.layout.as_ref())),
+            ),
         },
         editions,
         hub: hub_key,
@@ -3219,8 +3264,9 @@ struct Unchanged {
 /// takes none for a work it leaves as it stands (O272). Each check is one
 /// of `write_work`'s writes with nothing left to do, and whatever is not
 /// checked counts as a change, so a doubt costs a rewrite, never a skipped one.
-/// A member's chapter is compared with what the import's restore by digest
-/// ([`crate::import::held_member_meta`]) and then [`write_chapters`] leave.
+/// A PDF edition's spreads are not among the checks, since the write puts them
+/// only over none: a set a `taiyaku.json` cleared is written back at the next
+/// rewrite, as an empty set cannot tell cleared by hand from never measured.
 fn unchanged(
     conn: &Connection,
     series_id: Option<i64>,
@@ -3288,6 +3334,8 @@ fn unchanged(
     let held_editions = held_editions_of(conn, work_id)?;
     let held_members = held_members_of(conn, work_id)?;
     let held_spares = held_spares_of(conn, work_id)?;
+    // A member's chapter is compared with what the import's restore by digest
+    // (`crate::import::held_member_meta`) and then `write_chapters` leave.
     let restored = crate::import::held_member_meta(conn, work_id)?;
     let mut kept = 0;
     let mut named = 0;
@@ -5654,7 +5702,8 @@ fn drop_held(conn: &Connection, group: &Group) -> Result<(), String> {
     let mut stmt = conn
         .prepare_cached(
             "UPDATE scan_entry
-                SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL
+                SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL,
+                    held_layout = NULL
               WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 IS NOT NULL",
         )
         .map_err(|e| format!("dropping the held readings of `{}`: {e}", group.named()))?;

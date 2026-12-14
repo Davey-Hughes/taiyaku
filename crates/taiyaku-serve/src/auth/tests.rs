@@ -2628,7 +2628,7 @@ async fn every_route_declares_its_grant_posture() {
     // The split work's `en` member is `p` (`one_work_two_editions_split_across_roots`).
     let visible_cover = format!(
         "/api/works/{split_slug}/en/pages/0/thumb?v={}",
-        crate::cover::cover_version("p", 0)
+        crate::cover::cover_version("p", 0, None)
     );
     let grid_response = split_router
         .clone()

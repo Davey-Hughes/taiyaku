@@ -1015,15 +1015,15 @@ pub fn member_pages(path: &Path) -> Result<u32, String> {
     Ok(page_count(names.len()))
 }
 
-/// Why [`count_member_pages`] gave no count.
+/// Why [`count_member`] gave no count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CountFailure {
     /// The member is the cause, as with any member that does not read: a
     /// scan stores it as uncounted.
     Unreadable(String),
     /// The machine may be the cause, not the member: a PDF whose reader ran
-    /// out of time or stopped while it opened the file, or that changed
-    /// while it did. A scan stores nothing, and counts it again next time.
+    /// out of time or stopped while it opened the file or read its layout,
+    /// or that changed while it did. A scan tries it again next time.
     TryLater(String),
 }
 
@@ -1048,25 +1048,66 @@ impl From<crate::pdf::process::OpenFailure> for CountFailure {
     }
 }
 
+/// How a PDF member's pages are laid out, read with its count (spec §8): what
+/// a work's reading direction and an edition's spreads are decided from,
+/// without opening the file again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberLayout {
+    /// Whether the file declares it reads right to left: its catalog's
+    /// `/ViewerPreferences` `/Direction` is `/R2L`.
+    pub declares_right_to_left: bool,
+    /// Each page's box, in order, as width and height in hundredths of a
+    /// point, rounded and at least 1: its `CropBox` within its `MediaBox`,
+    /// turned by its `/Rotate`, so a page is as wide as it is shown.
+    pub page_boxes: Vec<(u32, u32)>,
+}
+
+/// A member's page count, as [`count_member`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counted {
+    pub pages: u32,
+    /// A PDF's layout, read with its count; `None` for any other member.
+    pub layout: Option<MemberLayout>,
+}
+
 /// A member's page count, as [`member_pages`] gives it, telling a member
 /// that does not read from one that may read later: the count a scan
-/// stores. A PDF is counted by a helper process (O862), which may run out
-/// of time or stop while it opens the file because the machine is busy.
+/// stores; with a PDF's layout. A PDF is counted, and its layout read, by
+/// one helper process (O862), which may run out of time or stop while it
+/// opens the file because the machine is busy.
 ///
 /// # Errors
 ///
 /// [`CountFailure::TryLater`] for a PDF whose helper ran out of time or
-/// stopped while it opened the file, or that changed while it did; and
-/// [`CountFailure::Unreadable`] for any other member that gives no count,
-/// with `member_pages`' error for it.
-pub fn count_member_pages(path: &Path) -> Result<u32, CountFailure> {
+/// stopped while it opened the file or read its layout, or that changed
+/// while it did; and [`CountFailure::Unreadable`] for any other member that
+/// gives no count, with `member_pages`' error for it.
+pub fn count_member(path: &Path) -> Result<Counted, CountFailure> {
     #[cfg(pdf)]
     if let Some(stamp) = pdf_stamp(path) {
         return crate::pdf::count(path, stamp)
-            .map(page_count)
+            .map(|(pages, layout)| Counted {
+                pages: page_count(pages),
+                layout: Some(layout),
+            })
             .map_err(CountFailure::from);
     }
-    member_pages(path).map_err(CountFailure::Unreadable)
+    member_pages(path)
+        .map(|pages| Counted {
+            pages,
+            layout: None,
+        })
+        .map_err(CountFailure::Unreadable)
+}
+
+/// A member's page count, as [`count_member`] gives it, without a PDF's
+/// layout.
+///
+/// # Errors
+///
+/// As [`count_member`].
+pub fn count_member_pages(path: &Path) -> Result<u32, CountFailure> {
+    count_member(path).map(|counted| counted.pages)
 }
 
 /// The stamp of the file at `path` where its first bytes are a PDF's, taken
@@ -1352,9 +1393,9 @@ pub fn for_each_member_page(path: &Path, f: &mut PageVisitor<'_>) -> Result<(), 
 /// every `ComicInfo.xml` this crate has read sits: beside the pages, never
 /// nested under them the way `directory_page_paths` walks to find images.
 ///
-/// `Ok(None)`, never an error, means the member opened fine but holds no entry
-/// of that name — the common case, since most members carry no `ComicInfo.xml`
-/// at all, and that absence is not a failure to read them.
+/// `Ok(None)`, never an error, means the member holds no entry of that name —
+/// the common case, since most members carry no `ComicInfo.xml` at all, and
+/// that absence is not a failure to read them.
 ///
 /// # Errors
 ///
@@ -1380,6 +1421,12 @@ pub fn member_entry(path: &Path, name: &str) -> Result<Option<Vec<u8>>, String> 
                 return Ok(Some(bytes));
             }
         }
+        return Ok(None);
+    }
+    // A PDF holds no entry beside its pages. Opening one may start a helper
+    // that parses the whole file, for an answer its leading bytes give.
+    #[cfg(pdf)]
+    if pdf_stamp(path).is_some() {
         return Ok(None);
     }
 

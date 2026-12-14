@@ -1212,6 +1212,67 @@ fn a_chapter_scored_under_another_version_is_looked_up_again() {
     }
 }
 
+/// Chapter 1 sits whole in volume 1. Its mark alone is planted again under the
+/// scorer version before this one, with no pair left to make it due: it is
+/// looked up again, and its pair and mark are stored under this build's versions.
+#[test]
+fn a_chapter_marked_under_the_scorer_before_this_one_is_looked_up_again() {
+    let fixture = Fixture::new("match-pass-chapter-scorer-before");
+    let art = pool(120_000)[..20].to_vec();
+    let v01 = pages(&[&pool(121_000)[..20], &art[..], &pool(122_000)[..20]].concat());
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V01, v01),
+            ("Chapters", ("en", "official"), Y_C001, pages(&art)),
+        ],
+    );
+    let [chapter, inside] = [Y_C001, VOLUME_V01].map(|path| paths[path].clone());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+    let pairs_and_mark = || {
+        let mark = &marks(&library)[&chapter];
+        (
+            chapter_pairs(&library).into_keys().collect::<Vec<_>>(),
+            (mark.fingerprint_version, mark.scorer_version),
+        )
+    };
+
+    kicked(&state);
+
+    taken(&seen);
+    let mark = ChapterMark {
+        scorer_version: CHAPTER_SCORER_VERSION - 1,
+        ..marks(&library)[&chapter].clone()
+    };
+    chapter_matches::store(&library.conn(), &chapter, &[], &[&inside], &mark)
+        .expect("plants the mark alone under the scorer before this one");
+    assert_eq!(
+        pairs_and_mark(),
+        (
+            Vec::new(),
+            (fingerprint::VERSION, CHAPTER_SCORER_VERSION - 1)
+        ),
+        "the fixture: no pair, and the mark of the scorer before"
+    );
+
+    kicked(&state);
+
+    assert_eq!(
+        taken(&seen),
+        std::slice::from_ref(&chapter),
+        "the chapter is looked up again"
+    );
+    assert_eq!(
+        pairs_and_mark(),
+        (
+            vec![(chapter.clone(), inside.clone())],
+            (fingerprint::VERSION, CHAPTER_SCORER_VERSION)
+        ),
+        "its pair and mark stored under this build's versions"
+    );
+}
+
 /// Every stored chapter pair by its chapter and its other side, with the
 /// fingerprint and scorer versions it was scored under.
 fn versioned_pairs(library: &Library) -> BTreeMap<(String, String), (NewChapterPair, (u32, u32))> {

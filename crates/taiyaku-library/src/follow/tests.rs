@@ -1118,10 +1118,10 @@ fn nothing_is_marked_where_the_grant_sees_no_page_or_a_member_is_not_paged() {
         let conn = volume.library.conn();
         let changed = conn
             .execute(
-                "UPDATE scan_entry SET format = 'pdf' WHERE rel_path LIKE '%c002'",
+                "UPDATE scan_entry SET format = '7z' WHERE rel_path LIKE '%c002'",
                 [],
             )
-            .expect("c002 read as a PDF");
+            .expect("c002 read as a 7-Zip file");
         assert_eq!(changed, 1, "the fixture: c002 alone is not paged");
         (
             mark_read(&conn, 1, volume.work, &volume.key, READ_AT).expect("answers"),

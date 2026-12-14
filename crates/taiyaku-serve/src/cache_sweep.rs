@@ -142,12 +142,14 @@ pub(crate) fn parse(name: &str) -> Option<Parsed<'_>> {
 /// `{digest}-p{offset}-r{edge}v{n}.jpg`, the JPEG of a JPEG XL page
 /// `{digest}-p{offset}-j{n}.jpg` or a book cache file ([`book_key`]). Any
 /// edge, offset and version, so a file of an old version or rung is still a
-/// key.
+/// key. A `.jpg` stem may end with a PDF's render tag (`cover::render_tag`),
+/// of any renderer: a tagged file read as no key would count toward the cap
+/// and never leave (PDF spec §5).
 fn key(name: &str) -> Option<&str> {
     if let Some(stem) = name.strip_suffix(".zst") {
         return book_key(stem);
     }
-    let stem = name.strip_suffix(".jpg")?;
+    let stem = untagged(name.strip_suffix(".jpg")?);
     let (digest, rest) = split_digest(stem)?;
     let rest = rest.strip_prefix('-')?;
     let sized = match rest.strip_prefix('p') {
@@ -165,6 +167,19 @@ fn key(name: &str) -> Option<&str> {
     };
     let (edge, version) = sized.split_once('v')?;
     (digits(edge) && digits(version)).then_some(digest)
+}
+
+/// `stem` without a render tag `-x` and eight lowercase hex digits at its
+/// end, where it has one.
+fn untagged(stem: &str) -> &str {
+    stem.rsplit_once("-x")
+        .filter(|(_, tag)| {
+            tag.len() == 8
+                && tag
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map_or(stem, |(front, _)| front)
 }
 
 /// The first digest of a book cache file's stem: a parsed book
