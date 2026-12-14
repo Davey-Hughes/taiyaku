@@ -400,7 +400,7 @@ public final class BackgroundURLSessionTransport: NSObject, DownloadTransport, U
     }
 }
 
-/// Manages queued and active comic edition downloads with bounded concurrency,
+/// Manages queued and active comic and EPUB edition downloads with bounded concurrency,
 /// ZIP verification before atomic commit, and persistent state via `DownloadStore`.
 @MainActor
 @Observable
@@ -414,6 +414,7 @@ public final class DownloadManager {
         let editionKey: String
         var remoteURL: URL
         var authHeader: String?
+        var mediaKind: MediaKind?
     }
 
     public private(set) var downloads: [String: DownloadRecord] = [:]
@@ -475,7 +476,8 @@ public final class DownloadManager {
                         volumeID: record.volumeID,
                         editionKey: record.editionKey,
                         remoteURL: remoteURL,
-                        authHeader: nil
+                        authHeader: nil,
+                        mediaKind: Self.inferredMediaKind(from: remoteURL)
                     )
                 }
                 switch record.state {
@@ -532,7 +534,7 @@ public final class DownloadManager {
     ///
     /// Safe ASCII strings stay verbatim; whenever sanitization alters `raw` (non-ASCII or special
     /// punctuation), a deterministic 8-hex-character SHA-256 suffix prevents collisions.
-    public static func sanitizePathComponent(_ raw: String) -> String {
+    public nonisolated static func sanitizePathComponent(_ raw: String) -> String {
         var sanitized = String(raw.unicodeScalars.map { scalar -> Character in
             let v = scalar.value
             let isAllowed =
@@ -562,23 +564,62 @@ public final class DownloadManager {
         return "\(prefix)-\(suffix)"
     }
 
-    /// Returns the deterministic local `.cbz` destination inside `downloadsDirectory`.
-    public func destinationURL(sourceID: String, volumeID: String, editionKey: String) -> URL {
-        let safeSource = Self.sanitizePathComponent(sourceID)
-        let safeVolume = Self.sanitizePathComponent(volumeID)
-        let safeEdition = Self.sanitizePathComponent(editionKey)
+    /// Returns the deterministic local archive destination inside `downloadsDirectory`
+    /// (`.cbz` for comics, `.epub` for EPUBs).
+    public func destinationURL(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String,
+        mediaKind: MediaKind = .comic
+    ) -> URL {
+        Self.destinationURL(
+            in: downloadsDirectory,
+            sourceID: sourceID,
+            volumeID: volumeID,
+            editionKey: editionKey,
+            mediaKind: mediaKind
+        )
+    }
+
+    private nonisolated static func destinationURL(
+        in downloadsDirectory: URL,
+        sourceID: String,
+        volumeID: String,
+        editionKey: String,
+        mediaKind: MediaKind = .comic
+    ) -> URL {
+        let safeSource = sanitizePathComponent(sourceID)
+        let safeVolume = sanitizePathComponent(volumeID)
+        let safeEdition = sanitizePathComponent(editionKey)
+        let ext = fileExtension(for: mediaKind)
         return downloadsDirectory
             .appendingPathComponent(safeSource, isDirectory: true)
             .appendingPathComponent(safeVolume, isDirectory: true)
-            .appendingPathComponent("\(safeEdition).cbz", isDirectory: false)
+            .appendingPathComponent("\(safeEdition).\(ext)", isDirectory: false)
     }
 
-    /// Returns the sibling `.thumb.jpg` URL for a given `.cbz` archive URL.
+    private nonisolated static func fileExtension(for mediaKind: MediaKind) -> String {
+        switch mediaKind {
+        case .comic:
+            return "cbz"
+        case .epub:
+            return "epub"
+        }
+    }
+
+    private nonisolated static func inferredMediaKind(from remoteURL: URL) -> MediaKind? {
+        remoteURL.pathExtension.lowercased() == "epub" ? .epub : nil
+    }
+
+    /// Returns the sibling `.thumb.jpg` URL for a given `.cbz` or `.epub` archive URL.
     public nonisolated static func thumbnailURL(forArchiveURL archiveURL: URL) -> URL {
         let fileName = archiveURL.lastPathComponent
+        let lower = fileName.lowercased()
         let baseName: String
-        if fileName.lowercased().hasSuffix(".cbz") {
+        if lower.hasSuffix(".cbz") {
             baseName = String(fileName.dropLast(4))
+        } else if lower.hasSuffix(".epub") {
+            baseName = String(fileName.dropLast(5))
         } else {
             baseName = archiveURL.deletingPathExtension().lastPathComponent
         }
@@ -596,9 +637,20 @@ public final class DownloadManager {
         else {
             return nil
         }
-        let archiveURL = localPath.isEmpty
-            ? destinationURL(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey)
-            : URL(fileURLWithPath: localPath)
+        let archiveURL: URL
+        if !localPath.isEmpty {
+            archiveURL = URL(fileURLWithPath: localPath)
+        } else {
+            let fallbackKind = metadataByID[id]?.mediaKind
+                ?? record.remoteURL.flatMap(Self.inferredMediaKind(from:))
+                ?? .comic
+            archiveURL = destinationURL(
+                sourceID: sourceID,
+                volumeID: volumeID,
+                editionKey: editionKey,
+                mediaKind: fallbackKind
+            )
+        }
         let candidate = Self.thumbnailURL(forArchiveURL: archiveURL)
         return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
     }
@@ -665,15 +717,20 @@ public final class DownloadManager {
         volumeID: String,
         editionKey: String,
         remoteURL: URL,
-        authHeader: String? = nil
+        authHeader: String? = nil,
+        mediaKind: MediaKind? = nil
     ) throws -> String {
         let id = Self.downloadID(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey)
+        let resolvedMediaKind = mediaKind
+            ?? metadataByID[id]?.mediaKind
+            ?? Self.inferredMediaKind(from: remoteURL)
         metadataByID[id] = DownloadMetadata(
             sourceID: sourceID,
             volumeID: volumeID,
             editionKey: editionKey,
             remoteURL: remoteURL,
-            authHeader: authHeader
+            authHeader: authHeader,
+            mediaKind: resolvedMediaKind
         )
 
         if activeIDs.contains(id) || queuedIDs.contains(id) || pendingReconnectionIDs.contains(id) {
@@ -825,12 +882,13 @@ public final class DownloadManager {
             volumeID: meta.volumeID,
             editionKey: meta.editionKey,
             remoteURL: meta.remoteURL,
-            authHeader: meta.authHeader
+            authHeader: meta.authHeader,
+            mediaKind: meta.mediaKind
         )
     }
 
-    /// Removes the downloaded `.cbz` file from disk and resets the `DownloadStore` record to `.remote`
-    /// without modifying `ProgressStore`.
+    /// Removes the downloaded `.cbz` or `.epub` file from disk and resets the `DownloadStore` record
+    /// to `.remote` without modifying `ProgressStore`.
     public func deleteDownload(sourceID: String, volumeID: String, editionKey: String) throws {
         let id = Self.downloadID(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey)
         cancelPendingCommit(for: id)
@@ -850,7 +908,8 @@ public final class DownloadManager {
 
         let fileManager = FileManager.default
         var archiveCandidateURLs: [URL] = [
-            destinationURL(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey),
+            destinationURL(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey, mediaKind: .comic),
+            destinationURL(sourceID: sourceID, volumeID: volumeID, editionKey: editionKey, mediaKind: .epub),
         ]
         if let recordedPath = downloads[id]?.state.localPath, !recordedPath.isEmpty {
             archiveCandidateURLs.append(URL(fileURLWithPath: recordedPath))
@@ -1080,11 +1139,12 @@ public final class DownloadManager {
             }
 
             let capturedGeneration = generationByID[id] ?? 0
-            let destination = destinationURL(
-                sourceID: record.sourceID,
-                volumeID: record.volumeID,
-                editionKey: record.editionKey
-            )
+            let configuredMediaKind = metadata(for: id)?.mediaKind
+            let remoteURL = metadata(for: id)?.remoteURL ?? record.remoteURL
+            let downloadsRoot = downloadsDirectory
+            let sourceID = record.sourceID
+            let volumeID = record.volumeID
+            let editionKey = record.editionKey
             let commitToken = UUID()
             cancelPendingCommit(for: id)
 
@@ -1102,7 +1162,7 @@ public final class DownloadManager {
 
                 enum PreparedArchive: Sendable {
                     case invalidZIP
-                    case staged(URL)
+                    case staged(stagedURL: URL, destination: URL)
                     case failed(String)
                 }
 
@@ -1112,6 +1172,23 @@ public final class DownloadManager {
                         try? fileManager.removeItem(at: temporaryFileURL)
                         return .invalidZIP
                     }
+                    let resolvedKind: MediaKind
+                    if let configuredMediaKind {
+                        resolvedKind = configuredMediaKind
+                    } else if EPUBArchive.isEPUBArchive(at: temporaryFileURL) {
+                        resolvedKind = .epub
+                    } else if let remoteURL, Self.inferredMediaKind(from: remoteURL) == .epub {
+                        resolvedKind = .epub
+                    } else {
+                        resolvedKind = .comic
+                    }
+                    let destination = Self.destinationURL(
+                        in: downloadsRoot,
+                        sourceID: sourceID,
+                        volumeID: volumeID,
+                        editionKey: editionKey,
+                        mediaKind: resolvedKind
+                    )
                     do {
                         let parentDir = destination.deletingLastPathComponent()
                         try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -1122,7 +1199,7 @@ public final class DownloadManager {
                             try fileManager.copyItem(at: temporaryFileURL, to: stagedSibling)
                             try? fileManager.removeItem(at: temporaryFileURL)
                         }
-                        return .staged(stagedSibling)
+                        return .staged(stagedURL: stagedSibling, destination: destination)
                     } catch {
                         try? fileManager.removeItem(at: temporaryFileURL)
                         return .failed(error.localizedDescription)
@@ -1134,7 +1211,7 @@ public final class DownloadManager {
                       (self.generationByID[id] ?? 0) == capturedGeneration,
                       self.isCurrentTransferEvent(id: id, attempt: attempt, record: currentRecord)
                 else {
-                    if case let .staged(stagedURL) = prepared {
+                    if case let .staged(stagedURL, _) = prepared {
                         await Task.detached(priority: .utility) {
                             try? FileManager.default.removeItem(at: stagedURL)
                         }.value
@@ -1163,7 +1240,7 @@ public final class DownloadManager {
                     )
                     self.startNextQueuedIfPossible()
 
-                case let .staged(stagedURL):
+                case let .staged(stagedURL, destination):
                     let commitResult: Result<Int64, Error> = await Task.detached(priority: .utility) {
                         let fileManager = FileManager.default
                         defer {
@@ -1316,7 +1393,8 @@ public final class DownloadManager {
                 volumeID: record.volumeID,
                 editionKey: record.editionKey,
                 remoteURL: remoteURL,
-                authHeader: nil
+                authHeader: nil,
+                mediaKind: Self.inferredMediaKind(from: remoteURL)
             )
             metadataByID[id] = created
             return created
@@ -1337,10 +1415,17 @@ public final class DownloadManager {
 
     private nonisolated static func generateCoverThumbnailIfPossible(forArchiveAt archiveURL: URL) async {
         do {
-            let reader = try CBZArchiveReader(fileURL: archiveURL)
-            guard reader.pageCount > 0 else { return }
-            let pageData = try await reader.pageData(at: 0)
-            guard let source = CGImageSourceCreateWithData(pageData as CFData, nil) else {
+            let coverData: Data?
+            if EPUBArchive.isEPUBArchive(at: archiveURL) {
+                let epub = try EPUBArchive(fileURL: archiveURL)
+                coverData = try await epub.coverImageData()
+            } else {
+                let reader = try CBZArchiveReader(fileURL: archiveURL)
+                coverData = reader.pageCount > 0 ? try await reader.pageData(at: 0) : nil
+            }
+            guard let pageData = coverData,
+                  let source = CGImageSourceCreateWithData(pageData as CFData, nil)
+            else {
                 return
             }
 
@@ -1390,7 +1475,7 @@ public final class DownloadManager {
                 try fileManager.moveItem(at: tempThumbURL, to: thumbDestination)
             }
         } catch {
-            // Best-effort thumbnail generation: never fail a completed CBZ download.
+            // Best-effort thumbnail generation: never fail a completed archive download.
         }
     }
 

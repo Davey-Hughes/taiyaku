@@ -207,9 +207,9 @@ public struct SeriesDetailView: View {
 
             if volumes.isEmpty {
                 ContentUnavailableView(
-                    "No Comic Volumes",
+                    "No Volumes",
                     systemImage: "book.closed",
-                    description: Text("This series currently has no readable comic volumes.")
+                    description: Text("This series currently has no readable volumes.")
                 )
                 .padding(.top, 20)
             } else if displayStyle == .grid {
@@ -231,7 +231,8 @@ public struct SeriesDetailView: View {
     }
 
     private func volumeGridItem(_ volume: Volume) -> some View {
-        let editions = comicEditions(for: volume)
+        let editions = availableEditions(for: volume)
+        let isBook = LibraryMediaClassifier.isBookVolume(volume, editions: editions)
         let isOffline = editions.contains { environment.isEditionAvailableOffline(volume: volume, edition: $0) }
         let isDownloading = editions.contains { isActivelyDownloading($0.downloadState) }
 
@@ -247,22 +248,35 @@ public struct SeriesDetailView: View {
                         cornerRadius: TaiyakuTheme.cardCornerRadius
                     )
 
-                    volumeProgressBar(for: volume)
+                    volumeProgressBar(for: volume, editions: editions)
                 }
                 .overlay(alignment: .topTrailing) {
                     coverDownloadBadge(isOffline: isOffline, isDownloading: isDownloading)
                         .padding(6)
                 }
                 .overlay(alignment: .topLeading) {
-                    if editions.count > 1 {
-                        Text("\(editions.count) ed.")
-                            .font(.system(size: 10, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .taiyakuCoverBadge(in: Capsule())
-                            .padding(6)
+                    if isBook || editions.count > 1 {
+                        HStack(spacing: 4) {
+                            if isBook {
+                                Text("EPUB")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2.5)
+                                    .taiyakuCoverBadge(in: Capsule())
+                            }
+                            if editions.count > 1 {
+                                Text("\(editions.count) ed.")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2.5)
+                                    .taiyakuCoverBadge(in: Capsule())
+                            }
+                        }
+                        .padding(6)
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
@@ -299,7 +313,8 @@ public struct SeriesDetailView: View {
     }
 
     private func volumeListRow(_ volume: Volume) -> some View {
-        let editions = comicEditions(for: volume)
+        let editions = availableEditions(for: volume)
+        let isBook = LibraryMediaClassifier.isBookVolume(volume, editions: editions)
         let isOffline = editions.contains { environment.isEditionAvailableOffline(volume: volume, edition: $0) }
         let isDownloading = editions.contains { isActivelyDownloading($0.downloadState) }
 
@@ -314,7 +329,7 @@ public struct SeriesDetailView: View {
                         title: volume.title,
                         cornerRadius: 6
                     )
-                    volumeProgressBar(for: volume)
+                    volumeProgressBar(for: volume, editions: editions)
                 }
                 .frame(width: 54)
 
@@ -329,6 +344,14 @@ public struct SeriesDetailView: View {
                             Text(subtitle)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                        }
+                        if isBook {
+                            Text("EPUB")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
                         }
                         if editions.count > 1 {
                             Text("\(editions.count) editions")
@@ -362,24 +385,27 @@ public struct SeriesDetailView: View {
     }
 
     @ViewBuilder
-    private func volumeProgressBar(for volume: Volume) -> some View {
-        if let progress = volume.progress, !progress.isCompleted, progress.totalPages > 0 {
-            let fraction = min(max(Double(progress.pageIndex + 1) / Double(progress.totalPages), 0), 1)
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.black.opacity(0.45))
-                    Rectangle()
-                        .fill(TaiyakuTheme.accent)
-                        .frame(width: proxy.size.width * fraction)
+    private func volumeProgressBar(for volume: Volume, editions: [Edition]) -> some View {
+        if let progress = volume.progress, !progress.isCompleted {
+            let isBook = LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: editions)
+            let fraction = VolumeProgressFormatter.progressFraction(for: progress, isBook: isBook)
+            if fraction > 0 {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.black.opacity(0.45))
+                        Rectangle()
+                            .fill(TaiyakuTheme.accent)
+                            .frame(width: proxy.size.width * fraction)
+                    }
                 }
-            }
-            .frame(height: 3.5)
-            .clipShape(
-                UnevenRoundedRectangle(
-                    bottomLeadingRadius: TaiyakuTheme.cardCornerRadius,
-                    bottomTrailingRadius: TaiyakuTheme.cardCornerRadius
+                .frame(height: 3.5)
+                .clipShape(
+                    UnevenRoundedRectangle(
+                        bottomLeadingRadius: TaiyakuTheme.cardCornerRadius,
+                        bottomTrailingRadius: TaiyakuTheme.cardCornerRadius
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -491,7 +517,7 @@ public struct SeriesDetailView: View {
                 EditionPickerOption(
                     key: edition.key,
                     label: edition.label,
-                    subtitle: edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil,
+                    subtitle: editionOptionSubtitle(for: edition),
                     isDefault: edition.isDefault,
                     isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
                 )
@@ -514,7 +540,7 @@ public struct SeriesDetailView: View {
         var needsPrompt = false
 
         for volume in targetVolumes {
-            let editions = comicEditions(for: volume)
+            let editions = availableEditions(for: volume)
             let decision = EditionDownloadPlanner.resolveEditions(
                 for: volume,
                 editions: editions,
@@ -578,7 +604,7 @@ public struct SeriesDetailView: View {
         let keySet = Set(selectedKeys)
         do {
             for volume in targetVolumes {
-                let editions = comicEditions(for: volume)
+                let editions = availableEditions(for: volume)
                 let matching = editions.filter { keySet.contains($0.key) }
                 if !matching.isEmpty {
                     try environment.enqueueDownload(volume: volume, editions: matching)
@@ -596,7 +622,7 @@ public struct SeriesDetailView: View {
             EditionPickerOption(
                 key: edition.key,
                 label: edition.label,
-                subtitle: edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil,
+                subtitle: editionOptionSubtitle(for: edition),
                 isDefault: edition.isDefault,
                 isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
             )
@@ -614,14 +640,16 @@ public struct SeriesDetailView: View {
 
     private func loadVolumes() {
         do {
-            volumes = try environment.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: false)
+            volumes = try environment.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: true)
         } catch {
             environment.lastErrorMessage = error.localizedDescription
         }
     }
 
-    private func comicEditions(for volume: Volume) -> [Edition] {
-        environment.effectiveEditions(for: volume).filter { $0.mediaKind == .comic }
+    private func availableEditions(for volume: Volume) -> [Edition] {
+        environment.effectiveEditions(for: volume).filter {
+            $0.mediaKind == .comic || $0.mediaKind == .epub
+        }
     }
 
     private var unreadVolumes: [Volume] {
@@ -630,7 +658,7 @@ public struct SeriesDetailView: View {
 
     private var downloadedVolumeCount: Int {
         volumes.filter { volume in
-            comicEditions(for: volume).contains {
+            availableEditions(for: volume).contains {
                 environment.isEditionAvailableOffline(volume: volume, edition: $0)
             }
         }.count
@@ -649,7 +677,7 @@ public struct SeriesDetailView: View {
 
     private func hasDownloadableEditions(in list: [Volume]) -> Bool {
         list.contains { volume in
-            comicEditions(for: volume).contains { edition in
+            availableEditions(for: volume).contains { edition in
                 !environment.isEditionAvailableOffline(volume: volume, edition: edition)
                     && !isActivelyDownloading(edition.downloadState)
             }
@@ -677,19 +705,14 @@ public struct SeriesDetailView: View {
     }
 
     private func volumeSubtitle(_ volume: Volume, editions: [Edition]) -> String? {
-        if let progress = volume.progress {
-            if progress.isCompleted {
-                return "Completed"
-            }
-            if progress.totalPages > 0 {
-                return "p. \(progress.pageIndex + 1) / \(progress.totalPages)"
-            }
-            return "p. \(progress.pageIndex + 1)"
+        VolumeProgressFormatter.seriesVolumeSubtitle(for: volume, editions: editions)
+    }
+
+    private func editionOptionSubtitle(for edition: Edition) -> String? {
+        if edition.mediaKind == .epub {
+            return edition.label.caseInsensitiveCompare("EPUB") == .orderedSame ? nil : "EPUB"
         }
-        if let pages = editions.first(where: \.isDefault)?.pageCount ?? editions.first?.pageCount, pages > 0 {
-            return "\(pages) pages"
-        }
-        return nil
+        return edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil
     }
 
     private func sourceIcon(_ kind: SourceKind) -> String {

@@ -1,3 +1,4 @@
+import CoreModels
 import Foundation
 import OPDSClient
 
@@ -160,8 +161,34 @@ public enum OPDSRootSectionTabs: Sendable {
     }
 }
 
+/// Pure-Swift capability checks for OPDS publication Read and Download row buttons.
+public enum OPDSPublicationActions: Sendable {
+    public static func canOpenForReading(_ publication: OPDSPublication) -> Bool {
+        if publication.mediaKind == .epub {
+            if publication.primaryAcquisitionLink != nil {
+                return true
+            }
+            return publication.links.contains { link in
+                if let media = link.normalizedMediaType {
+                    return media == "application/epub+zip" || media == "application/epub"
+                }
+                return link.href.pathExtension.lowercased() == "epub"
+            }
+        }
+        return !publication.readingOrder.isEmpty
+            || publication.pseStreamLink != nil
+            || publication.manifestLink != nil
+    }
+
+    public static func canDownload(_ publication: OPDSPublication) -> Bool {
+        guard publication.mediaKind == .comic || publication.mediaKind == .epub else {
+            return false
+        }
+        return publication.primaryAcquisitionLink != nil
+    }
+}
+
 #if canImport(UIKit)
-import CoreModels
 import SwiftUI
 import TaiyakuDesign
 
@@ -503,8 +530,8 @@ public struct OPDSCatalogBrowserView: View {
 
     private func publicationRow(_ publication: OPDSPublication) -> some View {
         let isEPUB = publication.mediaKind == .epub
-        let canStream = !isEPUB && (!publication.readingOrder.isEmpty || publication.pseStreamLink != nil || publication.manifestLink != nil)
-        let canDownload = !isEPUB && publication.primaryAcquisitionLink != nil
+        let canRead = OPDSPublicationActions.canOpenForReading(publication)
+        let canDownload = OPDSPublicationActions.canDownload(publication)
 
         return HStack(alignment: .top, spacing: 12) {
             AuthenticatedCoverImage(
@@ -534,18 +561,18 @@ public struct OPDSCatalogBrowserView: View {
                             .foregroundStyle(.secondary)
                     }
                     if isEPUB {
-                        Text("EPUB (Phase 2)")
+                        Text("EPUB")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(TaiyakuTheme.accent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                            .background(TaiyakuTheme.accent.opacity(0.12), in: Capsule())
                     }
                 }
 
-                if !isEPUB {
+                if canRead || canDownload {
                     HStack(spacing: 8) {
-                        if canStream {
+                        if canRead {
                             Button {
                                 Task { await streamPublication(publication) }
                             } label: {

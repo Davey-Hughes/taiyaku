@@ -28,6 +28,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
     public var multiEditionDownloadPolicy: MultiEditionDownloadPolicy
     public var imageCacheLimitMB: Int
     public var instantPageTurns: Bool
+    public var bookPreferences: BookReaderPreferences
 
     public static let `default` = ReaderPreferences()
 
@@ -38,6 +39,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         case multiEditionDownloadPolicy
         case imageCacheLimitMB
         case instantPageTurns
+        case bookPreferences
     }
 
     public init(
@@ -46,7 +48,8 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         regroupPagesDefault: Bool = false,
         multiEditionDownloadPolicy: MultiEditionDownloadPolicy = .prompt,
         imageCacheLimitMB: Int = 512,
-        instantPageTurns: Bool = false
+        instantPageTurns: Bool = false,
+        bookPreferences: BookReaderPreferences = .default
     ) {
         self.readingDirection = readingDirection
         self.layoutMode = layoutMode
@@ -54,6 +57,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         self.multiEditionDownloadPolicy = multiEditionDownloadPolicy
         self.imageCacheLimitMB = imageCacheLimitMB
         self.instantPageTurns = instantPageTurns
+        self.bookPreferences = bookPreferences
     }
 
     public init(from decoder: Decoder) throws {
@@ -67,5 +71,6 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         )
         self.imageCacheLimitMB = try container.decode(Int.self, forKey: .imageCacheLimitMB)
         self.instantPageTurns = try container.decodeIfPresent(Bool.self, forKey: .instantPageTurns) ?? false
+        self.bookPreferences = try container.decodeIfPresent(BookReaderPreferences.self, forKey: .bookPreferences) ?? .default
     }
 }

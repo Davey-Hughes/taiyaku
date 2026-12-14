@@ -245,6 +245,32 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// Fetches the distinct `MediaKind` values present in each series in a single SQLite read.
+    ///
+    /// Uses edition media kinds when editions exist for a volume, falling back to the volume's
+    /// own `mediaKind` when a volume has no edition rows yet.
+    public func fetchMediaKindsBySeriesID() throws -> [String: Set<MediaKind>] {
+        try database.dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT DISTINCT v.seriesID, COALESCE(e.mediaKind, v.mediaKind) AS mediaKind
+                FROM volumes v
+                LEFT JOIN editions e ON e.volumeID = v.id
+                """
+            )
+            var result: [String: Set<MediaKind>] = [:]
+            for row in rows {
+                let seriesID: String = row["seriesID"]
+                let rawKind: String = row["mediaKind"]
+                if let kind = MediaKind(rawValue: rawKind) {
+                    result[seriesID, default: []].insert(kind)
+                }
+            }
+            return result
+        }
+    }
+
     /// Fetches series optionally filtered by `sourceID`, excluding EPUB-only series when `includeEPUBOnly` is `false`.
     public func fetchSeries(sourceID: String? = nil, includeEPUBOnly: Bool = false) throws -> [Series] {
         try database.dbQueue.read { db in
@@ -538,9 +564,9 @@ public struct CatalogStore: Sendable {
             sql: """
             SELECT id
             FROM volumes
-            WHERE seriesID = ? AND mediaKind != ?
+            WHERE seriesID = ?
             """,
-            arguments: [seriesID, MediaKind.epub.rawValue]
+            arguments: [seriesID]
         )
         guard !volumeIDs.isEmpty else { return }
 
@@ -569,7 +595,7 @@ public struct CatalogStore: Sendable {
 
         let placeholders = Array(repeating: "?", count: volumeIDs.count).joined(separator: ", ")
         var sql = """
-        SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt
+        SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, bookLocator
         FROM reading_progress
         WHERE volumeID IN (\(placeholders))
         """

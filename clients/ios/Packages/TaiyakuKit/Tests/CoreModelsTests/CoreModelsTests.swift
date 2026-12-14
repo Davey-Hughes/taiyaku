@@ -147,3 +147,148 @@ import Testing
     let layouts: Set<PageLayoutMode> = [.single, .doubleSpread, .vertical]
     #expect(layouts.count == 3)
 }
+
+@Test func bookReaderPreferencesDefaultsThemesFontsAndLegacyDecode() throws {
+    let defaults = BookReaderPreferences.default
+    #expect(defaults.theme == .warmPaper)
+    #expect(defaults.fontFamily == .iowanOldStyle)
+    #expect(defaults.fontSize == 18.0)
+    #expect(defaults.lineSpacing == 1.5)
+    #expect(defaults.marginSize == .normal)
+    #expect(defaults.textAlignment == .publisher)
+    #expect(defaults.pageTransition == .slide)
+    #expect(defaults.layoutMode == .paged)
+    #expect(defaults.twoColumnOnWideScreens == true)
+    #expect(defaults.overridePublisherColors == true)
+
+    // Verify all 8 themes expose valid hex colors and expected dark/light classification.
+    #expect(BookTheme.allCases.count == 8)
+    for theme in BookTheme.allCases {
+        #expect(theme.backgroundHex.hasPrefix("#") && theme.backgroundHex.count == 7)
+        #expect(theme.textHex.hasPrefix("#") && theme.textHex.count == 7)
+        #expect(theme.mutedTextHex.hasPrefix("#") && theme.mutedTextHex.count == 7)
+        #expect(theme.linkHex.hasPrefix("#") && theme.linkHex.count == 7)
+        #expect(!theme.displayName.isEmpty)
+    }
+    #expect(BookTheme.paper.isDark == false)
+    #expect(BookTheme.sage.isDark == false)
+    #expect(BookTheme.dusk.isDark == true)
+    #expect(BookTheme.oledBlack.isDark == true)
+
+    // Verify curated font catalog covers publisher default, serifs, sans, Japanese, and mono.
+    #expect(BookFontFamily.allCases.count >= 12)
+    #expect(BookFontFamily.publisher.cssFontFamily == nil)
+    for font in BookFontFamily.allCases where font != .publisher {
+        #expect(!(font.cssFontFamily ?? "").isEmpty)
+        #expect(!font.displayName.isEmpty)
+    }
+
+    // Clamping keeps font size and line spacing in safe visual bounds.
+    let clamped = BookReaderPreferences(
+        theme: .oledBlack,
+        fontFamily: .charter,
+        fontSize: 99,
+        lineSpacing: 0.4,
+        marginSize: .wide,
+        textAlignment: .justified,
+        pageTransition: .instant,
+        layoutMode: .scroll,
+        twoColumnOnWideScreens: false,
+        overridePublisherColors: false
+    )
+    #expect(clamped.fontSize == BookReaderPreferences.fontSizeRange.upperBound)
+    #expect(clamped.lineSpacing == BookReaderPreferences.lineSpacingRange.lowerBound)
+    #expect(clamped.pageTransition == .instant)
+
+    // Round-trip inside ReaderPreferences.
+    var prefs = ReaderPreferences.default
+    prefs.bookPreferences = clamped
+    let encoded = try JSONEncoder().encode(prefs)
+    let decoded = try JSONDecoder().decode(ReaderPreferences.self, from: encoded)
+    #expect(decoded.bookPreferences == clamped)
+
+    // Legacy ReaderPreferences JSON without bookPreferences decodes cleanly with defaults.
+    let legacyJSON = """
+    {
+        "readingDirection": "rtl",
+        "layoutMode": "single",
+        "regroupPagesDefault": false,
+        "multiEditionDownloadPolicy": "prompt",
+        "imageCacheLimitMB": 512,
+        "instantPageTurns": true
+    }
+    """
+    let legacyDecoded = try JSONDecoder().decode(ReaderPreferences.self, from: Data(legacyJSON.utf8))
+    #expect(legacyDecoded.bookPreferences == .default)
+}
+
+@Test func readingProgressBookLocatorRoundTripsCodable() throws {
+    let locator = BookLocator(chapterIndex: 4, chapterProgress: 0.375, bookProgress: 0.42)
+    let progress = ReadingProgress(
+        volumeID: "vol-book-1",
+        editionKey: "epub",
+        pageIndex: 42,
+        totalPages: 100,
+        isCompleted: false,
+        updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+        bookLocator: locator
+    )
+    let encoded = try JSONEncoder().encode(progress)
+    let decoded = try JSONDecoder().decode(ReadingProgress.self, from: encoded)
+    #expect(decoded == progress)
+    #expect(decoded.bookLocator == locator)
+}
+
+@Test func bookLocatorClampsNonFiniteAndOutOfRangeOnInitAndDecode() throws {
+    let nanLocator = BookLocator(chapterIndex: -4, chapterProgress: .nan, bookProgress: .infinity)
+    #expect(nanLocator.chapterIndex == 0)
+    #expect(nanLocator.chapterProgress == 0.0)
+    #expect(nanLocator.bookProgress == 0.0)
+
+    let negInfLocator = BookLocator(chapterIndex: 3, chapterProgress: -.infinity, bookProgress: 1.75)
+    #expect(negInfLocator.chapterIndex == 3)
+    #expect(negInfLocator.chapterProgress == 0.0)
+    #expect(negInfLocator.bookProgress == 1.0)
+
+    let decoder = JSONDecoder()
+    decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+        positiveInfinity: "Infinity",
+        negativeInfinity: "-Infinity",
+        nan: "NaN"
+    )
+    let corruptJSON = #"{"chapterIndex":-2,"chapterProgress":"NaN","bookProgress":"Infinity"}"#
+    let decoded = try decoder.decode(BookLocator.self, from: Data(corruptJSON.utf8))
+    #expect(decoded.chapterIndex == 0)
+    #expect(decoded.chapterProgress == 0.0)
+    #expect(decoded.bookProgress == 0.0)
+    // Must encode cleanly without throwing invalidFloatingPointError.
+    _ = try JSONEncoder().encode(decoded)
+
+    let outOfRangeJSON = #"{"chapterIndex":-1,"chapterProgress":2.4,"bookProgress":-0.3}"#
+    let clampedDecoded = try JSONDecoder().decode(BookLocator.self, from: Data(outOfRangeJSON.utf8))
+    #expect(clampedDecoded == BookLocator(chapterIndex: 0, chapterProgress: 1.0, bookProgress: 0.0))
+}
+
+@Test func bookReaderPreferencesClampsNonFiniteValuesOnInitAndDecode() throws {
+    let prefs = BookReaderPreferences(fontSize: .nan, lineSpacing: .infinity)
+    #expect(prefs.fontSize.isFinite)
+    #expect(prefs.lineSpacing.isFinite)
+    #expect(prefs.fontSize == 18.0)
+    #expect(prefs.lineSpacing == 1.5)
+
+    let prefsNeg = BookReaderPreferences(fontSize: -.infinity, lineSpacing: .nan)
+    #expect(prefsNeg.fontSize == 18.0)
+    #expect(prefsNeg.lineSpacing == 1.5)
+
+    let decoder = JSONDecoder()
+    decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+        positiveInfinity: "Infinity",
+        negativeInfinity: "-Infinity",
+        nan: "NaN"
+    )
+    let corruptJSON = #"{"fontSize":"NaN","lineSpacing":"-Infinity"}"#
+    let decoded = try decoder.decode(BookReaderPreferences.self, from: Data(corruptJSON.utf8))
+    #expect(decoded.fontSize == 18.0)
+    #expect(decoded.lineSpacing == 1.5)
+    _ = try JSONEncoder().encode(decoded)
+}

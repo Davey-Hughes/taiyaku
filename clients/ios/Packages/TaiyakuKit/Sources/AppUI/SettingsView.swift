@@ -68,6 +68,51 @@ public struct SettingsView: View {
             }
 
             Section {
+                Picker("Theme", selection: $env.preferences.bookPreferences.theme) {
+                    ForEach(BookTheme.allCases) { theme in
+                        Text(theme.displayName).tag(theme)
+                    }
+                }
+
+                Picker("Font", selection: $env.preferences.bookPreferences.fontFamily) {
+                    ForEach(BookFontFamily.allCases) { font in
+                        Text(font.displayName).tag(font)
+                    }
+                }
+
+                Stepper(
+                    value: $env.preferences.bookPreferences.fontSize,
+                    in: BookReaderPreferences.fontSizeRange,
+                    step: 1
+                ) {
+                    HStack {
+                        Text("Font Size")
+                        Spacer()
+                        Text("\(Int(env.preferences.bookPreferences.fontSize.rounded())) pt")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+
+                Picker("Layout Mode", selection: $env.preferences.bookPreferences.layoutMode) {
+                    ForEach(BookLayoutMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+
+                Picker("Page Transition", selection: $env.preferences.bookPreferences.pageTransition) {
+                    ForEach(BookPageTransition.allCases) { transition in
+                        Text(transition.displayName).tag(transition)
+                    }
+                }
+                .disabled(env.preferences.bookPreferences.layoutMode == .scroll)
+            } header: {
+                Text("Ebook Reader Defaults")
+            } footer: {
+                Text("Applied when opening EPUB books. Theme, typography, and layout can also be adjusted live inside the reader via Aa.")
+            }
+
+            Section {
                 Picker("Multi-Edition Downloads", selection: $env.preferences.multiEditionDownloadPolicy) {
                     Text("Always Prompt").tag(MultiEditionDownloadPolicy.prompt)
                     Text("Default Edition Only").tag(MultiEditionDownloadPolicy.defaultOnly)
@@ -107,7 +152,7 @@ public struct SettingsView: View {
                     }
                 } label: {
                     HStack {
-                        Label("Clear Image Cache", systemImage: "trash")
+                        Label("Clear Cache", systemImage: "trash")
                         Spacer()
                         if cacheClearedBanner {
                             Text("Cleared")
@@ -119,7 +164,7 @@ public struct SettingsView: View {
             } header: {
                 Text("Storage & Cache")
             } footer: {
-                Text("Clearing the image cache removes cached cover thumbnails and HTTP responses. Downloaded volumes are untouched.")
+                Text("Clearing the cache removes cached cover thumbnails, streamed EPUBs, and HTTP responses. Downloaded volumes are untouched.")
             }
 
             Section("About") {
@@ -149,11 +194,11 @@ public struct SettingsView: View {
     private func policyDescription(for policy: MultiEditionDownloadPolicy) -> String {
         switch policy {
         case .prompt:
-            return "When a work has multiple comic editions (e.g. Japanese & English), ask which edition(s) to download."
+            return "When a work has multiple editions (e.g. Japanese & English), ask which edition(s) to download."
         case .defaultOnly:
-            return "Download only the default or currently active comic edition without prompting."
+            return "Download only the default or currently active edition without prompting."
         case .allEditions:
-            return "Automatically queue every comic edition of a work for offline edition switching."
+            return "Automatically queue every edition of a work for offline edition switching."
         }
     }
 

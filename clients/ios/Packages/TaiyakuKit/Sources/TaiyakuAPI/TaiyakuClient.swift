@@ -91,7 +91,7 @@ public struct TaiyakuClient: Sendable {
         )
     }
 
-    /// Edition CBZ download URL (`/api/works/{work}/{edition}/download`).
+    /// Edition archive download URL (`/api/works/{work}/{edition}/download`).
     public func downloadURL(work: String, edition: String) -> URL {
         let encodedWork = Self.percentEncodePathSegment(work)
         let encodedEdition = Self.percentEncodePathSegment(edition)
@@ -162,7 +162,8 @@ public struct TaiyakuClient: Sendable {
     }
 
     /// Converts a server `TaiyakuPositionDTO` into a local `ReadingProgress`, mapping server
-    /// spread-slot indices to 0-based page indices when `detail` is supplied.
+    /// spread-slot indices to 0-based page indices when `detail` is supplied. For book editions,
+    /// populates `bookLocator` from the 0-based text block slot out of `totalPages`.
     public static func readingProgress(
         from position: TaiyakuPositionDTO,
         detail: TaiyakuWorkDetail?,
@@ -171,12 +172,30 @@ public struct TaiyakuClient: Sendable {
         let sidecarEdition = detail?.editions[position.edition]
         let pageIndex: Int
         let totalPages: Int
+        let bookLocator: BookLocator?
         if let sidecarEdition, let reading = detail?.work.reading {
             pageIndex = sidecarEdition.pageIndex(forSlot: position.slot, reading: reading)
             totalPages = sidecarEdition.totalPages
+            if sidecarEdition.isBook {
+                let rawBookProgress: Double
+                if totalPages > 1 {
+                    rawBookProgress = Double(position.slot) / Double(totalPages - 1)
+                } else {
+                    rawBookProgress = position.slot > 0 ? 1.0 : 0.0
+                }
+                let clampedBookProgress = min(max(rawBookProgress, 0.0), 1.0)
+                bookLocator = BookLocator(
+                    chapterIndex: 0,
+                    chapterProgress: 0,
+                    bookProgress: clampedBookProgress
+                )
+            } else {
+                bookLocator = nil
+            }
         } else {
             pageIndex = position.slot
             totalPages = 0
+            bookLocator = nil
         }
         return ReadingProgress(
             volumeID: volumeID,
@@ -184,7 +203,8 @@ public struct TaiyakuClient: Sendable {
             pageIndex: pageIndex,
             totalPages: totalPages,
             isCompleted: position.end != nil,
-            updatedAt: parseServerDate(position.updated) ?? Date.distantPast
+            updatedAt: parseServerDate(position.updated) ?? Date.distantPast,
+            bookLocator: bookLocator
         )
     }
 
@@ -227,12 +247,14 @@ public struct TaiyakuClient: Sendable {
         edition: String,
         pageIndex: Int,
         isCompleted: Bool,
-        detail: TaiyakuWorkDetail?
+        detail: TaiyakuWorkDetail?,
+        bookProgress: Double? = nil
     ) async throws {
         if let payload = detail?.progressPayload(
             editionKey: edition,
             pageIndex: pageIndex,
-            isCompleted: isCompleted
+            isCompleted: isCompleted,
+            bookProgress: bookProgress
         ) {
             try await putProgress(
                 work: work,
@@ -244,6 +266,23 @@ public struct TaiyakuClient: Sendable {
             return
         }
         try await putProgress(work: work, edition: edition, slot: max(0, pageIndex))
+    }
+
+    /// Saves a `ReadingProgress` value (including `bookLocator?.bookProgress` for book editions)
+    /// via `PUT /api/works/{work}/progress`.
+    public func putProgress(
+        work: String,
+        progress: ReadingProgress,
+        detail: TaiyakuWorkDetail?
+    ) async throws {
+        try await putProgress(
+            work: work,
+            edition: progress.editionKey,
+            pageIndex: progress.pageIndex,
+            isCompleted: progress.isCompleted,
+            detail: detail,
+            bookProgress: progress.bookLocator?.bookProgress
+        )
     }
 
     /// Fetches raw page image bytes from `/api/works/{work}/{edition}/pages/{index}`.
@@ -356,7 +395,6 @@ public struct TaiyakuClient: Sendable {
             guard let detail = detailsBySeriesID[card.id] else { continue }
             let seriesID = "\(sourceID):series:\(card.id)"
             var seriesVolumes: [Volume] = []
-            var seriesWorkCards: [TaiyakuWorkCardDTO] = []
 
             for workCard in detail.works {
                 guard seenSlugs.insert(workCard.slug).inserted else { continue }
@@ -366,17 +404,12 @@ public struct TaiyakuClient: Sendable {
                     seriesID: seriesID
                 )
                 seriesVolumes.append(volume)
-                seriesWorkCards.append(workCard)
                 volumes.append(volume)
                 allEditions.append(contentsOf: editions)
             }
 
-            let comicPairs = zip(seriesVolumes, seriesWorkCards).filter { $0.0.mediaKind != .epub }
-            let hasEPUBWorks = comicPairs.count != seriesVolumes.count
-            let volumeCount = hasEPUBWorks ? comicPairs.count : detail.series.works
-            let unreadCount = hasEPUBWorks
-                ? comicPairs.filter { $0.1.unread }.count
-                : detail.series.unread
+            let volumeCount = detail.series.works
+            let unreadCount = detail.series.unread
             let coverURL = resolveRelativeURL(detail.series.cover ?? card.cover)
                 ?? seriesVolumes.compactMap(\.coverURL).first
 

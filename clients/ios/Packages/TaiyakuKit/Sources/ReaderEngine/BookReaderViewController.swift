@@ -1,0 +1,1219 @@
+#if canImport(UIKit)
+import ArchiveReader
+import CoreModels
+import Foundation
+import UIKit
+import WebKit
+
+/// Immutable state snapshot emitted by `BookReaderViewController` to drive the SwiftUI HUD.
+public struct BookReaderSnapshot: Sendable, Equatable {
+    public let bookTitle: String
+    public let chapterIndex: Int
+    public let chapterCount: Int
+    public let chapterTitle: String?
+    public let pageInChapter: Int
+    public let pagesInChapter: Int
+    public let chapterProgress: Double
+    public let bookProgress: Double
+    public let isRTL: Bool
+    public let canGoBack: Bool
+    public let activeEditionKey: String
+    public let activeEditionLabel: String
+    public let editions: [Edition]
+
+    public init(
+        bookTitle: String,
+        chapterIndex: Int,
+        chapterCount: Int,
+        chapterTitle: String?,
+        pageInChapter: Int,
+        pagesInChapter: Int,
+        chapterProgress: Double,
+        bookProgress: Double,
+        isRTL: Bool,
+        canGoBack: Bool,
+        activeEditionKey: String,
+        activeEditionLabel: String,
+        editions: [Edition]
+    ) {
+        self.bookTitle = bookTitle
+        self.chapterIndex = chapterIndex
+        self.chapterCount = chapterCount
+        self.chapterTitle = chapterTitle
+        self.pageInChapter = pageInChapter
+        self.pagesInChapter = pagesInChapter
+        self.chapterProgress = chapterProgress
+        self.bookProgress = bookProgress
+        self.isRTL = isRTL
+        self.canGoBack = canGoBack
+        self.activeEditionKey = activeEditionKey
+        self.activeEditionLabel = activeEditionLabel
+        self.editions = editions
+    }
+}
+
+/// UIKit-backed EPUB reader engine hosting a zero-FOUC `WKWebView` with CSS multi-column
+/// pagination, 120Hz `UIScrollView` swipe paging, Slide/Fade/Instant transitions, live
+/// anchor-preserving typography updates, and internal link back-stack support.
+@MainActor
+public final class BookReaderViewController: UIViewController {
+    private enum ChapterTransitionDirection {
+        case forward
+        case backward
+        case none
+    }
+
+    private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+        weak var target: BookReaderViewController?
+
+        init(target: BookReaderViewController) {
+            self.target = target
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            target?.handleScriptMessage(message)
+        }
+    }
+
+    public var onStateChange: (@MainActor (BookReaderSnapshot) -> Void)?
+    public var onToggleHUD: (@MainActor () -> Void)?
+    public var onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    public var onNotice: (@MainActor (String) -> Void)?
+
+    public private(set) var archive: EPUBArchive
+    public private(set) var preferences: BookReaderPreferences
+
+    private let volume: Volume
+    private var editions: [Edition]
+    private var activeEditionKey: String
+    private var activeEditionTotalBlocks: Int
+
+    private var webView: WKWebView!
+    private var schemeHandler: EPUBURLSchemeHandler!
+    private var transitionSnapshotView: UIView?
+    private var pageFlipSnapshotView: UIView?
+    private var pageFlipGeneration: UInt64 = 0
+
+    private var currentChapterIndex: Int
+    private var currentPageInChapter: Int = 0
+    private var currentPagesInChapter: Int = 1
+    private var currentChapterProgress: Double
+    private var pendingTargetProgress: Double?
+    private var pendingTargetFragment: String?
+    private var pendingTransitionDirection: ChapterTransitionDirection = .none
+    private var isChapterReady: Bool = false
+    private var hasLoadedInitialChapter: Bool = false
+    private var lastAppliedMetrics: BookViewportMetrics?
+    private var backStack: [BookLocator] = []
+    private var lastReportedProgress: ReadingProgress?
+    private var suppressProgressEmit = false
+    private var chapterLoadGeneration: UInt64 = 0
+    private var dragStartPage: Int = 0
+    private var expectedAnimatedOffsetX: CGFloat?
+
+    public init(
+        volume: Volume,
+        archive: EPUBArchive,
+        editions: [Edition],
+        activeEditionKey: String,
+        initialLocator: BookLocator?,
+        preferences: BookReaderPreferences
+    ) {
+        self.volume = volume
+        self.archive = archive
+        self.editions = editions
+        self.activeEditionKey = activeEditionKey
+        self.activeEditionTotalBlocks = editions.first(where: { $0.key == activeEditionKey })?.pageCount ?? 0
+        self.preferences = preferences
+
+        let maxChapter = max(0, archive.spine.count - 1)
+        let startChapter = min(max(initialLocator?.chapterIndex ?? 0, 0), maxChapter)
+        let startFraction = Self.finiteClamp(initialLocator?.chapterProgress ?? 0.0, min: 0.0, max: 1.0, fallback: 0.0)
+        self.currentChapterIndex = startChapter
+        self.currentChapterProgress = startFraction
+        self.pendingTargetProgress = startFraction
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public var currentSnapshot: BookReaderSnapshot {
+        let activeEdition = editions.first(where: { $0.key == activeEditionKey })
+        let bookProgress = archive.bookProgress(
+            chapterIndex: currentChapterIndex,
+            chapterProgress: currentChapterProgress
+        )
+        return BookReaderSnapshot(
+            bookTitle: archive.metadata.title.isEmpty ? volume.title : archive.metadata.title,
+            chapterIndex: currentChapterIndex,
+            chapterCount: archive.spine.count,
+            chapterTitle: archive.chapterTitle(forSpineIndex: currentChapterIndex),
+            pageInChapter: currentPageInChapter,
+            pagesInChapter: max(1, currentPagesInChapter),
+            chapterProgress: currentChapterProgress,
+            bookProgress: bookProgress,
+            isRTL: isRTLBook,
+            canGoBack: !backStack.isEmpty,
+            activeEditionKey: activeEditionKey,
+            activeEditionLabel: activeEdition?.label ?? activeEditionKey,
+            editions: editions
+        )
+    }
+
+    private var isRTLBook: Bool {
+        archive.metadata.pageProgressionDirection == .rtl
+    }
+
+    public override var prefersStatusBarHidden: Bool {
+        false
+    }
+
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        preferences.theme.isDark ? .lightContent : .darkContent
+    }
+
+    public override var canBecomeFirstResponder: Bool {
+        true
+    }
+
+    public override var keyCommands: [UIKeyCommand]? {
+        [
+            UIKeyCommand(input: UIKeyCommand.inputRightArrow, modifierFlags: [], action: #selector(handleRightArrowKey)),
+            UIKeyCommand(input: UIKeyCommand.inputLeftArrow, modifierFlags: [], action: #selector(handleLeftArrowKey)),
+            UIKeyCommand(input: " ", modifierFlags: [], action: #selector(handleNextPageKey)),
+            UIKeyCommand(input: UIKeyCommand.inputPageDown, modifierFlags: [], action: #selector(handleNextPageKey)),
+            UIKeyCommand(input: UIKeyCommand.inputPageUp, modifierFlags: [], action: #selector(handlePreviousPageKey)),
+        ]
+    }
+
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        applyThemeChrome()
+
+        let initialMetrics = currentViewportMetrics()
+        schemeHandler = EPUBURLSchemeHandler(
+            archive: archive,
+            preferences: preferences,
+            metrics: initialMetrics
+        )
+
+        let contentController = WKUserContentController()
+        contentController.add(WeakScriptMessageProxy(target: self), name: "taiyakuBook")
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.userContentController = contentController
+        configuration.setURLSchemeHandler(schemeHandler, forURLScheme: EPUBURLSchemeHandler.scheme)
+        configuration.allowsInlineMediaPlayback = true
+
+        webView = WKWebView(frame: view.bounds, configuration: configuration)
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.navigationDelegate = self
+        webView.isOpaque = false
+        webView.allowsBackForwardNavigationGestures = false
+        webView.allowsLinkPreview = false
+        webView.scrollView.delegate = self
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.decelerationRate = .fast
+        configureScrollViewMode()
+        applyThemeChrome()
+
+        view.addSubview(webView)
+        emitSnapshot()
+    }
+
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        becomeFirstResponder()
+    }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard view.bounds.width > 10, view.bounds.height > 10 else { return }
+
+        let metrics = currentViewportMetrics()
+        schemeHandler.update(metrics: metrics)
+
+        if !hasLoadedInitialChapter {
+            hasLoadedInitialChapter = true
+            lastAppliedMetrics = metrics
+            loadChapter(
+                index: currentChapterIndex,
+                targetProgress: pendingTargetProgress ?? 0.0,
+                fragment: nil,
+                transition: .none,
+                recordBackStack: false,
+                suppressProgressOnReady: true
+            )
+            return
+        }
+
+        if let prev = lastAppliedMetrics,
+           (abs(prev.width - metrics.width) > 1.0
+            || abs(prev.height - metrics.height) > 1.0
+            || abs(prev.topInset - metrics.topInset) > 1.0
+            || abs(prev.bottomInset - metrics.bottomInset) > 1.0)
+        {
+            lastAppliedMetrics = metrics
+            applyLiveStyleUpdate(metrics: metrics)
+        }
+    }
+
+    // MARK: - Public Controls
+
+    /// Applies updated theme, font, spacing, margin, layout, or transition settings live without losing position.
+    public func applyPreferences(_ updated: BookReaderPreferences) {
+        guard updated != preferences else { return }
+        let layoutChanged = updated.layoutMode != preferences.layoutMode
+        let cssAffectingChange =
+            updated.theme != preferences.theme
+            || updated.fontFamily != preferences.fontFamily
+            || updated.fontSize != preferences.fontSize
+            || updated.lineSpacing != preferences.lineSpacing
+            || updated.marginSize != preferences.marginSize
+            || updated.textAlignment != preferences.textAlignment
+            || updated.layoutMode != preferences.layoutMode
+            || updated.twoColumnOnWideScreens != preferences.twoColumnOnWideScreens
+            || updated.overridePublisherColors != preferences.overridePublisherColors
+
+        preferences = updated
+        applyThemeChrome()
+        configureScrollViewMode()
+
+        let metrics = currentViewportMetrics()
+        schemeHandler.update(preferences: updated, metrics: metrics)
+
+        if cssAffectingChange && hasLoadedInitialChapter {
+            if layoutChanged {
+                // Keep exact progress when toggling between Paged and Scroll modes without
+                // writing an unsolicited progress event or clobbering completion state.
+                let preservedProgress = currentChapterProgress
+                loadChapter(
+                    index: currentChapterIndex,
+                    targetProgress: preservedProgress,
+                    fragment: nil,
+                    transition: .none,
+                    recordBackStack: false,
+                    suppressProgressOnReady: true
+                )
+            } else {
+                applyLiveStyleUpdate(metrics: metrics)
+            }
+        }
+    }
+
+    /// Swaps to another loaded EPUB edition while preserving proportional book progress.
+    public func switchArchive(
+        _ newArchive: EPUBArchive,
+        editionKey: String,
+        editions updatedEditions: [Edition]
+    ) {
+        let currentBookFraction = archive.bookProgress(
+            chapterIndex: currentChapterIndex,
+            chapterProgress: currentChapterProgress
+        )
+        self.archive = newArchive
+        self.editions = updatedEditions
+        self.activeEditionKey = editionKey
+        self.activeEditionTotalBlocks = updatedEditions.first(where: { $0.key == editionKey })?.pageCount ?? 0
+        self.backStack.removeAll()
+
+        let mapped = newArchive.location(forBookProgress: currentBookFraction)
+        schemeHandler.update(archive: newArchive)
+        loadChapter(
+            index: mapped.chapterIndex,
+            targetProgress: mapped.chapterProgress,
+            fragment: nil,
+            transition: .none,
+            recordBackStack: false
+        )
+    }
+
+    /// Jumps to a Table of Contents item (pushing current position onto the back stack).
+    public func navigateToTOCItem(_ item: EPUBTOCItem) {
+        guard let targetSpine = item.spineIndex ?? archive.spineIndex(forPath: item.href) else {
+            return
+        }
+        if targetSpine == currentChapterIndex, let fragment = item.fragment {
+            pushCurrentLocationToBackStack()
+            scrollToFragment(fragment)
+            return
+        }
+        loadChapter(
+            index: targetSpine,
+            targetProgress: 0.0,
+            fragment: item.fragment,
+            transition: .none,
+            recordBackStack: true
+        )
+    }
+
+    /// Jumps to an overall book progress fraction (`0.0...1.0`), e.g. from the bottom scrubber.
+    public func scrubToBookProgress(_ fraction: Double) {
+        let target = archive.location(forBookProgress: fraction)
+        if target.chapterIndex == currentChapterIndex {
+            jumpWithinCurrentChapter(toProgress: target.chapterProgress, animated: false)
+        } else {
+            loadChapter(
+                index: target.chapterIndex,
+                targetProgress: target.chapterProgress,
+                fragment: nil,
+                transition: .none,
+                recordBackStack: false
+            )
+        }
+    }
+
+    /// Advances to the next page (or next chapter if on the final page of the current chapter).
+    public func turnToNextPage() {
+        guard isChapterReady else { return }
+        if preferences.layoutMode == .scroll {
+            let maxOffsetY = max(0, webView.scrollView.contentSize.height - webView.bounds.height)
+            let currentY = webView.scrollView.contentOffset.y
+            if currentY < maxOffsetY - 8 {
+                let step = max(120, webView.bounds.height - 84)
+                let nextY = min(maxOffsetY, currentY + step)
+                let animated = preferences.pageTransition != .instant
+                webView.scrollView.setContentOffset(CGPoint(x: 0, y: nextY), animated: animated)
+                if !animated {
+                    syncMetricsFromScrollOffset()
+                }
+            } else {
+                turnToNextChapter()
+            }
+            return
+        }
+
+        if currentPageInChapter + 1 < currentPagesInChapter {
+            moveToPage(currentPageInChapter + 1)
+        } else {
+            turnToNextChapter()
+        }
+    }
+
+    /// Moves to the previous page (or end of the previous chapter if on page 0).
+    public func turnToPreviousPage() {
+        guard isChapterReady else { return }
+        if preferences.layoutMode == .scroll {
+            let currentY = webView.scrollView.contentOffset.y
+            if currentY > 8 {
+                let step = max(120, webView.bounds.height - 84)
+                let prevY = max(0, currentY - step)
+                let animated = preferences.pageTransition != .instant
+                webView.scrollView.setContentOffset(CGPoint(x: 0, y: prevY), animated: animated)
+                if !animated {
+                    syncMetricsFromScrollOffset()
+                }
+            } else {
+                turnToPreviousChapter(landAtEnd: true)
+            }
+            return
+        }
+
+        if currentPageInChapter > 0 {
+            moveToPage(currentPageInChapter - 1)
+        } else {
+            turnToPreviousChapter(landAtEnd: true)
+        }
+    }
+
+    public func turnToNextChapter() {
+        guard isChapterReady else { return }
+        guard currentChapterIndex + 1 < archive.spine.count else {
+            onNotice?("End of book")
+            return
+        }
+        loadChapter(
+            index: currentChapterIndex + 1,
+            targetProgress: 0.0,
+            fragment: nil,
+            transition: .forward,
+            recordBackStack: false
+        )
+    }
+
+    public func turnToPreviousChapter(landAtEnd: Bool = false) {
+        guard isChapterReady else { return }
+        guard currentChapterIndex > 0 else {
+            onNotice?("Start of book")
+            return
+        }
+        loadChapter(
+            index: currentChapterIndex - 1,
+            targetProgress: landAtEnd ? 1.0 : 0.0,
+            fragment: nil,
+            transition: .backward,
+            recordBackStack: false
+        )
+    }
+
+    /// Returns to the location saved before the last TOC or internal link jump.
+    public func navigateBack() {
+        guard let previous = backStack.popLast() else { return }
+        if previous.chapterIndex == currentChapterIndex {
+            jumpWithinCurrentChapter(toProgress: previous.chapterProgress, animated: false)
+            emitSnapshot()
+        } else {
+            loadChapter(
+                index: previous.chapterIndex,
+                targetProgress: previous.chapterProgress,
+                fragment: nil,
+                transition: .none,
+                recordBackStack: false
+            )
+        }
+    }
+
+    public func cleanup() {
+        chapterLoadGeneration &+= 1
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "taiyakuBook")
+        webView?.stopLoading()
+    }
+
+    // MARK: - Keyboard Actions
+
+    // CSS multi-column lays out pages physically left-to-right (0 -> maxOffsetX),
+    // so keyboard arrows and tap zones follow the physical horizontal scroll axis.
+    @objc private func handleRightArrowKey() {
+        turnToNextPage()
+    }
+
+    @objc private func handleLeftArrowKey() {
+        turnToPreviousPage()
+    }
+
+    @objc private func handleNextPageKey() {
+        turnToNextPage()
+    }
+
+    @objc private func handlePreviousPageKey() {
+        turnToPreviousPage()
+    }
+
+    // MARK: - Internal Rendering & Transitions
+
+    private func currentViewportMetrics() -> BookViewportMetrics {
+        let safe = view.safeAreaInsets
+        let topPad = max(safe.top + 14, 40)
+        let bottomPad = max(safe.bottom + 34, 44)
+        return BookViewportMetrics(
+            width: Double(view.bounds.width),
+            height: Double(view.bounds.height),
+            topInset: Double(topPad),
+            bottomInset: Double(bottomPad)
+        )
+    }
+
+    private func applyThemeChrome() {
+        let rgb = preferences.theme.backgroundRGB
+        let bgColor = UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
+        view.backgroundColor = bgColor
+        webView?.backgroundColor = bgColor
+        webView?.underPageBackgroundColor = bgColor
+        webView?.scrollView.backgroundColor = bgColor
+        setNeedsStatusBarAppearanceUpdate()
+    }
+
+    private func configureScrollViewMode() {
+        guard let scrollView = webView?.scrollView else { return }
+        let isPaged = preferences.layoutMode == .paged
+        scrollView.isPagingEnabled = isPaged
+        scrollView.alwaysBounceHorizontal = isPaged
+        scrollView.alwaysBounceVertical = !isPaged
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = !isPaged
+    }
+
+    private func loadChapter(
+        index: Int,
+        targetProgress: Double,
+        fragment: String?,
+        transition: ChapterTransitionDirection,
+        recordBackStack: Bool,
+        suppressProgressOnReady: Bool = false
+    ) {
+        guard archive.spine.indices.contains(index) else { return }
+
+        if recordBackStack && hasLoadedInitialChapter {
+            pushCurrentLocationToBackStack()
+        }
+
+        // Stop residual scroll momentum before capturing snapshot / loading next chapter.
+        expectedAnimatedOffsetX = nil
+        webView.scrollView.setContentOffset(webView.scrollView.contentOffset, animated: false)
+
+        // Capture a lightweight snapshot before loading so chapter changes never flash blank.
+        removeTransitionSnapshot()
+        if isChapterReady && transition != .none {
+            if let snap = webView.snapshotView(afterScreenUpdates: false) {
+                snap.frame = webView.frame
+                snap.isUserInteractionEnabled = false
+                view.addSubview(snap)
+                transitionSnapshotView = snap
+            }
+        }
+
+        chapterLoadGeneration &+= 1
+        suppressProgressEmit = suppressProgressOnReady
+        isChapterReady = false
+        currentChapterIndex = index
+        currentChapterProgress = Self.finiteClamp(targetProgress, min: 0.0, max: 1.0, fallback: 0.0)
+        pendingTargetProgress = currentChapterProgress
+        pendingTargetFragment = fragment
+        pendingTransitionDirection = transition
+
+        let metrics = currentViewportMetrics()
+        lastAppliedMetrics = metrics
+        schemeHandler.update(preferences: preferences, metrics: metrics)
+
+        let spineItem = archive.spine[index]
+        let chapterURL = EPUBURLSchemeHandler.spineURL(for: spineItem, host: schemeHandler.archiveHost)
+        webView.load(URLRequest(url: chapterURL))
+        emitSnapshot()
+    }
+
+    private func moveToPage(_ targetPage: Int) {
+        let clamped = min(max(targetPage, 0), max(0, currentPagesInChapter - 1))
+        guard clamped != currentPageInChapter else { return }
+        let width = max(1, webView.bounds.width)
+        let targetOffset = CGPoint(x: CGFloat(clamped) * width, y: 0)
+
+        // Stop any residual deceleration before starting a tap-driven page turn so
+        // UIScrollView's snap-back never fights the programmatic scroll.
+        if webView.scrollView.isDecelerating {
+            webView.scrollView.setContentOffset(webView.scrollView.contentOffset, animated: false)
+        }
+
+        switch preferences.pageTransition {
+        case .slide:
+            if expectedAnimatedOffsetX != nil {
+                // Rapid tap while a previous slide is still in flight: jump cleanly to the
+                // exact page grid so colliding WKScrollView animations never stall mid-page.
+                expectedAnimatedOffsetX = nil
+                webView.scrollView.setContentOffset(targetOffset, animated: false)
+            } else {
+                expectedAnimatedOffsetX = targetOffset.x
+                webView.scrollView.setContentOffset(targetOffset, animated: true)
+            }
+            currentPageInChapter = clamped
+            updateProgressFromCurrentPage()
+        case .fade:
+            expectedAnimatedOffsetX = nil
+            let snap = captureOrReusePageFlipSnapshot()
+            webView.scrollView.setContentOffset(targetOffset, animated: false)
+            currentPageInChapter = clamped
+            updateProgressFromCurrentPage()
+            if let snap {
+                revealPageAfterWebKitPaint(snapshot: snap, animatedFade: true)
+            }
+        case .instant:
+            expectedAnimatedOffsetX = nil
+            let snap = captureOrReusePageFlipSnapshot()
+            webView.scrollView.setContentOffset(targetOffset, animated: false)
+            currentPageInChapter = clamped
+            updateProgressFromCurrentPage()
+            if let snap {
+                revealPageAfterWebKitPaint(snapshot: snap, animatedFade: false)
+            }
+        }
+    }
+
+    private func captureOrReusePageFlipSnapshot() -> UIView? {
+        if let existing = pageFlipSnapshotView {
+            return existing
+        }
+        guard let snap = webView.snapshotView(afterScreenUpdates: false) else {
+            return nil
+        }
+        snap.frame = webView.frame
+        snap.isUserInteractionEnabled = false
+        view.addSubview(snap)
+        pageFlipSnapshotView = snap
+        return snap
+    }
+
+    private func revealPageAfterWebKitPaint(snapshot snap: UIView, animatedFade: Bool) {
+        pageFlipGeneration &+= 1
+        let generation = pageFlipGeneration
+        let finish: @MainActor () -> Void = { [weak self] in
+            guard let self, self.pageFlipGeneration == generation, self.pageFlipSnapshotView === snap else { return }
+            self.pageFlipSnapshotView = nil
+            if animatedFade {
+                UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                    snap.alpha = 0
+                } completion: { _ in
+                    snap.removeFromSuperview()
+                }
+            } else {
+                snap.removeFromSuperview()
+            }
+        }
+
+        // Wait for WebKit to commit a painted frame at the new contentOffset so
+        // rapid instant/fade jumps never expose an unpainted blank tile.
+        webView.callAsyncJavaScript(
+            "return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));",
+            arguments: [:],
+            in: nil,
+            in: .page
+        ) { _ in
+            Task { @MainActor in
+                finish()
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, self.pageFlipGeneration == generation else { return }
+            finish()
+        }
+    }
+
+    private func removePageFlipSnapshot() {
+        pageFlipGeneration &+= 1
+        pageFlipSnapshotView?.removeFromSuperview()
+        pageFlipSnapshotView = nil
+    }
+
+    private func completeChapterTransition() {
+        guard let snap = transitionSnapshotView else { return }
+        transitionSnapshotView = nil
+
+        let direction = pendingTransitionDirection
+        pendingTransitionDirection = .none
+
+        switch preferences.pageTransition {
+        case .instant:
+            snap.removeFromSuperview()
+        case .fade:
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                snap.alpha = 0
+            } completion: { _ in
+                snap.removeFromSuperview()
+            }
+        case .slide:
+            let width = view.bounds.width
+            // CSS multi-column lays out pages left-to-right (0 -> maxOffsetX) even for RTL books,
+            // so chapter slide transitions follow the physical scroll axis.
+            let shift: CGFloat
+            switch direction {
+            case .forward: shift = -width
+            case .backward: shift = width
+            case .none: shift = 0
+            }
+            if shift == 0 {
+                snap.removeFromSuperview()
+                return
+            }
+            webView.transform = CGAffineTransform(translationX: -shift, y: 0)
+            UIView.animate(
+                withDuration: 0.25,
+                delay: 0,
+                options: [.curveEaseOut, .allowUserInteraction]
+            ) {
+                snap.transform = CGAffineTransform(translationX: shift, y: 0)
+                self.webView.transform = .identity
+            } completion: { _ in
+                snap.removeFromSuperview()
+            }
+        }
+    }
+
+    private func removeTransitionSnapshot() {
+        removePageFlipSnapshot()
+        transitionSnapshotView?.removeFromSuperview()
+        transitionSnapshotView = nil
+        webView?.transform = .identity
+    }
+
+    private func applyLiveStyleUpdate(metrics: BookViewportMetrics) {
+        let css = BookThemeCSSGenerator.makeCSS(preferences: preferences, metrics: metrics)
+        let isPaged = preferences.layoutMode == .paged
+        let escapedCSS = jsStringLiteral(css)
+        let js = "window.__taiyakuReader && window.__taiyakuReader.applyStyle(\(escapedCSS), \(metrics.width), \(isPaged ? "true" : "false"))"
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self else { return }
+            self.applyMetricsDictionary(result as? [String: Any], emitProgress: false)
+        }
+    }
+
+    private func jumpWithinCurrentChapter(toProgress fraction: Double, animated: Bool) {
+        let clamped = Self.finiteClamp(fraction, min: 0.0, max: 1.0, fallback: 0.0)
+        if preferences.layoutMode == .paged {
+            let targetPage = currentPagesInChapter > 1
+                ? Int((clamped * Double(currentPagesInChapter - 1)).rounded())
+                : 0
+            let offset = CGPoint(x: CGFloat(targetPage) * webView.bounds.width, y: 0)
+            webView.scrollView.setContentOffset(offset, animated: animated)
+            currentPageInChapter = targetPage
+            updateProgressFromCurrentPage()
+        } else {
+            let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToProgress(\(clamped))"
+            webView.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let self else { return }
+                self.applyMetricsDictionary(result as? [String: Any], emitProgress: true)
+            }
+        }
+    }
+
+    private func scrollToFragment(_ fragment: String) {
+        let escaped = jsStringLiteral(fragment)
+        let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToFragment(\(escaped))"
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self else { return }
+            self.applyMetricsDictionary(result as? [String: Any], emitProgress: true)
+        }
+    }
+
+    private func handleScriptMessage(_ message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let type = body["type"] as? String
+        else { return }
+
+        switch type {
+        case "ready":
+            handleChapterReady(metricsDict: body)
+        case "tap":
+            if let xFraction = body["xFraction"] as? Double, xFraction.isFinite {
+                handleTap(atXFraction: xFraction)
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleChapterReady(metricsDict: [String: Any]) {
+        applyMetricsDictionary(metricsDict, emitProgress: false)
+        let expectedGeneration = chapterLoadGeneration
+
+        if let fragment = pendingTargetFragment {
+            pendingTargetFragment = nil
+            pendingTargetProgress = nil
+            let escaped = jsStringLiteral(fragment)
+            let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToFragment(\(escaped))"
+            webView.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
+                let shouldEmit = !self.suppressProgressEmit
+                self.suppressProgressEmit = false
+                self.isChapterReady = true
+                self.applyMetricsDictionary(result as? [String: Any], emitProgress: shouldEmit)
+                self.revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+            }
+        } else if let targetProgress = pendingTargetProgress {
+            pendingTargetProgress = nil
+            if targetProgress <= 0.0001 {
+                // Fast path for forward chapter loads: avoid an extra JS IPC round-trip when landing at start.
+                let shouldEmit = !suppressProgressEmit
+                suppressProgressEmit = false
+                webView.scrollView.setContentOffset(.zero, animated: false)
+                currentPageInChapter = 0
+                currentChapterProgress = 0.0
+                isChapterReady = true
+                emitSnapshot()
+                if shouldEmit {
+                    emitProgressUpdate()
+                }
+                completeChapterTransition()
+            } else {
+                let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToProgress(\(targetProgress))"
+                webView.evaluateJavaScript(js) { [weak self] result, _ in
+                    guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
+                    let shouldEmit = !self.suppressProgressEmit
+                    self.suppressProgressEmit = false
+                    self.isChapterReady = true
+                    self.applyMetricsDictionary(result as? [String: Any], emitProgress: shouldEmit)
+                    self.revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+                }
+            }
+        } else {
+            suppressProgressEmit = false
+            isChapterReady = true
+            completeChapterTransition()
+        }
+    }
+
+    private func revealChapterAfterWebKitPaint(expectedGeneration: UInt64) {
+        guard transitionSnapshotView != nil else { return }
+        // Wait for WebKit to paint the destination scroll offset (e.g., landing at the end
+        // of the previous chapter or jumping to a fragment) before removing the snapshot.
+        webView.callAsyncJavaScript(
+            "return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));",
+            arguments: [:],
+            in: nil,
+            in: .page
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
+                self.completeChapterTransition()
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
+            self.completeChapterTransition()
+        }
+    }
+
+    private func handleTap(atXFraction xFraction: Double) {
+        guard !webView.scrollView.isTracking, !webView.scrollView.isDragging else { return }
+        switch BookTapZoneCalculator.action(forXFraction: xFraction, isRTL: false) {
+        case .previousPage:
+            turnToPreviousPage()
+        case .nextPage:
+            turnToNextPage()
+        case .toggleHUD:
+            onToggleHUD?()
+        }
+    }
+
+    private func applyMetricsDictionary(_ dict: [String: Any]?, emitProgress: Bool) {
+        guard let dict else {
+            emitSnapshot()
+            return
+        }
+        if let pages = dict["pageCount"] as? Int {
+            currentPagesInChapter = max(1, pages)
+        } else if let pagesDouble = dict["pageCount"] as? Double, pagesDouble.isFinite {
+            let clampedPages = min(max(pagesDouble, 1.0), 1_000_000.0)
+            currentPagesInChapter = max(1, Int(clampedPages.rounded()))
+        }
+        if let page = dict["currentPage"] as? Int {
+            currentPageInChapter = min(max(0, page), currentPagesInChapter - 1)
+        } else if let pageDouble = dict["currentPage"] as? Double, pageDouble.isFinite {
+            let clampedPage = min(max(pageDouble, 0.0), Double(currentPagesInChapter - 1))
+            currentPageInChapter = min(max(0, Int(clampedPage.rounded())), currentPagesInChapter - 1)
+        }
+        if let progress = dict["progress"] as? Double {
+            currentChapterProgress = Self.finiteClamp(progress, min: 0.0, max: 1.0, fallback: currentChapterProgress)
+        }
+        emitSnapshot()
+        if emitProgress {
+            emitProgressUpdate()
+        }
+    }
+
+    private func syncMetricsFromScrollOffset() {
+        guard isChapterReady else { return }
+        if preferences.layoutMode == .paged {
+            currentPageInChapter = BookChapterBoundaryDetector.pageIndex(
+                forOffsetX: Double(webView.scrollView.contentOffset.x),
+                viewportWidth: Double(webView.bounds.width),
+                contentWidth: Double(webView.scrollView.contentSize.width),
+                pageCount: currentPagesInChapter
+            )
+            updateProgressFromCurrentPage()
+        } else {
+            let rawMaxY = Double(webView.scrollView.contentSize.height - webView.bounds.height)
+            let maxY = rawMaxY.isFinite ? max(0.0, rawMaxY) : 0.0
+            let rawCurY = Double(webView.scrollView.contentOffset.y)
+            let curY = rawCurY.isFinite ? max(0.0, rawCurY) : 0.0
+            let ratio = maxY > 0 ? curY / maxY : 0.0
+            currentChapterProgress = Self.finiteClamp(ratio, min: 0.0, max: 1.0, fallback: 0.0)
+            emitSnapshot()
+            emitProgressUpdate()
+        }
+    }
+
+    private func updateProgressFromCurrentPage() {
+        if currentPagesInChapter > 1 {
+            currentChapterProgress = Double(currentPageInChapter) / Double(currentPagesInChapter - 1)
+        } else {
+            currentChapterProgress = 0.0
+        }
+        emitSnapshot()
+        emitProgressUpdate()
+    }
+
+    private func pushCurrentLocationToBackStack() {
+        let locator = BookLocator(
+            chapterIndex: currentChapterIndex,
+            chapterProgress: currentChapterProgress,
+            bookProgress: archive.bookProgress(
+                chapterIndex: currentChapterIndex,
+                chapterProgress: currentChapterProgress
+            )
+        )
+        backStack.append(locator)
+        if backStack.count > 20 {
+            backStack.removeFirst()
+        }
+    }
+
+    private func emitSnapshot() {
+        onStateChange?(currentSnapshot)
+    }
+
+    private func emitProgressUpdate() {
+        let rawBookProgress = archive.bookProgress(
+            chapterIndex: currentChapterIndex,
+            chapterProgress: currentChapterProgress
+        )
+        let bookProgress = Self.finiteClamp(rawBookProgress, min: 0.0, max: 1.0, fallback: 0.0)
+        let isAtFinalPage = currentChapterIndex >= archive.spine.count - 1
+            && (currentPagesInChapter <= 1 || currentPageInChapter >= currentPagesInChapter - 1)
+            && (preferences.layoutMode == .paged || currentChapterProgress >= 0.96)
+
+        let totalUnits = activeEditionTotalBlocks > 0 ? activeEditionTotalBlocks : 1000
+        let mappedIndex: Int
+        if isAtFinalPage {
+            mappedIndex = max(0, totalUnits - 1)
+        } else {
+            let scaled = (bookProgress * Double(max(1, totalUnits - 1))).rounded()
+            let safeScaled = scaled.isFinite ? scaled : 0.0
+            mappedIndex = min(max(0, Int(safeScaled)), max(0, totalUnits - 1))
+        }
+
+        let locator = BookLocator(
+            chapterIndex: currentChapterIndex,
+            chapterProgress: currentChapterProgress,
+            bookProgress: isAtFinalPage ? 1.0 : bookProgress
+        )
+
+        let progress = ReadingProgress(
+            volumeID: volume.id,
+            editionKey: activeEditionKey,
+            pageIndex: mappedIndex,
+            totalPages: totalUnits,
+            isCompleted: isAtFinalPage,
+            updatedAt: Date(),
+            bookLocator: locator
+        )
+
+        if let last = lastReportedProgress,
+           last.editionKey == progress.editionKey,
+           last.bookLocator?.chapterIndex == locator.chapterIndex,
+           abs((last.bookLocator?.chapterProgress ?? -1) - locator.chapterProgress) < 0.005,
+           last.isCompleted == progress.isCompleted
+        {
+            return
+        }
+        lastReportedProgress = progress
+        onProgressChange?(progress)
+    }
+
+    private func jsStringLiteral(_ raw: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [raw]),
+           let arrayString = String(data: data, encoding: .utf8),
+           arrayString.count >= 2
+        {
+            // Strip leading "[" and trailing "]" to yield a valid JSON-escaped JS string literal.
+            return String(arrayString.dropFirst().dropLast())
+        }
+        return "\"\""
+    }
+
+    private static func finiteClamp(_ value: Double, min lo: Double, max hi: Double, fallback: Double) -> Double {
+        value.isFinite ? min(max(value, lo), hi) : fallback
+    }
+
+    private func handleNavigationFailure(_ error: Error) {
+        if isCancellationError(error) {
+            return
+        }
+        recoverFromFailedOrUnbridgedLoad(notice: "Unable to load chapter")
+    }
+
+    private func recoverFromFailedOrUnbridgedLoad(notice: String?) {
+        pendingTargetFragment = nil
+        pendingTargetProgress = nil
+        pendingTransitionDirection = .none
+        suppressProgressEmit = false
+        isChapterReady = true
+        removeTransitionSnapshot()
+        emitSnapshot()
+        if let notice {
+            onNotice?(notice)
+        }
+    }
+
+    private func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return true
+        }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension BookReaderViewController: WKNavigationDelegate {
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+
+        if navigationAction.navigationType == .linkActivated {
+            if url.scheme == EPUBURLSchemeHandler.scheme {
+                let targetPath = EPUBURLSchemeHandler.archivePath(from: url)
+                let fragment = url.fragment?.removingPercentEncoding
+                if let targetSpine = archive.spineIndex(forPath: targetPath) {
+                    if targetSpine == currentChapterIndex {
+                        if let fragment {
+                            pushCurrentLocationToBackStack()
+                            scrollToFragment(fragment)
+                            emitSnapshot()
+                        }
+                    } else {
+                        loadChapter(
+                            index: targetSpine,
+                            targetProgress: 0.0,
+                            fragment: fragment,
+                            transition: .none,
+                            recordBackStack: true
+                        )
+                    }
+                }
+                decisionHandler(.cancel)
+                return
+            }
+
+            if url.scheme == "http" || url.scheme == "https" || url.scheme == "mailto" {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+        }
+
+        decisionHandler(.allow)
+    }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let expectedGeneration = chapterLoadGeneration
+        guard !isChapterReady else { return }
+
+        webView.evaluateJavaScript("Boolean(window.__taiyakuReader)") { [weak self] result, _ in
+            guard let self,
+                  self.chapterLoadGeneration == expectedGeneration,
+                  !self.isChapterReady
+            else {
+                return
+            }
+            if (result as? Bool) != true {
+                self.recoverFromFailedOrUnbridgedLoad(notice: nil)
+                return
+            }
+            // Bridge is present and posts "ready" on the next animation frame; arm a short failsafe
+            // so a stalled rAF cannot permanently freeze interaction or strand a snapshot.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(450))
+                guard let self,
+                      self.chapterLoadGeneration == expectedGeneration,
+                      !self.isChapterReady
+                else {
+                    return
+                }
+                self.recoverFromFailedOrUnbridgedLoad(notice: nil)
+            }
+        }
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(error)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleNavigationFailure(error)
+    }
+}
+
+// MARK: - UIScrollViewDelegate
+
+extension BookReaderViewController: UIScrollViewDelegate {
+    public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        expectedAnimatedOffsetX = nil
+        removePageFlipSnapshot()
+        guard isChapterReady, preferences.layoutMode == .paged else { return }
+        // If interrupting an in-flight deceleration from a rapid swipe, keep `currentPageInChapter`
+        // (already updated to that swipe's target page in `scrollViewWillEndDragging`).
+        if !scrollView.isDecelerating {
+            dragStartPage = BookChapterBoundaryDetector.pageIndex(
+                forOffsetX: Double(scrollView.contentOffset.x),
+                viewportWidth: Double(webView.bounds.width),
+                contentWidth: Double(scrollView.contentSize.width),
+                pageCount: currentPagesInChapter
+            )
+            currentPageInChapter = dragStartPage
+        } else {
+            dragStartPage = currentPageInChapter
+        }
+    }
+
+    public func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard isChapterReady, preferences.layoutMode == .paged else { return }
+
+        let action = BookChapterBoundaryDetector.resolveEndDragging(
+            dragStartPage: dragStartPage,
+            pageCount: currentPagesInChapter,
+            viewportWidth: Double(webView.bounds.width),
+            contentWidth: Double(scrollView.contentSize.width),
+            contentOffsetX: Double(scrollView.contentOffset.x),
+            targetOffsetX: Double(targetContentOffset.pointee.x),
+            velocityX: Double(velocity.x)
+        )
+
+        switch action {
+        case .nextChapter:
+            DispatchQueue.main.async { [weak self] in
+                self?.turnToNextChapter()
+            }
+        case .previousChapter:
+            DispatchQueue.main.async { [weak self] in
+                self?.turnToPreviousChapter(landAtEnd: true)
+            }
+        case .stayInChapter(let targetPage):
+            if targetPage != currentPageInChapter {
+                currentPageInChapter = targetPage
+                updateProgressFromCurrentPage()
+            }
+        }
+    }
+
+    public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        syncMetricsFromScrollOffset()
+    }
+
+    public func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        if let expected = expectedAnimatedOffsetX {
+            expectedAnimatedOffsetX = nil
+            if abs(scrollView.contentOffset.x - expected) > 2 {
+                // Snap cleanly to the intended page boundary if WKScrollView settled off-grid.
+                scrollView.setContentOffset(CGPoint(x: expected, y: 0), animated: false)
+            }
+        }
+        syncMetricsFromScrollOffset()
+    }
+
+    public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate {
+            syncMetricsFromScrollOffset()
+        }
+    }
+}
+#endif

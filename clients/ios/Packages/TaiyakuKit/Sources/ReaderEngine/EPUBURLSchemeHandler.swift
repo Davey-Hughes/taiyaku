@@ -1,0 +1,222 @@
+#if canImport(UIKit)
+import ArchiveReader
+import CoreModels
+import Foundation
+import WebKit
+
+/// Serves EPUB archive entries directly from ZIP storage into `WKWebView` with zero disk extraction
+/// and injects the active typography/theme stylesheet before the first paint to prevent white flashes.
+@MainActor
+final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
+    private struct ResourcePayload: Sendable {
+        let data: Data
+        let contentType: String
+        let mimeType: String
+        let isHTMLDocument: Bool
+    }
+
+    nonisolated static let scheme = "taiyaku-epub"
+    nonisolated static let host = "book"
+    nonisolated static let spineQueryItemName = "taiyaku_spine"
+
+    private var archive: EPUBArchive
+    private(set) var archiveHost: String = UUID().uuidString.lowercased()
+    private var preferences: BookReaderPreferences
+    private var metrics: BookViewportMetrics
+    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var stoppedTasks: Set<ObjectIdentifier> = []
+
+    init(
+        archive: EPUBArchive,
+        preferences: BookReaderPreferences,
+        metrics: BookViewportMetrics
+    ) {
+        self.archive = archive
+        self.preferences = preferences
+        self.metrics = metrics
+        super.init()
+    }
+
+    func update(
+        archive: EPUBArchive? = nil,
+        preferences: BookReaderPreferences? = nil,
+        metrics: BookViewportMetrics? = nil
+    ) {
+        if let archive {
+            self.archive = archive
+            self.archiveHost = UUID().uuidString.lowercased()
+        }
+        if let preferences { self.preferences = preferences }
+        if let metrics { self.metrics = metrics }
+    }
+
+    nonisolated static func url(forArchivePath path: String, host: String = host) -> URL {
+        let segments = path
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { segment -> String in
+                String(segment).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(segment)
+            }
+        let joined = segments.joined(separator: "/")
+        return URL(string: "\(scheme)://\(host)/\(joined)") ?? URL(string: "\(scheme)://\(host)/")!
+    }
+
+    /// Builds the top-level URL loaded for an EPUB spine item, marking non-HTML spine entries
+    /// (such as SVG or raster cover pages) so subresource `<img>` fetches are never wrapped.
+    nonisolated static func spineURL(for item: EPUBSpineItem, host: String = host) -> URL {
+        let base = url(forArchivePath: item.path, host: host)
+        let inferredMime = EPUBArchive.mimeType(forPath: item.path).lowercased()
+        if inferredMime == "application/xhtml+xml" || inferredMime == "text/html" {
+            return base
+        }
+        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        var queryItems = components?.queryItems ?? []
+        queryItems.append(URLQueryItem(name: spineQueryItemName, value: "1"))
+        components?.queryItems = queryItems
+        return components?.url ?? base
+    }
+
+    nonisolated static func isTopLevelSpineRequest(_ url: URL) -> Bool {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+            return false
+        }
+        return items.contains { $0.name == spineQueryItemName && $0.value == "1" }
+    }
+
+    nonisolated static func archivePath(from url: URL) -> String {
+        var path = url.path
+        while path.hasPrefix("/") {
+            path.removeFirst()
+        }
+        return path
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        let taskID = ObjectIdentifier(urlSchemeTask)
+        stoppedTasks.remove(taskID)
+
+        guard let requestURL = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(
+                NSError(domain: "EPUBURLSchemeHandler", code: 400, userInfo: [NSLocalizedDescriptionKey: "Missing URL"])
+            )
+            return
+        }
+
+        let path = Self.archivePath(from: requestURL)
+        let isTopLevelSpine = Self.isTopLevelSpineRequest(requestURL)
+        let currentArchive = archive
+        let currentHost = requestURL.host ?? archiveHost
+        let currentPrefs = preferences
+        let currentMetrics = metrics
+
+        activeTasks[taskID] = Task(priority: .userInitiated) { [weak self] in
+            do {
+                let payload = try await Self.buildPayload(
+                    archive: currentArchive,
+                    host: currentHost,
+                    path: path,
+                    isTopLevelSpine: isTopLevelSpine,
+                    preferences: currentPrefs,
+                    metrics: currentMetrics
+                )
+
+                guard let self else { return }
+                guard !self.shouldAbortTask(taskID) else { return }
+
+                let response = HTTPURLResponse(
+                    url: requestURL,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": payload.contentType,
+                        "Content-Length": "\(payload.data.count)",
+                        "Cache-Control": payload.isHTMLDocument ? "no-store" : "max-age=3600",
+                    ]
+                ) ?? URLResponse(
+                    url: requestURL,
+                    mimeType: payload.mimeType,
+                    expectedContentLength: payload.data.count,
+                    textEncodingName: payload.isHTMLDocument ? "utf-8" : nil
+                )
+
+                urlSchemeTask.didReceive(response)
+                guard !self.shouldAbortTask(taskID) else { return }
+                urlSchemeTask.didReceive(payload.data)
+                guard !self.shouldAbortTask(taskID, removeActive: true) else { return }
+                urlSchemeTask.didFinish()
+            } catch {
+                guard let self else { return }
+                guard !self.shouldAbortTask(taskID, removeActive: true) else { return }
+                urlSchemeTask.didFailWithError(error)
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
+        let taskID = ObjectIdentifier(urlSchemeTask)
+        if let task = activeTasks.removeValue(forKey: taskID) {
+            stoppedTasks.insert(taskID)
+            task.cancel()
+        }
+    }
+
+    private func shouldAbortTask(_ taskID: ObjectIdentifier, removeActive: Bool = false) -> Bool {
+        let wasStopped = stoppedTasks.remove(taskID) != nil
+        if removeActive || wasStopped || Task.isCancelled {
+            activeTasks.removeValue(forKey: taskID)
+        }
+        return Task.isCancelled || wasStopped
+    }
+
+    private nonisolated static func buildPayload(
+        archive: EPUBArchive,
+        host: String,
+        path: String,
+        isTopLevelSpine: Bool,
+        preferences: BookReaderPreferences,
+        metrics: BookViewportMetrics
+    ) async throws -> ResourcePayload {
+        let rawData = try await archive.resourceData(forPath: path)
+        let mime = EPUBArchive.mimeType(forPath: path)
+        let isHTMLDocument = mime == "application/xhtml+xml" || mime == "text/html"
+
+        if isHTMLDocument || isTopLevelSpine {
+            let htmlString: String
+            if isHTMLDocument {
+                htmlString = BookThemeCSSGenerator.decodeText(rawData) ?? ""
+            } else {
+                htmlString = BookThemeCSSGenerator.makeNonHTMLSpineDocument(
+                    data: rawData,
+                    mimeType: mime,
+                    rawResourceURL: Self.url(forArchivePath: path, host: host)
+                )
+            }
+            let css = BookThemeCSSGenerator.makeCSS(
+                preferences: preferences,
+                metrics: metrics
+            )
+            let script = BookThemeCSSGenerator.makeBridgeScript(
+                viewportWidth: metrics.width,
+                isPaged: preferences.layoutMode == .paged
+            )
+            let injected = BookThemeCSSGenerator.injectReaderAssets(
+                into: htmlString,
+                css: css,
+                script: script
+            )
+            return ResourcePayload(
+                data: Data(injected.utf8),
+                contentType: "text/html; charset=utf-8",
+                mimeType: isHTMLDocument ? mime : "text/html",
+                isHTMLDocument: true
+            )
+        }
+
+        return ResourcePayload(
+            data: rawData,
+            contentType: mime,
+            mimeType: mime,
+            isHTMLDocument: false
+        )
+    }
+}
+#endif
