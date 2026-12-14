@@ -459,10 +459,13 @@ impl Helper {
     }
 
     /// Kills the helper and waits for it, so that no process is left
-    /// behind; its exit status, where it reads.
+    /// behind; its exit status, where it reads. The signal goes before its
+    /// stdin closes: a helper exits cleanly at the end of its stdin, and a
+    /// clean exit would read as its making way rather than its being killed
+    /// (O891).
     fn kill(&mut self) -> Option<ExitStatus> {
-        drop(self.stdin.take());
         let _ = self.child.kill();
+        drop(self.stdin.take());
         self.child.wait().ok()
     }
 }
