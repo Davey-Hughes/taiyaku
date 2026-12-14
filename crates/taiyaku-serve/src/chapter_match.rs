@@ -19,7 +19,7 @@ use crate::volume_match::{Entry, LONG_RUN, page_entries, same, votes};
 /// [`FLOOR`](taiyaku_library::chapter_matches::FLOOR) is looked up again: a
 /// pair under the floor is never stored, so a floor lowered alone would leave
 /// a marked chapter's pairs between the two floors unstored.
-pub const CHAPTER_SCORER_VERSION: u32 = 1;
+pub const CHAPTER_SCORER_VERSION: u32 = 2;
 
 /// How many of a chapter's leaders are scored. More than a volume's
 /// [`LEADERS`](crate::volume_match::LEADERS): a chapter's pages sit in every

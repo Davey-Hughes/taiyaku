@@ -1315,11 +1315,17 @@ export function LibraryPage({
       {library.works === 0 && library.books > 0 && (
         <p className="no-readable">
           No readable files yet: its scans found{' '}
-          {count(
-            library.books,
-            'PDF or fixed-layout EPUB file',
-            'PDF or fixed-layout EPUB files',
-          )}
+          {library.reads_pdf
+            ? count(
+                library.books,
+                'fixed-layout EPUB file',
+                'fixed-layout EPUB files',
+              )
+            : count(
+                library.books,
+                'PDF or fixed-layout EPUB file',
+                'PDF or fixed-layout EPUB files',
+              )}
           , and reading those arrives with the books work. A rescan is all this
           library will need then.
         </p>

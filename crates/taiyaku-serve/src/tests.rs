@@ -1311,12 +1311,13 @@ async fn serve_caches_covers_and_tiles_under_the_resolved_root() {
     // Read before the assertions, so a failing one still leaves no server
     // running. The temp tree is `fixture`'s business: it goes when this
     // function returns *or* unwinds, so a failing assertion does not leak it.
-    let expected_cover = crate::cover::cache_path(&cache.join("covers"), &sha);
+    let expected_cover = crate::cover::cache_path(&cache.join("covers"), &sha, None);
     let expected_tile = crate::cover::thumb_cache_path(
         &cache.join("thumbs"),
         &sha,
         0,
         crate::cover::THUMB_LONG_EDGE,
+        None,
     );
     let cover_cached = expected_cover.is_file();
     let tile_cached = expected_tile.is_file();
@@ -1443,8 +1444,8 @@ async fn serve_sweeps_a_live_library_s_cache_once_it_is_listening() {
     drop(probe);
     let cache = fixture.path().join("cache");
     let covers = cache.join("covers");
-    let unheld = crate::cover::cache_path(&covers, &"0123456789abcdef".repeat(4));
-    let held = crate::cover::cache_path(&covers, &digest);
+    let unheld = crate::cover::cache_path(&covers, &"0123456789abcdef".repeat(4), None);
+    let held = crate::cover::cache_path(&covers, &digest, None);
     std::fs::create_dir_all(&covers).expect("makes the covers directory");
     std::fs::write(&unheld, b"x").expect("plants an unheld cover");
     std::fs::write(&held, [0; 100]).expect("plants the member's cover");
@@ -1511,5 +1512,25 @@ async fn every_connection_the_listener_accepts_is_sent_without_delay() {
             accepted.nodelay().unwrap(),
             "an accepted connection has TCP_NODELAY set"
         );
+    }
+}
+
+taiyaku_read::pdf_helper_entry!();
+
+/// A PDF this crate's tests copy is read by a real helper started as this
+/// test binary, whose `__pdf-helper` is no subcommand. A build that reads no
+/// PDF refuses the copy, naming the feature it was built without.
+#[test]
+fn a_pdf_reads_through_this_test_binarys_helper() {
+    use taiyaku_read::test_support::{TempDir, copy_pdf_fixture, pdf_helpers_started};
+    let dir = TempDir::new("serve-pdf-helper");
+    let path = copy_pdf_fixture("colours.pdf", &dir.join("colours.pdf"));
+    let pages = taiyaku_read::member_pages(&path);
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(pages, Ok(5));
+        assert_eq!(pdf_helpers_started(&path), 1);
+    } else {
+        let error = pages.unwrap_err();
+        assert!(error.contains("pdf-hayro"), "{error}");
     }
 }

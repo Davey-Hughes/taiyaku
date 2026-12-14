@@ -1764,9 +1764,54 @@ async fn a_book_image_for_an_account_that_may_not_stream_is_refused() {
     );
 }
 
+/// O861's answer: `archive_page` and `archive_page_at` are never asked a
+/// PDF's entry by name, so neither parses a whole PDF only to refuse it. The
+/// image route is their only caller outside `taiyaku-read`, and a PDF never
+/// reaches its ask: one the scan read as a PDF is no book edition, and one the
+/// scan read as a book that is a PDF by now fails `read` as an EPUB first. No helper starts for it either way, in
+/// any build. Held as a scan holds it rather than scanned, since a scan's
+/// count would start a helper of its own.
+#[tokio::test]
+async fn the_book_route_refuses_a_pdf_before_reading_any_entry_by_name() {
+    for (format, said) in [
+        ("pdf", "work `t` has no book edition `en`"),
+        (
+            "epub-reflow",
+            "image 0 of `en` of `t` could not be read; the server's log says why",
+        ),
+    ] {
+        let tmp = crate::test_support::Fixture::new(&format!("book-image-pdf-{format}"));
+        let pdf = taiyaku_read::test_support::copy_pdf_fixture("colours.pdf", &tmp.join("v01.pdf"));
+        let response = image(
+            &one_file_read_as(&tmp, "v01.pdf", format),
+            reader(),
+            ("en", "0"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "read as {format}");
+        assert_eq!(
+            crate::test_support::body_string(response).await,
+            said,
+            "read as {format}"
+        );
+        assert_eq!(
+            taiyaku_read::test_support::pdf_helpers_started(&pdf),
+            0,
+            "read as {format}: no helper opened the PDF"
+        );
+    }
+}
+
 /// A work, slug `t`, of one book edition, `en`, the EPUB `dir/{file}`, held
 /// as a scan holds it.
 fn one_book(dir: &std::path::Path, file: &str) -> Arc<crate::ServeState> {
+    one_file_read_as(dir, file, "epub-reflow")
+}
+
+/// A work, slug `t`, of one edition, `en`, the file `dir/{file}`, held as a
+/// scan holds one it read as `format`, a format token.
+fn one_file_read_as(dir: &std::path::Path, file: &str, format: &str) -> Arc<crate::ServeState> {
     let path = dir.join(file);
     let sha256 = crate::test_support::sha256_of(&path);
     let encoded_path = serde_json::to_string(&path).unwrap();
@@ -1784,7 +1829,7 @@ fn one_book(dir: &std::path::Path, file: &str) -> Arc<crate::ServeState> {
     ))
     .unwrap();
     let mut state = crate::test_support::state(dir);
-    crate::test_support::held_as_scanned(&state.library, dir, &sidecar, &[(file, "epub-reflow")]);
+    crate::test_support::held_as_scanned(&state.library, dir, &sidecar, &[(file, format)]);
     state.works = crate::Works::fixed(vec![crate::Work::new(
         "t".into(),
         dir.join("taiyaku.json"),

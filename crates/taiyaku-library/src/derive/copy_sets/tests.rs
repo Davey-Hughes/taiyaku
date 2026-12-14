@@ -2117,6 +2117,7 @@ fn a_file(digest: &str, path: &str) -> Candidate {
         format: taiyaku_read::Format::Zip,
         chapter: None,
         place: None,
+        layout: None,
         part: None,
         title: None,
         kind: None,

@@ -2230,10 +2230,10 @@ fn rescanning_an_aligned_work_does_not_erase_its_sidecar_path() {
 ///
 /// `derive::write_work` names the work after the thing on disk —
 /// `title_of` takes the last component of the hub member's path when no rule
-/// captured a title — sets `Direction::RightToLeft` unconditionally, because
-/// neither `root` nor `rule` carries a reading direction to set, and labels
-/// every edition with its own key, because neither carries a display name
-/// either. A scan's `work` block and its labels are therefore *different
+/// captured a title — sets `Direction::RightToLeft` for these CBZs, because
+/// neither `root` nor `rule` carries a reading direction to set and only a
+/// PDF declares its own, and labels every edition with its own key, because
+/// neither carries a display name either. A scan's `work` block and its labels are therefore *different
 /// values*, not the document's own carried through.
 fn as_scanned(doc: &taiyaku_core::Sidecar) -> taiyaku_core::Sidecar {
     let mut scan = doc.clone();
@@ -2728,5 +2728,61 @@ fn a_work_whose_spoke_edition_disappeared_still_projects_and_serves_its_hub() {
         held.trust("raw", "raw"),
         Some(taiyaku_core::Verdict::Sound),
         "and the hub still answers for itself"
+    );
+}
+
+/// Every page flag on `work_id`'s editions as `(kind, page)`, in that order.
+fn page_flags(conn: &Connection, work_id: i64) -> Vec<(String, i64)> {
+    conn.prepare(
+        "SELECT page_flag.kind, page_flag.page FROM page_flag
+         JOIN edition ON edition.id = page_flag.edition_id
+         WHERE edition.work_id = ?1 ORDER BY page_flag.kind, page_flag.page",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    })
+    .expect("reads the page flags")
+}
+
+/// A scan's document gives a PDF edition the spreads its files' page boxes
+/// read (spec §8), and the import writes them only where the edition holds no
+/// spread flag (O76, O121): a new work takes them, an edition holding a spread
+/// of its own keeps that alone, and one holding only a credit takes them
+/// beside it.
+#[test]
+fn a_scan_writes_a_pdf_editions_spreads_only_where_it_holds_none() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let flagged = |hub_sha: &str, spreads: Vec<u32>, credits: Vec<u32>| {
+        let mut doc = doc(hub_sha);
+        let raw = doc.editions.get_mut("raw").expect("the hub edition");
+        (raw.spreads, raw.credits) = (spreads, credits);
+        doc
+    };
+    let held = |hub_sha: &str, spreads: Vec<u32>, credits: Vec<u32>| {
+        let path = format!("/{hub_sha}/taiyaku.json");
+        sidecar(&conn, &flagged(hub_sha, spreads, credits), Path::new(&path))
+            .expect("a document flags it")
+    };
+    let new = scanned(&conn, &flagged("aa", vec![1], Vec::new()), None).expect("a new work");
+    let works = [
+        new,
+        held("bb", vec![3], Vec::new()),
+        held("cc", Vec::new(), vec![0]),
+    ];
+
+    for hub_sha in ["bb", "cc"] {
+        scanned(&conn, &flagged(hub_sha, vec![1], Vec::new()), None).expect("rescan");
+    }
+
+    let flag = |kind: &str, page: i64| (kind.to_string(), page);
+    assert_eq!(
+        works.map(|id| page_flags(&conn, id)),
+        [
+            vec![flag("spread", 1)],
+            vec![flag("spread", 3)],
+            vec![flag("credit", 0), flag("spread", 1)]
+        ]
     );
 }

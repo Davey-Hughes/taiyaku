@@ -435,6 +435,22 @@ describe('LibraryPage', () => {
     expect(empty.host.querySelector('.no-readable')).toBeNull()
   })
 
+  it('names only what the build reads none of: no PDF where it reads PDFs', async () => {
+    const said = async (over: Partial<api.Library>) =>
+      (await shown(manga({ works: 0, ...over }))).host.querySelector(
+        '.no-readable',
+      )?.textContent
+    expect(await said({ books: 2, reads_pdf: true })).toContain(
+      'its scans found 2 fixed-layout EPUB files,',
+    )
+    expect(await said({ books: 1, reads_pdf: true })).toContain(
+      'its scans found 1 fixed-layout EPUB file,',
+    )
+    expect(await said({ books: 2, reads_pdf: false })).toContain(
+      'its scans found 2 PDF or fixed-layout EPUB files,',
+    )
+  })
+
   it('renames by id and reloads', async () => {
     vi.mocked(api.renameLibrary).mockResolvedValue({
       id: 7,

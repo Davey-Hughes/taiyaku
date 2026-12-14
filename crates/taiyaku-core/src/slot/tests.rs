@@ -125,6 +125,66 @@ fn an_all_landscape_edition_takes_its_baseline_from_the_halved_median() {
     );
 }
 
+/// A near-square page is one page, though an edition of nothing else has no
+/// portrait page and every page of it doubles its halved median: xkcd volume
+/// 0's first seven page boxes, and a square advertisement's.
+#[test]
+fn a_near_square_page_in_an_edition_of_landscape_pages_is_not_a_spread() {
+    let xkcd = vec![
+        (63000, 61200),
+        (63000, 61200),
+        (67536, 64800),
+        (72900, 70200),
+        (67536, 64800),
+        (67536, 64800),
+        (67536, 64800),
+    ];
+    let square = vec![(56038, 55884); 8];
+
+    assert_eq!(
+        [spread_flags(&xkcd), spread_flags(&square)],
+        [vec![false; 7], vec![false; 8]]
+    );
+}
+
+/// Two portrait pages scanned side by side are clearly wide: a book's interior
+/// whose covers are half as wide, and a directory scanned two pages an image.
+#[test]
+fn an_edition_of_two_up_scans_is_still_all_spreads() {
+    let companion = vec![
+        (93543, 68882),
+        (93543, 68882),
+        (93543, 69249),
+        (93543, 68882),
+    ];
+    let directory = vec![(122400, 79200); 4];
+
+    assert_eq!(
+        [spread_flags(&companion), spread_flags(&directory)],
+        [vec![true; 4], vec![true; 4]]
+    );
+}
+
+/// With no portrait page, a page exactly 1.2 times as wide as tall is a spread
+/// and one a thousandth narrower is not, though both double the halved median.
+#[test]
+fn a_page_exactly_clearly_wide_is_a_spread_and_one_just_narrower_is_not() {
+    assert_eq!(
+        spread_flags(&[(1200, 1000), (1199, 1000)]),
+        vec![true, false]
+    );
+}
+
+/// Where there is a portrait page, doubling alone decides: two narrow pages
+/// side by side can be near square.
+#[test]
+fn an_edition_with_a_portrait_page_judges_a_near_square_page_by_doubling_alone() {
+    let narrow = (600, 1000);
+    let mixed = vec![narrow, narrow, (1180, 1000), narrow];
+
+    assert_eq!(spread_flags(&mixed), vec![false, false, true, false]);
+}
+
 /// Real measurements, all of them. The wide pages that are spreads and the
 /// wide page that is not have to come out on opposite sides of this.
 #[test]

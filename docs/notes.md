@@ -31562,7 +31562,7 @@ Given on 2026-11-19, before the plan was written:
   review), so a zip named `X.cb7` is sent as `X.cbz`. This closes O295, a
   download typed by its name, which the plan did not name and the
   whole-branch review found fixed
-  (`download::tests::rar_members::a_misnamed_passthrough_is_typed_and_named_by_what_the_scan_read`).
+  (`download::tests::member_formats::a_misnamed_passthrough_is_typed_and_named_by_what_the_scan_read`).
 - **D7.** A generated download takes a RAR page's CRC32 and size from its
   header where the header declares a CRC32.
 - **D8.** The fingerprint pass's renumber rule binds the signature of every
@@ -31590,7 +31590,7 @@ base, keeps every package's copyright file and no other doc file, and
   with the zip type, and a RAR member already in the store, or in a work
   imported from its document, is still passed through as a RAR named `.cbr`,
   since passing it through reads none of it
-  (`download::tests::rar_members::a_member_no_scan_holds_is_typed_by_a_sniff`
+  (`download::tests::member_formats::a_member_no_scan_holds_is_typed_by_a_sniff`
   runs in both builds).
 - **D9's line is expected in test output.** It goes to stderr, so the output
   of `taiyaku-library`'s and `taiyaku-serve`'s tests carries such lines for
@@ -38997,6 +38997,8 @@ section credit hayro, the Foxit fonts and the Adobe CMaps.
   `inventory`'s `rows` collect it the same way, so once PR 2 admits PDFs
   a PDF copy would fail a whole duplicates or inventory run; PR 2 must skip
   such a copy.
+  *Corrected under "PDF reading PR 2: the system (2026-12-14)", departure 5:
+  admission never reaches either, so PR 2 changes neither.*
   `reader_signature("pdf")` gives
   `pdf:hayro-0.10.0:r1:jpeg90:1024-2400-4096:q256mp` in a build with the
   feature and nothing without it. The owner's deployment is to run with
@@ -40209,3 +40211,209 @@ size (`serve_page`, then `cover::cached_or_generated_page` at
   the first page of its member and passing 0 for the offset would change
   nothing. A member that could start partway into its file would need that
   test.
+
+## PDF reading PR 2: the system (2026-12-14)
+
+PR 2 lets a build with the `pdf-hayro` feature, the container image among
+them, admit PDF editions: `Format::PAGED` holds `Format::Pdf` in such a
+build, so a library scans, derives, serves and downloads a PDF as a paged
+edition, its pages drawn by PR 1's backend in O862's helpers. The spec is
+`docs/superpowers/specs/2026-12-09-pdf-reading-design.md`, amended for what
+PR 2 built, and the plan `docs/superpowers/plans/2026-12-13-pdf-reading-pr2.md`.
+The evidence this section cites is under
+`~/.local/state/agents/taiyaku/pdf-reading-pr2/evidence/pr2/` (E below), not
+committed. It closes O861 and opens O886, O892, O893 and O897.
+
+### The departures, as ruled
+
+The plan's pre-flight named eight departures from the spec. On 2026-12-13
+the owner approved every departure as recommended and answered its three
+questions: the layout read at the scan (Q1), the revalidated PDF images
+accepted for PR 2 with O886 opened (Q2), and O861 closed (Q3).
+
+1. **Migration 045 frees the PDF rows earlier builds stamped.** Since #408 the
+   container image built with `pdf-hayro` while `Format::PAGED` held no PDF,
+   so every scan stored each PDF with no count under the PDF signature, which
+   a scan reads as counted and never counts again while the file stands. The
+   migration sets `counted_by` to NULL where `format = 'pdf'` and `pages` is
+   NULL, so the first scan after the upgrade counts each PDF and reads its
+   layout.
+2. **The layout is read at the scan, with the count, and stored** (Q1).
+   `taiyaku_read::count_member` gives a PDF's count and its layout, its pages'
+   boxes and whether it declares `/R2L`, from one helper; the scan stores the
+   direction and the spreads in `scan_entry.layout` as JSON, beside a
+   `held_layout` held, moved and cleared where `held_title` is (O320). Derive
+   reads the stored layout and opens no PDF to learn it, so an early pass
+   still opens no file (O314) and a work left as it stands takes no write
+   lock (O272). A full derive still reads a PDF's bytes to hash them, and
+   opens a PDF that is one of an edition's copies to measure its page height.
+   Spread flags are decided per file, `spread_flags` over that file's boxes
+   alone, and moved by the pages of the members before it
+   (`layout::edition_spreads`). A new work of PDFs alone reads right to left
+   only where each declares it does, and left to right otherwise
+   (`layout::reading_of`).
+3. **The web's own `?v=` stays untagged** (Q2). A PDF's cached pages and
+   tiles, their `ETag`s and the server's versions of them carry the render
+   tag, but the reader builds a page's and a tile's `?v=` from `/api/me`'s
+   `asset_versions`, so those images are sent `private, no-cache` and
+   revalidated: O886.
+4. **The full-size page `ETag` carries the tag**, `{sha256}-p{offset}-x{tag}`,
+   since a full-size PDF page is a render too (O106).
+5. **No change to `signature.rs`, `duplicates` or `inventory`.** This
+   corrects "What PR 2 needs to know" under "PDF reading PR 1: the backend",
+   above, which said that once PR 2 admitted PDFs a PDF copy would fail a
+   whole duplicates or inventory run, so PR 2 must skip such a copy.
+   Admission never reaches them: `duplicates` takes its copies from the
+   command line and `inventory::walk` keeps only directories of page images,
+   so neither reads `PAGED`, and a PDF named to `duplicates` is refused with
+   `member_page_sizes`' sentence, as it was before PR 2.
+6. **Tests that used a stub PDF to mean "a format nothing reads" use a 7-Zip
+   file**, which no build reads, so they keep their meaning once PDFs are
+   admitted. Where a test counts the books a build cannot read
+   (`libraries::books`), which counts no 7-Zip file, the PDF became a
+   fixed-layout EPUB instead, counted in every build: `guide.pdf` in
+   `scan/tests.rs`, and PDF rows in three older tests in
+   `libraries/tests.rs` and `libraries_api/tests.rs`. That `books` counts a
+   PDF only where the build reads none has a test of its own,
+   `books_counts_a_pdf_only_where_this_build_reads_none`.
+7. **Two test hooks in `taiyaku-read`'s `test_support`**, below.
+8. **O861 is answered** (Q3), below.
+
+The builder's choices the spec left open: a whole-edition download holding a
+PDF beside other members is refused with a 404, as a directory member's is,
+saying "member {ordinal} of `{edition}` is a PDF, and a PDF is not packed into
+a whole edition's download; download each member on its own instead", and
+OPDS keeps offering that edition's acquisition link. A PDF a busy machine left
+uncounted keeps no `counted_by`: the scan writes "taiyaku: the scan will try a
+file again next time: {why}" beside the existing "taiyaku: the scan left a file
+uncounted: {why}", and the scan report lists the file under "Pages could not
+be counted" until a scan counts it.
+
+Rulings made in the build:
+
+- **A count whose layout job fails is stored as its open's failure would be.**
+  A memory stop on a helper's first job and a refusal are the file's own
+  doing, so the file is stored unreadable; a deadline, any other death, a
+  helper short of room and one that made way leave it to the next scan.
+  Otherwise such a file would start a helper and log at every scan.
+- **A PDF whose count failed in a build that reads PDFs is counted neither as
+  a work nor among the Libraries page's unread books.** It is a broken file of
+  a readable format, reported under "Pages could not be counted" as a broken
+  CBZ is, so a library holding only such PDFs shows no "No readable files yet"
+  sentence.
+
+### The near-square rule (the owner's "1a", 2026-12-14)
+
+Task 10's real-material check found every page of xkcd volume 0 flagged a
+spread. Its pages are near-square, so its edition has no portrait page and
+`spread_flags` took the fallback of "Bug: an edition that is entirely spreads
+had no spreads detected", above, made for scans published two pages per
+image: an ordinary page is half the median, which each of xkcd's pages
+doubled. The owner ruled that in an edition with no portrait page a page
+counts as a spread only when it is clearly wide, at an aspect of about 1.2
+confirmed on real material, in every format. `E/t10b/aspects.md` set it at
+1.2 times as wide as it is tall (`CLEARLY_WIDE` in `taiyaku-core`'s
+`slot.rs`), from `pdfinfo` over the 11 PDF copies and the 223 NAS PDFs listed
+for the check, 234 files:
+
+- near-square single pages in an edition with no portrait page reach at most
+  1.118, a rules sheet in a Nintendo Power mailer; xkcd's are 1.029 to 1.042;
+- the narrowest two-up scan with no portrait page is One Piece volume 1's, a
+  CBZ in the corpus, at 1.270, the 1524×1200 above; on the NAS it is 1.545;
+- only two editions change: xkcd, from every page flagged to none, and one
+  square advertisement, from 8 pages to none. Wide single pieces stay flagged,
+  a mailer's and a business card's: no aspect tells them from a two-up scan.
+
+Both match scorers call `spread_flags` (`volume_match::slots`), so what they
+give changes, and by the rule each version's doc gives (the controller's
+ruling in the build) `SCORER_VERSION` and `CHAPTER_SCORER_VERSION` rise from
+1 to 2, and a deploy scores every fingerprinted volume and loose chapter once
+more at its first match pass.
+
+### Known limits
+
+- **A `taiyaku.json` that clears a PDF edition's spread flags gets the scan's
+  set back** at the next rewrite of its work: an empty stored set cannot tell
+  cleared by hand from never measured (`derive::unchanged`, `import.rs`'s
+  `Scope::Scan`).
+- **A real spread inside a near-square edition is not detected.** The
+  baseline stays half the median, so a spread twice as wide as a near-square
+  page is about four times it, past `is_spread`'s upper bound of 2.8.
+- **A render-version bump corrects stored layouts and editions holding no
+  spreads only.** Raising the render version in `reader_signature("pdf")`
+  counts every PDF again and renames its cached pages, but the scan writes a
+  PDF's spreads only onto an edition holding none, so one already holding
+  spreads keeps them (`layout::Layout::of`'s doc). A layout version stored
+  beside the layout, or a suffix on `counted_by`, would let a change to
+  `spread_flags` count every PDF again without renaming its cached pages and
+  `ETag`s.
+- **A PDF whose page count failed is not counted among the unread books**,
+  by the ruling above.
+- **OPDS still offers the acquisition link of a multi-member edition holding a
+  PDF**, which answers the refusal's 404.
+
+### The test hooks
+
+- `use_this_test_binary_as_pdf_helper` makes the test binary the program every
+  PDF helper starts as, run with only `tests::pdf_helper_process`, the test
+  the `pdf_helper_entry!` macro writes into a crate's `src/tests.rs`, and
+  `TAIYAKU_PDF_HELPER_TEST` set. `copy_pdf_fixture` and
+  `copy_padded_pdf_fixture` call it; each copy is its test's own, so its stamp
+  and `pdf_helpers_started` count that test's helpers alone.
+- `pdf_opens_under(dir, opens)` has the helper started to open a file under a
+  test's own directory run out of time (`PdfOpens::TimeOut`) or of memory
+  (`PdfOpens::RunOutOfMemory`, on a padded copy), so the scan's rows for a
+  deadline and a memory death run through real helpers without touching a
+  limit another test reads.
+
+### O861's answer
+
+No caller asks a PDF for an entry by name through `archive_page` or
+`archive_page_at`. Their one caller outside `taiyaku-read`, the book image
+route (`book::get_book_image`), reads the member as an EPUB first
+(`book::read`): a file the scan read as a PDF is no book edition, and one the
+scan read as a book that is a PDF by now fails that read.
+`book::tests::the_book_route_refuses_a_pdf_before_reading_any_entry_by_name`
+holds both, with no helper started for the file; with `archive_page` asked
+before the read, its second case saw one helper start. A file replaced by a
+PDF after `book::read` succeeded on it as an EPUB still reaches
+`archive_page_in`, at the cost of one helper start.
+
+### What Task 10 measured
+
+A release build of the branch served a copy of the local test library with 11
+PDFs added, seven copied from the NAS, two fixtures and a copy set, read in
+the browser at 1440 × 900 and 390 × 844 (`E/t10/measurements.md`, the
+screenshots in `E/t10/shots/`). Every work opened and its pages turned, tiles
+and covers drew, `r2l.pdf` read right to left, and three pages beside
+`pdftoppm`'s matched by eye (`E/t10/compare/`). The browser's timings were
+read off the page with no log kept, so none is given here. From the logs, in
+`E/t10/`:
+
+- **The scan**: the first scan of the copies wrote no uncounted line
+  (`scan.stderr` holds only the database's path).
+- **Cache headers** (`cache-headers.txt`): a page or tile asked for under the
+  web's untagged `v` is sent `private, no-cache` under its tagged `ETag`; a
+  page asked for under a `v` with the tag, and a cover at its tagged address,
+  are sent immutable.
+- **Revalidations** (`requests-1.jsonl`): of the drive's 304s, 433 were page
+  and strip-tile images under the web's untagged `v`, 76 of pages and 357 of
+  tiles; covers drew none (O886).
+- **A one-member download**: Pikmin (2001) was sent as `application/pdf`
+  (`download-pikmin.headers`) with its file's sha256
+  (`download-sha256.txt`).
+- **Memory** (`rss-*.log`, the VmRSS of the server and its helpers summed at
+  each sample): paging Calvin and Hobbes, Dinomania and xkcd, 30 turns each,
+  peaked at 929 MiB under the default 1 GiB budget (`rss-cold-3.log`, 3
+  helpers) and at 954 MiB under `--pdf-memory 256M` (`rss-256m.log`, 41
+  helpers); the cold Library grid's ten covers peaked at 1,397 MiB
+  (`rss-covers.log`). So `--pdf-memory` bounds the helpers kept open between
+  page reads, not one read's peak, since a file over the budget still loads
+  whole for its turn, nor the server's own memory; the README says so.
+- **Two-page reading, in every format**: a spread is fetched at one cell's
+  size, Dinomania's page 4 at `w=1024` (`requests-1.jsonl`), and drawn across
+  both (O892): served at 1024×690 and drawn in a box 900 high, so at
+  900/690, about 1.30 times its size (read off the browser, no log kept;
+  `shots/06-1440-two-dinomania-fantagraphics-books-t2.png` is the record). In
+  right-to-left reading a page with no partner sits in the left cell (O893,
+  from `shots/04-r2l-two-t1-left-1440.png`).

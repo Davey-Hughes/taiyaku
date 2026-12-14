@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
 use super::frames::{self, MAX_FRAME, NotOpened, Reply, Request};
-use super::{Document, backend, draw_page, measure_height, opened};
+use super::{Document, backend, draw_page, measure_height, opened, read_layout};
 use crate::index_cache::FileStamp;
 
 /// Runs a helper on stdin and stdout: the hello, then each frame read handed
@@ -72,6 +72,7 @@ fn work(requests: &Receiver<Request>) {
                 Err(sentence) => Reply::Refused(sentence),
             },
             Request::Height(index) => Reply::Height(measure_height(&*doc, index as usize)),
+            Request::Layout => Reply::Layout(read_layout(&*doc)),
             Request::Open { .. } => give_up("a second file to open"),
         });
         // Memory freed after a page stays counted against the limit, so a

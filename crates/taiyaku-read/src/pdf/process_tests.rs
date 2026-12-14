@@ -1,20 +1,24 @@
 //! The server's side of one helper, against real helper processes: each is
 //! this test binary run again as [`helper_process`].
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use super::process::{
-    HELPER_TEST, Helper, HelperCommand, HelperReader, JobFailure, OpenFailure, helper_command,
-    helpers_started, start_reader,
+    HELPER_TEST, Helper, HelperCommand, HelperReader, JobFailure, Limit, OpenFailure,
+    helper_command, helpers_started, opening_as, start_reader,
 };
 use super::tests::until;
-use super::{Documents, Held, Limits, helper};
-use crate::CountFailure;
+use super::{Documents, Held, Limits, Reader, frames, helper};
 use crate::index_cache::FileStamp;
-use crate::test_support::{Drawn, PdfFixture, TempDir, drawn_on_main, pdf_fixture, sha256_hex};
+use crate::test_support::{
+    Drawn, PdfFixture, PdfOpens, TempDir, copy_padded_pdf_fixture, drawn_on_main, pdf_fixture,
+    sha256_hex,
+};
+use crate::{CountFailure, Counted, MemberLayout};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -119,21 +123,11 @@ const HEAVY_LIMITS: Limits = Limits {
 };
 
 /// Limits under which no helper has time to open its file.
-const NO_TIME_TO_OPEN: Limits = Limits {
-    open_deadline_base: Duration::ZERO,
-    open_deadline_per_gib: Duration::ZERO,
-    ..Limits::DEFAULT
-};
+const NO_TIME_TO_OPEN: Limits = opening_as(PdfOpens::TimeOut, Limits::DEFAULT);
 
 /// Limits under which a helper has no memory past its file's bytes, so
 /// [`padded`]'s copy does not open.
-const NO_ROOM: Limits = Limits {
-    process_base: 0,
-    parse_fixed: 0,
-    parse_percent_of_size: 0,
-    drawing_allowance: 0,
-    ..Limits::DEFAULT
-};
+const NO_ROOM: Limits = opening_as(PdfOpens::RunOutOfMemory, Limits::DEFAULT);
 
 /// The sentence of an open of the file at `path` stopped at [`NO_TIME_TO_OPEN`]'s
 /// deadline.
@@ -161,15 +155,11 @@ fn forgetting(limits: Limits) -> Limits {
     }
 }
 
-/// A copy of `colours.pdf` in `dir` with 8 MiB of blanks after its end: a
-/// file that opens under the usual limits and needs more than its own bytes
-/// to.
+/// [`copy_padded_pdf_fixture`]'s copy of `colours.pdf`, at `dir/padded.pdf`:
+/// a file that opens under the usual limits and needs more than its own
+/// bytes to.
 fn padded(dir: &TempDir) -> PathBuf {
-    let path = dir.join("padded.pdf");
-    let mut bytes = std::fs::read(pdf_fixture("colours.pdf").path).unwrap();
-    bytes.resize(bytes.len() + 8 * 1024 * 1024, b' ');
-    std::fs::write(&path, &bytes).unwrap();
-    path
+    copy_padded_pdf_fixture("colours.pdf", &dir.join("padded.pdf"))
 }
 
 /// A helper opens its file to the page count, draws every page to the JPEG
@@ -260,10 +250,13 @@ fn a_page_past_its_deadline_is_stopped_with_the_time_sentence() {
     let pid = helper.pid();
     assert_eq!(
         sized(helper.page(path, 1, limits.page_deadline)),
-        Err(JobFailure::Stopped(format!(
-            "{}: page 2 took longer than 0.2 s to draw, so taiyaku stopped it",
-            path.display()
-        )))
+        Err(JobFailure::Stopped(
+            Limit::Time,
+            format!(
+                "{}: page 2 took longer than 0.2 s to draw, so taiyaku stopped it",
+                path.display()
+            )
+        ))
     );
     assert!(!alive(pid), "{pid}");
     assert!(matches!(
@@ -290,7 +283,7 @@ fn a_page_past_the_memory_limit_is_stopped_with_the_memory_sentence() {
     let pid = fresh.pid();
     assert_eq!(
         sized(fresh.page(path, 1, deadline)),
-        Err(JobFailure::Stopped(sentence.clone()))
+        Err(JobFailure::Stopped(Limit::Memory, sentence.clone()))
     );
     assert!(!alive(pid), "{pid}");
     let (mut used, _) = Helper::open(&helper_command(), path, stamp, &HEAVY_LIMITS).unwrap();
@@ -875,6 +868,186 @@ fn a_scan_counts_a_pdf_in_a_helper() {
     assert_eq!(helpers_started(&path), 1);
 }
 
+/// A PDF counts with its layout: each page's box as it is shown, in
+/// hundredths of a point, a page `/Rotate` turns as wide as its MediaBox is
+/// high; and whether its catalog declares it reads right to left, which
+/// `/R2L` alone does.
+#[test]
+fn a_pdf_counts_with_its_layout() {
+    let dir = TempDir::new("count-with-layout");
+    let counted = |file: &str| crate::count_member(&copy(&dir, file));
+    let laid_out = |pages: u32, declares_right_to_left: bool, page_boxes: Vec<(u32, u32)>| {
+        Ok(Counted {
+            pages,
+            layout: Some(MemberLayout {
+                declares_right_to_left,
+                page_boxes,
+            }),
+        })
+    };
+    let single = (60000, 80000);
+    let double = (120000, 80000);
+    let wide = (240000, 80000);
+    assert_eq!(
+        counted("spreads.pdf"),
+        laid_out(
+            7,
+            false,
+            vec![single, single, double, single, wide, double, single]
+        )
+    );
+    assert_eq!(counted("r2l.pdf"), laid_out(3, true, vec![single; 3]));
+    assert_eq!(counted("l2r.pdf"), laid_out(3, false, vec![single; 3]));
+    assert_eq!(
+        counted("colours.pdf"),
+        laid_out(5, false, vec![(30000, 40000); 5])
+    );
+}
+
+/// A PDF's layout is read on the helper its count opened, so counting it
+/// starts no second helper.
+#[test]
+fn the_count_and_the_layout_take_one_helper() {
+    let dir = TempDir::new("count-and-layout-one-helper");
+    let path = copy(&dir, "colours.pdf");
+    let counted = crate::count_member(&path).unwrap();
+    let boxes = counted.layout.map(|layout| layout.page_boxes.len());
+    assert_eq!((counted.pages, boxes), (5, Some(5)));
+    assert_eq!(helpers_started(&path), 1);
+}
+
+/// A layout job stopped at its deadline makes the count one to try later, in
+/// the job's words, and leaves nothing remembered: the next count reads the
+/// file's layout from a fresh helper.
+#[test]
+fn a_count_whose_layout_job_stops_is_one_to_try_later() {
+    let dir = TempDir::new("count-layout-stopped");
+    let path = copy(&dir, "colours.pdf");
+    let stamp = FileStamp::of_path(&path).unwrap();
+    let cache = cache(Limits {
+        page_deadline: Duration::ZERO,
+        ..Limits::DEFAULT
+    });
+    assert_eq!(
+        cache.count(&path, stamp, &start_reader),
+        Err(OpenFailure::TryLater(format!(
+            "{}: reading its page sizes and reading direction took longer than 0 s, so taiyaku stopped it",
+            path.display()
+        )))
+    );
+    assert_eq!(cache.remembered_open(&path, stamp), None);
+    assert_eq!(cache.remembered_page(&path, stamp, 0), None);
+    cache.set_limits(Limits::DEFAULT);
+    let counted = cache
+        .count(&path, stamp, &start_reader)
+        .map(|(count, layout)| (count, layout.page_boxes.len()));
+    assert_eq!(counted, Ok((5, 5)));
+    assert_eq!(helpers_started(&path), 2);
+}
+
+/// A count whose layout job, its helper's first, dies of memory is refused
+/// as unreadable in the layout's memory sentence, as a memory death while
+/// the file opens is; one whose helper is killed any other way is one to try
+/// later.
+#[test]
+fn a_count_whose_layout_job_dies_of_memory_is_unreadable() {
+    let dir = TempDir::new("count-layout-memory");
+    let path = copy(&dir, "colours.pdf");
+    let stamp = FileStamp::of_path(&path).unwrap();
+    let counted = |death: &str| {
+        let opener = |path: &Path, stamp: FileStamp, limits: &Limits, known: Option<usize>| {
+            let command = dies_at_its_first_job(death);
+            let reader = HelperReader::open(command, path, stamp, limits, known)?;
+            Ok(Box::new(reader) as Box<dyn Reader>)
+        };
+        cache(Limits::DEFAULT)
+            .count(&path, stamp, &opener)
+            .map(|_| ())
+    };
+    let layout = |what: &str| {
+        format!(
+            "{}: reading its page sizes and reading direction {what}",
+            path.display()
+        )
+    };
+    let out_of_memory =
+        "ulimit -c 0; echo 'memory allocation of 64 bytes failed' >&2; kill -s ABRT $$";
+    assert_eq!(
+        [counted(out_of_memory), counted("kill -s KILL $$")],
+        [
+            Err(OpenFailure::Unreadable(layout(
+                "needed more memory than taiyaku allows, so taiyaku stopped it"
+            ))),
+            Err(OpenFailure::TryLater(layout(
+                "stopped its reader unexpectedly"
+            ))),
+        ]
+    );
+}
+
+/// A stand-in helper run by `sh`: it greets as this build, opens any file
+/// as one page, and dies at its first job by running `death`.
+fn dies_at_its_first_job(death: &str) -> HelperCommand {
+    let script = format!(
+        "skip() {{ n=$(head -c 4 | od -An -tu4); head -c $n >/dev/null; }}; \
+         printf '%s' \"$1\"; skip; printf '\\005\\000\\000\\000C\\001\\000\\000\\000'; \
+         skip; {death}"
+    );
+    let hello = frames::hello();
+    let args = ["-c", script.as_str(), "sh", hello.as_str()].map(OsString::from);
+    HelperCommand::new("sh".into(), args.to_vec())
+}
+
+/// A layout job whose helper aborts at its memory limit is stopped with the
+/// layout's memory sentence, the job being the helper's first; one whose
+/// helper dies any other way stopped its reader unexpectedly.
+#[test]
+fn a_layout_job_whose_helper_dies_says_how() {
+    let dir = TempDir::new("layout-helper-dies");
+    let path = copy(&dir, "colours.pdf");
+    let stamp = FileStamp::of_path(&path).unwrap();
+    let layout = |death: &str| {
+        let command = dies_at_its_first_job(death);
+        let (mut helper, count) = Helper::open(&command, &path, stamp, &Limits::DEFAULT).unwrap();
+        assert_eq!(count, 1);
+        helper.layout(&path, Duration::from_secs(30))
+    };
+    let out_of_memory =
+        "ulimit -c 0; echo 'memory allocation of 64 bytes failed' >&2; kill -s ABRT $$";
+    assert_eq!(
+        layout(out_of_memory),
+        Err(JobFailure::Stopped(
+            Limit::Memory,
+            format!(
+                "{}: reading its page sizes and reading direction needed more memory than taiyaku allows, so taiyaku stopped it",
+                path.display()
+            )
+        ))
+    );
+    assert_eq!(
+        layout("kill -s KILL $$"),
+        Err(JobFailure::Died(format!(
+            "{}: reading its page sizes and reading direction stopped its reader unexpectedly",
+            path.display()
+        )))
+    );
+}
+
+/// A member that is no PDF counts as `member_pages` counts it, with no
+/// layout.
+#[test]
+fn a_member_that_is_no_pdf_counts_with_no_layout() {
+    let dir = TempDir::new("count-with-no-layout");
+    let path = crate::test_support::cbz_pages(dir.path(), "a.cbz", 3, 1);
+    assert_eq!(
+        crate::count_member(&path),
+        Ok(Counted {
+            pages: 3,
+            layout: None
+        })
+    );
+}
+
 /// A copy of `heavy.pdf` in `dir`, held from `cache` under [`HEAVY_LIMITS`]
 /// until its page 2 has stopped its helper; with the copy's path and the
 /// page's refusal.
@@ -948,13 +1121,18 @@ fn an_open_killed_at_its_deadline_is_tried_again_by_the_next_count() {
     let stamp = FileStamp::of_path(&path).unwrap();
     let late = Err(OpenFailure::TryLater(too_late_to_open(&path)));
     let cache = cache(NO_TIME_TO_OPEN);
-    assert_eq!(cache.count(&path, stamp, &start_reader), late);
+    let counted = |cache: &Arc<Documents>| {
+        cache
+            .count(&path, stamp, &start_reader)
+            .map(|(count, _)| count)
+    };
+    assert_eq!(counted(&cache), late);
     assert_eq!(helpers_started(&path), 1);
     let read = cache.hold(&path, stamp, &start_reader);
     assert_eq!(read.map(|held| held.page_count()), late);
     assert_eq!(helpers_started(&path), 1);
     cache.set_limits(Limits::DEFAULT);
-    assert_eq!(cache.count(&path, stamp, &start_reader), Ok(5));
+    assert_eq!(counted(&cache), Ok(5));
     assert_eq!(cache.remembered_open(&path, stamp), None);
     let held = hold(&cache, &path);
     assert_eq!(
@@ -1105,7 +1283,12 @@ fn a_file_changed_or_gone_before_its_open_is_not_remembered() {
         path.display()
     )));
     let cache = cache(Limits::DEFAULT);
-    assert_eq!(cache.count(&path, old, &start_reader), changed);
+    assert_eq!(
+        cache
+            .count(&path, old, &start_reader)
+            .map(|(count, _)| count),
+        changed
+    );
     assert_eq!(cache.remembered_open(&path, old), None);
     let new = FileStamp::of_path(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
