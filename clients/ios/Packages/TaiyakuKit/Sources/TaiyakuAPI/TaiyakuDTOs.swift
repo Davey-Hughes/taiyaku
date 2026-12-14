@@ -223,6 +223,20 @@ public struct TaiyakuSidecarEdition: Codable, Sendable, Equatable {
         return !members.isEmpty && members.allSatisfy { $0.path.lowercased().hasSuffix(".epub") }
     }
 
+    /// Canonical EPUB end-observation revision (`epub-v1:<sha256>:<pages>`) matching
+    /// `taiyaku_library::EndObservation::epub_revision`.
+    public var epubRevision: String? {
+        guard isBook,
+              members.count == 1,
+              let member = members.first,
+              member.pages > 0,
+              spreads.isEmpty
+        else {
+            return nil
+        }
+        return "epub-v1:\(member.sha256):\(member.pages)"
+    }
+
     /// Expands page indices into alignment/progress slots matching `taiyaku_core::slot::expand`.
     public func expandedSlots(reading: TaiyakuReadingDirection) -> [TaiyakuExpandedSlot] {
         let count = totalPages
@@ -246,8 +260,12 @@ public struct TaiyakuSidecarEdition: Codable, Sendable, Equatable {
 
     /// Converts a server slot index into a 0-based page index.
     public func pageIndex(forSlot slot: Int, reading: TaiyakuReadingDirection) -> Int {
+        let count = totalPages
+        guard count > 0 else { return max(0, slot) }
+        if spreads.isEmpty {
+            return min(max(slot, 0), count - 1)
+        }
         let slots = expandedSlots(reading: reading)
-        guard !slots.isEmpty else { return max(0, slot) }
         let clampedSlot = min(max(slot, 0), slots.count - 1)
         return slots[clampedSlot].page
     }
@@ -258,28 +276,46 @@ public struct TaiyakuSidecarEdition: Codable, Sendable, Equatable {
         isCompleted: Bool = false,
         reading: TaiyakuReadingDirection
     ) -> Int? {
+        let count = totalPages
+        guard count > 0 else { return nil }
+        if spreads.isEmpty {
+            if isCompleted {
+                return count - 1
+            }
+            return min(max(pageIndex, 0), count - 1)
+        }
         let slots = expandedSlots(reading: reading)
-        guard !slots.isEmpty, totalPages > 0 else { return nil }
+        guard !slots.isEmpty else { return nil }
         if isCompleted {
             return slots.count - 1
         }
-        let clampedPage = min(max(pageIndex, 0), totalPages - 1)
+        let clampedPage = min(max(pageIndex, 0), count - 1)
         return slots.firstIndex { $0.page == clampedPage } ?? (slots.count - 1)
     }
 
     /// Builds the `MemberPage` anchor (`at`) for `slot` matching `taiyaku_core::Edition::member_page`.
     public func memberPage(forSlot slot: Int, reading: TaiyakuReadingDirection) -> TaiyakuMemberPageDTO? {
-        let slots = expandedSlots(reading: reading)
-        guard slots.indices.contains(slot) else { return nil }
-        let target = slots[slot]
+        let targetPage: Int
+        let targetHalf: String?
+        if spreads.isEmpty {
+            let count = totalPages
+            guard slot >= 0, slot < count else { return nil }
+            targetPage = slot
+            targetHalf = nil
+        } else {
+            let slots = expandedSlots(reading: reading)
+            guard slots.indices.contains(slot) else { return nil }
+            targetPage = slots[slot].page
+            targetHalf = slots[slot].half
+        }
 
         var offset = 0
         var matchedIndex: Int?
         var localPage = 0
         for (index, member) in members.enumerated() {
-            if target.page < offset + member.pages {
+            if targetPage < offset + member.pages {
                 matchedIndex = index
-                localPage = target.page - offset
+                localPage = targetPage - offset
                 break
             }
             offset += member.pages
@@ -291,7 +327,7 @@ public struct TaiyakuSidecarEdition: Codable, Sendable, Equatable {
             sha256: member.sha256,
             nth: nth,
             page: localPage,
-            half: target.half
+            half: targetHalf
         )
     }
 
@@ -448,26 +484,49 @@ public struct TaiyakuWorkDetail: Codable, Sendable, Equatable {
         case alignments
     }
 
-    /// Builds a `PUT /api/works/{work}/progress` payload converting `pageIndex` into a server
-    /// slot and attaching `at` plus `end` observation when `isCompleted` is `true`.
+    /// Builds a `PUT /api/works/{work}/progress` payload converting `pageIndex` (or
+    /// `bookProgress` when provided for a book edition) into a server slot and attaching
+    /// `at` plus `end` observation when `isCompleted` is `true`.
     public func progressPayload(
         editionKey: String,
         pageIndex: Int,
-        isCompleted: Bool
+        isCompleted: Bool,
+        bookProgress: Double? = nil
     ) -> TaiyakuPutProgressRequestDTO? {
-        guard let edition = editions[editionKey],
-              let slot = edition.slotIndex(
-                  forPage: pageIndex,
-                  isCompleted: isCompleted,
-                  reading: work.reading
-              )
-        else {
+        guard let edition = editions[editionKey] else {
+            return nil
+        }
+        let targetPageIndex: Int
+        if edition.isBook, let bookProgress, bookProgress.isFinite, !isCompleted {
+            let clamped = min(max(bookProgress, 0.0), 1.0)
+            targetPageIndex = edition.totalPages > 1
+                ? Int((clamped * Double(edition.totalPages - 1)).rounded())
+                : 0
+        } else {
+            targetPageIndex = pageIndex
+        }
+        guard let slot = edition.slotIndex(
+            forPage: targetPageIndex,
+            isCompleted: isCompleted,
+            reading: work.reading
+        ) else {
             return nil
         }
         let at = edition.memberPage(forSlot: slot, reading: work.reading)
-        let end = (isCompleted && at != nil)
-            ? TaiyakuEndObservationDTO(kind: "comic", at: at)
-            : nil
+        let end: TaiyakuEndObservationDTO?
+        if isCompleted {
+            if edition.isBook {
+                end = edition.epubRevision.map {
+                    TaiyakuEndObservationDTO(kind: "epub", at: nil, revision: $0)
+                }
+            } else if let at {
+                end = TaiyakuEndObservationDTO(kind: "comic", at: at)
+            } else {
+                end = nil
+            }
+        } else {
+            end = nil
+        }
         return TaiyakuPutProgressRequestDTO(
             edition: editionKey,
             slot: slot,

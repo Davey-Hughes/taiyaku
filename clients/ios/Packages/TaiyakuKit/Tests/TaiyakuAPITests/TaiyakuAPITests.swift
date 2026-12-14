@@ -191,13 +191,13 @@ struct TaiyakuAPITests {
         let client = TaiyakuClient(baseURL: baseURL, credentials: .apiKey("tyk_test"), session: session)
         let catalog = try await client.fetchCatalog(sourceID: "src-1")
 
-        // Yotsuba series (matched by card.id, with filed EPUB subtracted from comic counts) + 1 unfiled series.
+        // Yotsuba series (matched by card.id, including filed EPUB in volumeCount and unreadCount) + 1 unfiled series.
         #expect(catalog.series.count == 2)
         let yotsubaSeries = try #require(catalog.series.first { $0.id == "src-1:series:7" })
         #expect(yotsubaSeries.title == "Yotsuba&!")
         #expect(yotsubaSeries.sourceID == "src-1")
-        #expect(yotsubaSeries.volumeCount == 1)
-        #expect(yotsubaSeries.unreadCount == 0)
+        #expect(yotsubaSeries.volumeCount == 2)
+        #expect(yotsubaSeries.unreadCount == 1)
         #expect(yotsubaSeries.coverURL?.absoluteString == "https://\(host)/api/works/yotsuba-v01/raw/pages/0/thumb?v=abc")
 
         let yotsubaVol = try #require(catalog.volumes.first { $0.id == "src-1:work:yotsuba-v01" })
@@ -213,7 +213,7 @@ struct TaiyakuAPITests {
         #expect(yotsubaVol.editions[1].pageCount == 190)
         #expect(yotsubaVol.editions[1].isDefault == false)
 
-        // Filed EPUB inside a series is accurately typed .epub so v1 manga filters exclude it.
+        // Filed EPUB inside a series is accurately typed .epub.
         let filedNovel = try #require(catalog.volumes.first { $0.id == "src-1:work:yotsuba-novel" })
         #expect(filedNovel.seriesID == yotsubaSeries.id)
         #expect(filedNovel.mediaKind == .epub)
@@ -1160,6 +1160,182 @@ struct TaiyakuAPITests {
         await #expect(throws: TaiyakuAPIError.invalidResponse) {
             _ = try await client.mintAPIKey(name: "Taiyaku iPad")
         }
+    }
+
+    @Test func testBookProgressSyncRoundTripAndBoundaryClamping() async throws {
+        // Sidecar where `epub` is inferred as a book from `.epub` member path and `alt` has explicit `book: true`.
+        let detail = TaiyakuWorkDetail(
+            work: TaiyakuWorkInfo(title: "Kokoro", reading: .ltr),
+            editions: [
+                "epub": TaiyakuSidecarEdition(
+                    label: "Japanese EPUB",
+                    members: [TaiyakuMember(path: "kokoro.epub", sha256: "deadbeef", pages: 200)]
+                ),
+                "short": TaiyakuSidecarEdition(
+                    label: "Short Story",
+                    members: [TaiyakuMember(path: "short.bin", sha256: "cafe", pages: 1)],
+                    book: true
+                ),
+            ],
+            hub: "epub"
+        )
+        #expect(detail.editions["epub"]?.isBook == true)
+        #expect(detail.editions["short"]?.isBook == true)
+
+        let capturedBodies = LockedBox<[Data]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            if request.httpMethod == "GET" && url.path == "/api/works/kokoro/progress" {
+                let payload = """
+                {
+                  "positions": [
+                    {
+                      "edition": "epub",
+                      "slot": 73,
+                      "updated": "2026-12-13 08:00:00"
+                    },
+                    {
+                      "edition": "short",
+                      "slot": 0,
+                      "updated": "2026-12-13 07:00:00",
+                      "end": { "kind": "epub", "revision": "epub-v1:cafe:1" }
+                    }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(payload.utf8)
+                )
+            }
+            if request.httpMethod == "PUT" && url.path == "/api/works/kokoro/progress" {
+                if let body = self.readBody(from: request) {
+                    capturedBodies.set(capturedBodies.get() + [body])
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        let fetched = try await client.fetchProgress(
+            work: "kokoro",
+            detail: detail,
+            volumeID: "src-1:work:kokoro"
+        )
+        #expect(fetched.count == 2)
+
+        let midProgress = fetched[0]
+        #expect(midProgress.editionKey == "epub")
+        #expect(midProgress.pageIndex == 73)
+        #expect(midProgress.totalPages == 200)
+        #expect(midProgress.isCompleted == false)
+        let midLocator = try #require(midProgress.bookLocator)
+        #expect(midLocator.chapterIndex == 0)
+        #expect(midLocator.chapterProgress == 0.0)
+        #expect(abs(midLocator.bookProgress - (73.0 / 199.0)) < 1e-9)
+
+        let shortCompleted = fetched[1]
+        #expect(shortCompleted.editionKey == "short")
+        #expect(shortCompleted.pageIndex == 0)
+        #expect(shortCompleted.totalPages == 1)
+        #expect(shortCompleted.isCompleted == true)
+        #expect(shortCompleted.bookLocator == BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.0))
+
+        // Boundary clamping on readingProgress(from:detail:volumeID:).
+        let overshootDTO = TaiyakuPositionDTO(edition: "epub", slot: 500, updated: "2026-12-13 09:00:00")
+        let overshootProgress = TaiyakuClient.readingProgress(from: overshootDTO, detail: detail, volumeID: "src-1:work:kokoro")
+        #expect(overshootProgress.pageIndex == 199)
+        #expect(overshootProgress.bookLocator?.bookProgress == 1.0)
+
+        let negativeDTO = TaiyakuPositionDTO(edition: "epub", slot: -4, updated: "2026-12-13 09:00:00")
+        let negativeProgress = TaiyakuClient.readingProgress(from: negativeDTO, detail: detail, volumeID: "src-1:work:kokoro")
+        #expect(negativeProgress.pageIndex == 0)
+        #expect(negativeProgress.bookLocator?.bookProgress == 0.0)
+
+        let singleBlockPastZeroDTO = TaiyakuPositionDTO(edition: "short", slot: 2, updated: "2026-12-13 09:00:00")
+        let singleBlockPastZero = TaiyakuClient.readingProgress(from: singleBlockPastZeroDTO, detail: detail, volumeID: "src-1:work:kokoro")
+        #expect(singleBlockPastZero.bookLocator?.bookProgress == 1.0)
+
+        // 1. Round-trip fetched in-progress entry via `putProgress(work:progress:detail:)`.
+        try await client.putProgress(work: "kokoro", progress: midProgress, detail: detail)
+
+        // 2. Write progress using `bookProgress` scaling (e.g. local 1000-unit pageIndex mapped onto 200 blocks).
+        try await client.putProgress(
+            work: "kokoro",
+            edition: "epub",
+            pageIndex: 500,
+            isCompleted: false,
+            detail: detail,
+            bookProgress: 0.5
+        )
+
+        // 3. Non-finite `bookProgress` (.nan) safely falls back to `pageIndex` without trapping.
+        let nanPayload = try #require(
+            detail.progressPayload(
+                editionKey: "epub",
+                pageIndex: 42,
+                isCompleted: false,
+                bookProgress: .nan
+            )
+        )
+        #expect(nanPayload.slot == 42)
+        #expect(nanPayload.at == TaiyakuMemberPageDTO(sha256: "deadbeef", nth: 0, page: 42, half: nil))
+        #expect(nanPayload.end == nil)
+
+        try await client.putProgress(
+            work: "kokoro",
+            edition: "epub",
+            pageIndex: 42,
+            isCompleted: false,
+            detail: detail,
+            bookProgress: .nan
+        )
+
+        // 4. Write completed book progress -> sends `kind: "epub"` + `revision: "epub-v1:<sha256>:<pages>"`.
+        try await client.putProgress(
+            work: "kokoro",
+            edition: "epub",
+            pageIndex: 199,
+            isCompleted: true,
+            detail: detail,
+            bookProgress: 1.0
+        )
+
+        let bodies = capturedBodies.get()
+        #expect(bodies.count == 4)
+
+        let putRoundTrip = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: bodies[0])
+        #expect(putRoundTrip.edition == "epub")
+        #expect(putRoundTrip.slot == 73)
+        #expect(putRoundTrip.at == TaiyakuMemberPageDTO(sha256: "deadbeef", nth: 0, page: 73, half: nil))
+        #expect(putRoundTrip.end == nil)
+
+        let putScaled = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: bodies[1])
+        #expect(putScaled.edition == "epub")
+        #expect(putScaled.slot == 100)
+        #expect(putScaled.at == TaiyakuMemberPageDTO(sha256: "deadbeef", nth: 0, page: 100, half: nil))
+        #expect(putScaled.end == nil)
+
+        let putNaNFallback = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: bodies[2])
+        #expect(putNaNFallback.edition == "epub")
+        #expect(putNaNFallback.slot == 42)
+        #expect(putNaNFallback.at == TaiyakuMemberPageDTO(sha256: "deadbeef", nth: 0, page: 42, half: nil))
+        #expect(putNaNFallback.end == nil)
+
+        let putCompleted = try JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: bodies[3])
+        #expect(putCompleted.edition == "epub")
+        #expect(putCompleted.slot == 199)
+        #expect(putCompleted.at == TaiyakuMemberPageDTO(sha256: "deadbeef", nth: 0, page: 199, half: nil))
+        #expect(putCompleted.end == TaiyakuEndObservationDTO(kind: "epub", at: nil, revision: "epub-v1:deadbeef:200"))
+
+        // Verify raw JSON omits `at` inside `end` for EPUB observations.
+        let completedJSON = try #require(JSONSerialization.jsonObject(with: bodies[3]) as? [String: Any])
+        let endObj = try #require(completedJSON["end"] as? [String: Any])
+        #expect(endObj["kind"] as? String == "epub")
+        #expect(endObj["revision"] as? String == "epub-v1:deadbeef:200")
+        #expect(endObj["at"] == nil)
     }
 
     // MARK: - Helpers

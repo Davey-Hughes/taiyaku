@@ -694,4 +694,207 @@ struct StorageTests {
         try layoutStore.saveBreakpoints([0, 12], volumeID: "vol-1", editionKey: "raw")
         #expect(try layoutStore.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == [0, 12])
     }
+
+    @Test func testProgressStorePersistsBookLocatorAndRecalculatesEPUBUnreadCounts() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+
+        let source = Source(id: "src-epub", kind: .local, name: "Books")
+        try catalog.upsertSources([source])
+
+        let series = Series(
+            id: "ser-epub",
+            sourceID: source.id,
+            title: "Kokoro",
+            volumeCount: 1,
+            unreadCount: 1,
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let vol = Volume(
+            id: "vol-epub",
+            sourceID: source.id,
+            seriesID: series.id,
+            title: "Kokoro",
+            mediaKind: .epub
+        )
+        let ed = Edition(
+            id: "ed-epub",
+            key: "epub",
+            label: "EPUB",
+            pageCount: 100,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: vol.id
+        )
+        try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: [vol], editions: [ed])
+
+        let locator = BookLocator(chapterIndex: 3, chapterProgress: 0.65, bookProgress: 0.48)
+        let progress = ReadingProgress(
+            volumeID: vol.id,
+            editionKey: ed.key,
+            pageIndex: 48,
+            totalPages: 100,
+            isCompleted: false,
+            updatedAt: Date(timeIntervalSince1970: 2_000),
+            bookLocator: locator
+        )
+        try progressStore.saveProgress(progress, needsSync: true)
+
+        let fetched = try progressStore.fetchProgress(volumeID: vol.id, editionKey: ed.key)
+        #expect(fetched?.bookLocator == locator)
+
+        let continueReading = try catalog.fetchContinueReading(limit: 10, includeEPUB: true)
+        #expect(continueReading.map(\.id) == [vol.id])
+        #expect(continueReading[0].progress?.bookLocator == locator)
+
+        // Marking the EPUB completed updates unreadCount for the EPUB-only series.
+        try progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: vol.id,
+                editionKey: ed.key,
+                pageIndex: 100,
+                totalPages: 100,
+                isCompleted: true,
+                updatedAt: Date(timeIntervalSince1970: 3_000),
+                bookLocator: BookLocator(chapterIndex: 9, chapterProgress: 1.0, bookProgress: 1.0)
+            ),
+            needsSync: false
+        )
+        try catalog.recalculateUnreadCount(seriesID: series.id)
+        let updatedSeries = try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true)
+        #expect(updatedSeries.first?.volumeCount == 1)
+        #expect(updatedSeries.first?.unreadCount == 0)
+    }
+
+    @Test func testV3ToV4MigrationAddsBookLocatorAndIsIdempotentOnExistingColumn() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v3-v4-migration-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Case 1: Standard v3_regroup_breakpoints database lacking reading_progress.bookLocator.
+        let v3URL = tempDir.appendingPathComponent("v3.sqlite")
+        do {
+            var handle: OpaquePointer?
+            #expect(sqlite3_open(v3URL.path, &handle) == SQLITE_OK)
+            let dbPtr = try #require(handle)
+            let sql = """
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations (identifier) VALUES ('v1_initial');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v2_edition_stream_metadata');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v3_regroup_breakpoints');
+            CREATE TABLE sources (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, baseURL TEXT, authRef TEXT);
+            CREATE TABLE series (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, title TEXT NOT NULL, coverURL TEXT, volumeCount INTEGER NOT NULL DEFAULT 0, unreadCount INTEGER NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL);
+            CREATE TABLE volumes (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, seriesID TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE, title TEXT NOT NULL, volumeNumber DOUBLE, coverURL TEXT, mediaKind TEXT NOT NULL);
+            CREATE TABLE editions (id TEXT NOT NULL PRIMARY KEY, volumeID TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, editionKey TEXT NOT NULL, label TEXT NOT NULL, pageCount INTEGER NOT NULL, isDefault BOOLEAN NOT NULL, mediaKind TEXT NOT NULL, remoteURL TEXT, streamMetadata BLOB);
+            CREATE TABLE reading_progress (volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, pageIndex INTEGER NOT NULL, totalPages INTEGER NOT NULL, isCompleted BOOLEAN NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL, needsSync BOOLEAN NOT NULL DEFAULT 0, PRIMARY KEY (volumeID, editionKey));
+            CREATE TABLE downloads (sourceID TEXT NOT NULL, volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, remoteURL TEXT, stateKind TEXT NOT NULL, bytesReceived INTEGER NOT NULL DEFAULT 0, totalBytes INTEGER, localPath TEXT, byteSize INTEGER NOT NULL DEFAULT 0, errorReason TEXT, updatedAt DOUBLE NOT NULL, PRIMARY KEY (sourceID, volumeID, editionKey));
+            CREATE TABLE regroup_breakpoints (volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, breakpointsJSON TEXT NOT NULL, updatedAt DOUBLE NOT NULL, PRIMARY KEY (volumeID, editionKey));
+            INSERT INTO reading_progress VALUES ('vol-1', 'raw', 12, 100, 0, 1000, 0);
+            """
+            #expect(sqlite3_exec(dbPtr, sql, nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(dbPtr)
+        }
+
+        let migratedV3 = try DatabaseManager.onDisk(url: v3URL)
+        let progressStoreV3 = ProgressStore(database: migratedV3)
+        let legacyProgress = try progressStoreV3.fetchProgress(volumeID: "vol-1", editionKey: "raw")
+        #expect(legacyProgress?.pageIndex == 12)
+        #expect(legacyProgress?.bookLocator == nil)
+
+        let locator = BookLocator(chapterIndex: 2, chapterProgress: 0.4, bookProgress: 0.25)
+        try progressStoreV3.saveProgress(
+            ReadingProgress(
+                volumeID: "vol-book",
+                editionKey: "epub",
+                pageIndex: 25,
+                totalPages: 100,
+                isCompleted: false,
+                updatedAt: Date(timeIntervalSince1970: 2_000),
+                bookLocator: locator
+            ),
+            needsSync: true
+        )
+        #expect(try progressStoreV3.fetchProgress(volumeID: "vol-book", editionKey: "epub")?.bookLocator == locator)
+
+        // Case 2: Pre-rebase dev database that already has bookLocator column + v3_reading_progress_book_locator.
+        let preRebaseURL = tempDir.appendingPathComponent("pre-rebase.sqlite")
+        do {
+            var handle: OpaquePointer?
+            #expect(sqlite3_open(preRebaseURL.path, &handle) == SQLITE_OK)
+            let dbPtr = try #require(handle)
+            let sql = """
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations (identifier) VALUES ('v1_initial');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v2_edition_stream_metadata');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v3_reading_progress_book_locator');
+            CREATE TABLE sources (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, baseURL TEXT, authRef TEXT);
+            CREATE TABLE series (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, title TEXT NOT NULL, coverURL TEXT, volumeCount INTEGER NOT NULL DEFAULT 0, unreadCount INTEGER NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL);
+            CREATE TABLE volumes (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, seriesID TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE, title TEXT NOT NULL, volumeNumber DOUBLE, coverURL TEXT, mediaKind TEXT NOT NULL);
+            CREATE TABLE editions (id TEXT NOT NULL PRIMARY KEY, volumeID TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, editionKey TEXT NOT NULL, label TEXT NOT NULL, pageCount INTEGER NOT NULL, isDefault BOOLEAN NOT NULL, mediaKind TEXT NOT NULL, remoteURL TEXT, streamMetadata BLOB);
+            CREATE TABLE reading_progress (volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, pageIndex INTEGER NOT NULL, totalPages INTEGER NOT NULL, isCompleted BOOLEAN NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL, needsSync BOOLEAN NOT NULL DEFAULT 0, bookLocator BLOB, PRIMARY KEY (volumeID, editionKey));
+            CREATE TABLE downloads (sourceID TEXT NOT NULL, volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, remoteURL TEXT, stateKind TEXT NOT NULL, bytesReceived INTEGER NOT NULL DEFAULT 0, totalBytes INTEGER, localPath TEXT, byteSize INTEGER NOT NULL DEFAULT 0, errorReason TEXT, updatedAt DOUBLE NOT NULL, PRIMARY KEY (sourceID, volumeID, editionKey));
+            """
+            #expect(sqlite3_exec(dbPtr, sql, nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(dbPtr)
+        }
+
+        let migratedPreRebase = try DatabaseManager.onDisk(url: preRebaseURL)
+        let layoutStore = ReaderLayoutStore(database: migratedPreRebase)
+        let progressStorePreRebase = ProgressStore(database: migratedPreRebase)
+        try layoutStore.saveBreakpoints([0, 8], volumeID: "vol-1", editionKey: "raw")
+        #expect(try layoutStore.fetchBreakpoints(volumeID: "vol-1", editionKey: "raw") == [0, 8])
+        try progressStorePreRebase.saveProgress(
+            ReadingProgress(
+                volumeID: "vol-book",
+                editionKey: "epub",
+                pageIndex: 40,
+                totalPages: 100,
+                isCompleted: false,
+                updatedAt: Date(timeIntervalSince1970: 3_000),
+                bookLocator: locator
+            ),
+            needsSync: false
+        )
+        #expect(try progressStorePreRebase.fetchProgress(volumeID: "vol-book", editionKey: "epub")?.bookLocator == locator)
+    }
+
+    @Test func testFetchMediaKindsBySeriesIDReturnsSingleQueryAggregate() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+
+        let source = Source(id: "src-1", kind: .taiyaku, name: "Server")
+        try catalog.upsertSources([source])
+
+        let comicSeries = Series(id: "ser-comic", sourceID: source.id, title: "Comic Series")
+        let epubSeries = Series(id: "ser-epub", sourceID: source.id, title: "EPUB Series")
+        let mixedSeries = Series(id: "ser-mixed", sourceID: source.id, title: "Mixed Series")
+        let editionlessSeries = Series(id: "ser-bare", sourceID: source.id, title: "Editionless EPUB")
+
+        let comicVol = Volume(id: "v-c", sourceID: source.id, seriesID: comicSeries.id, title: "V1", mediaKind: .comic)
+        let epubVol = Volume(id: "v-e", sourceID: source.id, seriesID: epubSeries.id, title: "V1", mediaKind: .epub)
+        let mixedVol = Volume(id: "v-m", sourceID: source.id, seriesID: mixedSeries.id, title: "V1", mediaKind: .comic)
+        let bareVol = Volume(id: "v-b", sourceID: source.id, seriesID: editionlessSeries.id, title: "V1", mediaKind: .epub)
+
+        let editions = [
+            Edition(id: "e-c", key: "cbz", label: "CBZ", pageCount: 100, isDefault: true, mediaKind: .comic, volumeID: comicVol.id),
+            Edition(id: "e-e", key: "epub", label: "EPUB", pageCount: 100, isDefault: true, mediaKind: .epub, volumeID: epubVol.id),
+            Edition(id: "e-mc", key: "cbz", label: "CBZ", pageCount: 100, isDefault: true, mediaKind: .comic, volumeID: mixedVol.id),
+            Edition(id: "e-me", key: "epub", label: "EPUB", pageCount: 100, isDefault: false, mediaKind: .epub, volumeID: mixedVol.id),
+        ]
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [comicSeries, epubSeries, mixedSeries, editionlessSeries],
+            volumes: [comicVol, epubVol, mixedVol, bareVol],
+            editions: editions
+        )
+
+        let kinds = try catalog.fetchMediaKindsBySeriesID()
+        #expect(kinds["ser-comic"] == [.comic])
+        #expect(kinds["ser-epub"] == [.epub])
+        #expect(kinds["ser-mixed"] == [.comic, .epub])
+        #expect(kinds["ser-bare"] == [.epub])
+    }
 }

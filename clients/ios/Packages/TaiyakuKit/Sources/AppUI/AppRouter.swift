@@ -1,5 +1,6 @@
 import ArchiveReader
 import CoreModels
+import CryptoKit
 import DownloadEngine
 import Foundation
 import Observation
@@ -252,14 +253,14 @@ public enum AppEnvironmentError: LocalizedError, Sendable {
         case .missingCredentials:
             return "Enter both username and password to sign in."
         case .unsupportedLocalArchive(let name):
-            return "“\(name)” does not contain any readable comic pages."
+            return "“\(name)” does not contain readable comic pages or EPUB chapters."
         case .streamingUnavailable:
             return "This OPDS publication does not advertise page streaming. Download it to read offline."
         }
     }
 }
 
-/// Active presentation payload for launching the full-screen `MangaReaderView`.
+/// Active presentation payload for launching the full-screen comic or EPUB reader.
 public struct ReaderSession: Identifiable, Sendable {
     public let id: UUID
     public let volume: Volume
@@ -272,6 +273,7 @@ public struct ReaderSession: Identifiable, Sendable {
     public let workDetail: TaiyakuWorkDetail?
     public let directPageProvider: (any PageProvider)?
     public let initialRegroupBreakpointsByEdition: [String: Set<Int>]
+    public let initialBookLocator: BookLocator?
 
     public init(
         id: UUID = UUID(),
@@ -284,7 +286,8 @@ public struct ReaderSession: Identifiable, Sendable {
         source: Source? = nil,
         workDetail: TaiyakuWorkDetail? = nil,
         directPageProvider: (any PageProvider)? = nil,
-        initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:]
+        initialRegroupBreakpointsByEdition: [String: Set<Int>] = [:],
+        initialBookLocator: BookLocator? = nil
     ) {
         self.id = id
         self.volume = volume
@@ -297,6 +300,7 @@ public struct ReaderSession: Identifiable, Sendable {
         self.workDetail = workDetail
         self.directPageProvider = directPageProvider
         self.initialRegroupBreakpointsByEdition = initialRegroupBreakpointsByEdition
+        self.initialBookLocator = initialBookLocator
     }
 }
 
@@ -304,21 +308,30 @@ public struct ReaderSession: Identifiable, Sendable {
 public struct TaiyakuReaderPreparation: Sendable {
     public let detail: TaiyakuWorkDetail?
     public let comicEditions: [Edition]
+    public let bookEditions: [Edition]
+    public let isBookTarget: Bool
     public let resolvedEditionKey: String?
     public let resolvedPageIndex: Int
+    public let resolvedBookLocator: BookLocator?
     public let didAdoptRemoteProgress: Bool
 
     public init(
         detail: TaiyakuWorkDetail?,
         comicEditions: [Edition],
+        bookEditions: [Edition] = [],
+        isBookTarget: Bool = false,
         resolvedEditionKey: String?,
         resolvedPageIndex: Int,
+        resolvedBookLocator: BookLocator? = nil,
         didAdoptRemoteProgress: Bool
     ) {
         self.detail = detail
         self.comicEditions = comicEditions
+        self.bookEditions = bookEditions
+        self.isBookTarget = isBookTarget
         self.resolvedEditionKey = resolvedEditionKey
         self.resolvedPageIndex = resolvedPageIndex
+        self.resolvedBookLocator = resolvedBookLocator
         self.didAdoptRemoteProgress = didAdoptRemoteProgress
     }
 }
@@ -338,6 +351,7 @@ public final class AppEnvironment {
     public let credentials: any CredentialProvider
     public let coverCache: CoverImageCache
     public let localStorageDirectory: URL
+    public let epubCacheDirectory: URL
 
     public var selectedTab: AppTab = .library
     public var preferences: ReaderPreferences {
@@ -391,6 +405,7 @@ public final class AppEnvironment {
     @ObservationIgnored private var activePendingProgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var activeRefreshCount: Int = 0
     @ObservationIgnored private var isRefreshingAllSources: Bool = false
+    @ObservationIgnored private var inFlightEPUBCacheTasks: [String: InFlightEPUBCacheDownload] = [:]
 
     public init(
         database: DatabaseManager,
@@ -398,6 +413,7 @@ public final class AppEnvironment {
         credentials: any CredentialProvider = InMemoryCredentialProvider(),
         coverCache: CoverImageCache = .shared,
         localStorageDirectory: URL? = nil,
+        epubCacheDirectory: URL? = nil,
         userDefaults: UserDefaults = .standard,
         urlSession: URLSession = .shared,
         progressSyncDebounceInterval: Duration = .milliseconds(450)
@@ -425,6 +441,7 @@ public final class AppEnvironment {
         self.credentials = credentials
         self.coverCache = coverCache
         self.localStorageDirectory = localStorageDirectory ?? Self.defaultLocalStorageDirectory()
+        self.epubCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
         self.userDefaults = userDefaults
         self.urlSession = urlSession
         self.progressSyncDebounceInterval = progressSyncDebounceInterval
@@ -440,6 +457,12 @@ public final class AppEnvironment {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("LocalLibrary", isDirectory: true)
+    }
+
+    public static func defaultEPUBCacheDirectory() -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("EPUBCache", isDirectory: true)
     }
 
     /// Number of downloads currently queued or actively transferring.
@@ -460,8 +483,8 @@ public final class AppEnvironment {
         credentialsCache.removeAll(keepingCapacity: true)
         do {
             sources = try catalogStore.fetchSources()
-            series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: false)
-            continueReading = try catalogStore.fetchContinueReading(limit: 20, includeEPUB: false)
+            series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: true)
+            continueReading = try catalogStore.fetchContinueReading(limit: 20, includeEPUB: true)
             dataVersion &+= 1
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -696,7 +719,7 @@ public final class AppEnvironment {
             }.count
             let epubOnlySeriesCount = catalog.series.count - comicSeriesCount
             if epubOnlySeriesCount > 0 {
-                return "Connected • \(comicSeriesCount) comic series (\(epubOnlySeriesCount) EPUB hidden in v1)"
+                return "Connected • \(catalog.series.count) series (\(epubOnlySeriesCount) EPUB)"
             }
             return "Connected • \(catalog.series.count) series"
         case .opds:
@@ -873,10 +896,10 @@ public final class AppEnvironment {
         }
     }
 
-    // MARK: - Local CBZ Import
+    // MARK: - Local Archive Import (CBZ & EPUB)
 
-    /// Builds a Unicode-preserving SQLite `seriesID` for a local CBZ filename stem so distinct
-    /// non-ASCII titles (e.g. Japanese manga) never collide.
+    /// Builds a Unicode-preserving SQLite `seriesID` for a local archive title/stem so distinct
+    /// non-ASCII titles (e.g. Japanese manga or novels) never collide.
     public static func localSeriesID(sourceID: String, filenameStem: String) -> String {
         let normalized = filenameStem
             .precomposedStringWithCanonicalMapping
@@ -886,15 +909,32 @@ public final class AppEnvironment {
         return "\(sourceID):series:\(key)"
     }
 
-    /// Copies user-selected `.cbz` / `.zip` archives into local app storage, extracts page counts
-    /// and page-0 covers via `CBZArchiveReader`, and indexes them under the Local Imports source.
+    /// Copies user-selected `.cbz`, `.zip`, or `.epub` archives into local app storage, extracts
+    /// metadata, page counts (for CBZ), and cover artwork, and indexes them under Local Imports.
     @discardableResult
-    public func importLocalCBZFiles(_ urls: [URL]) async throws -> Int {
+    public func importLocalArchives(_ urls: [URL]) async throws -> Int {
         guard !urls.isEmpty else { return 0 }
 
         let localSource = try ensureLocalSource()
         let storageRoot = localStorageDirectory
         var importedCount = 0
+        var batchSeriesByID = Dictionary(
+            ((try? catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true)) ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        defer {
+            if importedCount > 0 {
+                reloadFromStore()
+            }
+        }
+
+        struct ImportedArchiveResult: Sendable {
+            let mediaKind: MediaKind
+            let archiveURL: URL
+            let title: String
+            let pageCount: Int
+            let hasCover: Bool
+        }
 
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
@@ -905,74 +945,149 @@ public final class AppEnvironment {
             }
 
             let rawFilename = url.deletingPathExtension().lastPathComponent
+            let sourceLastComponent = url.lastPathComponent
+            let pathExt = url.pathExtension.lowercased()
             let uniqueToken = UUID().uuidString.lowercased()
             let volumeID = "\(localSource.id):vol:\(uniqueToken)"
-            let seriesID = Self.localSeriesID(sourceID: localSource.id, filenameStem: rawFilename)
 
             let targetDir = storageRoot
                 .appendingPathComponent(DownloadManager.sanitizePathComponent(localSource.id), isDirectory: true)
                 .appendingPathComponent(uniqueToken, isDirectory: true)
-            let archiveURL = targetDir.appendingPathComponent("default.cbz", isDirectory: false)
             let coverURL = targetDir.appendingPathComponent("cover.img", isDirectory: false)
 
-            let (pageCount, hasCover): (Int, Bool) = try await Task.detached(priority: .userInitiated) {
+            let imported: ImportedArchiveResult = try await Task.detached(priority: .userInitiated) {
                 let fm = FileManager.default
                 try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                if fm.fileExists(atPath: archiveURL.path) {
-                    try fm.removeItem(at: archiveURL)
-                }
-                try fm.copyItem(at: url, to: archiveURL)
+                let stagedURL = targetDir.appendingPathComponent(".\(uniqueToken).import.tmp", isDirectory: false)
+                do {
+                    if fm.fileExists(atPath: stagedURL.path) {
+                        try fm.removeItem(at: stagedURL)
+                    }
+                    try fm.copyItem(at: url, to: stagedURL)
 
-                let reader = try CBZArchiveReader(fileURL: archiveURL)
-                guard reader.pageCount > 0 else {
+                    let mediaKind: MediaKind
+                    let archiveURL: URL
+                    let title: String
+                    let pageCount: Int
+                    let coverData: Data?
+
+                    let isEPUB = pathExt == "epub" || EPUBArchive.isEPUBArchive(at: stagedURL)
+                    if isEPUB {
+                        // Use uniqueToken as temporary filename so we can distinguish an explicit
+                        // OPF <dc:title> from EPUBArchive's filename fallback.
+                        let probeURL = targetDir.appendingPathComponent("\(uniqueToken).epub", isDirectory: false)
+                        try fm.moveItem(at: stagedURL, to: probeURL)
+                        let epub: EPUBArchive
+                        do {
+                            epub = try EPUBArchive(fileURL: probeURL)
+                        } catch {
+                            try? fm.removeItem(at: targetDir)
+                            throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
+                        }
+
+                        archiveURL = targetDir.appendingPathComponent("default.epub", isDirectory: false)
+                        if fm.fileExists(atPath: archiveURL.path) {
+                            try fm.removeItem(at: archiveURL)
+                        }
+                        try fm.moveItem(at: probeURL, to: archiveURL)
+
+                        let opfTitle = epub.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !opfTitle.isEmpty && opfTitle != uniqueToken {
+                            title = opfTitle
+                        } else if !rawFilename.isEmpty {
+                            title = rawFilename
+                        } else {
+                            title = "Imported Book"
+                        }
+                        mediaKind = .epub
+                        pageCount = 0
+                        coverData = try? await epub.coverImageData()
+                    } else {
+                        archiveURL = targetDir.appendingPathComponent("default.cbz", isDirectory: false)
+                        if fm.fileExists(atPath: archiveURL.path) {
+                            try fm.removeItem(at: archiveURL)
+                        }
+                        try fm.moveItem(at: stagedURL, to: archiveURL)
+
+                        let reader: CBZArchiveReader
+                        do {
+                            reader = try CBZArchiveReader(fileURL: archiveURL)
+                        } catch {
+                            try? fm.removeItem(at: targetDir)
+                            throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
+                        }
+                        guard reader.pageCount > 0 else {
+                            try? fm.removeItem(at: targetDir)
+                            throw AppEnvironmentError.unsupportedLocalArchive(sourceLastComponent)
+                        }
+
+                        mediaKind = .comic
+                        title = rawFilename.isEmpty ? "Imported Comic" : rawFilename
+                        pageCount = reader.pageCount
+                        coverData = try? await reader.pageData(at: 0)
+                    }
+
+                    var wroteCover = false
+                    if let coverData,
+                       !coverData.isEmpty,
+                       (try? coverData.write(to: coverURL, options: .atomic)) != nil
+                    {
+                        wroteCover = true
+                    }
+                    return ImportedArchiveResult(
+                        mediaKind: mediaKind,
+                        archiveURL: archiveURL,
+                        title: title,
+                        pageCount: pageCount,
+                        hasCover: wroteCover
+                    )
+                } catch {
                     try? fm.removeItem(at: targetDir)
-                    throw AppEnvironmentError.unsupportedLocalArchive(url.lastPathComponent)
+                    throw error
                 }
-
-                var wroteCover = false
-                if let firstPageData = try? await reader.pageData(at: 0), !firstPageData.isEmpty {
-                    try? firstPageData.write(to: coverURL, options: .atomic)
-                    wroteCover = true
-                }
-                return (reader.pageCount, wroteCover)
             }.value
 
-            let resolvedCoverURL = hasCover ? coverURL : nil
-            let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: false)) ?? []
-            let series = Series(
+            let seriesID = Self.localSeriesID(sourceID: localSource.id, filenameStem: imported.title)
+            let resolvedCoverURL = imported.hasCover ? coverURL : nil
+            let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
+            let existingSeries = batchSeriesByID[seriesID]
+                ?? (try? catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true))?.first { $0.id == seriesID }
+            let existingUnreadCount = existingVolumes.filter { $0.progress?.isCompleted != true }.count
+            let seriesEntry = Series(
                 id: seriesID,
                 sourceID: localSource.id,
-                title: rawFilename.isEmpty ? "Imported Comic" : rawFilename,
-                coverURL: resolvedCoverURL,
+                title: existingSeries?.title ?? imported.title,
+                coverURL: existingSeries?.coverURL ?? resolvedCoverURL,
                 volumeCount: existingVolumes.count + 1,
-                unreadCount: existingVolumes.count + 1,
+                unreadCount: existingUnreadCount + 1,
                 updatedAt: Date()
             )
+            batchSeriesByID[seriesID] = seriesEntry
             let edition = Edition(
                 id: "\(volumeID):default",
                 key: "default",
-                label: "CBZ",
-                pageCount: pageCount,
+                label: imported.mediaKind == .epub ? "EPUB" : "CBZ",
+                pageCount: imported.pageCount,
                 isDefault: true,
-                mediaKind: .comic,
+                mediaKind: imported.mediaKind,
                 downloadState: .remote,
                 volumeID: volumeID,
-                remoteURL: archiveURL
+                remoteURL: imported.archiveURL
             )
             let volume = Volume(
                 id: volumeID,
                 sourceID: localSource.id,
                 seriesID: seriesID,
-                title: rawFilename.isEmpty ? "Imported Comic" : rawFilename,
+                title: imported.title,
                 volumeNumber: Double(existingVolumes.count + 1),
                 coverURL: resolvedCoverURL,
-                mediaKind: .comic,
+                mediaKind: imported.mediaKind,
                 editions: [edition]
             )
 
             try catalogStore.upsertCatalog(
                 sourceID: localSource.id,
-                series: [series],
+                series: [seriesEntry],
                 volumes: [volume],
                 editions: [edition],
                 pruneMissing: false
@@ -980,8 +1095,19 @@ public final class AppEnvironment {
             importedCount += 1
         }
 
-        reloadFromStore()
         return importedCount
+    }
+
+    /// Copies user-selected `.cbz` / `.zip` archives into local app storage and indexes them under Local Imports.
+    @discardableResult
+    public func importLocalCBZFiles(_ urls: [URL]) async throws -> Int {
+        try await importLocalArchives(urls)
+    }
+
+    /// Copies user-selected `.epub` archives into local app storage and indexes them under Local Imports.
+    @discardableResult
+    public func importLocalEPUBFiles(_ urls: [URL]) async throws -> Int {
+        try await importLocalArchives(urls)
     }
 
     private func ensureLocalSource() throws -> Source {
@@ -1002,35 +1128,49 @@ public final class AppEnvironment {
 
     // MARK: - Downloads
 
-    public func enqueueDownload(volume: Volume, editions: [Edition]) throws {
-        let auth = authHeader(for: volume.sourceID)
-        let source = source(id: volume.sourceID)
+    private func resolvedSource(id: String, override: Source? = nil) -> Source? {
+        override
+            ?? source(id: id)
+            ?? (try? catalogStore.fetchSources())?.first(where: { $0.id == id })
+    }
 
-        for edition in editions where edition.mediaKind == .comic {
+    public func enqueueDownload(volume: Volume, editions: [Edition]) throws {
+        let resolvedSource = resolvedSource(id: volume.sourceID)
+        let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
+
+        for edition in editions where edition.mediaKind == .comic || edition.mediaKind == .epub {
             guard !isEditionAvailableOffline(volume: volume, edition: edition) else {
                 continue
             }
-            let resolvedURL: URL?
-            if let explicit = edition.remoteURL, !explicit.isFileURL {
-                resolvedURL = explicit
-            } else if source?.kind == .taiyaku, let baseURL = source?.baseURL {
-                let client = TaiyakuClient(baseURL: baseURL, credentials: nil)
-                let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: volume.sourceID)
-                resolvedURL = client.downloadURL(work: slug, edition: edition.key)
-            } else {
-                resolvedURL = nil
+            guard let remoteURL = resolvedRemoteDownloadURL(for: volume, edition: edition, source: resolvedSource) else {
+                continue
             }
-
-            guard let remoteURL = resolvedURL else { continue }
             _ = try downloadManager.enqueue(
                 sourceID: volume.sourceID,
                 volumeID: volume.id,
                 editionKey: edition.key,
                 remoteURL: remoteURL,
-                authHeader: auth
+                authHeader: auth,
+                mediaKind: edition.mediaKind
             )
         }
         dataVersion &+= 1
+    }
+
+    private func resolvedRemoteDownloadURL(
+        for volume: Volume,
+        edition: Edition,
+        source: Source?
+    ) -> URL? {
+        if let explicit = edition.remoteURL, !explicit.isFileURL {
+            return explicit
+        }
+        if source?.kind == .taiyaku, let baseURL = source?.baseURL {
+            let client = TaiyakuClient(baseURL: baseURL, credentials: nil)
+            let slug = TaiyakuClient.workSlug(fromVolumeID: volume.id, sourceID: volume.sourceID)
+            return client.downloadURL(work: slug, edition: edition.key)
+        }
+        return nil
     }
 
     /// Resumes a paused download, re-supplying fresh source credentials so relaunched
@@ -1090,22 +1230,40 @@ public final class AppEnvironment {
         guard case let .completed(rawLocalPath, byteSize) = record.state else {
             return
         }
-        let resolvedPath = rawLocalPath.isEmpty
-            ? downloadManager.destinationURL(
+        let resolvedPath: String
+        if rawLocalPath.isEmpty {
+            let epubDest = downloadManager.destinationURL(
                 sourceID: record.sourceID,
                 volumeID: record.volumeID,
-                editionKey: record.editionKey
-            ).path
-            : rawLocalPath
+                editionKey: record.editionKey,
+                mediaKind: .epub
+            )
+            if FileManager.default.fileExists(atPath: epubDest.path) {
+                resolvedPath = epubDest.path
+            } else {
+                resolvedPath = downloadManager.destinationURL(
+                    sourceID: record.sourceID,
+                    volumeID: record.volumeID,
+                    editionKey: record.editionKey,
+                    mediaKind: .comic
+                ).path
+            }
+        } else {
+            resolvedPath = rawLocalPath
+        }
+
         let archiveURL = URL(fileURLWithPath: resolvedPath)
-        let pageCount = (try? CBZArchiveReader(fileURL: archiveURL).pageCount) ?? 0
+        let isEPUB = EPUBArchive.isEPUBArchive(at: archiveURL)
+        let mediaKind: MediaKind = isEPUB ? .epub : .comic
+        let pageCount = isEPUB ? 0 : ((try? CBZArchiveReader(fileURL: archiveURL).pageCount) ?? 0)
+        let defaultLabel = isEPUB ? "EPUB" : "CBZ"
         let edition = Edition(
             id: "\(record.volumeID):\(record.editionKey)",
             key: record.editionKey,
-            label: record.editionKey == "default" ? "CBZ" : record.editionKey,
+            label: record.editionKey == "default" ? defaultLabel : record.editionKey,
             pageCount: pageCount,
             isDefault: true,
-            mediaKind: .comic,
+            mediaKind: mediaKind,
             downloadState: .completed(localPath: resolvedPath, byteSize: byteSize),
             volumeID: record.volumeID,
             remoteURL: record.remoteURL ?? archiveURL
@@ -1119,11 +1277,14 @@ public final class AppEnvironment {
             seriesID: "\(record.sourceID):offline-downloads",
             title: title,
             coverURL: coverURL,
-            mediaKind: .comic,
+            mediaKind: mediaKind,
             editions: [edition]
         )
         let saved = try? progressStore.fetchProgress(volumeID: record.volumeID, editionKey: record.editionKey)
         let initialPage = saved.map { $0.isCompleted ? 0 : max(0, $0.pageIndex) } ?? 0
+        let initialLocator = isEPUB
+            ? Self.resolvedBookLocator(from: saved, fallbackTotalPages: pageCount)
+            : nil
         activeReaderSession = ReaderSession(
             volume: syntheticVolume,
             editions: [edition],
@@ -1132,7 +1293,8 @@ public final class AppEnvironment {
             explicitEditionKey: record.editionKey,
             explicitPage: nil,
             source: source(id: record.sourceID),
-            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: record.volumeID)
+            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: record.volumeID),
+            initialBookLocator: initialLocator
         )
     }
 
@@ -1224,13 +1386,20 @@ public final class AppEnvironment {
     }
 
     public func markVolume(_ volume: Volume, completed: Bool) {
-        let comicEditions = volume.editions.filter { $0.mediaKind == .comic }
-        let targetEdition = comicEditions.first { $0.key == volume.progress?.editionKey }
-            ?? comicEditions.first(where: \.isDefault)
-            ?? comicEditions.first
+        let eligibleEditions = volume.editions.filter { $0.mediaKind == .comic || $0.mediaKind == .epub }
+        let preferredKindEditions = eligibleEditions.filter { $0.mediaKind == volume.mediaKind }
+        let candidateEditions = preferredKindEditions.isEmpty ? eligibleEditions : preferredKindEditions
+        let targetEdition = eligibleEditions.first { $0.key == volume.progress?.editionKey }
+            ?? candidateEditions.first(where: \.isDefault)
+            ?? candidateEditions.first
+            ?? eligibleEditions.first
         let editionKey = targetEdition?.key ?? "default"
+        let isBook = (targetEdition?.mediaKind ?? volume.mediaKind) == .epub
         let knownTotalPages = targetEdition?.pageCount ?? volume.progress?.totalPages ?? 0
         let pageIndex = completed ? max(0, knownTotalPages - 1) : 0
+        let bookLocator: BookLocator? = isBook
+            ? BookLocator(chapterIndex: 0, chapterProgress: 0.0, bookProgress: completed ? 1.0 : 0.0)
+            : nil
 
         let updated = ReadingProgress(
             volumeID: volume.id,
@@ -1238,7 +1407,8 @@ public final class AppEnvironment {
             pageIndex: pageIndex,
             totalPages: knownTotalPages,
             isCompleted: completed,
-            updatedAt: Date()
+            updatedAt: Date(),
+            bookLocator: bookLocator
         )
         saveProgress(
             updated,
@@ -1345,9 +1515,7 @@ public final class AppEnvironment {
         do {
             try await client.putProgress(
                 work: slug,
-                edition: progress.editionKey,
-                pageIndex: progress.pageIndex,
-                isCompleted: progress.isCompleted,
+                progress: progress,
                 detail: detail
             )
             guard !Task.isCancelled,
@@ -1369,7 +1537,8 @@ public final class AppEnvironment {
                     pageIndex: max(0, realTotal - 1),
                     totalPages: realTotal,
                     isCompleted: true,
-                    updatedAt: progress.updatedAt
+                    updatedAt: progress.updatedAt,
+                    bookLocator: progress.bookLocator
                 )
                 try? progressStore.saveProgress(repaired, needsSync: false)
             } else {
@@ -1386,24 +1555,109 @@ public final class AppEnvironment {
 
     // MARK: - Reader Launching & Page Providers
 
+    /// Converts a 0-based `pageIndex` out of `totalPages` into a proportional `BookLocator`
+    /// (`chapterIndex: 0, chapterProgress: 0, bookProgress: ...`) when synced from Taiyaku web
+    /// or saved without a chapter-level locator.
+    public nonisolated static func proportionalBookLocator(pageIndex: Int, totalPages: Int) -> BookLocator? {
+        guard totalPages > 0 else { return nil }
+        let clampedPage = max(0, pageIndex)
+        let rawProgress: Double
+        if totalPages > 1 {
+            rawProgress = Double(clampedPage) / Double(totalPages - 1)
+        } else {
+            rawProgress = clampedPage > 0 ? 1.0 : 0.0
+        }
+        guard rawProgress.isFinite else { return nil }
+        let clampedProgress = min(max(rawProgress, 0.0), 1.0)
+        return BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: clampedProgress)
+    }
+
+    private nonisolated static func resolvedBookLocator(
+        from saved: ReadingProgress?,
+        fallbackTotalPages: Int
+    ) -> BookLocator? {
+        guard let saved, !saved.isCompleted else { return nil }
+        if let locator = saved.bookLocator {
+            return locator
+        }
+        let total = saved.totalPages > 0 ? saved.totalPages : fallbackTotalPages
+        return proportionalBookLocator(pageIndex: saved.pageIndex, totalPages: total)
+    }
+
     public func openReader(volume: Volume, editionKey: String? = nil, page: Int? = nil) {
-        let hydratedEditions = effectiveEditions(for: volume).filter { $0.mediaKind == .comic }
+        let allEditions = effectiveEditions(for: volume)
+        let resolvedTargetKind: MediaKind
+        if let editionKey,
+           let explicit = allEditions.first(where: { $0.key == editionKey })
+        {
+            resolvedTargetKind = explicit.mediaKind
+        } else if volume.mediaKind == .epub {
+            resolvedTargetKind = .epub
+        } else if let progressEditionKey = volume.progress?.editionKey,
+                  let progressEdition = allEditions.first(where: { $0.key == progressEditionKey })
+        {
+            resolvedTargetKind = progressEdition.mediaKind
+        } else if !allEditions.contains(where: { $0.mediaKind == .comic })
+                  && allEditions.contains(where: { $0.mediaKind == .epub })
+        {
+            resolvedTargetKind = .epub
+        } else {
+            resolvedTargetKind = .comic
+        }
+
+        let filteredEditions = allEditions.filter { $0.mediaKind == resolvedTargetKind }
+        let hydratedEditions = (filteredEditions.isEmpty && resolvedTargetKind == .epub)
+            ? allEditions
+            : filteredEditions
+
+        let progressEditionKey: String? = volume.progress.flatMap { progress in
+            let key = progress.editionKey
+            return (hydratedEditions.isEmpty || hydratedEditions.contains(where: { $0.key == key })) ? key : nil
+        }
         let resolvedEditionKey = editionKey
-            ?? volume.progress?.editionKey
+            ?? progressEditionKey
             ?? hydratedEditions.first(where: \.isDefault)?.key
             ?? hydratedEditions.first?.key
+
+        let savedProgress: ReadingProgress?
+        if let resolvedEditionKey,
+           let fetched = try? progressStore.fetchProgress(volumeID: volume.id, editionKey: resolvedEditionKey)
+        {
+            savedProgress = fetched
+        } else if let progress = volume.progress, progress.editionKey == resolvedEditionKey {
+            savedProgress = progress
+        } else {
+            savedProgress = nil
+        }
 
         let initialPage: Int
         if let page {
             initialPage = max(0, page)
-        } else if let resolvedEditionKey,
-                  let saved = try? progressStore.fetchProgress(volumeID: volume.id, editionKey: resolvedEditionKey)
-        {
-            initialPage = saved.isCompleted ? 0 : max(0, saved.pageIndex)
-        } else if let progress = volume.progress, progress.editionKey == resolvedEditionKey {
-            initialPage = progress.isCompleted ? 0 : max(0, progress.pageIndex)
+        } else if let savedProgress {
+            initialPage = savedProgress.isCompleted ? 0 : max(0, savedProgress.pageIndex)
         } else {
             initialPage = 0
+        }
+
+        let activeMediaKind = hydratedEditions.first(where: { $0.key == resolvedEditionKey })?.mediaKind
+            ?? resolvedTargetKind
+        let initialBookLocator: BookLocator?
+        if activeMediaKind == .epub {
+            let editionTotal = hydratedEditions.first(where: { $0.key == resolvedEditionKey })?.pageCount ?? 0
+            let knownTotal = editionTotal > 0 ? editionTotal : (savedProgress?.totalPages ?? 0)
+            if let page {
+                let clampedPage = max(0, page)
+                initialBookLocator = clampedPage > 0
+                    ? Self.proportionalBookLocator(pageIndex: clampedPage, totalPages: knownTotal)
+                    : nil
+            } else {
+                initialBookLocator = Self.resolvedBookLocator(
+                    from: savedProgress,
+                    fallbackTotalPages: knownTotal
+                )
+            }
+        } else {
+            initialBookLocator = nil
         }
 
         activeReaderSession = ReaderSession(
@@ -1414,13 +1668,71 @@ public final class AppEnvironment {
             explicitEditionKey: editionKey,
             explicitPage: page,
             source: source(id: volume.sourceID),
-            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volume.id)
+            initialRegroupBreakpointsByEdition: regroupBreakpoints(forVolumeID: volume.id),
+            initialBookLocator: initialBookLocator
         )
     }
 
-    /// Streams an `OPDSPublication` directly from `OPDSCatalogBrowserView`, fetching its
-    /// WebPub/Divina manifest first when needed.
+    /// Streams or opens an `OPDSPublication` directly from `OPDSCatalogBrowserView`, fetching
+    /// its WebPub/Divina manifest first for comics or creating an EPUB reader session backed by
+    /// the publication's acquisition URL.
     public func openOPDSPublication(_ publication: OPDSPublication, source: Source) async throws {
+        if publication.mediaKind == .epub {
+            let acquisitionLink = publication.primaryAcquisitionLink
+                ?? publication.links.first { link in
+                    if let media = link.normalizedMediaType {
+                        return media == "application/epub+zip" || media == "application/epub"
+                    }
+                    return link.href.pathExtension.lowercased() == "epub"
+                }
+            guard let acquisitionURL = acquisitionLink?.href else {
+                throw AppEnvironmentError.streamingUnavailable
+            }
+
+            let volumeID = "\(source.id):vol:\(publication.id)"
+            let edition = Edition(
+                id: "\(volumeID):default",
+                key: "default",
+                label: "EPUB",
+                pageCount: publication.effectivePageCount,
+                isDefault: true,
+                mediaKind: .epub,
+                downloadState: liveDownloadState(sourceID: source.id, volumeID: volumeID, editionKey: "default"),
+                volumeID: volumeID,
+                remoteURL: acquisitionURL,
+                streamMetadata: publication.streamMetadata
+            )
+            let volume = Volume(
+                id: volumeID,
+                sourceID: source.id,
+                seriesID: "\(source.id):opds-browse",
+                title: publication.title,
+                volumeNumber: publication.series?.position,
+                coverURL: publication.coverURL,
+                mediaKind: .epub,
+                editions: [edition]
+            )
+
+            let saved = try? progressStore.fetchProgress(volumeID: volumeID, editionKey: "default")
+            let initialPage = saved.map { $0.isCompleted ? 0 : max(0, $0.pageIndex) } ?? 0
+            let initialLocator = Self.resolvedBookLocator(
+                from: saved,
+                fallbackTotalPages: edition.pageCount
+            )
+            activeReaderSession = ReaderSession(
+                volume: volume,
+                editions: [edition],
+                initialEditionKey: "default",
+                initialPage: initialPage,
+                explicitEditionKey: "default",
+                explicitPage: nil,
+                source: source,
+                directPageProvider: nil,
+                initialBookLocator: initialLocator
+            )
+            return
+        }
+
         let auth = authHeader(for: source)
         let adapter = OPDSAdapter(session: urlSession)
 
@@ -1483,11 +1795,13 @@ public final class AppEnvironment {
     /// Enqueues a raw `OPDSPublication` for offline download and persists it in `CatalogStore`
     /// so it appears cleanly in both Downloads and Library.
     public func enqueueOPDSPublicationDownload(_ publication: OPDSPublication, source: Source) throws {
-        guard publication.mediaKind == .comic,
-              let acquisitionURL = publication.primaryAcquisitionLink?.href
+        let mediaKind = publication.mediaKind
+        guard (mediaKind == .comic || mediaKind == .epub),
+              let primaryAcquisition = publication.primaryAcquisitionLink
         else {
             throw AppEnvironmentError.invalidURL
         }
+        let acquisitionURL = primaryAcquisition.href
 
         let volumeID = "\(source.id):vol:\(publication.id)"
         let seriesTitle = publication.series?.name ?? publication.title
@@ -1495,7 +1809,7 @@ public final class AppEnvironment {
         let seriesID = "\(source.id):series:\(seriesKey)"
 
         let existingSeries = series.first { $0.id == seriesID }
-        let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: false)) ?? []
+        let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         let alreadyIndexed = existingVolumes.contains { $0.id == volumeID }
         let volumeCount = max(existingSeries?.volumeCount ?? 0, existingVolumes.count + (alreadyIndexed ? 0 : 1))
         let unreadCount = max(existingSeries?.unreadCount ?? 0, existingVolumes.filter { $0.progress?.isCompleted != true }.count + (alreadyIndexed ? 0 : 1))
@@ -1509,13 +1823,31 @@ public final class AppEnvironment {
             unreadCount: unreadCount,
             updatedAt: publication.updatedAt ?? existingSeries?.updatedAt ?? Date()
         )
+        let editionLabel: String
+        if let media = primaryAcquisition.normalizedMediaType {
+            switch media {
+            case "application/epub+zip", "application/epub":
+                editionLabel = "EPUB"
+            case "application/vnd.comicbook+zip", "application/x-cbz", "application/cbz":
+                editionLabel = "CBZ"
+            case "application/vnd.comicbook-rar", "application/vnd.comicbook+rar", "application/x-cbr":
+                editionLabel = "CBR"
+            case "application/pdf":
+                editionLabel = "PDF"
+            default:
+                editionLabel = mediaKind == .epub ? "EPUB" : "CBZ"
+            }
+        } else {
+            editionLabel = mediaKind == .epub ? "EPUB" : "CBZ"
+        }
+
         let edition = Edition(
             id: "\(volumeID):default",
             key: "default",
-            label: "CBZ",
+            label: editionLabel,
             pageCount: publication.effectivePageCount,
             isDefault: true,
-            mediaKind: .comic,
+            mediaKind: mediaKind,
             downloadState: .remote,
             volumeID: volumeID,
             remoteURL: acquisitionURL,
@@ -1528,7 +1860,7 @@ public final class AppEnvironment {
             title: publication.title,
             volumeNumber: publication.series?.position,
             coverURL: publication.coverURL,
-            mediaKind: .comic,
+            mediaKind: mediaKind,
             editions: [edition]
         )
 
@@ -1541,6 +1873,225 @@ public final class AppEnvironment {
         )
         try enqueueDownload(volume: volume, editions: [edition])
         reloadFromStore()
+    }
+
+    /// Deterministic cache filename `<sha256>.epub` under `epubCacheDirectory` for a remote EPUB edition.
+    public nonisolated static func epubCacheFilename(
+        sourceID: String,
+        volumeID: String,
+        editionKey: String
+    ) -> String {
+        let payload = "\(sourceID)\0\(volumeID)\0\(editionKey)"
+        let digest = SHA256.hash(data: Data(payload.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(hex).epub"
+    }
+
+    /// Deterministic local cache URL under `<Caches>/EPUBCache` for an EPUB edition.
+    public func cachedEPUBURL(for volume: Volume, edition: Edition) -> URL {
+        epubCacheDirectory.appendingPathComponent(
+            Self.epubCacheFilename(sourceID: volume.sourceID, volumeID: volume.id, editionKey: edition.key),
+            isDirectory: false
+        )
+    }
+
+    /// Returns `true` when a valid cached EPUB archive already exists on disk for `(volume, edition)`.
+    public func hasCachedEPUBFile(for volume: Volume, edition: Edition) -> Bool {
+        let url = cachedEPUBURL(for: volume, edition: edition)
+        return FileManager.default.fileExists(atPath: url.path) && EPUBArchive.isEPUBArchive(at: url)
+    }
+
+    func activeEPUBCacheWaiterCount(for volume: Volume, edition: Edition) -> Int {
+        let key = Self.epubCacheFilename(
+            sourceID: volume.sourceID,
+            volumeID: volume.id,
+            editionKey: edition.key
+        )
+        return inFlightEPUBCacheTasks[key]?.activeWaiterCount ?? 0
+    }
+
+    /// Resolves a local file URL for an EPUB edition, preferring:
+    /// 1) completed offline downloads from `DownloadManager`,
+    /// 2) local file imports (`remoteURL.isFileURL`),
+    /// 3) `<Caches>/EPUBCache/<sha256>.epub` populated atomically via `authorizedRequest` and validated with `EPUBArchive.isEPUBArchive`.
+    public func resolveLocalEPUBFile(for volume: Volume, edition: Edition) async throws -> URL {
+        try await resolveLocalEPUBFile(for: volume, edition: edition, source: nil)
+    }
+
+    fileprivate func resolveLocalEPUBFile(
+        for volume: Volume,
+        edition: Edition,
+        source overrideSource: Source?
+    ) async throws -> URL {
+        let liveState = downloadManager.state(
+            sourceID: volume.sourceID,
+            volumeID: volume.id,
+            editionKey: edition.key
+        )
+        if let localPath = liveState.localPath ?? edition.downloadState.localPath,
+           !localPath.isEmpty,
+           FileManager.default.fileExists(atPath: localPath)
+        {
+            return URL(fileURLWithPath: localPath)
+        }
+
+        let resolvedSource = resolvedSource(id: volume.sourceID, override: overrideSource)
+        if let remoteURL = edition.remoteURL,
+           remoteURL.isFileURL,
+           (resolvedSource == nil || resolvedSource?.kind == .local),
+           FileManager.default.fileExists(atPath: remoteURL.path)
+        {
+            return remoteURL
+        }
+
+        try Task.checkCancellation()
+        let cacheURL = cachedEPUBURL(for: volume, edition: edition)
+        let isValidCached = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: cacheURL.path) else { return false }
+            if EPUBArchive.isEPUBArchive(at: cacheURL) {
+                return true
+            }
+            try? fm.removeItem(at: cacheURL)
+            return false
+        }.value
+        try Task.checkCancellation()
+        if isValidCached {
+            return cacheURL
+        }
+
+        guard let remoteURL = resolvedRemoteDownloadURL(for: volume, edition: edition, source: resolvedSource),
+              let scheme = remoteURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else {
+            throw AppEnvironmentError.invalidURL
+        }
+
+        let cacheKey = Self.epubCacheFilename(
+            sourceID: volume.sourceID,
+            volumeID: volume.id,
+            editionKey: edition.key
+        )
+        if let existingDownload = inFlightEPUBCacheTasks[cacheKey],
+           let waiterID = existingDownload.reserveWaiter()
+        {
+            return try await existingDownload.awaitResult(waiterID: waiterID)
+        }
+
+        let request: URLRequest
+        let isOPDS = resolvedSource?.kind == .opds
+        if let resolvedSource,
+           resolvedSource.kind == .taiyaku,
+           let baseURL = resolvedSource.baseURL
+        {
+            let client = TaiyakuClient(
+                baseURL: baseURL,
+                credentials: credentials(for: resolvedSource)?.taiyakuCredentials,
+                session: urlSession
+            )
+            request = client.authorizedRequest(for: remoteURL)
+        } else {
+            var built = URLRequest(url: remoteURL)
+            built.httpMethod = "GET"
+            let auth = resolvedSource.flatMap { authHeader(for: $0) } ?? authHeader(for: volume.sourceID)
+            if let auth, !auth.isEmpty {
+                built.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+            request = built
+        }
+
+        let session = urlSession
+        let cacheDirectory = epubCacheDirectory
+        let download = InFlightEPUBCacheDownload(
+            onComplete: { [weak self] finished in
+                if self?.inFlightEPUBCacheTasks[cacheKey] === finished {
+                    self?.inFlightEPUBCacheTasks.removeValue(forKey: cacheKey)
+                }
+            },
+            operation: {
+                let (tempURL, response) = try await session.download(for: request)
+                return try await Self.persistValidatedEPUBDownload(
+                    tempURL: tempURL,
+                    response: response,
+                    remoteURL: remoteURL,
+                    cacheDirectory: cacheDirectory,
+                    cacheURL: cacheURL,
+                    isOPDS: isOPDS
+                )
+            }
+        )
+
+        inFlightEPUBCacheTasks[cacheKey] = download
+        guard let waiterID = download.reserveWaiter() else {
+            throw CancellationError()
+        }
+        return try await download.awaitResult(waiterID: waiterID)
+    }
+
+    private nonisolated static func persistValidatedEPUBDownload(
+        tempURL: URL,
+        response: URLResponse,
+        remoteURL: URL,
+        cacheDirectory: URL,
+        cacheURL: URL,
+        isOPDS: Bool
+    ) async throws -> URL {
+        let persistenceTask = Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var stagedURL: URL?
+            defer {
+                if fm.fileExists(atPath: tempURL.path) {
+                    try? fm.removeItem(at: tempURL)
+                }
+                if let stagedURL, fm.fileExists(atPath: stagedURL.path) {
+                    try? fm.removeItem(at: stagedURL)
+                }
+            }
+
+            try Task.checkCancellation()
+
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw isOPDS ? OPDSError.invalidResponse : TaiyakuAPIError.invalidResponse
+            }
+            if httpResponse.statusCode == 401 {
+                throw isOPDS ? OPDSError.unauthorized : TaiyakuAPIError.unauthorized
+            }
+            guard (200...299).contains(httpResponse.statusCode) else {
+                throw isOPDS
+                    ? OPDSError.httpStatus(httpResponse.statusCode, "")
+                    : TaiyakuAPIError.httpStatus(httpResponse.statusCode, "")
+            }
+
+            guard EPUBArchive.isEPUBArchive(at: tempURL) else {
+                throw AppEnvironmentError.unsupportedLocalArchive(remoteURL.lastPathComponent)
+            }
+
+            try Task.checkCancellation()
+            try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            let siblingTemp = cacheDirectory.appendingPathComponent(
+                ".\(UUID().uuidString).epub.tmp",
+                isDirectory: false
+            )
+            stagedURL = siblingTemp
+            do {
+                try fm.moveItem(at: tempURL, to: siblingTemp)
+            } catch {
+                try fm.copyItem(at: tempURL, to: siblingTemp)
+            }
+
+            try Task.checkCancellation()
+            if fm.fileExists(atPath: cacheURL.path) {
+                _ = try fm.replaceItemAt(cacheURL, withItemAt: siblingTemp)
+            } else {
+                try fm.moveItem(at: siblingTemp, to: cacheURL)
+            }
+            return cacheURL
+        }
+        return try await withTaskCancellationHandler {
+            try await persistenceTask.value
+        } onCancel: {
+            persistenceTask.cancel()
+        }
     }
 
     /// Resolves a `PageProvider` for a given volume + edition, preferring local offline CBZ archives
@@ -1669,8 +2220,9 @@ public final class AppEnvironment {
         return updated
     }
 
-    /// Reconciles remote Taiyaku sidecar details, filters EPUB editions, and compares server progress
-    /// against `ProgressStore` (newest `updatedAt` wins, or remote wins when no local progress exists).
+    /// Reconciles remote Taiyaku sidecar details, separates comic vs EPUB editions, and compares
+    /// server progress against `ProgressStore` (newest `updatedAt` wins, or remote wins when no
+    /// local progress exists).
     public func prepareTaiyakuReader(
         for volume: Volume,
         currentEditions: [Edition],
@@ -1722,17 +2274,12 @@ public final class AppEnvironment {
         }
 
         var comicEditions: [Edition] = []
+        var bookEditions: [Edition] = []
         var editionsToPersist: [Edition] = []
 
         if let detail {
             for edition in currentEditions {
                 if let sidecarEdition = detail.editions[edition.key] {
-                    if sidecarEdition.isBook {
-                        var bookEdition = edition
-                        bookEdition.mediaKind = .epub
-                        editionsToPersist.append(bookEdition)
-                        continue
-                    }
                     var copy = edition
                     if !sidecarEdition.label.isEmpty {
                         copy.label = sidecarEdition.label
@@ -1740,9 +2287,17 @@ public final class AppEnvironment {
                     if sidecarEdition.totalPages > 0 {
                         copy.pageCount = sidecarEdition.totalPages
                     }
-                    copy.mediaKind = .comic
-                    comicEditions.append(copy)
+                    let isBook = sidecarEdition.book ?? (edition.mediaKind == .epub || sidecarEdition.isBook)
+                    if isBook {
+                        copy.mediaKind = .epub
+                        bookEditions.append(copy)
+                    } else {
+                        copy.mediaKind = .comic
+                        comicEditions.append(copy)
+                    }
                     editionsToPersist.append(copy)
+                } else if edition.mediaKind == .epub {
+                    bookEditions.append(edition)
                 } else if edition.mediaKind == .comic {
                     comicEditions.append(edition)
                 }
@@ -1750,15 +2305,19 @@ public final class AppEnvironment {
 
             let knownKeys = Set(currentEditions.map(\.key))
             for (key, sidecarEdition) in detail.editions.sorted(by: { $0.key < $1.key })
-                where !knownKeys.contains(key) && !sidecarEdition.isBook
+                where !knownKeys.contains(key)
             {
+                let isBook = sidecarEdition.isBook
+                let resolvedLabel = sidecarEdition.label.isEmpty
+                    ? (isBook ? "EPUB" : key)
+                    : sidecarEdition.label
                 let added = Edition(
                     id: TaiyakuClient.editionID(sourceID: volume.sourceID, slug: slug, key: key),
                     key: key,
-                    label: sidecarEdition.label,
+                    label: resolvedLabel,
                     pageCount: sidecarEdition.totalPages,
                     isDefault: key == detail.hub,
-                    mediaKind: .comic,
+                    mediaKind: isBook ? .epub : .comic,
                     downloadState: liveDownloadState(
                         sourceID: volume.sourceID,
                         volumeID: volume.id,
@@ -1767,13 +2326,17 @@ public final class AppEnvironment {
                     volumeID: volume.id,
                     remoteURL: client.downloadURL(work: slug, edition: key)
                 )
-                comicEditions.append(added)
+                if isBook {
+                    bookEditions.append(added)
+                } else {
+                    comicEditions.append(added)
+                }
                 editionsToPersist.append(added)
             }
 
             if !editionsToPersist.isEmpty {
                 var volumesToPersist: [Volume] = []
-                if comicEditions.isEmpty {
+                if comicEditions.isEmpty && !bookEditions.isEmpty {
                     var epubVolume = volume
                     epubVolume.mediaKind = .epub
                     epubVolume.editions = editionsToPersist
@@ -1789,19 +2352,39 @@ public final class AppEnvironment {
             }
         } else {
             comicEditions = currentEditions.filter { $0.mediaKind == .comic }
+            bookEditions = currentEditions.filter { $0.mediaKind == .epub }
         }
+
+        let isBookTarget: Bool
+        if let explicitEditionKey, bookEditions.contains(where: { $0.key == explicitEditionKey }) {
+            isBookTarget = true
+        } else if let explicitEditionKey, comicEditions.contains(where: { $0.key == explicitEditionKey }) {
+            isBookTarget = false
+        } else if volume.mediaKind == .epub && !bookEditions.isEmpty {
+            isBookTarget = true
+        } else if comicEditions.isEmpty && !bookEditions.isEmpty {
+            isBookTarget = true
+        } else if let progressEditionKey = volume.progress?.editionKey,
+                  bookEditions.contains(where: { $0.key == progressEditionKey }),
+                  !comicEditions.contains(where: { $0.key == progressEditionKey })
+        {
+            isBookTarget = true
+        } else {
+            isBookTarget = false
+        }
+        let targetEditions = isBookTarget ? bookEditions : comicEditions
 
         // Reconcile server positions against local ProgressStore (newest updatedAt wins).
         let localPositions = (try? progressStore.fetchProgress(volumeID: volume.id)) ?? []
         let localByEdition = Dictionary(uniqueKeysWithValues: localPositions.map { ($0.editionKey, $0) })
-        let comicKeys = Set(comicEditions.map(\.key))
+        let targetKeys = Set(targetEditions.map(\.key))
         var didAdoptRemoteProgress = false
 
         for position in remotePositions {
-            if detail?.editions[position.edition]?.isBook == true {
+            if !targetKeys.isEmpty && !targetKeys.contains(position.edition) {
                 continue
             }
-            if !comicKeys.isEmpty && !comicKeys.contains(position.edition) {
+            if targetKeys.isEmpty && detail?.editions[position.edition]?.isBook == true {
                 continue
             }
             var remoteProgress = TaiyakuClient.readingProgress(
@@ -1809,8 +2392,18 @@ public final class AppEnvironment {
                 detail: detail,
                 volumeID: volume.id
             )
+            let matchedEdition = targetEditions.first(where: { $0.key == position.edition })
             if remoteProgress.totalPages == 0 {
-                remoteProgress.totalPages = comicEditions.first(where: { $0.key == position.edition })?.pageCount ?? 0
+                remoteProgress.totalPages = matchedEdition?.pageCount ?? 0
+            }
+            if matchedEdition?.mediaKind == .epub,
+               remoteProgress.bookLocator == nil,
+               remoteProgress.totalPages > 0
+            {
+                remoteProgress.bookLocator = Self.proportionalBookLocator(
+                    pageIndex: remoteProgress.pageIndex,
+                    totalPages: remoteProgress.totalPages
+                )
             }
 
             if let local = localByEdition[position.edition] {
@@ -1825,14 +2418,14 @@ public final class AppEnvironment {
         }
 
         let merged = (try? progressStore.fetchProgress(volumeID: volume.id)) ?? []
-        let validMerged = merged.filter { comicKeys.isEmpty || comicKeys.contains($0.editionKey) }
+        let validMerged = merged.filter { targetKeys.isEmpty || targetKeys.contains($0.editionKey) }
         let resolvedEditionKey: String?
-        if let explicitEditionKey, comicKeys.isEmpty || comicKeys.contains(explicitEditionKey) {
+        if let explicitEditionKey, targetKeys.isEmpty || targetKeys.contains(explicitEditionKey) {
             resolvedEditionKey = explicitEditionKey
         } else {
             resolvedEditionKey = validMerged.first?.editionKey
-                ?? comicEditions.first(where: \.isDefault)?.key
-                ?? comicEditions.first?.key
+                ?? targetEditions.first(where: \.isDefault)?.key
+                ?? targetEditions.first?.key
         }
 
         let resolvedPageIndex: Int
@@ -1846,11 +2439,40 @@ public final class AppEnvironment {
             resolvedPageIndex = 0
         }
 
+        let resolvedEdition = targetEditions.first(where: { $0.key == resolvedEditionKey })
+        let resolvedIsBook = (resolvedEdition?.mediaKind ?? volume.mediaKind) == .epub
+        let resolvedBookLocator: BookLocator?
+        if resolvedIsBook {
+            let savedForEdition = resolvedEditionKey.flatMap { key in
+                validMerged.first(where: { $0.editionKey == key })
+            }
+            let editionTotal = resolvedEdition?.pageCount ?? 0
+            let knownTotal = editionTotal > 0 ? editionTotal : (savedForEdition?.totalPages ?? 0)
+            if let explicitPage {
+                let clampedPage = max(0, explicitPage)
+                resolvedBookLocator = clampedPage > 0
+                    ? Self.proportionalBookLocator(pageIndex: clampedPage, totalPages: knownTotal)
+                    : nil
+            } else if let saved = savedForEdition {
+                resolvedBookLocator = Self.resolvedBookLocator(
+                    from: saved,
+                    fallbackTotalPages: knownTotal
+                )
+            } else {
+                resolvedBookLocator = nil
+            }
+        } else {
+            resolvedBookLocator = nil
+        }
+
         return TaiyakuReaderPreparation(
             detail: detail,
             comicEditions: comicEditions,
+            bookEditions: bookEditions,
+            isBookTarget: isBookTarget,
             resolvedEditionKey: resolvedEditionKey,
             resolvedPageIndex: resolvedPageIndex,
+            resolvedBookLocator: resolvedBookLocator,
             didAdoptRemoteProgress: didAdoptRemoteProgress
         )
     }
@@ -1889,6 +2511,20 @@ public final class AppEnvironment {
 
     public func clearImageCache() {
         coverCache.clear()
+        clearEPUBCache()
+    }
+
+    public func clearEPUBCache() {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: epubCacheDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+        for url in entries where url.pathExtension.lowercased() == "epub" {
+            try? fm.removeItem(at: url)
+        }
     }
 
     private func persistPreferences() {
@@ -1904,6 +2540,131 @@ public final class AppEnvironment {
             return .default
         }
         return decoded
+    }
+}
+
+private final class InFlightEPUBCacheDownload: @unchecked Sendable {
+    private let lock = NSLock()
+    private let task: Task<URL, Error>
+    private var waiters: [UUID: CheckedContinuation<URL, Error>] = [:]
+    private var cancelledIDs: Set<UUID> = []
+    private var pendingRegistrations: Int = 0
+    private var result: Result<URL, Error>?
+    private var isAbandoned = false
+    private var onComplete: (@MainActor @Sendable (InFlightEPUBCacheDownload) -> Void)?
+
+    init(
+        onComplete: @escaping @MainActor @Sendable (InFlightEPUBCacheDownload) -> Void,
+        operation: @escaping @Sendable () async throws -> URL
+    ) {
+        self.onComplete = onComplete
+        self.task = Task<URL, Error> {
+            try await operation()
+        }
+        let runningTask = self.task
+        Task { [weak self] in
+            let outcome: Result<URL, Error>
+            do {
+                outcome = .success(try await runningTask.value)
+            } catch {
+                outcome = .failure(error)
+            }
+            self?.finish(with: outcome)
+        }
+    }
+
+    var activeWaiterCount: Int {
+        lock.withLock {
+            waiters.count + pendingRegistrations
+        }
+    }
+
+    func reserveWaiter() -> UUID? {
+        lock.withLock {
+            guard result == nil, !isAbandoned else { return nil }
+            let id = UUID()
+            pendingRegistrations += 1
+            return id
+        }
+    }
+
+    func awaitResult(waiterID: UUID) async throws -> URL {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                var immediate: Result<URL, Error>?
+                lock.withLock {
+                    if let result {
+                        if cancelledIDs.remove(waiterID) == nil {
+                            pendingRegistrations = max(0, pendingRegistrations - 1)
+                        }
+                        immediate = result
+                    } else if cancelledIDs.remove(waiterID) != nil {
+                        immediate = .failure(CancellationError())
+                    } else {
+                        pendingRegistrations = max(0, pendingRegistrations - 1)
+                        waiters[waiterID] = continuation
+                    }
+                }
+                if let immediate {
+                    continuation.resume(with: immediate)
+                }
+            }
+        } onCancel: {
+            let (contToCancel, shouldCancelTask, completionCallback): (
+                CheckedContinuation<URL, Error>?,
+                Bool,
+                (@MainActor @Sendable (InFlightEPUBCacheDownload) -> Void)?
+            ) = lock.withLock {
+                guard result == nil else {
+                    return (nil, false, nil)
+                }
+                let removedCont = waiters.removeValue(forKey: waiterID)
+                if removedCont == nil {
+                    if cancelledIDs.insert(waiterID).inserted {
+                        pendingRegistrations = max(0, pendingRegistrations - 1)
+                    }
+                }
+                let noWaitersRemain = waiters.isEmpty && pendingRegistrations == 0
+                if noWaitersRemain && !isAbandoned {
+                    isAbandoned = true
+                    let callback = onComplete
+                    onComplete = nil
+                    return (removedCont, true, callback)
+                }
+                return (removedCont, false, nil)
+            }
+
+            contToCancel?.resume(throwing: CancellationError())
+            if shouldCancelTask {
+                task.cancel()
+                if let completionCallback {
+                    Task { @MainActor in
+                        completionCallback(self)
+                    }
+                }
+            }
+        }
+    }
+
+    private func finish(with outcome: Result<URL, Error>) {
+        let (activeWaiters, completionCallback) = lock.withLock {
+            () -> ([CheckedContinuation<URL, Error>], (@MainActor @Sendable (InFlightEPUBCacheDownload) -> Void)?) in
+            guard result == nil else { return ([], nil) }
+            result = outcome
+            let list = Array(waiters.values)
+            waiters.removeAll()
+            let callback = onComplete
+            onComplete = nil
+            return (list, callback)
+        }
+        for continuation in activeWaiters {
+            continuation.resume(with: outcome)
+        }
+        if let completionCallback {
+            Task { @MainActor in
+                completionCallback(self)
+            }
+        }
     }
 }
 
@@ -2070,8 +2831,9 @@ public struct RootNavigationView: View {
     }
 }
 
-/// Hosts `MangaReaderView`, asynchronously hydrating remote Taiyaku sidecars/progress
-/// and OPDS publication manifests while gating progress writes until reconciliation finishes.
+/// Hosts `MangaReaderView` or `BookReaderView`, asynchronously hydrating remote Taiyaku
+/// sidecars/progress, OPDS publication manifests, and cached EPUB archives while gating
+/// progress writes until reconciliation finishes.
 @MainActor
 private struct ReaderPresentationView: View {
     @Environment(AppEnvironment.self) private var environment
@@ -2082,7 +2844,17 @@ private struct ReaderPresentationView: View {
     @State private var hydratedEditions: [Edition]
     @State private var resolvedEditionKey: String?
     @State private var resolvedInitialPage: Int
+    @State private var resolvedInitialLocator: BookLocator?
     @State private var workDetail: TaiyakuWorkDetail?
+    @State private var loadedEPUBArchive: EPUBArchive?
+    @State private var loadedEPUBEditionKey: String?
+    @State private var activeSwitchID: UUID?
+    @State private var editionSwitchError: String?
+    @State private var editionSwitchTask: Task<Void, Never>?
+
+    private var isSwitchingBookEdition: Bool {
+        activeSwitchID != nil
+    }
     @State private var isAwaitingHydration: Bool
     @State private var isProgressWriteAllowed: Bool
     @State private var hasUserNavigated = false
@@ -2096,12 +2868,14 @@ private struct ReaderPresentationView: View {
         _hydratedEditions = State(initialValue: session.editions)
         _resolvedEditionKey = State(initialValue: session.initialEditionKey)
         _resolvedInitialPage = State(initialValue: session.initialPage)
+        _resolvedInitialLocator = State(initialValue: session.initialBookLocator)
         _workDetail = State(initialValue: session.workDetail)
 
         let activeEdition = session.editions.first(where: { $0.key == session.initialEditionKey })
             ?? session.editions.first(where: \.isDefault)
             ?? session.editions.first
 
+        let isEPUBSession = (activeEdition?.mediaKind ?? session.volume.mediaKind) == .epub
         let hasLocalArchive = activeEdition?.downloadState.isCompleted == true
             || (activeEdition?.remoteURL?.isFileURL == true
                 && activeEdition?.remoteURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
@@ -2114,11 +2888,29 @@ private struct ReaderPresentationView: View {
             && !hasLocalArchive
             && activeEdition?.streamMetadata?.needsManifestFetch == true
 
-        let shouldAwaitInitialHydration = (!hasLocalArchive && needsTaiyakuHydration)
+        let shouldAwaitInitialHydration = isEPUBSession
+            || (!hasLocalArchive && needsTaiyakuHydration)
             || needsOPDSManifestHydration
 
         _isAwaitingHydration = State(initialValue: shouldAwaitInitialHydration)
         _isProgressWriteAllowed = State(initialValue: session.source?.kind != .taiyaku)
+    }
+
+    private var activeEdition: Edition? {
+        hydratedEditions.first(where: { $0.key == resolvedEditionKey })
+            ?? hydratedEditions.first(where: \.isDefault)
+            ?? hydratedEditions.first
+    }
+
+    private var isBookSession: Bool {
+        (activeEdition?.mediaKind ?? session.volume.mediaKind) == .epub
+    }
+
+    private var preferredReaderColorScheme: ColorScheme {
+        if loadError == nil && isBookSession && loadedEPUBArchive != nil {
+            return environment.preferences.bookPreferences.theme.isDark ? .dark : .light
+        }
+        return .dark
     }
 
     var body: some View {
@@ -2154,7 +2946,7 @@ private struct ReaderPresentationView: View {
                     }
                     .padding(.top, 4)
                 }
-            } else if isAwaitingHydration {
+            } else if isAwaitingHydration || (isBookSession && loadedEPUBArchive == nil) {
                 VStack(spacing: 14) {
                     ProgressView()
                         .tint(.white)
@@ -2170,6 +2962,73 @@ private struct ReaderPresentationView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white.opacity(0.75))
                     .padding(.top, 4)
+                }
+            } else if isBookSession, let archive = loadedEPUBArchive {
+                let bookEditionKey = loadedEPUBEditionKey
+                    ?? activeEdition?.key
+                    ?? resolvedEditionKey
+                    ?? "default"
+                BookReaderView(
+                    volume: session.volume,
+                    archive: archive,
+                    editions: hydratedEditions,
+                    activeEditionKey: bookEditionKey,
+                    initialLocator: resolvedInitialLocator,
+                    initialPreferences: environment.preferences.bookPreferences,
+                    onProgressChange: { progress in
+                        handleReaderProgress(progress)
+                    },
+                    onPreferencesChange: { updatedBookPrefs in
+                        environment.preferences.bookPreferences = updatedBookPrefs
+                    },
+                    onSelectEdition: { edition in
+                        editionSwitchTask?.cancel()
+                        let switchID = UUID()
+                        activeSwitchID = switchID
+                        editionSwitchTask = Task {
+                            await switchBookEdition(to: edition, switchID: switchID)
+                        }
+                    },
+                    onDismiss: {
+                        flushPendingUserProgressIfNeeded()
+                        environment.finishReaderSession(seriesID: session.volume.seriesID)
+                        dismiss()
+                    }
+                )
+                .overlay {
+                    if isSwitchingBookEdition {
+                        ZStack {
+                            Color.black.opacity(0.32)
+                                .ignoresSafeArea()
+                            VStack(spacing: 10) {
+                                ProgressView()
+                                    .tint(.white)
+                                Text("Switching edition…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 14)
+                            .taiyakuGlassSurface(
+                                in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+                                role: .mediaOverlay()
+                            )
+                        }
+                    }
+                }
+                .alert(
+                    "Unable to Switch Edition",
+                    isPresented: Binding(
+                        get: { editionSwitchError != nil },
+                        set: { if !$0 { editionSwitchError = nil } }
+                    )
+                ) {
+                    Button("OK", role: .cancel) {
+                        editionSwitchError = nil
+                    }
+                } message: {
+                    Text(editionSwitchError ?? "")
                 }
             } else {
                 MangaReaderView(
@@ -2213,8 +3072,11 @@ private struct ReaderPresentationView: View {
                 )
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(preferredReaderColorScheme)
         .onDisappear {
+            editionSwitchTask?.cancel()
+            editionSwitchTask = nil
+            activeSwitchID = nil
             flushPendingUserProgressIfNeeded()
             environment.finishReaderSession(seriesID: session.volume.seriesID)
         }
@@ -2255,10 +3117,19 @@ private struct ReaderPresentationView: View {
         case .taiyaku:
             await hydrateTaiyakuDetailIfNeeded()
         case .opds:
-            await hydrateOPDSManifestIfNeeded()
+            if isBookSession {
+                isProgressWriteAllowed = true
+                await loadInitialBookArchive()
+            } else {
+                await hydrateOPDSManifestIfNeeded()
+            }
         case .local, .none:
             isProgressWriteAllowed = true
-            isAwaitingHydration = false
+            if isBookSession {
+                await loadInitialBookArchive()
+            } else {
+                isAwaitingHydration = false
+            }
         }
     }
 
@@ -2267,7 +3138,11 @@ private struct ReaderPresentationView: View {
               session.directPageProvider == nil
         else {
             isProgressWriteAllowed = true
-            isAwaitingHydration = false
+            if isBookSession {
+                await loadInitialBookArchive()
+            } else {
+                isAwaitingHydration = false
+            }
             return
         }
 
@@ -2283,46 +3158,63 @@ private struct ReaderPresentationView: View {
             if let detail = prep.detail {
                 workDetail = detail
             }
-            hydratedEditions = prep.comicEditions
 
-            if prep.comicEditions.isEmpty {
-                loadError = "This work has no readable comic editions."
+            let targetIsBook = prep.isBookTarget
+            hydratedEditions = targetIsBook ? prep.bookEditions : prep.comicEditions
+
+            if hydratedEditions.isEmpty {
+                loadError = targetIsBook
+                    ? "This work has no readable EPUB editions."
+                    : "This work has no readable comic editions."
                 isAwaitingHydration = false
                 isProgressWriteAllowed = true
                 return
             }
 
             if !hasUserNavigated {
-                let needsJump = !isAwaitingHydration
-                    && (prep.didAdoptRemoteProgress
-                        || prep.resolvedEditionKey != resolvedEditionKey
-                        || prep.resolvedPageIndex != resolvedInitialPage)
-                resolvedEditionKey = prep.resolvedEditionKey
-                resolvedInitialPage = prep.resolvedPageIndex
-                if needsJump, let targetEdition = prep.resolvedEditionKey {
-                    reconciledTarget = ReconciledReaderTarget(
-                        editionKey: targetEdition,
-                        pageIndex: prep.resolvedPageIndex
-                    )
+                if targetIsBook {
+                    resolvedEditionKey = prep.resolvedEditionKey
+                    resolvedInitialPage = prep.resolvedPageIndex
+                    resolvedInitialLocator = prep.resolvedBookLocator
+                } else {
+                    let needsJump = !isAwaitingHydration
+                        && (prep.didAdoptRemoteProgress
+                            || prep.resolvedEditionKey != resolvedEditionKey
+                            || prep.resolvedPageIndex != resolvedInitialPage)
+                    resolvedEditionKey = prep.resolvedEditionKey
+                    resolvedInitialPage = prep.resolvedPageIndex
+                    if needsJump, let targetEdition = prep.resolvedEditionKey {
+                        reconciledTarget = ReconciledReaderTarget(
+                            editionKey: targetEdition,
+                            pageIndex: prep.resolvedPageIndex
+                        )
+                    }
                 }
             }
 
-            isAwaitingHydration = false
             isProgressWriteAllowed = true
-            flushPendingUserProgressIfNeeded()
+            if targetIsBook {
+                await loadInitialBookArchive()
+            } else {
+                isAwaitingHydration = false
+                flushPendingUserProgressIfNeeded()
+            }
         } catch {
             guard !Task.isCancelled else { return }
-            let activeEdition = hydratedEditions.first(where: { $0.key == resolvedEditionKey })
-                ?? hydratedEditions.first(where: \.isDefault)
-                ?? hydratedEditions.first
-            let canOpenOffline = activeEdition.map {
+            let currentActive = activeEdition
+            let canOpenOffline = currentActive.map {
                 environment.isEditionAvailableOffline(volume: session.volume, edition: $0)
+                    || (isBookSession && environment.hasCachedEPUBFile(for: session.volume, edition: $0))
             } ?? false
 
             if canOpenOffline {
-                isAwaitingHydration = false
                 isProgressWriteAllowed = true
-                flushPendingUserProgressIfNeeded()
+                if isBookSession {
+                    await loadInitialBookArchive()
+                } else {
+                    isAwaitingHydration = false
+                    flushPendingUserProgressIfNeeded()
+                }
             } else {
                 loadError = "Could not connect to server. \(error.localizedDescription)"
                 isAwaitingHydration = false
@@ -2331,12 +3223,85 @@ private struct ReaderPresentationView: View {
         }
     }
 
+    private func loadInitialBookArchive() async {
+        guard let targetEdition = activeEdition else {
+            loadError = "This work has no readable EPUB editions."
+            isAwaitingHydration = false
+            return
+        }
+
+        do {
+            let localURL = try await environment.resolveLocalEPUBFile(
+                for: session.volume,
+                edition: targetEdition,
+                source: session.source
+            )
+            let archive = try await Task.detached(priority: .userInitiated) {
+                try EPUBArchive(fileURL: localURL)
+            }.value
+            guard !Task.isCancelled else { return }
+
+            let rawLocator = resolvedInitialLocator ?? session.initialBookLocator
+            resolvedInitialLocator = resolvedLocator(for: archive, from: rawLocator)
+            resolvedEditionKey = targetEdition.key
+            loadedEPUBEditionKey = targetEdition.key
+            loadedEPUBArchive = archive
+            isAwaitingHydration = false
+            isProgressWriteAllowed = true
+            flushPendingUserProgressIfNeeded()
+        } catch {
+            guard !Task.isCancelled else { return }
+            loadError = "Could not open EPUB. \(error.localizedDescription)"
+            isAwaitingHydration = false
+            isProgressWriteAllowed = true
+        }
+    }
+
+    private func switchBookEdition(to edition: Edition, switchID: UUID) async {
+        defer {
+            if activeSwitchID == switchID {
+                activeSwitchID = nil
+            }
+        }
+        guard edition.key != loadedEPUBEditionKey else { return }
+
+        do {
+            let localURL = try await environment.resolveLocalEPUBFile(
+                for: session.volume,
+                edition: edition,
+                source: session.source
+            )
+            let archive = try await Task.detached(priority: .userInitiated) {
+                try EPUBArchive(fileURL: localURL)
+            }.value
+            guard !Task.isCancelled, activeSwitchID == switchID else { return }
+
+            resolvedEditionKey = edition.key
+            loadedEPUBEditionKey = edition.key
+            loadedEPUBArchive = archive
+        } catch {
+            guard !Task.isCancelled, activeSwitchID == switchID else { return }
+            editionSwitchError = "Could not switch to “\(edition.label)”. \(error.localizedDescription)"
+        }
+    }
+
+    private func resolvedLocator(for archive: EPUBArchive, from rawLocator: BookLocator?) -> BookLocator? {
+        guard let rawLocator else { return nil }
+        if rawLocator.chapterIndex == 0 && rawLocator.chapterProgress == 0 && rawLocator.bookProgress > 0 {
+            let mapped = archive.location(forBookProgress: rawLocator.bookProgress)
+            return BookLocator(
+                chapterIndex: mapped.chapterIndex,
+                chapterProgress: mapped.chapterProgress,
+                bookProgress: rawLocator.bookProgress
+            )
+        }
+        return rawLocator
+    }
+
     private func hydrateOPDSManifestIfNeeded() async {
         guard session.source?.kind == .opds,
               session.directPageProvider == nil,
-              let activeEdition = hydratedEditions.first(where: { $0.key == resolvedEditionKey })
-                ?? hydratedEditions.first(where: \.isDefault)
-                ?? hydratedEditions.first,
+              let activeEdition,
               !environment.isEditionAvailableOffline(volume: session.volume, edition: activeEdition),
               activeEdition.streamMetadata?.needsManifestFetch == true
         else {

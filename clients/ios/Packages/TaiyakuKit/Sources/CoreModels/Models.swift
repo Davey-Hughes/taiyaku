@@ -185,6 +185,7 @@ public struct ReadingProgress: Sendable, Hashable, Codable {
     public var totalPages: Int
     public var isCompleted: Bool
     public var updatedAt: Date
+    public var bookLocator: BookLocator?
 
     public init(
         volumeID: String,
@@ -192,7 +193,8 @@ public struct ReadingProgress: Sendable, Hashable, Codable {
         pageIndex: Int,
         totalPages: Int,
         isCompleted: Bool = false,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        bookLocator: BookLocator? = nil
     ) {
         self.volumeID = volumeID
         self.editionKey = editionKey
@@ -200,6 +202,7 @@ public struct ReadingProgress: Sendable, Hashable, Codable {
         self.totalPages = totalPages
         self.isCompleted = isCompleted
         self.updatedAt = updatedAt
+        self.bookLocator = bookLocator
     }
 }
 

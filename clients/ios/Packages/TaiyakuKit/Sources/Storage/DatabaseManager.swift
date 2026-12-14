@@ -143,6 +143,15 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v4_reading_progress_book_locator") { db in
+            let columns = try db.columns(in: "reading_progress")
+            if !columns.contains(where: { $0.name == "bookLocator" }) {
+                try db.alter(table: "reading_progress") { t in
+                    t.add(column: "bookLocator", .blob)
+                }
+            }
+        }
+
         return migrator
     }
 }

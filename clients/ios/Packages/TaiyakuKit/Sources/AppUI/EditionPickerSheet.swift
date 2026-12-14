@@ -74,7 +74,7 @@ public struct EditionPickerSheet: View {
         _selectedKeys = State(initialValue: initialSelection)
     }
 
-    /// Convenience initializer for a single volume's comic editions.
+    /// Convenience initializer for a single volume's readable editions.
     public init(
         volume: Volume,
         editions: [Edition],
@@ -82,13 +82,18 @@ public struct EditionPickerSheet: View {
         onConfirmDownload: (([String]) -> Void)? = nil,
         onSelectForReader: ((String) -> Void)? = nil
     ) {
-        let comicEditions = editions.filter { $0.mediaKind == .comic }
-        let mapped = comicEditions.map { edition in
-            let pageInfo: String? = edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil
+        let readableEditions = editions.filter { $0.mediaKind == .comic || $0.mediaKind == .epub }
+        let mapped = readableEditions.map { edition in
+            let subtitle: String?
+            if edition.mediaKind == .epub {
+                subtitle = edition.label.caseInsensitiveCompare("EPUB") == .orderedSame ? nil : "EPUB"
+            } else {
+                subtitle = edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil
+            }
             return EditionPickerOption(
                 key: edition.key,
                 label: edition.label,
-                subtitle: pageInfo,
+                subtitle: subtitle,
                 isDefault: edition.isDefault,
                 isDownloaded: edition.downloadState.isCompleted
             )
@@ -264,7 +269,7 @@ private extension EditionPickerSheet.Mode {
     var headerPrompt: String {
         switch self {
         case .download:
-            return "Choose which comic edition(s) to download for offline reading."
+            return "Choose which edition(s) to download for offline reading."
         case .openReader:
             return "Choose an edition to open in the reader."
         }

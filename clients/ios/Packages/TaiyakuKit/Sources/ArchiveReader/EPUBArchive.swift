@@ -1,0 +1,952 @@
+import Foundation
+import ZIPFoundation
+
+/// Reading progression direction declared on the OPF `<spine page-progression-direction="...">`.
+public enum EPUBPageProgressionDirection: String, Sendable, Equatable, Hashable, Codable {
+    case ltr
+    case rtl
+    case `default`
+}
+
+/// Core bibliographic metadata extracted from an EPUB OPF package document.
+public struct EPUBMetadata: Sendable, Equatable, Hashable {
+    public let title: String
+    public let authors: [String]
+    public let language: String?
+    public let identifier: String?
+    public let pageProgressionDirection: EPUBPageProgressionDirection
+
+    public init(
+        title: String,
+        authors: [String] = [],
+        language: String? = nil,
+        identifier: String? = nil,
+        pageProgressionDirection: EPUBPageProgressionDirection = .default
+    ) {
+        self.title = title
+        self.authors = authors
+        self.language = language
+        self.identifier = identifier
+        self.pageProgressionDirection = pageProgressionDirection
+    }
+}
+
+/// Single reading-order document entry in an EPUB spine.
+public struct EPUBSpineItem: Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let index: Int
+    public let path: String
+    public let mediaType: String
+    public let uncompressedSize: UInt64
+    public let linear: Bool
+
+    public init(
+        id: String,
+        index: Int,
+        path: String,
+        mediaType: String,
+        uncompressedSize: UInt64,
+        linear: Bool = true
+    ) {
+        self.id = id
+        self.index = index
+        self.path = path
+        self.mediaType = mediaType
+        self.uncompressedSize = uncompressedSize
+        self.linear = linear
+    }
+}
+
+/// Flattened table-of-contents entry preserving nesting `level` for indented navigation display.
+public struct EPUBTOCItem: Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let title: String
+    public let href: String
+    public let fragment: String?
+    public let spineIndex: Int?
+    public let level: Int
+
+    public init(
+        id: String,
+        title: String,
+        href: String,
+        fragment: String? = nil,
+        spineIndex: Int? = nil,
+        level: Int = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.href = href
+        self.fragment = fragment
+        self.spineIndex = spineIndex
+        self.level = level
+    }
+}
+
+/// Errors thrown while opening or reading an EPUB archive.
+public enum EPUBArchiveError: Error, LocalizedError, Sendable, Equatable {
+    case missingContainer
+    case missingOPF
+    case emptySpine
+    case resourceNotFound(String)
+    case invalidEPUB(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingContainer:
+            return "EPUB archive is missing META-INF/container.xml."
+        case .missingOPF:
+            return "EPUB package (.opf) could not be found."
+        case .emptySpine:
+            return "EPUB contains no readable chapters."
+        case .resourceNotFound(let path):
+            return "EPUB resource not found: \(path)"
+        case .invalidEPUB(let reason):
+            return "Invalid EPUB archive: \(reason)"
+        }
+    }
+}
+
+/// Zero-extraction, random-access EPUB 2 & EPUB 3 archive reader backed by `ZIPFoundation`.
+public actor EPUBArchive {
+    private static let maxPreallocationBytes: UInt64 = 16 * 1024 * 1024
+
+    public nonisolated let fileURL: URL
+    public nonisolated let metadata: EPUBMetadata
+    public nonisolated let spine: [EPUBSpineItem]
+    public nonisolated let tableOfContents: [EPUBTOCItem]
+    public nonisolated let coverImagePath: String?
+
+    private nonisolated let spineIndexByPath: [String: Int]
+    private nonisolated let spineIndexByLowerPath: [String: Int]
+    private nonisolated let cumulativeWeights: [Double]
+    private nonisolated let totalWeight: Double
+
+    private let archive: Archive
+    private let entriesByPath: [String: Entry]
+    private let entriesByLowerPath: [String: Entry]
+
+    /// Fast structural probe returning `true` when `url` is a ZIP archive containing an EPUB container or OPF package.
+    public nonisolated static func isEPUBArchive(at url: URL) -> Bool {
+        guard ZIPVerifier.isValidZIPHeader(at: url) else {
+            return false
+        }
+        do {
+            let archive = try Archive(url: url, accessMode: .read)
+            for entry in archive where entry.type == .file {
+                let lower = Self.normalizePath(entry.path).lowercased()
+                if lower == "meta-inf/container.xml" || lower.hasSuffix(".opf") {
+                    return true
+                }
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    public init(fileURL: URL) throws {
+        let archive = try Archive(url: fileURL, accessMode: .read)
+        var byPath: [String: Entry] = [:]
+        var byLowerPath: [String: Entry] = [:]
+        for entry in archive where entry.type == .file {
+            let normalized = Self.normalizePath(entry.path)
+            byPath[normalized] = entry
+            let lower = normalized.lowercased()
+            if byLowerPath[lower] == nil {
+                byLowerPath[lower] = entry
+            }
+        }
+
+        // 1. Locate OPF package document from META-INF/container.xml (falling back to any .opf entry).
+        let opfPath: String
+        if let containerData = try Self.extractEntry(
+            path: "META-INF/container.xml",
+            archive: archive,
+            byPath: byPath,
+            byLowerPath: byLowerPath
+        ), let parsedRootfile = ContainerXMLParser.parseRootfilePath(from: containerData) {
+            opfPath = Self.normalizePath(Self.percentDecode(parsedRootfile))
+        } else if let fallbackOPF = byPath.keys.sorted().first(where: { $0.lowercased().hasSuffix(".opf") }) {
+            opfPath = fallbackOPF
+        } else {
+            throw EPUBArchiveError.missingContainer
+        }
+
+        guard let opfData = try Self.extractEntry(
+            path: opfPath,
+            archive: archive,
+            byPath: byPath,
+            byLowerPath: byLowerPath
+        ) else {
+            throw EPUBArchiveError.missingOPF
+        }
+
+        // 2. Parse OPF metadata, manifest, and spine.
+        let opf = OPFPackageParser.parse(data: opfData)
+        let manifestByID: [String: OPFManifestItem] = Dictionary(
+            opf.manifest.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var spineItems: [EPUBSpineItem] = []
+        spineItems.reserveCapacity(opf.spineRefs.count)
+        for ref in opf.spineRefs {
+            guard let item = manifestByID[ref.idref] else { continue }
+            let resolved = Self.resolveRelativePath(item.href, relativeTo: opfPath).path
+            guard let entry = Self.lookupEntry(path: resolved, byPath: byPath, byLowerPath: byLowerPath) else {
+                continue
+            }
+            let normalizedEntryPath = Self.normalizePath(entry.path)
+            spineItems.append(
+                EPUBSpineItem(
+                    id: item.id,
+                    index: spineItems.count,
+                    path: normalizedEntryPath,
+                    mediaType: item.mediaType.isEmpty ? Self.mimeType(forPath: normalizedEntryPath) : item.mediaType,
+                    uncompressedSize: max(entry.uncompressedSize, 1),
+                    linear: ref.linear
+                )
+            )
+        }
+
+        guard !spineItems.isEmpty else {
+            throw EPUBArchiveError.emptySpine
+        }
+
+        var idxByPath: [String: Int] = [:]
+        var idxByLower: [String: Int] = [:]
+        for item in spineItems {
+            idxByPath[item.path] = item.index
+            let lower = item.path.lowercased()
+            if idxByLower[lower] == nil {
+                idxByLower[lower] = item.index
+            }
+        }
+
+        // 3. Resolve cover image path (EPUB 3 cover-image property -> EPUB 2 meta[name=cover] -> filename heuristic).
+        var resolvedCoverPath: String?
+        if let epub3Cover = opf.manifest.first(where: { $0.properties.contains("cover-image") }) {
+            let path = Self.resolveRelativePath(epub3Cover.href, relativeTo: opfPath).path
+            if let entry = Self.lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath) {
+                resolvedCoverPath = Self.normalizePath(entry.path)
+            }
+        }
+        if resolvedCoverPath == nil,
+           let coverID = opf.coverMetaID,
+           let coverItem = manifestByID[coverID]
+        {
+            let path = Self.resolveRelativePath(coverItem.href, relativeTo: opfPath).path
+            if let entry = Self.lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath) {
+                resolvedCoverPath = Self.normalizePath(entry.path)
+            }
+        }
+        if resolvedCoverPath == nil,
+           let heuristicCover = opf.manifest.first(where: {
+               $0.mediaType.lowercased().hasPrefix("image/")
+                   && ($0.id.lowercased().contains("cover") || $0.href.lowercased().contains("cover"))
+           })
+        {
+            let path = Self.resolveRelativePath(heuristicCover.href, relativeTo: opfPath).path
+            if let entry = Self.lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath) {
+                resolvedCoverPath = Self.normalizePath(entry.path)
+            }
+        }
+
+        // 4. Parse Table of Contents (EPUB 3 nav document -> EPUB 2 NCX -> spine fallback).
+        var tocItems: [EPUBTOCItem] = []
+
+        if let navItem = opf.manifest.first(where: { $0.properties.contains("nav") }) {
+            let navPath = Self.resolveRelativePath(navItem.href, relativeTo: opfPath).path
+            if let navData = try Self.extractEntry(
+                path: navPath,
+                archive: archive,
+                byPath: byPath,
+                byLowerPath: byLowerPath
+            ) {
+                let rawNav = EPUB3NavTOCParser.parse(data: navData)
+                tocItems = Self.resolveTOCItems(
+                    rawNav,
+                    basePath: navPath,
+                    spineIndexByPath: idxByPath,
+                    spineIndexByLowerPath: idxByLower
+                )
+            }
+        }
+
+        if tocItems.isEmpty {
+            let ncxItem = opf.spineTOCID.flatMap { manifestByID[$0] }
+                ?? opf.manifest.first(where: {
+                    $0.mediaType.lowercased() == "application/x-dtbncx+xml"
+                        || $0.href.lowercased().hasSuffix(".ncx")
+                })
+            if let ncxItem {
+                let ncxPath = Self.resolveRelativePath(ncxItem.href, relativeTo: opfPath).path
+                if let ncxData = try Self.extractEntry(
+                    path: ncxPath,
+                    archive: archive,
+                    byPath: byPath,
+                    byLowerPath: byLowerPath
+                ) {
+                    let rawNCX = EPUB2NCXParser.parse(data: ncxData)
+                    tocItems = Self.resolveTOCItems(
+                        rawNCX,
+                        basePath: ncxPath,
+                        spineIndexByPath: idxByPath,
+                        spineIndexByLowerPath: idxByLower
+                    )
+                }
+            }
+        }
+
+        if tocItems.isEmpty {
+            tocItems = spineItems.map { item in
+                EPUBTOCItem(
+                    id: "spine-\(item.index)",
+                    title: "Chapter \(item.index + 1)",
+                    href: item.path,
+                    fragment: nil,
+                    spineIndex: item.index,
+                    level: 0
+                )
+            }
+        }
+
+        // 5. Compute cumulative uncompressed byte weights for smooth book-wide percentage progress.
+        var cumulative: [Double] = []
+        cumulative.reserveCapacity(spineItems.count + 1)
+        var running = 0.0
+        cumulative.append(0.0)
+        for item in spineItems {
+            running += Double(max(item.uncompressedSize, 1))
+            cumulative.append(running)
+        }
+
+        let fallbackTitle = fileURL.deletingPathExtension().lastPathComponent
+        let resolvedTitle = opf.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        self.fileURL = fileURL
+        self.metadata = EPUBMetadata(
+            title: resolvedTitle.isEmpty ? fallbackTitle : resolvedTitle,
+            authors: opf.authors,
+            language: opf.language,
+            identifier: opf.identifier,
+            pageProgressionDirection: opf.pageProgressionDirection
+        )
+        self.spine = spineItems
+        self.tableOfContents = tocItems
+        self.coverImagePath = resolvedCoverPath
+        self.spineIndexByPath = idxByPath
+        self.spineIndexByLowerPath = idxByLower
+        self.cumulativeWeights = cumulative
+        self.totalWeight = max(running, 1.0)
+        self.archive = archive
+        self.entriesByPath = byPath
+        self.entriesByLowerPath = byLowerPath
+    }
+
+    /// Reads raw bytes for any archive entry path (supports normalized, percent-encoded, and case-insensitive lookup).
+    public func resourceData(forPath path: String) throws -> Data {
+        let exactNormalized = Self.normalizePath(path)
+        if let data = try Self.extractEntry(
+            path: exactNormalized,
+            archive: archive,
+            byPath: entriesByPath,
+            byLowerPath: entriesByLowerPath
+        ) {
+            return data
+        }
+        let decodedNormalized = Self.normalizePath(Self.percentDecode(path))
+        if decodedNormalized != exactNormalized,
+           let data = try Self.extractEntry(
+               path: decodedNormalized,
+               archive: archive,
+               byPath: entriesByPath,
+               byLowerPath: entriesByLowerPath
+           )
+        {
+            return data
+        }
+        throw EPUBArchiveError.resourceNotFound(exactNormalized)
+    }
+
+    /// Extracts the EPUB's cover image bytes, if a cover image is declared in the package manifest.
+    public func coverImageData() throws -> Data? {
+        guard let coverImagePath else { return nil }
+        return try resourceData(forPath: coverImagePath)
+    }
+
+    /// Returns the 0-based spine index matching `path`, if present.
+    public nonisolated func spineIndex(forPath path: String) -> Int? {
+        let exactNormalized = Self.normalizePath(path)
+        if let idx = spineIndexByPath[exactNormalized] ?? spineIndexByLowerPath[exactNormalized.lowercased()] {
+            return idx
+        }
+        let decodedNormalized = Self.normalizePath(Self.percentDecode(path))
+        guard decodedNormalized != exactNormalized else { return nil }
+        return spineIndexByPath[decodedNormalized] ?? spineIndexByLowerPath[decodedNormalized.lowercased()]
+    }
+
+    /// Resolves a relative `href` (such as `../Styles/main.css` or `ch2.xhtml#note1`) against `basePath`.
+    public nonisolated func resolveRelativePath(_ href: String, relativeTo basePath: String) -> (path: String, fragment: String?) {
+        Self.resolveRelativePath(href, relativeTo: basePath)
+    }
+
+    /// Returns the best matching TOC chapter title for a given spine index.
+    public nonisolated func chapterTitle(forSpineIndex index: Int) -> String? {
+        guard spine.indices.contains(index) else { return nil }
+        if let exact = tableOfContents.first(where: { $0.spineIndex == index && $0.fragment == nil }) {
+            return exact.title
+        }
+        if let anyExact = tableOfContents.first(where: { $0.spineIndex == index }) {
+            return anyExact.title
+        }
+        if let preceding = tableOfContents.last(where: { ($0.spineIndex ?? Int.max) < index }) {
+            return preceding.title
+        }
+        return nil
+    }
+
+    /// Maps `(chapterIndex, chapterProgress)` into an overall weighted book progress in `0.0...1.0`.
+    public nonisolated func bookProgress(chapterIndex: Int, chapterProgress: Double) -> Double {
+        guard !spine.isEmpty else { return 0 }
+        let clampedIndex = min(max(chapterIndex, 0), spine.count - 1)
+        let clampedFraction = Self.finiteClamp(chapterProgress, min: 0.0, max: 1.0, fallback: 0.0)
+        let start = cumulativeWeights[clampedIndex]
+        let end = cumulativeWeights[clampedIndex + 1]
+        let position = start + (end - start) * clampedFraction
+        return Self.finiteClamp(position / totalWeight, min: 0.0, max: 1.0, fallback: 0.0)
+    }
+
+    /// Maps an overall book progress in `0.0...1.0` back into `(chapterIndex, chapterProgress)`.
+    public nonisolated func location(forBookProgress progress: Double) -> (chapterIndex: Int, chapterProgress: Double) {
+        guard !spine.isEmpty else { return (0, 0) }
+        let clamped = Self.finiteClamp(progress, min: 0.0, max: 1.0, fallback: 0.0)
+        if clamped >= 1.0 {
+            return (spine.count - 1, 1.0)
+        }
+        let target = clamped * totalWeight
+        for index in 0..<spine.count {
+            let start = cumulativeWeights[index]
+            let end = cumulativeWeights[index + 1]
+            if target <= end || index == spine.count - 1 {
+                let span = max(end - start, 1.0)
+                let fraction = Self.finiteClamp((target - start) / span, min: 0.0, max: 1.0, fallback: 0.0)
+                return (index, fraction)
+            }
+        }
+        return (spine.count - 1, 1.0)
+    }
+
+    private nonisolated static func finiteClamp(
+        _ value: Double,
+        min lo: Double,
+        max hi: Double,
+        fallback: Double
+    ) -> Double {
+        value.isFinite ? min(max(value, lo), hi) : fallback
+    }
+
+    /// Infers a standard MIME type from an archive entry's file extension.
+    public nonisolated static func mimeType(forPath path: String) -> String {
+        let ext = (path as NSString).pathExtension.lowercased()
+        switch ext {
+        case "xhtml", "xht": return "application/xhtml+xml"
+        case "html", "htm": return "text/html"
+        case "css": return "text/css"
+        case "js", "mjs": return "application/javascript"
+        case "svg", "svgz": return "image/svg+xml"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "avif": return "image/avif"
+        case "woff": return "font/woff"
+        case "woff2": return "font/woff2"
+        case "ttf": return "font/ttf"
+        case "otf": return "font/otf"
+        case "xml", "opf": return "application/xml"
+        case "ncx": return "application/x-dtbncx+xml"
+        default: return "application/octet-stream"
+        }
+    }
+
+    // MARK: - Path & Extraction Helpers
+
+    private nonisolated static func resolveRelativePath(
+        _ href: String,
+        relativeTo basePath: String
+    ) -> (path: String, fragment: String?) {
+        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutQuery: String
+        let fragment: String?
+        if let hashIndex = trimmed.firstIndex(of: "#") {
+            let beforeHash = String(trimmed[..<hashIndex])
+            let rawFrag = String(trimmed[trimmed.index(after: hashIndex)...])
+            fragment = rawFrag.isEmpty ? nil : percentDecode(rawFrag)
+            withoutQuery = stripQuery(beforeHash)
+        } else {
+            fragment = nil
+            withoutQuery = stripQuery(trimmed)
+        }
+
+        let decodedTarget = percentDecode(withoutQuery)
+        if decodedTarget.isEmpty {
+            return (normalizePath(basePath), fragment)
+        }
+        if decodedTarget.hasPrefix("/") {
+            return (normalizePath(decodedTarget), fragment)
+        }
+
+        let normalizedBase = normalizePath(basePath)
+        let baseDir: String
+        if let slashIndex = normalizedBase.lastIndex(of: "/") {
+            baseDir = String(normalizedBase[..<slashIndex])
+        } else {
+            baseDir = ""
+        }
+        let combined = baseDir.isEmpty ? decodedTarget : "\(baseDir)/\(decodedTarget)"
+        return (normalizePath(combined), fragment)
+    }
+
+    private nonisolated static func stripQuery(_ raw: String) -> String {
+        if let qIndex = raw.firstIndex(of: "?") {
+            return String(raw[..<qIndex])
+        }
+        return raw
+    }
+
+    private nonisolated static func percentDecode(_ raw: String) -> String {
+        raw.removingPercentEncoding ?? raw
+    }
+
+    private nonisolated static func normalizePath(_ raw: String) -> String {
+        let cleaned = raw.replacingOccurrences(of: "\\", with: "/")
+        var stack: [String] = []
+        for component in cleaned.split(separator: "/") {
+            if component.isEmpty || component == "." {
+                continue
+            }
+            if component == ".." {
+                if !stack.isEmpty {
+                    stack.removeLast()
+                }
+            } else {
+                stack.append(String(component))
+            }
+        }
+        return stack.joined(separator: "/")
+    }
+
+    private nonisolated static func lookupEntry(
+        path: String,
+        byPath: [String: Entry],
+        byLowerPath: [String: Entry]
+    ) -> Entry? {
+        let normalized = normalizePath(path)
+        if let exact = byPath[normalized] {
+            return exact
+        }
+        let decoded = normalizePath(percentDecode(normalized))
+        if let exactDecoded = byPath[decoded] {
+            return exactDecoded
+        }
+        return byLowerPath[decoded.lowercased()]
+    }
+
+    private nonisolated static func extractEntry(
+        path: String,
+        archive: Archive,
+        byPath: [String: Entry],
+        byLowerPath: [String: Entry]
+    ) throws -> Data? {
+        guard let entry = lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath) else {
+            return nil
+        }
+        var data = Data()
+        if entry.uncompressedSize > 0 {
+            let capped = min(entry.uncompressedSize, maxPreallocationBytes)
+            data.reserveCapacity(Int(capped))
+        }
+        _ = try archive.extract(entry) { chunk in
+            data.append(chunk)
+        }
+        return data
+    }
+
+    private nonisolated static func resolveTOCItems(
+        _ rawItems: [RawTOCEntry],
+        basePath: String,
+        spineIndexByPath: [String: Int],
+        spineIndexByLowerPath: [String: Int]
+    ) -> [EPUBTOCItem] {
+        rawItems.enumerated().compactMap { offset, raw in
+            let title = raw.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            let resolved = resolveRelativePath(raw.href, relativeTo: basePath)
+            let spineIndex = spineIndexByPath[resolved.path] ?? spineIndexByLowerPath[resolved.path.lowercased()]
+            return EPUBTOCItem(
+                id: "toc-\(offset)-\(resolved.path)-\(resolved.fragment ?? "")",
+                title: title,
+                href: resolved.path,
+                fragment: resolved.fragment,
+                spineIndex: spineIndex,
+                level: raw.level
+            )
+        }
+    }
+}
+
+// MARK: - Internal XML Parsers
+
+private struct RawTOCEntry {
+    let title: String
+    let href: String
+    let level: Int
+}
+
+private struct OPFManifestItem {
+    let id: String
+    let href: String
+    let mediaType: String
+    let properties: Set<String>
+}
+
+private struct OPFSpineRef {
+    let idref: String
+    let linear: Bool
+}
+
+private struct ParsedOPF {
+    var title: String = ""
+    var authors: [String] = []
+    var language: String?
+    var identifier: String?
+    var coverMetaID: String?
+    var spineTOCID: String?
+    var pageProgressionDirection: EPUBPageProgressionDirection = .default
+    var manifest: [OPFManifestItem] = []
+    var spineRefs: [OPFSpineRef] = []
+}
+
+private final class ContainerXMLParser: NSObject, XMLParserDelegate {
+    private var rootfilePath: String?
+
+    static func parseRootfilePath(from data: Data) -> String? {
+        let delegate = ContainerXMLParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.rootfilePath
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = localName(of: elementName)
+        if local == "rootfile", rootfilePath == nil, let fullPath = attributeDict["full-path"], !fullPath.isEmpty {
+            rootfilePath = fullPath
+        }
+    }
+}
+
+private final class OPFPackageParser: NSObject, XMLParserDelegate {
+    private var result = ParsedOPF()
+    private var currentElement: String?
+    private var currentText = ""
+
+    static func parse(data: Data) -> ParsedOPF {
+        let delegate = OPFPackageParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.result
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = localName(of: elementName)
+        switch local {
+        case "title", "creator", "language", "identifier":
+            currentElement = local
+            currentText = ""
+        case "meta":
+            if attributeDict["name"]?.lowercased() == "cover",
+               let content = attributeDict["content"],
+               !content.isEmpty
+            {
+                result.coverMetaID = content
+            }
+        case "item":
+            guard let id = attributeDict["id"], !id.isEmpty,
+                  let href = attributeDict["href"], !href.isEmpty
+            else { return }
+            let mediaType = attributeDict["media-type"] ?? ""
+            let propSet = Set(
+                (attributeDict["properties"] ?? "")
+                    .split(whereSeparator: \.isWhitespace)
+                    .map(String.init)
+            )
+            result.manifest.append(
+                OPFManifestItem(id: id, href: href, mediaType: mediaType, properties: propSet)
+            )
+        case "spine":
+            result.spineTOCID = attributeDict["toc"]
+            if let dirRaw = attributeDict["page-progression-direction"]?.lowercased() {
+                result.pageProgressionDirection = EPUBPageProgressionDirection(rawValue: dirRaw) ?? .default
+            }
+        case "itemref":
+            guard let idref = attributeDict["idref"], !idref.isEmpty else { return }
+            let linear = attributeDict["linear"]?.lowercased() != "no"
+            result.spineRefs.append(OPFSpineRef(idref: idref, linear: linear))
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if currentElement != nil {
+            currentText += string
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = localName(of: elementName)
+        guard local == currentElement else { return }
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            switch local {
+            case "title":
+                if result.title.isEmpty {
+                    result.title = trimmed
+                }
+            case "creator":
+                result.authors.append(trimmed)
+            case "language":
+                if result.language == nil {
+                    result.language = trimmed
+                }
+            case "identifier":
+                if result.identifier == nil {
+                    result.identifier = trimmed
+                }
+            default:
+                break
+            }
+        }
+        currentElement = nil
+        currentText = ""
+    }
+}
+
+private final class EPUB3NavTOCParser: NSObject, XMLParserDelegate {
+    private var entries: [RawTOCEntry] = []
+    private var insideTOCNav = false
+    private var navDepth = 0
+    private var olDepth = 0
+    private var currentHref: String?
+    private var currentTitle = ""
+    private var insideAnchor = false
+
+    static func parse(data: Data) -> [RawTOCEntry] {
+        let delegate = EPUB3NavTOCParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.entries
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = localName(of: elementName)
+        if local == "nav" {
+            let epubType = attributeDict["epub:type"] ?? attributeDict["type"] ?? ""
+            let tokens = epubType.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+            if !insideTOCNav && tokens.contains("toc") {
+                insideTOCNav = true
+                navDepth = 1
+                olDepth = 0
+            } else if insideTOCNav {
+                navDepth += 1
+            }
+            return
+        }
+
+        guard insideTOCNav else { return }
+        switch local {
+        case "ol":
+            olDepth += 1
+        case "a":
+            if let href = attributeDict["href"], !href.isEmpty {
+                currentHref = href
+                currentTitle = ""
+                insideAnchor = true
+            }
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if insideAnchor {
+            currentTitle += string
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = localName(of: elementName)
+        if local == "nav", insideTOCNav {
+            navDepth -= 1
+            if navDepth <= 0 {
+                insideTOCNav = false
+            }
+            return
+        }
+        guard insideTOCNav else { return }
+        switch local {
+        case "ol":
+            olDepth = max(0, olDepth - 1)
+        case "a":
+            if insideAnchor, let href = currentHref {
+                let collapsed = collapseWhitespace(currentTitle)
+                if !collapsed.isEmpty {
+                    entries.append(RawTOCEntry(title: collapsed, href: href, level: max(0, olDepth - 1)))
+                }
+            }
+            insideAnchor = false
+            currentHref = nil
+            currentTitle = ""
+        default:
+            break
+        }
+    }
+}
+
+private final class EPUB2NCXParser: NSObject, XMLParserDelegate {
+    private struct PendingNavPoint {
+        var title: String = ""
+        var href: String?
+        let level: Int
+        let insertIndex: Int
+    }
+
+    private var entries: [RawTOCEntry?] = []
+    private var stack: [PendingNavPoint] = []
+    private var insideNavLabel = false
+    private var insideText = false
+    private var textBuffer = ""
+
+    static func parse(data: Data) -> [RawTOCEntry] {
+        let delegate = EPUB2NCXParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.entries.compactMap { $0 }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = localName(of: elementName)
+        switch local {
+        case "navpoint":
+            let level = stack.count
+            let idx = entries.count
+            entries.append(nil)
+            stack.append(PendingNavPoint(level: level, insertIndex: idx))
+        case "navlabel":
+            insideNavLabel = true
+        case "text":
+            if insideNavLabel {
+                insideText = true
+                textBuffer = ""
+            }
+        case "content":
+            if !stack.isEmpty, let src = attributeDict["src"], !src.isEmpty {
+                stack[stack.count - 1].href = src
+            }
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if insideText {
+            textBuffer += string
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = localName(of: elementName)
+        switch local {
+        case "text":
+            if insideText, !stack.isEmpty {
+                let collapsed = collapseWhitespace(textBuffer)
+                if !collapsed.isEmpty && stack[stack.count - 1].title.isEmpty {
+                    stack[stack.count - 1].title = collapsed
+                }
+            }
+            insideText = false
+            textBuffer = ""
+        case "navlabel":
+            insideNavLabel = false
+        case "navpoint":
+            if let finished = stack.popLast(),
+               let href = finished.href,
+               !finished.title.isEmpty
+            {
+                entries[finished.insertIndex] = RawTOCEntry(
+                    title: finished.title,
+                    href: href,
+                    level: finished.level
+                )
+            }
+        default:
+            break
+        }
+    }
+}
+
+private func localName(of elementName: String) -> String {
+    if let colon = elementName.lastIndex(of: ":") {
+        return String(elementName[elementName.index(after: colon)...]).lowercased()
+    }
+    return elementName.lowercased()
+}
+
+private func collapseWhitespace(_ raw: String) -> String {
+    raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+}
