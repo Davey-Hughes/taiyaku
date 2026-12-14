@@ -197,6 +197,12 @@ fn carry(
             Some(&readers),
         )?;
     }
+    // Only a row that lands writes, so where none did the scope is dropped,
+    // which undoes nothing, rather than committed: a derive finding every
+    // reader's row where it stands then commits no transaction for them.
+    if followed.positions == 0 && followed.notes == 0 {
+        return Ok(followed);
+    }
     tx.commit().map_err(|e| {
         format!("committing the rows followed off `{from_key}` of work {from_work}: {e}")
     })?;
@@ -360,26 +366,21 @@ fn already_held(conn: &Connection, row: &Row, onto: &Onto) -> Result<Option<Why>
     Ok(held.then_some(why))
 }
 
-/// Whether a position at `at` on `source` has read a piece through: `source`
-/// holds `at`'s page and at least one page `in_piece` names, and every such
-/// page comes before `at`'s. In page order, not slot order, since a spread's
-/// halves are one page; by page, not file, since a pack cut's pieces are parts
-/// of one file.
+/// Whether a position at `at` on the edition `order` holds in page order has
+/// read a piece through: the edition holds `at`'s page and at least one page
+/// `in_piece` names, and every such page comes before `at`'s. In page order,
+/// not slot order, since a spread's halves are one page; by page, not file,
+/// since a pack cut's pieces are parts of one file.
 pub(crate) fn read_through(
-    source: &Edition,
+    order: &PageOrder,
     at: &MemberPage,
     in_piece: impl Fn(&MemberPage) -> bool,
 ) -> bool {
-    let pages: Vec<MemberPage> = (0..source.total_pages())
-        .filter_map(|index| page_at(source, index))
-        .collect();
-    let Some(reached) = pages
-        .iter()
-        .position(|page| page.sha256 == at.sha256 && page.nth == at.nth && page.page == at.page)
-    else {
+    let Some(reached) = order.position(at) else {
         return false;
     };
-    let mut collected = pages
+    let mut collected = order
+        .pages
         .iter()
         .enumerate()
         .filter(|(_, page)| in_piece(page))
@@ -389,20 +390,59 @@ pub(crate) fn read_through(
     collected.peek().is_some() && collected.all(|(index, _)| index < reached)
 }
 
-/// Page `index` of `edition`, in page order, as an anchor names it.
-fn page_at(edition: &Edition, index: u32) -> Option<MemberPage> {
-    let (position, page) = edition.locate(index)?;
-    let member = &edition.members[position];
-    let nth = edition.members[..position]
-        .iter()
-        .filter(|earlier| earlier.sha256 == member.sha256)
-        .count();
-    Some(MemberPage {
-        sha256: member.sha256.clone(),
-        nth: u32::try_from(nth).ok()?,
-        page,
-        half: None,
-    })
+// Thread-local for the reason `derive::REL_PATHS_BY_SERIES_CALLS` gives.
+#[cfg(test)]
+thread_local! {
+    /// How many times [`PageOrder::of`] ran on the calling thread.
+    pub(crate) static PAGE_ORDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An edition's pages in page order, each as an anchor names it and found by
+/// that name without a walk of the list. A derive builds one per source
+/// edition and asks [`read_through`] of it for every position and volume, so
+/// a large entry with many readers and volumes is put in order once.
+pub(crate) struct PageOrder {
+    /// Each page, in page order.
+    pages: Vec<MemberPage>,
+    /// Each page's index in `pages`, by digest, then by occurrence and page.
+    index: BTreeMap<String, BTreeMap<(u32, u32), usize>>,
+}
+
+impl PageOrder {
+    /// `edition`'s pages in page order. A file's occurrence counts every
+    /// earlier member of its digest, paged or not, as an anchor counts it; a
+    /// member of no pages holds no page.
+    pub(crate) fn of(edition: &Edition) -> Self {
+        #[cfg(test)]
+        PAGE_ORDERS.with(|built| built.set(built.get() + 1));
+        let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut pages = Vec::new();
+        let mut index: BTreeMap<String, BTreeMap<(u32, u32), usize>> = BTreeMap::new();
+        for member in &edition.members {
+            let nth = seen.entry(&member.sha256).or_default();
+            let of_digest = index.entry(member.sha256.clone()).or_default();
+            for page in 0..member.pages {
+                of_digest.insert((*nth, page), pages.len());
+                pages.push(MemberPage {
+                    sha256: member.sha256.clone(),
+                    nth: *nth,
+                    page,
+                    half: None,
+                });
+            }
+            *nth += 1;
+        }
+        Self { pages, index }
+    }
+
+    /// Where `at`'s page stands in page order, if the edition holds it; not
+    /// its half, since a spread's halves are one page.
+    fn position(&self, at: &MemberPage) -> Option<usize> {
+        self.index
+            .get(at.sha256.as_str())?
+            .get(&(at.nth, at.page))
+            .copied()
+    }
 }
 
 /// What [`mark_read`] did.

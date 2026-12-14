@@ -610,6 +610,7 @@ describe('SeriesGrid, a book’s panel', () => {
     shown,
     how: 'name',
     pair: null,
+    placed: null,
     picked: false,
     chapter: false,
   })

@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use rusqlite::Connection;
 
 use super::*;
-use crate::Library;
+use crate::{Library, chapter_matches, derive};
 
 /// An admin, so a pick can name the account that made it.
 fn with_an_admin(conn: &Connection) {
@@ -380,6 +381,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 shown_by: Some(ShownBy::Pages),
                 how: How::Content,
                 pair: Some((5, 0.97)),
+                placed: None,
                 picked: false,
             },
             CopyCard {
@@ -392,6 +394,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 shown_by: Some(ShownBy::Pages),
                 how: How::Content,
                 pair: None,
+                placed: None,
                 picked: false,
             },
             CopyCard {
@@ -404,6 +407,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 shown_by: None,
                 how: How::Content,
                 pair: Some((5, 0.97)),
+                placed: None,
                 picked: false,
             },
         ],
@@ -422,6 +426,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 shown_by: Some(ShownBy::Pick),
                 how: How::Name,
                 pair: None,
+                placed: None,
                 picked: true,
             },
             CopyCard {
@@ -434,6 +439,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 shown_by: None,
                 how: How::Name,
                 pair: None,
+                placed: None,
                 picked: false,
             },
             CopyCard {
@@ -446,6 +452,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 shown_by: None,
                 how: How::Name,
                 pair: None,
+                placed: None,
                 picked: false,
             },
             CopyCard {
@@ -458,6 +465,7 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 shown_by: None,
                 how: How::Bytes,
                 pair: None,
+                placed: None,
                 picked: true,
             },
         ],
@@ -502,4 +510,545 @@ fn automatic_copies_read_back_by_edition() {
         Ok(BTreeMap::new()),
         "no work 9, so no copies"
     );
+}
+
+/// A file of a work's copies as [`placements`] lists it: its edition's key,
+/// its file name, how it was found and the pair placing it by its pages.
+type Listed = (String, String, How, Option<(i64, f64)>);
+
+fn listed(key: &str, name: &str, how: How, placed: Option<(i64, f64)>) -> Listed {
+    (key.to_owned(), name.to_owned(), how, placed)
+}
+
+/// The work holding the member named `volume`.
+fn work_of(conn: &Connection, volume: &str) -> i64 {
+    conn.query_row(
+        "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+          WHERE m.path LIKE '%/' || ?1",
+        [volume],
+        |r| r.get(0),
+    )
+    .expect(volume)
+}
+
+/// Each file of the copies of the work holding the member named `volume`, in
+/// the order [`copies_of`] lists them.
+fn placements(conn: &Connection, volume: &str) -> Vec<Listed> {
+    copies_of(conn, work_of(conn, volume))
+        .expect("reads the copies")
+        .into_iter()
+        .flat_map(|(key, cards)| {
+            cards.into_iter().map(move |card| {
+                let name = Path::new(&card.path)
+                    .file_name()
+                    .expect("a file")
+                    .to_string_lossy()
+                    .into_owned();
+                (key.clone(), name, card.how, card.placed)
+            })
+        })
+        .collect()
+}
+
+/// The id of the chapter pair from the file named `chapter` to the one named
+/// `volume`.
+fn pair_id(conn: &Connection, chapter: &str, volume: &str) -> i64 {
+    conn.query_row(
+        "SELECT DISTINCT p.id FROM chapter_match p
+           JOIN scan_entry a ON a.sha256 = p.chapter
+           JOIN scan_entry b ON b.sha256 = p.other
+          WHERE a.rel_path LIKE '%/' || ?1 AND b.rel_path LIKE '%/' || ?2",
+        [chapter, volume],
+        |r| r.get(0),
+    )
+    .unwrap_or_else(|e| panic!("the pair from {chapter} to {volume}: {e}"))
+}
+
+/// Placement's chapter beside its volume, derived: c001, whose pages place it
+/// in v01 under v01's own key, is v01's spare by name and carries the pair
+/// that placed it; v01 carries none.
+#[test]
+fn a_chapter_placed_by_its_pages_carries_its_pair() {
+    let (_tree, library) = derive::beside_its_volume("copies-placed-spare");
+    let conn = library.conn();
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        [
+            listed("raw", "S v01.cbz", How::Name, None),
+            listed(
+                "raw",
+                "S - c001.cbz",
+                How::Name,
+                Some((pair_id(&conn, "S - c001.cbz", "S v01.cbz"), 0.95))
+            ),
+        ]
+    );
+}
+
+/// c001 under `fan`, its bytes again beside it, placed in v01 by its pages
+/// under its own key: the edition `fan` shows c001 and holds its bytes again
+/// as a spare, so the copies list it. The shown chapter carries its pair, as
+/// a chapter filed as a spare does; its bytes again, found by their bytes,
+/// carry none.
+#[test]
+fn a_placed_chapter_shown_in_its_own_edition_carries_its_pair() {
+    let tree = crate::tests::tempdir("copies-placed-shown");
+    for file in ["raw/S/S v01.cbz", "fan/S/S - c001.cbz"] {
+        crate::scan::tests::write_archive(&tree.path().join(file), 3);
+    }
+    std::fs::copy(
+        tree.path().join("fan/S/S - c001.cbz"),
+        tree.path().join("fan/S/S - c001 (1).cbz"),
+    )
+    .expect("copies c001's bytes");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    derive::shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    derive::shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+    derive::derive(&conn).expect("derives");
+    derive::volume_pair(&conn, "S - c001.cbz", "S v01.cbz", 0.95, 10, 30);
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        [
+            listed(
+                "fan",
+                "S - c001 (1).cbz",
+                How::Name,
+                Some((pair_id(&conn, "S - c001.cbz", "S v01.cbz"), 0.95))
+            ),
+            listed("fan", "S - c001.cbz", How::Bytes, None),
+        ]
+    );
+}
+
+/// Placement's chapter beside its volume, and v01 again under `en/`, of other
+/// bytes, so c001 pairs two files of its work: c001 carries the pair of the
+/// higher C, whichever file it names, and at an equal C the pair to the
+/// smaller digest, as placement takes.
+#[test]
+fn a_chapter_paired_with_two_files_of_its_work_carries_the_best_pair() {
+    let (tree, library) = derive::beside_its_volume("copies-placed-best");
+    let conn = library.conn();
+    let (raw, en) = ("S v01.cbz", "S v01 [en].cbz");
+    // Labelled by a name, as the fixture's v01 is, so which digest is the
+    // smaller is the same on every run.
+    crate::scan::tests::write_archive_labelled(
+        &tree.path().join("en/S").join(en),
+        3,
+        "jpg",
+        "S v01 [en]",
+    );
+    derive::shelved_in(&conn, tree.path(), "en", &["Manga"], Some("en"));
+    derive::derive(&conn).expect("derives");
+    derive::volume_pair(&conn, "S - c001.cbz", en, 0.97, 10, 30);
+    let (to_raw, to_en) = (
+        pair_id(&conn, "S - c001.cbz", raw),
+        pair_id(&conn, "S - c001.cbz", en),
+    );
+    let volume = |pair: i64| -> String {
+        conn.query_row(
+            "SELECT other FROM chapter_match WHERE id = ?1",
+            [pair],
+            |r| r.get(0),
+        )
+        .expect("the pair's volume")
+    };
+    assert!(
+        volume(to_raw) < volume(to_en) && to_raw < to_en,
+        "the fixture: raw's v01 has the smaller digest and its pair is read \
+         first, so a tie-break reversed, or none, which keeps the pair read \
+         last, gives en's: raw's {} and pair {to_raw}, en's {} and pair {to_en}",
+        volume(to_raw),
+        volume(to_en)
+    );
+    let readable = |conn: &Connection| -> BTreeMap<i64, f64> {
+        chapter_matches::readable(conn)
+            .expect("reads the readable pairs")
+            .into_iter()
+            .map(|pair| (pair.id, pair.new.c))
+            .collect()
+    };
+    let placed = |pair: i64, c: f64| {
+        [
+            listed("raw", raw, How::Name, None),
+            listed("raw", "S - c001.cbz", How::Name, Some((pair, c))),
+        ]
+    };
+    assert_eq!(
+        (work_of(&conn, en), readable(&conn)),
+        (
+            work_of(&conn, raw),
+            BTreeMap::from([(to_raw, 0.95), (to_en, 0.97)])
+        ),
+        "the fixture: en's v01 is a file of v01's work, and c001 pairs both"
+    );
+    assert_eq!(
+        placements(&conn, raw),
+        placed(to_en, 0.97),
+        "the higher C, to en's"
+    );
+
+    derive::volume_pair(&conn, "S - c001.cbz", raw, 0.97, 10, 30);
+    derive::volume_pair(&conn, "S - c001.cbz", en, 0.95, 10, 30);
+    assert_eq!(
+        readable(&conn),
+        BTreeMap::from([(to_raw, 0.97), (to_en, 0.95)]),
+        "the fixture: the two Cs turned"
+    );
+    assert_eq!(
+        placements(&conn, raw),
+        placed(to_raw, 0.97),
+        "the higher C, to raw's"
+    );
+
+    derive::volume_pair(&conn, "S - c001.cbz", raw, 0.95, 10, 30);
+    assert_eq!(
+        readable(&conn),
+        BTreeMap::from([(to_raw, 0.95), (to_en, 0.95)]),
+        "the fixture: the two Cs equal"
+    );
+    assert_eq!(
+        placements(&conn, raw),
+        placed(to_raw, 0.95),
+        "an equal C, to the smaller digest, raw's"
+    );
+}
+
+/// `raw/S/S v01.cbz` and `raw/S/S - v01 c002.cbz` beside it, and `others`,
+/// in library Manga with its matching off, derived: c002 is v01's spare by
+/// its name.
+fn joined_by_name(label: &str, others: &[&str]) -> (crate::tests::TempDir, Library) {
+    let tree = crate::tests::tempdir(label);
+    for file in ["raw/S/S v01.cbz", "raw/S/S - v01 c002.cbz"]
+        .iter()
+        .chain(others)
+    {
+        crate::scan::tests::write_archive(&tree.path().join(file), 3);
+    }
+    let library = Library::open_in_memory().expect("open");
+    {
+        let conn = library.conn();
+        derive::shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+        derive::matching_off(&conn, "Manga");
+        derive::derive(&conn).expect("derives");
+    }
+    (tree, library)
+}
+
+/// [`joined_by_name`]'s files as its derive filed them.
+fn by_name() -> [Listed; 2] {
+    [
+        listed("raw", "S v01.cbz", How::Name, None),
+        listed("raw", "S - v01 c002.cbz", How::Name, None),
+    ]
+}
+
+/// Library Manga's matching switched on, and no derive after it, so c002
+/// stays where its name filed it while a library with matching on reaches it
+/// and v01 alike.
+fn matching_on(conn: &Connection) {
+    let manga: i64 = conn
+        .query_row("SELECT id FROM library WHERE name = 'Manga'", [], |r| {
+            r.get(0)
+        })
+        .expect("Manga");
+    crate::libraries::set_match_by_content(conn, manga, true).expect("switches matching on");
+}
+
+/// c002, joined to v01 by its name, carries no pair where none is stored; nor,
+/// once matching is on, where its pair at 0.95 waits on a lookup of newer
+/// versions, which derive does not read.
+#[test]
+fn a_chapter_joined_by_its_name_carries_no_pair() {
+    let (_tree, library) = joined_by_name("copies-joined-by-name", &[]);
+    let conn = library.conn();
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        by_name(),
+        "with no pair stored"
+    );
+
+    matching_on(&conn);
+    derive::volume_pair(&conn, "S - v01 c002.cbz", "S v01.cbz", 0.95, 10, 30);
+    let stored = chapter_matches::pairs(&conn).expect("reads the pairs");
+    let newer = stored[0].fingerprint_version + 1;
+    chapter_matches::store(
+        &conn,
+        &stored[0].new.chapter,
+        &[],
+        &[],
+        &chapter_matches::ChapterMark {
+            reading: None,
+            volumes: "volumes".to_owned(),
+            libraries: None,
+            fingerprint_version: newer,
+            scorer_version: newer,
+        },
+    )
+    .expect("looks c002 up again under newer versions, pairing nothing yet");
+    let scored = |pairs: Vec<chapter_matches::ChapterPair>| -> Vec<(f64, u32)> {
+        pairs
+            .into_iter()
+            .map(|pair| (pair.new.c, pair.fingerprint_version))
+            .collect()
+    };
+    assert_eq!(
+        (
+            scored(chapter_matches::pairs(&conn).expect("reads the pairs")),
+            scored(chapter_matches::readable(&conn).expect("reads the readable pairs")),
+        ),
+        (vec![(0.95, newer - 1)], vec![]),
+        "the fixture: the pair waits on c002's newer lookup"
+    );
+
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        by_name(),
+        "with a waiting pair at 0.95"
+    );
+}
+
+/// c002, joined to v01 by its name, matching on: its pair to v01 at 0.89,
+/// under the bar, labels nothing; nor does its pair at 0.95 to T's v01, a file
+/// of another work in the same library, as no pair places a chapter in a work
+/// through a file the work does not hold.
+#[test]
+fn a_pair_under_the_bar_or_to_another_work_labels_nothing() {
+    let (_tree, library) = joined_by_name("copies-under-the-bar", &["raw/T/T v01.cbz"]);
+    let conn = library.conn();
+    matching_on(&conn);
+
+    derive::volume_pair(&conn, "S - v01 c002.cbz", "S v01.cbz", 0.89, 10, 30);
+    assert_eq!(placements(&conn, "S v01.cbz"), by_name(), "under the bar");
+
+    derive::volume_pair(&conn, "S - v01 c002.cbz", "T v01.cbz", 0.95, 10, 30);
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        by_name(),
+        "to another work's file"
+    );
+}
+
+/// c002, joined to v01 by its name where matching is off, beside a readable
+/// pair at the bar to v01, as one left from when matching was on: no library
+/// with matching on reaches either file, so its name holds it there, and its
+/// card says so.
+#[test]
+fn a_chapter_joined_by_name_where_matching_is_off_is_not_labelled_placed() {
+    let (_tree, library) = joined_by_name("copies-matching-off", &[]);
+    let conn = library.conn();
+    derive::volume_pair(&conn, "S - v01 c002.cbz", "S v01.cbz", 0.95, 10, 30);
+    let readable: Vec<f64> = chapter_matches::readable(&conn)
+        .expect("reads the readable pairs")
+        .into_iter()
+        .map(|pair| pair.new.c)
+        .collect();
+    assert_eq!(readable, [0.95], "the fixture: derive may read the pair");
+
+    assert_eq!(placements(&conn, "S v01.cbz"), by_name());
+}
+
+/// `a_placed_chapter_shown_in_its_own_edition_carries_its_pair`'s shape across
+/// libraries: v01 under `raw/`, in Manga and Shared, and c001 and its bytes
+/// again under `fan/`, in Second and Shared, every library matching by
+/// content, so c001's pair to v01 at 0.95 places it by its pages. With Shared's
+/// matching switched off and no derive after it, Manga reaches v01 and Second
+/// c001 but no one library both, so c001 carries no pair: placement takes an
+/// anchor only where one library reaches its two files.
+#[test]
+fn a_chapter_and_its_volume_each_reached_by_another_library_are_not_labelled_placed() {
+    let tree = crate::tests::tempdir("copies-two-libraries");
+    for file in ["raw/S/S v01.cbz", "fan/S/S - c001.cbz"] {
+        crate::scan::tests::write_archive(&tree.path().join(file), 3);
+    }
+    std::fs::copy(
+        tree.path().join("fan/S/S - c001.cbz"),
+        tree.path().join("fan/S/S - c001 (1).cbz"),
+    )
+    .expect("copies c001's bytes");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    derive::shelved_in(&conn, tree.path(), "raw", &["Manga", "Shared"], None);
+    derive::shelved_in(
+        &conn,
+        tree.path(),
+        "fan",
+        &["Second", "Shared"],
+        Some("fan"),
+    );
+    derive::derive(&conn).expect("derives");
+    derive::volume_pair(&conn, "S - c001.cbz", "S v01.cbz", 0.95, 10, 30);
+    derive::derive(&conn).expect("derives");
+    let shown = |placed| {
+        [
+            listed("fan", "S - c001 (1).cbz", How::Name, placed),
+            listed("fan", "S - c001.cbz", How::Bytes, None),
+        ]
+    };
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        shown(Some((pair_id(&conn, "S - c001.cbz", "S v01.cbz"), 0.95))),
+        "the fixture: placed by its pages, Shared reaching both files"
+    );
+
+    derive::matching_off(&conn, "Shared");
+
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        shown(None),
+        "Manga reaching v01 and Second c001"
+    );
+}
+
+/// v01 under `raw/`, and c001 and c002 under `fan/` (key `fan`), in library
+/// Manga, derived: no pair is stored, so neither chapter is placed yet.
+fn chapters_under_fan(label: &str) -> (crate::tests::TempDir, Library) {
+    let tree = crate::tests::tempdir(label);
+    for file in [
+        "raw/S/S v01.cbz",
+        "fan/S/S - c001.cbz",
+        "fan/S/S - c002.cbz",
+    ] {
+        crate::scan::tests::write_archive(&tree.path().join(file), 3);
+    }
+    let library = Library::open_in_memory().expect("open");
+    {
+        let conn = library.conn();
+        derive::shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+        derive::shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+        derive::derive(&conn).expect("derives");
+    }
+    (tree, library)
+}
+
+/// [`chapters_under_fan`] with c001 and c002 placed in v01 by their pages,
+/// at 0.95 and 0.93: `fan` holds the two chapters and no spare, and lists
+/// its members in member order, each with the pair and C that placed it.
+/// `raw`, holding v01 alone, neither a spare nor a chapter, has no entry.
+#[test]
+fn an_edition_of_chapters_with_no_spare_lists_its_members() {
+    let (_tree, library) = chapters_under_fan("copies-chapters-no-spare");
+    let conn = library.conn();
+    derive::volume_pair(&conn, "S - c001.cbz", "S v01.cbz", 0.95, 10, 30);
+    derive::volume_pair(&conn, "S - c002.cbz", "S v01.cbz", 0.93, 10, 30);
+
+    derive::derive(&conn).expect("derives");
+
+    let spares: i64 = conn
+        .query_row("SELECT COUNT(*) FROM spare", [], |r| r.get(0))
+        .expect("counts the spares");
+    assert_eq!(spares, 0, "the fixture: no edition holds a spare");
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        [
+            listed(
+                "fan",
+                "S - c001.cbz",
+                How::Name,
+                Some((pair_id(&conn, "S - c001.cbz", "S v01.cbz"), 0.95))
+            ),
+            listed(
+                "fan",
+                "S - c002.cbz",
+                How::Name,
+                Some((pair_id(&conn, "S - c002.cbz", "S v01.cbz"), 0.93))
+            ),
+        ]
+    );
+}
+
+/// [`chapters_under_fan`] before any pair: c001 and c002 wait in a chapter
+/// entry, its `fan` edition holding them and no spare. The entry lists
+/// nothing, as no page placed its chapters.
+#[test]
+fn a_chapter_entrys_edition_is_not_listed() {
+    let (_tree, library) = chapters_under_fan("copies-chapter-entry");
+    let conn = library.conn();
+    let entry = work_of(&conn, "S - c001.cbz");
+    let (chapter_entry, members): (bool, i64) = conn
+        .query_row(
+            "SELECT w.chapter_entry, COUNT(m.id) FROM work w
+               JOIN edition e ON e.work_id = w.id JOIN member m ON m.edition_id = e.id
+              WHERE w.id = ?1",
+            [entry],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("reads the entry");
+    assert_eq!(
+        (chapter_entry, members),
+        (true, 2),
+        "the fixture: c001 and c002 wait in a chapter entry"
+    );
+
+    assert_eq!(copies_of(&conn, entry), Ok(BTreeMap::new()));
+}
+
+/// v01 under `raw/`, and c003 under `fan/` (key `fan`), whose name puts it
+/// in v01, in library Manga with its matching off, derived: `fan` holds c003
+/// and no spare, and is listed, as it holds a chapter, whose card carries no
+/// pair, as its name alone put it there.
+#[test]
+fn an_edition_of_a_chapter_its_name_joined_lists_it_with_no_pair() {
+    let tree = crate::tests::tempdir("copies-chapter-by-name");
+    for file in ["raw/S/S v01.cbz", "fan/S/S - v01 c003.cbz"] {
+        crate::scan::tests::write_archive(&tree.path().join(file), 3);
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    derive::shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    derive::shelved_in(&conn, tree.path(), "fan", &["Manga"], Some("fan"));
+    derive::matching_off(&conn, "Manga");
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        placements(&conn, "S v01.cbz"),
+        [listed("fan", "S - v01 c003.cbz", How::Name, None)]
+    );
+}
+
+/// A set of two copy editions in one work, `ja`, whose key the set keeps,
+/// and `ja-2`, each holding a copy that reads a chapter and no spare, beside
+/// `en`, an edition of no set holding a chapter and no spare: only `en` is
+/// listed, as the set's row draws each of its copies.
+#[test]
+fn a_set_edition_holding_a_chapter_and_no_spare_is_not_listed() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 'foo-1', 'Foo 1', 'rtl', 'ja');
+         INSERT INTO edition (id, work_id, key, label, copy_of)
+         VALUES (70, 7, 'ja', 'Raw', NULL),
+                (71, 7, 'ja-2', 'Raw', 'ja'),
+                (72, 7, 'en', 'English', NULL);
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, copy_chapter) VALUES
+           (70, 0, '/srv/raw/Foo - c001.cbz', 'd-a', 20, 1),
+           (71, 0, '/srv/raw/Foo - c001 (1).cbz', 'd-b', 20, 1),
+           (72, 0, '/srv/en/Foo - c001.cbz', 'd-en', 20, 1);",
+    )
+    .expect("seeds a set of two chapter copies beside an edition of chapters");
+    let set: Vec<(String, bool)> = sets_of(&conn, 7)
+        .expect("reads work 7's sets")
+        .into_iter()
+        .map(|(key, card)| (key, card.chapter))
+        .collect();
+    assert_eq!(
+        set,
+        [("ja".to_owned(), true), ("ja-2".to_owned(), true)],
+        "the fixture: a set of two copies, each reading a chapter"
+    );
+
+    let listed: Vec<String> = copies_of(&conn, 7)
+        .expect("reads work 7's copies")
+        .into_keys()
+        .collect();
+
+    assert_eq!(listed, ["en"]);
 }

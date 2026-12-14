@@ -1503,6 +1503,16 @@
   align-items: start;
 }
 
+/* A list with no choice has no radio column, so its first pages keep the
+ * list's edge rather than a gap where no radio is. */
+.match-marks .copy-list ol {
+  grid-template-columns: 3rem minmax(0, 1fr);
+}
+
+.match-marks .copy-list .copy-body {
+  grid-column: 1 / -1;
+}
+
 /* The first page takes the row's middle, as its radio does, so the two meet
  * whatever height the lines beside them take; the lines keep the top. */
 .match-marks .copy-thumb {

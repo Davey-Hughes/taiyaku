@@ -21,6 +21,7 @@ import { useOnReveal } from './pageSlot'
 import { landFocus } from './landFocus'
 import {
   type AlignmentCard,
+  type CopyCard,
   type CopySet,
   type EditionCard,
   type KeptApart,
@@ -69,9 +70,20 @@ export interface CopyGroup {
 }
 
 /**
+ * Whether `copies`, an edition's, hold a spare: only then is there a copy to
+ * choose. An edition of chapters holding none is sent its files all the same,
+ * so the panel can say how each came to the volume.
+ */
+export function holdsSpare(copies: readonly CopyCard[]): boolean {
+  return copies.some((c) => !c.shown)
+}
+
+/**
  * Group `group` of `editions`: `copies:<key>`, edition `key`'s copies, each
  * set of bytes once as a pick names bytes; or `set:<key>`, the editions of
- * the set keeping key `key`, each its own copy. None where none is drawn.
+ * the set keeping key `key`, each its own copy. None where none is drawn,
+ * nor for copies holding no spare, which the panel lists with no choice, so
+ * no choice is ever sent for them.
  */
 export function copyGroupOf(
   editions: EditionCard[],
@@ -81,7 +93,7 @@ export function copyGroupOf(
   const key = group.slice(at + 1)
   if (group.slice(0, at) === 'copies') {
     const copies = editions.find((e) => e.key === key)?.copies ?? []
-    if (copies.length === 0) return undefined
+    if (!holdsSpare(copies)) return undefined
     const digests = [
       ...new Set(copies.filter((c) => !c.chapter).map((c) => c.sha256)),
     ]

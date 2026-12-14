@@ -145,9 +145,9 @@ pub fn reach(conn: &Connection) -> Result<HashMap<i64, BTreeSet<i64>>, String> {
 /// work with a volume, never a chapter entry, whose hand number only places it
 /// in its series, with a `whole` fingerprint of `fingerprint_version`,
 /// under a directory (its own or a copy's) a library with matching on
-/// reaches ([`reach`]). One per digest, the first such member's: the lookup
-/// and the pair store know a file by its digest, and a digest paired with
-/// itself is no pair.
+/// reaches ([`reach`]), and no chapter by its own reading. One per digest, the
+/// first such member's: the lookup and the pair store know a file by its
+/// digest, and a digest paired with itself is no pair.
 ///
 /// # Errors
 ///
@@ -177,6 +177,12 @@ pub fn participants(
             }
         }
     }
+    // A member that is a chapter by its own reading (`member.copy_chapter`),
+    // as one placed in a volume's work is, takes no part, alone in its edition
+    // or not: a chapter's lookup asks these files as volumes, and would find a
+    // placed copy of itself among them. Loose, it takes part as a chapter in
+    // `chapter_matches::chapters`, which reads a chapter the same way, so no
+    // digest is listed as both.
     let mut stmt = conn
         .prepare(
             "SELECT m.id, m.sha256, f.prints, w.id, w.series_id, w.volume, w.reading,
@@ -186,7 +192,7 @@ pub fn participants(
                JOIN work w ON w.id = e.work_id
                JOIN fingerprint f ON f.sha256 = m.sha256
               WHERE f.outcome = 'whole' AND f.version = ?1 AND w.volume IS NOT NULL
-                AND w.chapter_entry = 0
+                AND w.chapter_entry = 0 AND m.copy_chapter IS NOT 1
                 AND (SELECT count(*) FROM member o WHERE o.edition_id = m.edition_id) = 1
               ORDER BY m.sha256, m.id",
         )

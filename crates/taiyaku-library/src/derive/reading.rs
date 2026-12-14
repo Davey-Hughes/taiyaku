@@ -14,7 +14,7 @@ use rusqlite::{Connection, params};
 use taiyaku_core::{Edition, Member, MemberPage};
 
 use super::{DeriveReport, Wrote};
-use crate::follow::{How, Marked, Onto, follow, follow_naming, mark_read, read_through};
+use crate::follow::{How, Marked, Onto, PageOrder, follow, follow_naming, mark_read, read_through};
 use crate::state::{AtColumns, at_from_columns};
 
 /// Every (work id, key) whose readers' rows may follow a chapter this derive
@@ -268,13 +268,13 @@ pub(super) fn read_through_volumes(
             .collect(),
     )?;
     for (key, stood, filed) in &filed {
-        let edition = as_it_stood(key, stood);
+        let order = PageOrder::of(&as_it_stood(key, stood));
         for position in &stood.positions {
             let Some(at) = &position.at else {
                 continue;
             };
             for (volume, pages) in filed.iter().filter(|(work, _)| volumes.contains(work)) {
-                let past = read_through(&edition, at, |page| {
+                let past = read_through(&order, at, |page| {
                     pages.contains(&(page.sha256.as_str(), page.nth))
                 });
                 if past
@@ -332,9 +332,9 @@ fn volumes(conn: &Connection, works: &BTreeSet<i64>) -> Result<BTreeSet<i64>, St
     .map_err(|e| failed(e.to_string()))
 }
 
-/// `stood`'s edition in page order, as it stood before the derive wrote. No
-/// spread flags: [`read_through`] compares pages, which a spread does not
-/// reorder.
+/// `stood`'s edition as it stood before the derive wrote, for
+/// [`PageOrder::of`] to put in page order. No spread flags: [`read_through`]
+/// compares pages, which a spread does not reorder.
 fn as_it_stood(key: &str, stood: &Stood) -> Edition {
     Edition {
         label: key.to_owned(),

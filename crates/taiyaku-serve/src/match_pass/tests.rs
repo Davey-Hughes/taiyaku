@@ -2250,11 +2250,14 @@ fn the_derive_line_counts_the_files_joined_by_content() {
 
     assert_eq!(
         [
-            derived_line(1, &Ok(Ok(report))),
-            derived_line(7, &Ok(Ok(more))),
-            derived_line(1, &Ok(Err("the store refused".to_owned()))),
-            derived_line(1, &Err(Box::new("a derive bug"))),
-            derived_line(2, &Err(Box::new(7_u8))),
+            derived_line(Stored::AtTheBar(1), &Ok(Ok(report))),
+            derived_line(Stored::AtTheBar(7), &Ok(Ok(more))),
+            derived_line(
+                Stored::AtTheBar(1),
+                &Ok(Err("the store refused".to_owned()))
+            ),
+            derived_line(Stored::AtTheBar(1), &Err(Box::new("a derive bug"))),
+            derived_line(Stored::AtTheBar(2), &Err(Box::new(7_u8))),
         ],
         [
             "stored 1 pair at the bar, then derived 2 series, 3 works, 4 editions and 5 members; \
@@ -2264,6 +2267,60 @@ fn the_derive_line_counts_the_files_joined_by_content() {
             "stored 1 pair at the bar, then the derive failed: the store refused",
             "stored 1 pair at the bar, then the derive panicked: a derive bug",
             "stored 2 pairs at the bar, then the derive panicked: its payload names no message",
+        ]
+    );
+}
+
+/// The line after a chapter derive names the chapter pairs that started it
+/// and the chapters standing placed by their pages, the report's own count,
+/// each count distinct so one read in another's place shows; a derive that
+/// failed or panicked names the same pairs.
+#[test]
+fn the_chapter_derive_line_counts_the_chapters_placed_by_their_pages() {
+    let report = derive::DeriveReport {
+        series: 2,
+        works: 3,
+        editions: 4,
+        members: 5,
+        joined: 6,
+        chapters_by_pages: 1,
+        ..derive::DeriveReport::default()
+    };
+    let more = derive::DeriveReport {
+        chapters_by_pages: 8,
+        ..report.clone()
+    };
+
+    assert_eq!(
+        [
+            derived_line(Stored::Placing(1), &Ok(Ok(report))),
+            derived_line(Stored::Placing(7), &Ok(Ok(more))),
+            derived_line(Stored::Placing(1), &Ok(Err("the store refused".to_owned()))),
+            derived_line(Stored::Placing(2), &Err(Box::new("a derive bug"))),
+        ],
+        [
+            "stored 1 chapter pair that places a chapter in a volume, then derived 2 series, 3 \
+             works, 4 editions and 5 members; 1 chapter placed by its pages",
+            "stored 7 chapter pairs that place a chapter in a volume, then derived 2 series, 3 \
+             works, 4 editions and 5 members; 8 chapters placed by their pages",
+            "stored 1 chapter pair that places a chapter in a volume, then the derive failed: the \
+             store refused",
+            "stored 2 chapter pairs that place a chapter in a volume, then the derive panicked: a \
+             derive bug",
+        ]
+    );
+}
+
+/// Where no thread runs the pass's derive, the line it says ends with when
+/// its pairs take, each kind its own words: [`derive_aside`] writes it to
+/// stderr, which no test reads.
+#[test]
+fn the_no_deriver_line_ends_with_when_each_kind_of_pair_takes() {
+    assert_eq!(
+        [Stored::AtTheBar(1).waiting(), Stored::Placing(1).waiting()],
+        [
+            "they join at the next derive",
+            "the placement waits for the next derive",
         ]
     );
 }

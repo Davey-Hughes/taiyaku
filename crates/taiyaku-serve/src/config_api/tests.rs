@@ -2649,15 +2649,17 @@ async fn a_scan_report_counts_the_alignments_a_fold_left_behind() {
 }
 
 #[test]
-fn the_derive_report_renders_the_two_chapter_counts() {
+fn the_derive_report_renders_the_three_chapter_counts() {
     let report = taiyaku_library::derive::DeriveReport {
         chapters_in_entries: 3,
+        chapters_by_pages: 2,
         chapters_by_name: 1,
         ..Default::default()
     };
     let json = crate::config_api::derive_report_json(&report);
 
     assert_eq!(json.get("chapters_in_entries"), Some(&serde_json::json!(3)));
+    assert_eq!(json.get("chapters_by_pages"), Some(&serde_json::json!(2)));
     assert_eq!(json.get("chapters_by_name"), Some(&serde_json::json!(1)));
     let chapter_keys: std::collections::BTreeSet<_> = json
         .as_object()
@@ -2668,8 +2670,33 @@ fn the_derive_report_renders_the_two_chapter_counts() {
         .collect();
     assert_eq!(
         chapter_keys,
-        ["chapters_in_entries", "chapters_by_name"].into()
+        [
+            "chapters_in_entries",
+            "chapters_by_pages",
+            "chapters_by_name"
+        ]
+        .into()
     );
+}
+
+/// The one count of 1 in an otherwise empty report, for the thumbnails' reason.
+#[test]
+fn the_derive_report_renders_the_chapters_placed_by_their_pages() {
+    let report = taiyaku_library::derive::DeriveReport {
+        chapters_by_pages: 1,
+        ..Default::default()
+    };
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(json.get("chapters_by_pages"), Some(&serde_json::json!(1)));
+    let ones: Vec<_> = json
+        .as_object()
+        .expect("a derive report object")
+        .iter()
+        .filter(|(_, value)| **value == serde_json::json!(1))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(ones, ["chapters_by_pages"]);
 }
 
 /// The one count of 1 in an otherwise empty report, so the count written

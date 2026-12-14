@@ -39,6 +39,7 @@ import { Reveals } from '../src/pageSlot'
 import { entryOf, type Read, readSet } from '../src/reads'
 import { Series } from '../src/Series'
 import * as tilePanel from '../src/tilePanel'
+import { copyGroupOf } from '../src/volumePanel'
 import { deferred, flush, land } from './support/async'
 import { emptyDerive } from './support/derive'
 import { FirstCommit } from './support/firstCommit'
@@ -2813,6 +2814,7 @@ describe('Series, a volume’s copies', () => {
     chapter: false,
     how: 'name',
     pair: null,
+    placed: null,
     picked: false,
     ...over,
   })
@@ -3054,6 +3056,115 @@ describe('Series, a volume’s copies', () => {
         (legend) => legend.textContent,
       ),
     ).toEqual(['Copies of raw'])
+  })
+
+  it('says a chapter its pages placed is placed by its pages, with the C of its pair to two decimals, and one no pair placed is found by its name', async () => {
+    const at = (name: string) => `/srv/manga/Raw/Gotoubun/${name}.cbz`
+    serveDetail(
+      detail([
+        rawCopies()[0],
+        copy({
+          sha256: 'e1'.repeat(32),
+          path: at('Gotoubun - c001'),
+          chapter: true,
+          placed: { id: 31, c: 0.95 },
+        }),
+        copy({
+          sha256: 'e2'.repeat(32),
+          path: at('Gotoubun - c002'),
+          chapter: true,
+          placed: { id: 32, c: 0.9 },
+        }),
+        copy({
+          sha256: 'e3'.repeat(32),
+          path: at('Gotoubun v01 c003'),
+          chapter: true,
+        }),
+      ]),
+    )
+    const tile = await openTile(await admin())
+    expect(copiesIn(tile).map(([path, , how]) => [path, how])).toEqual([
+      [at('Gotoubun v01'), 'Found by its name'],
+      [at('Gotoubun - c001'), 'Placed by its pages · 0.95'],
+      [at('Gotoubun - c002'), 'Placed by its pages · 0.90'],
+      [at('Gotoubun v01 c003'), 'Found by its name'],
+    ])
+  })
+
+  it('lists an edition of chapters holding no spare under its key with no choice, each chapter saying how it came, while an edition holding a spare keeps its choice', async () => {
+    const at = (name: string) => `/srv/manga/Chapters/Gotoubun/${name}.cbz`
+    const read = detail()
+    read.editions = [
+      ...read.editions,
+      edition({
+        key: 'chapters',
+        label: 'Chapters',
+        copies: [
+          copy({
+            sha256: 'e1'.repeat(32),
+            path: at('Gotoubun - c001'),
+            shown: true,
+            chapter: true,
+            placed: { id: 31, c: 0.95 },
+          }),
+          copy({
+            sha256: 'e2'.repeat(32),
+            path: at('Gotoubun v01 c002'),
+            pages: 24,
+            height: null,
+            shown: true,
+            shown_by: 'name',
+            chapter: true,
+          }),
+        ],
+      }),
+    ]
+    serveDetail(read)
+    const tile = await openTile(await admin())
+    expect(
+      [...tile.querySelectorAll('fieldset.copies > legend')].map(
+        (legend) => legend.textContent,
+      ),
+    ).toEqual(['Copies of raw', 'Chapters in chapters'])
+    const list = [...tile.querySelectorAll('fieldset.copies')].find(
+      (group) =>
+        group.querySelector(':scope > legend')?.textContent ===
+        'Chapters in chapters',
+    )
+    expect(
+      [...(list?.querySelectorAll('li.copy') ?? [])].map((row) => [
+        row.querySelector('.copy-path')?.textContent,
+        row.querySelector('.copy-facts')?.textContent,
+        row.querySelector('.copy-how')?.textContent,
+      ]),
+    ).toEqual([
+      [
+        at('Gotoubun - c001'),
+        '180 pages · 1600 px · Shown',
+        'Placed by its pages · 0.95',
+      ],
+      [
+        at('Gotoubun v01 c002'),
+        '24 pages · height unknown · Shown: first by name',
+        'Found by its name',
+      ],
+    ])
+    // No choice at all: no radio, no Automatic, nothing to press.
+    expect(list?.querySelectorAll('input, button')).toHaveLength(0)
+    expect(list?.textContent).not.toContain('Automatic')
+    expect(copyGroupOf(read.editions, 'copies:chapters')).toBeUndefined()
+    // raw holds spares, so its group is drawn as before.
+    expect(copiesIn(tile).map(([, , , radio]) => radio)).toEqual([
+      'free',
+      'free',
+      'free',
+      'free',
+      'none',
+    ])
+    expect(automaticOf(tile).radio.checked).toBe(true)
+    expect(
+      copyGroupOf(read.editions, 'copies:raw')?.offered.map((o) => o.sha256),
+    ).toEqual([SHOWN, BY_NAME, BY_CONTENT, WITH_SET])
   })
 
   it.each([

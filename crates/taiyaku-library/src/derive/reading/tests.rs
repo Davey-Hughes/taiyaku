@@ -11,6 +11,7 @@ use crate::derive::chapter_tests::{
 };
 use crate::derive::chapter_tests::{digest_of, entry_of, keys_of, matching_off};
 use crate::derive::{DeriveReport, Wrote};
+use crate::follow::PAGE_ORDERS;
 use crate::follow::tests::{
     Stored, a_mark, column, home_of, moved, on_y, open, shelves, stands, table,
 };
@@ -1194,4 +1195,89 @@ fn a_repeated_file_reads_a_volume_through_by_its_own_occurrence() {
             "a reader at {at:?}"
         );
     }
+}
+
+/// Volume 18's chapter edition [a, b, c, d, e] as a hand-built [`Before`]
+/// holds it, readers 1 to 3 in e, and a [`Wrote`] filing a and b on volume
+/// 19 and c and d on volume 20. Every reader read both volumes through: six
+/// marks from one source edition, put in page order once for all of them.
+#[test]
+fn each_source_edition_is_put_in_page_order_once() {
+    let tree = crate::tests::tempdir("chapters-read-through-once");
+    archives(
+        tree.path(),
+        &[
+            "raw/Series/Series - v18.cbz",
+            "raw/Series/Series - v19.cbz",
+            "raw/Series/Series - v20.cbz",
+        ],
+        4,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    derive::derive(&conn).expect("derives");
+    a_reader(&conn, 2);
+    a_reader(&conn, 3);
+    let (v18, v19, v20) = (volume(&conn, 18), volume(&conn, 19), volume(&conn, 20));
+    let readers = [
+        (1, page_of("e", 0)),
+        (2, page_of("e", 1)),
+        (3, page_of("e", 2)),
+    ];
+    let before = Before {
+        keys: [(
+            (v18, "raw".to_string()),
+            Stood {
+                members: vec![
+                    file(v18, "raw", "a", 2),
+                    file(v18, "raw", "b", 2),
+                    file(v18, "raw", "c", 2),
+                    file(v18, "raw", "d", 2),
+                    file(v18, "raw", "e", 3),
+                ],
+                entry: true,
+                positions: readers
+                    .iter()
+                    .map(|(user_id, at)| Position {
+                        user_id: *user_id,
+                        at: Some(at.clone()),
+                        updated: READ_AT.to_string(),
+                    })
+                    .collect(),
+                named: ["e".to_string()].into(),
+                chapters_aside: false,
+            },
+        )]
+        .into(),
+    };
+    let mut wrote = Wrote::default();
+    for (sha256, volume) in [("a", v19), ("b", v19), ("c", v20), ("d", v20)] {
+        wrote.member_paths.insert(
+            file(v18, "raw", sha256, 2).path,
+            (volume, "raw".to_string()),
+        );
+    }
+    // `table` reads by reader, then work.
+    let mut volumes = [(v19, "Series - v19.cbz"), (v20, "Series - v20.cbz")];
+    volumes.sort_unstable();
+    let mut expected = table(&conn, "progress");
+    for (user, _) in &readers {
+        for (work, name) in volumes {
+            expected.push(read_to_the_end(&conn, *user, work, "raw", name, 3));
+        }
+    }
+    let mut report = DeriveReport::default();
+    PAGE_ORDERS.with(|built| built.set(0));
+
+    read_through_volumes(&conn, &before, &wrote, &mut report).expect("reads through");
+
+    assert_eq!(
+        (
+            table(&conn, "progress"),
+            report.read_through,
+            PAGE_ORDERS.with(std::cell::Cell::get)
+        ),
+        (expected, 6, 1)
+    );
 }

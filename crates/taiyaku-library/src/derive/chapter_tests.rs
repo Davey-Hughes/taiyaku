@@ -85,6 +85,54 @@ pub(super) fn works(conn: &Connection) -> Vec<(Option<String>, Option<f64>, bool
     .expect("collects")
 }
 
+/// A work's series, title and hand title, volume and hand volume, and the
+/// series an admin gave it by hand.
+pub(super) type Hands = (
+    Option<String>,
+    String,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<String>,
+);
+
+/// Every work's [`Hands`], by series and title.
+pub(super) fn hands(conn: &Connection) -> Vec<Hands> {
+    conn.prepare(
+        "SELECT s.sort_title, w.title, w.title_hand, w.volume, w.volume_hand, h.sort_title
+           FROM work w
+           LEFT JOIN series s ON s.id = w.series_id
+           LEFT JOIN series h ON h.id = w.series_id_hand
+          ORDER BY 1, 2",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect()
+    })
+    .expect("reads each work's hand values")
+}
+
+/// A work of `series` titled `title` at `volume`, holding no hand value.
+pub(super) fn unhanded(series: &str, title: &str, volume: f64) -> Hands {
+    (
+        Some(series.to_owned()),
+        title.to_owned(),
+        None,
+        Some(volume),
+        None,
+        None,
+    )
+}
+
 /// The chapter number and its source on the member whose file is `name`.
 pub(super) fn chapter_of(conn: &Connection, name: &str) -> (Option<f64>, Option<String>) {
     conn.query_row(
@@ -991,13 +1039,14 @@ fn a_fold_leaves_no_chapter_in_two_works() {
 }
 
 /// The match pass reads loose chapters by the derive's own walk
-/// (`derive::loose_chapters`), so it lists exactly the entries' members, each
-/// shape of chapter on disk among them, and none of the chapters a volume's
-/// directory or a marked chapter holds. Every file is hashed first, so only
-/// the walk keeps a chapter out; one chapter read in part is left out on both
-/// sides.
+/// (`derive::loose_chapters`), so it lists the entries' members, each shape of
+/// chapter on disk among them, and a chapter placed in a volume's work, which
+/// is a chapter by its own reading there (`copy_chapter`), not that volume's
+/// bytes; and none of the chapters a volume's directory or a marked chapter
+/// holds. Every file is hashed first, so only the walk keeps a chapter out;
+/// one chapter read in part is left out on both sides.
 #[test]
-fn the_match_pass_lists_the_same_chapters_derive_puts_in_entries() {
+fn the_match_pass_lists_the_entries_chapters_and_those_placed_in_volumes() {
     const VERSION: u32 = 3;
     let tree = crate::tests::tempdir("chapters-match-pass");
     let s = tree.path().join("S");
@@ -1047,6 +1096,30 @@ fn the_match_pass_lists_the_same_chapters_derive_puts_in_entries() {
     }
     derive::derive(&conn).expect("derives");
     let prefix = format!("{}/", root.path.to_string_lossy());
+    // A placement by pages writes the chapter's member alone in an edition of
+    // the volume's work, a chapter by its own reading.
+    let volume_work: i64 = conn
+        .query_row(
+            "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path = ?1",
+            [format!("{prefix}S/S - v02.cbz")],
+            |r| r.get(0),
+        )
+        .expect("the fixture: v02 is a member");
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label, kind) VALUES (?1, 'fan', 'fan', 'fan')",
+        [volume_work],
+    )
+    .expect("adds an edition to v02's work");
+    let fan = conn.last_insert_rowid();
+    assert_eq!(
+        conn.execute(
+            "UPDATE member SET edition_id = ?1, ordinal = 0, copy_chapter = 1 WHERE path = ?2",
+            rusqlite::params![fan, format!("{prefix}S/S - c006.cbz")],
+        ),
+        Ok(1),
+        "places c006 in v02's work"
+    );
     let in_entries: Vec<String> = conn
         .prepare(
             "SELECT m.path FROM member m
@@ -1075,26 +1148,24 @@ fn the_match_pass_lists_the_same_chapters_derive_puts_in_entries() {
         .collect();
     listed.sort();
 
-    let expected = [
+    let in_entry = [
         "S/S - c001.cbz",
         "S/S - c003",
         "S/S - c004-005/S - c004.cbz",
         "S/S - c004-005/S - c005.cbz",
-        "S/S - c006.cbz",
     ];
+    let mut expected = in_entry.map(String::from).to_vec();
+    expected.push("S/S - c006.cbz".to_owned());
     assert_eq!(
         (listed, in_entries),
-        (
-            expected.map(String::from).to_vec(),
-            expected.map(String::from).to_vec()
-        ),
-        "the match pass's chapters, then the entries' members read whole"
+        (expected, in_entry.map(String::from).to_vec()),
+        "the match pass's chapters, c006 placed in v02's work among them, then the entries' members read whole"
     );
 }
 
 /// `tree`'s directory `name` in each library of `libraries`, made where
 /// there is none, keyed `key` where one is given, and walked.
-pub(super) fn shelved_in(
+pub(crate) fn shelved_in(
     conn: &Connection,
     tree: &Path,
     name: &str,
@@ -1113,7 +1184,7 @@ pub(super) fn shelved_in(
 }
 
 /// Library `name`'s matching by content switched off.
-pub(super) fn matching_off(conn: &Connection, name: &str) {
+pub(crate) fn matching_off(conn: &Connection, name: &str) {
     let id: i64 = conn
         .query_row("SELECT id FROM library WHERE name = ?1", [name], |r| {
             r.get(0)
@@ -1599,6 +1670,173 @@ fn with_matching_off_it_goes_to_the_entry_where_its_volume_is_not_held() {
             held("Series - v18 c171.cbz", "member", "raw", None, true),
             held("Series - v19.cbz", "member", "raw", Some(19.0), false),
         ]
+    );
+}
+
+/// With matching off, an entry an admin gave a series or a title by hand,
+/// whose only chapter joins S's v01 by name once that volume arrives, folds
+/// into it and leaves it as it was, derive after derive: the hand values name
+/// the entry, so S's v01 stays in S under its own title with none of them, and
+/// no document is written for it.
+#[test]
+fn with_matching_off_an_entrys_hand_values_stay_off_the_volume_its_chapter_joins() {
+    let (mut found, mut expected) = (Vec::new(), Vec::new());
+    for hand in ["series", "title"] {
+        let tree = crate::tests::tempdir("chapters-vc-off-hand-entry");
+        archives(tree.path(), &["S/S - v01 c001.cbz"], 2);
+        archives(tree.path(), &["U/U v01.cbz"], 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned_root(&conn, tree.path(), None);
+        conn.execute(
+            "UPDATE root SET keeps_documents = 1 WHERE id = ?1",
+            [root.id],
+        )
+        .expect("the root keeps documents");
+        crate::libraries::set_match_by_content(&conn, root.libraries[0], false)
+            .expect("switches matching off");
+        derive::derive(&conn).expect("derives");
+        let entry = entry_id(&conn, "S");
+        if hand == "series" {
+            conn.execute(
+                "UPDATE work SET series_id_hand = s.id, series_id = s.id
+                   FROM (SELECT id FROM series WHERE sort_title = 'U') s
+                  WHERE work.id = ?1",
+                [entry],
+            )
+            .expect("an admin's series U on S's entry");
+        } else {
+            let mut doc = crate::librarydoc::of(&conn, entry).expect("projects");
+            doc.title = Some("By Hand".to_owned());
+            crate::librarydoc::apply(&conn, entry, &doc).expect("a person titles the entry");
+            crate::hand::save(&conn, entry).expect("saves the entry's document");
+        }
+        archives(tree.path(), &["S/S v01.cbz"], 3);
+        scan::scan_root(&conn, &root).expect("rescans");
+
+        let derives: Vec<_> = (0..2)
+            .map(|_| {
+                let report = derive::derive(&conn).expect("derives");
+                let volume = scalar(
+                    &conn,
+                    "SELECT e.work_id FROM edition e JOIN member m ON m.edition_id = e.id
+                      WHERE m.path LIKE '%/S v01.cbz'",
+                );
+                let document = crate::hand::path_for(&conn, volume)
+                    .expect("addresses")
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|json| {
+                        crate::librarydoc::LibraryDoc::from_json(&json)
+                            .expect("parses the volume's document")
+                            .title
+                    });
+                (report.emptied_works, hands(&conn), document)
+            })
+            .collect();
+        found.push((hand, derives));
+        let left = vec![unhanded("S", "S v01", 1.0), unhanded("U", "U v01", 1.0)];
+        expected.push((hand, vec![(1, left.clone(), None), (0, left, None)]));
+    }
+    assert_eq!(
+        found, expected,
+        "S's v01 folds in the entry and keeps its own values"
+    );
+}
+
+/// With matching off, an entry an admin titled by hand never clashes with the
+/// title an admin gave the volume its only chapter joins by name: the entry
+/// folds into S's v01, which keeps "Vol One", and the reader's place and note
+/// on the entry's chapter end on S's v01, derive after derive.
+#[test]
+fn with_matching_off_an_entrys_hand_title_never_clashes_with_the_volume_its_chapter_joins() {
+    let tree = crate::tests::tempdir("chapters-vc-off-hand-titles");
+    archives(tree.path(), &["raw/S/S v01.cbz"], 3);
+    archives(tree.path(), &["en/S/S - v01 c001.cbz"], 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "en", &["Manga"], Some("en"));
+    derive::derive(&conn).expect("derives");
+    let entry = entry_id(&conn, "S");
+    conn.execute(
+        "UPDATE work SET title_hand = 'By Hand', title = 'By Hand' WHERE id = ?1",
+        [entry],
+    )
+    .expect("an admin's title on the entry");
+    conn.execute(
+        "UPDATE work SET title_hand = 'Vol One', title = 'Vol One' WHERE volume = 1",
+        [],
+    )
+    .expect("an admin's title on S's v01");
+    let page = Some(("S - v01 c001.cbz".to_string(), 1));
+    assert_eq!(
+        page_at(&conn, entry, "en", 1),
+        page,
+        "the fixture: slot 1 is c001's second page"
+    );
+    let place = Progress {
+        edition: "en".to_string(),
+        slot: 1,
+    };
+    put_progress(&conn, entry, 1, &place).expect("a reader's place");
+    put_notes(
+        &conn,
+        entry,
+        1,
+        &Notes {
+            taiyaku_notes: NOTES_VERSION,
+            work: "ignored".to_string(),
+            notes: vec![Note {
+                text: None,
+                id: "01JEXAMPLE0000000000000000".to_string(),
+                edition: "en".to_string(),
+                slot: 1,
+                region: None,
+                color: None,
+                body: "c001's second page".to_string(),
+                created: "2026-12-13T09:00:00Z".to_string(),
+                updated: "2026-12-13T09:00:00Z".to_string(),
+                stale: false,
+                at: None,
+            }],
+        },
+    )
+    .expect("a reader's note");
+    matching_off(&conn, "Manga");
+
+    let derives: Vec<_> = (0..2)
+        .map(|_| {
+            let report = derive::derive(&conn).expect("derives");
+            (
+                (report.emptied_works, report.unfolded_works),
+                hands(&conn),
+                readers_rows(&conn),
+            )
+        })
+        .collect();
+
+    let volume = scalar(&conn, "SELECT id FROM work WHERE volume = 1");
+    let joined = |folded| {
+        (
+            folded,
+            vec![(
+                Some("S".to_string()),
+                "Vol One".to_string(),
+                Some("Vol One".to_string()),
+                Some(1.0),
+                None,
+                None,
+            )],
+            vec![
+                ("note", volume, page.clone()),
+                ("progress", volume, page.clone()),
+            ],
+        )
+    };
+    assert_eq!(
+        derives,
+        [joined((1, 0)), joined((0, 0))],
+        "the entry folds into S's v01 once, which keeps its title and takes the rows"
     );
 }
 

@@ -3524,18 +3524,20 @@ mod copies {
 
     use taiyaku_library::scan::Root;
 
+    use taiyaku_library::chapter_matches::{self, ChapterMark, Kind, NewChapterPair};
+
     use super::content_matches::{RAW, Shelf, VOLUMES, archive};
     use crate::test_support::get_json;
 
     /// Every field a copy is sent with.
-    const FIELDS: [&str; 10] = [
+    const FIELDS: [&str; 11] = [
         "sha256", "path", "pages", "height", "shown", "chapter", "shown_by", "how", "pair",
-        "picked",
+        "placed", "picked",
     ];
 
     /// One copy as the route sends it, each field read on its own:
     /// `shown_by` is `None` where the copy carries no such key, and `pair`
-    /// is the pair's id and score.
+    /// is the pair's id and score, `placed` the chapter pair's id and C.
     #[derive(Debug, PartialEq)]
     struct Copy {
         sha256: String,
@@ -3547,6 +3549,7 @@ mod copies {
         shown_by: Option<Option<String>>,
         how: String,
         pair: Option<(i64, f64)>,
+        placed: Option<(i64, f64)>,
         picked: bool,
     }
 
@@ -3608,6 +3611,17 @@ mod copies {
                         .unwrap_or_else(|| panic!("the pair's score: {value}")),
                 )),
             },
+            placed: match field("placed") {
+                serde_json::Value::Null => None,
+                placed => Some((
+                    placed["id"]
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("the placing pair's id: {value}")),
+                    placed["c"]
+                        .as_f64()
+                        .unwrap_or_else(|| panic!("the placing pair's C: {value}")),
+                )),
+            },
             picked: flag("picked"),
         }
     }
@@ -3648,6 +3662,7 @@ mod copies {
             shown_by: None,
             how: "name".to_owned(),
             pair: None,
+            placed: None,
             picked: false,
         }
     }
@@ -4222,6 +4237,138 @@ mod copies {
                     },
                 ])
             )]),
+            "{work}"
+        );
+    }
+
+    /// The pair from chapter `chapter` to volume `volume` at `c`, stored as
+    /// the chapter's lookup stores it: its id.
+    fn chapter_pair(shelf: &Shelf, chapter: &str, volume: &str, c: f64) -> i64 {
+        let conn = shelf.library.conn();
+        chapter_matches::store(
+            &conn,
+            chapter,
+            &[NewChapterPair {
+                kind: Kind::Volume,
+                chapter: chapter.to_owned(),
+                other: volume.to_owned(),
+                c,
+                long_paired: 10,
+                span: 10,
+                chapter_slots: 10,
+                other_slots: 30,
+                chapter_pages: 3,
+                other_pages: 3,
+                floor: None,
+                runs: Vec::new(),
+                volume_pages: None,
+            }],
+            &[volume],
+            &ChapterMark {
+                reading: None,
+                volumes: "volumes".to_owned(),
+                libraries: None,
+                fingerprint_version: 1,
+                scorer_version: 1,
+            },
+        )
+        .unwrap_or_else(|e| panic!("stores {chapter}'s lookup: {e}"));
+        conn.query_row(
+            "SELECT id FROM chapter_match WHERE chapter = ?1 AND other = ?2",
+            [chapter, volume],
+            |r| r.get(0),
+        )
+        .expect("the pair's id")
+    }
+
+    /// Foo's v01 and its chapter c001 under `Raw`, c001's pages paired with
+    /// v01's at 0.95 as a chapter's lookup stores its pair: derive places c001
+    /// in v01 by its pages, a spare by name beside v01's own file, and its
+    /// card carries that pair as `placed`, `{id, c}`; v01's carries `null`.
+    #[tokio::test]
+    async fn a_chapter_placed_by_its_pages_carries_its_pair_as_placed() {
+        const VOLUME: &str = "Foo/Foo v01.cbz";
+        const CHAPTER: &str = "Foo/Foo - c001.cbz";
+        let shelf = Shelf::new("copies-placed");
+        let raw = shelf.directory("Raw", RAW, &[VOLUME, CHAPTER]);
+        shelf.derive();
+        let volume = shelf.digest(&raw, VOLUME);
+        let id = chapter_pair(&shelf, &shelf.digest(&raw, CHAPTER), &volume, 0.95);
+        shelf.derive();
+
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{}", shelf.slug(&volume)),
+        )
+        .await;
+
+        assert_eq!(
+            copies(&work),
+            BTreeMap::from([(
+                "ja".to_owned(),
+                Some(vec![
+                    // Shown with no step: no step of §3 separates a copy of
+                    // chapters from the volume's (`separated_by`).
+                    Copy {
+                        shown: true,
+                        shown_by: Some(None),
+                        ..spare(&shelf, &raw, VOLUME, 3, None)
+                    },
+                    Copy {
+                        chapter: true,
+                        placed: Some((id, 0.95)),
+                        ..spare(&shelf, &raw, CHAPTER, 3, None)
+                    },
+                ])
+            )]),
+            "{work}"
+        );
+    }
+
+    /// Foo's v01 under `Raw` and its chapters c001 and c002 under `Chapters`
+    /// (key `chapters`), each paired with v01 by its pages, at 0.95 and 0.93:
+    /// derive places both in v01 under `chapters`, an edition holding no
+    /// spare, which carries `copies` all the same, its members in member
+    /// order, each with the pair that placed it as `placed`; `ja`, holding v01
+    /// alone, carries no key.
+    #[tokio::test]
+    async fn an_edition_of_placed_chapters_with_no_spare_carries_its_copies() {
+        const VOLUME: &str = "Foo/Foo v01.cbz";
+        const CHAPTERS: [(&str, f64); 2] =
+            [("Foo/Foo - c001.cbz", 0.95), ("Foo/Foo - c002.cbz", 0.93)];
+        let shelf = Shelf::new("copies-placed-no-spare");
+        let raw = shelf.directory("Raw", RAW, &[VOLUME]);
+        let chapters = shelf.directory(
+            "Chapters",
+            ("chapters", "official", "en"),
+            &CHAPTERS.map(|(chapter, _)| chapter),
+        );
+        shelf.derive();
+        let volume = shelf.digest(&raw, VOLUME);
+        let placed = CHAPTERS.map(|(chapter, c)| Copy {
+            shown: true,
+            shown_by: Some(None),
+            chapter: true,
+            placed: Some((
+                chapter_pair(&shelf, &shelf.digest(&chapters, chapter), &volume, c),
+                c,
+            )),
+            ..spare(&shelf, &chapters, chapter, 3, None)
+        });
+        shelf.derive();
+
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{}", shelf.slug(&volume)),
+        )
+        .await;
+
+        assert_eq!(
+            copies(&work),
+            BTreeMap::from([
+                ("chapters".to_owned(), Some(placed.into())),
+                ("ja".to_owned(), None),
+            ]),
             "{work}"
         );
     }

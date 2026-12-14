@@ -6,7 +6,7 @@
 //! A pick and a height are known by digest, so each holds wherever derive
 //! files the bytes. A spare is known by its edition and path, as a member is.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -247,13 +247,22 @@ pub struct CopyCard {
     /// of pages it never compared, and a Split from its row would split a
     /// pair that never scored it.
     pub pair: Option<(i64, f64)>,
+    /// On a chapter's card found by its name ([`How::Name`] on a copy
+    /// holding a chapter): the readable chapter pair placing it in this work,
+    /// and its C ([`placed_by_pages`]). `None` on every other card.
+    pub placed: Option<(i64, f64)>,
     /// Whether an admin's pick names its digest.
     pub picked: bool,
 }
 
 /// Work `work_id`'s copies, by edition key, for each edition holding a
 /// spare: the shown copy's files in member order, then the spares in pick
-/// order. An edition with no spare has no entry, as it has no copy to choose.
+/// order; and, in a work that is no chapter entry, for each edition of no set
+/// holding a chapter and no spare, its members in member order, so a chapter
+/// its pages placed there carries the pair that did ([`placed_by_pages`]).
+/// Any other edition has no entry: it has no copy to choose and no chapter to
+/// account for, a set's row ([`sets_of`]) draws each of its copies, or no
+/// page placed a chapter entry's chapters.
 ///
 /// # Errors
 ///
@@ -277,8 +286,13 @@ pub fn copies_of(
                LEFT JOIN content_match cm
                       ON cm.id = e.joined_by AND m.sha256 IN (cm.sha_a, cm.sha_b)
                LEFT JOIN page_height ph ON ph.sha256 = m.sha256
+               JOIN work w ON w.id = e.work_id
               WHERE e.work_id = ?1
-                AND EXISTS (SELECT 1 FROM spare s WHERE s.edition_id = e.id)
+                AND ((w.chapter_entry = 0
+                      AND e.copy_of IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM edition c
+                                       WHERE c.work_id = e.work_id AND c.copy_of = e.key))
+                     OR EXISTS (SELECT 1 FROM spare s WHERE s.edition_id = e.id))
              UNION ALL
              SELECT e.key, 1, s.ordinal, s.path, s.sha256, s.pages, s.how,
                     NULL, cm.id, cm.v, ph.height,
@@ -317,6 +331,7 @@ pub fn copies_of(
                 Some(id) => Some((id, row.get(9).map_err(failed)?)),
                 None => None,
             },
+            placed: None,
             picked: row.get(11).map_err(failed)?,
             path,
         };
@@ -334,8 +349,83 @@ pub fn copies_of(
                 }
             }
         }
+        // The read took every edition of no set in a work that is no chapter
+        // entry, holding a chapter or not: only `chapters_of` can tell which
+        // holds one.
+        copies.retain(|_, listed| listed.iter().any(|card| !card.shown || card.chapter));
+        placed_by_pages(conn, work_id, &mut copies)?;
     }
     Ok(copies)
+}
+
+/// Each card of a chapter found by its name given the chapter pair whose
+/// pages place it in work `work_id`: the best readable pair from its digest
+/// to a file the work holds, a member or a spare, that
+/// [`crate::chapter_matches::anchors`] accepts, where one library with
+/// matching on reaches a directory of each file, as derive's placement
+/// requires of an anchor. A chapter joined by its name where no such library
+/// reaches it is there by its name, whatever pair is stored, and keeps that
+/// label.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+fn placed_by_pages(
+    conn: &Connection,
+    work_id: i64,
+    copies: &mut BTreeMap<String, Vec<CopyCard>>,
+) -> Result<(), String> {
+    let by_name = |card: &CopyCard| card.how == How::Name && card.chapter;
+    if !copies.values().flatten().any(by_name) {
+        return Ok(());
+    }
+    let failed = |e: rusqlite::Error| format!("reading the directories of work {work_id}: {e}");
+    let reach = crate::matches::reach(conn)?;
+    // Every file the work holds, by digest, with each library with matching
+    // on that reaches one of its directories.
+    let mut libraries: HashMap<String, BTreeSet<i64>> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.sha256, mr.root_id FROM member m
+               JOIN edition e ON e.id = m.edition_id
+               LEFT JOIN member_root mr ON mr.member_id = m.id
+              WHERE e.work_id = ?1
+             UNION ALL
+             SELECT s.sha256, s.root_id FROM spare s
+               JOIN edition e ON e.id = s.edition_id
+              WHERE e.work_id = ?1",
+        )
+        .map_err(failed)?;
+    let mut rows = stmt.query([work_id]).map_err(failed)?;
+    while let Some(row) = rows.next().map_err(failed)? {
+        let root: Option<i64> = row.get(1).map_err(failed)?;
+        libraries
+            .entry(row.get(0).map_err(failed)?)
+            .or_default()
+            .extend(root.and_then(|root| reach.get(&root)).into_iter().flatten());
+    }
+    let pairs = crate::chapter_matches::readable(conn)?;
+    for card in copies.values_mut().flatten().filter(|card| by_name(card)) {
+        let Some(own) = libraries.get(&card.sha256) else {
+            continue;
+        };
+        card.placed = pairs
+            .iter()
+            .filter(|pair| {
+                pair.new.chapter == card.sha256 && crate::chapter_matches::anchors(&pair.new)
+            })
+            .filter(|pair| {
+                libraries
+                    .get(&pair.new.other)
+                    .is_some_and(|other| !own.is_disjoint(other))
+            })
+            // At an equal C, the smallest volume digest, as placement takes.
+            .max_by(|a, b| {
+                (a.new.c.total_cmp(&b.new.c)).then_with(|| b.new.other.cmp(&a.new.other))
+            })
+            .map(|pair| (pair.id, pair.new.c));
+    }
+    Ok(())
 }
 
 /// Whether a digest held by this edition belongs to a copy holding a chapter.

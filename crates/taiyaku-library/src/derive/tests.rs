@@ -8334,6 +8334,7 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            volume_hint: None,
             joined_by: None,
         }],
     );
@@ -8450,6 +8451,7 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            volume_hint: None,
             joined_by: None,
         }],
     );
@@ -11328,6 +11330,7 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            volume_hint: None,
             joined_by: None,
         }],
     );
@@ -11421,6 +11424,7 @@ fn staged_at(root_id: i64, path: &str, sha256: &str) -> super::Staged {
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            volume_hint: None,
             joined_by: None,
         },
         series: Some("Foo".to_string()),

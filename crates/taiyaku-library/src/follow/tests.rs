@@ -2,7 +2,9 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 use taiyaku_core::{Edition, Member, MemberPage};
 
-use super::{Followed, How, Marked, Onto, Row, Waiting, Why, follow, mark_read, read_through};
+use super::{
+    Followed, How, Marked, Onto, PageOrder, Row, Waiting, Why, follow, mark_read, read_through,
+};
 use crate::account::{access_for, grant_library};
 use crate::browse::{Home, home};
 use crate::scan::tests::write_pages;
@@ -758,9 +760,9 @@ fn page_of(sha256: &str, page: u32) -> MemberPage {
 #[test]
 fn a_position_reads_through_only_a_piece_wholly_before_it() {
     // Pages 0 and 1 are a's, 2 to 4 b's, 5 and 6 c's.
-    let source = an_edition(&[("a", 2), ("b", 3), ("c", 2)]);
+    let source = PageOrder::of(&an_edition(&[("a", 2), ("b", 3), ("c", 2)]));
     // One archive twice: pages 0 and 1 are a's first copy, 5 and 6 its second.
-    let repeated = an_edition(&[("a", 2), ("b", 3), ("a", 2)]);
+    let repeated = PageOrder::of(&an_edition(&[("a", 2), ("b", 3), ("a", 2)]));
     let on_a_spread = MemberPage {
         half: Some(taiyaku_core::Half::Left),
         ..page_of("c", 0)
@@ -769,7 +771,7 @@ fn a_position_reads_through_only_a_piece_wholly_before_it() {
         nth: 1,
         ..page_of(sha256, page)
     };
-    let cases: [(&str, &Edition, MemberPage, &[&str], bool); 16] = [
+    let cases: [(&str, &PageOrder, MemberPage, &[&str], bool); 16] = [
         ("c p0, {a, b}", &source, page_of("c", 0), &["a", "b"], true),
         ("c p0, {b}", &source, page_of("c", 0), &["b"], true),
         ("c p0, {a}", &source, page_of("c", 0), &["a"], true),
