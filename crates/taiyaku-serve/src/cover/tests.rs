@@ -32,6 +32,7 @@ fn cached_or_generated(
     ran(run(super::cached_or_generated(
         dir,
         sha256,
+        0,
         Priority::Background,
         page,
     )))
@@ -107,6 +108,16 @@ fn page_resized_by(
         page,
         resize,
     )))
+}
+
+/// [`super::thumbnail_at`] at a cover's long edge, its decoded size dropped.
+fn thumbnail(page: &[u8]) -> Result<Vec<u8>, String> {
+    thumbnail_at(page, LONG_EDGE)
+}
+
+/// [`super::thumbnail_at`], its decoded size dropped.
+fn thumbnail_at(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
+    super::thumbnail_at(page, long_edge, |_| {})
 }
 
 /// A pixel channel value synthesized for a fixture image below.
@@ -2296,6 +2307,69 @@ fn a_reading_page_holds_its_generation_permit_while_it_is_resized() {
         "a permit was free while the page was being resized: its guard was dropped as soon \
          as it was taken"
     );
+}
+
+/// A made tile or cover remembers the size the page route's header read would
+/// give, so the two paths decide "fits" alike: as stored, an EXIF turn
+/// applied to the tile and not to the size, and for a PNG and a JPEG XL page.
+/// A tile served from the cache decodes nothing and remembers nothing.
+#[test]
+fn a_made_tile_or_cover_remembers_the_size_the_header_gives() {
+    crate::jxl::register();
+    let dir = tempdir_for_test();
+    let mut pages: Vec<(String, Vec<u8>)> = (1..=8)
+        .map(|o| {
+            let tagged = with_exif_orientation(&marked_jpeg(96, 160), o);
+            (format!("orientation {o}"), tagged)
+        })
+        .collect();
+    pages.push(("png".into(), page_of(30, 50, image::ImageFormat::Png)));
+    for name in ["lossy.jxl", "grey.jxl", "alpha.jxl"] {
+        pages.push((name.into(), jxl_fixture(name).to_vec()));
+    }
+    for (n, (what, page)) in pages.into_iter().enumerate() {
+        let header = image_dimensions(&page).unwrap();
+        let tile_sha = format!("remembered-tile-{n}");
+        let cover_sha = format!("remembered-cover-{n}");
+        let tile = cached_or_generated_thumb(dir.path(), &tile_sha, 5, 80, {
+            let page = page.clone();
+            move || Ok(page)
+        })
+        .unwrap();
+        ran(run(super::cached_or_generated(
+            dir.path(),
+            &cover_sha,
+            2,
+            Priority::Background,
+            move || Ok(page),
+        )))
+        .unwrap();
+        assert_eq!(
+            cached_dimensions(&tile_sha, 5),
+            Some(header),
+            "{what}: tile"
+        );
+        assert_eq!(
+            cached_dimensions(&cover_sha, 2),
+            Some(header),
+            "{what}: cover"
+        );
+        assert_eq!(cached_dimensions(&cover_sha, 0), None, "{what}: its offset");
+        if what == "orientation 6" {
+            let drawn = image::load_from_memory(&tile).unwrap();
+            assert_eq!(
+                (drawn.width(), drawn.height(), header),
+                (80, 48, (96, 160)),
+                "premise: the tile is turned and the size is as stored"
+            );
+        }
+    }
+
+    let warm = "remembered-tile-hit";
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::write(thumb_cache_path(dir.path(), warm, 0, 80), marked_jpeg(8, 8)).unwrap();
+    cached_or_generated_thumb(dir.path(), warm, 0, 80, || Err("not read".into())).unwrap();
+    assert_eq!(cached_dimensions(warm, 0), None, "a hit decodes nothing");
 }
 
 #[test]

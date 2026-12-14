@@ -40152,3 +40152,60 @@ Vitest leaves alone; Account's second press inside the delay is a dispatched
 the Rust jobs and the web job on 5.1.2; the browser project failed only
 restyle's 60,000-element case, a known load flake, which passed with its file
 run alone (`gate4/gate.log`, `gate4/alone-*.log`).
+
+## Tile and cover sizes remembered (2026-12-13)
+
+A filmstrip tile, an OPDS cover and an administrator's copy thumbnail each
+decode their whole page, but until this change only the page route's header
+read (`cover::fits_within`) filled `cover::DIMENSIONS_CACHE`. A page asked
+for after its tile was made still read its header and probed the
+reading-page cache before it was sent as stored. A library cover already
+remembered its page 0's size: it is the page route's own answer at a cover
+size (`serve_page`, then `cover::cached_or_generated_page` at
+`Background`), so one not yet cached reads that page's header through
+`fits_within`, and a page 0 that does not fit is then resized by
+`resize_to_long_edge`, which remembers nothing more.
+
+- **A made tile, OPDS cover or copy thumbnail remembers the size it
+  decoded**, under the member's `sha256` and the page's offset
+  (`cover::thumbnail_at`). The OPDS cover passes the offset of its page
+  within the member for this alone; its file is still keyed by the member.
+  One read from the cache decodes nothing and remembers nothing.
+- **The size is the header read's.** `cover::image_dimensions`
+  (`ImageReader::into_dimensions`) and `cover::decode_limited` both take
+  the decoder's own dimensions, before `encode_jpeg` applies
+  any EXIF turn, and the JPEG XL hook passes jxl-oxide's straight through.
+  `cover::tests::a_made_tile_or_cover_remembers_the_size_the_header_gives`
+  holds that for a JPEG at each of the eight EXIF orientations, a PNG and
+  three JPEG XL pages, and
+  `routes::tests::a_page_whose_tile_or_cover_was_made_is_sent_by_its_remembered_size`
+  holds the page route's known-fit path after a tile and after an OPDS cover.
+- **A PDF page is remembered at the size it is sent.** Every consumer reads
+  it through `taiyaku_read::member_page`, which hands back the page as
+  drawn: a JPEG at the size the page itself sets. The tile,
+  the header read and the known-fit path all read those bytes, so the size
+  a tile remembers is the size the page route then sends.
+- **A library cover still takes its permit before it reads page 0.** The
+  known-fit path reads its page with no permit, and a JPEG XL page there
+  then queues, holding what it read, for a JPEG not yet made. A library
+  cover must not read first: a grid asks for its covers together, and
+  taking the permit before the read (`cover::cached_or_generated_page`, at
+  `Background`) has the grid read its pages only as permits come free, with
+  no cover holding a page while it waits for its first permit. With tiles
+  remembering sizes, a cover whose page 0 is remembered to fit would have
+  taken the known-fit path, as one remembered by the page route already
+  could. `serve_page` now sends every `Background` request through
+  `cached_or_generated_page`;
+  `routes::tests::a_cover_whose_page_size_is_remembered_queues_before_it_reads`
+  is the witness. A JPEG XL page 0 that fits still gives its permit back
+  with the page and queues again, holding it, for a JPEG not yet made
+  (`serve_page`'s comment says why). Only the library cover reaches
+  `serve_page` at `Background`: tiles, copy thumbnails and OPDS covers are
+  made by `cover::at_path`, and `limit::request_priority` lowers a page
+  only to `Prefetch`.
+- **Not covered by a test:** an OPDS cover whose page 0 sits past offset 0
+  in its member. No edition has one: a member's pages are every page of its
+  file or directory, and narrowing hides whole members, so page 0 is always
+  the first page of its member and passing 0 for the offset would change
+  nothing. A member that could start partway into its file would need that
+  test.

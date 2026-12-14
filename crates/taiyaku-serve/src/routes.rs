@@ -1095,8 +1095,13 @@ async fn serve_page(
     // where there is exactly one of it, rather than in each implementation.
     let fetched = match long_edge {
         // A page whose size is not yet known to fit: the cache, or the page
-        // resized, or the page itself once its header says it fits.
-        Some(edge) if !crate::cover::cached_fits_within(&sha256, offset, edge) => {
+        // resized, or the page itself once its header says it fits. A library
+        // cover always comes this way, so it takes its permit before it reads
+        // page 0, remembered size or not (`cached_or_generated_page`).
+        Some(edge)
+            if priority == crate::limit::Priority::Background
+                || !crate::cover::cached_fits_within(&sha256, offset, edge) =>
+        {
             let reading = Arc::clone(&state);
             let fitted = crate::cover::cached_or_generated_page(
                 &state.thumb_cache_dir(),
@@ -1112,9 +1117,8 @@ async fn serve_page(
                     bytes,
                     content_type: "image/jpeg".to_string(),
                 })),
-                // A cover's fetch gave its permit back with the page, so a
-                // JPEG XL page 0 queues again, at the same priority, for its
-                // JPEG: asking for a second permit while holding the first
+                // A cover's fetch gave its permit back with the page: asking for
+                // a second, for a JPEG XL page's JPEG, while holding the first
                 // would let two such covers hold both and wait for each other.
                 Ok(Ok(crate::cover::Fitted::Original(page))) => {
                     as_variant(&state, page, &sha256, offset, variant, priority).await
@@ -1123,8 +1127,9 @@ async fn serve_page(
                 Err(panic) => Err(panic),
             }
         }
-        // The page at full size, or one whose remembered size already fits:
-        // its own bytes, with no cache probe, no header and no permit.
+        // The page at full size, or a reading page whose remembered size
+        // already fits: its own bytes, read with no cache probe, no header
+        // and no permit.
         _ => {
             let reading = Arc::clone(&state);
             match tokio::task::spawn_blocking(move || reading.page(&view, index)).await {
