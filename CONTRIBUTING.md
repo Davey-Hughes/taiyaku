@@ -12,7 +12,7 @@ the only way in.
     scripts/check-all.sh --no-web       # same, skipping the web job
     scripts/check-all.sh --corpus-debug # corpus checks in debug, for overflow checks
     git push -u origin my-change
-    tea pr create                   # or open it in the web UI, then once CI is green:
+    gt pr create                    # or open it in the web UI, then once CI is green:
     forge-merge <N>
 
 Run `scripts/check-all.sh` before pushing anyway, even though CI runs the same
