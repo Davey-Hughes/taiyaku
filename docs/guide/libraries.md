@@ -1,0 +1,318 @@
+# Libraries and scanning
+
+A library is a set of directories that taiyaku catalogues into series,
+editions, volumes and chapters; a scan reads the files and changes none of
+them. This page covers scanning from the command line, how directories
+combine, the Libraries screen, matching editions by what their pages show, and
+the rules that decide what a path becomes.
+
+On a server, start with [Running it on a server](server.md); the [first
+start](server.md#first-start) section makes the first library.
+
+## Scanning a directory
+
+```sh
+taiyaku library scan --add /srv/manga
+```
+
+`library scan` finds what a library root actually holds and catalogs it —
+series, editions, volumes, chapters — without touching any of it. `--add`
+remembers the root, so a later run needs no flag. `align`, `verify` and the
+other commands in [Aligning editions](aligning.md) still take real file paths,
+not names.
+
+`--library NAME` files the directory under that library, creating it, so two
+directories (Volumes and Chapters, say) share one library page and one grant.
+A name is read without its surrounding white space and without regard to ASCII
+case, so `--library manga` files a directory under the library `Manga`.
+Without `--library`, a directory is a library of its own, named for the
+directory (`Volumes` for `/media/Manga/Volumes`), and so can nest in another
+library's directory. A directory another library already holds is linked into
+the named library rather than refused, and keeps its settings: one directory,
+with one set of settings and one scan, in each library. Without `--library`
+such a directory is refused, since no library is named to link it into.
+`taiyaku library libraries` lists the libraries.
+
+The first scan reads every archive once to hash it, so on a large library it
+takes as long as reading the whole share.
+
+## Copies and spares
+
+The derive that follows a scan reads every directory whichever library holds
+it. So two directories, `/media/Manga/Volumes` and `/media/Manga/Chapters`
+say, are derived together, and a chapter release whose files name their volume
+joins that volume's work: as another edition where the two directories'
+edition keys differ, and as another copy of the volume where they share a key,
+as both do by default (`raw`).
+
+Of a volume's copies under one key one is shown: an administrator's pick, else
+the taller pages, else the more pages, else the first name. The rest are
+spares, which a reader never sees and an administrator lists and picks from on
+the series page, unless a library reaching one does not reach the copy shown,
+or has "Show each copy as an edition of its own" on, on its page: that copy is
+then an edition of its own (`raw-2`, …), which its readers see. With matching
+by content on, a copy whose series name differs only in case, spaces or
+punctuation joins its volume's copies too where its pages match. A ranged name
+(`v01-03`) is a book of its own, "Volumes 1–3", listed after volume 1.
+
+## How a scan finds a series
+
+**A scan finds a series by its directory.** A directory holding several books,
+or even one whose name carries a volume or chapter number, is a series named
+after it, and a directory below a root's top named as a volume belongs to the
+series above it. A book with no number in its name, alone in its directory,
+stands alone in no series, beside the series on the library page, and so does
+one directly in a library's directory unless its name reads a series before a
+volume number marked with a lower-case `v`, as `One Piece v01.cbz` does. This
+is the first of the default rules. It replaces the rule that took the series
+from the first directory under the root, in that rule's place where you moved
+it; where you changed that rule's pattern or settings, or turned it off, yours
+is kept, and the scan report and the rule list say so.
+
+## The Libraries screen
+
+The Libraries screen, at `/config/libraries`, is an admin-only settings area
+beside the library, where a library is made, renamed, scanned and removed from
+the browser rather than a terminal, and so is each directory in it;
+`/config/roots` lands there, and so does a bare `/config`. It is a table of
+the libraries, where a row opens that library's page, at its name
+(`/config/libraries/<name>`), and a directory of a library has a page of its
+own beneath it, which a wide screen draws beside the library's.
+
+A library is made on `/config/new-library` from a name and one directory,
+typed or found with the directory browser, which lists only beneath the
+directories the server was started with (`--dirs`, or `TAIYAKU_DIRS`); more
+directories are added on the library's page. A refusal — a name already taken,
+a name no address could hold (`.` or `..`), a directory inside another of the
+same library, a path that cannot be read — is drawn as the server's own
+sentence. A directory another library already holds is not refused: adding it,
+or making a library from it, links it, and it keeps the settings it has there,
+which both libraries then share, as they share its scans. Its page says which
+other libraries hold it.
+
+Removing a library or a directory states what it will take — works, reading
+positions, notes — and offers no confirm button at all until those counts have
+arrived, and names any account the removal leaves seeing no library. A
+directory another library holds has two removals: one from this library alone,
+which deletes nothing and, like Move below, is refused while a scan is queued
+in this library, or while a scan, a rule save, a stamp, a move or another such
+removal is running, and **Remove this directory**, from every library that
+holds it; removing a library leaves such a directory to the libraries that
+still hold it.
+
+A directory's page has **Move…**, to another library or a new one: a move
+takes the directory out of this library and puts it in the other, and changes
+nothing else, so before it offers the move it names the accounts that will
+gain and lose sight of the directory or a directory inside it, and it refuses
+a move while a scan is queued in either library, or while a scan, a rule save,
+a stamp, another move or a removal from a library is running. A library that
+already holds the directory is not offered.
+
+**Scan library** on a library walks in turn each directory the library shows —
+its own, and each nested in one of them that its walk would reach, each by its
+own rules — and derives once. While the server runs a scan, whether the
+schedule, another tab or this page started it, the Libraries table, the
+library's page and the directory's page show the step it is in with the count
+the server keeps for it — files found, entries read, bytes hashed, works
+written — and the reader's view of an empty library it holds says it is
+scanning.
+
+**Scan library**, and each held directory's **Scan directory**, reads
+**Cancel** then: Cancel stops the whole scan after the file it is on, or the
+listing it is in, keeps what it has hashed and written, and pauses each of its
+directories, which the schedule then passes over, its setting unchanged, and
+whose page says "Paused until Scan is pressed" and since when, until a press
+of Scan directory or Scan library, or a `library scan` from the host, covers
+it. Until then every other scan, a rules preview or save and a removal of
+another directory or library hash none of its files and read it as its works
+last held it: a change to a file they hold waits for the Scan, and so does any
+other file that would join a work unless its bytes are ones they already hold
+there. Its works can still change: a folder volume's page count follows its
+folder, a rules save regroups them by the new rules, and another directory's
+file can join one of them. After an upgrade to this version, a copy there of
+another directory's file that a walk found changed before the upgrade can take
+its work out of the directory's library until the Scan.
+
+A scan started from the screen reports both halves of what it did in full: the
+walk and the derivation, every field (a walk's **Taken over** only when it is
+not zero), with what it *could not* do listed before what it did, and an empty
+list drawn as `0` rather than left out — so "nothing was unreadable this time"
+cannot be mistaken for "this version does not say".
+
+## Scan schedules
+
+The server scans each directory when it starts, unless its schedule is Off,
+and again on its schedule, which the directory's page sets: Automatic, every
+15 minutes; Every, at least 5 minutes; or Off, only when Scan directory or
+Scan library is pressed. A directory a Cancel paused is passed over by both
+until Scan is pressed. A choice is saved at once. Every saves the last Every
+interval the page has read or saved, at least 5 minutes, or 24 hours where
+there is none, and the count and unit beside it change that. A directory added
+on Configuration → Libraries, which no other library holds, starts its first
+scan at the scheduler's next tick, within about 30 seconds of the add, unless
+it was added Off (below); while another scan runs, it reads `waiting` until
+its turn.
+
+To set a new directory's edition key or patterns on its page before its first
+scan, tick "Don’t scan yet (schedule Off)" as you add it, on New library or
+with Add directory…. It is then added with its schedule Off, so the server
+scans it only when Scan directory or Scan library is pressed, and it stays Off
+after that press until its schedule is changed. A host `library scan` follows
+no schedule, and walks an Off directory as it walks any other it reaches. A
+directory another library already holds keeps the schedule it shares, ticked
+or not.
+
+## Matching editions by page content
+
+**Each library with matching on also matches editions by what their pages
+show.** A library's page has a **Match editions by page content** box, under
+Matching, ticked unless someone unticks it. When a scan the server runs ends
+without a Cancel, when the server starts, and when the box is ticked, a
+background pass reads the pages of each file in a directory a ticked library
+holds, unless the directory is paused, and stores a fingerprint of every page:
+newest files first, a file and its copies once, and a file stored whole not
+again unless a later version fingerprints pages another way. It runs at the
+lowest priority, `nice 19` and the idle I/O class, and before each file it
+waits while a scan or another library job (a rule save, a stamp, a move or a
+removal from a library) runs, or while a page, a book or a download has been
+sent to a reader in the last 30 seconds. While it runs, the Libraries table,
+and the page of each ticked library, show a line such as "Fingerprinting pages
+· 120 of 2,097 files" with a **Cancel**. Cancel stops this pass and keeps what
+it has stored, and the next scan that ends without a Cancel, scheduled or
+pressed, starts a pass that carries on from there. Unticking the box is the
+lasting stop: the pass starts no new file that only that library holds, and
+the fingerprints already stored are kept.
+
+### Joining volumes whose pages match
+
+**Volumes whose pages match become editions of one work.** When the
+fingerprint pass ends without a Cancel, a second pass looks up each file it
+has not looked up before among the files a library with matching on reaches
+with it, scores it page by page against its three likeliest partners, and
+keeps each pair scoring 0.6 or more. While it runs, the same pages show a line
+such as "Matching editions · 30 of 363" with a **Cancel**, which keeps what
+the pass has scored for the next pass to carry on from. Where a pair scores
+0.87 or more, the derive that follows puts the two volumes in one work, each
+file keeping its own edition key, so a raw volume and its English release
+become two editions of one volume that ⇄ swaps between, and the reading
+positions and notes kept on the edition that moves go with it. A file takes
+part only when it is the only file of its edition, in a work with a volume
+number, with every page read; a pair joins only where its two edition keys
+differ and one library with matching on reaches both files. A file is not
+moved where a rule's literal `set_series` set its series, or an administrator
+set its title, volume or series by hand. Unticking the box undoes that
+library's joins at the next derive and keeps the scores.
+
+### Taking a join apart
+
+**An administrator can take a join apart.** On a volume's `i` panel in its
+series, each edition joined by content shows its key and "matched by content ·
+0.93" with **Split…**. Confirming it splits every pair at the bar between that
+file and the work's other files, derives at once, and puts the file back where
+its own name puts it, unless another of its pairs at the bar joins it to a
+volume on another work. Both volumes' panels then show "kept apart from
+RuriDragon v03", say, with **Undo**, which takes back the whole Split, every
+pair it set apart, and derives once; where one Split kept a volume apart from
+several, one line names them all, with one Undo. Readers see neither the mark
+nor Split. Two editions that names already put in one work join nothing, so
+they carry no mark and no Split.
+
+### Alignments a scan writes
+
+A volume with two or more editions shows "No alignment recorded." in its panel
+until an alignment is recorded between them. A scan aligns two editions of a
+volume itself when the match pass scored their files at or above the bar
+(0.87), whether the editions joined by content or by name. Each file must be
+the only file of its edition and read whole, the two editions' keys must
+differ, a library with matching on must reach both, and an administrator must
+not have split them. A scan writes no alignment where a person has corrected
+the pair by hand, and replaces one `taiyaku align --write` stored for the same
+pair. Where an edition's page count is no longer the one the pass compared,
+the scan writes no alignment and counts the pair under "Alignments not written
+for volumes joined by content", a row that counts pairs joined by name too.
+Any other pair, such as one scored below the bar, a volume split across
+chapter files, or one in a library where matching is off, is aligned with
+`taiyaku align`. A scan's alignment is in whole pages: where one edition holds
+a spread as one image and the other as two pages, that stretch is left
+unpaired, so a raw made of spreads is aligned only in fragments.
+
+## Rules
+
+```sh
+taiyaku library rules > rules.json
+taiyaku library rules --import rules.json
+```
+
+`library rules` prints what decides, as JSON — derivation's input, not its
+output: edit it and import it back to change how paths become series,
+editions, volumes and chapters, then scan again to apply it. Nothing here is
+hidden in code; the seeded rules are ordinary rows, written once per database
+by the migrations and scoped to every root, not seeded per root by a scan.
+
+## Proposals
+
+```sh
+taiyaku library proposals
+taiyaku library proposals --accept 3
+taiyaku library proposals --dismiss 4
+taiyaku library proposals --dismissed
+taiyaku library proposals --reopen 4
+taiyaku library proposals --accepted
+taiyaku library proposals --unaccept 3
+```
+
+`library proposals` lists what a scan and derive proposed but did not decide —
+an inbox, not an action: "this directory may be the colour edition of that
+series", say.
+
+`--accept` writes a narrow rule scoped to the proposal's own root, and
+re-derive picks it up. `--dismiss` records "no" so it stops being asked;
+`--dismissed` lists the dismissed ones and `--reopen` takes one back.
+`--accepted` lists the accepted ones, and `--unaccept` undoes an accept: that
+removes its rule and reopens every proposal the rule answered, and leaves
+standing what it already derived.
+
+## Rules and roots over HTTP
+
+The rules and the roots are reachable over HTTP too, admin-only, under
+`/api/library/rules` and `/api/library/roots`. Three of those routes do
+something the CLI cannot: `POST /api/library/rules/preview` answers *what a
+proposed rule list would do to the whole library* — series merged, works
+re-homed, works orphaned, proposals raised, which files each rule matched and
+which it missed — by running the real derivation against it and rolling back,
+so nothing is written; and `POST /api/library/roots/{id}/scan` starts a scan
+in the server rather than at a terminal, with `GET` on the same path reporting
+it. Removing a root can state what it will take — works, reading positions,
+notes — before it takes them, if the caller asks first: `DELETE
+.../roots/{id}?dry_run=true` runs the identical count and rolls back, so a
+client can render it before sending the plain `DELETE` that actually removes
+anything; sent without `?dry_run=true`, a `DELETE` reports those same counts
+as it takes them, in one step.
+
+`PUT /api/library/rules` is the third, and it is the first thing in this
+product that *applies* a rule. Every other rules route wrote the rule table
+and returned, so an edit changed the rules and nothing else until the next
+scan; this one replaces the set and re-derives the library in a single
+transaction, then reports what it actually did — against what the preview
+predicted — and which accepted proposals it reopened. It is not the same as
+`POST .../rules/import`, which mints fresh ids by design and so reopens every
+accepted proposal whose rule it replaces: that is right for a rule document
+carried in from another library and wrong for a save.
+
+## The rule editor
+
+The rule editor, at `/config/rules`, is the screen the whole preview mechanism
+exists for. An ordered list on the left and the rule being edited beside it,
+with the preview beneath both; on a narrow screen the list comes first and the
+rule under it. Nothing is written until Save, and the button says what saving
+will do — *apply to 71 works* — from a preview that is never stale, because
+the preview re-runs on every gesture that changes the answer and on none that
+do not: a field commits on blur or Enter and never while you type, since
+deriving the library to answer a question about a half-typed regex costs a
+third of a second to get a wrong answer. Four tabs read that preview: the
+impact, the files the selected rule matched *and the ones it only just
+missed*, which of the seven fields each rule decided, and any two rules that
+would decide one field differently — the last carrying its count on the tab
+strip, so a conflict is never hidden behind a tab nobody clicked. A rule an
+accepted proposal wrote is marked, and deleting it says which proposal that
+reopens before it does anything.

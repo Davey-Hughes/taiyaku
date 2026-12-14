@@ -1,7 +1,7 @@
 //! What a container is, from its bytes rather than from its name.
 //!
-//! **Extensions lie in both directions**, which `README.md` records as the
-//! reason `taiyaku-read` never trusted one: a zip is frequently named `.cbr`
+//! **Extensions lie in both directions**, which `docs/guide/files.md` records
+//! as the reason `taiyaku-read` never trusted one: a zip is frequently named `.cbr`
 //! and a real RAR frequently `.cbz`. The scanner's §3 makes that a rule —
 //! `scan_entry.format` is sniffed, never derived from a suffix.
 //!

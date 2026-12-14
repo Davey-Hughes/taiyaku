@@ -1,0 +1,126 @@
+# Serving and reading
+
+`taiyaku serve` hands a reader the sidecar, its pages and where you were, over
+HTTP. This page covers starting it from the command line, importing and
+exporting sidecars, what the web app shows, and running the web app from a
+clone. For the container image, see [Running it on a server](server.md).
+
+## Serving a sidecar
+
+```sh
+taiyaku serve taiyaku.json --addr 127.0.0.1:8484
+```
+
+Every path given is imported into an on-disk SQLite library first
+(`$XDG_DATA_HOME/taiyaku/library.db`, or `--db PATH`), so reading progress,
+notes and hand corrections persist there across restarts.
+
+Every route needs a credential, so give the first account a password before
+starting a server: see [The first account](accounts.md#the-first-account).
+
+## Serving a whole library
+
+```sh
+taiyaku serve --addr 127.0.0.1:8484
+```
+
+With **no paths at all**, `serve` serves every work the library holds — which
+is the invocation a scanned library uses, since `library scan` produces works
+that have no `taiyaku.json` to name on a command line.
+
+A work with no sidecar file is served from the database and corrected into it:
+a hand correction writes the `alignment` and `run` rows and no file, so its
+only copy lives there until `taiyaku library export` writes one out.
+
+A work a later scan derives is served without a restart: every two seconds the
+server asks whether the library's structure has changed and reads it again if
+it has, and it asks at once when a request names a work it does not hold yet.
+
+## Beside Stump
+
+```sh
+TAIYAKU_STUMP_URL=https://stump.example TAIYAKU_STUMP_KEY=… \
+  taiyaku serve corpus/gotoubun-v01/taiyaku.json --addr 0.0.0.0:8484
+```
+
+English editions come from the Stump instance, raws from disk, resolved once
+at startup and cached beside the sidecar.
+
+## Importing and exporting sidecars
+
+```sh
+taiyaku library import taiyaku.json
+taiyaku library export go-toubun-no-hanayome --dir ./export
+taiyaku library export --all --dir ./export
+```
+
+`library import` is the same import `serve` does, without starting a server —
+for a library `serve` has already populated, or a one-off migration.
+
+`library export` goes back out again: every document a work round-trips
+through, `taiyaku.json` plus its `<stem>.notes/progress/truth/library.json`
+siblings — and only the ones there is anything to say: a work with no reading
+position, no labelling and no hand-fixed metadata exports two files, not five.
+`--dir` gives each work a subdirectory of its own, named for its slug, since
+every library names every sidecar `taiyaku.json`:
+`./export/<slug>/taiyaku.json`.
+
+An export is not a backup: [Backups and restoring](backups.md) says why.
+
+## The web app
+
+The browser opens on a **library**: a grid of series with a search bar and a
+continue strip above it, and `react-router` resolving the routes between the
+grid, a series page and the reader itself, besides the settings area, the
+proposals inbox and the account screen.
+
+A search runs over the library the page shows, every library on `/`, and
+replaces the grid with its hits while the box holds a query; an old
+`/search?q=` link lands there with its query.
+
+The sidebar lists the libraries under a **Libraries** heading that leads to
+all of them, as the wordmark above it does too, and keeps at its foot the
+build's label, then **More** (Proposals, Configuration and Account for an
+administrator, and for anyone else the account screen itself), then the theme,
+last so that no link sits in the window's bottom-left corner, where a browser
+shows a hovered link's address. The label is the build's short commit, with a
+`*` when tracked files differed from that commit, or "unknown build", a link
+for every account to `/about`. That page shows the commit (linked into the
+repository when the build has one), the source link, the OPDS catalog's
+address and each format taiyaku writes, with its version and a line saying
+what it is, and links on to `/about/licence`, which gives taiyaku's licence,
+the fonts', hayro's and the two works it carries, and libarchive's, each above
+its full text, under a list of contents linking to each.
+
+A page's **View** button holds the browse preferences that act there — layout,
+edition selector, panel and density on a series page, the continue strip and
+density on the library. The reader's own chrome has a `Library` button for the
+way back out.
+
+## Running the web app from a clone
+
+The container image ships the web app built. From a clone, build the
+WebAssembly binding first, then run the reader against `serve --db`. The
+binding is generated and gitignored, but install order does not decide whether
+`taiyaku-wasm` resolves: `taiyaku-wasm` is a `link:` symlink, and pnpm creates
+it whether or not `pkg/` exists yet, dangling until it does. The symlink is
+live — it reads through to whatever `pkg/` holds at the moment something
+follows it, not to whatever was there when it was created. Build first anyway,
+because `pnpm run dev` and `pnpm run build` follow that symlink as soon as
+they start: `pkg/` needs to hold the real package by then, not by the time
+`pnpm install` ran — see `web/README.md`, "The WASM dependency":
+
+```sh
+./scripts/build-wasm.sh          # generates crates/taiyaku-wasm/pkg
+pnpm -C web install --frozen-lockfile
+
+taiyaku serve --db taiyaku.db --addr 127.0.0.1:8080
+pnpm -C web run dev              # http://localhost:5173
+```
+
+`pnpm -C web run dev` proxies `/api` and `/opds` through to `serve` rather
+than the server enabling CORS — CORS would be a production-facing change made
+for a development convenience. The proxy target defaults to
+`http://127.0.0.1:8080`, which is why the `--addr` above is 8080 and not the
+8484 used earlier on this page; set `TAIYAKU_SERVE` to point it somewhere
+else.
