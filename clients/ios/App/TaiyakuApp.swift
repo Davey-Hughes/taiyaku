@@ -23,6 +23,9 @@ struct TaiyakuApp: App {
                     )
                 }
             }
+            .onOpenURL { url in
+                dependencies.handleIncomingURL(url)
+            }
             .onChange(of: scenePhase, initial: true) { _, newPhase in
                 if newPhase == .active {
                     dependencies.handleSceneDidBecomeActive()

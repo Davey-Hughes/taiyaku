@@ -304,7 +304,9 @@ struct AppIconPreviewThumbnail: View {
 /// In-app Home Screen icon picker pushed from Settings.
 @MainActor
 public struct AppIconPickerView: View {
+    @Environment(AppEnvironment.self) private var environment: AppEnvironment?
     @Bindable var model: AppIconPickerModel
+    @State private var alertModalID: UUID?
 
     public init(model: AppIconPickerModel) {
         self.model = model
@@ -345,6 +347,14 @@ public struct AppIconPickerView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
+        .coordinatedChildModal(
+            isPresented: Binding(
+                get: { model.errorMessage != nil },
+                set: { if !$0 { model.errorMessage = nil } }
+            ),
+            activeModalID: $alertModalID,
+            environment: environment
+        )
     }
 
     @ViewBuilder
