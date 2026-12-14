@@ -927,6 +927,17 @@ impl crate::PageSource for GatedSource {
         }
         crate::PageSource::page(&crate::LocalLibrary, root, member, within)
     }
+
+    fn cover(
+        &self,
+        root: &std::path::Path,
+        member: &taiyaku_core::Member,
+    ) -> Result<Option<crate::ServedPage>, String> {
+        if member.path == self.member && self.within == 0 {
+            self.gate.wait();
+        }
+        crate::PageSource::cover(&crate::LocalLibrary, root, member)
+    }
 }
 
 /// What a [`GatedSource`] waits on, until [`Gate::open`].
@@ -1127,6 +1138,18 @@ impl crate::PageSource for CountingSource {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((member.path.clone(), within));
         crate::PageSource::page(&crate::LocalLibrary, root, member, within)
+    }
+
+    fn cover(
+        &self,
+        root: &std::path::Path,
+        member: &taiyaku_core::Member,
+    ) -> Result<Option<crate::ServedPage>, String> {
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((member.path.clone(), 0));
+        crate::PageSource::cover(&crate::LocalLibrary, root, member)
     }
 }
 
@@ -1799,6 +1822,14 @@ impl crate::PageSource for PagesWaitOnTheLibrary {
             content_type: "image/png".to_string(),
             bytes: real_page_bytes(),
         })
+    }
+
+    fn cover(
+        &self,
+        root: &std::path::Path,
+        member: &taiyaku_core::Member,
+    ) -> Result<Option<crate::ServedPage>, String> {
+        self.page(root, member, 0).map(Some)
     }
 }
 
@@ -5064,4 +5095,112 @@ pub(crate) fn jxl_fixture(name: &str) -> &'static [u8] {
         "trailing.jpg",
         "trailing.jxl",
     )
+}
+
+/// Solid `width` by `height` image encoded in `format` with RGB colour `rgb`.
+pub(crate) fn solid_image(
+    rgb: [u8; 3],
+    width: u32,
+    height: u32,
+    format: image::ImageFormat,
+) -> Vec<u8> {
+    let page = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(page)
+        .write_to(&mut out, format)
+        .expect("encodes solid image");
+    out.into_inner()
+}
+
+/// Write an EPUB 3 archive at `path` with optional `dc:creator`, optional
+/// `OEBPS/images/000_logo.png` (an alphabetically-first decoy image), optional
+/// OPF `cover-image` `(href, bytes)`, and `paragraphs`.
+pub(crate) fn write_test_epub(
+    path: &std::path::Path,
+    title: &str,
+    author: Option<&str>,
+    logo_png: Option<&[u8]>,
+    cover: Option<(&str, &[u8])>,
+    paragraphs: &[&str],
+) {
+    use std::fmt::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("creates parent directory");
+    }
+    let creator = author
+        .map(|name| format!("<dc:creator>{name}</dc:creator>"))
+        .unwrap_or_default();
+    let logo_item = logo_png
+        .map(|_| r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#)
+        .unwrap_or_default();
+    let cover_item = cover
+        .map(|(href, _)| {
+            format!(
+                r#"<item id="cov" href="{href}" media-type="image/jpeg" properties="cover-image"/>"#
+            )
+        })
+        .unwrap_or_default();
+    let opf = format!(
+        r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    {creator}
+  </metadata>
+  <manifest>
+    {logo_item}
+    {cover_item}
+    <item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#
+    );
+    let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let body = paragraphs.iter().fold(String::new(), |mut acc, p| {
+        let _ = write!(acc, "<p>{p}</p>");
+        acc
+    });
+    let ch1 = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#);
+    let options =
+        zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates epub"));
+    let mut put = |name: &str, bytes: &[u8]| {
+        zip.start_file(name, options).expect("starts epub entry");
+        zip.write_all(bytes).expect("writes epub entry");
+    };
+    put("mimetype", b"application/epub+zip");
+    put("META-INF/container.xml", container.as_bytes());
+    put("OEBPS/content.opf", opf.as_bytes());
+    if let Some(bytes) = logo_png {
+        put("OEBPS/images/000_logo.png", bytes);
+    }
+    if let Some((href, bytes)) = cover {
+        put(&format!("OEBPS/{href}"), bytes);
+    }
+    put("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes());
+    zip.finish().expect("finishes epub");
+}
+
+/// Scan and derive `tree`, returning an authenticated router and `ServeState`.
+pub(crate) fn router_over_scanned_tree(
+    fixture: &Fixture,
+    tree: &std::path::Path,
+) -> (axum::Router, std::sync::Arc<ServeState>) {
+    let db_dir = fixture.path().join("db");
+    std::fs::create_dir_all(&db_dir).expect("creates the database directory");
+    let library = taiyaku_library::Library::open(&db_dir.join("library.db"))
+        .expect("opens a file-backed library");
+    seed_fixture_account(&library);
+    {
+        let conn = library.conn();
+        let root = taiyaku_library::scan::add_root(&conn, tree).expect("adds the root");
+        taiyaku_library::scan::scan_root(&conn, &root).expect("scans the tree");
+        taiyaku_library::derive::derive(&conn).expect("derives the library");
+    }
+    let library = std::sync::Arc::new(library);
+    let works = crate::Works::library(&library).expect("projects the scanned works");
+    router_over(library, works, fixture)
 }

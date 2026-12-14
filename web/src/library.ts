@@ -28,6 +28,8 @@ export interface EditionCard {
   missing: number
   /** A reflowable EPUB, read as text; its `pages` count its text blocks. */
   book?: boolean
+  /** Primary author extracted from book metadata, when present. */
+  author?: string
   /**
    * Page 0's cover address, `/api/works/{work}/{edition}/pages/0/thumb?v=…`,
    * as the server builds it: `v` names the bytes, which lets the route mark
@@ -147,6 +149,8 @@ export interface WorkCard {
   id: number
   slug: string
   title: string
+  /** Primary author of the opening edition (or first edition carrying one). */
+  author?: string
   volume: number | null
   /** A range's last volume (`v01–03` ends at 3), `null` for a single volume. */
   volume_end?: number | null
@@ -184,6 +188,8 @@ export interface WorkDetail extends WorkCard {
 export interface SeriesCard {
   id: number
   title: string
+  /** Primary author of the series' cover edition, when present. */
+  author?: string
   works: number
   editions: number
   /** Works with at least one alignment — §3's `⇄ 3` mark. */

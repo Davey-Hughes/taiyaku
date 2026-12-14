@@ -102,28 +102,42 @@ const _: () = {
 /// this covers everything else about how a cover is produced.
 const FORMAT_VERSION: u32 = 2;
 
-/// A member's render tag (PDF spec §5): `x` and the first eight hex digits of
-/// the sha256 of `reader_signature("pdf")` for a path ending `.pdf` in any
-/// case, in a build that reads PDFs; `None` for any other member.
+fn has_ascii_extension(member_path: &str, suffix: &str) -> bool {
+    member_path
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| member_path.get(start..))
+        .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+}
+
+/// A member's render tag: `x` + 8 hex digits of `sha256(reader_signature)` for
+/// `.pdf` or `.epub` (case-insensitive) when supported; `None` otherwise.
 ///
-/// A PDF's pages are drawn, so every key and version of its renderings ends
-/// with it and a new renderer names new files and tags. Read from the name so
-/// a `304` reads nothing. A PDF named otherwise stays untagged (the spec's
-/// accepted residual): its renderings stay stale after a change until evicted
-/// or the cache is cleared.
+/// PDF renders and EPUB covers vary with their reader version, so keys and
+/// versions end with this tag to bust caches on reader upgrades. Read from the
+/// path so `304` reads no file; misnamed files stay untagged (accepted residual)
+/// and remain stale until evicted or cleared.
 pub(crate) fn render_tag(member_path: &str) -> Option<String> {
-    static SIGNATURE: LazyLock<Option<String>> =
+    static PDF_SIGNATURE: LazyLock<Option<String>> =
         LazyLock::new(|| taiyaku_read::reader_signature("pdf"));
-    render_tag_at(member_path, SIGNATURE.as_deref())
+    static EPUB_SIGNATURE: LazyLock<Option<String>> =
+        LazyLock::new(|| taiyaku_read::reader_signature("epub-reflow"));
+    let signature = if has_ascii_extension(member_path, ".pdf") {
+        PDF_SIGNATURE.as_deref()
+    } else if has_ascii_extension(member_path, ".epub") {
+        EPUB_SIGNATURE.as_deref()
+    } else {
+        return None;
+    };
+    render_tag_at(member_path, signature)
 }
 
 /// `render_tag`, with the signature as an argument, for `keyed_path`'s
 /// reason: a test can change the signature, and hold one in a build with none.
 fn render_tag_at(member_path: &str, signature: Option<&str>) -> Option<String> {
-    let named_pdf = member_path
-        .get(member_path.len().saturating_sub(4)..)
-        .is_some_and(|end| end.eq_ignore_ascii_case(".pdf"));
-    let digest = sha2::Sha256::digest(signature.filter(|_| named_pdf)?.as_bytes());
+    let tagged_extension =
+        has_ascii_extension(member_path, ".pdf") || has_ascii_extension(member_path, ".epub");
+    let digest = sha2::Sha256::digest(signature.filter(|_| tagged_extension)?.as_bytes());
     Some(format!(
         "x{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3]
@@ -504,15 +518,14 @@ pub enum Fitted<P> {
 /// page that cannot be read is the client's 404, a panic is this server's 500.
 pub(crate) type Offloaded<T> = Result<Result<T, String>, tokio::task::JoinError>;
 
-/// Read a cached reading-sized page, or make one and cache it. A page that
-/// already fits is `Fitted::Original`, read once and never cached: no cache
-/// holds the member's own bytes more cheaply than the archive.
+/// Read a cached reading-sized page, or make and cache one; an image that
+/// fits is `Fitted::Original` (uncached: archive bytes are cheapest).
+/// Returns `Ok(None)` without caching when `page()` yields `Ok(None)`.
 ///
-/// **A reading page takes the permit for the resize alone (O111)**: a page that
-/// fits decodes nothing, so it must not queue behind a cold filmstrip. It holds
-/// its fetched bytes while it queues, so the member is read once. **A
-/// `Background` page, a library cover (O133), takes it before it fetches**,
-/// as `at_path` does, so a cold grid holds no page per queued cover.
+/// **Reading pages take the permit for resize alone (O111)** so unresized
+/// pages don't queue behind a cold filmstrip, holding fetched bytes across the
+/// queue. **`Background` covers (O133) take it before fetching** so a cold
+/// grid holds no queued page buffers.
 pub(crate) async fn cached_or_generated_page<P>(
     dir: &Path,
     sha256: &str,
@@ -520,8 +533,8 @@ pub(crate) async fn cached_or_generated_page<P>(
     long_edge: u32,
     tag: Option<&str>,
     priority: Priority,
-    page: impl FnOnce() -> Result<P, String> + Send + 'static,
-) -> Offloaded<Fitted<P>>
+    page: impl FnOnce() -> Result<Option<P>, String> + Send + 'static,
+) -> Offloaded<Option<Fitted<P>>>
 where
     P: AsRef<[u8]> + Send + 'static,
 {
@@ -554,9 +567,9 @@ async fn page_resized_by<P>(
     long_edge: u32,
     tag: Option<&str>,
     priority: Priority,
-    page: impl FnOnce() -> Result<P, String> + Send + 'static,
+    page: impl FnOnce() -> Result<Option<P>, String> + Send + 'static,
     resize: impl FnOnce(&[u8], u32) -> Result<Vec<u8>, String> + Send + 'static,
-) -> Offloaded<Fitted<P>>
+) -> Offloaded<Option<Fitted<P>>>
 where
     P: AsRef<[u8]> + Send + 'static,
 {
@@ -566,16 +579,18 @@ where
     if priority == Priority::Background {
         let probe = path.clone();
         if let Some(found) = tokio::task::spawn_blocking(move || cached(&probe)).await? {
-            return Ok(Ok(Fitted::Resized(found)));
+            return Ok(Ok(Some(Fitted::Resized(found))));
         }
         let permit = GENERATION_LIMIT.acquire(priority).await;
         return tokio::task::spawn_blocking(move || {
             match probed(&path, &sha256, offset, long_edge, page)? {
-                Probed::Made(found) => Ok(Fitted::Resized(found)),
-                Probed::Fits(fetched) => Ok(Fitted::Original(fetched)),
+                Probed::Made(found) => Ok(Some(Fitted::Resized(found))),
+                Probed::Missing => Ok(None),
+                Probed::Fits(fetched) => Ok(Some(Fitted::Original(fetched))),
                 Probed::Needs(fetched) => {
                     resized(permit, &path, &dir, fetched.as_ref(), long_edge, resize)
                         .map(Fitted::Resized)
+                        .map(Some)
                 }
             }
         })
@@ -586,8 +601,9 @@ where
         match tokio::task::spawn_blocking(move || probed(&probe, &sha256, offset, long_edge, page))
             .await?
         {
-            Ok(Probed::Made(found)) => return Ok(Ok(Fitted::Resized(found))),
-            Ok(Probed::Fits(fetched)) => return Ok(Ok(Fitted::Original(fetched))),
+            Ok(Probed::Made(found)) => return Ok(Ok(Some(Fitted::Resized(found)))),
+            Ok(Probed::Missing) => return Ok(Ok(None)),
+            Ok(Probed::Fits(fetched)) => return Ok(Ok(Some(Fitted::Original(fetched)))),
             Ok(Probed::Needs(fetched)) => fetched,
             Err(why) => return Ok(Err(why)),
         };
@@ -596,17 +612,20 @@ where
         // A request for the same page that queued ahead of this one has made
         // it by now, and a file read is cheaper than a second decode.
         if let Some(found) = cached(&path) {
-            return Ok(Fitted::Resized(found));
+            return Ok(Some(Fitted::Resized(found)));
         }
-        resized(permit, &path, &dir, fetched.as_ref(), long_edge, resize).map(Fitted::Resized)
+        resized(permit, &path, &dir, fetched.as_ref(), long_edge, resize)
+            .map(Fitted::Resized)
+            .map(Some)
     })
     .await
 }
 
-/// What a reading page's probe found: the resized page already cached, or the
-/// fetched page and whether it fits.
+/// What a reading page's probe found: the resized page already cached, no
+/// cover to read, or the fetched page and whether it fits.
 enum Probed<P> {
     Made(Vec<u8>),
+    Missing,
     Fits(P),
     Needs(P),
 }
@@ -618,12 +637,14 @@ fn probed<P: AsRef<[u8]>>(
     sha256: &str,
     offset: u32,
     long_edge: u32,
-    page: impl FnOnce() -> Result<P, String>,
+    page: impl FnOnce() -> Result<Option<P>, String>,
 ) -> Result<Probed<P>, String> {
     if let Some(found) = cached(path) {
         return Ok(Probed::Made(found));
     }
-    let fetched = page()?;
+    let Some(fetched) = page()? else {
+        return Ok(Probed::Missing);
+    };
     if fits_within(sha256, offset, fetched.as_ref(), long_edge)? {
         Ok(Probed::Fits(fetched))
     } else {
@@ -909,14 +930,20 @@ pub(crate) async fn cached_or_generated_jxl_jpeg(
     priority: Priority,
     page: Vec<u8>,
 ) -> Offloaded<Vec<u8>> {
-    at_path(
+    match at_path(
         jxl_jpeg_cache_path(dir, sha256, offset),
         dir.to_path_buf(),
         priority,
-        move || Ok(page),
+        move || Ok(Some(page)),
         |page| jpeg_of_jxl(&page),
     )
     .await
+    {
+        Ok(Ok(Some(bytes))) => Ok(Ok(bytes)),
+        Ok(Ok(None)) => unreachable!("jxl page was provided"),
+        Ok(Err(why)) => Ok(Err(why)),
+        Err(panic) => Err(panic),
+    }
 }
 
 /// `cached_or_generated_jxl_jpeg`'s generation. A rebuild is taken only when it
@@ -964,7 +991,8 @@ fn onto_white(image: image::DynamicImage) -> image::RgbImage {
     image::DynamicImage::ImageRgba8(rgba).into_rgb8()
 }
 
-/// Read a cached cover, or make one and cache it.
+/// Read a cached cover, or make one and cache it. Returns `Ok(None)` without
+/// caching when `page()` returns `Ok(None)` (e.g. a coverless EPUB).
 ///
 /// A cache that cannot be written is not an error — the cover was generated
 /// and the client should get it. Failing here would make a read-only cache
@@ -978,8 +1006,8 @@ pub(crate) async fn cached_or_generated(
     offset: u32,
     tag: Option<&str>,
     priority: Priority,
-    page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
-) -> Offloaded<Vec<u8>> {
+    page: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
+) -> Offloaded<Option<Vec<u8>>> {
     let remembered = sha256.to_string();
     at_path(
         cache_path(dir, sha256, tag),
@@ -996,6 +1024,7 @@ pub(crate) async fn cached_or_generated(
 }
 
 /// Read a cached filmstrip tile at `long_edge`, or make one and cache it.
+/// Returns `Ok(None)` without caching when `page()` returns `Ok(None)`.
 ///
 /// **One `long_edge` feeds both the path and the generator**, deliberately as
 /// a single argument: a file named for one size holding the pixels of another
@@ -1011,8 +1040,8 @@ pub(crate) async fn cached_or_generated_thumb(
     long_edge: u32,
     tag: Option<&str>,
     priority: Priority,
-    page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
-) -> Offloaded<Vec<u8>> {
+    page: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
+) -> Offloaded<Option<Vec<u8>>> {
     let remembered = sha256.to_string();
     at_path(
         thumb_cache_path(dir, sha256, offset, long_edge, tag),
@@ -1040,23 +1069,26 @@ async fn at_path<P: Send + 'static>(
     path: PathBuf,
     dir: PathBuf,
     priority: Priority,
-    page: impl FnOnce() -> Result<P, String> + Send + 'static,
+    page: impl FnOnce() -> Result<Option<P>, String> + Send + 'static,
     generate: impl FnOnce(P) -> Result<Vec<u8>, String> + Send + 'static,
-) -> Offloaded<Vec<u8>> {
+) -> Offloaded<Option<Vec<u8>>> {
     let probe = path.clone();
     if let Some(found) = tokio::task::spawn_blocking(move || cached(&probe)).await? {
-        return Ok(Ok(found));
+        return Ok(Ok(Some(found)));
     }
     let permit = GENERATION_LIMIT.acquire(priority).await;
     tokio::task::spawn_blocking(move || {
         if let Some(found) = cached(&path) {
-            return Ok(found);
+            return Ok(Some(found));
         }
-        let generated = generate(page()?)?;
+        let Some(fetched) = page()? else {
+            return Ok(None);
+        };
+        let generated = generate(fetched)?;
         // Given back before the write, for `resized`'s reason.
         drop(permit);
         publish(&path, &dir, &generated);
-        Ok(generated)
+        Ok(Some(generated))
     })
     .await
 }

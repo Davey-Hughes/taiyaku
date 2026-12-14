@@ -2,6 +2,16 @@ import { useState } from 'react'
 import { coverSizeOf, useBrowsePrefs } from './browseModule'
 import { coverSizes, coverSources } from './library'
 
+/** Deterministic jacket tone index (`0..5`) from `title`. */
+function titleTone(title: string): number {
+  let hash = 2166136261
+  for (let i = 0; i < title.length; i++) {
+    hash ^= title.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0) % 6
+}
+
 /**
  * A series cover, or a placeholder carrying its title — §8's third empty state.
  *
@@ -38,10 +48,12 @@ import { coverSizes, coverSources } from './library'
 export function Cover({
   src,
   title,
+  author,
   eager,
 }: {
   src: string | null
   title: string
+  author?: string
   /**
    * For a cover on its page's first screen (`library.ts`'s
    * `firstScreenCovers`): a lazy image loads only once it is in view, so a
@@ -52,14 +64,20 @@ export function Cover({
 }) {
   const [failed, setFailed] = useState<string>()
   const size = coverSizeOf(useBrowsePrefs())
+  const byline = author?.trim()
   if (src === null || failed === src)
     return (
-      <span className="cover-missing" aria-hidden="true">
-        {/* An element of its own, so a list can keep the title out of the
+      <span
+        className="cover-missing"
+        data-tone={titleTone(title)}
+        aria-hidden="true"
+      >
+        {/* Elements of their own, so a list can keep children out of the
             browser's scroll anchoring (`.continue .cover-missing > span`):
-            centred, it moves with the placeholder's height, and only an
-            element can be excluded, not its text. */}
-        <span>{title}</span>
+            centred text moves with the placeholder's height, and only an
+            element can be excluded. */}
+        <span className="cover-missing-title">{title}</span>
+        {byline && <span className="cover-missing-author">{byline}</span>}
       </span>
     )
   const sources = coverSources(src)

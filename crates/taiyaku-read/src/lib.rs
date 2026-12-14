@@ -24,7 +24,7 @@ mod rar;
 
 pub use book::{
     Block, BlockId, BlockKind, Book, BookImages, Figure, ImageLink, LinkTarget, Mark, MarkKind,
-    PageProgressionDirection, book_with_images, open_book_with_images, read_book,
+    PageProgressionDirection, book_with_images, epub_cover, open_book_with_images, read_book,
 };
 pub use chapter_name::{
     ChapterName, read_chapter_name, read_chapter_name_from, same_chapter_number,
@@ -40,9 +40,9 @@ pub use page_height::median_page_height;
 pub use pages::{
     CountFailure, Counted, MemberLayout, Page, PageEntry, PageGuard, archive_page, archive_page_at,
     archive_page_bounded, count_member, count_member_pages, for_each_member_page, is_page_name,
-    member_digest, member_digest_guarded, member_entry, member_page, member_page_entries,
-    member_page_names, member_page_sizes, member_pages, member_unread_entries, read_edition,
-    read_members_in_order, reader_signature,
+    member_cover, member_digest, member_digest_guarded, member_entry, member_page,
+    member_page_entries, member_page_names, member_page_sizes, member_pages, member_unread_entries,
+    read_edition, read_members_in_order, reader_signature,
 };
 
 /// How much a single image decode may allocate.

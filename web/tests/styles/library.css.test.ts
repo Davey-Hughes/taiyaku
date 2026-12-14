@@ -140,3 +140,50 @@ describe('library.css and COVER_TALL agree', () => {
     }
   })
 })
+
+describe('library.css preserves missing-cover invariants and styles book-jacket cards', () => {
+  it('keeps scroll anchoring disabled on inner children of Continue placeholders', () => {
+    expect(
+      atRulesOf(librarySource, '.continue .cover-missing > span').map(
+        ({ at, body }) => ({
+          at,
+          anchor: valuesOf(body, 'overflow-anchor'),
+        }),
+      ),
+    ).toEqual([{ at: '', anchor: ['none'] }])
+  })
+
+  it('keeps dimmed volume placeholders monochrome', () => {
+    expect(
+      atRulesOf(
+        librarySource,
+        '.volumes li.without img, .volumes li.without .cover-missing',
+      ).map(({ at, body }) => ({
+        at,
+        filter: valuesOf(body, 'filter'),
+      })),
+    ).toEqual([{ at: '', filter: ['grayscale(1)'] }])
+  })
+
+  it('styles book-jacket title, author, and deterministic tones 0..5 with theme tokens', () => {
+    const titleRules = atRulesOf(librarySource, '.cover-missing-title')
+    expect(titleRules).toHaveLength(1)
+    expect(valuesOf(titleRules[0].body, 'font-family')).toEqual([
+      'var(--font-title)',
+    ])
+    expect(valuesOf(titleRules[0].body, '-webkit-line-clamp')).toEqual(['4'])
+
+    const authorRules = atRulesOf(librarySource, '.cover-missing-author')
+    expect(authorRules).toHaveLength(1)
+    expect(valuesOf(authorRules[0].body, 'font-family')).toEqual([
+      'var(--font-ui)',
+    ])
+    expect(valuesOf(authorRules[0].body, '-webkit-line-clamp')).toEqual(['2'])
+
+    for (let tone = 0; tone < 6; tone++) {
+      expect(
+        atRulesOf(librarySource, `.cover-missing[data-tone="${tone}"]`),
+      ).toHaveLength(1)
+    }
+  })
+})

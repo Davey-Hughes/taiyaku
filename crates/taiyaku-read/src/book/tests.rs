@@ -1617,3 +1617,543 @@ fn an_inline_image_follows_the_verse_number_cut() {
     assert_eq!(book.blocks[0].line, Some(5));
     assert_eq!(images(&book), [("Sing goddess", 5..5, "text/g.png", "")]);
 }
+
+struct CustomEpub<'a> {
+    filename: &'a str,
+    package_path: &'a str,
+    opf_version: &'a str,
+    metadata: &'a str,
+    manifest: &'a str,
+    spine: &'a str,
+    guide: &'a str,
+    files: &'a [(&'a str, &'a [u8])],
+}
+
+impl CustomEpub<'_> {
+    fn write(&self, dir: &Path) -> PathBuf {
+        let guide = if self.guide.is_empty() {
+            String::new()
+        } else {
+            format!("<guide>{}</guide>", self.guide)
+        };
+        let package = format!(
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/opf" version="{}">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">{}</metadata>
+  <manifest>{}</manifest>
+  <spine>{}</spine>
+  {guide}
+</package>"#,
+            self.opf_version, self.metadata, self.manifest, self.spine
+        );
+        let container = format!(
+            r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="{}" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+            self.package_path
+        );
+        let path = dir.join(self.filename);
+        let file = std::fs::File::create(&path).expect("create");
+        let mut zip = zip::ZipWriter::new(file);
+        let mut put = |name: &str, bytes: &[u8]| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("start");
+            std::io::Write::write_all(&mut zip, bytes).expect("write");
+        };
+        put("mimetype", b"application/epub+zip");
+        put("META-INF/container.xml", container.as_bytes());
+        put(self.package_path, package.as_bytes());
+        for (name, bytes) in self.files {
+            put(name, bytes);
+        }
+        zip.finish().expect("finish");
+        path
+    }
+}
+
+#[test]
+fn epub3_cover_image_wins_over_alphabetical_first_image() {
+    let dir = TempDir::new("epub3-cover");
+    let ch1 = xhtml("<p>Chapter one.</p>");
+    let path = CustomEpub {
+        filename: "book.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "3.0",
+        metadata: r#"<dc:title>Test</dc:title>"#,
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="cov" href="images/z_cover.jpg" media-type="image/jpeg" properties="cover-image"/>"#,
+            r#"<item id="c1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="c1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/images/z_cover.jpg", b"z-cover-bytes"),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let book = read_book(&path).expect("reads");
+    assert_eq!(
+        book.cover_entry.as_deref(),
+        Some("OEBPS/images/z_cover.jpg")
+    );
+    let cover = crate::epub_cover(&path)
+        .expect("epub_cover reads")
+        .expect("cover exists");
+    assert_eq!(cover.name, "OEBPS/images/z_cover.jpg");
+    assert_eq!(cover.bytes, b"z-cover-bytes");
+}
+
+#[test]
+fn epub2_meta_cover_resolves_image_and_xhtml_wrapper() {
+    let dir = TempDir::new("epub2-meta-cover");
+    let ch1 = xhtml("<p>Body text.</p>");
+
+    // Reversed attribute order (content before name), percent-encoded href, ASCII case mismatch.
+    let direct = CustomEpub {
+        filename: "direct.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: r#"<meta content="c1" name="Cover"/>"#,
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="c1" href="Images/My%20Cover.jpg" media-type="image/jpeg"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/images/my cover.jpg", b"my-cover-bytes"),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let book = read_book(&direct).expect("reads");
+    assert_eq!(
+        book.cover_entry.as_deref(),
+        Some("OEBPS/images/my cover.jpg")
+    );
+    let cover = crate::epub_cover(&direct)
+        .expect("epub_cover reads")
+        .expect("cover exists");
+    assert_eq!(cover.name, "OEBPS/images/my cover.jpg");
+    assert_eq!(cover.bytes, b"my-cover-bytes");
+
+    // XHTML wrapper referenced by <meta name="cover" content="cover-doc"/> containing SVG <image>.
+    let wrapper_doc = xhtml(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="../Images/Cover.JPG"/></svg>"#,
+    );
+    let wrapped = CustomEpub {
+        filename: "wrapped.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: r#"<meta name="cover" content="cover-doc"/>"#,
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="cover-doc" href="xhtml/cover.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/images/cover.jpg", b"wrapped-cover-bytes"),
+            ("OEBPS/xhtml/cover.xhtml", wrapper_doc.as_bytes()),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let wrapped_book = read_book(&wrapped).expect("reads");
+    assert_eq!(
+        wrapped_book.cover_entry.as_deref(),
+        Some("OEBPS/images/cover.jpg")
+    );
+    let wrapped_cover = crate::epub_cover(&wrapped)
+        .expect("epub_cover reads")
+        .expect("cover exists");
+    assert_eq!(wrapped_cover.name, "OEBPS/images/cover.jpg");
+    assert_eq!(wrapped_cover.bytes, b"wrapped-cover-bytes");
+
+    // Fallback: <meta name="cover" content="..."> matching manifest href directly when no id matches.
+    let by_href = CustomEpub {
+        filename: "by-href.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: r#"<meta name="cover" content="images/z_cover.jpg"/>"#,
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="cov" href="images/z_cover.jpg" media-type="image/jpeg"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/images/z_cover.jpg", b"href-cover-bytes"),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let href_book = read_book(&by_href).expect("reads");
+    assert_eq!(
+        href_book.cover_entry.as_deref(),
+        Some("OEBPS/images/z_cover.jpg")
+    );
+}
+
+#[test]
+fn guide_cover_reference_strips_fragment_and_extracts_wrapper_image() {
+    let dir = TempDir::new("guide-cover");
+    let cover_doc =
+        xhtml(r#"<div id="top"><img src="../images/guide_cover.png#x" alt="Cover"/></div>"#);
+    let ch1 = xhtml("<p>Body.</p>");
+    let path = CustomEpub {
+        filename: "guide.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: "",
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="covdoc" href="xhtml/cover.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: r#"<reference type="Cover" title="Cover" href="xhtml/cover.xhtml#top"/>"#,
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/images/guide_cover.png", b"guide-cover-bytes"),
+            ("OEBPS/xhtml/cover.xhtml", cover_doc.as_bytes()),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let book = read_book(&path).expect("reads");
+    assert_eq!(
+        book.cover_entry.as_deref(),
+        Some("OEBPS/images/guide_cover.png")
+    );
+    let cover = crate::epub_cover(&path)
+        .expect("epub_cover reads")
+        .expect("cover exists");
+    assert_eq!(cover.name, "OEBPS/images/guide_cover.png");
+    assert_eq!(cover.bytes, b"guide-cover-bytes");
+
+    let direct_path = CustomEpub {
+        filename: "guide-direct.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: "",
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="cov" href="images/z_cover.jpg" media-type="image/jpeg"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: r#"<reference type="cover" href="images/z_cover.jpg#page"/>"#,
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/images/z_cover.jpg", b"guide-direct-bytes"),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+    assert_eq!(
+        read_book(&direct_path)
+            .expect("reads")
+            .cover_entry
+            .as_deref(),
+        Some("OEBPS/images/z_cover.jpg")
+    );
+}
+
+#[test]
+fn spine0_lone_image_fallback_ignores_svg_title_desc_and_rejects_mixed_text() {
+    let dir = TempDir::new("spine0-fallback");
+    let lone_svg = xhtml(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><title>Cover</title><desc>Art</desc><image href="../img/real.png"/></svg>"#,
+    );
+    let ch1 = xhtml("<p>Hello.</p>");
+    let lone_path = CustomEpub {
+        filename: "lone.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: "",
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="cov" href="xhtml/cover.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="cov"/><itemref idref="ch1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/img/real.png", b"real-cover-bytes"),
+            ("OEBPS/xhtml/cover.xhtml", lone_svg.as_bytes()),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let book = read_book(&lone_path).expect("reads");
+    assert_eq!(book.cover_entry.as_deref(), Some("OEBPS/img/real.png"));
+    let cover = crate::epub_cover(&lone_path)
+        .expect("epub_cover reads")
+        .expect("cover exists");
+    assert_eq!(cover.name, "OEBPS/img/real.png");
+    assert_eq!(cover.bytes, b"real-cover-bytes");
+    // Book::blocks and SKIPPED_ELEMENTS remain untouched by the cover-only spine[0] check.
+    assert!(!SKIPPED_ELEMENTS.contains(&"title") && !SKIPPED_ELEMENTS.contains(&"desc"));
+    assert_eq!(
+        texts(&book),
+        [
+            (BlockKind::Paragraph, "CoverArt"),
+            (BlockKind::Paragraph, "Hello."),
+        ]
+    );
+
+    let mixed_doc = xhtml(r#"<p>Preface</p><img src="../img/real.png"/>"#);
+    let mixed_path = CustomEpub {
+        filename: "mixed.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: "",
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/img/real.png", b"real-cover-bytes"),
+            ("OEBPS/xhtml/ch1.xhtml", mixed_doc.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let mixed_book = read_book(&mixed_path).expect("reads");
+    assert_eq!(mixed_book.cover_entry, None);
+    assert!(crate::epub_cover(&mixed_path).expect("reads").is_none());
+}
+
+#[test]
+fn inline_svg_cover_and_text_only_epub_return_no_cover() {
+    let dir = TempDir::new("no-cover");
+    let svg_doc = xhtml(r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L10 10"/></svg>"#);
+    let ch1 = xhtml("<p>Paragraph.</p>");
+    let inline_svg_path = CustomEpub {
+        filename: "inline-svg.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "2.0",
+        metadata: "",
+        manifest: concat!(
+            r#"<item id="logo" href="images/logo.jpg" media-type="image/jpeg"/>"#,
+            r#"<item id="cov" href="xhtml/cover.html" media-type="application/xhtml+xml"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: r#"<reference type="cover" href="xhtml/cover.html"/>"#,
+        files: &[
+            ("OEBPS/images/logo.jpg", b"unrelated-logo"),
+            ("OEBPS/xhtml/cover.html", svg_doc.as_bytes()),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let inline_book = read_book(&inline_svg_path).expect("reads");
+    assert_eq!(inline_book.cover_entry, None);
+    assert!(
+        crate::epub_cover(&inline_svg_path)
+            .expect("reads")
+            .is_none()
+    );
+
+    let text_only_path = crate::test_support::epub(dir.path(), "text-only.epub", &["One line."]);
+    let text_only_book = read_book(&text_only_path).expect("reads");
+    assert_eq!(text_only_book.cover_entry, None);
+    assert!(crate::epub_cover(&text_only_path).expect("reads").is_none());
+
+    let svg_prop_path = CustomEpub {
+        filename: "svg-prop.epub",
+        package_path: "OEBPS/content.opf",
+        opf_version: "3.0",
+        metadata: "",
+        manifest: concat!(
+            r#"<item id="logo" href="images/logo.jpg" media-type="image/jpeg"/>"#,
+            r#"<item id="cov" href="images/cover.svg" media-type="image/svg+xml" properties="cover-image"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/logo.jpg", b"unrelated-logo"),
+            ("OEBPS/images/cover.svg", b"<svg/>"),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+
+    let svg_prop_book = read_book(&svg_prop_path).expect("reads");
+    assert_eq!(svg_prop_book.cover_entry, None);
+    assert!(crate::epub_cover(&svg_prop_path).expect("reads").is_none());
+}
+
+#[test]
+fn author_extraction_prefers_first_aut_role_epub2_and_epub3() {
+    let dir = TempDir::new("authors");
+    let ch1 = xhtml("<p>Text.</p>");
+
+    let epub2 = CustomEpub {
+        filename: "epub2.epub",
+        package_path: "content.opf",
+        opf_version: "2.0",
+        metadata: r#"<dc:creator opf:role="trl">Translator</dc:creator><dc:creator opf:role="aut">Marcel Proust</dc:creator>"#,
+        manifest: r#"<item id="d" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        spine: r#"<itemref idref="d"/>"#,
+        guide: "",
+        files: &[("ch1.xhtml", ch1.as_bytes())],
+    }
+    .write(dir.path());
+    assert_eq!(
+        read_book(&epub2).expect("reads").author.as_deref(),
+        Some("Marcel Proust")
+    );
+
+    let epub3 = CustomEpub {
+        filename: "epub3.epub",
+        package_path: "content.opf",
+        opf_version: "3.0",
+        metadata: concat!(
+            r#"<dc:creator id="c1">Translator</dc:creator>"#,
+            r#"<dc:creator id="c2">Alessandro Manzoni</dc:creator>"#,
+            r##"<meta refines="#c1" property="role">trl</meta>"##,
+            r##"<meta refines="#c2" property="role">aut</meta>"##,
+        ),
+        manifest: r#"<item id="d" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        spine: r#"<itemref idref="d"/>"#,
+        guide: "",
+        files: &[("ch1.xhtml", ch1.as_bytes())],
+    }
+    .write(dir.path());
+    assert_eq!(
+        read_book(&epub3).expect("reads").author.as_deref(),
+        Some("Alessandro Manzoni")
+    );
+
+    let multi_aut = CustomEpub {
+        filename: "multi-aut.epub",
+        package_path: "content.opf",
+        opf_version: "2.0",
+        metadata: concat!(
+            "<dc:creator opf:role=\"aut\">  Nisioisin,   Illustrated\n  by  Vofan </dc:creator>",
+            r#"<dc:creator opf:role="aut">Second Author</dc:creator>"#,
+        ),
+        manifest: r#"<item id="d" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        spine: r#"<itemref idref="d"/>"#,
+        guide: "",
+        files: &[("ch1.xhtml", ch1.as_bytes())],
+    }
+    .write(dir.path());
+    assert_eq!(
+        read_book(&multi_aut).expect("reads").author.as_deref(),
+        Some("Nisioisin, Illustrated by Vofan")
+    );
+
+    let no_roles = CustomEpub {
+        filename: "no-roles.epub",
+        package_path: "content.opf",
+        opf_version: "2.0",
+        metadata: r#"<dc:creator>   </dc:creator><dc:creator>First Writer</dc:creator><dc:creator>Second Writer</dc:creator>"#,
+        manifest: r#"<item id="d" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        spine: r#"<itemref idref="d"/>"#,
+        guide: "",
+        files: &[("ch1.xhtml", ch1.as_bytes())],
+    }
+    .write(dir.path());
+    assert_eq!(
+        read_book(&no_roles).expect("reads").author.as_deref(),
+        Some("First Writer")
+    );
+
+    let no_creators = CustomEpub {
+        filename: "none.epub",
+        package_path: "content.opf",
+        opf_version: "2.0",
+        metadata: r#"<dc:title>Only Title</dc:title>"#,
+        manifest: r#"<item id="d" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        spine: r#"<itemref idref="d"/>"#,
+        guide: "",
+        files: &[("ch1.xhtml", ch1.as_bytes())],
+    }
+    .write(dir.path());
+    assert_eq!(read_book(&no_creators).expect("reads").author, None);
+}
+
+#[test]
+fn member_cover_sniffs_misnamed_archives_and_reader_signature() {
+    let dir = TempDir::new("member-cover");
+
+    let comic_path = dir.path().join("comic.epub");
+    {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&comic_path).expect("create"));
+        for (name, bytes) in [("002.jpg", &b"page-two"[..]), ("001.jpg", &b"page-one"[..])] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("start");
+            std::io::Write::write_all(&mut zip, bytes).expect("write");
+        }
+        zip.finish().expect("finish");
+    }
+    let comic_cover = crate::member_cover(&comic_path)
+        .expect("comic.epub reads")
+        .expect("page 0 exists");
+    assert_eq!(comic_cover.name, "001.jpg");
+    assert_eq!(comic_cover.bytes, b"page-one");
+
+    let ch1 = xhtml("<p>Story.</p>");
+    let story_path = CustomEpub {
+        filename: "story.zip",
+        package_path: "OEBPS/content.opf",
+        opf_version: "3.0",
+        metadata: "",
+        manifest: concat!(
+            r#"<item id="logo" href="images/000_logo.png" media-type="image/png"/>"#,
+            r#"<item id="cov" href="images/z_cover.jpg" media-type="image/jpeg" properties="cover-image"/>"#,
+            r#"<item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        ),
+        spine: r#"<itemref idref="ch1"/>"#,
+        guide: "",
+        files: &[
+            ("OEBPS/images/000_logo.png", b"logo-bytes"),
+            ("OEBPS/images/z_cover.jpg", b"z-cover-bytes"),
+            ("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes()),
+        ],
+    }
+    .write(dir.path());
+    let story_cover = crate::member_cover(&story_path)
+        .expect("story.zip reads")
+        .expect("opf cover exists");
+    assert_eq!(story_cover.name, "OEBPS/images/z_cover.jpg");
+    assert_eq!(story_cover.bytes, b"z-cover-bytes");
+
+    let coverless_path = crate::test_support::epub(dir.path(), "coverless.zip", &["No images."]);
+    assert!(
+        crate::member_cover(&coverless_path)
+            .expect("coverless reads")
+            .is_none()
+    );
+
+    assert_eq!(
+        crate::reader_signature("epub-reflow"),
+        Some("epub-reflow:v1".to_string())
+    );
+}

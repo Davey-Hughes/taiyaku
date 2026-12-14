@@ -18,7 +18,7 @@
 //! nor a block of its own.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Seek},
     path::Path,
@@ -146,10 +146,17 @@ pub enum PageProgressionDirection {
 pub struct Book {
     /// The package's first `dc:title`, or `None` if it has none.
     pub title: Option<String>,
+    /// The package's primary `dc:creator` (preferring role `"aut"`), or `None` if it has none.
+    // Skipped in `ReadBook`'s disk cache (`BOOK_CACHE_VERSION`): the reader never uses it, so cached readings stay valid.
+    #[serde(skip)]
+    pub author: Option<String>,
     /// The package's first `dc:language`, as written, or `None` if it has none.
     pub language: Option<String>,
     /// The package spine's `page-progression-direction`, where it declares `ltr` or `rtl`.
     pub page_progression_direction: Option<PageProgressionDirection>,
+    /// The resolved archive entry name of the book's raster cover image, if any.
+    #[serde(skip)]
+    pub cover_entry: Option<String>,
     pub blocks: Vec<Block>,
     /// The images standing between blocks, in reading order.
     pub figures: Vec<Figure>,
@@ -222,6 +229,31 @@ pub fn read_book(path: &Path) -> Result<Book, String> {
     read_archive(&mut archive).map_err(named)
 }
 
+/// Read the resolved raster cover image from the EPUB at `path`, if it has one.
+///
+/// Opens the archive and inspects only `META-INF/container.xml`, the OPF
+/// package, and at most one wrapper or opening spine document without reading
+/// the book's text.
+///
+/// # Errors
+///
+/// Returns an error naming `path` if the file cannot be opened as a zip, or if
+/// `META-INF/container.xml` or the package document is missing or malformed.
+pub fn epub_cover(path: &Path) -> Result<Option<crate::Page>, String> {
+    let named = |e: String| format!("{}: {e}", path.display());
+    let file = File::open(path).map_err(|e| named(e.to_string()))?;
+    let reader = std::io::BufReader::with_capacity(crate::pages::ARCHIVE_BUFFER, file);
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| named(e.to_string()))?;
+    let package = open_package(&mut archive).map_err(named)?;
+    let Some(entry_name) = resolve_cover_entry(&package, &mut archive) else {
+        return Ok(None);
+    };
+    let entry = archive
+        .by_name(&entry_name)
+        .map_err(|e| format!("{}: {entry_name}: {e}", path.display()))?;
+    crate::pages::read_entry(entry, path, entry_name).map(Some)
+}
+
 /// Read the text and ordered image names from the same opened EPUB. An
 /// unsupported container header leaves its image listing unavailable.
 ///
@@ -286,11 +318,16 @@ pub fn open_book_with_images<'a>(
     Ok((book, listable.then_some(BookImages { path, archive })))
 }
 
-fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book, String> {
+fn open_package<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Package, String> {
     let container = entry_text(archive, "META-INF/container.xml")?;
     let package_path = package_path(&container)?;
     let package_text = entry_text(archive, &package_path)?;
-    let package = Package::parse(&package_text, &package_path)?;
+    Package::parse(&package_text, &package_path)
+}
+
+fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book, String> {
+    let package = open_package(archive)?;
+    let cover_entry = resolve_cover_entry(&package, archive);
 
     let mut blocks = Vec::new();
     let mut figures = Vec::new();
@@ -340,8 +377,10 @@ fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book
     join_links(&package.spine, &anchors, &mut blocks, &mut figures);
     Ok(Book {
         title: package.title,
+        author: package.author,
         language: package.language,
         page_progression_direction: package.page_progression_direction,
+        cover_entry,
         blocks,
         figures,
     })
@@ -588,12 +627,29 @@ fn package_path(container: &str) -> Result<String, String> {
         .ok_or_else(|| "META-INF/container.xml: no rootfile names a package".to_string())
 }
 
+struct ManifestItem {
+    id: String,
+    href: String,
+    media_type: String,
+    properties: String,
+}
+
+struct GuideReference {
+    ref_type: String,
+    href: String,
+}
+
 struct Package {
+    base: String,
     title: Option<String>,
+    author: Option<String>,
     language: Option<String>,
     page_progression_direction: Option<PageProgressionDirection>,
     /// Each readable spine document's path inside the archive, in spine order.
     spine: Vec<String>,
+    manifest: Vec<ManifestItem>,
+    meta_covers: Vec<String>,
+    guide_references: Vec<GuideReference>,
 }
 
 impl Package {
@@ -604,26 +660,35 @@ impl Package {
             None => "",
         };
 
-        let manifest: HashMap<&str, (&str, &str)> = doc
-            .descendants()
-            .filter(|n| is_named(n, "item"))
-            .filter_map(|n| {
-                let id = n.attribute("id")?;
-                let href = n.attribute("href")?;
-                Some((id, (href, n.attribute("media-type").unwrap_or(""))))
-            })
-            .collect();
+        let mut manifest = Vec::new();
+        let mut by_id = HashMap::new();
+        for item in doc.descendants().filter(|n| is_named(n, "item")) {
+            let Some(href) = item.attribute("href") else {
+                continue;
+            };
+            let id = item.attribute("id").unwrap_or("");
+            let index = manifest.len();
+            manifest.push(ManifestItem {
+                id: id.to_string(),
+                href: href.to_string(),
+                media_type: item.attribute("media-type").unwrap_or("").to_string(),
+                properties: item.attribute("properties").unwrap_or("").to_string(),
+            });
+            if !id.is_empty() {
+                by_id.insert(id, index);
+            }
+        }
 
         let mut spine = Vec::new();
         for itemref in doc.descendants().filter(|n| is_named(n, "itemref")) {
             let idref = itemref
                 .attribute("idref")
                 .ok_or_else(|| format!("{package_path}: a spine itemref has no idref"))?;
-            let (href, media_type) = manifest.get(idref).ok_or_else(|| {
+            let item = by_id.get(idref).map(|&i| &manifest[i]).ok_or_else(|| {
                 format!("{package_path}: the spine names `{idref}`, which the manifest lacks")
             })?;
-            if DOCUMENT_TYPES.contains(media_type) {
-                spine.push(resolve(base, href).map_err(|e| format!("{package_path}: {e}"))?);
+            if DOCUMENT_TYPES.contains(&item.media_type.as_str()) {
+                spine.push(resolve(base, &item.href).map_err(|e| format!("{package_path}: {e}"))?);
             }
         }
 
@@ -642,6 +707,10 @@ impl Package {
                 }
             });
 
+        let metadata_root = doc
+            .descendants()
+            .find(|n| is_named(n, "metadata"))
+            .unwrap_or_else(|| doc.root());
         let first = |name: &str| {
             doc.descendants()
                 .find(|n| is_named(n, name))
@@ -649,11 +718,470 @@ impl Package {
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty())
         };
+        let meta_covers = metadata_root
+            .descendants()
+            .filter(|n| is_named(n, "meta"))
+            .filter_map(|meta| {
+                let name = meta.attribute("name")?;
+                if !name.trim().eq_ignore_ascii_case("cover") {
+                    return None;
+                }
+                let content = meta.attribute("content")?.trim();
+                (!content.is_empty()).then(|| content.to_string())
+            })
+            .collect();
+
+        let guide_references = doc
+            .descendants()
+            .find(|n| is_named(n, "guide"))
+            .into_iter()
+            .flat_map(|g| g.descendants())
+            .filter(|n| is_named(n, "reference"))
+            .filter_map(|n| {
+                let ref_type = n.attribute("type")?.trim();
+                let href = n.attribute("href")?.trim();
+                (!href.is_empty()).then(|| GuideReference {
+                    ref_type: ref_type.to_string(),
+                    href: href.to_string(),
+                })
+            })
+            .collect();
+
         Ok(Self {
+            base: base.to_string(),
             title: first("title"),
+            author: parse_author(metadata_root),
             language: first("language"),
             page_progression_direction,
             spine,
+            manifest,
+            meta_covers,
+            guide_references,
+        })
+    }
+}
+
+fn node_text(node: roxmltree::Node<'_, '_>) -> String {
+    node.descendants()
+        .filter(roxmltree::Node::is_text)
+        .filter_map(|n| n.text())
+        .collect()
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn parse_author(metadata: roxmltree::Node<'_, '_>) -> Option<String> {
+    let mut aut_ids = HashSet::new();
+    for meta in metadata.descendants().filter(|n| is_named(n, "meta")) {
+        let Some(refines) = meta.attribute("refines") else {
+            continue;
+        };
+        let Some(property) = meta.attribute("property") else {
+            continue;
+        };
+        if property.trim().eq_ignore_ascii_case("role")
+            && let Some(id) = refines.trim().strip_prefix('#')
+            && node_text(meta).trim().eq_ignore_ascii_case("aut")
+        {
+            aut_ids.insert(id);
+        }
+    }
+    let mut first_creator = None;
+    for creator in metadata.descendants().filter(|n| is_named(n, "creator")) {
+        let name = collapse_whitespace(&node_text(creator));
+        if name.is_empty() {
+            continue;
+        }
+        let is_aut = creator
+            .attributes()
+            .any(|a| a.name() == "role" && a.value().trim().eq_ignore_ascii_case("aut"))
+            || creator
+                .attribute("id")
+                .is_some_and(|id| aut_ids.contains(id));
+        if is_aut {
+            return Some(name);
+        }
+        if first_creator.is_none() {
+            first_creator = Some(name);
+        }
+    }
+    first_creator
+}
+
+/// Central-directory lookup for archive file entries, supporting exact matches
+/// with an unambiguous ASCII case-insensitive fallback (O329).
+struct ArchiveEntries {
+    exact: HashSet<String>,
+    folded: HashMap<String, Option<String>>,
+}
+
+impl ArchiveEntries {
+    fn scan<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> Self {
+        let mut exact = HashSet::new();
+        let mut folded: HashMap<String, Option<String>> = HashMap::new();
+        for i in 0..archive.len() {
+            let Ok(entry) = archive.by_index_data(i) else {
+                continue;
+            };
+            if !entry.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.name() else {
+                continue;
+            };
+            let name = name.into_owned();
+            if exact.insert(name.clone()) {
+                folded
+                    .entry(name.to_ascii_lowercase())
+                    .and_modify(|existing| *existing = None)
+                    .or_insert_with(|| Some(name));
+            }
+        }
+        Self { exact, folded }
+    }
+
+    fn resolve(&self, path: &str) -> Option<String> {
+        if self.exact.contains(path) {
+            return Some(path.to_string());
+        }
+        self.folded
+            .get(&path.to_ascii_lowercase())
+            .and_then(Clone::clone)
+    }
+}
+
+fn resolve_cover_entry<R: Read + Seek>(
+    pkg: &Package,
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
+    let entries = ArchiveEntries::scan(archive);
+
+    for item in &pkg.manifest {
+        if item
+            .properties
+            .split_whitespace()
+            .any(|p| p == "cover-image")
+            && let Some(entry) = resolve_manifest_raster(pkg, item, &entries)
+        {
+            return Some(entry);
+        }
+    }
+
+    for content in &pkg.meta_covers {
+        if let Some(item) = find_meta_cover_item(pkg, content)
+            && let Some(entry) = resolve_cover_item(pkg, item, &entries, archive)
+        {
+            return Some(entry);
+        }
+    }
+
+    for reference in &pkg.guide_references {
+        if reference.ref_type.eq_ignore_ascii_case("cover")
+            && let Some(entry) = resolve_guide_cover(pkg, &reference.href, &entries, archive)
+        {
+            return Some(entry);
+        }
+    }
+
+    if let Some(first_doc) = pkg.spine.first()
+        && let Some(entry) = resolve_spine0_lone_image(pkg, first_doc, &entries, archive)
+    {
+        return Some(entry);
+    }
+
+    None
+}
+
+fn has_svg_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+fn is_svg_media_type(media_type: &str) -> bool {
+    media_type.trim().eq_ignore_ascii_case("image/svg+xml")
+}
+
+fn is_raster_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "image/jpeg"
+            | "image/jpg"
+            | "image/png"
+            | "image/webp"
+            | "image/gif"
+            | "image/bmp"
+            | "image/x-ms-bmp"
+            | "image/avif"
+            | "image/tiff"
+            | "image/x-tiff"
+            | "image/jxl"
+    )
+}
+
+fn is_document_media_type(media_type: &str) -> bool {
+    let mt = media_type.trim();
+    DOCUMENT_TYPES.iter().any(|t| mt.eq_ignore_ascii_case(t))
+}
+
+fn is_document_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "xhtml" | "html" | "htm" | "xht"
+            )
+        })
+}
+
+fn is_raster_candidate(path: &str, media_type: &str) -> bool {
+    if is_svg_media_type(media_type)
+        || has_svg_extension(path)
+        || is_document_media_type(media_type)
+    {
+        return false;
+    }
+    crate::pages::is_page_name(path) || is_raster_media_type(media_type)
+}
+
+fn manifest_item_at<'a>(pkg: &'a Package, resolved_path: &str) -> Option<&'a ManifestItem> {
+    pkg.manifest
+        .iter()
+        .find(|item| resolve(&pkg.base, item.href.trim()).is_ok_and(|p| p == resolved_path))
+        .or_else(|| {
+            pkg.manifest.iter().find(|item| {
+                resolve(&pkg.base, item.href.trim())
+                    .is_ok_and(|p| p.eq_ignore_ascii_case(resolved_path))
+            })
+        })
+}
+
+fn resolve_manifest_raster(
+    pkg: &Package,
+    item: &ManifestItem,
+    entries: &ArchiveEntries,
+) -> Option<String> {
+    let resolved = resolve(&pkg.base, item.href.trim()).ok()?;
+    is_raster_candidate(&resolved, &item.media_type)
+        .then(|| entries.resolve(&resolved))
+        .flatten()
+}
+
+fn find_meta_cover_item<'a>(pkg: &'a Package, content: &str) -> Option<&'a ManifestItem> {
+    if let Some(item) = pkg.manifest.iter().find(|item| item.id == content) {
+        return Some(item);
+    }
+    if let Some(item) = pkg.manifest.iter().find(|item| item.href.trim() == content) {
+        return Some(item);
+    }
+    pkg.manifest
+        .iter()
+        .find(|item| item.href.trim().eq_ignore_ascii_case(content))
+        .or_else(|| {
+            let target = resolve(&pkg.base, content).ok()?;
+            manifest_item_at(pkg, &target)
+        })
+}
+
+fn resolve_cover_target<R: Read + Seek>(
+    pkg: &Package,
+    resolved: &str,
+    media_type: &str,
+    entries: &ArchiveEntries,
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
+    if is_document_media_type(media_type)
+        || (media_type.trim().is_empty() && is_document_path(resolved))
+    {
+        extract_wrapper_cover(pkg, resolved, entries, archive)
+    } else {
+        is_raster_candidate(resolved, media_type)
+            .then(|| entries.resolve(resolved))
+            .flatten()
+    }
+}
+
+fn resolve_cover_item<R: Read + Seek>(
+    pkg: &Package,
+    item: &ManifestItem,
+    entries: &ArchiveEntries,
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
+    let resolved = resolve(&pkg.base, item.href.trim()).ok()?;
+    resolve_cover_target(pkg, &resolved, &item.media_type, entries, archive)
+}
+
+fn resolve_guide_cover<R: Read + Seek>(
+    pkg: &Package,
+    href: &str,
+    entries: &ArchiveEntries,
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
+    let resolved = resolve(&pkg.base, href.trim()).ok()?;
+    let media_type = manifest_item_at(pkg, &resolved).map_or("", |item| item.media_type.as_str());
+    resolve_cover_target(pkg, &resolved, media_type, entries, archive)
+}
+
+fn read_matched_xml<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    entries: &ArchiveEntries,
+    path: &str,
+) -> Option<(String, String)> {
+    let matched = entries.resolve(path)?;
+    let raw_text = entry_text(archive, &matched).ok()?;
+    let doc_dir = matched
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| dir)
+        .to_string();
+    Some((doc_dir, numbered_references(&raw_text)))
+}
+
+fn resolve_doc_raster(
+    raw_src: &str,
+    doc_dir: &str,
+    pkg: &Package,
+    entries: &ArchiveEntries,
+) -> Option<String> {
+    let src = raw_src.trim();
+    if src.is_empty() || scheme(src).is_some() {
+        return None;
+    }
+    let resolved = resolve(doc_dir, src).ok()?;
+    let media_type = manifest_item_at(pkg, &resolved).map_or("", |item| item.media_type.as_str());
+    is_raster_candidate(&resolved, media_type)
+        .then(|| entries.resolve(&resolved))
+        .flatten()
+}
+
+fn extract_wrapper_cover<R: Read + Seek>(
+    pkg: &Package,
+    doc_path: &str,
+    entries: &ArchiveEntries,
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
+    let (doc_dir, text) = read_matched_xml(archive, entries, doc_path)?;
+    let doc = parse_xml(&text).ok()?;
+    let root = doc
+        .descendants()
+        .find(|n| is_named(n, "body"))
+        .unwrap_or_else(|| doc.root());
+    first_raster_in(root, &doc_dir, pkg, entries)
+}
+
+fn first_raster_in(
+    node: roxmltree::Node<'_, '_>,
+    doc_dir: &str,
+    pkg: &Package,
+    entries: &ArchiveEntries,
+) -> Option<String> {
+    for child in node.children() {
+        if !child.is_element() {
+            continue;
+        }
+        let name = child.tag_name().name();
+        if matches!(name, "head" | "style" | "script") {
+            continue;
+        }
+        if matches!(name, "img" | "image")
+            && let Some(src) = image_src(&child)
+            && let Some(resolved) = resolve_doc_raster(src, doc_dir, pkg, entries)
+        {
+            return Some(resolved);
+        }
+        if let Some(found) = first_raster_in(child, doc_dir, pkg, entries) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_spine0_lone_image<R: Read + Seek>(
+    pkg: &Package,
+    doc_path: &str,
+    entries: &ArchiveEntries,
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
+    let (doc_dir, text) = read_matched_xml(archive, entries, doc_path)?;
+    let doc = parse_xml(&text).ok()?;
+    let body = doc.descendants().find(|n| is_named(n, "body"))?;
+    let mut images = Vec::new();
+    let mut has_text = false;
+    walk_spine0_lone(body, false, &mut images, &mut has_text, &|src| {
+        resolve_doc_raster(src, &doc_dir, pkg, entries)
+    });
+    if has_text || images.len() != 1 {
+        return None;
+    }
+    images.pop().flatten()
+}
+
+/// Separate from `Walk` / `SKIPPED_ELEMENTS` so cover detection ignores SVG
+/// `<title>` and `<desc>` without shifting `Book::blocks`.
+fn walk_spine0_lone(
+    node: roxmltree::Node<'_, '_>,
+    in_svg: bool,
+    images: &mut Vec<Option<String>>,
+    has_text: &mut bool,
+    resolve_img: &impl Fn(&str) -> Option<String>,
+) {
+    if *has_text || images.len() > 1 {
+        return;
+    }
+    for child in node.children() {
+        if child.is_text() {
+            if child.text().is_some_and(|t| !t.trim().is_empty()) {
+                *has_text = true;
+                return;
+            }
+        } else if child.is_element() {
+            let name = child.tag_name().name();
+            if matches!(name, "head" | "title" | "style" | "script")
+                || (in_svg && matches!(name, "title" | "desc"))
+            {
+                continue;
+            }
+            if matches!(name, "img" | "image") {
+                images.push(image_src(&child).and_then(resolve_img));
+                if images.len() > 1 {
+                    return;
+                }
+            }
+            walk_spine0_lone(
+                child,
+                in_svg || name == "svg",
+                images,
+                has_text,
+                resolve_img,
+            );
+            if *has_text || images.len() > 1 {
+                return;
+            }
+        }
+    }
+}
+
+fn image_src<'a>(element: &roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    if is_named(element, "img") {
+        element.attribute("src")
+    } else {
+        // SVG 2's `href`, else SVG 1.1's `xlink:href`.
+        element.attribute("href").or_else(|| {
+            element
+                .attributes()
+                .find(|a| a.name() == "href")
+                .map(|a| a.value())
         })
     }
 }
@@ -991,18 +1519,7 @@ impl Walk {
     /// inside the archive is left out, since an image is never worth refusing
     /// a book over.
     fn image(&mut self, element: roxmltree::Node<'_, '_>) {
-        let src = if is_named(&element, "img") {
-            element.attribute("src")
-        } else {
-            // SVG 2's `href`, else SVG 1.1's `xlink:href`.
-            element.attribute("href").or_else(|| {
-                element
-                    .attributes()
-                    .find(|a| a.name() == "href")
-                    .map(|a| a.value())
-            })
-        };
-        let Some(src) = src
+        let Some(src) = image_src(&element)
             .map(str::trim)
             .filter(|src| !src.is_empty() && scheme(src).is_none())
             .and_then(|src| resolve(&self.directory, src).ok())

@@ -3033,7 +3033,7 @@ fn digest(conn: &Connection, root: &Root, entry: &Entry) -> Result<Option<String
     conn.execute(
         "UPDATE scan_entry
             SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL,
-                held_layout = NULL
+                held_layout = NULL, held_cover_entry = NULL, held_author = NULL
           WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 = ?3",
         rusqlite::params![root.id, entry.rel_path, hash],
     )
@@ -5703,7 +5703,7 @@ fn drop_held(conn: &Connection, group: &Group) -> Result<(), String> {
         .prepare_cached(
             "UPDATE scan_entry
                 SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL,
-                    held_layout = NULL
+                    held_layout = NULL, held_cover_entry = NULL, held_author = NULL
               WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 IS NOT NULL",
         )
         .map_err(|e| format!("dropping the held readings of `{}`: {e}", group.named()))?;

@@ -66,6 +66,20 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     /// when the local fallback itself does, once Stump has already been
     /// tried and given up on.
     fn page(&self, root: &Path, member: &Member, within: u32) -> Result<ServedPage, String>;
+
+    /// The cover image of `member`, if it has one.
+    ///
+    /// For reflowable EPUBs, resolves the OPF or opening-page raster cover and
+    /// returns `Ok(None)` when none exists; for all other containers, reads
+    /// page 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `member` cannot be sniffed or read, or if a
+    /// non-EPUB member has no page 0.
+    fn cover(&self, root: &Path, member: &Member) -> Result<Option<ServedPage>, String> {
+        self.page(root, member, 0).map(Some)
+    }
 }
 
 /// What to serve a page as, from the name of the entry it came out of.
@@ -154,6 +168,25 @@ fn is_a_rar_this_build_cannot_read(path: &Path) -> bool {
     reader.is_none() && matches!(taiyaku_read::sniff(path), Ok(taiyaku_read::Format::Rar))
 }
 
+fn local_error(path: &Path, member: &Member, error: String) -> String {
+    // The hint blames the file, so a refusal the build causes is handed
+    // on without it.
+    if is_a_rar_this_build_cannot_read(path) {
+        return error;
+    }
+    format!(
+        "{error} — the sidecar records {} pages for this member; it may have been replaced",
+        member.pages
+    )
+}
+
+fn into_served_page(page: taiyaku_read::Page) -> ServedPage {
+    ServedPage {
+        content_type: content_type(&page.name, &page.bytes).to_string(),
+        bytes: page.bytes,
+    }
+}
+
 /// Pages read from the filesystem, relative to the sidecar.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalLibrary;
@@ -161,21 +194,15 @@ pub struct LocalLibrary;
 impl PageSource for LocalLibrary {
     fn page(&self, root: &Path, member: &Member, within: u32) -> Result<ServedPage, String> {
         let path = root.join(&member.path);
-        let page = taiyaku_read::member_page(&path, within).map_err(|e| {
-            // The hint blames the file, so a refusal the build causes is handed
-            // on without it.
-            if is_a_rar_this_build_cannot_read(&path) {
-                return e;
-            }
-            format!(
-                "{e} — the sidecar records {} pages for this member; it may have been replaced",
-                member.pages
-            )
-        })?;
-        Ok(ServedPage {
-            content_type: content_type(&page.name, &page.bytes).to_string(),
-            bytes: page.bytes,
-        })
+        let page =
+            taiyaku_read::member_page(&path, within).map_err(|e| local_error(&path, member, e))?;
+        Ok(into_served_page(page))
+    }
+
+    fn cover(&self, root: &Path, member: &Member) -> Result<Option<ServedPage>, String> {
+        let path = root.join(&member.path);
+        let page = taiyaku_read::member_cover(&path).map_err(|e| local_error(&path, member, e))?;
+        Ok(page.map(into_served_page))
     }
 }
 
