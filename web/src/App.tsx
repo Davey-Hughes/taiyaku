@@ -3854,6 +3854,7 @@ function App({
         draft={draft}
         entries={entries}
         doc={notesDoc ?? { work, notes: [] }}
+        loading={notesDoc === undefined}
         work={work}
         viewing={shown.edition}
         busy={notesBusy}

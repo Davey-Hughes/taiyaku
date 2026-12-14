@@ -115,8 +115,8 @@ export interface Opened {
  *
  * Throws for a work that defines no editions — a state with no reader to show,
  * so there is nothing to degrade to — and lets a failing sidecar read reject,
- * which is what a slug that is not in the library looks like. The notes read is
- * still the one failure that does not stop the reader.
+ * which is what a slug not in the library looks like, even beside a failed wasm
+ * module (`built`). Only the notes read may fail without stopping the reader.
  *
  * **All four reads are sent at once**: none needs another's answer to be sent.
  * The stored position is applied only once the resolver is built, because
@@ -173,8 +173,14 @@ export async function openWork(
 
 /**
  * The sidecar, read and parsed, and the resolver built from it once the wasm
- * module is in. `Promise.all` over both reads, rather than two `await`s, so a
- * warm-up that fails while the sidecar is still out is handled here.
+ * module is in.
+ *
+ * **The sidecar read's failure is the open's, whichever answers first.** Its
+ * 404 tells a work not found or missing (`App.tsx` draws `WorkNotFound` and
+ * `WorkMissing` each in its own sentence); a failed wasm module does not. So
+ * a failed warm-up is held, and reported only once the sidecar read has
+ * succeeded; a failed sidecar read is reported at once. Both rejections are
+ * handled here, so neither is left unhandled for the page to report.
  */
 async function built(
   ports: StartupPorts,
@@ -182,7 +188,14 @@ async function built(
   sidecarRead: Promise<FetchedSidecar>,
   warm: Promise<unknown> | undefined,
 ) {
-  const [fetched] = await Promise.all([sidecarRead, warm])
+  const [fetched, warmed] = await Promise.all([
+    sidecarRead,
+    warm?.then(
+      () => undefined,
+      (failure: unknown) => ({ failure }),
+    ),
+  ])
+  if (warmed) throw warmed.failure
   const sidecar: SidecarShape = JSON.parse(fetched.json)
   const editions = orderedEditions(sidecar.hub, Object.keys(sidecar.editions))
   const [hub] = editions

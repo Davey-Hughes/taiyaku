@@ -2392,6 +2392,97 @@ describe('the saved place, as the book opens', () => {
   }
 })
 
+describe('the pages counted again as images after the reader’s place load, horizontal and paged', () => {
+  /** The readout's pages, `page 3 of 9` or `pages 4–5 of 9`, the bars shown for it. */
+  async function counted(host: HTMLElement): Promise<string> {
+    if (!host.querySelector('.reader-readout')) await pressed('Tab')
+    const row = host.querySelector('.reader-readout span')?.textContent ?? ''
+    const [read] = row.match(/pages? \d+(?:–\d+)? of \d+/) ?? []
+    if (!read) throw new Error(`no pages in the readout: ${row}`)
+    return read
+  }
+  const ofAll = (read: string) => Number(read.split(' of ')[1])
+  /** The last page the readout says is shown. */
+  const lastShown = (read: string) => Number(read.match(/(\d+) of /)?.[1])
+
+  /**
+   * Three images after the reader's place, each half the text's height and
+   * starting a page of its own, so together they add pages: at the end of
+   * block `block`'s element, or right after it with `after`. In its flow
+   * either way: the text sets its flows in a row, and an image outside them
+   * is drawn with no width and adds no page. Drawn and loaded.
+   */
+  async function loadedAfter(text: HTMLElement, block: number, after = false) {
+    const images = Array.from({ length: 3 }, () => {
+      const image = new Image()
+      image.style.cssText = `display: block; break-before: column; width: 10px; height: ${Math.floor(text.clientHeight / 2)}px`
+      return image
+    })
+    await act(async () => {
+      const element = text.querySelector(`[data-block="${block}"]`)
+      if (!(element instanceof HTMLElement))
+        throw new Error(`no block ${block}`)
+      if (after) element.after(...images)
+      else element.append(...images)
+      for (const image of images) image.dispatchEvent(new Event('load'))
+    })
+    await settled()
+  }
+
+  it('counts the pages they add and leaves the page shown, one page', async () => {
+    const host = await opened(SET_IN, 'en', 2, { paged: true }, {})
+    const text = textOf(host)
+    const was = await counted(host)
+    const before = placeOf(text)
+    await loadedAfter(text, 20)
+    expect(placeOf(text), 'the page shown').toEqual(before)
+    const read = await counted(host)
+    expect(ofAll(read), 'the pages counted').toBeGreaterThan(ofAll(was))
+    // Counted afresh, as a page turned there and back counts them.
+    await pressed('PageDown')
+    await pressed('PageUp')
+    expect(placeOf(text), 'turned there and back').toEqual(before)
+    expect(await counted(host)).toBe(read)
+  })
+
+  it('counts the pages they add after the book’s last block, and leaves the last spread shown, two pages', async () => {
+    const host = await opened(
+      SET_IN,
+      'en',
+      29,
+      { paged: true, twoPages: true },
+      {},
+    )
+    const text = textOf(host)
+    // The last spread, proved before the count it is compared with: the
+    // readout shows the book's last page, alone on its spread, and a turn on
+    // goes nowhere. On a spread before it, or on a last spread already of two
+    // pages, the checks below would pass without the last spread's second
+    // page ever being counted.
+    const shown = await counted(host)
+    expect(lastShown(shown), 'the last page shown').toBe(ofAll(shown))
+    expect(shown, 'the last spread’s one page').toMatch(/^page \d+ of /)
+    const before = placeOf(text)
+    await pressed('PageDown')
+    expect(placeOf(text), 'the last spread').toEqual(before)
+    const was = await counted(host)
+    // Right after block 29's element, so after the place and not in its
+    // block, which would send the reader back to it and count from there.
+    await loadedAfter(text, 29, true)
+    expect(placeOf(text), 'the spread shown').toEqual(before)
+    const read = await counted(host)
+    expect(ofAll(read), 'the pages counted').toBeGreaterThan(ofAll(was))
+    // The spread's second page is a page of the book once they add one.
+    expect(read, 'the spread’s two pages').toMatch(/^pages \d+–\d+ of /)
+    // Counted afresh, as a turn on to the spread they open and back counts.
+    await pressed('PageDown')
+    expect(placeOf(text), 'a spread of theirs').not.toEqual(before)
+    await pressed('PageUp')
+    expect(placeOf(text), 'turned there and back').toEqual(before)
+    expect(await counted(host)).toBe(read)
+  })
+})
+
 describe('a place not yet committed, as an image loads', () => {
   const longRow3 = {
     ...lopsided,
