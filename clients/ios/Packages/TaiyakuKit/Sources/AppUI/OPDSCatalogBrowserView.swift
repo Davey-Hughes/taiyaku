@@ -225,6 +225,10 @@ public struct OPDSCatalogBrowserView: View {
     @State private var errorMessage: String?
     @State private var openingPublicationID: String?
     @State private var statusBanner: String?
+    @State private var loadGeneration: UInt64 = 0
+    @State private var activeRefreshTask: Task<Void, Never>?
+    @State private var activeRefreshURL: URL?
+    @State private var activeRefreshID: UUID?
 
     public init(source: Source, feedURL: URL, title: String? = nil) {
         self.init(source: source, feedURL: feedURL, title: title, isRootBrowser: true, ancestorURLs: [])
@@ -482,7 +486,28 @@ public struct OPDSCatalogBrowserView: View {
         }
         .listStyle(.insetGrouped)
         .refreshable {
-            await loadFeed(for: activeFeedURL, clearExisting: false)
+            let targetURL = activeFeedURL
+            let task: Task<Void, Never>
+            if let existing = activeRefreshTask, activeRefreshURL == targetURL {
+                task = existing
+            } else {
+                let refreshID = UUID()
+                let newTask = Task { @MainActor in
+                    defer {
+                        if activeRefreshID == refreshID {
+                            activeRefreshTask = nil
+                            activeRefreshURL = nil
+                            activeRefreshID = nil
+                        }
+                    }
+                    await loadFeed(for: targetURL, clearExisting: false)
+                }
+                activeRefreshTask = newTask
+                activeRefreshURL = targetURL
+                activeRefreshID = refreshID
+                task = newTask
+            }
+            await task.value
         }
     }
 
@@ -609,20 +634,25 @@ public struct OPDSCatalogBrowserView: View {
     // MARK: - Actions
 
     private func loadFeed(for targetURL: URL, clearExisting: Bool = true) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         isLoading = true
+        isLoadingMore = false
         errorMessage = nil
         if clearExisting {
+            activeRefreshTask = nil
+            activeRefreshURL = nil
+            activeRefreshID = nil
             feed = nil
             loadedFeedURL = nil
             extraNavigation = []
             extraGroups = []
             extraPublications = []
             nextPageURL = nil
-            isLoadingMore = false
             statusBanner = nil
         }
         defer {
-            if targetURL == activeFeedURL {
+            if generation == loadGeneration, targetURL == activeFeedURL {
                 isLoading = false
             }
         }
@@ -633,7 +663,7 @@ public struct OPDSCatalogBrowserView: View {
                 url: targetURL,
                 authHeader: environment.authHeader(for: source)
             )
-            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
+            guard !Task.isCancelled, generation == loadGeneration, targetURL == activeFeedURL else { return }
             detectedVersion = version
             feed = loaded
             loadedFeedURL = targetURL
@@ -641,6 +671,7 @@ public struct OPDSCatalogBrowserView: View {
             extraGroups = []
             extraPublications = []
             nextPageURL = loaded.nextURL
+            isLoadingMore = false
             statusBanner = nil
             if isRootBrowser && rootSectionTabs.isEmpty {
                 rootSectionTabs = OPDSRootSectionTabs.buildTabs(
@@ -649,7 +680,11 @@ public struct OPDSCatalogBrowserView: View {
                 )
             }
         } catch {
-            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
+            guard !Task.isCancelled,
+                  !AppEnvironment.isCancellationError(error),
+                  generation == loadGeneration,
+                  targetURL == activeFeedURL
+            else { return }
             if feed != nil {
                 statusBanner = "Refresh failed: \(error.localizedDescription)"
             } else {
@@ -661,9 +696,10 @@ public struct OPDSCatalogBrowserView: View {
     private func loadNextPage() async {
         guard let url = nextPageURL, !isLoadingMore else { return }
         let targetURL = activeFeedURL
+        let generation = loadGeneration
         isLoadingMore = true
         defer {
-            if targetURL == activeFeedURL {
+            if generation == loadGeneration, targetURL == activeFeedURL {
                 isLoadingMore = false
             }
         }
@@ -674,13 +710,17 @@ public struct OPDSCatalogBrowserView: View {
                 url: url,
                 authHeader: environment.authHeader(for: source)
             )
-            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
+            guard !Task.isCancelled, generation == loadGeneration, targetURL == activeFeedURL else { return }
             extraNavigation.append(contentsOf: loaded.navigation)
             extraGroups.append(contentsOf: loaded.groups)
             extraPublications.append(contentsOf: loaded.publications)
             nextPageURL = loaded.nextURL
         } catch {
-            guard !Task.isCancelled, targetURL == activeFeedURL else { return }
+            guard !Task.isCancelled,
+                  !AppEnvironment.isCancellationError(error),
+                  generation == loadGeneration,
+                  targetURL == activeFeedURL
+            else { return }
             statusBanner = "Failed to load next page: \(error.localizedDescription)"
         }
     }

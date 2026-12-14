@@ -1366,6 +1366,250 @@ struct AppUITests {
         #expect(env.isRefreshing == false)
     }
 
+    @Test("Cancelling refreshAllSources caller mid-flight finishes cleanly without error and coalesces concurrent callers")
+    @MainActor
+    func testRefreshAllSourcesSurvivesCallerCancellationAndCoalesces() async throws {
+        let host = "refresh-cancel-\(UUID().uuidString.lowercased()).local"
+        let (startedStream, startedCont) = AsyncStream<Void>.makeStream()
+        let allowFinish = DispatchSemaphore(value: 0)
+        let seriesListRequests = AppUITestBox(0)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/series" {
+                seriesListRequests.modify { $0 += 1 }
+                startedCont.yield()
+                _ = allowFinish.wait(timeout: .now() + 5)
+                let json = """
+                {
+                  "series": [
+                    { "id": 7, "title": "Refreshed Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 }
+                  ],
+                  "unfiled": []
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            if url.path == "/api/library/series/7" {
+                let json = """
+                {
+                  "series": { "id": 7, "title": "Refreshed Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
+                  "works": [
+                    {
+                      "id": 1,
+                      "slug": "vol-1",
+                      "title": "Vol 1",
+                      "volume": 1,
+                      "aligned": false,
+                      "pages": 10,
+                      "opens": "rtl",
+                      "unread": true,
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 10, "missing": 0 }]
+                    }
+                  ]
+                }
+                """
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(json.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer {
+            allowFinish.signal()
+            startedCont.finish()
+            AppUITestURLProtocol.unregister(host: host)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-1", kind: .taiyaku, name: "devhosts taiyaku", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+
+        var startedIterator = startedStream.makeAsyncIterator()
+        let pullToRefreshTask = Task { @MainActor in
+            await env.refreshAllSources()
+        }
+        _ = await startedIterator.next()
+        #expect(env.isRefreshing == true)
+
+        // Simulate SwiftUI cancelling the .refreshable task mid-request.
+        pullToRefreshTask.cancel()
+
+        // A concurrent caller should coalesce onto the in-flight refresh rather than starting a second pass.
+        let concurrentCaller = Task { @MainActor in
+            await env.refreshAllSources()
+        }
+        await Task.yield()
+
+        allowFinish.signal()
+        await pullToRefreshTask.value
+        await concurrentCaller.value
+
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.isRefreshing == false)
+        #expect(env.series.map(\.title) == ["Refreshed Series"])
+        #expect(seriesListRequests.get() == 1)
+    }
+
+    @Test("refreshAllSources surfaces genuine HTTP errors and suppresses cancellation errors")
+    @MainActor
+    func testRefreshAllSourcesSurfacesGenuineFailureAndSuppressesCancellation() async throws {
+        let host = "refresh-errors-\(UUID().uuidString.lowercased()).local"
+        enum FailureMode: Sendable {
+            case http500
+            case urlCancelled
+            case taskCancelled
+            case nsURLErrorCancelled
+        }
+        let mode = AppUITestBox<FailureMode>(.http500)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            switch mode.get() {
+            case .http500:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: ["Content-Type": "text/plain"])!,
+                    Data("upstream exploded".utf8)
+                )
+            case .urlCancelled:
+                throw URLError(.cancelled)
+            case .taskCancelled:
+                throw CancellationError()
+            case .nsURLErrorCancelled:
+                throw NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+            }
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-err", kind: .taiyaku, name: "devhosts taiyaku", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+
+        // Genuine HTTP 500 error must surface on lastErrorMessage.
+        await env.refreshAllSources()
+        #expect(env.lastErrorMessage?.contains("devhosts taiyaku") == true)
+        #expect(env.lastErrorMessage?.contains("500") == true)
+
+        // Cancellation errors must never surface on lastErrorMessage.
+        for cancelMode in [FailureMode.urlCancelled, .taskCancelled, .nsURLErrorCancelled] {
+            env.lastErrorMessage = nil
+            mode.set(cancelMode)
+            await env.refreshAllSources()
+            #expect(env.lastErrorMessage == nil)
+        }
+    }
+
+    @Test("refreshSourceReportingError suppresses cancellation errors and surfaces genuine errors")
+    @MainActor
+    func testRefreshSourceReportingErrorSuppressesCancellationAndSurfacesRealErrors() async throws {
+        let host = "refresh-single-cancel-\(UUID().uuidString.lowercased()).local"
+        let (startedStream, startedCont) = AsyncStream<Void>.makeStream()
+        let allowFinish = DispatchSemaphore(value: 0)
+        let shouldReturn500 = AppUITestBox(false)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if shouldReturn500.get() {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: ["Content-Type": "text/plain"])!,
+                    Data("server down".utf8)
+                )
+            }
+            startedCont.yield()
+            _ = allowFinish.wait(timeout: .now() + 5)
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                Data(#"{"series":[],"unfiled":[]}"#.utf8)
+            )
+        }
+        defer {
+            allowFinish.signal()
+            startedCont.finish()
+            AppUITestURLProtocol.unregister(host: host)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-single", kind: .taiyaku, name: "devhosts taiyaku", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+
+        var startedIterator = startedStream.makeAsyncIterator()
+        let task = Task { @MainActor in
+            await env.refreshSourceReportingError(source)
+        }
+        _ = await startedIterator.next()
+        task.cancel()
+        await task.value
+        allowFinish.signal()
+
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.isRefreshing == false)
+
+        // Genuine 500 still reports an error.
+        shouldReturn500.set(true)
+        await env.refreshSourceReportingError(source)
+        #expect(env.lastErrorMessage?.contains("devhosts taiyaku") == true)
+        #expect(env.lastErrorMessage?.contains("500") == true)
+    }
+
+    @Test("isCancellationError recognizes direct, bridged, and nested cancellation errors without false positives")
+    func testIsCancellationErrorClassification() {
+        let nestedCancelled = NSError(
+            domain: "TestWrapperDomain",
+            code: 1,
+            userInfo: [NSUnderlyingErrorKey: URLError(.cancelled)]
+        )
+        let nestedTimeout = NSError(
+            domain: "TestWrapperDomain",
+            code: 2,
+            userInfo: [NSUnderlyingErrorKey: URLError(.timedOut)]
+        )
+
+        #expect(AppEnvironment.isCancellationError(CancellationError()) == true)
+        #expect(AppEnvironment.isCancellationError(URLError(.cancelled)) == true)
+        #expect(AppEnvironment.isCancellationError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)) == true)
+        #expect(AppEnvironment.isCancellationError(NSError(domain: String(reflecting: CancellationError.self), code: 1)) == true)
+        #expect(AppEnvironment.isCancellationError(nestedCancelled) == true)
+
+        #expect(AppEnvironment.isCancellationError(URLError(.timedOut)) == false)
+        #expect(AppEnvironment.isCancellationError(URLError(.notConnectedToInternet)) == false)
+        #expect(AppEnvironment.isCancellationError(TaiyakuAPIError.httpStatus(500, "boom")) == false)
+        #expect(AppEnvironment.isCancellationError(nestedTimeout) == false)
+    }
+
     @Test("OPDSNavigationLinkFilter strips self links, normalized feed URLs, and duplicate hrefs")
     func testOPDSNavigationLinkFilterFiltersSelfLinksAndDeduplicates() throws {
         let currentFeedURL = URL(string: "https://Komga.Example.COM/opds/v2/catalog/")!
