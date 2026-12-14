@@ -1,0 +1,88 @@
+# Working on taiyaku
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the gate and the squash merge,
+and [docs/status.md](docs/status.md) for where the project stands and what
+comes next. This file adds the conventions and traps they leave out.
+
+## Build and test
+
+- Quote `scripts/check-all.sh`'s last line (`all green`, or
+  `all green, except NOT MEASURED:` and its list) when you report a run.
+- The gate also runs web's `browser` test project when Playwright's browsers
+  are installed. CI never runs it, so only a local gate covers it.
+- Web tests live in `web/tests/`, and the file name picks the project
+  (`web/vite.config.ts`): `*.test.ts` runs in `node`, `*.test.tsx` in
+  `jsdom`, `*.browser.test.tsx` in `browser`. `pnpm -C web test` is the
+  `node` project alone; the gate runs `test:coverage` (node and jsdom).
+- `TAIYAKU_CORPUS` points the gate at a local directory of real archives for
+  the standing corpus checks. Published pages are never committed; fixtures
+  are generated or transcribed.
+- No CI job builds `clients/ios/`; its README gives the build and tests.
+- In a second worktree, copy `web/node_modules` rather than symlinking it:
+  the fonts and licence texts resolve inside it, and Vite will not serve
+  them through a link.
+- Before trusting a new test, apply the defect it names by hand and watch it
+  fail (docs/ci.md, "Hand-mutation, and the two ways it lies").
+- `scripts/mutants.sh --since main` mutation-tests the branch and is not a
+  gate. It diffs commits, so commit a fix before re-running it, and run one
+  sweep at a time per machine.
+
+## Open items
+
+- Known defects are O-numbered rows in the Open items table of
+  `docs/status.md`. Read it before proposing work.
+- Closing one is more than the checkbox: rewrite its row to say what was done
+  and what remains, add its O-number to the "are now closed ... leaving"
+  sentence, and update the counts there and in "What remains: the N open
+  items" under "What comes next". Opening one moves those open counts and the
+  total that opens the section.
+- CI checks only the Rust test count in `status.md`
+  (`scripts/status-test-count.mjs`); recount the web figures by running them.
+
+## README and docs
+
+- `README.md` introduces the project to a new user: what it is, a quick
+  start, and a Documentation table linking each guide. How-to detail goes in
+  a guide. `web/`, `clients/ios/` and `crates/taiyaku-wasm/` each have a
+  README for building that part.
+- `docs/guide/`: one guide per user task; a new guide gets a row in the
+  README's Documentation table. `docs/sidecar.md`: the sidecar format.
+- `docs/status.md`: status and open items. `docs/notes.md`: the working log
+  of measurements and decisions, cited by section title. `docs/ci.md`: why CI
+  and the gate are built as they are. `docs/mutants-baseline.md`: accepted
+  survivors, written by `scripts/mutants.sh --baseline`.
+- `docs/contracts/`: shared JSON that the Rust, web and iOS tests load, each
+  side the contracts it implements. `docs/superpowers/specs/` and `plans/`:
+  dated design and plan records, `YYYY-MM-DD-<topic>.md`.
+  `docs/superpowers/notes/`: history moved out of code comments.
+- Gitignored and local: `*.jsonl` request logs (the measurement goes in
+  `docs/notes.md`), corpora, fixture directories and images. Each committed
+  exception gets its own `!` line in `.gitignore` saying why; README images
+  are hosted outside the repo.
+- A change to behaviour, a command, a flag or the layout updates the README,
+  guide or doc that describes it in the same PR. A new doc goes where this
+  list puts it; a new kind of doc gets a line here in the same PR, never a new
+  file at the repository root.
+
+## Pull requests
+
+- Keep a branch current with `git rebase origin/main`, never a merge of
+  main: a range-diff can check a rebase, not a merge's conflict resolutions.
+- A title is a plain sentence with no `feat:`-style prefix; a PR that closes
+  an open item ends it with `(closes O<n>)`.
+- Keep the description short: what it closes or opens, one line per change,
+  brief test and review lines.
+- Cite no commit that exists only on a PR branch: the squash merge drops it.
+- Before merging, check each claim the PR adds to `status.md`, the notes or
+  the description (a figure, a cause, a test name) against the code or the
+  measurement it cites. A green gate says nothing about prose.
+- A green push to `main` publishes the image as `:latest` (the `docker`
+  job; docs/guide/server.md), so run the change against a real library before
+  merging.
+
+## Conventions
+
+- Say "directory", never "folder", in UI text, docs and new code.
+- `scripts/check-comments.mjs` fails history markers in added comments
+  (docs/ci.md, "The comment guard"); a comment may point at an O-number, a
+  `docs/notes.md` section or a spec.
