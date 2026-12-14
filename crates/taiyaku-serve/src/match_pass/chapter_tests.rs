@@ -4,7 +4,7 @@
 //! with which runs, is known by construction.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
@@ -12,20 +12,20 @@ use taiyaku_core::{Direction, PageHash, PageRange};
 use taiyaku_library::chapter_matches::{
     self, COPY_BAR, ChapterMark, FLOOR, IN_VOLUME_BAR, Kind, NewChapterPair,
 };
-use taiyaku_library::matches::BAR;
-use taiyaku_library::progress::Step;
+use taiyaku_library::matches::{self, BAR, NewPair};
+use taiyaku_library::progress::{Outcome, Step, Unwatched};
 use taiyaku_library::{Library, scan};
 
 use super::tests::{
-    a_second_derive_writes_nothing, changes, counting, hash, kicked, noting_digests, noting_pairs,
-    nudged, page, pair_of, plant_prints, polling, pool, renamed, scanned_with_prints,
+    a_second_derive_writes_nothing, changes, hash, kicked, noting_digests, noting_pairs, nudged,
+    page, pair_of, plant_prints, polling, pool, renamed, scanned_with_prints,
     scanned_with_prints_in, spread, stored,
 };
-use super::{PassSettings, kick};
+use super::{Hook, PassSettings, kick, listed};
 use crate::ServeState;
 use crate::chapter_match::CHAPTER_SCORER_VERSION;
 use crate::fingerprint::{self, PagePrint};
-use crate::scan_jobs::JobEnded;
+use crate::scan_jobs::{JobEnded, job_derive};
 use crate::test_support::{self, Fixture, POLL, SETTLE};
 use crate::volume_match::{self, Scored};
 
@@ -484,53 +484,86 @@ fn a_chapter_pair_names_the_volume_pages_the_chapter_covers() {
     );
 }
 
-/// Every row of `work`, `edition`, `member` and `content_match`, as text.
-fn joined_rows(library: &Library) -> Vec<String> {
-    let conn = library.conn();
-    let mut rows = Vec::new();
-    for table in ["work", "edition", "member", "content_match"] {
-        let mut stmt = conn
-            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
-            .unwrap_or_else(|e| panic!("reads {table}: {e}"));
-        let columns = stmt.column_count();
-        let read: Vec<String> = stmt
-            .query_map([], |r| {
-                let values: Vec<String> = (0..columns)
-                    .map(|at| r.get_ref(at).map(|value| format!("{value:?}")))
-                    .collect::<Result<_, _>>()?;
-                Ok(format!("{table}: {}", values.join(", ")))
-            })
-            .and_then(Iterator::collect)
-            .unwrap_or_else(|e| panic!("reads {table}'s rows: {e}"));
-        rows.extend(read);
-    }
-    rows
+/// A file the works hold: its work's volume, whether that work is an entry,
+/// its edition's key, `member` or `spare`, and its digest.
+type Held = (Option<f64>, bool, String, String, String);
+
+/// Every file the works hold: the volumes' works by volume and then the
+/// entries, each by edition key, its members in their order before its
+/// spares.
+fn held(library: &Library) -> Vec<Held> {
+    (library.conn())
+        .prepare(
+            "SELECT w.volume, w.chapter_entry, e.key, 'member', m.sha256, 0, m.ordinal
+               FROM member m JOIN edition e ON e.id = m.edition_id
+               JOIN work w ON w.id = e.work_id
+             UNION ALL
+             SELECT w.volume, w.chapter_entry, e.key, 'spare', s.sha256, 1, 0
+               FROM spare s JOIN edition e ON e.id = s.edition_id
+               JOIN work w ON w.id = e.work_id
+             ORDER BY 2, 1, 3, 6, 7, 5",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect()
+        })
+        .expect("reads the files the works hold")
 }
 
-/// Chapter 12 sits whole in volume 2, and VIZ's chapter 12 is a copy of it:
-/// all three pairs are stored at C 1.0, yet the pass derives nothing, and no
-/// work, edition, member or volume pair changes.
-#[test]
-fn chapter_pairs_join_nothing_and_start_no_derive() {
-    let fixture = Fixture::new("match-pass-chapter-no-derive");
+/// A file volume `volume`'s work holds under `key`, as `how`.
+fn in_volume(volume: f64, key: &str, how: &str, digest: &str) -> Held {
+    (
+        Some(volume),
+        false,
+        key.to_owned(),
+        how.to_owned(),
+        digest.to_owned(),
+    )
+}
+
+/// A hook that records `event` each time it is asked.
+fn noting_event(into: &Arc<Mutex<Vec<String>>>, event: &'static str) -> Hook {
+    let into = Arc::clone(into);
+    Arc::new(move || {
+        into.lock().expect("the events").push(event.to_owned());
+    })
+}
+
+/// Volume 2 holding chapter 12's 20 pages between 40 of its own, Official's
+/// chapter 12 under `en`, the volume's key, and VIZ's, the same pages, under
+/// `viz`: answers the store and each digest by path.
+fn chapter_12_twice_inside_volume_2(fixture: &Fixture) -> (Arc<Library>, BTreeMap<String, String>) {
     let art = pool(75_000)[..20].to_vec();
     let v02 = [&pool(76_000)[..20], &art[..], &pool(77_000)[..20]].concat();
-    let (library, paths) = scanned_with_prints(
-        &fixture,
+    scanned_with_prints(
+        fixture,
         &[
             ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
             ("Official", ("en", "official"), OFFICIAL_C012, pages(&art)),
-            ("VIZ", ("en", "official"), VIZ_C012, pages(&art)),
+            ("VIZ", ("viz", "official"), VIZ_C012, pages(&art)),
         ],
-    );
-    let derives = Arc::new(AtomicUsize::new(0));
+    )
+}
+
+/// Chapter 12 sits whole in volume 2, and VIZ's chapter 12, under a key of
+/// its own, is a copy of it: all three pairs are stored at C 1.0. Once the
+/// chapters are looked up the pass derives once, which places Official's
+/// chapter as the volume file's spare under its key and VIZ's as volume 2's
+/// edition `viz`, so no entry holds a chapter 12.
+#[test]
+fn chapter_pairs_at_their_bars_derive_once_the_chapters_are_looked_up() {
+    let fixture = Fixture::new("match-pass-chapter-derive");
+    let (library, paths) = chapter_12_twice_inside_volume_2(&fixture);
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
     let settings = PassSettings {
-        while_deriving: Some(counting(&derives)),
-        after_derive: Some(counting(&derives)),
+        before_listing: Some(noting_event(&events, "listing")),
+        after_lookup: Some(noting_digests(&events)),
+        while_deriving: Some(noting_event(&events, "derive")),
         ..polling()
     };
     let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
-    let before = joined_rows(&library);
 
     kicked(&state);
 
@@ -547,17 +580,382 @@ fn chapter_pairs_join_nothing_and_start_no_derive() {
     ];
     expected.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
     assert_eq!(figures, expected, "the fixture: each pair stored at C 1.0");
+    let mut events = events.lock().expect("the events").clone();
+    // The two chapters are looked up side by side, in either order.
+    if let Some(chapters) = events.get_mut(2..4) {
+        chapters.sort();
+    }
+    let mut expected = vec!["listing".to_owned(), volume.clone()];
+    expected.extend(sorted([official, viz]));
+    expected.extend(["derive", "listing"].map(str::to_owned));
     assert_eq!(
-        derives.load(Ordering::SeqCst),
-        0,
-        "the pass derived nothing"
+        events, expected,
+        "the volume, then the chapters are looked up, then one derive, and the \
+         pass lists again after it"
     );
     assert_eq!(
-        joined_rows(&library),
-        before,
-        "no work, edition, member or volume pair changed"
+        held(&library),
+        placed_in_volume_2(&paths),
+        "volume 2 holds both chapter 12s, and no entry holds one"
     );
     a_second_derive_writes_nothing(&library);
+}
+
+/// The line the pass says after its chapter derive names the chapter pairs
+/// that started it and the chapters standing placed by their pages, not pairs
+/// at the volumes' bar and files joined by content, which the derive left
+/// as they were.
+#[test]
+fn a_chapter_derive_says_the_chapters_placed_by_their_pages() {
+    let fixture = Fixture::new("match-pass-chapter-derive-line");
+    let (library, _) = chapter_12_twice_inside_volume_2(&fixture);
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let noted = Arc::clone(&lines);
+    let settings = PassSettings {
+        after_line: Some(Arc::new(move |line: &str| {
+            noted.lock().expect("the lines").push(line.to_owned());
+        })),
+        ..polling()
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    kicked(&state);
+
+    assert_eq!(
+        *lines.lock().expect("the lines"),
+        [
+            "stored 2 chapter pairs that place a chapter in a volume, then derived 2 series, 1 \
+             works, 2 editions and 2 members; 2 chapters placed by their pages"
+        ],
+        "the pass said its chapter derive's line once"
+    );
+}
+
+/// What volume 2's work holds once [`chapter_12_twice_inside_volume_2`]'s
+/// chapters are placed by their pages: its own file under `en` with
+/// Official's chapter 12 as its spare, and VIZ's as the member of its edition
+/// `viz`; and no entry holds a chapter 12.
+fn placed_in_volume_2(paths: &BTreeMap<String, String>) -> [Held; 3] {
+    [
+        in_volume(2.0, "en", "member", &paths[VOLUME_V02]),
+        in_volume(2.0, "en", "spare", &paths[OFFICIAL_C012]),
+        in_volume(2.0, "viz", "member", &paths[VIZ_C012]),
+    ]
+}
+
+/// Each chapter's mark and each stored volume pair, as the store holds them.
+type MarksAndPairs = (
+    BTreeMap<String, ChapterMark>,
+    BTreeMap<(String, String), NewPair>,
+);
+
+/// Once the pass's derive has placed both chapter 12s in volume 2, the pass
+/// lists once more and ends. VIZ's chapter 12, the member of volume 2's
+/// edition `viz`, is still listed as a chapter, so its mark, which its
+/// placement rests on, stands; and it is no volume, so it is not looked up as
+/// one: nothing is due, and no volume pair is written.
+#[test]
+fn a_chapter_the_pass_places_keeps_its_mark_and_the_pass_ends() {
+    let fixture = Fixture::new("match-pass-chapter-placed-mark");
+    let (library, paths) = chapter_12_twice_inside_volume_2(&fixture);
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let at_the_derive: Arc<Mutex<Option<MarksAndPairs>>> = Arc::default();
+    let (reading, into) = (Arc::clone(&library), Arc::clone(&at_the_derive));
+    let settings = PassSettings {
+        after_lookup: Some(noting_digests(&events)),
+        // Once the derive has let the connection go, and before the pass
+        // lists again.
+        after_derive: Some(Arc::new(move || {
+            let read = (marks(&reading), stored(&reading));
+            *into.lock().expect("the store at the derive") = Some(read);
+        })),
+        ..noting_steps(&events)
+    };
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
+
+    // Bounded, so a pass that keeps listing fails here rather than hanging.
+    kicked(&state);
+
+    let (official, viz, volume) = (&paths[OFFICIAL_C012], &paths[VIZ_C012], &paths[VOLUME_V02]);
+    assert_eq!(
+        held(&library),
+        placed_in_volume_2(&paths),
+        "the fixture: the pass's derive placed both chapter 12s in volume 2"
+    );
+    let events = events.lock().expect("the events").clone();
+    let from_the_derive =
+        (events.iter().position(|event| event == "derive")).map(|at| events[at..].to_vec());
+    assert_eq!(
+        from_the_derive,
+        Some(["derive", "listing"].map(str::to_owned).to_vec()),
+        "one derive, then one listing that looks nothing up, and the pass ends: {events:?}"
+    );
+    let (marked, paired) = (at_the_derive.lock().expect("the store at the derive"))
+        .take()
+        .expect("the fixture: the pass derives");
+    assert_eq!(
+        marked.keys().cloned().collect::<Vec<String>>(),
+        sorted([official, viz]),
+        "the fixture: both chapter 12s are marked at the derive"
+    );
+    assert_eq!(
+        listed_as_chapters(&library),
+        sorted([official, viz]),
+        "both chapter 12s are still listed as chapters, VIZ's in volume 2 among them"
+    );
+    assert_eq!(
+        marks(&library),
+        marked,
+        "each chapter 12's mark stands as it was at the derive"
+    );
+    assert_eq!(
+        matches::awaiting_a_derive(&library.conn()),
+        Ok(false),
+        "the store awaits no derive, so a listing reads the files"
+    );
+    assert_eq!(
+        listed(&state, POLL, None).map(|listing| (listing.due, listing.chapters.due)),
+        None,
+        "a listing finds no file due, no chapter among them"
+    );
+    let taking_part: Vec<(String, String)> =
+        (matches::participants(&library.conn(), fingerprint::VERSION))
+            .expect("lists the files taking part as volumes")
+            .into_iter()
+            .map(|participant| (participant.sha256, participant.set_key))
+            .collect();
+    assert_eq!(
+        taking_part,
+        [(volume.clone(), "en".to_owned())],
+        "volume 2's own file takes part as a volume, not VIZ's chapter 12 beside it"
+    );
+    assert_eq!(
+        stored(&library),
+        paired,
+        "the volume pairs stand as they were at the derive"
+    );
+}
+
+/// The digests [`chapter_matches::chapters`] lists as chapters taking part,
+/// sorted.
+fn listed_as_chapters(library: &Library) -> Vec<String> {
+    let mut digests: Vec<String> =
+        (chapter_matches::chapters(&library.conn(), fingerprint::VERSION))
+            .expect("lists the chapters taking part")
+            .into_iter()
+            .map(|chapter| chapter.sha256)
+            .collect();
+    digests.sort();
+    digests
+}
+
+/// Each directory walked again and the store derived as a pressed Scan's job
+/// derives the directories it walked ([`job_derive`]).
+fn scanned_again(library: &Library) {
+    let conn = library.conn();
+    let roots = scan::roots(&conn).expect("lists the directories");
+    for root in &roots {
+        scan::scan_root(&conn, root).expect("walks it again");
+    }
+    let fresh: Vec<i64> = roots.iter().map(|root| root.id).collect();
+    let outcome = job_derive(&conn, &fresh, &Unwatched).expect("derives as a scan job does");
+    assert!(
+        matches!(outcome, Outcome::Done(_)),
+        "the scan's derive ends: {outcome:?}"
+    );
+}
+
+/// Once the pass has placed both chapter 12s in volume 2, a scan walks each
+/// directory again and derives: VIZ's chapter 12, still marked, still holds
+/// the pairs its placement reads, so it stays volume 2's edition `viz`. The
+/// pass kicked after the scan looks nothing up and writes nothing.
+#[test]
+fn a_scan_after_the_pass_keeps_the_placement() {
+    let fixture = Fixture::new("match-pass-chapter-placed-scan");
+    let (library, paths) = chapter_12_twice_inside_volume_2(&fixture);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
+    kicked(&state);
+    assert_eq!(
+        taken(&seen),
+        sorted([&paths[OFFICIAL_C012], &paths[VIZ_C012], &paths[VOLUME_V02]]),
+        "the fixture: each file is looked up"
+    );
+    assert_eq!(
+        held(&library),
+        placed_in_volume_2(&paths),
+        "the fixture: the pass placed both chapter 12s in volume 2"
+    );
+
+    scanned_again(&library);
+
+    assert_eq!(
+        held(&library),
+        placed_in_volume_2(&paths),
+        "after the scan, VIZ's chapter 12 is still volume 2's edition viz"
+    );
+    assert_eq!(
+        listed_as_chapters(&library),
+        sorted([&paths[OFFICIAL_C012], &paths[VIZ_C012]]),
+        "after the scan, both chapter 12s are listed as chapters"
+    );
+    a_kick_looks_nothing_up_and_writes_nothing(&state, &library, &seen, "the pass after the scan");
+}
+
+/// [`polling`], noting each listing and each derive the pass runs in
+/// `events`.
+fn noting_steps(events: &Arc<Mutex<Vec<String>>>) -> PassSettings {
+    PassSettings {
+        before_listing: Some(noting_event(events, "listing")),
+        while_deriving: Some(noting_event(events, "derive")),
+        ..polling()
+    }
+}
+
+/// Each stored chapter pair's chapter, other side, kind, C, and the
+/// chapter's and the other side's slots, by chapter and other side.
+fn chapter_figures(library: &Library) -> Vec<(String, String, Kind, f64, u32, u32)> {
+    (chapter_pairs(library).into_values())
+        .map(|pair| {
+            let slots = (pair.chapter_slots, pair.other_slots);
+            (
+                pair.chapter,
+                pair.other,
+                pair.kind,
+                pair.c,
+                slots.0,
+                slots.1,
+            )
+        })
+        .collect()
+}
+
+/// Chapter 12's 20 pages hold 16 of volume 2's, so its pair is stored at
+/// C 0.8, between `COPY_BAR` and `IN_VOLUME_BAR`: it places nothing, so
+/// the pass lists once and derives nothing.
+#[test]
+fn a_volume_pair_between_the_bars_starts_no_derive() {
+    let fixture = Fixture::new("match-pass-chapter-between-the-bars");
+    let art = pool(150_000)[..16].to_vec();
+    let v02 = [&pool(151_000)[..20], &art[..], &pool(152_000)[..20]].concat();
+    let chapter = [&art[..], &pool(153_000)[..4]].concat();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
+            (
+                "Official",
+                ("en", "official"),
+                OFFICIAL_C012,
+                pages(&chapter),
+            ),
+        ],
+    );
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state =
+        test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting_steps(&events));
+
+    kicked(&state);
+
+    let (official, volume) = (&paths[OFFICIAL_C012], &paths[VOLUME_V02]);
+    assert!(
+        (COPY_BAR..IN_VOLUME_BAR).contains(&0.8),
+        "the fixture: 0.8 is between the bars"
+    );
+    assert_eq!(
+        chapter_figures(&library),
+        [(official.clone(), volume.clone(), Kind::Volume, 0.8, 20, 56)],
+        "the fixture: the chapter's one pair, at C 0.8 on 20 slots"
+    );
+    assert_eq!(
+        *events.lock().expect("the events"),
+        ["listing"],
+        "the pass derives nothing"
+    );
+}
+
+/// Official's and VIZ's chapter 12 hold the same 20 pages, which no volume
+/// holds: their pair of one number is stored at C 1.0, and starts no derive,
+/// as no derive applies a pair of one number.
+#[test]
+fn a_copy_pair_starts_no_derive() {
+    let fixture = Fixture::new("match-pass-chapter-copy-pair");
+    let art = pool(155_000)[..20].to_vec();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            (
+                "Volumes",
+                ("en", "official"),
+                VOLUME_V01,
+                pages(&pool(156_000)),
+            ),
+            ("Official", ("en", "official"), OFFICIAL_C012, pages(&art)),
+            ("VIZ", ("viz", "official"), VIZ_C012, pages(&art)),
+        ],
+    );
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state =
+        test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting_steps(&events));
+
+    kicked(&state);
+
+    // Whichever chapter is looked up first stores the pair, from its side.
+    let figures: Vec<_> = (chapter_figures(&library).into_iter())
+        .map(|(chapter, other, kind, c, slots, other_slots)| {
+            (pair_of(&chapter, &other), kind, c, slots, other_slots)
+        })
+        .collect();
+    assert_eq!(
+        figures,
+        [(
+            pair_of(&paths[OFFICIAL_C012], &paths[VIZ_C012]),
+            Kind::SameNumber,
+            1.0,
+            20,
+            20
+        )],
+        "the fixture: the chapters' one pair, of one number at C 1.0 on 20 slots each"
+    );
+    assert_eq!(
+        *events.lock().expect("the events"),
+        ["listing"],
+        "the pass derives nothing"
+    );
+}
+
+/// Chapter 12's 7 pages sit whole in volume 2, so its pair is stored at
+/// C 1.0 on 7 slots, under `MIN_SLOTS`: it places nothing, so the pass lists
+/// once and derives nothing.
+#[test]
+fn a_pair_under_eight_slots_starts_no_derive() {
+    let fixture = Fixture::new("match-pass-chapter-under-eight-slots");
+    let art = pool(157_000)[..7].to_vec();
+    let v02 = [&pool(158_000)[..20], &art[..], &pool(159_000)[..20]].concat();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
+            ("Official", ("en", "official"), OFFICIAL_C012, pages(&art)),
+        ],
+    );
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state =
+        test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting_steps(&events));
+
+    kicked(&state);
+
+    let (official, volume) = (&paths[OFFICIAL_C012], &paths[VOLUME_V02]);
+    assert_eq!(
+        chapter_figures(&library),
+        [(official.clone(), volume.clone(), Kind::Volume, 1.0, 7, 47)],
+        "the fixture: the chapter's one pair, at C 1.0 on 7 slots"
+    );
+    assert_eq!(
+        *events.lock().expect("the events"),
+        ["listing"],
+        "the pass derives nothing"
+    );
 }
 
 const RAW_V01: &str = "Oshinoko/Oshinoko v01.cbz";
@@ -621,9 +1019,12 @@ fn chapters_take_no_vote_from_a_volumes_partner() {
 const RAW_C001: &str = "Oshinoko/Oshinoko c001.cbz";
 
 /// Raw volume 1 and its translation 4 bits off, which pair at the bar, and
-/// chapter 1 holding the raw's first 20 pages: answers the store and each
-/// digest by path.
-fn a_volume_pair_beside_a_chapter(fixture: &Fixture) -> (Arc<Library>, BTreeMap<String, String>) {
+/// chapter 1 holding the raw's first `chapter_pages` pages: answers the store
+/// and each digest by path.
+fn a_volume_pair_beside_a_chapter(
+    fixture: &Fixture,
+    chapter_pages: usize,
+) -> (Arc<Library>, BTreeMap<String, String>) {
     let art: Vec<PageHash> = (81_000..81_060).map(hash).collect();
     scanned_with_prints(
         fixture,
@@ -635,30 +1036,32 @@ fn a_volume_pair_beside_a_chapter(fixture: &Fixture) -> (Arc<Library>, BTreeMap<
                 EN_V01,
                 pages(&nudged(&art, 0xF)),
             ),
-            ("Chapters", ("ja", "raw"), RAW_C001, pages(&art[..20])),
+            (
+                "Chapters",
+                ("ja", "raw"),
+                RAW_C001,
+                pages(&art[..chapter_pages]),
+            ),
         ],
     )
 }
 
 /// The volume pair at the bar is derived before the chapter due is scored or
-/// stored: no derive reads a chapter, so a join waits on no chapter's lookup.
+/// stored: the pass derives once the volumes are looked up, before any
+/// chapter, so a join waits on no chapter's lookup.
 #[test]
 fn a_volume_pair_at_the_bar_is_derived_before_a_chapter_is_looked_up() {
     let fixture = Fixture::new("match-pass-chapter-derive-first");
-    let (library, paths) = a_volume_pair_beside_a_chapter(&fixture);
+    let (library, paths) = a_volume_pair_beside_a_chapter(&fixture, 20);
     let events: Arc<Mutex<Vec<String>>> = Arc::default();
-    let (scoring, deriving) = (Arc::clone(&events), Arc::clone(&events));
+    let scoring = Arc::clone(&events);
     let settings = PassSettings {
+        before_listing: Some(noting_event(&events, "listing")),
         after_lookup: Some(noting_digests(&events)),
         after_scoring: Some(Arc::new(move |a: &str, b: &str| {
             scoring.lock().expect("the events").push(format!("{a} {b}"));
         })),
-        while_deriving: Some(Arc::new(move || {
-            deriving
-                .lock()
-                .expect("the events")
-                .push("derive".to_owned());
-        })),
+        while_deriving: Some(noting_event(&events, "derive")),
         ..polling()
     };
     let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, settings);
@@ -683,6 +1086,59 @@ fn a_volume_pair_at_the_bar_is_derived_before_a_chapter_is_looked_up() {
         derive < chapter_first,
         "the derive comes before the chapter is scored or stored: {events:?}"
     );
+    let steps: Vec<&String> = (events.iter())
+        .filter(|event| ["listing", "derive"].contains(&event.as_str()))
+        .collect();
+    assert_eq!(
+        steps,
+        ["listing", "derive", "derive", "listing"],
+        "the chapter, inside the raw at its bar, is derived after the volumes, \
+         and the pass lists again after both: {events:?}"
+    );
+}
+
+/// The volume pair at the bar is derived, and chapter 1, 7 of the raw's
+/// pages, pairs with the raw under `MIN_SLOTS`, so the chapters start no
+/// derive: the pass still lists again after its volume derive, as a join can
+/// make files due.
+#[test]
+fn a_volume_derive_beside_a_chapter_under_its_bar_lists_again() {
+    let fixture = Fixture::new("match-pass-chapter-under-its-bar-lists-again");
+    let (library, paths) = a_volume_pair_beside_a_chapter(&fixture, 7);
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state =
+        test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting_steps(&events));
+
+    kicked(&state);
+
+    let (raw, en, chapter) = (&paths[RAW_V01], &paths[EN_V01], &paths[RAW_C001]);
+    assert!(
+        stored(&library)
+            .get(&pair_of(raw, en))
+            .is_some_and(|pair| pair.v >= BAR),
+        "the fixture: the volumes pair at the bar"
+    );
+    let figures: Vec<(String, String, Kind, f64, u32)> = (chapter_pairs(&library).into_values())
+        .map(|pair| {
+            (
+                pair.chapter,
+                pair.other,
+                pair.kind,
+                pair.c,
+                pair.chapter_slots,
+            )
+        })
+        .collect();
+    assert_eq!(
+        figures,
+        [(chapter.clone(), raw.clone(), Kind::Volume, 1.0, 7)],
+        "the fixture: the chapter's one pair, inside the raw on 7 slots"
+    );
+    assert_eq!(
+        *events.lock().expect("the events"),
+        ["listing", "derive", "listing"],
+        "one derive, and a listing after it"
+    );
 }
 
 /// With the chapter marks' table gone, the listing's chapter read fails: the
@@ -691,7 +1147,7 @@ fn a_volume_pair_at_the_bar_is_derived_before_a_chapter_is_looked_up() {
 #[test]
 fn a_chapter_read_that_fails_still_looks_the_volumes_up() {
     let fixture = Fixture::new("match-pass-chapter-read-fails");
-    let (library, paths) = a_volume_pair_beside_a_chapter(&fixture);
+    let (library, paths) = a_volume_pair_beside_a_chapter(&fixture, 20);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, noting(&seen));
     (library.conn())
@@ -1626,27 +2082,39 @@ fn a_pass_with_nothing_changed_looks_no_chapter_up_and_writes_nothing() {
         "the fixture: each chapter is marked"
     );
     for stage in ["a second pass", "a third"] {
-        let job = state.matches.job().map(|job| job.id);
-        let before = (changes(&library), marks(&library), chapter_pairs(&library));
-
-        kicked(&state);
-
-        assert_eq!(
-            taken(&seen),
-            Vec::<String>::new(),
-            "{stage}: nothing is looked up"
-        );
-        assert_eq!(
-            (changes(&library), marks(&library), chapter_pairs(&library)),
-            before,
-            "{stage}: nothing is written, and each mark and pair stands"
-        );
-        assert_eq!(
-            state.matches.job().map(|job| job.id),
-            job,
-            "{stage}: no job shows"
-        );
+        a_kick_looks_nothing_up_and_writes_nothing(&state, &library, &seen, stage);
     }
+}
+
+/// `state`'s pass kicked, noting each digest it looks up in `seen`: it looks
+/// nothing up, writes nothing, leaves each chapter mark and pair standing and
+/// shows no job. `stage` names the pass in each message.
+fn a_kick_looks_nothing_up_and_writes_nothing(
+    state: &Arc<ServeState>,
+    library: &Library,
+    seen: &Mutex<Vec<String>>,
+    stage: &str,
+) {
+    let job = state.matches.job().map(|job| job.id);
+    let before = (changes(library), marks(library), chapter_pairs(library));
+
+    kicked(state);
+
+    assert_eq!(
+        taken(seen),
+        Vec::<String>::new(),
+        "{stage}: nothing is looked up"
+    );
+    assert_eq!(
+        (changes(library), marks(library), chapter_pairs(library)),
+        before,
+        "{stage}: nothing is written, and each mark and pair stands"
+    );
+    assert_eq!(
+        state.matches.job().map(|job| job.id),
+        job,
+        "{stage}: no job shows"
+    );
 }
 
 /// Chapter 12 sits in volume 2 and VIZ's chapter 12 is a copy of it. VIZ's

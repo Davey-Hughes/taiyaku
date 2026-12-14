@@ -1293,6 +1293,97 @@ fn a_hand_numbered_chapter_entrys_chapter_takes_no_part() {
     assert_eq!(taking_part, [volume], "volume 1 alone, not the entry");
 }
 
+/// A chapter placed in a volume's work, alone in its edition there, is a
+/// chapter by its own reading (`copy_chapter`): it takes no part as a volume,
+/// where a lookup of another copy of it would find it among the volumes it
+/// asks. The volume's own file beside it does.
+#[test]
+fn a_chapter_alone_in_its_edition_of_a_volume_work_takes_no_part_as_a_volume() {
+    let dir = crate::tests::tempdir("participants-placed-chapter");
+    let s = dir.path().join("S");
+    crate::scan::tests::write_archive(&s.join("S - v02.cbz"), 3);
+    crate::scan::tests::write_archive(&s.join("S - c006.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = crate::scan::add_root(&conn, dir.path()).expect("adds the directory");
+    crate::scan::scan_root(&conn, &root).expect("walks it");
+    crate::derive::derive(&conn).expect("derives");
+    let path = |name: &str| s.join(name).to_string_lossy().into_owned();
+    let (volume_work, volume): (i64, String) = conn
+        .query_row(
+            "SELECT e.work_id, m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE m.path = ?1",
+            [path("S - v02.cbz")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("the fixture: v02 is a member");
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label, kind) VALUES (?1, 'fan', 'fan', 'fan')",
+        [volume_work],
+    )
+    .expect("adds an edition to v02's work");
+    let fan = conn.last_insert_rowid();
+    assert_eq!(
+        conn.execute(
+            "UPDATE member SET edition_id = ?1, ordinal = 0, copy_chapter = 1 WHERE path = ?2",
+            rusqlite::params![fan, path("S - c006.cbz")],
+        ),
+        Ok(1),
+        "places c006 in v02's work"
+    );
+    let held: Vec<(String, String, Option<bool>, String)> = conn
+        .prepare(
+            "SELECT e.key, m.path, m.copy_chapter, m.sha256 FROM member m
+               JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1 ORDER BY e.key, m.ordinal",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([volume_work], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect()
+        })
+        .expect("reads v02's work");
+    let chapter = held
+        .iter()
+        .find(|(key, ..)| key == "fan")
+        .map(|(.., digest)| digest.clone())
+        .expect("the fixture: the fan edition holds c006");
+    assert_eq!(
+        held,
+        [
+            (
+                "fan".to_owned(),
+                path("S - c006.cbz"),
+                Some(true),
+                chapter.clone()
+            ),
+            (
+                "raw".to_owned(),
+                path("S - v02.cbz"),
+                Some(false),
+                volume.clone()
+            ),
+        ],
+        "the fixture: v02's work holds raw = [v02] and fan = [c006], c006 a chapter"
+    );
+    for digest in [&volume, &chapter] {
+        plant_prints(&conn, digest, VERSION, "whole");
+    }
+
+    let taking_part: Vec<(String, i64, String)> = participants(&conn, VERSION)
+        .expect("lists the participants")
+        .into_iter()
+        .map(|p| (p.sha256, p.work_id, p.set_key))
+        .collect();
+
+    assert_eq!(
+        taking_part,
+        [(volume, volume_work, "raw".to_owned())],
+        "v02's own file alone, not the chapter placed beside it"
+    );
+}
+
 /// The lookup and the pair store know a file by its digest, so bytes two
 /// members hold take part once, as the first member's.
 #[test]

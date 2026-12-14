@@ -189,8 +189,14 @@ pub struct DeriveReport {
     pub works: usize,
     pub editions: usize,
     pub members: usize,
-    /// Chapters placed in their series' chapter entry, once per primary.
+    /// Chapters left in their series' chapter entry once placement by pages
+    /// is done, once per primary.
     pub chapters_in_entries: usize,
+    /// Chapters placed in a volume by their pages, as a member or a spare,
+    /// once per primary (`placement::place_chapters`). Counted on every
+    /// derive, as [`Self::joined`] is: a placement is a standing fact of the
+    /// files and their pairs, made anew each derive.
+    pub chapters_by_pages: usize,
     /// Chapters placed with their named volume, once per primary, even
     /// when kept as a spare of the whole volume.
     pub chapters_by_name: usize,
@@ -936,7 +942,10 @@ fn derive_in(
         moved,
         unmeasured,
     } = copy_sets::pick(conn, groups, frozen, watch, mode, &mut report)?;
-    let (mut groups, joined) = joins::apply(conn, groups, &moved, &mut report)?;
+    let (groups, joined) = joins::apply(conn, groups, &moved, &mut report)?;
+    // After the joins: a volume can join another spelling's work, and a
+    // chapter anchored in it goes where its file ends up.
+    let mut groups = placement::place_chapters(conn, groups, setup, &mut report)?;
     // Of every group placed, written by this pass or not: `held_work` leaves a
     // row whose content another group claims, or that holds another group's
     // file, and a group an early pass leaves still claims its content and
@@ -1898,6 +1907,11 @@ struct Candidate {
     /// read from a name, by a seeded rule or one written by hand, is what
     /// content overrules (spec §4 of the volume-joins design).
     held_by_rule: bool,
+    /// The volume a loose chapter's name reads, `None` off a loose chapter.
+    /// It never places the chapter, which its pages do, and breaks only a
+    /// tie of them: two volumes its pages pair with at one best C
+    /// ([`placement`]; names break ties, §4 of the chapters design).
+    volume_hint: Option<f64>,
     /// The stored pair that brought this entry into another group's work
     /// ([`joins::apply`]), which [`write_joined_by`] writes onto its edition.
     joined_by: Option<i64>,
@@ -2706,11 +2720,12 @@ fn classify(
         Some(place) => chapter_entry::number(place),
         None => resolved.chapter,
     };
-    // A loose chapter's volume is no group's: the entry is its series' alone.
-    let (volume, through) = if loose {
-        (None, None)
+    // A loose chapter's volume is no group's: the entry is its series' alone,
+    // and the volume its name reads only breaks a tie of its pages.
+    let (volume, through, volume_hint) = if loose {
+        (None, None, resolved.volume)
     } else {
-        (resolved.volume, resolved.through())
+        (resolved.volume, resolved.through(), None)
     };
     // A series no capture decided came from a rule's literal `set_series`;
     // an entry in no series has no series to hold it in.
@@ -2739,6 +2754,7 @@ fn classify(
             spares: Vec::new(),
             frozen: into.frozen.contains(&root.id),
             held_by_rule,
+            volume_hint,
             joined_by: None,
         },
         series,
@@ -2960,6 +2976,8 @@ fn place(
         };
         // A byte alias has no placement of its own. A named join does,
         // whether the copy pick shows that chapter or keeps it as a spare.
+        // Placement by pages takes a chapter it moves out of the entry's
+        // count (`placement::place_chapters`).
         report.chapters_in_entries += usize::from(entry);
         report.chapters_by_name += usize::from(by_name);
         let group = groups.entry(key).or_insert_with(|| Group {
@@ -6519,10 +6537,17 @@ pub use fill::{Cadence, derive_filling, derive_filling_at};
 mod copy_sets;
 mod fill;
 mod joins;
+mod placement;
 mod reading;
 
 #[cfg(test)]
 mod chapter_tests;
+// What the copies list's tests of a chapter placed by its pages are built on,
+// so they read placement's own fixture and pair rather than copies of them.
+#[cfg(test)]
+pub(crate) use chapter_tests::{matching_off, shelved_in};
+#[cfg(test)]
+pub(crate) use placement::tests::{beside_its_volume, volume_pair};
 #[cfg(test)]
 mod tachidesk_tests;
 #[cfg(test)]

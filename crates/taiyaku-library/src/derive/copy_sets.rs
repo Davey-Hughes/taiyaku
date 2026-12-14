@@ -116,10 +116,7 @@ pub(super) fn pick(
     mode: Mode,
     report: &mut DeriveReport,
 ) -> Result<Picked, String> {
-    let mut known = Known {
-        heights: crate::copies::heights(conn)?,
-        picks: crate::copies::picks(conn)?,
-    };
+    let mut known = Known::read(conn)?;
     let reach = Reach::read(conn)?;
     let linked = by_content(conn, &mut groups)?;
     if mode == Mode::Full && !linked.grown.is_empty() {
@@ -133,86 +130,176 @@ pub(super) fn pick(
         super::measure_heights(conn, grown, frozen, watch, report)?;
         known.heights = crate::copies::heights(conn)?;
     }
+    let reading = Reading {
+        known,
+        reach,
+        linked,
+        frozen,
+    };
     let mut unmeasured: HashSet<String> = HashSet::new();
     for group in groups.values_mut() {
         let mut taken: BTreeSet<String> = group.editions.keys().cloned().collect();
-        let mut apart: Vec<(String, Vec<Candidate>)> = Vec::new();
-        for (key, candidates) in &mut group.editions {
-            let copies = copies_of(candidates);
-            if copies.len() < 2 {
-                continue;
-            }
-            if waits_on_height(candidates, &copies, &known, frozen) {
-                unmeasured.extend(candidates.iter().map(|candidate| candidate.path.clone()));
-            }
-            let stays =
-                |shown: usize, copy: usize| reach.spare(candidates, &copies[shown], &copies[copy]);
-            let Ordered {
-                order,
-                by,
-                automatic,
-            } = order_of(conn, key, candidates, &copies, &known, frozen, &stays)?;
-            // Named before `show` files the copies away from `candidates`.
-            if let Some(&first) = automatic.and_then(|copy| copies[copy].first()) {
-                group
-                    .automatic
-                    .insert(key.clone(), candidates[first].sha256.clone());
-            }
-            let apart_here: HashSet<usize> = match order.split_first() {
-                Some((&shown, rest)) => rest
-                    .iter()
-                    .copied()
-                    .filter(|&copy| !stays(shown, copy))
-                    .collect(),
-                None => HashSet::new(),
-            };
-            let editions = show(candidates, &copies, &order, &linked, |copy| {
-                apart_here.contains(&copy)
-            });
-            let stored = if editions.is_empty() {
-                Vec::new()
-            } else {
-                let (held, stored) = stored_keys(conn, key, candidates, &editions)?;
-                taken.extend(held);
-                stored
-            };
-            // Each copy keeps the key it was shown under while it stays apart,
-            // so one gone or picked moves no other copy's readers; claimed
-            // first, so the copies new to a key of their own skip them.
-            let mut kept: Vec<Option<String>> = Vec::with_capacity(editions.len());
-            for own in stored {
-                kept.push(own.filter(|own| !taken.contains(own)));
-                if let Some(Some(own)) = kept.last() {
-                    taken.insert(own.clone());
-                }
-            }
-            for (edition, own) in editions.into_iter().zip(kept) {
-                let own = own.unwrap_or_else(|| {
-                    let own = next_key(key, &taken);
-                    taken.insert(own.clone());
-                    own
-                });
-                group.copy_of.insert(own.clone(), key.clone());
-                apart.push((own, edition));
-            }
-            if let Some(by) = by {
-                group.shown_by.insert(key.clone(), by);
-            }
+        // The keys before any copy leaves as an edition of its own: such an
+        // edition holds one copy, so there is nothing in it to pick.
+        let keys: Vec<String> = taken.iter().cloned().collect();
+        for key in &keys {
+            unmeasured.extend(pick_edition(
+                conn, &reading, group, key, &mut taken, report,
+            )?);
         }
-        for (own, edition) in apart {
-            report.copy_editions += 1;
-            group.editions.insert(own, edition);
-        }
-        for candidates in group.editions.values() {
-            report.merged += candidates.len().saturating_sub(1);
-            report.spares += candidates.iter().map(|c| c.spares.len()).sum::<usize>();
-        }
+        let (merged, spares) = counted(group);
+        report.merged += merged;
+        report.spares += spares;
     }
     Ok(Picked {
         groups,
-        moved: linked.moved,
+        moved: reading.linked.moved,
         unmeasured,
     })
+}
+
+/// What `group` counts toward [`DeriveReport::merged`] and
+/// [`DeriveReport::spares`]: the files each edition shows beyond its first,
+/// and the spares it holds.
+pub(super) fn counted(group: &Group) -> (usize, usize) {
+    group
+        .editions
+        .values()
+        .fold((0, 0), |(merged, spares), candidates| {
+            (
+                merged + candidates.len().saturating_sub(1),
+                spares + candidates.iter().map(|c| c.spares.len()).sum::<usize>(),
+            )
+        })
+}
+
+/// What the pick of an edition reads beyond its group: the store's word on
+/// each copy, the libraries reaching each directory, the pairs [`by_content`]
+/// applied, and the directories read frozen. The pick reads it once per
+/// derive; placement reads its own, linking no copies
+/// ([`Reading::unlinked`]), as a volume pair scored no chapter's pages.
+pub(super) struct Reading<'f> {
+    known: Known,
+    reach: Reach,
+    linked: Linked,
+    frozen: &'f HashSet<i64>,
+}
+
+impl<'f> Reading<'f> {
+    /// What a pick reads where no stored pair links copies, so each copy it
+    /// files beside the shown one is a spare by name.
+    ///
+    /// # Errors
+    ///
+    /// If the store refuses a read.
+    pub(super) fn unlinked(conn: &Connection, frozen: &'f HashSet<i64>) -> Result<Self, String> {
+        Ok(Self {
+            known: Known::read(conn)?,
+            reach: Reach::read(conn)?,
+            linked: Linked::default(),
+            frozen,
+        })
+    }
+}
+
+/// Show one copy of `group`'s edition `key` where it holds two or more, and
+/// file the rest as spares of its first file, or as editions of their own
+/// under keys `taken` does not hold, which it then holds, counting those
+/// editions in `report`. Why the edition shows its copy, and which copy
+/// Automatic would show, are named only where no pick of it has named them.
+/// Answers the path of each of the edition's files where its order waits on a
+/// page height the store lacks ([`waits_on_height`]), and none otherwise.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(super) fn pick_edition(
+    conn: &Connection,
+    reading: &Reading<'_>,
+    group: &mut Group,
+    key: &str,
+    taken: &mut BTreeSet<String>,
+    report: &mut DeriveReport,
+) -> Result<Vec<String>, String> {
+    let Reading {
+        known,
+        reach,
+        linked,
+        frozen,
+    } = reading;
+    let Some(candidates) = group.editions.get_mut(key) else {
+        return Ok(Vec::new());
+    };
+    let copies = copies_of(candidates);
+    if copies.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let waiting = if waits_on_height(candidates, &copies, known, frozen) {
+        candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let stays = |shown: usize, copy: usize| reach.spare(candidates, &copies[shown], &copies[copy]);
+    let Ordered {
+        order,
+        by,
+        automatic,
+    } = order_of(conn, key, candidates, &copies, known, frozen, &stays)?;
+    // Named before `show` files the copies away from `candidates`. A pick
+    // already run on this edition (a placement runs one again) named it from
+    // the whole set: its other copies are spares by now, and the steps over
+    // the copy it shows would name the picked copy Automatic.
+    if let Some(&first) = automatic.and_then(|copy| copies[copy].first()) {
+        group
+            .automatic
+            .entry(key.to_owned())
+            .or_insert_with(|| candidates[first].sha256.clone());
+    }
+    let apart_here: HashSet<usize> = match order.split_first() {
+        Some((&shown, rest)) => rest
+            .iter()
+            .copied()
+            .filter(|&copy| !stays(shown, copy))
+            .collect(),
+        None => HashSet::new(),
+    };
+    let editions = show(candidates, &copies, &order, linked, |copy| {
+        apart_here.contains(&copy)
+    });
+    let stored = if editions.is_empty() {
+        Vec::new()
+    } else {
+        let (held, stored) = stored_keys(conn, key, candidates, &editions)?;
+        taken.extend(held);
+        stored
+    };
+    // Each copy keeps the key it was shown under while it stays apart, so one
+    // gone or picked moves no other copy's readers; claimed first, so the
+    // copies new to a key of their own skip them.
+    let mut kept: Vec<Option<String>> = Vec::with_capacity(editions.len());
+    for own in stored {
+        kept.push(own.filter(|own| !taken.contains(own)));
+        if let Some(Some(own)) = kept.last() {
+            taken.insert(own.clone());
+        }
+    }
+    for (edition, own) in editions.into_iter().zip(kept) {
+        let own = own.unwrap_or_else(|| {
+            let own = next_key(key, taken);
+            taken.insert(own.clone());
+            own
+        });
+        group.copy_of.insert(own.clone(), key.to_owned());
+        report.copy_editions += 1;
+        group.editions.insert(own, edition);
+    }
+    if let Some(by) = by {
+        group.shown_by.entry(key.to_owned()).or_insert(by);
+    }
+    Ok(waiting)
 }
 
 /// What [`pick`] answers.
@@ -739,6 +826,15 @@ fn stored_keys(
 struct Known {
     heights: HashMap<String, Option<u32>>,
     picks: BTreeMap<String, i64>,
+}
+
+impl Known {
+    fn read(conn: &Connection) -> Result<Self, String> {
+        Ok(Self {
+            heights: crate::copies::heights(conn)?,
+            picks: crate::copies::picks(conn)?,
+        })
+    }
 }
 
 /// What §3 orders one copy by.

@@ -430,14 +430,19 @@ export function DeriveSection({
           n={derive.unrecognised_kinds}
         />
         <Count
-          field="chapters_in_entries"
-          label="Chapters in their series' chapter entry"
-          n={derive.chapters_in_entries}
+          field="chapters_by_pages"
+          label="Chapters placed in a volume by their pages"
+          n={derive.chapters_by_pages}
         />
         <Count
           field="chapters_by_name"
           label="Chapters joined to their volume by name"
           n={derive.chapters_by_name}
+        />
+        <Count
+          field="chapters_in_entries"
+          label="Chapters left in their series' chapter entry"
+          n={derive.chapters_in_entries}
         />
         <Count
           field="tachidesk_thumbnails"

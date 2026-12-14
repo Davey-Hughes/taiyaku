@@ -27,6 +27,7 @@ import { Refusal } from './Refusal'
 import {
   AUTOMATIC,
   copyGroupOf,
+  holdsSpare,
   type Landing,
   type PanelState,
 } from './volumePanel'
@@ -133,7 +134,7 @@ interface Marked {
   mark: ContentMatch
 }
 
-/** An edition whose copies the panel lists: one holding a spare. */
+/** An edition whose copies the panel lists: one holding a spare, or a chapter and none. */
 type WithCopies = EditionCard & { copies: CopyCard[] }
 
 /** An edition of a set whose copies are each an edition of their own. */
@@ -207,10 +208,16 @@ function factsOf(c: CopyCard): string {
 /**
  * How a copy came to its edition. One by content that no pair of its own
  * scored came in with the set another file's pair linked, so it carries no
- * score: the pair is not its own.
+ * score: the pair is not its own. A chapter found by its name whose pages
+ * place it here says so, with its C; a set's card never does.
  */
-function foundBy(c: Pick<CopyCard, 'how' | 'pair'>): string {
-  if (c.how === 'name') return 'Found by its name'
+function foundBy(
+  c: Pick<CopyCard, 'how' | 'pair'> & Partial<Pick<CopyCard, 'placed'>>,
+): string {
+  if (c.how === 'name')
+    return c.placed == null
+      ? 'Found by its name'
+      : `Placed by its pages · ${c.placed.c.toFixed(2)}`
   if (c.how === 'bytes') return 'Same bytes as the shown copy'
   return c.pair === null
     ? 'Came in with its set'
@@ -238,14 +245,18 @@ function shortName(path: string, others: string[]): string {
   return path
 }
 
-/** One row of a group of copies to choose from. */
-interface ChoiceRow {
+/** One row of an edition's copies. */
+interface CopyRow {
   /** The row's file: what it is keyed and named by. */
   path: string
   /** Its bytes, which a pick names and the thumbnail is read by. */
   sha256: string
   facts: ReactNode
   how: string
+}
+
+/** One row of a group of copies to choose from. */
+interface ChoiceRow extends CopyRow {
   /** A file of the copy shown under the key the pick decides. */
   shown: boolean
   /**
@@ -254,6 +265,59 @@ interface ChoiceRow {
    * not a path, so it would be the same choice twice.
    */
   choice?: { key: string; picked: boolean }
+}
+
+/**
+ * A copy's first page, its path, its facts and how it came to the work, each
+ * line's id made from `at`, so a radio can be named and described by them.
+ */
+function CopyBody({ row, at }: { row: CopyRow; at: string }) {
+  return (
+    <>
+      <img
+        className="copy-thumb"
+        src={copyThumb(row.sha256)}
+        alt=""
+        loading="lazy"
+      />
+      <span className="copy-text">
+        <span className="copy-path" id={`${at}-path`}>
+          <PathWithBreaks path={row.path} />
+        </span>
+        <span className="copy-facts" id={`${at}-facts`}>
+          {row.facts}
+        </span>
+        <span className="copy-how" id={`${at}-how`}>
+          {row.how}
+        </span>
+      </span>
+    </>
+  )
+}
+
+/**
+ * An edition's files where it holds no spare, so there is no copy to choose:
+ * one plain list, with no radio, no Automatic and nothing to save. Only an
+ * edition holding a chapter is sent its files so, and each row says how its
+ * chapter came to the volume, its pages' placement among them. Every file
+ * is shown, so none stands out by weight as a group's shown copy does.
+ */
+function CopyList({ legend, rows }: { legend: ReactNode; rows: CopyRow[] }) {
+  const id = useId()
+  return (
+    <fieldset className="copies copy-list">
+      <legend>{legend}</legend>
+      <ol>
+        {rows.map((row, i) => (
+          <li key={row.path} className="copy">
+            <span className="copy-body">
+              <CopyBody row={row} at={`${id}-${i}`} />
+            </span>
+          </li>
+        ))}
+      </ol>
+    </fieldset>
+  )
 }
 
 /**
@@ -315,27 +379,7 @@ function CopyChoices({
       <ol>
         {rows.map((row, i) => {
           const at = `${id}-${i}`
-          const body = (
-            <>
-              <img
-                className="copy-thumb"
-                src={copyThumb(row.sha256)}
-                alt=""
-                loading="lazy"
-              />
-              <span className="copy-text">
-                <span className="copy-path" id={`${at}-path`}>
-                  <PathWithBreaks path={row.path} />
-                </span>
-                <span className="copy-facts" id={`${at}-facts`}>
-                  {row.facts}
-                </span>
-                <span className="copy-how" id={`${at}-how`}>
-                  {row.how}
-                </span>
-              </span>
-            </>
-          )
+          const body = <CopyBody row={row} at={at} />
           return (
             <li
               key={row.path}
@@ -454,11 +498,12 @@ function setsOf(editions: EditionCard[]): { key: string; editions: InSet[] }[] {
 /**
  * A volume's content matches and copies, an administrator's (spec §6, copies
  * spec §8): each linked edition's score and its one Split, one Undo per Split
- * that kept the volume apart, and the choice of shown copy, one radio group
- * for each edition's copies and one for each set of copy editions. Each press
- * derives the whole store, so `onAnswer` reads the views drawn and the
- * volume again. One press out at a time, held by a ref too: the hold is
- * drawn only after a render, and two presses inside one would send twice.
+ * that kept the volume apart, a radio group of copies for each edition
+ * holding a spare and each set of copy editions, and a list with no choice
+ * for an edition of chapters holding none. Each press derives the whole store,
+ * so `onAnswer` reads the views drawn and the volume again. One press out at a
+ * time, held by a ref too: the hold is drawn only after a render, and two
+ * presses inside one would send twice.
  */
 function MatchMarks({
   slug,
@@ -620,6 +665,23 @@ function MatchMarks({
         </ul>
       )}
       {withCopies.map((e) => {
+        if (!holdsSpare(e.copies))
+          return (
+            <CopyList
+              key={e.key}
+              legend={
+                <>
+                  Chapters in <span className="pair">{e.key}</span>
+                </>
+              }
+              rows={e.copies.map((c) => ({
+                path: c.path,
+                sha256: c.sha256,
+                facts: factsOf(c),
+                how: foundBy(c),
+              }))}
+            />
+          )
         const shown = e.copies.find((c) => c.shown)?.sha256
         const picked = e.copies.some((c) => c.picked)
         const seen = new Set<string>()

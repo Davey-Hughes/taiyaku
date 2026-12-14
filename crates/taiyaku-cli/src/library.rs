@@ -929,9 +929,9 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 ///
 /// `series`/`works`/`editions`/`members` print unconditionally — a library that genuinely
 /// derived nothing is exactly as informative a zero as any other.
-/// `chapters_in_entries`, `chapters_by_name` and `tachidesk_thumbnails` print only
-/// when non-zero, and so do `unreadable` (with [`unreadable_causes`]), `suppressed`, `rekeyed`,
-/// `kept_editions`, `merged`, `spares`, `retired_editions`, `unretired_editions`,
+/// `chapters_in_entries`, `chapters_by_pages`, `chapters_by_name` and `tachidesk_thumbnails`
+/// print only when non-zero, and so do `unreadable` (with [`unreadable_causes`]), `suppressed`,
+/// `rekeyed`, `kept_editions`, `merged`, `spares`, `retired_editions`, `unretired_editions`,
 /// `dropped_page_flags`, `dropped_alignments`, `unrecognised_kinds`, `emptied_works` and
 /// `moved_editions` (with what their folds and moves wrote, what stopped existing, what
 /// they dropped as a copy the target held identically, and what they discarded),
@@ -981,8 +981,15 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
     if report.chapters_in_entries > 0 {
         let _ = write!(
             line,
-            ", {} chapters in their series' chapter entry",
+            ", {} chapters left in their series' chapter entry",
             report.chapters_in_entries
+        );
+    }
+    if report.chapters_by_pages > 0 {
+        let _ = write!(
+            line,
+            ", {} chapters placed in a volume by their pages",
+            report.chapters_by_pages
         );
     }
     if report.chapters_by_name > 0 {

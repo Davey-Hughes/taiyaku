@@ -4225,6 +4225,100 @@ fn a_hand_series_only_the_folded_work_holds_is_carried_onto_the_target() {
     );
 }
 
+/// **A chapter entry carries none of its hand values into a volume's work**,
+/// though the volume holds none of its own: a hand title, number and series
+/// on an entry name the entry. Into another entry the same three carry, as
+/// every other fold's do.
+#[test]
+fn a_chapter_entry_carries_its_hand_values_into_an_entry_and_none_into_a_volume() {
+    let mut found = Vec::new();
+    for into in ["volume", "entry"] {
+        let (conn, from_work, into_work) = folded_pair();
+        seed_series(&conn, 10, "Derived");
+        seed_series(&conn, 20, "Placed By Hand");
+        let shape = if into == "volume" {
+            "volume = 1.0"
+        } else {
+            "chapter_entry = 1"
+        };
+        conn.execute(
+            &format!("UPDATE work SET series_id = 10, {shape} WHERE id = ?1"),
+            [into_work],
+        )
+        .expect("the target as its derive made it");
+        conn.execute(
+            "UPDATE work SET chapter_entry = 1, title_hand = 'By Hand', title = 'By Hand',
+                    volume_hand = 7.0, volume = 7.0, series_id_hand = 20, series_id = 20
+              WHERE id = ?1",
+            [from_work],
+        )
+        .expect("an admin's title, number and series on the entry");
+        conn.execute(
+            "INSERT INTO migrated_document (work_id, document, absorbed) VALUES (?1, 'library', 1)",
+            [from_work],
+        )
+        .expect("the entry's armed marker");
+
+        let moved = folded(&conn, from_work, into_work);
+
+        let target: (
+            Option<String>,
+            String,
+            Option<f64>,
+            Option<f64>,
+            Option<i64>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT title_hand, title, volume_hand, volume, series_id_hand, series_id
+                   FROM work WHERE id = ?1",
+                [into_work],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .expect("the target");
+        found.push((
+            into,
+            target,
+            moved.hand_carried,
+            library_marker(&conn, into_work),
+        ));
+    }
+    assert_eq!(
+        found,
+        [
+            (
+                "volume",
+                (None, "target".to_owned(), None, Some(1.0), None, 10),
+                0,
+                None
+            ),
+            (
+                "entry",
+                (
+                    Some("By Hand".to_owned()),
+                    "By Hand".to_owned(),
+                    Some(7.0),
+                    Some(7.0),
+                    Some(20),
+                    20
+                ),
+                3,
+                Some(true)
+            ),
+        ],
+        "the volume keeps its own values; the entry takes the folded entry's"
+    );
+}
+
 /// **Two different answers about one work are refused, each of the three, and
 /// the refusal writes nothing.** Every table the fold writes raises on a write
 /// before the call, because a refusal rolls back and a write made before it

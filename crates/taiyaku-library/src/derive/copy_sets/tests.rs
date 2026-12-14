@@ -2126,6 +2126,7 @@ fn a_file(digest: &str, path: &str) -> Candidate {
         spares: Vec::new(),
         frozen: false,
         held_by_rule: false,
+        volume_hint: None,
         joined_by: None,
     }
 }

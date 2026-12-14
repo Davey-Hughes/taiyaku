@@ -10,6 +10,7 @@ export const emptyDerive: Derived = {
   editions: 0,
   members: 0,
   chapters_in_entries: 0,
+  chapters_by_pages: 0,
   chapters_by_name: 0,
   tachidesk_thumbnails: 0,
   unreadable: {
