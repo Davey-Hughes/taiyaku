@@ -894,20 +894,55 @@ struct OPDSClientTests {
     // MARK: - 8. Task Cancellation Propagates During Catalog Crawl
 
     @Test func testCatalogCrawlPropagatesTaskCancellation() async throws {
-        let rootJSON = """
+        let rootWithTwoChildrenJSON = """
         {
           "metadata": { "title": "Series List" },
           "navigation": [
             { "title": "Series One", "href": "/opds/v2/series/s1", "type": "application/opds+json" },
-            { "title": "Series Two", "href": "/opds/v2/series/s2", "type": "application/opds+json" },
-            { "title": "Series Three", "href": "/opds/v2/series/s3", "type": "application/opds+json" }
+            { "title": "Series Two", "href": "/opds/v2/series/s2", "type": "application/opds+json" }
           ]
         }
         """
 
-        let s1JSON = """
+        let rootWithOneChildJSON = """
+        {
+          "metadata": { "title": "Series List" },
+          "navigation": [
+            { "title": "Series One", "href": "/opds/v2/series/s1", "type": "application/opds+json" }
+          ]
+        }
+        """
+
+        let s2WithFollowupsJSON = """
+        {
+          "metadata": { "title": "Series Two" },
+          "links": [
+            { "rel": "next", "href": "/opds/v2/series/s2?page=2", "type": "application/opds+json" }
+          ],
+          "navigation": [
+            { "title": "Series Two Sub", "href": "/opds/v2/series/s2/sub", "type": "application/opds+json" }
+          ],
+          "publications": [
+            {
+              "metadata": { "identifier": "b2", "title": "Series Two Vol. 1" },
+              "links": [
+                { "rel": "http://opds-spec.org/acquisition", "href": "/books/b2.cbz", "type": "application/vnd.comicbook+zip" }
+              ]
+            }
+          ]
+        }
+        """
+
+        let s1WithFollowupsJSON = """
         {
           "metadata": { "title": "Series One" },
+          "links": [
+            { "rel": "next", "href": "/opds/v2/series/s1?page=2", "type": "application/opds+json" }
+          ],
+          "navigation": [
+            { "title": "Series Two", "href": "/opds/v2/series/s2", "type": "application/opds+json" },
+            { "title": "Series Three", "href": "/opds/v2/series/s3", "type": "application/opds+json" }
+          ],
           "publications": [
             {
               "metadata": { "identifier": "b1", "title": "Series One Vol. 1" },
@@ -919,12 +954,14 @@ struct OPDSClientTests {
         }
         """
 
-        // Case A: Child fetch fails with URLError(.cancelled) -> must propagate and stop crawling.
+        // Case A: Child fetch fails with URLError(.cancelled) -> must propagate and stop
+        // crawling before any sibling follow-up pages or nested child feeds.
         let visitedA = LockedBox<[String]>([])
         let (sessionA, hostA, cleanupA) = makeMockSession { request in
             let url = try #require(request.url)
-            visitedA.modify { $0.append(url.path) }
-            switch url.path {
+            let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+            visitedA.modify { $0.append(pathAndQuery) }
+            switch pathAndQuery {
             case "/opds/v2/series":
                 let response = HTTPURLResponse(
                     url: url,
@@ -932,11 +969,19 @@ struct OPDSClientTests {
                     httpVersion: nil,
                     headerFields: ["Content-Type": "application/opds+json"]
                 )!
-                return (response, Data(rootJSON.utf8))
+                return (response, Data(rootWithTwoChildrenJSON.utf8))
             case "/opds/v2/series/s1":
                 throw URLError(.cancelled)
+            case "/opds/v2/series/s2":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(s2WithFollowupsJSON.utf8))
             default:
-                Issue.record("Crawl should have stopped on cancellation before requesting \(url.path)")
+                Issue.record("Crawl should have stopped on cancellation before requesting \(pathAndQuery)")
                 let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
                 return (response, Data())
             }
@@ -956,15 +1001,20 @@ struct OPDSClientTests {
         } catch is CancellationError {
             // Also acceptable if URLSession maps cancellation to CancellationError.
         }
-        #expect(visitedA.get() == ["/opds/v2/series", "/opds/v2/series/s1"])
+        #expect(visitedA.get().contains("/opds/v2/series"))
+        #expect(visitedA.get().contains("/opds/v2/series/s1"))
+        #expect(!visitedA.get().contains("/opds/v2/series/s2?page=2"))
+        #expect(!visitedA.get().contains("/opds/v2/series/s2/sub"))
 
-        // Case B: Parent Task is cancelled mid-crawl -> Task.checkCancellation stops before s2.
+        // Case B: Parent Task is cancelled mid-crawl -> Task.checkCancellation stops before
+        // s1's next page or nested children s2/s3.
         let visitedB = LockedBox<[String]>([])
         let taskHandle = LockedBox<Task<(series: [Series], volumes: [Volume], editions: [Edition]), Error>?>(nil)
         let (sessionB, hostB, cleanupB) = makeMockSession { request in
             let url = try #require(request.url)
-            visitedB.modify { $0.append(url.path) }
-            switch url.path {
+            let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+            visitedB.modify { $0.append(pathAndQuery) }
+            switch pathAndQuery {
             case "/opds/v2/series":
                 let response = HTTPURLResponse(
                     url: url,
@@ -972,7 +1022,7 @@ struct OPDSClientTests {
                     httpVersion: nil,
                     headerFields: ["Content-Type": "application/opds+json"]
                 )!
-                return (response, Data(rootJSON.utf8))
+                return (response, Data(rootWithOneChildJSON.utf8))
             case "/opds/v2/series/s1":
                 taskHandle.get()?.cancel()
                 let response = HTTPURLResponse(
@@ -981,9 +1031,9 @@ struct OPDSClientTests {
                     httpVersion: nil,
                     headerFields: ["Content-Type": "application/opds+json"]
                 )!
-                return (response, Data(s1JSON.utf8))
+                return (response, Data(s1WithFollowupsJSON.utf8))
             default:
-                Issue.record("Cancelled crawl should not request \(url.path)")
+                Issue.record("Cancelled crawl should not request \(pathAndQuery)")
                 let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
                 return (response, Data())
             }
@@ -1012,6 +1062,7 @@ struct OPDSClientTests {
         } catch let urlError as URLError where urlError.code == .cancelled {
             // Also expected if cancellation landed during URLSession.data
         }
+        #expect(!visitedB.get().contains("/opds/v2/series/s1?page=2"))
         #expect(!visitedB.get().contains("/opds/v2/series/s2"))
         #expect(!visitedB.get().contains("/opds/v2/series/s3"))
     }
@@ -1283,6 +1334,278 @@ struct OPDSClientTests {
         #expect(!missingStream.localizedDescription.contains("OPDSError"))
     }
 
+    // MARK: - 12. Parallel Child-Feed Crawl, No-Cache Policy & Standalone Book Normalization
+
+    @Test func testParallelChildFeedCrawlDeterministicBoundedAndNoCache() async throws {
+        let childCount = 12
+        let navEntries = (1...childCount).map { idx -> String in
+            let padded = String(format: "%02d", idx)
+            return """
+            { "title": "Series \(padded)", "href": "/opds/v2/series/s\(padded)", "type": "application/opds+json" }
+            """
+        }.joined(separator: ",\n            ")
+
+        let rootJSON = """
+        {
+          "metadata": { "title": "All Series" },
+          "navigation": [
+            \(navEntries)
+          ]
+        }
+        """
+
+        let manifestJSON = """
+        {
+          "metadata": { "identifier": "manifest-book-1", "title": "Manifest Book 1", "numberOfPages": 1 },
+          "readingOrder": [
+            { "href": "/pages/0.jpg", "type": "image/jpeg", "width": 800, "height": 1200 }
+          ]
+        }
+        """
+
+        let concurrencyStats = LockedBox<(current: Int, peak: Int)>((0, 0))
+        let observedCachePolicies = LockedBox<[URLRequest.CachePolicy]>([])
+        let requestedPaths = LockedBox<[String]>([])
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            observedCachePolicies.modify { $0.append(request.cachePolicy) }
+            requestedPaths.modify { $0.append(url.path) }
+
+            if url.path == "/opds/v2/series" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(rootJSON.utf8))
+            }
+
+            if url.path == "/opds/v2/books/1/manifest" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds-publication+json"]
+                )!
+                return (response, Data(manifestJSON.utf8))
+            }
+
+            if url.path.hasPrefix("/opds/v2/series/s"),
+               let number = Int(url.path.dropFirst("/opds/v2/series/s".count))
+            {
+                concurrencyStats.modify { stats in
+                    stats.current += 1
+                    if stats.current > stats.peak {
+                        stats.peak = stats.current
+                    }
+                }
+                defer {
+                    concurrencyStats.modify { $0.current -= 1 }
+                }
+
+                // Deliberately invert latency so later children finish before earlier ones.
+                let delaySeconds = 0.015 + Double(childCount - number) * 0.004
+                Thread.sleep(forTimeInterval: delaySeconds)
+
+                let padded = String(format: "%02d", number)
+                let childJSON = """
+                {
+                  "metadata": { "title": "Series \(padded)" },
+                  "publications": [
+                    {
+                      "metadata": {
+                        "identifier": "book-\(padded)-1",
+                        "title": "Series \(padded) Vol. 1",
+                        "numberOfPages": 180,
+                        "belongsTo": {
+                          "series": {
+                            "name": "Series \(padded)",
+                            "identifier": "series-\(padded)",
+                            "position": 1
+                          }
+                        }
+                      },
+                      "links": [
+                        {
+                          "rel": "http://opds-spec.org/acquisition",
+                          "href": "/books/\(padded)-1.cbz",
+                          "type": "application/vnd.comicbook+zip"
+                        }
+                      ]
+                    }
+                  ]
+                }
+                """
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(childJSON.utf8))
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let rootURL = URL(string: "https://\(host)/opds/v2/series")!
+        let expectedTitles = (1...childCount).map { String(format: "Series %02d", $0) }
+
+        let run1 = try await adapter.buildLibraryIndex(rootURL: rootURL, sourceID: "komga-par", authHeader: nil)
+        let run2 = try await adapter.buildLibraryIndex(rootURL: rootURL, sourceID: "komga-par", authHeader: nil)
+        _ = try await adapter.fetchPublicationManifest(
+            url: URL(string: "https://\(host)/opds/v2/books/1/manifest")!,
+            authHeader: nil
+        )
+
+        let stats = concurrencyStats.get()
+        #expect(stats.peak > 1)
+        #expect(stats.peak <= 6)
+        #expect(run1.series.map(\.title) == expectedTitles)
+        #expect(run2.series.map(\.title) == expectedTitles)
+        #expect(run1.series.map(\.id) == run2.series.map(\.id))
+        #expect(run1.volumes.map(\.id) == run2.volumes.map(\.id))
+
+        let policies = observedCachePolicies.get()
+        #expect(!policies.isEmpty)
+        #expect(policies.allSatisfy { $0 == .reloadIgnoringLocalCacheData })
+
+        // Verify maxFeeds cap is strictly respected during bounded-concurrency crawl.
+        requestedPaths.set([])
+        let cappedAdapter = OPDSAdapter(session: session, maxFeeds: 5)
+        let capped = try await cappedAdapter.buildLibraryIndex(rootURL: rootURL, sourceID: "komga-cap", authHeader: nil)
+        #expect(requestedPaths.get().count == 5)
+        #expect(capped.series.count == 4)
+        #expect(capped.series.map(\.title) == Array(expectedTitles.prefix(4)))
+
+        // Verify 401 unauthorized propagates immediately from a child feed task.
+        let (unauthSession, unauthHost, unauthCleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            if url.path == "/opds/v2/series" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/opds+json"]
+                )!
+                return (response, Data(rootJSON.utf8))
+            }
+            if url.path == "/opds/v2/series/s03" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 401,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (response, Data())
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+            let emptyFeed = #"{"metadata":{"title":"Child"},"publications":[]}"#
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/opds+json"]
+            )!
+            return (response, Data(emptyFeed.utf8))
+        }
+        defer { unauthCleanup() }
+
+        let unauthAdapter = OPDSAdapter(session: unauthSession)
+        await #expect(throws: OPDSError.unauthorized) {
+            _ = try await unauthAdapter.buildLibraryIndex(
+                rootURL: URL(string: "https://\(unauthHost)/opds/v2/series")!,
+                sourceID: "komga-unauth",
+                authHeader: nil
+            )
+        }
+    }
+
+    @Test func testStandaloneOPDSPublicationNormalizedAsBook() async throws {
+        let mixedCatalogJSON = """
+        {
+          "metadata": { "title": "Mixed OPDS Catalog" },
+          "publications": [
+            {
+              "metadata": {
+                "identifier": "standalone-kokoro",
+                "title": "Kokoro"
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/kokoro.epub",
+                  "type": "application/epub+zip"
+                }
+              ],
+              "images": [
+                { "href": "/covers/kokoro.jpg", "type": "image/jpeg" }
+              ]
+            },
+            {
+              "metadata": {
+                "identifier": "yotsuba-vol-1",
+                "title": "Yotsuba&! Vol. 1",
+                "numberOfPages": 224,
+                "belongsTo": {
+                  "series": {
+                    "name": "Yotsuba&!",
+                    "identifier": "urn:series:yotsuba",
+                    "position": 1
+                  }
+                }
+              },
+              "links": [
+                {
+                  "rel": "http://opds-spec.org/acquisition",
+                  "href": "/books/yotsuba-1.cbz",
+                  "type": "application/vnd.comicbook+zip"
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/opds+json"]
+            )!
+            return (response, Data(mixedCatalogJSON.utf8))
+        }
+        defer { cleanup() }
+
+        let adapter = OPDSAdapter(session: session)
+        let index = try await adapter.buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds/v2/catalog")!,
+            sourceID: "opds-books",
+            authHeader: nil
+        )
+
+        #expect(index.series.count == 2)
+        #expect(index.volumes.count == 2)
+
+        let standaloneSeries = try #require(index.series.first { $0.id == "opds-books:standalone:standalone-kokoro" })
+        let standaloneVolume = try #require(index.volumes.first { $0.seriesID == standaloneSeries.id })
+        #expect(standaloneSeries.itemKind == .book)
+        #expect(standaloneSeries.editionCount == 1)
+        #expect(standaloneSeries.volumeCount == 1)
+        #expect(standaloneSeries.standaloneVolumeID == standaloneVolume.id)
+
+        let regularSeries = try #require(index.series.first { $0.id == "opds-books:series:urn:series:yotsuba" })
+        #expect(regularSeries.itemKind == .series)
+        #expect(regularSeries.standaloneVolumeID == nil)
+        #expect(regularSeries.volumeCount == 1)
+    }
+
     // MARK: - Test Helpers
 
     private func makeMockSession(
@@ -1291,6 +1614,7 @@ struct OPDSClientTests {
         let host = "opds-test-\(UUID().uuidString.lowercased()).local"
         OPDSMockURLProtocol.register(host: host, handler: handler)
         let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 16
         config.protocolClasses = [OPDSMockURLProtocol.self]
         let session = URLSession(configuration: config)
         return (session, host, {
@@ -1367,6 +1691,14 @@ private final class OPDSMockURLProtocol: URLProtocol, @unchecked Sendable {
 
     private static let lock = NSLock()
     private static nonisolated(unsafe) var handlers: [String: Handler] = [:]
+    private static let executionQueue = DispatchQueue(
+        label: "OPDSMockURLProtocol.execution",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private let stateLock = NSLock()
+    private var isStopped = false
 
     static func register(host: String, handler: @escaping Handler) {
         lock.lock()
@@ -1401,15 +1733,31 @@ private final class OPDSMockURLProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return
         }
-        do {
-            let (response, data) = try handler(request)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+        let capturedRequest = request
+        Self.executionQueue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            do {
+                let (response, data) = try handler(capturedRequest)
+                guard !self.stopped else { return }
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                guard !self.stopped else { return }
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        stateLock.lock()
+        isStopped = true
+        stateLock.unlock()
+    }
+
+    private var stopped: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isStopped
+    }
 }

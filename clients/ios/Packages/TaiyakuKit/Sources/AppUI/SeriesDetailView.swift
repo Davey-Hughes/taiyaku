@@ -26,8 +26,13 @@ public struct SeriesDetailView: View {
     @Environment(AppEnvironment.self) private var environment
 
     private let series: Series
+    private let taiyakuLibraryID: String?
 
+    @State private var hydratedSeries: Series?
     @State private var volumes: [Volume] = []
+    @State private var isHydratingRemote = false
+    @State private var hasLoadedLocalVolumes = false
+    @State private var hasCompletedInitialHydration = false
     @State private var displayStyle: DisplayStyle = .grid
     @State private var pickerRequest: PickerRequest?
     @State private var activeModalID: UUID?
@@ -36,8 +41,39 @@ public struct SeriesDetailView: View {
         GridItem(.adaptive(minimum: 112, maximum: 156), spacing: 14, alignment: .top),
     ]
 
-    public init(series: Series) {
+    public init(series: Series, taiyakuLibraryID: String? = nil) {
         self.series = series
+        self.taiyakuLibraryID = taiyakuLibraryID
+    }
+
+    private var liveSeries: Series {
+        if let hydratedSeries {
+            return hydratedSeries
+        }
+        if taiyakuLibraryID == nil,
+           let global = environment.series.first(where: { $0.id == series.id })
+        {
+            return global
+        }
+        return series
+    }
+
+    private var isTaiyakuSource: Bool {
+        environment.source(id: series.sourceID)?.kind == .taiyaku
+    }
+
+    private var isLoadingVolumes: Bool {
+        if isHydratingRemote || !hasLoadedLocalVolumes {
+            return true
+        }
+        if !hasCompletedInitialHydration && isTaiyakuSource {
+            return true
+        }
+        return false
+    }
+
+    private var hydrationTaskID: String {
+        "\(series.id):\(taiyakuLibraryID ?? "")"
     }
 
     public var body: some View {
@@ -50,7 +86,11 @@ public struct SeriesDetailView: View {
             .padding(.bottom, 28)
         }
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
-        .navigationTitle(series.title)
+        .refreshable {
+            await refreshRemoteIfNeeded()
+            loadVolumes()
+        }
+        .navigationTitle(liveSeries.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -83,8 +123,11 @@ public struct SeriesDetailView: View {
                 }
             )
         }
-        .task(id: environment.dataVersion) {
+        .task(id: "\(environment.dataVersion):\(hydrationTaskID)") {
             loadVolumes()
+        }
+        .task(id: hydrationTaskID) {
+            await hydrateRemoteOnAppear()
         }
     }
 
@@ -93,16 +136,16 @@ public struct SeriesDetailView: View {
     private var headerSection: some View {
         HStack(alignment: .top, spacing: 16) {
             AuthenticatedCoverImage(
-                url: series.coverURL ?? volumes.first.flatMap { environment.preferredCoverURL(for: $0) },
+                url: liveSeries.coverURL ?? volumes.first.flatMap { environment.preferredCoverURL(for: $0) },
                 authHeader: environment.authHeader(for: series.sourceID),
-                title: series.title,
+                title: liveSeries.title,
                 cornerRadius: TaiyakuTheme.heroCornerRadius
             )
             .frame(width: 112)
             .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(series.title)
+                Text(liveSeries.title)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -114,10 +157,16 @@ public struct SeriesDetailView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    statRow(
-                        icon: "books.vertical",
-                        text: "\(volumes.count) \(volumes.count == 1 ? "volume" : "volumes")"
-                    )
+                    if let volumeCountText = BrowseLabelFormatter.seriesDetailVolumeCountText(
+                        loadedCount: volumes.count,
+                        fallbackCount: liveSeries.volumeCount,
+                        isLoading: isLoadingVolumes
+                    ) {
+                        statRow(
+                            icon: "books.vertical",
+                            text: volumeCountText
+                        )
+                    }
                     if unreadVolumes.count > 0 {
                         statRow(
                             icon: "circle.badge.fill",
@@ -204,19 +253,27 @@ public struct SeriesDetailView: View {
                 Text("Volumes")
                     .font(.headline)
                 Spacer()
-                Text("\(volumes.count)")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if !volumes.isEmpty {
+                    Text("\(volumes.count)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 16)
 
             if volumes.isEmpty {
-                ContentUnavailableView(
-                    "No Volumes",
-                    systemImage: "book.closed",
-                    description: Text("This series currently has no readable volumes.")
-                )
-                .padding(.top, 20)
+                if isLoadingVolumes {
+                    ProgressView("Loading volumes…")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 32)
+                } else {
+                    ContentUnavailableView(
+                        "No Volumes",
+                        systemImage: "book.closed",
+                        description: Text("This series currently has no readable volumes.")
+                    )
+                    .padding(.top, 20)
+                }
             } else if displayStyle == .grid {
                 LazyVGrid(columns: gridColumns, spacing: 16) {
                     ForEach(volumes) { volume in
@@ -247,7 +304,7 @@ public struct SeriesDetailView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
-                        url: environment.preferredCoverURL(for: volume) ?? series.coverURL,
+                        url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
                         authHeader: environment.authHeader(for: volume.sourceID),
                         title: volume.title,
                         cornerRadius: TaiyakuTheme.cardCornerRadius
@@ -298,8 +355,9 @@ public struct SeriesDetailView: View {
                     Text(volumeTitle(volume))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(volume.progress?.isCompleted == true ? .secondary : .primary)
-                        .lineLimit(2)
+                        .lineLimit(2, reservesSpace: true)
                         .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
 
                     if let subtitle = volumeSubtitle(volume, editions: editions) {
                         Text(subtitle)
@@ -329,7 +387,7 @@ public struct SeriesDetailView: View {
             HStack(spacing: 12) {
                 ZStack(alignment: .bottom) {
                     AuthenticatedCoverImage(
-                        url: environment.preferredCoverURL(for: volume) ?? series.coverURL,
+                        url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
                         authHeader: environment.authHeader(for: volume.sourceID),
                         title: volume.title,
                         cornerRadius: 6
@@ -589,7 +647,7 @@ public struct SeriesDetailView: View {
             }
             pickerRequest = PickerRequest(
                 title: label,
-                subtitle: "Multiple editions exist in \(series.title). Choose which edition(s) to queue.",
+                subtitle: "Multiple editions exist in \(liveSeries.title). Choose which edition(s) to queue.",
                 options: options,
                 mode: .download,
                 targetVolumes: targetVolumes
@@ -645,10 +703,43 @@ public struct SeriesDetailView: View {
 
     private func loadVolumes() {
         do {
-            volumes = try environment.catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: true)
+            volumes = try environment.catalogStore.fetchVolumes(
+                seriesID: series.id,
+                taiyakuLibraryID: taiyakuLibraryID,
+                includeEPUB: true
+            )
+            if let taiyakuLibraryID,
+               let scoped = try? environment.catalogStore.fetchSeries(
+                   sourceID: series.sourceID,
+                   taiyakuLibraryID: taiyakuLibraryID,
+                   includeEPUBOnly: true
+               ).first(where: { $0.id == series.id })
+            {
+                hydratedSeries = scoped
+            } else if let global = environment.series.first(where: { $0.id == series.id }) {
+                hydratedSeries = global
+            }
+            hasLoadedLocalVolumes = true
         } catch {
+            hasLoadedLocalVolumes = true
             environment.lastErrorMessage = error.localizedDescription
         }
+    }
+
+    private func hydrateRemoteOnAppear() async {
+        defer { hasCompletedInitialHydration = true }
+        await refreshRemoteIfNeeded()
+        loadVolumes()
+    }
+
+    private func refreshRemoteIfNeeded() async {
+        guard isTaiyakuSource else { return }
+        isHydratingRemote = true
+        defer { isHydratingRemote = false }
+        await environment.refreshSeriesDetail(
+            series: liveSeries,
+            taiyakuLibraryID: taiyakuLibraryID
+        )
     }
 
     private func availableEditions(for volume: Volume) -> [Edition] {

@@ -1,0 +1,80 @@
+{
+  "spreadSlots": [
+    {
+      "name": "all portrait rtl",
+      "landscape": [false, false, false],
+      "direction": "rtl",
+      "expectedSlots": [
+        { "page": 0, "half": null },
+        { "page": 1, "half": null },
+        { "page": 2, "half": null }
+      ]
+    },
+    {
+      "name": "single spread rtl",
+      "landscape": [true],
+      "direction": "rtl",
+      "expectedSlots": [
+        { "page": 0, "half": "right" },
+        { "page": 0, "half": "left" }
+      ]
+    },
+    {
+      "name": "single spread ltr",
+      "landscape": [true],
+      "direction": "ltr",
+      "expectedSlots": [
+        { "page": 0, "half": "left" },
+        { "page": 0, "half": "right" }
+      ]
+    },
+    {
+      "name": "mixed spread shifts subsequent slots ltr",
+      "landscape": [false, true, false, false],
+      "direction": "ltr",
+      "expectedSlots": [
+        { "page": 0, "half": null },
+        { "page": 1, "half": "left" },
+        { "page": 1, "half": "right" },
+        { "page": 2, "half": null },
+        { "page": 3, "half": null }
+      ]
+    },
+    {
+      "name": "multiple spreads rtl",
+      "landscape": [false, true, false, true],
+      "direction": "rtl",
+      "expectedSlots": [
+        { "page": 0, "half": null },
+        { "page": 1, "half": "right" },
+        { "page": 1, "half": "left" },
+        { "page": 2, "half": null },
+        { "page": 3, "half": "right" },
+        { "page": 3, "half": "left" }
+      ]
+    },
+    {
+      "name": "empty edition rtl",
+      "landscape": [],
+      "direction": "rtl",
+      "expectedSlots": []
+    }
+  ],
+  "epubRevisions": [
+    {
+      "sha256": "deadbeef",
+      "pages": 200,
+      "expected": "epub-v1:deadbeef:200"
+    },
+    {
+      "sha256": "cafe",
+      "pages": 1,
+      "expected": "epub-v1:cafe:1"
+    },
+    {
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "pages": 1432,
+      "expected": "epub-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1432"
+    }
+  ]
+}

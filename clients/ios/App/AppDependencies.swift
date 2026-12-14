@@ -90,8 +90,8 @@ final class AppDependencies {
         }
     }
 
-    /// Reconciles local store state, resumes queued downloads, and flushes pending progress syncs
-    /// whenever the app enters the foreground `.active` scene phase.
+    /// Reconciles local store state, resumes queued downloads, flushes pending progress syncs,
+    /// and triggers a throttled remote catalog refresh whenever the app enters the foreground `.active` scene phase.
     func handleSceneDidBecomeActive() {
         backgroundTransport.clearPendingBackgroundFinishIfNeeded()
         guard let environment else { return }
@@ -99,6 +99,7 @@ final class AppDependencies {
         environment.downloadManager.drainQueue()
         Task { @MainActor [weak self] in
             await self?.environment?.syncPendingProgress()
+            await self?.environment?.refreshOnForegroundIfNeeded()
         }
     }
 

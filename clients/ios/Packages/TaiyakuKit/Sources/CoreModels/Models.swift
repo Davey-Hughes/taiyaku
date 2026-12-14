@@ -58,6 +58,12 @@ public struct Source: Identifiable, Sendable, Hashable, Codable {
     }
 }
 
+/// Distinguishes multi-volume series entries from standalone single-book catalog items.
+public enum CatalogItemKind: String, Sendable, Hashable, Codable, CaseIterable {
+    case series
+    case book
+}
+
 /// Normalized series entry displayed in the library grid.
 public struct Series: Identifiable, Sendable, Hashable, Codable {
     public let id: String
@@ -67,6 +73,9 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
     public var volumeCount: Int
     public var unreadCount: Int
     public var updatedAt: Date
+    public var itemKind: CatalogItemKind
+    public var editionCount: Int
+    public var standaloneVolumeID: String?
 
     public init(
         id: String,
@@ -75,7 +84,10 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
         coverURL: URL? = nil,
         volumeCount: Int = 0,
         unreadCount: Int = 0,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        itemKind: CatalogItemKind = .series,
+        editionCount: Int = 1,
+        standaloneVolumeID: String? = nil
     ) {
         self.id = id
         self.sourceID = sourceID
@@ -84,6 +96,84 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
         self.volumeCount = volumeCount
         self.unreadCount = unreadCount
         self.updatedAt = updatedAt
+        self.itemKind = itemKind
+        self.editionCount = editionCount
+        self.standaloneVolumeID = standaloneVolumeID
+    }
+}
+
+/// Server-configured library collection synced from a Taiyaku source.
+public struct TaiyakuLibrary: Identifiable, Sendable, Hashable, Codable {
+    public let id: String
+    public var sourceID: String
+    public var remoteID: Int
+    public var name: String
+    public var scanned: Bool
+    public var sortOrder: Int
+
+    public init(
+        id: String,
+        sourceID: String,
+        remoteID: Int,
+        name: String,
+        scanned: Bool = false,
+        sortOrder: Int = 0
+    ) {
+        self.id = id
+        self.sourceID = sourceID
+        self.remoteID = remoteID
+        self.name = name
+        self.scanned = scanned
+        self.sortOrder = sortOrder
+    }
+}
+
+/// Series-level membership and library-scoped counts for a Taiyaku library.
+public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
+    public var libraryID: String
+    public var seriesID: String
+    public var sourceID: String
+    public var coverURL: URL?
+    public var volumeCount: Int
+    public var editionCount: Int
+    public var unreadCount: Int
+    public var sortOrder: Int
+
+    public init(
+        libraryID: String,
+        seriesID: String,
+        sourceID: String,
+        coverURL: URL? = nil,
+        volumeCount: Int = 0,
+        editionCount: Int = 1,
+        unreadCount: Int = 0,
+        sortOrder: Int = 0
+    ) {
+        self.libraryID = libraryID
+        self.seriesID = seriesID
+        self.sourceID = sourceID
+        self.coverURL = coverURL
+        self.volumeCount = volumeCount
+        self.editionCount = editionCount
+        self.unreadCount = unreadCount
+        self.sortOrder = sortOrder
+    }
+}
+
+/// Standalone volume membership for a Taiyaku library.
+public struct TaiyakuLibraryVolumeMembership: Sendable, Hashable, Codable {
+    public var libraryID: String
+    public var volumeID: String
+    public var sourceID: String
+
+    public init(
+        libraryID: String,
+        volumeID: String,
+        sourceID: String
+    ) {
+        self.libraryID = libraryID
+        self.volumeID = volumeID
+        self.sourceID = sourceID
     }
 }
 

@@ -1,0 +1,7 @@
+{
+  "aspectRatio": {
+    "numerator": 2,
+    "denominator": 3
+  },
+  "longEdges": [256, 512, 768]
+}

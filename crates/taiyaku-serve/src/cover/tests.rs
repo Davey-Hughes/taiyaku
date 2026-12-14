@@ -2599,3 +2599,18 @@ fn a_pdf_page_is_drawn_no_larger_than_the_largest_fit() {
         .unwrap_or_else(|| panic!("no size rule in {signature}"));
     assert_eq!(ceiling, MAX_FIT_LONG_EDGE, "{signature}");
 }
+
+#[test]
+fn cover_long_edges_match_cross_client_contract() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CoverGeometryContract {
+        long_edges: Vec<u32>,
+    }
+
+    let contract: CoverGeometryContract = serde_json::from_str(include_str!(
+        "../../../../docs/contracts/cover-geometry.json"
+    ))
+    .expect("valid cover-geometry contract JSON");
+    assert_eq!(COVER_LONG_EDGES.as_slice(), contract.long_edges.as_slice());
+}
