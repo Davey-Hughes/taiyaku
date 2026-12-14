@@ -1428,27 +1428,11 @@ async fn the_preview_route_does_not_wait_on_the_shared_connections_mutex() {
         dirs: Vec::new(),
     });
 
-    // A background thread takes `Library::conn`'s mutex and holds it — for up
-    // to five seconds, or until this test releases it, whichever comes
-    // first. `preview_rules` must never wait on this: a working
-    // implementation opens its own connection, answers almost immediately,
-    // and this test releases the holder as soon as it sees that. A
-    // regression to `conn()` blocks behind this exact guard, so the request
-    // only completes once the five-second safety valve lets the holder go —
-    // late enough that the assertion below catches it without hanging the
-    // suite forever.
-    let holder_library = std::sync::Arc::clone(&state.library);
-    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
-        let guard = holder_library.conn();
-        held_tx.send(()).expect("the test is still waiting");
-        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
-        drop(guard);
-    });
-    held_rx.recv().expect("the holder thread took the mutex");
+    // `preview_rules` must never wait on this hold: on its own connection it
+    // answers while the holder still holds, and a regression to `conn()`
+    // answers only once the holder gives up, which `release` reports.
+    let held = test_support::hold_the_shared_connection(&state.library);
 
-    let started = std::time::Instant::now();
     let response = crate::config_api::preview_rules(
         axum::extract::State(std::sync::Arc::clone(&state)),
         axum::extract::Extension(an_administrator()),
@@ -1456,17 +1440,14 @@ async fn the_preview_route_does_not_wait_on_the_shared_connections_mutex() {
         axum::Json(serde_json::json!({ "rules": [] })),
     )
     .await;
-    let elapsed = started.elapsed();
-
     let status = response.status();
-    release_tx.send(()).ok();
-    holder.join().expect("the holder thread did not panic");
+    let released = held.release();
 
     assert_eq!(status, StatusCode::OK);
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "the preview route waited {elapsed:?} for `Library::conn`'s mutex while a background \
-         thread held it — it must open `Library::working`'s own connection instead of `conn()`"
+        released,
+        "the preview route answered only once the holder gave up `Library::conn`'s mutex — \
+         it must open `Library::working`'s own connection instead of `conn()`"
     );
 }
 
@@ -3433,21 +3414,10 @@ async fn a_scan_does_not_wait_on_the_shared_connections_mutex() {
     };
     let library = std::sync::Arc::new(library);
 
-    // A background thread takes `Library::conn`'s mutex and holds it — the
-    // identical guard `the_preview_route_does_not_wait_on_the_shared_connections_mutex`
-    // uses, for the identical reason.
-    let holder_library = std::sync::Arc::clone(&library);
-    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
-        let guard = holder_library.conn();
-        held_tx.send(()).expect("the test is still waiting");
-        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
-        drop(guard);
-    });
-    held_rx.recv().expect("the holder thread took the mutex");
+    // The same hold `the_preview_route_does_not_wait_on_the_shared_connections_mutex`
+    // uses, for the same reason.
+    let held = test_support::hold_the_shared_connection(&library);
 
-    let started = std::time::Instant::now();
     let job = crate::LibraryJob::default();
     let result = crate::test_support::run_unreserved(
         &library,
@@ -3455,17 +3425,13 @@ async fn a_scan_does_not_wait_on_the_shared_connections_mutex() {
         crate::scan_jobs::Reread::Dir,
         &job,
     );
-    let elapsed = started.elapsed();
-
-    release_tx.send(()).ok();
-    holder.join().expect("the holder thread did not panic");
+    let released = held.release();
 
     assert!(result.is_ok(), "{result:?}");
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "the scan waited {elapsed:?} for `Library::conn`'s mutex while a background thread \
-         held it — `scan_jobs::run` must open `Library::working`'s own connection instead of \
-         `conn()`"
+        released,
+        "the scan finished only once the holder gave up `Library::conn`'s mutex — \
+         `scan_jobs::run` must open `Library::working`'s own connection instead of `conn()`"
     );
 }
 
