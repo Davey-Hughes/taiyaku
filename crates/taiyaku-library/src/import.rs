@@ -496,13 +496,13 @@ fn clear_stale_path_claim(conn: &Connection, work_id: i64, path: &Path) -> Resul
 /// bookmark.
 ///
 /// **Under [`Scope::Scan`] `content_key` moves.** A scan derives a title from a
-/// filename and a reading direction from a constant — `derive.rs` says so in as
-/// many words, `Direction::RightToLeft` because nothing in `root` or `rule`
-/// carries one — while a row that already holds a title and a direction holds
-/// what a person or the aligner established. So a scan is not entitled to
-/// either, and the same goes for `hub`, which decides identity: `content_key`
-/// hashes the hub edition's members, and a walk re-picking the hub would move a
-/// work's key and its reader's position with it.
+/// filename and a reading direction from its formats (a PDF's declaration,
+/// else right to left: `crate::layout::reading_of`), while a row that already
+/// holds a title and a direction holds what a person or the aligner
+/// established. So a scan is not entitled to either, and the same goes for
+/// `hub`, which decides identity: `content_key` hashes the hub edition's
+/// members, and a walk re-picking the hub would move a work's key and its
+/// reader's position with it.
 ///
 /// **What it costs, which is not nothing.** A work this scanner minted holds
 /// a title this scanner derived, and it keeps it: edit a `regex` rule so its
@@ -993,14 +993,14 @@ pub fn volume_text(volume: f64) -> String {
 /// replaced, hand-entered data is carried across the replacement.
 ///
 /// **Under [`Scope::Scan`] the page flags are carried too**, for the same
-/// reason and by the same means: a scan's document declares no `spreads` and no
-/// `credits` because a walk cannot know either, so replacing from it would
-/// delete `taiyaku credits --write`'s output on every rescan. Under
-/// [`Scope::Document`] they are replaced from the document, which is what lets
-/// a `taiyaku.json` that drops a credit page actually drop it — a union of held
-/// and incoming could only ever grow. Keyed on the edition's `key`, like the
-/// metadata above and for the same reason: the row ids are gone once the
-/// delete runs.
+/// reason and by the same means: a scan's document declares no `credits`, and
+/// `spreads` only a PDF's page boxes read, which go only onto an edition
+/// holding none, so replacing from it would delete `taiyaku credits --write`'s
+/// output on every rescan. Under [`Scope::Document`] they are replaced from
+/// the document, which is what lets a `taiyaku.json` that drops a credit page
+/// actually drop it — a union of held and incoming could only ever grow. Keyed
+/// on the edition's `key`, like the metadata above and for the same reason:
+/// the row ids are gone once the delete runs.
 ///
 /// **What the key cannot carry, since restoring still beats deleting but is not
 /// free.** A page flag is a page *number*, and the key says nothing about how
@@ -1181,12 +1181,31 @@ fn replace_editions(
                     .map_err(|e| format!("inserting a credit flag on `{key}`: {e}"))?;
                 }
             }
-            // A scan's document says nothing about either list, so what the
-            // library already held is what stands, less the flags derive
-            // dropped off a copy the edition no longer shows
-            // (`derive::drop_flags_off_old_copies`).
+            // A scan's document says nothing of credits, and of spreads only
+            // what a PDF's page boxes read (spec §8), so what the library
+            // already held stands, less the flags derive dropped off a copy
+            // the edition no longer shows
+            // (`derive::drop_flags_off_old_copies`). Its spreads go only onto
+            // an edition holding none, so a new one has them before anyone
+            // reads it and no held set is mixed with another (O76, O121).
             Scope::Scan => {
-                for (kind, page) in held_flags.get(key).into_iter().flatten() {
+                let held = held_flags.get(key).map_or(&[][..], Vec::as_slice);
+                // An empty set cannot tell cleared by hand from never measured,
+                // so one a `taiyaku.json` cleared takes the scan's set again.
+                let spreads = if held.iter().any(|(kind, _)| kind == "spread") {
+                    &[][..]
+                } else {
+                    edition.spreads.as_slice()
+                };
+                for page in spreads {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO page_flag (edition_id, kind, page)
+                         VALUES (?1, 'spread', ?2)",
+                        rusqlite::params![edition_id, page],
+                    )
+                    .map_err(|e| format!("inserting a spread flag on `{key}`: {e}"))?;
+                }
+                for (kind, page) in held {
                     conn.execute(
                         "INSERT OR IGNORE INTO page_flag (edition_id, kind, page)
                          VALUES (?1, ?2, ?3)",

@@ -89,8 +89,10 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
             "pages": e.pages,
             "missing": e.missing,
             "book": e.book,
-            "cover": e.page_zero_sha256.as_deref()
-                .map(|sha256| cover_address(&w.slug, &e.key, sha256)),
+            "cover": e.page_zero_sha256.as_deref().map(|sha256| {
+                let tag = e.page_zero_path.as_deref().and_then(crate::cover::render_tag);
+                cover_address(&w.slug, &e.key, sha256, tag.as_deref())
+            }),
         })).collect::<Vec<_>>(),
     })
 }
@@ -99,16 +101,16 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
 /// version encoded by [`uri_component`].
 ///
 /// `v` is the cover version of page 0, offset 0 of the member `sha256` names,
-/// which the thumbnail route answers `COVER_CACHE_CONTROL` for while it serves
-/// that member's page. Encoded although a scan's hash is hex: an imported
-/// sidecar's `sha256` is its own text, and a `&` or `+` left as it is would cut
-/// `v` short or change it.
-fn cover_address(work: &str, edition: &str, sha256: &str) -> String {
+/// tagged with `tag`, that member's `cover::render_tag`, which the thumbnail
+/// route answers `COVER_CACHE_CONTROL` for while it serves that member's page.
+/// Encoded although a scan's hash is hex: an imported sidecar's `sha256` is its
+/// own text, and a `&` or `+` left as it is would cut `v` short or change it.
+fn cover_address(work: &str, edition: &str, sha256: &str, tag: Option<&str>) -> String {
     format!(
         "/api/works/{}/{}/pages/0/thumb?v={}",
         uri_component(work),
         uri_component(edition),
-        uri_component(&crate::cover::cover_version(sha256, 0)),
+        uri_component(&crate::cover::cover_version(sha256, 0, tag)),
     )
 }
 
@@ -146,10 +148,11 @@ fn series_json(s: &browse::SeriesCard) -> serde_json::Value {
         // `null` draws the missing-cover box, with no request: no edition of
         // the series is visible, or the one its cover is drawn from has no page.
         "cover": s.cover.as_ref().and_then(|cover| {
+            let tag = cover.page_zero_path.as_deref().and_then(crate::cover::render_tag);
             cover
                 .page_zero_sha256
                 .as_deref()
-                .map(|sha256| cover_address(&cover.slug, &cover.edition, sha256))
+                .map(|sha256| cover_address(&cover.slug, &cover.edition, sha256, tag.as_deref()))
         }),
     })
 }

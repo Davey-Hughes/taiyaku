@@ -2817,3 +2817,84 @@ fn one_read_retries_while_the_others_take_the_shared_connection() {
     );
     assert_eq!(tried(&opens), 2);
 }
+
+taiyaku_read::pdf_helper_entry!();
+
+/// A PDF this crate's tests copy is read by a real helper started as this
+/// test binary, whose `__pdf-helper` is no subcommand. A build that reads no
+/// PDF refuses the copy, naming the feature it was built without.
+#[test]
+fn a_pdf_reads_through_this_test_binarys_helper() {
+    use taiyaku_read::test_support::{copy_pdf_fixture, pdf_helpers_started};
+    let dir = tempdir("pdf-helper");
+    let path = copy_pdf_fixture("colours.pdf", &dir.path().join("colours.pdf"));
+    let pages = taiyaku_read::member_pages(&path);
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(pages, Ok(5));
+        assert_eq!(pdf_helpers_started(&path), 1);
+    } else {
+        let error = pages.unwrap_err();
+        assert!(error.contains("pdf-hayro"), "{error}");
+    }
+}
+
+/// A directory a test names opens its PDFs as it is told, and no other
+/// directory's do. Each phase counts the named directory's copy, opened
+/// afresh, and a fresh copy in a directory not named. The copies are padded,
+/// as the memory limit is known to refuse only a padded copy.
+#[test]
+fn a_directory_can_time_out_or_starve_its_pdf_opens() {
+    use taiyaku_read::test_support::{
+        PdfOpens, copy_padded_pdf_fixture, pdf_helpers_started, pdf_opens_under,
+    };
+    use taiyaku_read::{CountFailure, count_member};
+    let root = tempdir("pdf-opens-under");
+    let (told, untold) = (root.path().join("told"), root.path().join("untold"));
+    let first = copy_padded_pdf_fixture("colours.pdf", &told.join("colours.pdf"));
+    let pages = |path: &Path| count_member(path).map(|counted| counted.pages);
+    let mut told_counts = Vec::new();
+    let mut untold_counts = Vec::new();
+    let phases = [
+        PdfOpens::TimeOut,
+        PdfOpens::RunOutOfMemory,
+        PdfOpens::AsUsual,
+    ];
+    for (phase, opens) in phases.into_iter().enumerate() {
+        pdf_opens_under(&told, opens);
+        told_counts.push(pages(&first));
+        let second = untold.join(format!("colours-{phase}.pdf"));
+        let second = copy_padded_pdf_fixture("colours.pdf", &second);
+        untold_counts.push((pages(&second), pdf_helpers_started(&second)));
+    }
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert!(
+            matches!(&told_counts[0], Err(CountFailure::TryLater(why))
+                if why.ends_with("took longer than 0 s to open, so taiyaku stopped it")),
+            "timed out: {:?}",
+            told_counts[0]
+        );
+        assert!(
+            matches!(&told_counts[1], Err(CountFailure::Unreadable(why))
+                if why.ends_with("opening it needed more memory than taiyaku allows")),
+            "starved: {:?}",
+            told_counts[1]
+        );
+        assert_eq!(told_counts[2], Ok(5), "as usual");
+        assert_eq!(pdf_helpers_started(&first), 3, "a helper for each count");
+        assert_eq!(
+            untold_counts,
+            [(Ok(5), 1), (Ok(5), 1), (Ok(5), 1)],
+            "a directory not named opens as usual"
+        );
+    } else {
+        let counts = told_counts
+            .iter()
+            .chain(untold_counts.iter().map(|(count, _)| count));
+        for count in counts {
+            assert!(
+                matches!(count, Err(CountFailure::Unreadable(why)) if why.contains("pdf-hayro")),
+                "{count:?}"
+            );
+        }
+    }
+}

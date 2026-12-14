@@ -38,10 +38,11 @@ pub use naming::{
 pub use orientation::{exif_orientation, header_exif_segments, unambiguous_exif_orientation};
 pub use page_height::median_page_height;
 pub use pages::{
-    CountFailure, Page, PageEntry, PageGuard, archive_page, archive_page_at, archive_page_bounded,
-    count_member_pages, for_each_member_page, is_page_name, member_digest, member_digest_guarded,
-    member_entry, member_page, member_page_entries, member_page_names, member_page_sizes,
-    member_pages, member_unread_entries, read_edition, read_members_in_order, reader_signature,
+    CountFailure, Counted, MemberLayout, Page, PageEntry, PageGuard, archive_page, archive_page_at,
+    archive_page_bounded, count_member, count_member_pages, for_each_member_page, is_page_name,
+    member_digest, member_digest_guarded, member_entry, member_page, member_page_entries,
+    member_page_names, member_page_sizes, member_pages, member_unread_entries, read_edition,
+    read_members_in_order, reader_signature,
 };
 
 /// How much a single image decode may allocate.
@@ -88,8 +89,9 @@ pub fn set_pdf_memory(bytes: u64) {
 
 /// Runs the PDF reader process that a server starts for each PDF it opens,
 /// on this process's stdin and stdout, until stdin ends. The `taiyaku`
-/// binary's hidden `__pdf-helper` subcommand calls it. A build that reads no
-/// PDF says so on stderr and exits with status 1.
+/// binary's hidden `__pdf-helper` subcommand calls it, and so does the test
+/// `pdf_helper_entry!` writes into another crate's tests. A build that reads
+/// no PDF says so on stderr and exits with status 1.
 #[doc(hidden)]
 pub fn run_pdf_helper() -> ! {
     #[cfg(pdf)]

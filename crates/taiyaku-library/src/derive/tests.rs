@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::progress::{Outcome, Step};
 use crate::scan::tests::{
-    fixture, write_archive, write_archive_labelled, write_archive_of, write_pages,
+    SEVEN_ZIP, fixture, write_archive, write_archive_labelled, write_archive_of, write_pages,
 };
 use crate::test_support::{Recording, Report};
 use crate::{Library, derive, scan};
@@ -385,7 +385,7 @@ fn a_works_hub_survives_a_second_edition_arriving_in_another_root() {
 
 #[test]
 fn a_format_nothing_reads_is_counted_and_produces_no_structure() {
-    // §3: recorded, not skipped — the walk kept `notes.pdf` with its format
+    // §3: recorded, not skipped — the walk kept `notes.7z` with its format
     // and no page count, and derivation is where "recorded" stops meaning
     // "turned into a work". Counted rather than dropped in silence, because
     // an epub root that produces nothing at all has to say so.
@@ -400,14 +400,14 @@ fn a_format_nothing_reads_is_counted_and_produces_no_structure() {
     assert_eq!(
         report.unreadable,
         derive::Unreadable {
-            by_format: formats(&[("pdf", 1)]),
+            by_format: formats(&[("7z", 1)]),
             ..derive::Unreadable::default()
         },
-        "notes.pdf, and nothing else"
+        "notes.7z, and nothing else"
     );
     let members: i64 = conn
         .query_row(
-            "SELECT count(*) FROM member WHERE path LIKE '%notes.pdf'",
+            "SELECT count(*) FROM member WHERE path LIKE '%notes.7z'",
             [],
             |r| r.get(0),
         )
@@ -444,7 +444,7 @@ fn a_members_digest_is_written_back_and_nothing_elses_is() {
             "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v02 (2019)".to_string(),
             "Kaguya-sama - Fan Translated/Kaguya-sama - c001".to_string(),
         ],
-        "the three members, the chapter entry's among them, and not the container or the PDF"
+        "the three members, the chapter entry's among them, and not the container or the 7-Zip file"
     );
 }
 
@@ -470,7 +470,7 @@ fn an_entry_whose_bytes_have_gone_before_its_first_derive_is_counted_not_an_erro
     assert_eq!(
         report.unreadable,
         derive::Unreadable {
-            by_format: formats(&[("pdf", 1)]),
+            by_format: formats(&[("7z", 1)]),
             vanished: vec![
                 under(
                     &root,
@@ -484,7 +484,7 @@ fn an_entry_whose_bytes_have_gone_before_its_first_derive_is_counted_not_an_erro
             ],
             ..derive::Unreadable::default()
         },
-        "the PDF, and the three members whose bytes are no longer there to hash, \
+        "the 7-Zip file, and the three members whose bytes are no longer there to hash, \
          the chapter among them, each named by its path so a person can go and look"
     );
     assert_eq!(
@@ -2603,14 +2603,14 @@ fn a_container_that_would_not_open_is_counted_rather_than_written_with_no_pages(
     assert_eq!(
         report.unreadable,
         derive::Unreadable {
-            by_format: formats(&[("pdf", 1)]),
+            by_format: formats(&[("7z", 1)]),
             uncounted: vec![under(
                 &root,
                 "Go-Toubun no Hanayome/Go-Toubun no Hanayome - v03.cbz"
             )],
             ..derive::Unreadable::default()
         },
-        "the PDF, and the archive that would not open, named"
+        "the 7-Zip file, and the archive that would not open, named"
     );
     let volumes: i64 = conn
         .query_row("SELECT count(*) FROM work WHERE volume = 3.0", [], |r| {
@@ -5187,6 +5187,346 @@ fn an_archive_of_jpeg_xl_pages_is_a_member_with_its_pages_counted() {
         )
         .expect("the JPEG XL member");
     assert_eq!(pages, 3, "its pages counted");
+}
+
+/// Spec row 1: a scanned PDF is a member of the pages its helper counted, a
+/// work of one edition, in a build that reads PDFs. A build without a PDF
+/// backend refuses it by its format and makes nothing of it.
+#[test]
+fn a_scanned_pdf_derives_a_work_of_its_pages() {
+    let tree = crate::tests::tempdir("derive-pdf-work");
+    let _ = taiyaku_read::test_support::copy_pdf_fixture(
+        "colours.pdf",
+        &tree.path().join("Series/Series v01.pdf"),
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, tree.path()).expect("add");
+    scan::scan_root(&conn, &root).expect("scan");
+
+    let report = derive::derive(&conn).expect("derive");
+
+    assert_eq!(
+        taiyaku_read::Format::Pdf.is_readable(),
+        taiyaku_read::reader_signature("pdf").is_some(),
+        "a build admits PDFs exactly where it reads them"
+    );
+    let (works, editions, pages): (i64, i64, Vec<i64>) = (
+        conn.query_row("SELECT COUNT(*) FROM work", [], |r| r.get(0))
+            .expect("counts works"),
+        conn.query_row("SELECT COUNT(*) FROM edition", [], |r| r.get(0))
+            .expect("counts editions"),
+        conn.prepare("SELECT pages FROM member")
+            .expect("prepares")
+            .query_map([], |r| r.get(0))
+            .expect("reads members")
+            .collect::<Result<_, _>>()
+            .expect("each member's pages"),
+    );
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(report.unreadable, derive::Unreadable::default());
+        assert_eq!((works, editions, pages), (1, 1, vec![5]));
+    } else {
+        assert_eq!(
+            report.unreadable,
+            derive::Unreadable {
+                by_format: formats(&[("pdf", 1)]),
+                ..derive::Unreadable::default()
+            }
+        );
+        assert_eq!((works, editions, pages), (0, 0, Vec::new()));
+    }
+}
+
+/// The direction of the work a member at `path` is on and how many editions
+/// that work holds, or `None` where no member is at `path`.
+fn work_at(conn: &Connection, path: &std::path::Path) -> Option<(String, i64)> {
+    use rusqlite::OptionalExtension as _;
+    conn.query_row(
+        "SELECT w.reading, (SELECT count(*) FROM edition WHERE work_id = w.id)
+           FROM work w JOIN edition e ON e.work_id = w.id
+           JOIN member m ON m.edition_id = e.id
+          WHERE m.path = ?1",
+        [path.to_string_lossy().into_owned()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .expect("reads the work")
+}
+
+/// The spread flags on the edition whose member is at `path`, in page order.
+fn spreads_at(conn: &Connection, path: &std::path::Path) -> Vec<i64> {
+    conn.prepare(
+        "SELECT f.page FROM page_flag f JOIN member m ON m.edition_id = f.edition_id
+          WHERE m.path = ?1 AND f.kind = 'spread'
+          ORDER BY f.page",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([path.to_string_lossy().into_owned()], |r| r.get(0))?
+            .collect()
+    })
+    .expect("reads the spread flags")
+}
+
+/// Spec row 9 (§8, D7): a new work of PDFs alone reads left to right unless
+/// each declares `/Direction /R2L`, as `r2l.pdf` does and `colours.pdf` and
+/// `l2r.pdf` do not; a CBZ's work keeps the right-to-left default. A build
+/// without a PDF backend makes no work of a PDF.
+#[test]
+fn a_pdf_work_reads_left_to_right_unless_its_pdfs_declare_right_to_left() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    let tree = crate::tests::tempdir("derive-pdf-direction");
+    let files = [
+        copy_pdf_fixture("colours.pdf", &tree.path().join("A/A v01.pdf")),
+        copy_pdf_fixture("r2l.pdf", &tree.path().join("B/B v01.pdf")),
+        copy_pdf_fixture("l2r.pdf", &tree.path().join("C/C v01.pdf")),
+        tree.path().join("D/D v01.cbz"),
+    ];
+    write_archive(&files[3], 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+
+    derive::derive(&conn).expect("derive");
+
+    let pdf = |reading: &str| {
+        taiyaku_read::Format::Pdf
+            .is_readable()
+            .then(|| (reading.to_string(), 1))
+    };
+    assert_eq!(
+        files.map(|file| work_at(&conn, &file)),
+        [
+            pdf("ltr"),
+            pdf("rtl"),
+            pdf("ltr"),
+            Some(("rtl".to_string(), 1))
+        ]
+    );
+}
+
+/// `X/X v01.pdf`, a copy of `first`, under one directory, and under a
+/// second keyed `two` `X/X v01.pdf`, a copy of `second`, or with none a CBZ
+/// `X/X v01.cbz`, derived: [`work_at`] each of the two files.
+fn x_in_two_directories(
+    label: &str,
+    first: &str,
+    second: Option<&str>,
+) -> [Option<(String, i64)>; 2] {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    let one = crate::tests::tempdir(&format!("{label}-one"));
+    let two = crate::tests::tempdir(&format!("{label}-two"));
+    let first = copy_pdf_fixture(first, &one.path().join("X/X v01.pdf"));
+    let second = if let Some(fixture) = second {
+        copy_pdf_fixture(fixture, &two.path().join("X/X v01.pdf"))
+    } else {
+        let cbz = two.path().join("X/X v01.cbz");
+        write_archive(&cbz, 3);
+        cbz
+    };
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, one.path(), None);
+    scanned_root(&conn, two.path(), Some("two"));
+
+    derive::derive(&conn).expect("derive");
+
+    [work_at(&conn, &first), work_at(&conn, &second)]
+}
+
+/// Review Focus 2 (spec §8): a new work's direction is read over every member
+/// of every edition. A PDF edition declaring nothing beside a CBZ edition
+/// keeps the right-to-left default, and one declaring `/R2L` beside one
+/// declaring nothing reads left to right. A build without a PDF backend makes
+/// the CBZ alone a work, and no work of the two PDFs.
+#[test]
+fn a_work_of_a_pdf_and_a_cbz_edition_reads_right_to_left() {
+    let beside_a_cbz = x_in_two_directories("derive-pdf-beside-cbz", "colours.pdf", None);
+    let two_pdfs = x_in_two_directories("derive-pdf-beside-pdf", "r2l.pdf", Some("colours.pdf"));
+
+    let work = |reading: &str, editions: i64| Some((reading.to_string(), editions));
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(
+            [beside_a_cbz, two_pdfs],
+            [
+                [work("rtl", 2), work("rtl", 2)],
+                [work("ltr", 2), work("ltr", 2)]
+            ]
+        );
+    } else {
+        assert_eq!(
+            [beside_a_cbz, two_pdfs],
+            [[None, work("rtl", 1)], [None, None]]
+        );
+    }
+}
+
+/// Spec row 10 (§8, D6): the scan that admits a PDF edition flags its
+/// landscape pages spreads, `spreads.pdf`'s third and sixth from 0, and a
+/// CBZ edition beside it gets none. A build without a PDF backend makes no
+/// edition of the PDF.
+#[test]
+fn a_pdf_editions_landscape_pages_are_spreads_on_the_scan_that_admits_it() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    let tree = crate::tests::tempdir("derive-pdf-spreads");
+    let pdf = copy_pdf_fixture("spreads.pdf", &tree.path().join("S/S v01.pdf"));
+    let cbz = tree.path().join("S/S v02.cbz");
+    write_archive(&cbz, 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+
+    derive::derive(&conn).expect("derive");
+
+    let readable = taiyaku_read::Format::Pdf.is_readable();
+    assert_eq!(
+        [&pdf, &cbz].map(|file| (work_at(&conn, file).is_some(), spreads_at(&conn, file))),
+        [
+            (readable, if readable { vec![2, 5] } else { Vec::new() }),
+            (true, Vec::new())
+        ]
+    );
+}
+
+/// Review Focus 3 (§8): in an edition of several members, a PDF's spreads move
+/// by the pages of the members before it, a CBZ's three among them, and the
+/// CBZ flags none: `spreads.pdf`'s 2 and 5 after a part of three pages are 5
+/// and 8. A build without a PDF backend makes the CBZ alone the edition.
+#[test]
+fn a_pdf_parts_spreads_move_by_the_pages_of_the_parts_before_it() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    let tree = crate::tests::tempdir("derive-pdf-part-spreads");
+    let cbz = tree.path().join("S/S - v01 - part1.cbz");
+    write_archive(&cbz, 3);
+    let pdf = copy_pdf_fixture("spreads.pdf", &tree.path().join("S/S - v01 - part2.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+
+    derive::derive(&conn).expect("derive");
+
+    let readable = taiyaku_read::Format::Pdf.is_readable();
+    assert_eq!(
+        (work_at(&conn, &pdf).is_some(), spreads_at(&conn, &cbz)),
+        (readable, if readable { vec![5, 8] } else { Vec::new() })
+    );
+}
+
+/// Spec §8: a scan leaves a held work's direction as it stands. A person sets
+/// `rtl` on the work of `colours.pdf`, derived left to right; the file then
+/// becomes `l2r.pdf`'s three pages, so the work is written again, and the
+/// import writes no direction under a scan. A build without a PDF backend
+/// makes no work of a PDF.
+#[test]
+fn a_scan_leaves_a_pdf_works_direction_as_it_stands() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        return;
+    }
+    let tree = crate::tests::tempdir("derive-pdf-direction-stands");
+    let pdf = copy_pdf_fixture("colours.pdf", &tree.path().join("P/P v01.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    derive::derive(&conn).expect("derive");
+    let derived = work_at(&conn, &pdf);
+    conn.execute("UPDATE work SET reading = 'rtl'", [])
+        .expect("a person sets the direction");
+    let _ = copy_pdf_fixture("l2r.pdf", &pdf);
+    scan::scan_root(&conn, &root).expect("scans the change");
+
+    derive::derive(&conn).expect("derive again");
+
+    let pages: Vec<i64> = conn
+        .prepare("SELECT pages FROM member")
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .expect("reads the members");
+    assert_eq!(
+        (derived, work_at(&conn, &pdf), pages),
+        (
+            Some(("ltr".to_string(), 1)),
+            Some(("rtl".to_string(), 1)),
+            vec![3]
+        )
+    );
+}
+
+/// O320: a paused directory's PDF, changed since its work was written, is
+/// read by the layout that work was written from, as by its digest and pages.
+/// `colours.pdf`, five pages and no spread, becomes `spreads.pdf`, and a CBZ
+/// edition from a second directory has the work written again: the PDF's
+/// edition, holding no spread flag, would take `spreads.pdf`'s 2 and 5 by
+/// the new layout, pages of a file it does not show. A build without a PDF
+/// backend makes no work of a PDF.
+#[test]
+fn a_paused_directorys_changed_pdf_keeps_the_layout_its_work_was_written_from() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        return;
+    }
+    let one = crate::tests::tempdir("derive-pdf-held-layout-one");
+    let two = crate::tests::tempdir("derive-pdf-held-layout-two");
+    let pdf = copy_pdf_fixture("colours.pdf", &one.path().join("X/X v01.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let r = scanned_root(&conn, one.path(), None);
+    derive::derive(&conn).expect("derive");
+    let _ = copy_pdf_fixture("spreads.pdf", &pdf);
+    scan::scan_root(&conn, &r).expect("scans the change");
+    pause(&conn, &r);
+    write_archive(&two.path().join("X/X v01.cbz"), 3);
+    scanned_root(&conn, two.path(), Some("two"));
+
+    derive::derive(&conn).expect("derive again");
+
+    let pages: i64 = conn
+        .query_row(
+            "SELECT pages FROM member WHERE path = ?1",
+            [pdf.to_string_lossy().into_owned()],
+            |r| r.get(0),
+        )
+        .expect("the PDF's member");
+    assert_eq!(
+        (work_at(&conn, &pdf), pages, spreads_at(&conn, &pdf)),
+        (Some(("ltr".to_string(), 2)), 5, Vec::new())
+    );
+}
+
+/// Review Focus 5: two copies of one PDF volume whose bytes differ, one in
+/// each of two directories, are both measured through helpers as a CBZ's
+/// copies are: each digest has a height, and neither is left unmeasured. A
+/// build without a PDF backend admits neither.
+#[test]
+fn two_copies_of_a_pdf_volume_are_both_measured() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    let one = crate::tests::tempdir("derive-pdf-copies-one");
+    let two = crate::tests::tempdir("derive-pdf-copies-two");
+    let _ = copy_pdf_fixture("colours.pdf", &one.path().join("P/P v01.pdf"));
+    let _ = copy_pdf_fixture("spreads.pdf", &two.path().join("P/P v01.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let roots = [
+        scanned_root(&conn, one.path(), None),
+        scanned_root(&conn, two.path(), None),
+    ];
+
+    let report = derive::derive(&conn).expect("derive");
+
+    let heights = crate::copies::heights(&conn).expect("reads the heights");
+    let measured = roots.map(|root| {
+        digest_at(&conn, root.id, "P/P v01.pdf")
+            .and_then(|digest| heights.get(&digest).copied())
+            .is_some_and(|height| height.is_some())
+    });
+    let readable = taiyaku_read::Format::Pdf.is_readable();
+    assert_eq!(
+        (measured, report.unreadable.unmeasured, heights.len()),
+        (
+            [readable, readable],
+            Vec::<String>::new(),
+            if readable { 2 } else { 0 }
+        )
+    );
 }
 
 /// The RAR fixtures, each copied into `series` as a volume of it named `.cbz`,
@@ -7881,6 +8221,7 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
             format: taiyaku_read::Format::Dir,
             chapter: None,
             place: None,
+            layout: None,
             part: None,
             title: None,
             kind: None,
@@ -7996,6 +8337,7 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
             format: taiyaku_read::Format::Dir,
             chapter: None,
             place: None,
+            layout: None,
             part: None,
             title: None,
             kind: None,
@@ -10868,6 +11210,7 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
             format: taiyaku_read::Format::Zip,
             chapter: None,
             place: None,
+            layout: None,
             part: None,
             title: None,
             kind: None,
@@ -10965,6 +11308,7 @@ fn staged_at(root_id: i64, path: &str, sha256: &str) -> super::Staged {
             format: taiyaku_read::Format::Zip,
             chapter: None,
             place: None,
+            layout: None,
             part: None,
             title: None,
             kind: None,
@@ -13293,14 +13637,14 @@ fn a_stamped_file_in_a_paused_directory_keeps_its_member() {
 }
 
 /// A paused directory's rows that make no structure, an unreadable file, an
-/// archive that would not open and a folder of no pages, are still counted:
+/// archive that would not open and a directory of no pages, are still counted:
 /// they hash and write nothing, and a report that dropped them would read as
 /// the directory having lost them.
 #[test]
 fn a_paused_directory_still_counts_what_makes_no_structure() {
     let tree = crate::tests::tempdir("frozen-unreadable");
     write_archive(&tree.path().join("Alpha").join("Alpha v01.cbz"), 3);
-    std::fs::write(tree.path().join("Alpha").join("notes.pdf"), b"%PDF-1.7\n").expect("writes");
+    std::fs::write(tree.path().join("Alpha").join("notes.7z"), SEVEN_ZIP).expect("writes");
     std::fs::write(
         tree.path().join("Alpha").join("Alpha v02.cbz"),
         b"PK\x03\x04",
@@ -13315,12 +13659,12 @@ fn a_paused_directory_still_counts_what_makes_no_structure() {
     let first = derive::derive(&conn).expect("derives").unreadable;
     assert_eq!(
         (
-            first.by_format.get("pdf"),
+            first.by_format.get("7z"),
             first.uncounted.len(),
             first.no_pages
         ),
         (Some(&1), 1, 1),
-        "the fixture: the PDF, the archive that would not open and the folder of no pages"
+        "the fixture: the 7-Zip file, the archive that would not open and the directory of no pages"
     );
     pause(&conn, &r);
 
@@ -13328,13 +13672,13 @@ fn a_paused_directory_still_counts_what_makes_no_structure() {
 
     assert_eq!(
         second.by_format, first.by_format,
-        "the PDF and the file of no known format"
+        "the 7-Zip file and the file of no known format"
     );
     assert_eq!(
         second.uncounted, first.uncounted,
         "the archive that would not open"
     );
-    assert_eq!(second.no_pages, first.no_pages, "the folder of no pages");
+    assert_eq!(second.no_pages, first.no_pages, "the directory of no pages");
 }
 
 // --- The held reading is dropped when its work is written (O320) --------------
@@ -13750,6 +14094,14 @@ fn a_pressed_scan_over_a_file_whose_bytes_did_not_change_drops_its_held_reading(
         (None, a2, true),
         "the fixture: the walk read part2 as changed and holds its digest"
     );
+    assert_eq!(
+        conn.execute(
+            "UPDATE scan_entry SET held_layout = ?3 WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![r.id, PART2, r#"{"rtl":true,"spreads":[]}"#],
+        ),
+        Ok(1),
+        "the fixture: part2's held reading holds a layout"
+    );
     scan::unpause(&conn, std::slice::from_ref(&r)).expect("Scan is pressed");
     scan::scan_root(&conn, &r).expect("walks R a third time");
 
@@ -13762,8 +14114,11 @@ fn a_pressed_scan_over_a_file_whose_bytes_did_not_change_drops_its_held_reading(
     .expect("derives");
 
     assert_eq!(
-        scan::tests::held_reading(&conn, r.id, PART2),
-        (None, None, None, None),
+        (
+            scan::tests::held_reading(&conn, r.id, PART2),
+            scan::tests::layouts_at(&conn, r.id, PART2).1
+        ),
+        ((None, None, None, None), None),
         "part2 holds no reading"
     );
 }
@@ -13837,7 +14192,9 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP INDEX work_entry_address;
+        "ALTER TABLE scan_entry DROP COLUMN held_layout;
+         ALTER TABLE scan_entry DROP COLUMN layout;
+         DROP INDEX work_entry_address;
          ALTER TABLE work DROP COLUMN entry_libraries;
          DROP TABLE fingerprint_reading;
          ALTER TABLE work DROP COLUMN chapter_entry;
@@ -19660,13 +20017,13 @@ fn rule_four_needs_a_volume_on_a_lone_book() {
     );
 }
 
-/// A PDF and a fixed-layout EPUB are no books, so the one EPUB beside them
-/// stands alone; two EPUBs make their directory a series.
+/// A 7-Zip file and a fixed-layout EPUB are no books, so the one EPUB beside
+/// them stands alone; two EPUBs make their directory a series.
 #[test]
 fn a_directory_of_one_book_and_files_beside_it_is_that_books_own() {
     let tree = crate::tests::tempdir("derive-one-book-beside");
     a_book(tree.path(), "Klara/Klara.epub", None);
-    std::fs::write(tree.path().join("Klara/Klara.pdf"), b"%PDF-1.7\n").expect("writes the PDF");
+    std::fs::write(tree.path().join("Klara/Klara.7z"), SEVEN_ZIP).expect("writes the 7-Zip file");
     let _ = taiyaku_read::test_support::epub_with(
         &tree.path().join("Klara"),
         "Klara (fixed).epub",
@@ -19686,8 +20043,8 @@ fn a_directory_of_one_book_and_files_beside_it_is_that_books_own() {
         formats,
         [
             ("Klara/Klara (fixed).epub", "epub-fixed"),
+            ("Klara/Klara.7z", "7z"),
             ("Klara/Klara.epub", "epub-reflow"),
-            ("Klara/Klara.pdf", "pdf"),
         ]
         .map(|(rel, format)| (rel.to_owned(), format.to_owned())),
         "the fixture: one book and two files that are none"

@@ -555,10 +555,12 @@ convenience. The proxy target defaults to `http://127.0.0.1:8080`, which is why 
 
 Members may be `.cbz`, `.zip`, any other zip-based archive whatever it is named,
 or a plain directory of page images, and, in a build with the `rar-libarchive`
-feature (the container image is one), a RAR archive. A page is an entry named
-`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.avif`, `.tif`, `.tiff` or
-`.jxl` (JPEG XL). `serve` sends a JPEG XL page to a client whose `Accept` does
-not name `image/jxl` as a JPEG made from it once and cached. The container is
+feature (the container image is one), a RAR archive, and, in a build with the
+`pdf-hayro` feature (the container image is one too), a PDF, whose pages are
+read as images. A page is an entry named `.jpg`, `.jpeg`, `.png`, `.webp`,
+`.gif`, `.bmp`, `.avif`, `.tif`, `.tiff` or `.jxl` (JPEG XL). `serve` sends a
+JPEG XL page to a client whose `Accept` does not name `image/jxl` as a JPEG
+made from it once and cached. The container is
 identified by content rather than by extension, because extensions lie in both
 directions — a zip is often named `.cbr`, and a real RAR or 7-Zip archive is
 often named `.cbz`. Downloads go by content too: in every build, a member sent
@@ -566,10 +568,11 @@ whole takes its type and its extension from the format the scan found in its
 bytes or, where the store has no format for the file as it is now, from a sniff
 of the file, so a RAR named `.cbz` is sent as `.cbr` and a zip named `.cbr` as
 `.cbz`. The other formats are recognised so the error can name the format and
-say to convert it, rather than reporting a corrupt zip, and a build without the
-feature names a RAR and says it reads none. In a build with the feature,
-`align`, `duplicates`, `credits` and the other commands given member paths read
-a RAR, and a library counts, serves and downloads RAR members as it does zips.
+say to convert it, rather than reporting a corrupt zip, and a build without
+`rar-libarchive` names a RAR and says it reads none. In a build with
+`rar-libarchive`, `align`, `duplicates`, `credits` and the other commands
+given member paths read a RAR, and a library counts, serves and downloads RAR
+members as it does zips.
 Both refuse, naming the file and the cause, a RAR5 archive whose end-of-archive
 block is missing or followed by anything but zero bytes, or that holds an entry
 listed as a file that no read gives whole (a junction, a redirection of a type
@@ -583,6 +586,18 @@ or whose size is not its target's, or two files of one name. A library scan
 writes the cause to standard error. Several members on either side of the `--`
 are concatenated before solving, which is how chapters map onto a volume and how
 two tankōbon map onto one deluxe edition.
+
+A PDF member downloads whole, and so does an edition of one PDF. An edition
+holding a PDF beside other members downloads member by member: its whole
+download is refused, though OPDS still offers that download's link, which
+answers 404. A PDF whose pages could not be counted is named in the scan report
+as a broken zip is, and one the machine was too busy to open is tried again at
+the next scan. A PDF edition's spreads are judged from its pages' sizes when it
+is scanned; in an edition with no portrait page only a page at least 1.2 times
+as wide as it is tall can be one; a real spread among near-square pages is still
+missed, since such an edition's ordinary page is taken as half its median page.
+A `taiyaku.json` that clears a PDF edition's spreads holds only until its work
+is next rewritten, which writes the scan's spreads back.
 
 Before any alignment there is often a prior question — you have three copies of
 volume 1 and want to know which one to keep. Two commands answer it, and neither
@@ -728,6 +743,9 @@ draw, so set it above the largest PDF read often, plus its 35 % and 80 MiB: a
 file whose helper is larger than the budget is let go once no page of it is
 being read, so each later page read starts a helper that loads and parses the
 whole file again, and first clears every other PDF not in use out of memory.
+So the budget is not a cap on memory: it bounds the helpers kept open between
+page reads, not the peak of one read, which loads a file larger than the budget
+whole, and it leaves out the server's own memory.
 A server with memory to spare can raise it, as `TAIYAKU_PDF_MEMORY=4G`. A
 page's draw is stopped at 30 s, or at 1 GiB of memory past what the budget
 counts for its file's helper, and stopping it costs that file's helper alone:

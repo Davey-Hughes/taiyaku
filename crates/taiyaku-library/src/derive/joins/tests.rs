@@ -7007,6 +7007,7 @@ fn bytes_again(candidate: &derive::Candidate, rel_path: &str) -> derive::Candida
         format: candidate.format,
         chapter: None,
         place: None,
+        layout: candidate.layout.clone(),
         part: None,
         title: None,
         kind: candidate.kind.clone(),

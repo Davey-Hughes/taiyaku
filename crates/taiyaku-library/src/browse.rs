@@ -189,8 +189,11 @@ pub struct EditionCard {
     /// state. See [`missing_by_edition`].
     pub missing: usize,
     /// The `sha256` of the member holding this edition's page 0, or `None` when
-    /// none of its members holds a page. See [`page_zero_hash`].
+    /// none of its members holds a page. See [`page_zero_member`].
     pub page_zero_sha256: Option<String>,
+    /// That member's path, whose name says whether its pages are drawn (a
+    /// PDF's are), or `None` with `page_zero_sha256`.
+    pub page_zero_path: Option<String>,
     /// Whether this edition is a reflowable EPUB, read as text rather than as
     /// pages. Its `pages` then counts text blocks. See [`books_among`].
     pub book: bool,
@@ -390,7 +393,7 @@ fn member_clause(access: &Access) -> String {
 }
 
 /// [`member_clause`], against a member alias the caller names, so
-/// [`page_zero_hash`] reads it rather than spelling it again. `alias` is a
+/// [`page_zero_member`] reads it rather than spelling it again. `alias` is a
 /// literal at every call site.
 fn member_clause_for(alias: &str, access: &Access) -> String {
     access.grant_clause(|holes| member_under(alias, holes))
@@ -570,7 +573,7 @@ fn narrowed(
 /// A listing narrowed to one library reaches both sides through `access`, only
 /// the directories it reaches ([`library_scope`]), so a pair half of which is
 /// under a directory it does not reach is counted by nobody.
-/// `account` is the caller's grant, as for [`page_zero_hash`]: what it opens.
+/// `account` is the caller's grant, as for [`page_zero_member`]: what it opens.
 ///
 /// `fe` and `te`: see [`root_clause_for`]. It binds [`pair_bound`]'s values.
 fn pair_clause(access: &Access, account: &Access) -> String {
@@ -650,24 +653,29 @@ fn cover_edition(access: &Access) -> String {
     )
 }
 
-/// The `sha256` of the member holding edition `alias`'s page 0 as `account`
-/// is served it, as a scalar subquery: NULL when none it sees holds a page.
+/// The `sha256` and the path of the member holding edition `alias`'s page 0
+/// as `account` is served it, as two scalar subqueries, NULL when none it sees
+/// holds a page; `(edition_id, ordinal)` is unique, so both name one member.
 ///
 /// The page routes narrow an edition to the members `account` sees (spec
 /// §3.8) and locate page 0 in the first that holds pages, so a version read
 /// past the grant would name bytes the thumbnail route does not send, which
 /// it then serves without `COVER_CACHE_CONTROL`. `account` is the caller's
 /// grant, never a listing's library, which the route does not know.
-fn page_zero_hash(alias: &str, account: &Access) -> String {
+fn page_zero_member(alias: &str, account: &Access) -> String {
     // `member_clause`'s rule: `Access::Every` adds no SQL, any other one
-    // `Access::bound` group. `pm`, not `m`: `editions_by_work` has a
-    // `member m` in scope (see `root_clause`). `alias` is always a literal.
+    // `Access::bound` group, here one per column. `pm`, not `m`:
+    // `editions_by_work` has a `member m` in scope (see `root_clause`).
+    // `alias` is always a literal.
     let seen = member_clause_for("pm", account);
-    format!(
-        "(SELECT pm.sha256 FROM member pm
-           WHERE pm.edition_id = {alias}.id AND pm.pages > 0{seen}
-           ORDER BY pm.ordinal LIMIT 1)"
-    )
+    let column = |name: &str| {
+        format!(
+            "(SELECT pm.{name} FROM member pm
+               WHERE pm.edition_id = {alias}.id AND pm.pages > 0{seen}
+               ORDER BY pm.ordinal LIMIT 1)"
+        )
+    };
+    format!("{}, {}", column("sha256"), column("path"))
 }
 
 /// A series' display title, the rule [`series`] documents, over `series s`
@@ -711,7 +719,7 @@ pub fn series(
 }
 
 /// [`series`] over the directories `access` lists, each cover versioned as
-/// `account` is served it (see [`page_zero_hash`]).
+/// `account` is served it (see [`page_zero_member`]).
 ///
 /// [`taiyaku_read::digit_run_cmp`] reads each digit run independently so
 /// `Vol 1.5` comes before `Vol 1.10` in the grid and at search's [`LIST_CAP`].
@@ -725,12 +733,12 @@ fn series_cards(
     let aligned = aligned_clause(access, account);
     let clause = root_clause(access);
     let cover = cover_edition(access);
-    let page = page_zero_hash("ce", account);
+    let page = page_zero_member("ce", account);
     // Placeholders bind in text order, all anonymous — `account`'s directory
-    // list, the `aligned` count's, the listed one, `user_id`, and the listed
-    // one again:
+    // list twice, the `aligned` count's, the listed one, `user_id`, and the
+    // listed one again:
     //
-    //   0. the cover's `{page}`, first in the outer `SELECT` list;
+    //   0. the cover's two `{page}` columns, first in the outer `SELECT` list;
     //   1. the `aligned` count's [`pair_bound`], in the inner `SELECT` list;
     //   2. the edition join's `{clause}`;
     //   3. `user_id`, in the progress join below;
@@ -773,6 +781,7 @@ fn series_cards(
           ORDER BY 2 COLLATE NOCASE"
     );
     let mut params: Vec<i64> = account.bound().to_vec();
+    params.extend(account.bound().iter().copied());
     params.extend(pair_bound(access, account));
     params.extend(access.bound().iter().copied());
     params.push(user_id);
@@ -819,7 +828,7 @@ fn series_cards(
 /// stage); every other build keeps SQLite's default of 32766.
 ///
 /// Placeholders bind in text order, anonymous: `account`'s roots for page 0
-/// and the member join, `access`'s for the `EXISTS` clause, then `work_ids`.
+/// (twice) and the member join, `access`'s for `EXISTS`, then `work_ids`.
 fn editions_by_work(
     conn: &Connection,
     access: &Access,
@@ -836,7 +845,7 @@ fn editions_by_work(
     let joined = member_clause(account);
     let clause = root_clause(access);
     let wanted = holes(work_ids.len());
-    let page = page_zero_hash("e", account);
+    let page = page_zero_member("e", account);
     let sql = format!(
         "SELECT e.work_id, e.id, e.key, e.label, COUNT(m.id), COALESCE(SUM(m.pages), 0),
                 {page}
@@ -851,6 +860,7 @@ fn editions_by_work(
         .iter()
         .map(|r| r as &dyn rusqlite::ToSql)
         .collect();
+    params.extend(account.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
     params.extend(account.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
     params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
     params.extend(work_ids.iter().map(|w| w as &dyn rusqlite::ToSql));
@@ -869,6 +879,7 @@ fn editions_by_work(
                     pages: row.get(5)?,
                     missing: 0,
                     page_zero_sha256: row.get(6)?,
+                    page_zero_path: row.get(7)?,
                     book: false,
                 },
             ))
@@ -1812,8 +1823,10 @@ pub struct CoverTarget {
     /// unless the two coincide.
     pub edition: String,
     /// The `sha256` of the member holding that edition's page 0, or `None`
-    /// when none of its members holds a page. See [`page_zero_hash`].
+    /// when none of its members holds a page. See [`page_zero_member`].
     pub page_zero_sha256: Option<String>,
+    /// That member's path, as [`EditionCard::page_zero_path`] holds it.
+    pub page_zero_path: Option<String>,
 }
 
 /// One query for the cover, rather than building every `WorkCard` in the
@@ -1827,7 +1840,7 @@ fn cover_target(
     series_id: i64,
 ) -> rusqlite::Result<Option<CoverTarget>> {
     let cover = cover_edition(access);
-    let page = page_zero_hash("ce", access);
+    let page = page_zero_member("ce", access);
     let sql = format!(
         "SELECT cw.id, cw.slug, ce.key, {page}
            FROM series s
@@ -1835,20 +1848,21 @@ fn cover_target(
            LEFT JOIN work cw ON cw.id = ce.work_id
           WHERE s.id = ?"
     );
-    // `{page}`'s roots, then `{cover}`'s, in text order.
+    // `{page}`'s roots, once per column, then `{cover}`'s, in text order.
     let mut params: Vec<&dyn rusqlite::ToSql> = access
         .bound()
         .iter()
         .map(|r| r as &dyn rusqlite::ToSql)
         .collect();
     params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
+    params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
     params.push(&series_id);
     query_row(conn, &sql, params.as_slice(), |row| cover_at(row, 0))
 }
 
-/// The [`CoverTarget`] in the four columns from `at`: the work's id and slug,
-/// the edition's key and [`page_zero_hash`]. `None` where the work's id is
-/// NULL, as a `LEFT JOIN` to no cover edition leaves it.
+/// The [`CoverTarget`] in the five columns from `at`: the work's id and slug,
+/// the edition's key and [`page_zero_member`]'s two. `None` where the work's
+/// id is NULL, as a `LEFT JOIN` to no cover edition leaves it.
 fn cover_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<CoverTarget>> {
     let Some(work_id) = row.get::<_, Option<i64>>(at)? else {
         return Ok(None);
@@ -1858,6 +1872,7 @@ fn cover_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<Cover
         slug: row.get(at + 1)?,
         edition: row.get(at + 2)?,
         page_zero_sha256: row.get(at + 3)?,
+        page_zero_path: row.get(at + 4)?,
     }))
 }
 

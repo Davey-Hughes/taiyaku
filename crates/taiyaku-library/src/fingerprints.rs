@@ -2,9 +2,9 @@
 //! the rows it writes, one per file's content.
 //!
 //! A unit is an entry the derive claims ([`derive::claimed_units`]) in a
-//! format the reader reads pages from, under a directory a library with
-//! matching by content reaches. Rows are keyed by digest, so a copy or a
-//! rename of a file already read costs nothing. Design:
+//! format the reader reads pages from, other than a PDF (PDF spec §10), under
+//! a directory a library with matching by content reaches. Rows are keyed by
+//! digest, so a copy or a rename of a file already read costs nothing. Design:
 //! `docs/superpowers/specs/2026-11-17-content-matching-fingerprints-design.md`.
 //!
 //! A pass records each digest it reads before its pages are read
@@ -101,11 +101,11 @@ const STALE: &str =
 /// An entry `e` whose row `f` numbers other pages than this reader counted in
 /// the file, as a re-count leaves one, since it keeps the digest the row is
 /// keyed by. The `signatures` parameters from `?{first}` hold
-/// [`paged_signatures`]: a read numbers a zip's or a RAR's pages as this
-/// reader counts them, so a pass settles the row. Not a folder, whose walk
-/// leaves out pages its read takes in, nor a count another reader took, nor a
-/// row with no prints: no read would bring those to the entry's count, and each
-/// would be read again by every pass.
+/// [`paged_signatures`]: a read numbers a zip's or a RAR's pages as this reader
+/// counts them, so a pass settles the row; a PDF has no row. Not a directory,
+/// whose walk leaves out pages its read takes in, nor a count another reader
+/// took, nor a row with no prints: no read would bring those to the entry's
+/// count, and each would be read again by every pass.
 fn numbers_other_pages(first: usize, signatures: usize) -> String {
     let parameters = (first..first + signatures)
         .map(|n| format!("?{n}"))
@@ -114,8 +114,9 @@ fn numbers_other_pages(first: usize, signatures: usize) -> String {
     format!("e.counted_by IN ({parameters}) AND f.outcome <> 'unreadable' AND e.pages <> f.pages")
 }
 
-/// What this reader stamps the count of each paged format with: a zip's, and
-/// a RAR's in a build with a RAR backend. A folder has none.
+/// What this reader stamps the count of each paged format with: a zip's, a
+/// RAR's in a build with a RAR backend, and a PDF's in a build with a PDF
+/// backend. A directory has none.
 fn paged_signatures() -> Vec<String> {
     Format::PAGED
         .iter()
@@ -150,11 +151,12 @@ pub fn coverage(conn: &Connection) -> Result<Coverage, String> {
 }
 
 /// Every unit due to be read by a build writing layout `version`, stamped
-/// `build`: a claimed entry of a covered directory, an archive or a folder
-/// holding pages, whose digest is unknown, has no row this build would keep
-/// (`STALE`), or has one numbering other pages ([`numbers_other_pages`]).
-/// Newest `first_seen` first, then by path, and one unit per known digest, the
-/// first, since one read serves every copy.
+/// `build`: a claimed entry of a covered directory, a zip or RAR archive or a
+/// directory holding pages, never a PDF (PDF spec §10), whose digest is
+/// unknown, has no row this build would keep (`STALE`), or has one numbering
+/// other pages ([`numbers_other_pages`]). Newest `first_seen` first, then by
+/// path, and one unit per known digest, the first, since one read serves every
+/// copy.
 ///
 /// # Errors
 ///
@@ -200,6 +202,9 @@ pub fn due(conn: &Connection, version: u32, build: Option<&str>) -> Result<Vec<U
         };
         if paths.contains_key(&claimed.root_id)
             && Format::PAGED.contains(&format)
+            // No PDF is fingerprinted (owner answer 1, PDF spec §10): a PDF's
+            // match is usually an EPUB, which page fingerprints cannot find.
+            && format != Format::Pdf
             && (format != Format::Dir || claimed.pages.is_some_and(|pages| pages > 0))
             && (renumbered.contains(&(claimed.root_id, claimed.rel_path.clone()))
                 || !claimed

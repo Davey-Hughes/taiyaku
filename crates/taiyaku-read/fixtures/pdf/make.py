@@ -166,13 +166,14 @@ class Document:
         )
         return number
 
-    def bytes(self, pages, handler=None, file_id=b"taiyaku-fixture!"):
+    def bytes(self, pages, handler=None, file_id=b"taiyaku-fixture!", catalog=b""):
+        """The file, its catalog holding `catalog` past its page tree."""
         self.add(
             2,
             b"<< /Type /Pages /Kids [%s] /Count %d >>"
             % (b" ".join(b"%d 0 R" % p for p in pages), len(pages)),
         )
-        self.add(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+        self.add(1, b"<< /Type /Catalog /Pages 2 0 R%s >>" % catalog)
         encrypt = None
         if handler:
             encrypt = self.number()
@@ -1050,6 +1051,48 @@ def no_pages():
     return doc.bytes([]), [("refused", "file", "a PDF with no pages")]
 
 
+def directed(direction):
+    """Three flat pages, one colour each, in a file whose catalog declares the
+    reading direction `direction`, `b"R2L"` or `b"L2R"`."""
+    doc = Document()
+    rgbs = COLOURS[:3]
+    pages = [doc.page(FLAT_BOX, fill(rgb, FLAT_BOX)) for rgb in rgbs]
+    facts = [("pages", len(pages))]
+    for index, rgb in enumerate(rgbs, 1):
+        facts.append(("colour", index, hex_colour(rgb)))
+        facts.append(("size", index, *served(FLAT_BOX, [], True)))
+    preferences = b" /ViewerPreferences << /Direction /%s >>" % direction
+    return doc.bytes(pages, catalog=preferences), facts
+
+
+def spreads():
+    """Seven flat pages, one colour each: single pages, a page twice as wide,
+    one four times as wide, and one whose MediaBox is upright and which
+    `/Rotate` turns to lie twice as wide, so only its box as shown flags it."""
+    doc = Document()
+    rgbs = COLOURS + [(0, 1, 1), (1, 0, 1)]
+    single = (600, 800)
+    upright = (800, 1200)
+    shapes = [
+        (single, 0),
+        (single, 0),
+        ((1200, 800), 0),
+        (single, 0),
+        ((2400, 800), 0),
+        (upright, 90),
+        (single, 0),
+    ]
+    pages = []
+    facts = [("pages", len(shapes))]
+    for index, ((media, rotate), rgb) in enumerate(zip(shapes, rgbs), 1):
+        extra = b" /Rotate %d" % rotate if rotate else b""
+        pages.append(doc.page(media, fill(rgb, media), extra=extra))
+        shown = (media[1], media[0]) if rotate % 180 == 90 else media
+        facts.append(("colour", index, hex_colour(rgb)))
+        facts.append(("size", index, *served(shown, [], True)))
+    return doc.bytes(pages), facts
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit("usage: make.py <empty output directory>")
@@ -1077,6 +1120,9 @@ def main():
         "deep-nesting.pdf": deep_nesting(),
         "fan-out-masks.pdf": fan_out_masks(),
         "coded-images.pdf": coded_images(),
+        "r2l.pdf": directed(b"R2L"),
+        "l2r.pdf": directed(b"L2R"),
+        "spreads.pdf": spreads(),
         # Encrypted with an empty user password: anyone may open it, and the
         # owner password only guards permissions.
         "owner-password.pdf": colours(Standard("", "owner", file_id)),

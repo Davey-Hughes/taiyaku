@@ -306,7 +306,7 @@ fn a_root_level_file_matches_on_an_empty_parent_name() {
     only_inside_a_directory.set_series = Some("Nested".to_string());
     let engine = engine_of(&[catches_everything, only_inside_a_directory]);
 
-    let resolved = engine.resolve(&root(), &Shape::default(), "notes.pdf");
+    let resolved = engine.resolve(&root(), &Shape::default(), "notes.7z");
     assert_eq!(
         resolved.series.as_deref(),
         Some("Everything"),
@@ -323,7 +323,7 @@ fn a_root_level_file_matches_on_an_empty_parent_name() {
 /// parent's full path and not the whole `rel_path` — the distinction
 /// `MatchOn`'s doc comment states.
 ///
-/// The test above cannot see it: its fixture is `notes.pdf`, where the whole
+/// The test above cannot see it: its fixture is `notes.7z`, where the whole
 /// path and the parent name are one component and the empty string
 /// respectively, and an implementation that handed back `rel_path` untouched
 /// passes it — the empty pattern matches everything and `"Series"` matches

@@ -1,6 +1,6 @@
 //! The server's side of one helper process: starting it, greeting it,
-//! asking it for a file's page count, a page or a page's height within a
-//! deadline, and telling how it stopped when it does (O862).
+//! asking it for a file's page count, a page, a page's height or the file's
+//! layout within a deadline, and telling how it stopped when it does (O862).
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read as _};
@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use super::frames::{self, NotOpened, Reply, Request};
 use super::{Limits, Reader};
+use crate::MemberLayout;
 use crate::index_cache::FileStamp;
+#[cfg(any(test, feature = "test-support"))]
+use crate::test_support::PdfOpens;
 
 /// The most a helper may print before its hello: a test binary run as a
 /// helper prints libtest's header first.
@@ -37,8 +40,8 @@ const OUT_OF_MEMORY: &[u8] = b"memory allocation of ";
 const SIGABRT: i32 = 6;
 
 /// The variable that has a test binary run as a helper.
-#[cfg(test)]
-pub(crate) const HELPER_TEST: &str = "TAIYAKU_PDF_HELPER_TEST";
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const HELPER_TEST: &str = crate::test_support::PDF_HELPER_TEST;
 
 /// The program, arguments and variables that run a helper.
 #[derive(Debug)]
@@ -91,9 +94,16 @@ impl HelperCommand {
     /// helper where [`HELPER_TEST`] is set.
     #[cfg(test)]
     pub(crate) fn this_test_binary() -> Self {
+        Self::test_binary("pdf::process_tests::helper_process")
+    }
+
+    /// This test binary, run again with only the ignored test `test`, which
+    /// runs a helper where [`HELPER_TEST`] is set.
+    #[cfg(any(test, feature = "test-support"))]
+    fn test_binary(test: &str) -> Self {
         let args = [
             "--exact",
-            "pdf::process_tests::helper_process",
+            test,
             "--ignored",
             "--nocapture",
             "--test-threads=1",
@@ -121,11 +131,30 @@ impl HelperCommand {
     }
 }
 
-/// The command that runs a helper: a test's helper is its own binary.
+/// Whether another crate's test binary has made itself the helper, through
+/// [`crate::test_support::use_this_test_binary_as_pdf_helper`].
+#[cfg(feature = "test-support")]
+static TEST_BINARY_IS_HELPER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "test-support")]
+pub(crate) fn use_this_test_binary() {
+    TEST_BINARY_IS_HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The command that runs a helper: a test's helper is its own binary, and
+/// so is another crate's test's once it has asked for that.
 pub(crate) fn helper_command() -> HelperCommand {
     #[cfg(test)]
     let command = HelperCommand::this_test_binary();
-    #[cfg(not(test))]
+    // The test `pdf_helper_entry!` writes into another crate's `src/tests.rs`.
+    #[cfg(all(not(test), feature = "test-support"))]
+    let command = if TEST_BINARY_IS_HELPER.load(std::sync::atomic::Ordering::Relaxed) {
+        HelperCommand::test_binary("tests::pdf_helper_process")
+    } else {
+        HelperCommand::shipped()
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
     let command = HelperCommand::shipped();
     command
 }
@@ -140,14 +169,15 @@ pub(crate) enum OpenFailure {
     TryLater(String),
 }
 
-/// Why a job gave no page or height.
+/// Why a job gave no page, height or layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JobFailure {
     /// The page's own refusal: its helper goes on.
     Refused(String),
     /// Taiyaku stopped its helper at the job's time limit, or at its memory
-    /// limit where the job was the helper's first: the page's own doing.
-    Stopped(String),
+    /// limit where the job was the helper's first: the page's own doing,
+    /// though a count takes a deadline as one to try later ([`Limit`]).
+    Stopped(Limit, String),
     /// Its helper died during the job any other way, which the machine may
     /// have caused: a signal from outside, the host's out-of-memory killer,
     /// a crash, or a reply out of step.
@@ -166,6 +196,14 @@ pub(crate) enum JobFailure {
     ShortOfRoom(String),
 }
 
+/// Which of its limits a job ran past: a count takes a memory stop as the
+/// file's own doing, and a deadline as one to try later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Limit {
+    Time,
+    Memory,
+}
+
 impl OpenFailure {
     /// The sentence a reader is told.
     pub(crate) fn sentence(&self) -> &str {
@@ -181,7 +219,7 @@ impl JobFailure {
     pub(crate) fn sentence(&self) -> &str {
         match self {
             Self::Refused(sentence)
-            | Self::Stopped(sentence)
+            | Self::Stopped(_, sentence)
             | Self::Died(sentence)
             | Self::MadeWay(sentence)
             | Self::ShortOfRoom(sentence) => sentence,
@@ -268,7 +306,7 @@ impl Helper {
         let mut child = command
             .spawn()
             .map_err(|e| try_later(&format!("taiyaku could not start its PDF reader: {e}")))?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         started(path);
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -350,6 +388,21 @@ impl Helper {
             Ok(Reply::Height(height)) => Ok(height),
             Ok(_) => Err(stopped(path, index, deadline, self.out_of_step(), first)),
             Err(stop) => Err(stopped(path, index, deadline, stop, first)),
+        }
+    }
+
+    /// The layout of the file at `path`, read by the helper within
+    /// `deadline`. A job that stops the helper leaves it spent.
+    pub(crate) fn layout(
+        &mut self,
+        path: &Path,
+        deadline: Duration,
+    ) -> Result<MemberLayout, JobFailure> {
+        let first = self.first_job();
+        match self.ask(&Request::Layout, deadline) {
+            Ok(Reply::Layout(layout)) => Ok(layout),
+            Ok(_) => Err(layout_stopped(path, deadline, self.out_of_step(), first)),
+            Err(stop) => Err(layout_stopped(path, deadline, stop, first)),
         }
     }
 
@@ -499,27 +552,54 @@ fn zombie(_: u32) -> bool {
 /// `first` whether it was the helper's first.
 fn stopped(path: &Path, index: usize, deadline: Duration, stop: Stop, first: bool) -> JobFailure {
     let (path, number) = (path.display(), index + 1);
-    match stop {
-        Stop::Deadline => JobFailure::Stopped(format!(
+    let sentence = match stop {
+        Stop::Deadline => format!(
             "{path}: page {number} took longer than {} s to draw, so taiyaku stopped it",
             deadline.as_secs_f64()
-        )),
-        Stop::Memory => {
-            let sentence = format!(
-                "{path}: page {number} needed more memory than taiyaku allows a page, so taiyaku stopped it"
-            );
-            if first {
-                JobFailure::Stopped(sentence)
-            } else {
-                JobFailure::ShortOfRoom(sentence)
-            }
+        ),
+        Stop::Memory => format!(
+            "{path}: page {number} needed more memory than taiyaku allows a page, so taiyaku stopped it"
+        ),
+        Stop::Other | Stop::MadeWay => {
+            format!("{path}: page {number} stopped its reader unexpectedly")
         }
-        Stop::Other => JobFailure::Died(format!(
-            "{path}: page {number} stopped its reader unexpectedly"
-        )),
-        Stop::MadeWay => JobFailure::MadeWay(format!(
-            "{path}: page {number} stopped its reader unexpectedly"
-        )),
+    };
+    job_failure(stop, first, sentence)
+}
+
+/// The failure of a layout job on the file at `path`, which stopped its
+/// helper as `stop` says, `deadline` being the job's and `first` whether
+/// it was the helper's first.
+fn layout_stopped(path: &Path, deadline: Duration, stop: Stop, first: bool) -> JobFailure {
+    let path = path.display();
+    let sentence = match stop {
+        Stop::Deadline => format!(
+            "{path}: reading its page sizes and reading direction took longer than {} s, so taiyaku stopped it",
+            deadline.as_secs_f64()
+        ),
+        Stop::Memory => format!(
+            "{path}: reading its page sizes and reading direction needed more memory than taiyaku allows, so taiyaku stopped it"
+        ),
+        Stop::Other | Stop::MadeWay => {
+            format!(
+                "{path}: reading its page sizes and reading direction stopped its reader unexpectedly"
+            )
+        }
+    };
+    job_failure(stop, first, sentence)
+}
+
+/// The failure, told in `sentence`, of a job that stopped its helper as
+/// `stop` says, `first` being whether it was the helper's first: only a
+/// first job's memory stop is the job's own, since memory freed after
+/// earlier jobs stays counted against the limit.
+fn job_failure(stop: Stop, first: bool, sentence: String) -> JobFailure {
+    match stop {
+        Stop::Deadline => JobFailure::Stopped(Limit::Time, sentence),
+        Stop::Memory if first => JobFailure::Stopped(Limit::Memory, sentence),
+        Stop::Memory => JobFailure::ShortOfRoom(sentence),
+        Stop::Other => JobFailure::Died(sentence),
+        Stop::MadeWay => JobFailure::MadeWay(sentence),
     }
 }
 
@@ -701,7 +781,7 @@ impl HelperReader {
         let done = job(&mut helper, &self.path);
         if !matches!(
             done,
-            Err(JobFailure::Stopped(_)
+            Err(JobFailure::Stopped(..)
                 | JobFailure::Died(_)
                 | JobFailure::MadeWay(_)
                 | JobFailure::ShortOfRoom(_))
@@ -727,6 +807,11 @@ impl Reader for HelperReader {
         self.run(limits, |helper, path| helper.height(path, index, deadline))
     }
 
+    fn layout(&mut self, limits: &Limits) -> Result<MemberLayout, JobFailure> {
+        let deadline = limits.page_deadline;
+        self.run(limits, |helper, path| helper.layout(path, deadline))
+    }
+
     #[cfg(test)]
     fn pid(&self) -> Option<u32> {
         self.helper.as_ref().map(Helper::pid)
@@ -742,6 +827,8 @@ pub(crate) fn start_reader(
     limits: &Limits,
     known: Option<usize>,
 ) -> Result<Box<dyn Reader>, OpenFailure> {
+    #[cfg(feature = "test-support")]
+    let limits = &opened_under(path, limits);
     Ok(Box::new(HelperReader::open(
         helper_command(),
         path,
@@ -751,12 +838,66 @@ pub(crate) fn start_reader(
     )?))
 }
 
-/// Every file a helper was started for, once for each start, in this test
-/// binary.
-#[cfg(test)]
+/// The directories a test has named, with how the helpers [`start_reader`]
+/// starts for the files under each open them.
+#[cfg(feature = "test-support")]
+static OPENS_UNDER: std::sync::Mutex<Vec<(PathBuf, PdfOpens)>> = std::sync::Mutex::new(Vec::new());
+
+/// Has the helpers [`start_reader`] starts for files under `dir` open them
+/// as `opens` says; [`PdfOpens::AsUsual`] forgets `dir`.
+#[cfg(feature = "test-support")]
+pub(crate) fn open_under(dir: &Path, opens: PdfOpens) {
+    let mut named = OPENS_UNDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    named.retain(|(under, _)| under != dir);
+    if opens != PdfOpens::AsUsual {
+        named.push((dir.to_path_buf(), opens));
+    }
+}
+
+/// `limits`, as a helper [`start_reader`] starts opens the file at `path`
+/// under them where a test has named a directory it is under.
+#[cfg(feature = "test-support")]
+fn opened_under(path: &Path, limits: &Limits) -> Limits {
+    let opens = OPENS_UNDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(dir, _)| path.starts_with(dir))
+        .map_or(PdfOpens::AsUsual, |&(_, opens)| opens);
+    opening_as(opens, *limits)
+}
+
+/// `limits`, changed so a helper opens its file as `opens` says: the one
+/// definition of each, for this crate's tests and other crates' alike.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const fn opening_as(opens: PdfOpens, limits: Limits) -> Limits {
+    match opens {
+        PdfOpens::AsUsual => limits,
+        PdfOpens::TimeOut => Limits {
+            open_deadline_base: Duration::ZERO,
+            open_deadline_per_gib: Duration::ZERO,
+            ..limits
+        },
+        // The limit is the file's bytes alone, so an open that needs more
+        // dies of memory.
+        PdfOpens::RunOutOfMemory => Limits {
+            process_base: 0,
+            parse_fixed: 0,
+            parse_percent_of_size: 0,
+            drawing_allowance: 0,
+            ..limits
+        },
+    }
+}
+
+/// Every file a helper was started for, once for each start, in this
+/// process.
+#[cfg(any(test, feature = "test-support"))]
 static STARTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn started(path: &Path) {
     STARTED
         .lock()
@@ -764,8 +905,8 @@ fn started(path: &Path) {
         .push(path.to_path_buf());
 }
 
-/// How many helpers this test binary has started for the file at `path`.
-#[cfg(test)]
+/// How many helpers this process has started for the file at `path`.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn helpers_started(path: &Path) -> usize {
     STARTED
         .lock()

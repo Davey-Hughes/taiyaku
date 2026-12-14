@@ -279,6 +279,8 @@ async fn moving_a_dir_refuses_nobody() {
 /// Two libraries with different non-zero counts of each kind, one of them
 /// holding two directories, named so that by-name order is not by-id order, and
 /// its second directory named so that by-path order is not oldest first.
+/// Each says whether this build reads PDFs, which decides whether b's PDF is
+/// among its books.
 #[tokio::test]
 async fn the_list_gives_each_library_its_own_dirs_works_and_books() {
     let (router, state, fixture) = test_support::state_with_two_scanned_roots();
@@ -299,9 +301,10 @@ async fn the_list_gives_each_library_its_own_dirs_works_and_books() {
         .expect("adds a directory to library a");
         taiyaku_library::scan::scan_root(&conn, &added.root).expect("scans it");
         taiyaku_library::derive::derive(&conn).expect("derives");
-        // Two books under a's first directory and two under b's.
+        // Two fixed-layout EPUBs under a's first directory, and under b's one
+        // and a PDF, which only a build that reads no PDF counts.
         for (library, rels) in [
-            (a_id, &["a1.pdf", "a2.pdf"][..]),
+            (a_id, &["a1.epub", "a2.epub"][..]),
             (b_id, &["b1.epub", "b2.pdf"][..]),
         ] {
             for rel in rels {
@@ -358,13 +361,16 @@ async fn the_list_gives_each_library_its_own_dirs_works_and_books() {
             "id",
             "match_by_content",
             "name",
+            "reads_pdf",
             "works"
         ],
         "{b}"
     );
+    let reads_pdf = taiyaku_read::Format::Pdf.is_readable();
     assert_eq!(b["id"], b_id);
     assert_eq!(b["works"], 1, "{listed}");
-    assert_eq!(b["books"], 2, "{listed}");
+    assert_eq!(b["books"], if reads_pdf { 1 } else { 2 }, "{listed}");
+    assert_eq!(b["reads_pdf"], reads_pdf, "{listed}");
     assert_eq!(b["dirs"].as_array().expect("dirs").len(), 1, "{listed}");
     assert!(
         b["dirs"][0]["path"]
@@ -377,6 +383,7 @@ async fn the_list_gives_each_library_its_own_dirs_works_and_books() {
     assert_eq!(a["id"], a_id);
     assert_eq!(a["works"], 2, "{listed}");
     assert_eq!(a["books"], 3, "{listed}");
+    assert_eq!(a["reads_pdf"], reads_pdf, "{listed}");
     let dirs = a["dirs"].as_array().expect("dirs");
     assert_eq!(dirs.len(), 2, "{listed}");
     assert!(

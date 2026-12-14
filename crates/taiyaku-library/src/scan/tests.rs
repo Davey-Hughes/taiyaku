@@ -20,11 +20,15 @@ pub(crate) fn fixture() -> crate::tests::TempDir {
     write_pages(&series.join("Go-Toubun no Hanayome - v02 (2019)"), 4);
     let chapters = root.join("Kaguya-sama - Fan Translated");
     write_pages(&chapters.join("Kaguya-sama - c001"), 2);
-    // Recorded, not skipped (§3): a format nothing can read. Five bytes of
-    // header is all `sniff` looks at.
-    std::fs::write(root.join("notes.pdf"), b"%PDF-1.7\n").expect("write");
+    // Recorded, not skipped (§3): a format nothing can read.
+    std::fs::write(root.join("notes.7z"), SEVEN_ZIP).expect("write");
     dir
 }
+
+/// A 7-Zip archive as far as `sniff` reads one: its six-byte signature and a
+/// newline. No build reads 7-Zip (O90), so a test that means "a format nothing
+/// reads" means it in every build.
+pub(crate) const SEVEN_ZIP: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, b'\n'];
 
 /// A `.cbz` at `path` holding `pages` stored page entries.
 ///
@@ -168,6 +172,21 @@ pub(crate) fn held_reading(
     .unwrap_or_else(|e| panic!("{rel_path} has a row: {e}"))
 }
 
+/// `root_id`'s row at `rel_path`: its `layout` and `held_layout`, in that
+/// order. Apart from [`held_reading`], as only a PDF has a layout.
+pub(crate) fn layouts_at(
+    conn: &Connection,
+    root_id: i64,
+    rel_path: &str,
+) -> (Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT layout, held_layout FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+        rusqlite::params![root_id, rel_path],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap_or_else(|e| panic!("{rel_path} has a row: {e}"))
+}
+
 #[test]
 fn a_hand_written_archive_lists_its_pages() {
     // [`write_archive`] is a zip writer in a test module, so nothing else
@@ -264,10 +283,10 @@ fn a_scan_records_every_entry_with_the_format_its_bytes_say() {
         .expect("collect");
 
     assert!(
-        formats.iter().any(|(p, f, pages)| p == "notes.pdf"
-            && f.as_deref() == Some("pdf")
-            && pages.is_none()),
-        "a PDF is recorded with its format and no page count, never skipped"
+        formats
+            .iter()
+            .any(|(p, f, pages)| p == "notes.7z" && f.as_deref() == Some("7z") && pages.is_none()),
+        "a 7-Zip file is recorded with its format and no page count, never skipped"
     );
 
     let dirs: Vec<(String, Option<String>, Option<i64>)> = conn
@@ -310,7 +329,7 @@ fn the_page_images_inside_a_directory_member_are_counted_and_not_recorded() {
 
     assert_eq!(
         report.files, 1,
-        "notes.pdf, and none of the nine page images"
+        "notes.7z, and none of the nine page images"
     );
     assert_eq!(report.dirs, 6);
     let rows: i64 = conn
@@ -342,13 +361,13 @@ fn a_file_that_has_gone_is_recorded_as_gone_rather_than_left_behind() {
     let root = add_root(&conn, tree.path()).expect("add");
     scan_root(&conn, &root).expect("first");
 
-    std::fs::remove_file(tree.path().join("notes.pdf")).expect("remove");
+    std::fs::remove_file(tree.path().join("notes.7z")).expect("remove");
     let report = scan_root(&conn, &root).expect("second");
 
     assert_eq!(report.gone, 1);
     let left: i64 = conn
         .query_row(
-            "SELECT count(*) FROM scan_entry WHERE rel_path = 'notes.pdf'",
+            "SELECT count(*) FROM scan_entry WHERE rel_path = 'notes.7z'",
             [],
             |r| r.get(0),
         )
@@ -534,7 +553,7 @@ fn an_unreadable_directory_is_skipped_counted_and_named_rather_than_failing_the_
 
     // Sibling to the unreadable directory, and the whole of I4's claim: the
     // rest of the root was scanned, not abandoned.
-    assert_eq!(report.files, 1, "notes.pdf, unaffected");
+    assert_eq!(report.files, 1, "notes.7z, unaffected");
     assert_eq!(report.dirs, 6, "the fixture's own directories, unaffected");
     let go_toubun: i64 = conn
         .query_row(
@@ -617,7 +636,7 @@ fn a_container_that_will_not_open_is_recorded_with_its_format_and_no_count() {
 
     let report = scan_root(&conn, &root).expect("a bad archive is not a failed scan");
 
-    assert_eq!(report.files, 2, "notes.pdf and the truncated archive");
+    assert_eq!(report.files, 2, "notes.7z and the truncated archive");
     let (format, pages): (Option<String>, Option<i64>) = conn
         .query_row(
             "SELECT format, pages FROM scan_entry WHERE rel_path = 'truncated.cbz'",
@@ -978,12 +997,16 @@ fn a_scan_that_overlaps_another_keeps_the_entry_and_digest_the_first_wrote() {
     let second = Library::open(&db).expect("a second connection on the same file");
     let root = add_root(&second.conn(), tree.path()).expect("add");
     scan_root(&second.conn(), &root).expect("the scan before the overlap");
-    std::fs::write(tree.path().join("notes.pdf"), b"%PDF-1.7\nlonger now\n").expect("rewrite");
+    std::fs::write(
+        tree.path().join("notes.7z"),
+        [SEVEN_ZIP, b"longer now\n"].concat(),
+    )
+    .expect("rewrite");
 
     let (seconds, firsts) = scan_overlapped(first, &second, &root, |conn| {
         // Stands for the first scan's derive, which hashes what it reads.
         conn.execute(
-            "UPDATE scan_entry SET sha256 = 'hashed by the first' WHERE rel_path = 'notes.pdf'",
+            "UPDATE scan_entry SET sha256 = 'hashed by the first' WHERE rel_path = 'notes.7z'",
             [],
         )
         .expect("writes the digest");
@@ -1002,7 +1025,7 @@ fn a_scan_that_overlaps_another_keeps_the_entry_and_digest_the_first_wrote() {
     let conn = second.conn();
     let digest: Option<String> = conn
         .query_row(
-            "SELECT sha256 FROM scan_entry WHERE rel_path = 'notes.pdf'",
+            "SELECT sha256 FROM scan_entry WHERE rel_path = 'notes.7z'",
             [],
             |r| r.get(0),
         )
@@ -6727,7 +6750,7 @@ fn a_refused_scan_reports_what_it_excluded_and_applies_nothing() {
     );
     assert!(
         report.excluded_files > 0,
-        "the walk excluded notes.pdf on the way to finding nothing: {report:?}"
+        "the walk excluded notes.7z on the way to finding nothing: {report:?}"
     );
     assert_eq!(
         report.bad_exclude_patterns.len(),
@@ -6766,7 +6789,7 @@ fn the_refusal_offers_removal_only_when_exclusion_did_not_cause_it() {
     scan_root(&conn, &empty_root).expect("first scan");
     std::fs::remove_dir_all(empty_tree.path().join("Go-Toubun no Hanayome")).expect("rm");
     std::fs::remove_dir_all(empty_tree.path().join("Kaguya-sama - Fan Translated")).expect("rm");
-    std::fs::remove_file(empty_tree.path().join("notes.pdf")).expect("rm");
+    std::fs::remove_file(empty_tree.path().join("notes.7z")).expect("rm");
     let genuinely_empty = scan_root(&conn, &empty_root).expect("second scan");
     let message_a = genuinely_empty
         .refused
@@ -6821,7 +6844,7 @@ fn the_refusal_offers_removal_only_when_exclusion_did_not_cause_it() {
 fn a_refusal_caused_by_excluded_files_alone_still_names_exclusion() {
     let tree = crate::tests::tempdir("scan-refusal-files-only");
     std::fs::write(tree.path().join("readme.txt"), b"not a page").expect("write");
-    std::fs::write(tree.path().join("notes.pdf"), b"%PDF-1.7\n").expect("write");
+    std::fs::write(tree.path().join("notes.7z"), SEVEN_ZIP).expect("write");
 
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
@@ -6870,7 +6893,7 @@ fn a_refusal_caused_by_excluded_files_alone_still_names_exclusion() {
 /// `excluded_files` the way it does in every other test that excludes
 /// both — including
 /// `the_refusal_offers_removal_only_when_exclusion_did_not_cause_it`'s case B,
-/// whose `*` pattern excludes [`fixture`]'s `notes.pdf` too and so is not a
+/// whose `*` pattern excludes [`fixture`]'s `notes.7z` too and so is not a
 /// directories-only case.
 #[test]
 fn a_refusal_caused_by_excluded_directories_alone_still_names_exclusion() {
@@ -7011,16 +7034,16 @@ fn an_excluded_row_is_counted_apart_from_one_that_vanished() {
     let conn = library.conn();
 
     // First scan: no patterns, so the extras directory and its two files,
-    // notes.pdf, and the two plain files also named extras, are all
+    // notes.7z, and the two plain files also named extras, are all
     // recorded.
     let plain = add_root(&conn, tree.path()).expect("add");
     let first = scan_root(&conn, &plain).expect("first");
     assert_eq!(first.forgotten_by_exclusion, 0, "nothing was excluded yet");
 
-    // Now exclude `extras/`, and delete `notes.pdf` and both plain `extras`
+    // Now exclude `extras/`, and delete `notes.7z` and both plain `extras`
     // files from disk in the same pass. Three rows go — the directory and
     // its two files — for one reason, and three rows go for the other.
-    std::fs::remove_file(tree.path().join("notes.pdf")).expect("rm");
+    std::fs::remove_file(tree.path().join("notes.7z")).expect("rm");
     std::fs::remove_file(tree.path().join("extras")).expect("rm");
     std::fs::remove_file(tree.path().join("Kaguya-sama - Fan Translated/extras")).expect("rm");
     let root = Root {
@@ -7031,7 +7054,7 @@ fn an_excluded_row_is_counted_apart_from_one_that_vanished() {
 
     assert_eq!(
         second.gone, 3,
-        "notes.pdf and both plain files named extras disappeared, and only they"
+        "notes.7z and both plain files named extras disappeared, and only they"
     );
     assert_eq!(
         second.forgotten_by_exclusion, 3,
@@ -8468,16 +8491,21 @@ fn a_sibling_whose_name_starts_with_a_nested_directorys_is_not_nested() {
     assert_eq!(entries_for(&conn, &other), [manga.id]);
 }
 
-/// The Libraries page's "its scans found …": a PDF under Kids' `m/kids` that
-/// Manga scanned before Kids was added is counted once for Manga after both
-/// walks, not once per directory that walked it.
+/// The Libraries page's "its scans found …": a fixed-layout EPUB under Kids'
+/// `m/kids` that Manga scanned before Kids was added is counted once for
+/// Manga after both walks, not once per directory that walked it.
 #[test]
 fn a_book_under_a_nested_directory_is_counted_once_for_the_library_around_it() {
     let top = crate::tests::tempdir("nest-books");
     let m = top.path().join("m");
     write_archive(&m.join("Naruto/Naruto v01.cbz"), 5);
     std::fs::create_dir_all(m.join("kids")).expect("mkdir");
-    std::fs::write(m.join("kids/guide.pdf"), b"%PDF-1.7\n").expect("writes the PDF");
+    let _ = taiyaku_read::test_support::epub_with(
+        &m.join("kids"),
+        "guide.epub",
+        r#"<meta property="rendition:layout">pre-paginated</meta>"#,
+        &["A guide, laid out"],
+    );
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let manga = add_root_checked_in(&conn, &m, InLibrary::Named("Manga"))
@@ -11647,9 +11675,18 @@ fn a_hand_back_carries_an_entrys_held_reading() {
     assert_eq!(
         conn.execute(
             "UPDATE scan_entry
-                SET held_sha256 = ?3, held_format = ?4, held_pages = ?5, held_title = ?6
+                SET held_sha256 = ?3, held_format = ?4, held_pages = ?5, held_title = ?6,
+                    held_layout = ?7
               WHERE root_id = ?1 AND rel_path = ?2",
-            rusqlite::params![h.kids.id, "Bleach/v01.cbz", held.0, held.1, held.2, held.3],
+            rusqlite::params![
+                h.kids.id,
+                "Bleach/v01.cbz",
+                held.0,
+                held.1,
+                held.2,
+                held.3,
+                R2L_LAYOUT
+            ],
         ),
         Ok(1),
         "the fixture: Kids' row holds a reading"
@@ -11662,7 +11699,13 @@ fn a_hand_back_carries_an_entrys_held_reading() {
         "the fixture: kids, kids/Bleach and its two files"
     );
 
-    assert_eq!(held_reading(&tx, h.manga.id, "kids/Bleach/v01.cbz"), held);
+    assert_eq!(
+        (
+            held_reading(&tx, h.manga.id, "kids/Bleach/v01.cbz"),
+            layouts_at(&tx, h.manga.id, "kids/Bleach/v01.cbz").1
+        ),
+        (held, Some(R2L_LAYOUT.to_owned()))
+    );
 }
 
 /// A removal of `root`: its directory, or its library, rehearsed (what the
@@ -14145,7 +14188,8 @@ fn a_rar_refused_at_the_count_is_counted_again_by_the_build_after_another() {
     );
 }
 
-/// [`pages_of`] for the file at `rel_path` under `root`, as a scan asks it.
+/// The count [`resolve`] takes of the file at `rel_path` under `root`, as a
+/// scan takes it: its pages and title, or the line the scan logs instead.
 fn pages_counted(root: &Root, rel_path: &str) -> Result<(Option<u32>, Option<String>), String> {
     let meta = std::fs::metadata(root.path.join(rel_path)).expect("stats the file");
     let seen = Seen {
@@ -14157,7 +14201,10 @@ fn pages_counted(root: &Root, rel_path: &str) -> Result<(Option<u32>, Option<Str
         entry_count: None,
         listed_whole: true,
     };
-    pages_of(root, &seen, format_of(root, &seen))
+    match resolve(root, &seen) {
+        (_, Some(line)) => Err(line),
+        (facts, None) => Ok((facts.pages, facts.title)),
+    }
 }
 
 /// D9: the line a scan logs of a file whose count was refused names the file
@@ -14202,6 +14249,338 @@ fn a_file_whose_count_is_refused_is_logged_with_its_cause() {
             assert_eq!(pages_counted(&root, file), Ok((None, None)), "{file}");
         }
     }
+}
+
+/// The two lines a scan writes of a file it gave no count, word for word: a
+/// file that does not read is left uncounted, and one the machine may have
+/// failed is tried again at the next scan.
+#[test]
+fn the_scan_says_which_files_it_will_try_again() {
+    use taiyaku_read::CountFailure;
+    let why = "/library/a.pdf: took longer than 20 s to open, so taiyaku stopped it";
+    assert_eq!(
+        [
+            uncounted_line(&CountFailure::Unreadable(why.to_owned())),
+            uncounted_line(&CountFailure::TryLater(why.to_owned())),
+        ],
+        [
+            format!("taiyaku: the scan left a file uncounted: {why}"),
+            format!("taiyaku: the scan will try a file again next time: {why}"),
+        ]
+    );
+}
+
+/// Spec row 16: a scan counts a PDF through one helper, and stores the count
+/// under the PDF signature, in a build that reads PDFs. A build without a PDF
+/// backend gives it neither.
+#[test]
+fn a_pdf_is_counted_by_one_helper_at_the_scan() {
+    use taiyaku_read::test_support::{copy_pdf_fixture, pdf_helpers_started};
+    let tree = crate::tests::tempdir("scan-pdf-counted");
+    let _ = copy_pdf_fixture("colours.pdf", &tree.path().join("a.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    scan_root(&conn, &root).expect("scans");
+
+    let (pages, _, counted_by) = count_at(&conn, root.id, "a.pdf");
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(
+            (pages, counted_by),
+            (Some(5), taiyaku_read::reader_signature("pdf"))
+        );
+        assert_eq!(pdf_helpers_started(&root.path.join("a.pdf")), 1);
+    } else {
+        assert_eq!((pages, counted_by), (None, None));
+    }
+}
+
+/// Spec row 17: an open stopped at its deadline may be the machine's doing,
+/// so the scan stores neither a count nor a signature, and the next scan
+/// counts the file though it has not changed. A build without a PDF backend
+/// opens no PDF.
+#[test]
+fn an_open_killed_at_its_deadline_is_counted_by_the_next_scan() {
+    use taiyaku_read::test_support::{PdfOpens, copy_pdf_fixture, pdf_opens_under};
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        return;
+    }
+    let tree = crate::tests::tempdir("scan-pdf-deadline");
+    let _ = copy_pdf_fixture("colours.pdf", &tree.path().join("a.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+    let counted = || {
+        let (pages, _, counted_by) = count_at(&conn, root.id, "a.pdf");
+        (pages, counted_by)
+    };
+
+    pdf_opens_under(&root.path, PdfOpens::TimeOut);
+    scan_root(&conn, &root).expect("scans");
+    let timed_out = counted();
+    pdf_opens_under(&root.path, PdfOpens::AsUsual);
+    scan_root(&conn, &root).expect("scans again");
+
+    assert_eq!(
+        [timed_out, counted()],
+        [
+            (None, None),
+            (Some(5), taiyaku_read::reader_signature("pdf"))
+        ]
+    );
+}
+
+/// Spec row 18: an open that dies of memory is as certain as a parse error, so
+/// the file is stored uncounted under the PDF signature, and is opened again
+/// only once it changes. The copy is padded, as the memory limit is known to
+/// refuse only a padded copy. A build without a PDF backend opens no PDF.
+#[test]
+fn an_open_that_dies_of_memory_waits_for_its_file_to_change() {
+    use taiyaku_read::test_support::{PdfOpens, copy_padded_pdf_fixture, pdf_opens_under};
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        return;
+    }
+    let tree = crate::tests::tempdir("scan-pdf-memory");
+    let pdf = copy_padded_pdf_fixture("colours.pdf", &tree.path().join("a.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+    let counted = || {
+        let (pages, _, counted_by) = count_at(&conn, root.id, "a.pdf");
+        (pages, counted_by)
+    };
+
+    pdf_opens_under(&root.path, PdfOpens::RunOutOfMemory);
+    scan_root(&conn, &root).expect("scans");
+    let starved = counted();
+    pdf_opens_under(&root.path, PdfOpens::AsUsual);
+    scan_root(&conn, &root).expect("scans again");
+    let unchanged = counted();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&pdf)
+        .expect("opens the copy");
+    let was = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    file.set_modified(was + Duration::from_secs(60))
+        .expect("moves its mtime on");
+    scan_root(&conn, &root).expect("scans it changed");
+
+    let signature = taiyaku_read::reader_signature("pdf");
+    assert_eq!(
+        [starved, unchanged, counted()],
+        [
+            (None, signature.clone()),
+            (None, signature.clone()),
+            (Some(5), signature)
+        ]
+    );
+}
+
+/// The signature a build that reads PDFs stores a PDF under,
+/// `taiyaku_read::reader_signature("pdf")` there, written out so a build
+/// without the backend can plant the rows such a build left.
+pub(crate) const PDF_SIGNATURE: &str = "pdf:hayro-0.10.0:r1:jpeg90:1024-2400-4096:q256mp";
+
+/// `spreads.pdf`'s layout as a scan stores it: its third and sixth pages are
+/// joined spreads, and it declares no direction.
+const SPREADS_LAYOUT: &str = r#"{"rtl":false,"spreads":[2,5]}"#;
+
+/// `r2l.pdf`'s: three single pages, declared right to left.
+const R2L_LAYOUT: &str = r#"{"rtl":true,"spreads":[]}"#;
+
+/// A scan stores a counted PDF's layout beside its count: the pages, from 0,
+/// that are joined spreads, and whether it reads right to left. Any other
+/// file has none, as has every file in a build without a PDF backend.
+#[test]
+fn a_scan_stores_a_pdfs_layout() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    let tree = crate::tests::tempdir("scan-pdf-layout");
+    let _ = copy_pdf_fixture("spreads.pdf", &tree.path().join("spreads.pdf"));
+    let _ = copy_pdf_fixture("r2l.pdf", &tree.path().join("r2l.pdf"));
+    write_archive(&tree.path().join("c.cbz"), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+
+    scan_root(&conn, &root).expect("scans");
+
+    let read = |layout: &str| {
+        taiyaku_read::Format::Pdf
+            .is_readable()
+            .then(|| layout.to_owned())
+    };
+    assert_eq!(
+        ["spreads.pdf", "r2l.pdf", "c.cbz"].map(|rel| layouts_at(&conn, root.id, rel)),
+        [
+            (read(SPREADS_LAYOUT), None),
+            (read(R2L_LAYOUT), None),
+            (None, None)
+        ]
+    );
+}
+
+/// Review Focus 1: a build that read PDFs before it admitted them stored each
+/// under the PDF signature with no count, which a scan reads as counted. After
+/// the migration the first scan counts it and reads its layout, and derive
+/// admits it. A build without a PDF backend counts it no more than before.
+#[test]
+fn a_pdf_earlier_builds_left_uncounted_is_counted_after_the_upgrade() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    const PDF: &str = "Series/Series v01.pdf";
+    let tree = crate::tests::tempdir("scan-pdf-upgrade");
+    let meta = std::fs::metadata(copy_pdf_fixture("colours.pdf", &tree.path().join(PDF)))
+        .expect("stats the copy");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+    conn.execute_batch(
+        "ALTER TABLE scan_entry DROP COLUMN held_layout;
+         ALTER TABLE scan_entry DROP COLUMN layout;
+         UPDATE meta SET value = '44' WHERE key = 'schema_version';",
+    )
+    .expect("puts the store back to the version before the layout");
+    conn.execute(
+        "INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, pages, counted_by)
+         VALUES (?1, ?2, 'file', 'pdf', ?3, ?4, NULL, ?5)",
+        rusqlite::params![
+            root.id,
+            PDF,
+            i64::try_from(meta.len()).expect("a small file"),
+            mtime_secs(&meta),
+            PDF_SIGNATURE
+        ],
+    )
+    .expect("the row such a build's scan wrote");
+
+    crate::schema::migrate(&conn).expect("migrates");
+    scan_root(&conn, &root).expect("the first scan after the upgrade");
+    let report = crate::derive::derive(&conn).expect("derives");
+
+    let (pages, _, counted_by) = count_at(&conn, root.id, PDF);
+    let members: Vec<i64> = conn
+        .prepare("SELECT pages FROM member")
+        .expect("prepares")
+        .query_map([], |r| r.get(0))
+        .expect("reads members")
+        .collect::<Result<_, _>>()
+        .expect("each member's pages");
+    let read = (
+        pages,
+        counted_by,
+        layouts_at(&conn, root.id, PDF).0,
+        members,
+    );
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(
+            taiyaku_read::reader_signature("pdf").as_deref(),
+            Some(PDF_SIGNATURE),
+            "the fixture: the signature this build stores a PDF under"
+        );
+        assert_eq!(
+            read,
+            (
+                Some(5),
+                Some(PDF_SIGNATURE.to_owned()),
+                Some(r#"{"rtl":false,"spreads":[]}"#.to_owned()),
+                vec![5]
+            )
+        );
+        assert_eq!(report.unreadable, crate::derive::Unreadable::default());
+    } else {
+        assert_eq!(read, (None, None, None, Vec::new()));
+    }
+}
+
+/// A changed PDF holds the layout read with the reading its works were
+/// written from, as it holds the rest of that reading, and gives it up with
+/// them once its work is written from the new bytes (O320). A build without a
+/// PDF backend writes no work of a PDF.
+#[test]
+fn a_changed_pdf_holds_the_layout_its_works_were_written_from() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    const PDF: &str = "Series/Series v01.pdf";
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        return;
+    }
+    let tree = crate::tests::tempdir("held-pdf-layout");
+    let pdf = copy_pdf_fixture("spreads.pdf", &tree.path().join(PDF));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+    scan_root(&conn, &root).expect("the first scan");
+    crate::derive::derive(&conn).expect("derives");
+    let digest = digest_at(&conn, &root, PDF).expect("the fixture: the derive hashed it");
+    let _ = copy_pdf_fixture("r2l.pdf", &pdf);
+    assert_eq!(
+        scan_root(&conn, &root).expect("scans the change").updated,
+        1,
+        "the fixture: the walk sees the file changed"
+    );
+    let held = (
+        held_reading(&conn, root.id, PDF).0,
+        layouts_at(&conn, root.id, PDF),
+    );
+
+    crate::derive::derive(&conn).expect("derives the change");
+
+    assert_eq!(
+        [
+            held,
+            (
+                held_reading(&conn, root.id, PDF).0,
+                layouts_at(&conn, root.id, PDF)
+            )
+        ],
+        [
+            (
+                Some(digest),
+                (Some(R2L_LAYOUT.to_owned()), Some(SPREADS_LAYOUT.to_owned()))
+            ),
+            (None, (Some(R2L_LAYOUT.to_owned()), None)),
+        ]
+    );
+}
+
+/// A PDF counted again holds the layout read with the reading it replaces,
+/// as a changed file's is held. A build without a PDF backend counts no PDF.
+#[test]
+fn a_pdf_counted_again_holds_the_layout_of_the_reading_it_replaces() {
+    use taiyaku_read::test_support::copy_pdf_fixture;
+    if !taiyaku_read::Format::Pdf.is_readable() {
+        return;
+    }
+    let tree = crate::tests::tempdir("scan-pdf-recount-held");
+    let _ = copy_pdf_fixture("spreads.pdf", &tree.path().join("a.pdf"));
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("add");
+    scan_root(&conn, &root).expect("the first scan");
+    assert_eq!(
+        conn.execute(
+            "UPDATE scan_entry SET sha256 = ?2, pages = 9, layout = ?3, counted_by = NULL
+              WHERE root_id = ?1 AND rel_path = 'a.pdf'",
+            rusqlite::params![root.id, planted('d'), R2L_LAYOUT],
+        ),
+        Ok(1),
+        "the fixture: a.pdf holds a digest and a reading no signature counted"
+    );
+
+    scan_root(&conn, &root).expect("counts it again");
+
+    assert_eq!(
+        (
+            held_reading(&conn, root.id, "a.pdf"),
+            layouts_at(&conn, root.id, "a.pdf")
+        ),
+        (
+            (Some(planted('d')), Some("pdf".to_owned()), Some(9), None),
+            (Some(SPREADS_LAYOUT.to_owned()), Some(R2L_LAYOUT.to_owned()))
+        )
+    );
 }
 
 /// A count taken again holds the reading it replaces as a changed file's is
@@ -14995,9 +15374,18 @@ fn a_nested_directory_keeps_the_first_reading_a_row_it_takes_over_held() {
         conn.execute(
             "UPDATE scan_entry
                 SET mtime = mtime - 100,
-                    held_sha256 = ?3, held_format = ?4, held_pages = ?5, held_title = ?6
+                    held_sha256 = ?3, held_format = ?4, held_pages = ?5, held_title = ?6,
+                    held_layout = ?7
               WHERE root_id = ?1 AND rel_path = ?2",
-            rusqlite::params![root.id, SHORT_FOLDER, held.0, held.1, held.2, held.3],
+            rusqlite::params![
+                root.id,
+                SHORT_FOLDER,
+                held.0,
+                held.1,
+                held.2,
+                held.3,
+                R2L_LAYOUT
+            ],
         ),
         Ok(1),
         "the fixture: the row changed since it held a reading"
@@ -15009,7 +15397,13 @@ fn a_nested_directory_keeps_the_first_reading_a_row_it_takes_over_held() {
     scan_root(&conn, &kids).expect("walks it");
 
     assert_eq!(digest_at(&conn, &kids, OWN), None, "the stamp moved");
-    assert_eq!(held_reading(&conn, kids.id, OWN), held);
+    assert_eq!(
+        (
+            held_reading(&conn, kids.id, OWN),
+            layouts_at(&conn, kids.id, OWN).1
+        ),
+        (held, Some(R2L_LAYOUT.to_owned()))
+    );
 }
 
 /// A folder with no digest has no count a digest was taken under to protect,

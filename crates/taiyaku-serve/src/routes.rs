@@ -187,7 +187,7 @@ impl IntoResponse for NotAPageIndex {
 /// a client that cached the 1024px version be answered `304` when it later
 /// asked for 2048, and go on drawing the small one — a page that looks soft for
 /// a day with nothing to point at. `None` is the full-size request, whose tag
-/// names only the member and offset.
+/// names the member, the offset and a PDF's renderer (`cover::render_tag`).
 ///
 /// **A resized tag is `cover::page_key`, quoted, and so carries the format
 /// version as well (O106).** The same trap applies: a resized page is a
@@ -200,15 +200,17 @@ pub(crate) fn page_etag(
     offset: u32,
     long_edge: Option<u32>,
     variant: PageVariant,
+    tag: Option<&str>,
 ) -> String {
-    let key = match (long_edge, variant) {
-        (None, PageVariant::Stored) => format!("{sha256}-p{offset}"),
-        (None, PageVariant::JxlAsJpeg) => crate::cover::jxl_jpeg_key(sha256, offset),
-        (Some(edge), PageVariant::Stored) => crate::cover::page_key(sha256, offset, edge),
-        (Some(edge), PageVariant::JxlAsJpeg) => crate::cover::jxl_variant_at(
-            &crate::cover::page_key(sha256, offset, edge),
-            crate::cover::JXL_JPEG_VERSION,
-        ),
+    let stored = match long_edge {
+        None => crate::cover::full_size_key(sha256, offset, tag),
+        Some(edge) => crate::cover::page_key(sha256, offset, edge, tag),
+    };
+    let key = match variant {
+        PageVariant::Stored => stored,
+        PageVariant::JxlAsJpeg => {
+            crate::cover::jxl_variant_at(&stored, crate::cover::JXL_JPEG_VERSION)
+        }
     };
     format!("\"{key}\"")
 }
@@ -1061,20 +1063,26 @@ async fn serve_page(
     // Located, tagged and read in the sidecar `view` checked its flags
     // against, never the work's current one, which a refresh can have
     // replaced since with members the flags never named.
-    let (sha256, offset) = match view.locate(index) {
-        Ok((member, offset)) => (member.sha256.clone(), offset),
+    let (sha256, offset, render_tag) = match view.locate(index) {
+        Ok((member, offset)) => (
+            member.sha256.clone(),
+            offset,
+            crate::cover::render_tag(&member.path),
+        ),
         Err(message) => return not_found(message),
     };
+    let render_tag = render_tag.as_deref();
     // `variant` names the tag and, for a JPEG XL page, the rendering: `get_page`
     // reads it from the request, and a cover is always `JxlAsJpeg`.
-    let tag = page_etag(&sha256, offset, long_edge, variant);
+    let tag = page_etag(&sha256, offset, long_edge, variant, render_tag);
     // Compared against the page just located, so a `v` from a list read
     // before its member changed is answered `PAGE_CACHE_CONTROL`, and its
     // address is never kept over the new bytes. The `304` carries the same
     // policy as the `200`: RFC 9111 §4.3.4 has the client store a `304`'s
-    // headers as its answer's.
+    // headers as its answer's. A PDF page's `v` as the reader builds it has
+    // no render tag, so it is revalidated until the reader adds one (O886).
     let freshness = image_cache_control(
-        version.is_some_and(|v| v == crate::cover::cover_version(&sha256, offset)),
+        version.is_some_and(|v| v == crate::cover::cover_version(&sha256, offset, render_tag)),
     );
     if if_none_match_hits(headers, &tag) {
         return not_modified(&tag, Some(freshness));
@@ -1108,6 +1116,7 @@ async fn serve_page(
                 &sha256,
                 offset,
                 edge,
+                render_tag,
                 priority,
                 move || reading.page(&view, index),
             )
@@ -1278,11 +1287,19 @@ async fn get_thumb(
     };
     // Located before the read, so a page past the end keeps its own words and
     // only a failed read is answered without them (O267).
-    let (sha, offset) = match view.locate(index) {
-        Ok((member, offset)) => (member.sha256.clone(), offset),
+    let (sha, offset, render_tag) = match view.locate(index) {
+        Ok((member, offset)) => (
+            member.sha256.clone(),
+            offset,
+            crate::cover::render_tag(&member.path),
+        ),
         Err(message) => return not_found(message),
     };
-    let tag = format!("\"{}\"", crate::cover::tile_key(&sha, offset, edge));
+    let render_tag = render_tag.as_deref();
+    let tag = format!(
+        "\"{}\"",
+        crate::cover::tile_key(&sha, offset, edge, render_tag)
+    );
     // Kept for good only where the address names these bytes: `v` the page's
     // tile and how tiles are made, and `w` the size sent. An account without
     // `can_stream` that asks a rung is sent the 160 px tile at that rung's
@@ -1291,7 +1308,7 @@ async fn get_thumb(
     // names.
     let named = asked == Some(edge)
         && first_query_value(&query, "v")
-            .is_some_and(|v| v == crate::cover::tile_version(&sha, offset));
+            .is_some_and(|v| v == crate::cover::tile_version(&sha, offset, render_tag));
     let freshness = image_cache_control(named);
     if if_none_match_hits(&headers, &tag) {
         return not_modified(&tag, Some(freshness));
@@ -1302,6 +1319,7 @@ async fn get_thumb(
         &sha,
         offset,
         edge,
+        render_tag,
         crate::limit::Priority::Background,
         move || reading.page(&view, index).map(|p| p.bytes),
     )
@@ -1374,6 +1392,7 @@ pub(crate) async fn get_copy_thumb(
         }
         Err(e) => return panicked("copy lookup", &e),
     };
+    let render_tag = crate::cover::render_tag(&path);
     // A member's and a spare's path are absolute, so the source reads the file
     // wherever its directory is.
     let member = taiyaku_core::Member {
@@ -1387,6 +1406,7 @@ pub(crate) async fn get_copy_thumb(
         &sha256,
         0,
         crate::cover::THUMB_LONG_EDGE,
+        render_tag.as_deref(),
         crate::limit::Priority::Background,
         move || {
             reading

@@ -31,7 +31,8 @@
 //! to list its entries. Both are the expensive calls here, and an entry is
 //! only reopened when its `(size, mtime)` has moved from what `scan_entry`
 //! already holds, or when it is a file this reader counts differently from
-//! the reader its count was taken by (`counted_by`). Hashing is skipped
+//! the reader its count was taken by (`counted_by`), which a count the
+//! machine may have failed leaves empty. Hashing is skipped
 //! entirely: `sha256` stays NULL until `derive.rs` needs it, per §3.
 //!
 //! **Each file is scanned once, under the deepest directory that holds it**
@@ -59,7 +60,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _};
+use taiyaku_read::CountFailure;
 
+use crate::layout::Layout;
 use crate::progress::{Outcome, Step, Unwatched, Watch};
 
 // --- roots ---------------------------------------------------------------
@@ -1683,9 +1686,10 @@ fn copy_entry(
     tx.execute(
         "INSERT INTO scan_entry
              (root_id, rel_path, kind, format, size, mtime, pages, title, sha256, first_seen,
-              last_seen, held_sha256, held_format, held_pages, held_title, counted_by)
+              last_seen, held_sha256, held_format, held_pages, held_title, counted_by, layout,
+              held_layout)
          SELECT ?1, ?2, kind, format, size, mtime, pages, title, sha256, first_seen, last_seen,
-                held_sha256, held_format, held_pages, held_title, counted_by
+                held_sha256, held_format, held_pages, held_title, counted_by, layout, held_layout
            FROM scan_entry WHERE root_id = ?3 AND rel_path = ?4
          ON CONFLICT (root_id, rel_path) DO NOTHING",
         rusqlite::params![to, to_rel, from, rel_path],
@@ -1730,7 +1734,8 @@ fn carry_reading(
                     held_sha256 = CASE WHEN {holds} THEN o.sha256 ELSE o.held_sha256 END,
                     held_format = CASE WHEN {holds} THEN o.format ELSE o.held_format END,
                     held_pages = CASE WHEN {holds} THEN o.pages ELSE o.held_pages END,
-                    held_title = CASE WHEN {holds} THEN o.title ELSE o.held_title END
+                    held_title = CASE WHEN {holds} THEN o.title ELSE o.held_title END,
+                    held_layout = CASE WHEN {holds} THEN o.layout ELSE o.held_layout END
                FROM scan_entry AS o
               WHERE n.root_id = ?1 AND n.rel_path = ?2 AND o.root_id = ?3 AND o.rel_path = ?4
                 AND n.sha256 IS NULL AND n.held_sha256 IS NULL"
@@ -3614,21 +3619,12 @@ fn scan_root_inner(
         if watch.cancelled() {
             return Ok(Some(Outcome::Cancelled(Step::Resolving)));
         }
-        let format = format_of(root, entry);
-        let (pages, title) = pages_of(root, entry, format).unwrap_or_else(|uncounted| {
+        let (facts, uncounted) = resolve(root, entry);
+        if let Some(line) = uncounted {
             // Not `eprintln!`, which panics when nothing reads stderr.
-            let _ = writeln!(std::io::stderr(), "{uncounted}");
-            (None, None)
-        });
-        resolved.insert(
-            entry.rel_path.clone(),
-            Resolved {
-                format,
-                pages,
-                title,
-                counted_by: format.and_then(taiyaku_read::reader_signature),
-            },
-        );
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+        resolved.insert(entry.rel_path.clone(), facts);
         watch.at(Step::Resolving, read, of);
     }
 
@@ -3877,12 +3873,13 @@ fn record(
             conn.execute(
                 &format!(
                     "UPDATE scan_entry
-                        SET format = ?3, pages = ?4, title = ?5, counted_by = ?6,
+                        SET format = ?3, pages = ?4, title = ?5, counted_by = ?6, layout = ?7,
                             last_seen = datetime('now'),
                             held_sha256 = CASE WHEN {holds} THEN sha256 ELSE held_sha256 END,
                             held_format = CASE WHEN {holds} THEN format ELSE held_format END,
                             held_pages = CASE WHEN {holds} THEN pages ELSE held_pages END,
-                            held_title = CASE WHEN {holds} THEN title ELSE held_title END
+                            held_title = CASE WHEN {holds} THEN title ELSE held_title END,
+                            held_layout = CASE WHEN {holds} THEN layout ELSE held_layout END
                       WHERE root_id = ?1 AND rel_path = ?2"
                 ),
                 rusqlite::params![
@@ -3892,6 +3889,7 @@ fn record(
                     resolved.pages,
                     resolved.title,
                     resolved.counted_by,
+                    resolved.layout,
                 ],
             )
             .map_err(|e| format!("counting {} again: {e}", seen.rel_path))?;
@@ -3906,14 +3904,17 @@ fn record(
             conn.execute(
                 "UPDATE scan_entry
                     SET kind = ?3, format = ?4, size = ?5, mtime = ?6, pages = ?7,
-                        title = ?8, counted_by = ?9, sha256 = NULL, last_seen = datetime('now'),
+                        title = ?8, counted_by = ?9, layout = ?10, sha256 = NULL,
+                        last_seen = datetime('now'),
                         held_sha256 = COALESCE(held_sha256, sha256),
                         held_format = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
                                            THEN format ELSE held_format END,
                         held_pages = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
                                           THEN pages ELSE held_pages END,
                         held_title = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
-                                          THEN title ELSE held_title END
+                                          THEN title ELSE held_title END,
+                        held_layout = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
+                                           THEN layout ELSE held_layout END
                   WHERE root_id = ?1 AND rel_path = ?2",
                 rusqlite::params![
                     root.id,
@@ -3925,6 +3926,7 @@ fn record(
                     resolved.pages,
                     resolved.title,
                     resolved.counted_by,
+                    resolved.layout,
                 ],
             )
             .map_err(|e| format!("updating {}: {e}", seen.rel_path))?;
@@ -3933,8 +3935,9 @@ fn record(
             report.added += 1;
             conn.execute(
                 "INSERT INTO scan_entry
-                     (root_id, rel_path, kind, format, size, mtime, pages, title, counted_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     (root_id, rel_path, kind, format, size, mtime, pages, title, counted_by,
+                      layout)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 rusqlite::params![
                     root.id,
                     seen.rel_path,
@@ -3945,6 +3948,7 @@ fn record(
                     resolved.pages,
                     resolved.title,
                     resolved.counted_by,
+                    resolved.layout,
                 ],
             )
             .map_err(|e| format!("recording {}: {e}", seen.rel_path))?;
@@ -3999,15 +4003,53 @@ fn format_of(root: &Root, seen: &Seen) -> Option<&'static str> {
     }
 }
 
-/// A page count for an entry [`due`] reads or counts again, or `None` where
-/// one does not apply, and the title it declares; or, for an archive whose
-/// count was refused, the line the scan writes to stderr in its place.
+/// What the bytes of an entry [`due`] reads or counts again say, and the
+/// line the scan writes to stderr where its count failed.
+fn resolve(root: &Root, seen: &Seen) -> (Resolved, Option<String>) {
+    let format = format_of(root, seen);
+    let signature = format.and_then(taiyaku_read::reader_signature);
+    let (count, counted_by, uncounted) = match pages_of(root, seen, format) {
+        Ok(count) => (count, signature, None),
+        Err(failure) => {
+            // A count the machine may have failed keeps no signature, so
+            // `held_for` has the next scan try the file again (O862).
+            let counted_by = match failure {
+                CountFailure::Unreadable(_) => signature,
+                CountFailure::TryLater(_) => None,
+            };
+            (Count::default(), counted_by, Some(uncounted_line(&failure)))
+        }
+    };
+    let facts = Resolved {
+        format,
+        pages: count.pages,
+        title: count.title,
+        counted_by,
+        layout: count.layout,
+    };
+    (facts, uncounted)
+}
+
+/// What [`pages_of`] reads of an entry.
+#[derive(Default)]
+struct Count {
+    /// Its page count, or `None` where one does not apply.
+    pages: Option<u32>,
+    /// The title it declares, a book's `dc:title`.
+    title: Option<String>,
+    /// A PDF's layout, read with its count, as [`Layout::to_column`] writes it.
+    layout: Option<String>,
+}
+
+/// The [`Count`] of an entry [`due`] reads or counts again; or, for a file
+/// whose count failed, why, which [`uncounted_line`] writes to stderr in its
+/// place.
 ///
 /// A directory's count comes from the walk, which summed it on the way past.
 /// A file's costs an open, so it is only paid for a format this project reads,
-/// a paged archive (`Format::PAGED`) or a reflowable EPUB. The rest get no
-/// count and say nothing, so a build without a RAR backend writes no line for
-/// each RAR it sniffs again.
+/// a paged file (`Format::PAGED`) or a reflowable EPUB. The rest get no count
+/// and say nothing, so a build without a RAR or PDF backend writes no line
+/// for each such file it sniffs again.
 ///
 /// **A container that will not open is not an error**: a scan that aborted on a
 /// truncated zip would leave a whole library unscanned. The count stays `None`
@@ -4016,22 +4058,23 @@ fn format_of(root: &Root, seen: &Seen) -> Option<&'static str> {
 ///
 /// Takes [`format_of`]'s token rather than sniffing again, and reads it back
 /// through `Format::from_token`, not a literal: the vocabulary is the schema's.
-fn pages_of(
-    root: &Root,
-    seen: &Seen,
-    format: Option<&'static str>,
-) -> Result<(Option<u32>, Option<String>), String> {
+fn pages_of(root: &Root, seen: &Seen, format: Option<&'static str>) -> Result<Count, CountFailure> {
     use taiyaku_read::Format;
     let format = format.and_then(Format::from_token);
     match seen.kind {
-        Kind::Dir => Ok((seen.pages, None)),
+        Kind::Dir => Ok(Count {
+            pages: seen.pages,
+            ..Count::default()
+        }),
         Kind::File
             if format
                 .is_some_and(|format| format != Format::Dir && Format::PAGED.contains(&format)) =>
         {
-            taiyaku_read::member_pages(&root.path.join(&seen.rel_path))
-                .map(|pages| (Some(pages), None))
-                .map_err(|why| format!("taiyaku: the scan left a file uncounted: {why}"))
+            taiyaku_read::count_member(&root.path.join(&seen.rel_path)).map(|counted| Count {
+                pages: Some(counted.pages),
+                title: None,
+                layout: counted.layout.map(|read| Layout::of(&read).to_column()),
+            })
         }
         // A book with no text has no count, as `member_pages` refuses an
         // archive with no page images: the derive names a container with no
@@ -4039,16 +4082,29 @@ fn pages_of(
         // counted and never named.
         Kind::File if format == Some(Format::EpubReflow) => Ok(
             match taiyaku_read::read_book(&root.path.join(&seen.rel_path)) {
-                Ok(book) => (
-                    u32::try_from(book.blocks.len())
+                Ok(book) => Count {
+                    pages: u32::try_from(book.blocks.len())
                         .ok()
                         .filter(|&blocks| blocks > 0),
-                    book.title,
-                ),
-                Err(_) => (None, None),
+                    title: book.title,
+                    layout: None,
+                },
+                Err(_) => Count::default(),
             },
         ),
-        Kind::File => Ok((None, None)),
+        Kind::File => Ok(Count::default()),
+    }
+}
+
+/// The line a scan writes to stderr for a file it gave no count: one that does
+/// not read is left uncounted, and one the machine may have failed
+/// ([`CountFailure::TryLater`]) is tried again at the next scan.
+fn uncounted_line(failure: &CountFailure) -> String {
+    match failure {
+        CountFailure::Unreadable(why) => format!("taiyaku: the scan left a file uncounted: {why}"),
+        CountFailure::TryLater(why) => {
+            format!("taiyaku: the scan will try a file again next time: {why}")
+        }
     }
 }
 
@@ -4077,7 +4133,11 @@ struct Resolved {
     /// The title the file declares, a book's `dc:title`.
     title: Option<String>,
     /// [`taiyaku_read::reader_signature`] of `format`: what counted `pages`.
+    /// `None` for a count to take again at the next scan.
     counted_by: Option<String>,
+    /// A PDF's layout, read with its count, as [`Layout::to_column`] writes
+    /// it; `None` for any other entry and for a count that failed.
+    layout: Option<String>,
 }
 
 /// One row `scan_entry` already holds for this root, as much of it as the

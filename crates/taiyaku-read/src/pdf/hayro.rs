@@ -12,6 +12,7 @@ use hayro::hayro_interpret::{
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask,
 };
 use hayro::hayro_syntax::Filter;
+use hayro::hayro_syntax::object::dict::keys::{DIRECTION, VIEWER_PREFERENCES};
 use hayro::hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
@@ -236,6 +237,14 @@ impl Document for Open {
             });
         }
         device.measure
+    }
+
+    fn declares_right_to_left(&self) -> bool {
+        let xref = self.pdf.xref();
+        xref.get::<Dict<'_>>(xref.root_id())
+            .and_then(|catalog| catalog.get::<Dict<'_>>(VIEWER_PREFERENCES))
+            .and_then(|preferences| preferences.get::<Name<'_>>(DIRECTION))
+            .is_some_and(|direction| direction.as_ref() == b"R2L")
     }
 
     fn render(&self, page: usize, width: u32, height: u32) -> Result<Vec<u8>, String> {

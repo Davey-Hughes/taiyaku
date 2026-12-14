@@ -43,6 +43,9 @@ hidden-inline.pdf	5	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d67
 inherited-resources.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
 inherited-resources.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
 inherited-resources.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
+l2r.pdf	1	63306875e7000daf0441fed081cc9bc0872b8d26c6e5a0aeb5eedef2d7acf98d
+l2r.pdf	2	c600920823fbeef851d5c1178de4b0e14a5a3d33ad7ab14fedd852a222dbe927
+l2r.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
 no-pages.pdf	1	refused	a PDF with no pages
 not-a-pdf.pdf	1	refused	not a readable PDF: invalid PDF
 over-cap.pdf	1	63306875e7000daf0441fed081cc9bc0872b8d26c6e5a0aeb5eedef2d7acf98d
@@ -53,10 +56,20 @@ owner-password.pdf	2	c600920823fbeef851d5c1178de4b0e14a5a3d33ad7ab14fedd852a222d
 owner-password.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
 owner-password.pdf	4	ba86fc32d14e46d34372a747a68e08a8cee62c2a2de57c36c826be6fc8f7f4a2
 owner-password.pdf	5	7af4b52c47290136e2e106abed5981f969f2e0295369092810305976f986078b
+r2l.pdf	1	63306875e7000daf0441fed081cc9bc0872b8d26c6e5a0aeb5eedef2d7acf98d
+r2l.pdf	2	c600920823fbeef851d5c1178de4b0e14a5a3d33ad7ab14fedd852a222dbe927
+r2l.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf
 sizes.pdf	1	52a864a1f798265d436abb66bab4caaef80f7b0b0e61d39b8178faece5225660
 sizes.pdf	2	2156d0d5600befb1e152fb266092b5445d6d391a2bf14fbf53650dc82c807f0a
 sizes.pdf	3	ed61a277fc0aa09d85dc30ec16cf3fcd81410db5286255163a8c0b66590689f0
 sizes.pdf	4	3b7a1315b12c305b6b8d587e1e592737d341045de4f7776ba7e2f26defcc8ee4
+spreads.pdf	1	63306875e7000daf0441fed081cc9bc0872b8d26c6e5a0aeb5eedef2d7acf98d
+spreads.pdf	2	c600920823fbeef851d5c1178de4b0e14a5a3d33ad7ab14fedd852a222dbe927
+spreads.pdf	3	9f3a5241f49668921092244137548ebe5eaf43279ca552c97a6abb7e54138e17
+spreads.pdf	4	ba86fc32d14e46d34372a747a68e08a8cee62c2a2de57c36c826be6fc8f7f4a2
+spreads.pdf	5	4dfa32af57f6f032976ffa1c8642f32548198771d5162968072da95df256df1f
+spreads.pdf	6	cc1e6f4bb11434df4ccdbaa2c79fba69dffd225fcf3ac33ada14e896969f3c48
+spreads.pdf	7	fdf36ce92c80b44d5def983be96d2e85197152f82994ff8ff40945cb34fbacc2
 untyped-masks.pdf	1	refused	page 1 draws images of more than 256 megapixels, which taiyaku does not render
 untyped-masks.pdf	2	refused	page 2 draws images of more than 256 megapixels, which taiyaku does not render
 untyped-masks.pdf	3	c84482e562bb8adfe28fba02d2df267a860a6770ec4831c53eeed03d2d673aaf

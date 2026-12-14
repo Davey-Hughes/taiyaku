@@ -710,6 +710,53 @@ fn library_derive_prints_the_derive_line() {
     );
 }
 
+/// Spec row 16 through `main`: `library scan` counts a PDF with the helper
+/// the binary itself runs as, and derives it a member of its pages, in a build
+/// that reads PDFs. A build without a PDF backend counts it refused by its
+/// format.
+#[test]
+fn library_scan_counts_a_pdf_through_the_shipped_helper() {
+    let tree = TempDir::new("cli-scan-pdf");
+    let db_dir = TempDir::new("cli-scan-pdf-db");
+    let db = db_path(&db_dir);
+    let series = tree.join("Series");
+    std::fs::create_dir_all(&series).expect("mkdir");
+    let fixture = taiyaku_read::test_support::pdf_fixture("colours.pdf");
+    std::fs::copy(&fixture.path, series.join("Series v01.pdf")).expect("copies the fixture");
+
+    let printed = taiyaku_stdout(&[
+        "library",
+        "scan",
+        "--add",
+        tree.to_str().expect("a utf-8 temp path"),
+        "--db",
+        &db,
+    ]);
+
+    if taiyaku_read::Format::Pdf.is_readable() {
+        let conn = rusqlite::Connection::open(&db).expect("open the same database taiyaku wrote");
+        let pages: Vec<i64> = conn
+            .prepare("SELECT pages FROM member")
+            .expect("prepares")
+            .query_map([], |r| r.get(0))
+            .expect("reads members")
+            .collect::<Result<_, _>>()
+            .expect("each member's pages");
+        assert_eq!(pages, [5], "{printed}");
+    } else {
+        assert_eq!(
+            taiyaku_read::reader_signature("pdf"),
+            None,
+            "a build admits PDFs exactly where it reads them"
+        );
+        let derived = printed
+            .lines()
+            .find(|line| line.starts_with("derived "))
+            .unwrap_or_else(|| panic!("no derive line: {printed}"));
+        assert!(derived.contains(", 1 unreadable (1 pdf)"), "{derived}");
+    }
+}
+
 /// O51: a lock file `library scan` cannot write would hold no lease, so the
 /// scan exits 1 before it derives, naming the file and the fix.
 #[test]

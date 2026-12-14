@@ -161,6 +161,23 @@ fn a_pdf_is_refused_by_name_without_a_pdf_backend() {
     }
 }
 
+/// A build that reads no PDF counts none: the count is refused as the member
+/// is, naming the build as why, and is not one to try later.
+#[cfg(not(pdf))]
+#[test]
+fn a_pdf_is_counted_as_unreadable_without_a_pdf_backend() {
+    let dir = TempDir::new("no-pdf-backend-count");
+    let path = dir.join("colours.pdf");
+    std::fs::copy(crate::test_support::pdf_fixture("colours.pdf").path, &path).unwrap();
+    assert_eq!(
+        count_member(&path),
+        Err(CountFailure::Unreadable(format!(
+            "{}: this is a PDF, and this build of taiyaku reads no PDF (it was built without the pdf-hayro feature)",
+            path.display()
+        )))
+    );
+}
+
 /// With a PDF backend, a PDF is no unsupported container: the backend answers.
 #[cfg(pdf)]
 #[test]

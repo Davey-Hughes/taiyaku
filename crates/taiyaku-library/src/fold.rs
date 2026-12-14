@@ -296,10 +296,10 @@ const DISCARDED: [(&str, &str); 6] = [
 /// edition holding them as spares shows another copy on those pages. *Slots
 /// do not: a slot indexes the slots an edition's spread flags and reading
 /// direction build, so a slot past a spread names another page on a twin
-/// holding none, as a scan writes none; [`plan_slots`] places each.* Reading
-/// `set_edition_key` off the rule instead would tie this to *why* the material
-/// moved and would guess where no rule exists; digests hold for any later
-/// feature that moves material between works.
+/// holding none, as a scan writes none but a PDF edition's; [`plan_slots`]
+/// places each.* Reading `set_edition_key` off the rule instead would tie
+/// this to *why* the material moved and would guess where no rule exists;
+/// digests hold for any later feature that moves material between works.
 ///
 /// **The list, in `ordinal` order, not the set.** Member order is page order,
 /// so two editions holding the same archives in a different order are two
@@ -1244,8 +1244,8 @@ fn anchor(
 /// three kinds of row are held to it the same way.
 ///
 /// **Spread flags first, because every slot is built from them.** A scan
-/// writes no spread flag (`derive` builds every edition with none) and
-/// `taiyaku align` measures them from the images, so the ordinary fold is a
+/// writes no spread flag but a PDF edition's, from its page boxes (spec §8),
+/// and `taiyaku align` measures them from the images, so the ordinary fold is a
 /// work imported with its flags folding onto a twin a scan has just built
 /// without any. The two hold the same archives in the same order, and a flag
 /// is a measurement of the bytes, so where the twin holds none it takes the
@@ -1253,11 +1253,11 @@ fn anchor(
 /// set is a different measurement of the same pages, and choosing between two
 /// is not this fold's. Where two folded editions meeting on one twin both hold
 /// flags and the sets differ, it takes neither. **A folded edition holding no
-/// flags does not disagree**: a scan never writes one, so none means
-/// unmeasured rather than measured to have none, and it does not stop the
-/// twin taking the measured set — which is what lets a correction on the
-/// measured edition carry. A row on the unmeasured edition that the taken
-/// flags would put on another page still refuses, below.
+/// flags does not disagree**: a scan writes none except on a PDF edition, where
+/// none is a measurement of its page boxes, yet none makes no claim, so it does
+/// not stop the twin taking a set `taiyaku align` or a `taiyaku.json` gave the
+/// same bytes, as a scan's import writes one over none and a correction carries
+/// the measured edition's. A flagless one's reader row on a split page refuses.
 ///
 /// **Then every sequence is compared, before and after.** A folded edition
 /// whose slots stand differently on its twin, and a twin whose own slots the

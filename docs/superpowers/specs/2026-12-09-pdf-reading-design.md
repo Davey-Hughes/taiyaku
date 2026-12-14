@@ -427,6 +427,16 @@ keys, and after an upgrade its derivatives stay stale until the sweep evicts
 them. The sweep's `key()` learns the tagged form, or tagged files would count
 toward the cap and never leave.
 
+**As built (PR 2).** The full-size page's `ETag` carries the tag too
+(`{sha256}-p{offset}-x{tag}`): a full-size PDF page is a render (O106). A PDF
+edition's cover address, which the server builds, carries it, so a cover is
+sent immutable under its `?v=`. The reader builds a page's and a strip tile's
+`?v=` itself, from `/api/me`'s `asset_versions`, with no tag, so a PDF page or
+tile asked for there does not match the server's tagged version: it is sent
+`private, no-cache` and revalidated against its tagged `ETag`, never stale, at
+one 304 a request. The owner accepted that for PR 2 on 2026-12-13, and O886
+has the web add the tag.
+
 ### 6. The signature
 
     pdf:hayro-0.10.0:r1:jpeg90:1024-2400-4096:q256mp
@@ -500,7 +510,7 @@ none, still carrying any it holds. On the samples:
 |---|---|---|
 | 21 woodblock spreads | 16 of 16 | 16: each shown alone, whole |
 | 26 en/ja | 9 of 9 | 9 |
-| 02 xkcd, near-square pages | 12 of 12 | 12: each shown alone, which costs a two-up reader nothing it would want |
+| 02 xkcd, near-square pages | 12 of 12 | 12 as first written, each shown alone; none under the near-square rule below |
 | 07 rotated card | 2 of 2 | 2 |
 | 19 art book | 22 of 23 | 19; three pages at 2.36:1 fall outside the rule's 1.7–2.8 band and pair two-up |
 | 12 scan | 3 of 16 | 1 |
@@ -510,6 +520,36 @@ wide image, so a flagged PDF page is never paired with its neighbour.
 Positions and notes are stored as slots, so the flags must be written before
 anyone reads the edition; they are, since the work is new on the scan that
 admits it.
+
+**As built (PR 2): the layout is read at the scan.** No derive opens a PDF to
+read its layout. A full derive still reads a PDF's bytes to hash them, and
+opens a PDF that is one of an edition's copies to measure its page height. The
+helper that counts a PDF at the scan also reads its pages' boxes and whether
+it declares `/R2L`, and the scan stores the direction and the spreads the
+boxes give with the count in `scan_entry.layout` (migration 045, beside a
+`held_layout` held where `held_title` is, O320); derive takes the direction
+and the spreads from there. So an early pass still opens no file (O314), a
+work left as it stands takes no write lock (O272), and a busy machine's
+`TryLater` leaves the layout to be read with the next scan's count. Spread
+flags are decided per file, `spread_flags` over that file's boxes alone, and
+moved by the pages of the members before it; that differs from a per-edition
+baseline only for an edition of several PDFs. The same migration frees the PDF
+rows a build that read PDFs before admitting them stored under the PDF
+signature with no count, so the first scan after the upgrade counts them.
+
+**Near-square pages (the owner's ruling of 2026-12-14).** In an edition with
+no portrait page, a page counts as a spread only when it is clearly wide, in
+every format: such an edition's ordinary page is half its median page, which
+every page of an edition of near-square single pages doubles. The owner
+asked for an aspect of about 1.2, confirmed on real material, and the aspects
+of the owner's PDFs set it at 1.2 times as wide as it is tall. On those PDFs
+this changes xkcd (sample 02) and one square advertisement, which now flag
+none (`docs/notes.md`, "PDF reading PR 2: the system (2026-12-14)"). What the
+match scorers give changes with it, so by each scorer's version rule
+`SCORER_VERSION` and `CHAPTER_SCORER_VERSION` rise to 2, and a deploy scores
+every fingerprinted volume and loose chapter once more. A real
+spread among near-square pages is still missed, as the baseline stays half
+the median.
 
 ### 9. Downloads
 
@@ -549,7 +589,12 @@ that.
 - `libraries::books` (L353–380) counts `pdf` only while
   `Format::Pdf.is_readable()` is false, and `LibraryPage.tsx`'s sentence
   (L1314–1325) names only what is still unread: "fixed-layout EPUB" alone in a
-  build with the feature.
+  build with the feature. *As built:* the libraries list sends each library's
+  `reads_pdf`, `Format::Pdf.is_readable()`, which the page reads to choose
+  its words. A PDF whose count failed in a build that reads PDFs is counted
+  neither as a work nor among the books: it is a broken file of a readable
+  format, named under the scan report's "Pages could not be counted" as a
+  broken CBZ is.
 - OPDS `pse:count` follows the sidecar's member page counts
   (`Edition::total_pages`) with no change.
 - The licence page gains entries for hayro (MIT or Apache-2.0), the Foxit
@@ -620,9 +665,10 @@ in this PR, since the feature exists from it.
 library page's sentence, direction and spread flags in derive and import,
 the cache tag and the sweep, the download refusal, the fingerprint
 exclusion, and the docs. `scan::pages_of` counts a PDF with
-`count_member_pages`, not `member_pages`: `member_pages` answers a failed
-open remembered for page reads at once, as a bare `String` the scan would
-store as uncounted, where `count_member_pages` tries the file again. A
+`count_member`, which reads its layout with its count (§8), not
+`member_pages`: `member_pages` answers a failed open remembered for page
+reads at once, as a bare `String` the scan would store as uncounted, where
+`count_member` tries the file again. A
 `CountFailure::TryLater` is stored as nothing the next scan trusts: the row
 keeps no `counted_by`, and `counted_by` NULL makes the next scan count the
 file again. The O862 design's three scan rows join the table below, proven
@@ -630,6 +676,22 @@ at the scan; the O862 PR proves them at `count_member_pages`. From PR 2,
 `taiyaku-library`'s and `taiyaku-serve`'s tests reach a PDF page, and run
 helpers as `taiyaku-read`'s do, by re-executing their own test binary,
 through a `test_support` installer and an entry macro added then.
+
+**PR 2 as built** departs from the list above where the owner approved it on
+2026-12-13: the layout read at the scan and stored, with migration 045
+freeing the PDF rows earlier builds stamped uncounted (§8); the full-size
+page's tag, and the reader's own `?v=` left untagged for O886 (§5); no change
+to `signature.rs`'s callers (below); tests that used a stub PDF to mean "a
+format nothing reads" use a 7-Zip file, which no build reads, or, where they
+count the books a build cannot read, a fixed-layout EPUB; and
+two test hooks in `taiyaku-read`'s `test_support`,
+`use_this_test_binary_as_pdf_helper` with the `pdf_helper_entry!` macro, and
+`pdf_opens_under`, which has a helper opening a file under one test's own
+directory run out of time or of memory, so tests at once in one process stay
+apart. The near-square rule (§8) came from the checks on real material.
+O861 closes: no caller asks a PDF for an entry by name through
+`archive_page` or `archive_page_at`. PR 2 opens O886; O892 and O893 for the
+two-page reader; and O897 for a PDF named with a leading number.
 
 **Tests that fail first.** Each watched red against a hand-applied defect,
 then restored:
@@ -670,10 +732,18 @@ at its default and at 256 MiB.
   `member_page_sizes`. Neither does: the duplicates run
   (`duplicates::resolve_with`) and `inventory`'s rows (`inventory::rows`)
   both pass the refusal up with `?`, so PR 2 must skip PDF copies in both.
+  *As built (PR 2): no change. Admission reaches neither: `duplicates` takes
+  its copies from the command line and `inventory::walk` keeps only
+  directories of page images, so neither reads `PAGED`, and a PDF named to
+  `duplicates` is refused with `member_page_sizes`' sentence, as before.*
 - How `measure` decides a glyph or path is visible (alpha 0, render mode 3,
   clipped away), within §2's meaning.
 - The exact wording of the download refusal and its status code, as
-  `download.rs` already refuses a directory member.
+  `download.rs` already refuses a directory member. *As built: a 404, as
+  that refusal is, saying "member {ordinal} of `{edition}` is a PDF, and a
+  PDF is not packed into a whole edition's download; download each member on
+  its own instead". OPDS still offers such an edition's acquisition link,
+  which answers that 404.*
 
 ## Owner answers (2026-12-09)
 
