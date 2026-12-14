@@ -39,6 +39,7 @@ final class AppDependencies {
 
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let fileManager: FileManager
+    @ObservationIgnored private var pendingIncomingURL: URL?
 
     init(
         sessionIdentifier: String = BackgroundURLSessionTransport.defaultSessionIdentifier,
@@ -59,6 +60,17 @@ final class AppDependencies {
     func retryInitialization() {
         guard environment == nil else { return }
         initializeEnvironment()
+    }
+
+    /// Routes an incoming deep-link URL to `AppEnvironment`, queuing cold-launch `taiyaku://`
+    /// URLs until environment initialization succeeds.
+    func handleIncomingURL(_ url: URL) {
+        if let environment {
+            environment.handleIncomingURL(url)
+            return
+        }
+        guard url.scheme?.lowercased() == "taiyaku" else { return }
+        pendingIncomingURL = url
     }
 
     /// Forwards UIKit background URLSession wakeup events to `BackgroundURLSessionTransport`.
@@ -123,14 +135,19 @@ final class AppDependencies {
                 }
             )
 
-            self.environment = AppEnvironment(
+            let environment = AppEnvironment(
                 database: database,
                 downloadManager: downloadManager,
                 credentials: keychainStore,
                 localStorageDirectory: localLibraryURL,
                 userDefaults: userDefaults
             )
+            self.environment = environment
             self.startupError = nil
+            if let pendingURL = pendingIncomingURL {
+                pendingIncomingURL = nil
+                environment.handleIncomingURL(pendingURL)
+            }
         } catch {
             self.environment = nil
             self.startupError = error.localizedDescription

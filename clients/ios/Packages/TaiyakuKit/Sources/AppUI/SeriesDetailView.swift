@@ -30,6 +30,7 @@ public struct SeriesDetailView: View {
     @State private var volumes: [Volume] = []
     @State private var displayStyle: DisplayStyle = .grid
     @State private var pickerRequest: PickerRequest?
+    @State private var activeModalID: UUID?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 112, maximum: 156), spacing: 14, alignment: .top),
@@ -62,7 +63,11 @@ public struct SeriesDetailView: View {
                 .accessibilityValue(displayStyle == .grid ? "Grid" : "List")
             }
         }
-        .sheet(item: $pickerRequest) { request in
+        .coordinatedChildSheet(
+            item: $pickerRequest,
+            activeModalID: $activeModalID,
+            environment: environment
+        ) { request in
             EditionPickerSheet(
                 title: request.title,
                 subtitle: request.subtitle,

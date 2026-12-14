@@ -40,6 +40,9 @@ public struct SourcesView: View {
     @Environment(AppEnvironment.self) private var environment
 
     @State private var editorPresentation: EditorPresentation?
+    @State private var activeModalID: UUID?
+    @State private var fileImporterModalID: UUID?
+    @State private var deleteAlertModalID: UUID?
     @State private var isImportingArchives = false
     @State private var isImportingInProgress = false
     @State private var refreshingSourceID: String?
@@ -194,7 +197,11 @@ public struct SourcesView: View {
                 .accessibilityLabel("Add Source")
             }
         }
-        .sheet(item: $editorPresentation) { presentation in
+        .coordinatedChildSheet(
+            item: $editorPresentation,
+            activeModalID: $activeModalID,
+            environment: environment
+        ) { presentation in
             switch presentation {
             case .add(let kind):
                 SourceEditorSheet(
@@ -213,6 +220,11 @@ public struct SourcesView: View {
         ) { result in
             handleFileImport(result)
         }
+        .coordinatedChildModal(
+            isPresented: $isImportingArchives,
+            activeModalID: $fileImporterModalID,
+            environment: environment
+        )
         .alert(
             "Delete Source?",
             isPresented: Binding(
@@ -235,6 +247,14 @@ public struct SourcesView: View {
         } message: { source in
             Text("Removing “\(source.name)” deletes its cached catalog entries, reading progress, and offline downloads.")
         }
+        .coordinatedChildModal(
+            isPresented: Binding(
+                get: { sourcePendingDelete != nil },
+                set: { if !$0 { sourcePendingDelete = nil } }
+            ),
+            activeModalID: $deleteAlertModalID,
+            environment: environment
+        )
     }
 
     // MARK: - Source Row
@@ -436,13 +456,21 @@ public struct SourcesView: View {
 // MARK: - Add / Edit Source Sheet
 
 @MainActor
-private struct SourceEditorSheet: View {
+struct SourceEditorSheet: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.dismiss) private var dismiss
 
     let kind: SourceKind
     let existingSource: Source?
+    let persistsDraft: Bool
+    private let shouldPrefillExistingCredentials: Bool
 
+    private enum FocusedField: Hashable {
+        case name
+        case url
+    }
+
+    @FocusState private var focusedField: FocusedField?
     @State private var name: String
     @State private var urlText: String
     @State private var authMode: SourceAuthMode
@@ -450,36 +478,43 @@ private struct SourceEditorSheet: View {
     @State private var username: String
     @State private var password: String
     @State private var deviceKeyName: String
+    @State private var shouldAutoTestOnAppear: Bool
     @State private var isShowingQRScanner = false
     @State private var didPrefillExisting = false
     @State private var isTesting = false
     @State private var isSaving = false
     @State private var didSave = false
+    @State private var isDisappeared = false
     @State private var testStatus: (isSuccess: Bool, message: String)?
     @State private var connectionTestTask: Task<Void, Never>?
+    @State private var saveTask: Task<Void, Never>?
     @State private var connectionTestID = UUID()
 
-    init(kind: SourceKind, existingSource: Source?, initialDraft: SourceEditorDraft?) {
+    init(
+        kind: SourceKind,
+        existingSource: Source?,
+        initialDraft: SourceEditorDraft?,
+        incomingConnectPayload: TaiyakuConnectPayload? = nil,
+        persistsDraft: Bool = true
+    ) {
         self.kind = kind
         self.existingSource = existingSource
-        if let existingSource {
-            _name = State(initialValue: existingSource.name)
-            _urlText = State(initialValue: existingSource.baseURL?.absoluteString ?? "")
-            _authMode = State(initialValue: SourceEditorDraft.defaultAuthMode(for: kind))
-            _apiKey = State(initialValue: "")
-            _username = State(initialValue: "")
-            _password = State(initialValue: "")
-            _deviceKeyName = State(initialValue: "")
-        } else {
-            let draft = initialDraft ?? .empty(for: kind)
-            _name = State(initialValue: draft.name)
-            _urlText = State(initialValue: draft.urlText)
-            _authMode = State(initialValue: draft.authMode)
-            _apiKey = State(initialValue: draft.apiKey)
-            _username = State(initialValue: draft.username)
-            _password = State(initialValue: draft.password)
-            _deviceKeyName = State(initialValue: draft.deviceKeyName)
-        }
+        self.persistsDraft = persistsDraft
+        let initial = SourceEditorInitialState.resolve(
+            kind: kind,
+            existingSource: existingSource,
+            initialDraft: initialDraft,
+            incomingConnectPayload: incomingConnectPayload
+        )
+        self.shouldPrefillExistingCredentials = initial.shouldPrefillExistingCredentials
+        _name = State(initialValue: initial.name)
+        _urlText = State(initialValue: initial.urlText)
+        _authMode = State(initialValue: initial.authMode)
+        _apiKey = State(initialValue: initial.apiKey)
+        _username = State(initialValue: initial.username)
+        _password = State(initialValue: initial.password)
+        _deviceKeyName = State(initialValue: initial.deviceKeyName)
+        _shouldAutoTestOnAppear = State(initialValue: initial.shouldAutoTestOnAppear)
     }
 
     var body: some View {
@@ -514,18 +549,36 @@ private struct SourceEditorSheet: View {
                 }
 
                 Section("Server") {
-                    TextField(
-                        kind == .taiyaku ? "Name (e.g. Home Taiyaku)" : "Name (e.g. Komga)",
-                        text: $name
-                    )
-                    TextField(
-                        kind == .taiyaku ? "https://taiyaku.example.com" : "https://opds.example.com/opds/v2/catalog",
-                        text: $urlText
-                    )
-                    .keyboardType(.URL)
-                    .textContentType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    clearableTextFieldRow(
+                        text: $name,
+                        clearAccessibilityLabel: "Clear Server Name",
+                        focusTarget: .name
+                    ) {
+                        TextField(
+                            kind == .taiyaku ? "Name (e.g. Home Taiyaku)" : "Name (e.g. Komga)",
+                            text: $name
+                        )
+                        .focused($focusedField, equals: .name)
+                    }
+                    clearableTextFieldRow(
+                        text: $urlText,
+                        clearAccessibilityLabel: "Clear Server URL",
+                        focusTarget: .url,
+                        onClear: {
+                            cancelConnectionTest()
+                            testStatus = nil
+                        }
+                    ) {
+                        TextField(
+                            kind == .taiyaku ? "https://taiyaku.example.com" : "https://opds.example.com/opds/v2/catalog",
+                            text: $urlText
+                        )
+                        .focused($focusedField, equals: .url)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    }
                 }
 
                 Section {
@@ -613,16 +666,27 @@ private struct SourceEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isSaving ? "Saving…" : "Save") {
-                        Task { await save() }
+                        saveTask?.cancel()
+                        saveTask = Task { await save() }
                     }
                     .fontWeight(.semibold)
                     .disabled(parsedURL == nil || isSaving)
                 }
             }
             .onAppear {
-                prefillExistingCredentialsIfPresent()
+                isDisappeared = false
+                if shouldPrefillExistingCredentials {
+                    prefillExistingCredentialsIfPresent()
+                }
+                if shouldAutoTestOnAppear {
+                    shouldAutoTestOnAppear = false
+                    startConnectionTest()
+                }
             }
             .onDisappear {
+                isDisappeared = true
+                saveTask?.cancel()
+                saveTask = nil
                 cancelConnectionTest()
                 persistDraftIfNeeded()
             }
@@ -633,6 +697,35 @@ private struct SourceEditorSheet: View {
             }
         }
         .interactiveDismissDisabled(isSaving)
+    }
+
+    @ViewBuilder
+    private func clearableTextFieldRow<Field: View>(
+        text: Binding<String>,
+        clearAccessibilityLabel: String,
+        focusTarget: FocusedField,
+        onClear: (() -> Void)? = nil,
+        @ViewBuilder field: () -> Field
+    ) -> some View {
+        HStack(spacing: 8) {
+            field()
+            if !text.wrappedValue.isEmpty {
+                Button {
+                    text.wrappedValue = ""
+                    onClear?()
+                    focusedField = focusTarget
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 28, minHeight: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(isSaving)
+                .accessibilityLabel(clearAccessibilityLabel)
+            }
+        }
     }
 
     private var credentialsFooterText: String? {
@@ -791,7 +884,7 @@ private struct SourceEditorSheet: View {
     }
 
     private func persistDraftIfNeeded() {
-        guard existingSource == nil, !didSave else { return }
+        guard persistsDraft, existingSource == nil, !didSave else { return }
         environment.saveSourceEditorDraft(currentDraft, for: kind)
     }
 
@@ -806,14 +899,19 @@ private struct SourceEditorSheet: View {
         password = empty.password
         deviceKeyName = empty.deviceKeyName
         testStatus = nil
-        environment.clearSourceEditorDraft(for: kind)
+        if persistsDraft {
+            environment.clearSourceEditorDraft(for: kind)
+        }
     }
 
     private func save() async {
         cancelConnectionTest()
         guard let url = parsedURL else { return }
         isSaving = true
-        defer { isSaving = false }
+        defer {
+            isSaving = false
+            saveTask = nil
+        }
 
         do {
             let saved: Source
@@ -840,15 +938,17 @@ private struct SourceEditorSheet: View {
                 )
             }
             didSave = true
-            if existingSource == nil {
+            if persistsDraft && existingSource == nil {
                 environment.clearSourceEditorDraft(for: kind)
             }
+            guard !Task.isCancelled, !isDisappeared else { return }
             dismiss()
             // Sync catalog immediately in the background after closing the sheet.
             Task { @MainActor in
                 await environment.refreshSourceReportingError(saved)
             }
         } catch {
+            guard !Task.isCancelled, !isDisappeared else { return }
             testStatus = (false, displayErrorMessage(for: error))
         }
     }

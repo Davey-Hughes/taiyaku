@@ -61,6 +61,7 @@ public struct DownloadsView: View {
     @State private var isSelectingDownloads = false
     @State private var selectedDownloadIDs: Set<String> = []
     @State private var pendingDeleteConfirmation: DeleteConfirmation?
+    @State private var deleteAlertModalID: UUID?
 
     public init() {}
 
@@ -151,6 +152,14 @@ public struct DownloadsView: View {
         } message: { confirmation in
             Text(confirmation.message)
         }
+        .coordinatedChildModal(
+            isPresented: Binding(
+                get: { pendingDeleteConfirmation != nil },
+                set: { if !$0 { pendingDeleteConfirmation = nil } }
+            ),
+            activeModalID: $deleteAlertModalID,
+            environment: environment
+        )
         .onChange(of: allCompletedDownloadIDs) { _, newIDs in
             let valid = Set(newIDs)
             selectedDownloadIDs.formIntersection(valid)
