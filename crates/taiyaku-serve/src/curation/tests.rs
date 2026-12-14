@@ -1521,9 +1521,8 @@ fn a_file_backed_library(
 /// sniffs one that moved, so it must not hold `Library::conn`, a mutex every
 /// authenticated request takes, across them: it reads on `Library::working`.
 ///
-/// The holder lets go only when told, so a route on `conn()` cannot answer
-/// inside the timeout. A route on a connection of its own has the same 20 s
-/// to answer in.
+/// The holder says whether it was still holding when told to let go: a route
+/// on `conn()` answers only once it has given up.
 #[tokio::test]
 async fn the_expanded_row_does_not_wait_on_the_shared_connections_mutex() {
     use axum::extract::{Extension, Path as AxPath, State};
@@ -1547,38 +1546,22 @@ async fn the_expanded_row_does_not_wait_on_the_shared_connections_mutex() {
     });
     let id = the_one_open_proposal(&state);
 
-    let holder_library = Arc::clone(&state.library);
-    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
-        let guard = holder_library.conn();
-        held_tx.send(()).expect("the test is still waiting");
-        // Until the test says so, or has gone.
-        let _ = release_rx.recv();
-        drop(guard);
-    });
-    held_rx.recv().expect("the holder thread took the mutex");
+    let held = test_support::hold_the_shared_connection(&state.library);
 
-    let answered = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::curation::detail(
-            State(Arc::clone(&state)),
-            Extension(an_administrator()),
-            test_support::from_a_browser(),
-            AxPath(id),
-        ),
+    let response = crate::curation::detail(
+        State(Arc::clone(&state)),
+        Extension(an_administrator()),
+        test_support::from_a_browser(),
+        AxPath(id),
     )
     .await;
+    let released = held.release();
 
-    // Before any assertion: a route still waiting on the mutex is on the
-    // blocking pool, and the runtime waits for that pool as the test ends.
-    release_tx.send(()).ok();
-    holder.join().expect("the holder thread did not panic");
-
-    let response = answered.expect(
-        "GET /api/library/proposals/{id} did not answer in 20 s while another thread held \
+    assert!(
+        released,
+        "GET /api/library/proposals/{id} answered only once the holder gave up \
          `Library::conn`: it stats and sniffs files, so it must read on `Library::working`'s \
-         own connection",
+         own connection"
     );
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value =

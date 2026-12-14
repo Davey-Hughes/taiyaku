@@ -3373,6 +3373,60 @@ pub(crate) fn from_a_browser() -> axum::http::Extensions {
     extensions
 }
 
+/// How long [`hold_the_shared_connection`]'s holder keeps `Library::conn`'s
+/// mutex before it gives up waiting to be released. It bounds a failing run
+/// only: an operation that waits on the mutex finishes once this runs out,
+/// and one that never touches it is not timed at all, so a slow disk makes
+/// such a test slower rather than red (O885). It must stay below nextest's
+/// kill, 90 s in `.config/nextest.toml`, or a failing run shows a bare
+/// `TIMEOUT` instead of its message.
+pub(crate) const HOLD_THE_SHARED_CONNECTION: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// A thread holding `Library::conn`'s guard, from [`hold_the_shared_connection`].
+#[must_use = "dropping it ends the hold before the operation runs"]
+pub(crate) struct SharedConnectionHeld {
+    release: std::sync::mpsc::Sender<()>,
+    holder: std::thread::JoinHandle<bool>,
+}
+
+/// Takes `library.conn()` on a thread of its own and returns once the guard
+/// is held, for a test that an operation does not wait on the shared mutex:
+/// run the operation, then [`SharedConnectionHeld::release`]. Whether the
+/// holder was still holding is the measure, not how long the operation took,
+/// since sync stalls on a loaded disk slow an operation that never touches the
+/// mutex as well (O885).
+pub(crate) fn hold_the_shared_connection(
+    library: &std::sync::Arc<taiyaku_library::Library>,
+) -> SharedConnectionHeld {
+    let library = std::sync::Arc::clone(library);
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let guard = library.conn();
+        held_tx.send(()).expect("the test is still waiting");
+        // A test that panics first drops the sender, which ends the hold at
+        // once rather than after the whole timeout.
+        let released = release_rx.recv_timeout(HOLD_THE_SHARED_CONNECTION).is_ok();
+        drop(guard);
+        released
+    });
+    held_rx.recv().expect("the holder thread took the mutex");
+    SharedConnectionHeld { release, holder }
+}
+
+impl SharedConnectionHeld {
+    /// Lets the holder go, and says whether it was still holding when told.
+    /// `false` means it gave up after [`HOLD_THE_SHARED_CONNECTION`], so
+    /// what ran meanwhile finished only once the mutex was free.
+    #[must_use = "whether the holder was still holding is what the test asserts"]
+    pub(crate) fn release(self) -> bool {
+        // A holder that gave up has dropped its receiver, so this send may fail.
+        let _ = self.release.send(());
+        self.holder.join().expect("the holder thread did not panic")
+    }
+}
+
 /// Drive one handler, called directly, while another thread holds the
 /// library's mutex, and report whether the runtime was free to poll anything
 /// else meanwhile.

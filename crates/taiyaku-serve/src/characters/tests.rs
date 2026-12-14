@@ -91,11 +91,6 @@ fn file_library(dir: &Path) -> Arc<Library> {
     Arc::new(Library::open(&db.join("library.db")).expect("opens"))
 }
 
-/// How long [`looked_up`] is given to answer beside a held connection: far
-/// longer than a fold takes on a loaded machine, and short of nextest's kill
-/// in `.config/nextest.toml`, so a fold that waits fails with its own message.
-const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// A work, slug `t`, of two book editions held as a scan holds them under
 /// `dir`: `en`, the hub, [`LAMP_ALONE`] with its log stored, and `ko`,
 /// [`SECOND_LAMP`] with no log stored, whose digest is answered.
@@ -768,25 +763,16 @@ fn the_fold_answers_while_another_holds_the_shared_connection() {
         order: None,
     };
 
-    let (answers, answered) = std::sync::mpsc::channel();
-    let held = state.library.conn();
-    let asking = std::thread::spawn({
-        let state = Arc::clone(&state);
-        let sha256 = keepers.b.sha256.clone();
-        move || {
-            let _ = answers.send(looked_up(&state, &sha256, &path, &tap, &Access::Every));
-        }
-    });
-    let looked = answered.recv_timeout(ANSWERS_WITHIN);
-    // Let go before anything is asserted, so a fold that waited for the
-    // connection ends, and its thread with it, rather than outliving the test.
-    drop(held);
-    asking.join().expect("the asking thread ends");
+    let held = crate::test_support::hold_the_shared_connection(&state.library);
+    let looked = looked_up(&state, &keepers.b.sha256, &path, &tap, &Access::Every);
+    let released = held.release();
 
-    let answer = looked
-        .expect("the fold answers while another holds the shared connection")
-        .expect("the fold reads")
-        .expect("block 1 is in B");
+    assert!(
+        released,
+        "the fold answered only once the holder gave up `Library::conn`: it must read on \
+         `Library::working`'s own connection"
+    );
+    let answer = looked.expect("the fold reads").expect("block 1 is in B");
     let answer = serde_json::to_value(answer).expect("an answer is JSON");
     assert_eq!(
         names(&answer),
