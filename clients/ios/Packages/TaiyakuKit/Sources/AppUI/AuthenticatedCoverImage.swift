@@ -107,19 +107,30 @@ public final class CoverImageCache: @unchecked Sendable {
 }
 
 /// Formatting helpers shared across `AppUI`.
-enum TaiyakuFormatters {
-    static func byteCount(_ bytes: Int64) -> String {
+public enum TaiyakuFormatters: Sendable {
+    public static func byteCount(_ bytes: Int64) -> String {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         formatter.allowedUnits = [.useKB, .useMB, .useGB]
         return formatter.string(fromByteCount: max(0, bytes))
     }
 
-    static func volumeNumberText(_ number: Double) -> String {
-        if number.rounded(.towardZero) == number {
-            return "Vol. \(Int(number))"
+    public static func volumeNumberText(_ number: Double, end: Double? = nil) -> String {
+        let startText = formatVolumeComponent(number)
+        if let end {
+            return "Vol. \(startText)–\(formatVolumeComponent(end))"
         }
-        return "Vol. \(String(format: "%.1f", number))"
+        return "Vol. \(startText)"
+    }
+
+    private static func formatVolumeComponent(_ number: Double) -> String {
+        if number.isFinite,
+           number.rounded(.towardZero) == number,
+           abs(number) < Double(Int.max)
+        {
+            return number == 0 ? "0" : "\(Int(number))"
+        }
+        return String(number)
     }
 }
 

@@ -318,3 +318,56 @@ import Testing
     #expect(legacy.showFurigana == true)
     #expect(legacy.theme == .sepia)
 }
+
+@Test func testSeriesDefaultsAndStandaloneBookFields() throws {
+    let defaultSeries = Series(id: "s1", sourceID: "src", title: "Yotsuba")
+    #expect(defaultSeries.itemKind == .series)
+    #expect(defaultSeries.editionCount == 1)
+    #expect(defaultSeries.standaloneVolumeID == nil)
+
+    let book = Series(
+        id: "src:unfiled:kokoro",
+        sourceID: "src",
+        title: "Kokoro",
+        volumeCount: 1,
+        unreadCount: 1,
+        itemKind: .book,
+        editionCount: 2,
+        standaloneVolumeID: "src:work:kokoro"
+    )
+    let encoded = try JSONEncoder().encode(book)
+    let decoded = try JSONDecoder().decode(Series.self, from: encoded)
+    #expect(decoded == book)
+    #expect(decoded.itemKind == .book)
+    #expect(decoded.editionCount == 2)
+    #expect(decoded.standaloneVolumeID == "src:work:kokoro")
+}
+
+@Test func testTaiyakuLibraryAndMembershipCodableRoundTrip() throws {
+    let lib = TaiyakuLibrary(
+        id: "src:library:4",
+        sourceID: "src",
+        remoteID: 4,
+        name: "Manga",
+        scanned: true,
+        sortOrder: 0
+    )
+    let sm = TaiyakuLibrarySeriesMembership(
+        libraryID: lib.id,
+        seriesID: "src:series:7",
+        sourceID: "src",
+        coverURL: URL(string: "https://example.com/cover.jpg"),
+        volumeCount: 3,
+        editionCount: 5,
+        unreadCount: 2,
+        sortOrder: 1
+    )
+    let vm = TaiyakuLibraryVolumeMembership(
+        libraryID: lib.id,
+        volumeID: "src:work:yotsuba-1",
+        sourceID: "src"
+    )
+    #expect(try JSONDecoder().decode(TaiyakuLibrary.self, from: JSONEncoder().encode(lib)) == lib)
+    #expect(try JSONDecoder().decode(TaiyakuLibrarySeriesMembership.self, from: JSONEncoder().encode(sm)) == sm)
+    #expect(try JSONDecoder().decode(TaiyakuLibraryVolumeMembership.self, from: JSONEncoder().encode(vm)) == vm)
+}

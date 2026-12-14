@@ -1,6 +1,57 @@
 import CoreGraphics
+import Foundation
 import TaiyakuDesign
 import Testing
+
+private struct ReaderPaletteContract: Decodable {
+    let ink: [Int]
+    let text: [Int]
+    let muted: [Int]
+    let line: [Int]
+    let readerAccent: [Int]
+}
+
+private struct CoverGeometryContract: Decodable {
+    struct AspectRatio: Decodable {
+        let numerator: Int
+        let denominator: Int
+    }
+
+    let aspectRatio: AspectRatio
+    let longEdges: [Int]
+}
+
+private func loadDesignContract<T: Decodable>(
+    _ name: String,
+    as type: T.Type,
+    filePath: StaticString = #filePath
+) throws -> T {
+    var cursor = URL(fileURLWithPath: "\(filePath)").deletingLastPathComponent()
+    var foundURL: URL?
+    for _ in 0..<12 {
+        let candidate = cursor.appendingPathComponent("docs/contracts/\(name).json")
+        if FileManager.default.fileExists(atPath: candidate.path) {
+            foundURL = candidate
+            break
+        }
+        let parent = cursor.deletingLastPathComponent()
+        if parent.path == cursor.path {
+            break
+        }
+        cursor = parent
+    }
+    let contractURL = try #require(
+        foundURL,
+        "Missing cross-client contract file docs/contracts/\(name).json"
+    )
+    let data = try Data(contentsOf: contractURL)
+    return try JSONDecoder().decode(T.self, from: data)
+}
+
+private func rgbTuple(_ channels: [Int]) throws -> TaiyakuRGB {
+    try #require(channels.count == 3, "Expected 3 RGB channels, got \(channels.count)")
+    return TaiyakuRGB(red: channels[0], green: channels[1], blue: channels[2])
+}
 
 @Suite("TaiyakuDesignTests")
 struct TaiyakuDesignTests {
@@ -29,12 +80,21 @@ struct TaiyakuDesignTests {
         #expect(chrome.clampedTintOpacity == 0.0)
     }
 
-    @Test("Palette RGB tokens match Paper/Ink/Vermilion-Coral values")
-    func paletteRGBValuesMatchSpec() {
-        #expect(TaiyakuPalette.inkRGB == TaiyakuRGB(red: 21, green: 19, blue: 15))
-        #expect(TaiyakuPalette.textRGB == TaiyakuRGB(red: 236, green: 228, blue: 212))
-        #expect(TaiyakuPalette.mutedRGB == TaiyakuRGB(red: 166, green: 155, blue: 135))
-        #expect(TaiyakuPalette.lineRGB == TaiyakuRGB(red: 53, green: 49, blue: 42))
-        #expect(TaiyakuPalette.readerAccentRGB == TaiyakuRGB(red: 232, green: 113, blue: 90))
+    @Test("Palette RGB tokens match docs/contracts/reader-palette.json")
+    func paletteRGBValuesMatchContract() throws {
+        let contract = try loadDesignContract("reader-palette", as: ReaderPaletteContract.self)
+        #expect(TaiyakuPalette.inkRGB == (try rgbTuple(contract.ink)))
+        #expect(TaiyakuPalette.textRGB == (try rgbTuple(contract.text)))
+        #expect(TaiyakuPalette.mutedRGB == (try rgbTuple(contract.muted)))
+        #expect(TaiyakuPalette.lineRGB == (try rgbTuple(contract.line)))
+        #expect(TaiyakuPalette.readerAccentRGB == (try rgbTuple(contract.readerAccent)))
+    }
+
+    @Test("Cover geometry matches docs/contracts/cover-geometry.json")
+    func coverGeometryMatchesContract() throws {
+        let contract = try loadDesignContract("cover-geometry", as: CoverGeometryContract.self)
+        let expectedAspect = CGFloat(contract.aspectRatio.numerator) / CGFloat(contract.aspectRatio.denominator)
+        #expect(TaiyakuTheme.coverAspectRatio == expectedAspect)
+        #expect(TaiyakuTheme.coverLongEdges == contract.longEdges)
     }
 }

@@ -1,5 +1,29 @@
 import Foundation
 
+/// Library entry returned inside `GET /api/library/status`.
+public struct TaiyakuLibraryEntryDTO: Codable, Sendable, Equatable {
+    public let id: Int
+    public let name: String
+    public let scanned: Bool
+
+    public init(id: Int, name: String, scanned: Bool) {
+        self.id = id
+        self.name = name
+        self.scanned = scanned
+    }
+}
+
+/// Response body of `GET /api/library/status`.
+public struct TaiyakuLibraryStatusDTO: Codable, Sendable, Equatable {
+    public let libraries: [TaiyakuLibraryEntryDTO]
+    public let restricted: Bool
+
+    public init(libraries: [TaiyakuLibraryEntryDTO], restricted: Bool) {
+        self.libraries = libraries
+        self.restricted = restricted
+    }
+}
+
 /// Response body of `GET /api/library/series`.
 public struct TaiyakuLibraryGridDTO: Codable, Sendable, Equatable {
     public let series: [TaiyakuSeriesCardDTO]

@@ -51,7 +51,7 @@ struct TaiyakuAPITests {
         #expect(progress.isEmpty)
     }
 
-    @Test func testLibrarySeriesFetchesDetailsWithBoundedConcurrencyAndMapsFiledWorks() async throws {
+    @Test func testLibrarySeriesCatalogFetch() async throws {
         let librarySeriesJSON = """
         {
           "series": [
@@ -92,6 +92,524 @@ struct TaiyakuAPITests {
           ]
         }
         """
+
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            switch url.path {
+            case "/api/library/status":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (response, Data(#"{"libraries":[],"restricted":false}"#.utf8))
+            case "/api/library/series":
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (response, Data(librarySeriesJSON.utf8))
+            default:
+                Issue.record("Unexpected path (no per-series detail fan-out allowed): \(url.path)")
+                let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (response, Data())
+            }
+        }
+        defer { cleanup() }
+
+        let baseURL = URL(string: "https://\(host)")!
+        let client = TaiyakuClient(baseURL: baseURL, credentials: .apiKey("tyk_test"), session: session)
+        let catalog = try await client.fetchCatalog(sourceID: "src-1")
+
+        // Fast grid-only catalog: 1 series card (no eager /api/library/series/{id} fetch) + 1 unfiled book.
+        #expect(catalog.series.count == 2)
+        let yotsubaSeries = try #require(catalog.series.first { $0.id == "src-1:series:7" })
+        #expect(yotsubaSeries.title == "Yotsuba&!")
+        #expect(yotsubaSeries.sourceID == "src-1")
+        #expect(yotsubaSeries.volumeCount == 2)
+        #expect(yotsubaSeries.unreadCount == 1)
+        #expect(yotsubaSeries.itemKind == .series)
+        #expect(yotsubaSeries.editionCount == 3)
+        #expect(yotsubaSeries.standaloneVolumeID == nil)
+        #expect(yotsubaSeries.coverURL?.absoluteString == "https://\(host)/api/works/yotsuba-v01/raw/pages/0/thumb?v=abc")
+
+        let kokoroSeries = try #require(catalog.series.first { $0.id == "src-1:unfiled:kokoro-epub" })
+        #expect(kokoroSeries.itemKind == .book)
+        #expect(kokoroSeries.volumeCount == 1)
+        #expect(kokoroSeries.unreadCount == 1)
+        #expect(kokoroSeries.editionCount == 1)
+        #expect(kokoroSeries.standaloneVolumeID == "src-1:work:kokoro-epub")
+
+        #expect(catalog.volumes.count == 1)
+        let kokoroVol = try #require(catalog.volumes.first { $0.id == "src-1:work:kokoro-epub" })
+        #expect(kokoroVol.seriesID == kokoroSeries.id)
+        #expect(kokoroVol.mediaKind == .epub)
+        #expect(kokoroVol.editions.count == 1)
+        #expect(kokoroVol.editions[0].mediaKind == .epub)
+        #expect(kokoroVol.editions[0].label == "Japanese EPUB")
+        #expect(kokoroVol.editions[0].pageCount == 320)
+
+        let seriesIDs = Set(catalog.series.map(\.id))
+        for volume in catalog.volumes {
+            #expect(seriesIDs.contains(volume.seriesID))
+        }
+        #expect(catalog.editions.count == 1)
+    }
+
+    @Test func testFetchCatalogSnapshotFetchesStatusAndPerLibraryGridsWithoutSeriesDetailFanOut() async throws {
+        let statusJSON = """
+        {
+          "libraries": [
+            { "id": 1, "name": "Manga", "scanned": true },
+            { "id": 2, "name": "Books", "scanned": false }
+          ],
+          "restricted": false
+        }
+        """
+
+        let globalGridJSON = """
+        {
+          "series": [
+            {
+              "id": 7,
+              "title": "Yotsuba&!",
+              "works": 3,
+              "editions": 5,
+              "aligned": 2,
+              "added": 42,
+              "unread": 2,
+              "cover": "/api/works/yotsuba-v01/raw/pages/0/thumb?v=global"
+            },
+            {
+              "id": 12,
+              "title": "Zero Editions Series",
+              "works": 1,
+              "editions": 0,
+              "aligned": 0,
+              "added": 10,
+              "unread": 1,
+              "cover": null
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 99,
+              "slug": "kokoro-epub",
+              "title": "Kokoro",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 320,
+              "opens": "jp",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "jp",
+                  "label": "Japanese EPUB",
+                  "members": 1,
+                  "pages": 320,
+                  "missing": 0,
+                  "book": true,
+                  "cover": "/api/works/kokoro-epub/jp/pages/0/thumb?v=1"
+                },
+                {
+                  "key": "en",
+                  "label": "English EPUB",
+                  "members": 1,
+                  "pages": 310,
+                  "missing": 0,
+                  "book": true,
+                  "cover": null
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let mangaGridJSON = """
+        {
+          "series": [
+            {
+              "id": 12,
+              "title": "Zero Editions Series",
+              "works": 1,
+              "editions": 0,
+              "aligned": 0,
+              "added": 10,
+              "unread": 1,
+              "cover": null
+            },
+            {
+              "id": 7,
+              "title": "Yotsuba&!",
+              "works": 2,
+              "editions": 3,
+              "aligned": 1,
+              "added": 42,
+              "unread": 1,
+              "cover": "/api/works/yotsuba-v01/raw/pages/0/thumb?v=lib1"
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 101,
+              "slug": "oneshot-manga",
+              "title": "Oneshot Manga",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 48,
+              "opens": "raw",
+              "unread": false,
+              "editions": [
+                {
+                  "key": "raw",
+                  "label": "Raw",
+                  "members": 1,
+                  "pages": 48,
+                  "missing": 0,
+                  "book": false,
+                  "cover": "/api/works/oneshot-manga/raw/pages/0/thumb?v=1"
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let booksGridJSON = """
+        {
+          "series": [],
+          "unfiled": [
+            {
+              "id": 99,
+              "slug": "kokoro-epub",
+              "title": "Kokoro",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 320,
+              "opens": "jp",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "jp",
+                  "label": "Japanese EPUB",
+                  "members": 1,
+                  "pages": 320,
+                  "missing": 0,
+                  "book": true,
+                  "cover": "/api/works/kokoro-epub/jp/pages/0/thumb?v=1"
+                },
+                {
+                  "key": "en",
+                  "label": "English EPUB",
+                  "members": 1,
+                  "pages": 310,
+                  "missing": 0,
+                  "book": true,
+                  "cover": null
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        let capturedRequests = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            let pathWithQuery = url.query.map { "\(url.path)?\($0)" } ?? url.path
+            capturedRequests.withLock { $0.append(pathWithQuery) }
+
+            let body: String
+            switch pathWithQuery {
+            case "/api/library/status":
+                body = statusJSON
+            case "/api/library/series":
+                body = globalGridJSON
+            case "/api/library/series?library=1":
+                body = mangaGridJSON
+            case "/api/library/series?library=2":
+                body = booksGridJSON
+            default:
+                Issue.record("Unexpected request (series detail fan-out forbidden): \(pathWithQuery)")
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, Data(body.utf8))
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(
+            baseURL: URL(string: "https://\(host)")!,
+            credentials: .apiKey("tyk_snap"),
+            session: session
+        )
+        let snapshot: TaiyakuCatalogSnapshot = try await client.fetchCatalogSnapshot(sourceID: "src-1")
+
+        // Libraries preserve server order.
+        #expect(snapshot.libraries == [
+            TaiyakuLibrary(id: "src-1:library:1", sourceID: "src-1", remoteID: 1, name: "Manga", scanned: true, sortOrder: 0),
+            TaiyakuLibrary(id: "src-1:library:2", sourceID: "src-1", remoteID: 2, name: "Books", scanned: false, sortOrder: 1),
+        ])
+
+        // Series includes global series cards + global unfiled + library-only unfiled edge case.
+        let yotsuba = try #require(snapshot.series.first { $0.id == "src-1:series:7" })
+        #expect(yotsuba.itemKind == .series)
+        #expect(yotsuba.volumeCount == 3)
+        #expect(yotsuba.editionCount == 5)
+        #expect(yotsuba.unreadCount == 2)
+        #expect(yotsuba.standaloneVolumeID == nil)
+
+        let zeroEd = try #require(snapshot.series.first { $0.id == "src-1:series:12" })
+        #expect(zeroEd.itemKind == .series)
+        #expect(zeroEd.editionCount == 1)
+        #expect(zeroEd.standaloneVolumeID == nil)
+
+        let kokoro = try #require(snapshot.series.first { $0.id == "src-1:unfiled:kokoro-epub" })
+        #expect(kokoro.itemKind == .book)
+        #expect(kokoro.volumeCount == 1)
+        #expect(kokoro.unreadCount == 1)
+        #expect(kokoro.editionCount == 2)
+        #expect(kokoro.standaloneVolumeID == "src-1:work:kokoro-epub")
+
+        let oneshot = try #require(snapshot.series.first { $0.id == "src-1:unfiled:oneshot-manga" })
+        #expect(oneshot.itemKind == .book)
+        #expect(oneshot.volumeCount == 1)
+        #expect(oneshot.unreadCount == 0)
+        #expect(oneshot.editionCount == 1)
+        #expect(oneshot.standaloneVolumeID == "src-1:work:oneshot-manga")
+
+        // Volumes contain ONLY unfiled books (no series detail fan-out).
+        #expect(Set(snapshot.volumes.map(\.id)) == ["src-1:work:kokoro-epub", "src-1:work:oneshot-manga"])
+        #expect(snapshot.editions.count == 3)
+
+        // Per-library series memberships preserve server order (series then unfiled) and library-scoped counts.
+        let mangaMemberships = snapshot.librarySeries
+            .filter { $0.libraryID == "src-1:library:1" }
+            .sorted { $0.sortOrder < $1.sortOrder }
+        #expect(mangaMemberships.map(\.seriesID) == [
+            "src-1:series:12",
+            "src-1:series:7",
+            "src-1:unfiled:oneshot-manga",
+        ])
+        #expect(mangaMemberships.map(\.sortOrder) == [0, 1, 2])
+        #expect(mangaMemberships[0].editionCount == 1)
+        #expect(mangaMemberships[1].volumeCount == 2)
+        #expect(mangaMemberships[1].editionCount == 3)
+        #expect(mangaMemberships[1].unreadCount == 1)
+        #expect(mangaMemberships[1].coverURL?.absoluteString == "https://\(host)/api/works/yotsuba-v01/raw/pages/0/thumb?v=lib1")
+
+        let booksMemberships = snapshot.librarySeries.filter { $0.libraryID == "src-1:library:2" }
+        #expect(booksMemberships.count == 1)
+        #expect(booksMemberships[0].seriesID == "src-1:unfiled:kokoro-epub")
+        #expect(booksMemberships[0].sortOrder == 0)
+        #expect(booksMemberships[0].editionCount == 2)
+
+        // Library volume memberships record unfiled works per library.
+        #expect(Set(snapshot.libraryVolumes) == [
+            TaiyakuLibraryVolumeMembership(libraryID: "src-1:library:1", volumeID: "src-1:work:oneshot-manga", sourceID: "src-1"),
+            TaiyakuLibraryVolumeMembership(libraryID: "src-1:library:2", volumeID: "src-1:work:kokoro-epub", sourceID: "src-1"),
+        ])
+
+        // prunableVolumeSeriesIDs contains ONLY unfiled book seriesIDs.
+        #expect(snapshot.prunableVolumeSeriesIDs == [
+            "src-1:unfiled:kokoro-epub",
+            "src-1:unfiled:oneshot-manga",
+        ])
+
+        // Confirm zero /api/library/series/{id} requests occurred.
+        let requested = capturedRequests.get()
+        #expect(requested.count == 4)
+        #expect(!requested.contains { $0.hasPrefix("/api/library/series/") })
+    }
+
+    @Test func testFetchCatalogSnapshotDegradesOn404AndEmptyStatus() async throws {
+        let gridJSON = """
+        {
+          "series": [
+            {
+              "id": 5,
+              "title": "Dorohedoro",
+              "works": 23,
+              "editions": 23,
+              "aligned": 0,
+              "added": 1,
+              "unread": 23,
+              "cover": null
+            }
+          ],
+          "unfiled": [
+            {
+              "id": 88,
+              "slug": "standalone-essay",
+              "title": "Standalone Essay",
+              "volume": null,
+              "volume_end": null,
+              "aligned": false,
+              "pages": 120,
+              "opens": "book",
+              "unread": true,
+              "editions": [
+                {
+                  "key": "book",
+                  "label": "EPUB",
+                  "members": 1,
+                  "pages": 120,
+                  "missing": 0,
+                  "book": true,
+                  "cover": null
+                }
+              ]
+            }
+          ]
+        }
+        """
+
+        // 1. /api/library/status returns 404 -> still decodes /api/library/series with empty libraries.
+        do {
+            let (session, host, cleanup) = makeMockSession { request in
+                let url = try #require(request.url)
+                #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+                if url.path == "/api/library/status" {
+                    return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                if url.path == "/api/library/series" && url.query == nil {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        Data(gridJSON.utf8)
+                    )
+                }
+                Issue.record("Unexpected request: \(url.absoluteString)")
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            defer { cleanup() }
+
+            let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+            let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src-404")
+            #expect(snapshot.libraries.isEmpty)
+            #expect(snapshot.librarySeries.isEmpty)
+            #expect(snapshot.libraryVolumes.isEmpty)
+            #expect(snapshot.series.count == 2)
+            #expect(snapshot.series.first { $0.id == "src-404:series:5" }?.itemKind == .series)
+            #expect(snapshot.series.first { $0.id == "src-404:unfiled:standalone-essay" }?.itemKind == .book)
+            #expect(snapshot.prunableVolumeSeriesIDs == ["src-404:unfiled:standalone-essay"])
+        }
+
+        // 2. /api/library/status returns {"libraries":[],"restricted":false} -> empty libraries, grid intact.
+        do {
+            let (session, host, cleanup) = makeMockSession { request in
+                let url = try #require(request.url)
+                #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+                if url.path == "/api/library/status" {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        Data(#"{"libraries":[],"restricted":false}"#.utf8)
+                    )
+                }
+                if url.path == "/api/library/series" && url.query == nil {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        Data(gridJSON.utf8)
+                    )
+                }
+                Issue.record("Unexpected request: \(url.absoluteString)")
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            defer { cleanup() }
+
+            let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+            let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src-empty")
+            #expect(snapshot.libraries.isEmpty)
+            #expect(snapshot.librarySeries.isEmpty)
+            #expect(snapshot.libraryVolumes.isEmpty)
+            #expect(snapshot.series.count == 2)
+        }
+
+        // 3. Legacy /api/works fallback marks series == nil works as itemKind == .book + standaloneVolumeID.
+        do {
+            let worksJSON = """
+            [
+              {
+                "slug": "filed-vol-1",
+                "title": "Filed Series Vol. 1",
+                "series": "Filed Series",
+                "volume": 1.0,
+                "editions": ["raw", "en"],
+                "cover": "/api/works/filed-vol-1/raw/pages/0/thumb"
+              },
+              {
+                "slug": "unfiled-novel",
+                "title": "Unfiled Novel",
+                "series": null,
+                "volume": null,
+                "editions": ["jp", "en"],
+                "cover": "/api/works/unfiled-novel/jp/pages/0/thumb",
+                "book": true
+              },
+              {
+                "slug": "unfiled-empty-editions",
+                "title": "Empty Editions Book",
+                "series": null,
+                "volume": null,
+                "editions": [],
+                "cover": null
+              }
+            ]
+            """
+
+            let (session, host, cleanup) = makeMockSession { request in
+                let url = try #require(request.url)
+                #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+                if url.path == "/api/works" {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        Data(worksJSON.utf8)
+                    )
+                }
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            defer { cleanup() }
+
+            let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+            let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src-legacy")
+            #expect(snapshot.libraries.isEmpty)
+            #expect(snapshot.series.count == 3)
+
+            let filedSeries = try #require(snapshot.series.first { $0.id == "src-legacy:series:title:Filed Series" })
+            #expect(filedSeries.itemKind == .series)
+            #expect(filedSeries.standaloneVolumeID == nil)
+
+            let unfiledNovel = try #require(snapshot.series.first { $0.id == "src-legacy:unfiled:unfiled-novel" })
+            #expect(unfiledNovel.itemKind == .book)
+            #expect(unfiledNovel.editionCount == 2)
+            #expect(unfiledNovel.standaloneVolumeID == "src-legacy:work:unfiled-novel")
+
+            let emptyEdBook = try #require(snapshot.series.first { $0.id == "src-legacy:unfiled:unfiled-empty-editions" })
+            #expect(emptyEdBook.itemKind == .book)
+            #expect(emptyEdBook.editionCount == 1)
+            #expect(emptyEdBook.standaloneVolumeID == "src-legacy:work:unfiled-empty-editions")
+        }
+    }
+
+    @Test func testFetchSeriesVolumesWithAndWithoutLibraryFilter() async throws {
+        #expect(TaiyakuClient.remoteSeriesID(fromSeriesID: "src:series:7", sourceID: "src") == 7)
+        #expect(TaiyakuClient.remoteSeriesID(fromSeriesID: "src:series:7") == 7)
+        #expect(TaiyakuClient.remoteSeriesID(fromSeriesID: "other:series:7", sourceID: "src") == nil)
+        #expect(TaiyakuClient.remoteSeriesID(fromSeriesID: "src:unfiled:foo", sourceID: "src") == nil)
+        #expect(TaiyakuClient.remoteSeriesID(fromSeriesID: "src:series:title:Yotsuba", sourceID: "src") == nil)
 
         let seriesDetailJSON = """
         {
@@ -164,73 +682,62 @@ struct TaiyakuAPITests {
         }
         """
 
+        let capturedPaths = LockedBox<[String]>([])
         let (session, host, cleanup) = makeMockSession { request in
             let url = try #require(request.url)
-            let body: String
-            switch url.path {
-            case "/api/library/series":
-                body = librarySeriesJSON
-            case "/api/library/series/7":
-                body = seriesDetailJSON
-            default:
-                Issue.record("Unexpected path: \(url.path)")
-                let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
-                return (response, Data())
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            let pathWithQuery = url.query.map { "\(url.path)?\($0)" } ?? url.path
+            capturedPaths.withLock { $0.append(pathWithQuery) }
+
+            if pathWithQuery == "/api/library/series/7?library=2" || pathWithQuery == "/api/library/series/7" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(seriesDetailJSON.utf8)
+                )
             }
-            let response = HTTPURLResponse(
-                url: url,
-                statusCode: 200,
-                httpVersion: nil,
-                headerFields: ["Content-Type": "application/json"]
-            )!
-            return (response, Data(body.utf8))
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
         }
         defer { cleanup() }
 
-        let baseURL = URL(string: "https://\(host)")!
-        let client = TaiyakuClient(baseURL: baseURL, credentials: .apiKey("tyk_test"), session: session)
-        let catalog = try await client.fetchCatalog(sourceID: "src-1")
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
 
-        // Yotsuba series (matched by card.id, including filed EPUB in volumeCount and unreadCount) + 1 unfiled series.
-        #expect(catalog.series.count == 2)
-        let yotsubaSeries = try #require(catalog.series.first { $0.id == "src-1:series:7" })
-        #expect(yotsubaSeries.title == "Yotsuba&!")
-        #expect(yotsubaSeries.sourceID == "src-1")
-        #expect(yotsubaSeries.volumeCount == 2)
-        #expect(yotsubaSeries.unreadCount == 1)
-        #expect(yotsubaSeries.coverURL?.absoluteString == "https://\(host)/api/works/yotsuba-v01/raw/pages/0/thumb?v=abc")
+        let filtered = try #require(try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 7, libraryRemoteID: 2))
+        #expect(filtered.series.id == "src:series:7")
+        #expect(filtered.series.title == "Yotsuba&!")
+        #expect(filtered.series.itemKind == .series)
+        #expect(filtered.series.volumeCount == 2)
+        #expect(filtered.series.editionCount == 3)
+        #expect(filtered.series.unreadCount == 1)
+        #expect(filtered.series.standaloneVolumeID == nil)
+        #expect(filtered.volumes.count == 2)
+        #expect(filtered.editions.count == 3)
 
-        let yotsubaVol = try #require(catalog.volumes.first { $0.id == "src-1:work:yotsuba-v01" })
-        #expect(yotsubaVol.seriesID == yotsubaSeries.id)
-        #expect(yotsubaVol.volumeNumber == 1.0)
-        #expect(yotsubaVol.mediaKind == .comic)
-        #expect(yotsubaVol.editions.map(\.key) == ["raw", "en"])
-        #expect(yotsubaVol.editions[0].id == "src-1:work:yotsuba-v01:raw")
-        #expect(yotsubaVol.editions[0].label == "Japanese Raw")
-        #expect(yotsubaVol.editions[0].pageCount == 192)
-        #expect(yotsubaVol.editions[0].isDefault == true)
-        #expect(yotsubaVol.editions[1].label == "English")
-        #expect(yotsubaVol.editions[1].pageCount == 190)
-        #expect(yotsubaVol.editions[1].isDefault == false)
+        let comicVol = try #require(filtered.volumes.first { $0.id == "src:work:yotsuba-v01" })
+        #expect(comicVol.seriesID == "src:series:7")
+        #expect(comicVol.mediaKind == .comic)
+        #expect(comicVol.editions.map(\.key) == ["raw", "en"])
+        #expect(comicVol.editions[0].label == "Japanese Raw")
+        #expect(comicVol.editions[0].isDefault == true)
+        #expect(comicVol.editions[1].isDefault == false)
 
-        // Filed EPUB inside a series is accurately typed .epub.
-        let filedNovel = try #require(catalog.volumes.first { $0.id == "src-1:work:yotsuba-novel" })
-        #expect(filedNovel.seriesID == yotsubaSeries.id)
+        let filedNovel = try #require(filtered.volumes.first { $0.id == "src:work:yotsuba-novel" })
+        #expect(filedNovel.seriesID == "src:series:7")
         #expect(filedNovel.mediaKind == .epub)
+        #expect(filedNovel.editions.count == 1)
         #expect(filedNovel.editions[0].mediaKind == .epub)
 
-        let kokoroVol = try #require(catalog.volumes.first { $0.id == "src-1:work:kokoro-epub" })
-        #expect(kokoroVol.mediaKind == .epub)
-        #expect(kokoroVol.editions.count == 1)
-        #expect(kokoroVol.editions[0].mediaKind == .epub)
-        #expect(kokoroVol.editions[0].label == "Japanese EPUB")
-        #expect(kokoroVol.editions[0].pageCount == 320)
+        let unfiltered = try #require(try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 7))
+        #expect(unfiltered.series.id == "src:series:7")
+        #expect(unfiltered.volumes.count == 2)
 
-        let seriesIDs = Set(catalog.series.map(\.id))
-        for volume in catalog.volumes {
-            #expect(seriesIDs.contains(volume.seriesID))
-        }
-        #expect(catalog.editions.count == 4)
+        let missing = try await client.fetchSeriesVolumes(sourceID: "src", remoteSeriesID: 999)
+        #expect(missing == nil)
+
+        #expect(capturedPaths.get() == [
+            "/api/library/series/7?library=2",
+            "/api/library/series/7",
+            "/api/library/series/999",
+        ])
     }
 
     @Test func testWorksFallbackOn404AndNamespacedIDsAcrossMultipleServers() async throws {
@@ -293,6 +800,15 @@ struct TaiyakuAPITests {
     }
 
     @Test func testLibrarySeriesBoundedConcurrencyOverManySeries() async throws {
+        let libraryEntries = (1...12).map { idx in
+            """
+            { "id": \(idx), "name": "Library \(idx)", "scanned": true }
+            """
+        }.joined(separator: ",")
+        let statusJSON = """
+        { "libraries": [\(libraryEntries)], "restricted": false }
+        """
+
         let seriesCards = (1...12).map { idx in
             """
             {
@@ -307,75 +823,77 @@ struct TaiyakuAPITests {
             }
             """
         }.joined(separator: ",")
-        let gridJSON = """
+        let globalGridJSON = """
         { "series": [\(seriesCards)], "unfiled": [] }
         """
 
-        let activeCount = LockedBox<Int>(0)
-        let peakActiveCount = LockedBox<Int>(0)
+        let concurrencyState = LockedBox<(active: Int, peak: Int)>((0, 0))
 
         let (session, host, cleanup) = makeMockSession { request in
             let url = try #require(request.url)
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            if url.path == "/api/library/status" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(statusJSON.utf8)
+                )
+            }
             if url.path == "/api/library/series" {
-                return (
-                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
-                    Data(gridJSON.utf8)
-                )
-            }
-            if url.path.hasPrefix("/api/library/series/"),
-               let id = Int(url.lastPathComponent)
-            {
-                let current = activeCount.get() + 1
-                activeCount.set(current)
-                peakActiveCount.set(max(peakActiveCount.get(), current))
-                Thread.sleep(forTimeInterval: 0.015)
-                activeCount.set(activeCount.get() - 1)
-
-                let detail = """
+                if let query = url.query,
+                   let libStr = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "library" })?.value,
+                   let id = Int(libStr),
+                   !query.isEmpty
                 {
-                  "series": {
-                    "id": \(id),
-                    "title": "Series \(id)",
-                    "works": 1,
-                    "editions": 1,
-                    "aligned": 0,
-                    "added": \(id),
-                    "unread": 1,
-                    "cover": null
-                  },
-                  "works": [
-                    {
-                      "id": \(id * 10),
-                      "slug": "work-\(id)",
-                      "title": "Work \(id)",
-                      "volume": 1.0,
-                      "volume_end": null,
-                      "aligned": false,
-                      "pages": 50,
-                      "opens": "raw",
-                      "unread": true,
-                      "editions": [
-                        { "key": "raw", "label": "Raw", "members": 1, "pages": 50, "missing": 0, "book": false, "cover": null }
-                      ]
+                    concurrencyState.withLock { state in
+                        state.active += 1
+                        state.peak = max(state.peak, state.active)
                     }
-                  ]
+                    Thread.sleep(forTimeInterval: 0.015)
+                    concurrencyState.withLock { state in
+                        state.active -= 1
+                    }
+
+                    let perLibGrid = """
+                    {
+                      "series": [
+                        {
+                          "id": \(id),
+                          "title": "Series \(id)",
+                          "works": 1,
+                          "editions": 1,
+                          "aligned": 0,
+                          "added": \(id),
+                          "unread": 1,
+                          "cover": null
+                        }
+                      ],
+                      "unfiled": []
+                    }
+                    """
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        Data(perLibGrid.utf8)
+                    )
                 }
-                """
                 return (
                     HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
-                    Data(detail.utf8)
+                    Data(globalGridJSON.utf8)
                 )
             }
+            Issue.record("Unexpected path (no /api/library/series/{id} fan-out allowed): \(url.path)")
             return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
         }
         defer { cleanup() }
 
         let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
-        let catalog = try await client.fetchCatalog(sourceID: "src-many")
+        let snapshot = try await client.fetchCatalogSnapshot(sourceID: "src-many")
 
-        #expect(catalog.series.count == 12)
-        #expect(catalog.volumes.count == 12)
-        #expect(peakActiveCount.get() <= 6)
+        #expect(snapshot.libraries.count == 12)
+        #expect(snapshot.series.count == 12)
+        #expect(snapshot.volumes.isEmpty)
+        #expect(snapshot.librarySeries.count == 12)
+        #expect(concurrencyState.get().peak <= 6)
     }
 
     @Test func testEditionMapperUsesAlignmentWhenPresentAndFallsBackWhenAbsent() throws {
@@ -796,7 +1314,7 @@ struct TaiyakuAPITests {
     }
 
     @Test func testFetchCatalogSharesUpdatedAtTimestampAcrossAllSeries() async throws {
-        // 1. Library grid path (/api/library/series + /api/library/series/{id}) with both filed series and unfiled works.
+        // 1. Fast grid-only path (/api/library/series) with both filed series and unfiled works.
         let seriesTitles = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]
         let unfiledTitles = ["Zebra", "Yankee", "Xray", "Amber"]
 
@@ -859,46 +1377,10 @@ struct TaiyakuAPITests {
                     Data(gridJSON.utf8)
                 )
             }
-            if url.path.hasPrefix("/api/library/series/"),
-               let id = Int(url.lastPathComponent),
-               id >= 1 && id <= seriesTitles.count
-            {
-                let title = seriesTitles[id - 1]
-                let detailJSON = """
-                {
-                  "series": {
-                    "id": \(id),
-                    "title": "\(title)",
-                    "works": 1,
-                    "editions": 1,
-                    "aligned": 0,
-                    "added": \(id),
-                    "unread": 1,
-                    "cover": "/api/works/s\(id)/raw/pages/0/thumb"
-                  },
-                  "works": [
-                    {
-                      "id": \(id * 10),
-                      "slug": "s\(id)-v1",
-                      "title": "\(title) Vol. 1",
-                      "volume": 1.0,
-                      "volume_end": null,
-                      "aligned": false,
-                      "pages": 120,
-                      "opens": "raw",
-                      "unread": true,
-                      "editions": [
-                        { "key": "raw", "label": "Raw", "members": 1, "pages": 120, "missing": 0, "book": false, "cover": "/api/works/s\(id)/raw/pages/0/thumb" }
-                      ]
-                    }
-                  ]
-                }
-                """
-                return (
-                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
-                    Data(detailJSON.utf8)
-                )
+            if url.path == "/api/library/status" {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
             }
+            Issue.record("Unexpected path: \(url.path)")
             return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
         }
         defer { gridCleanup() }
@@ -1338,7 +1820,121 @@ struct TaiyakuAPITests {
         #expect(endObj["at"] == nil)
     }
 
+    @Test func testConnectPayloadMatchesCrossClientContract() throws {
+        struct ConnectPayloadContract: Decodable {
+            struct ValidVector: Decodable {
+                let origin: String
+                let key: String
+                let expectedURI: String
+                let expectedNormalizedURL: String
+            }
+
+            struct InvalidVector: Decodable {
+                let raw: String
+            }
+
+            let valid: [ValidVector]
+            let invalid: [InvalidVector]
+        }
+
+        let contract = try loadContract("connect-payload", as: ConnectPayloadContract.self)
+        #expect(!contract.valid.isEmpty)
+        #expect(!contract.invalid.isEmpty)
+
+        for vector in contract.valid {
+            let parsed = try TaiyakuConnectPayload.parse(vector.expectedURI)
+            #expect(parsed.serverURL?.absoluteString == vector.expectedNormalizedURL)
+            #expect(parsed.apiKey == vector.key)
+        }
+
+        for vector in contract.invalid {
+            #expect(throws: TaiyakuConnectPayloadError.self) {
+                _ = try TaiyakuConnectPayload.parse(vector.raw)
+            }
+        }
+    }
+
+    @Test func testProgressProtocolMatchesCrossClientContract() throws {
+        struct ProgressProtocolContract: Decodable {
+            struct ExpectedSlot: Decodable {
+                let page: Int
+                let half: String?
+            }
+
+            struct SpreadVector: Decodable {
+                let name: String
+                let landscape: [Bool]
+                let direction: String
+                let expectedSlots: [ExpectedSlot]
+            }
+
+            struct EpubRevisionVector: Decodable {
+                let sha256: String
+                let pages: Int
+                let expected: String
+            }
+
+            let spreadSlots: [SpreadVector]
+            let epubRevisions: [EpubRevisionVector]
+        }
+
+        let contract = try loadContract("progress-protocol", as: ProgressProtocolContract.self)
+        #expect(!contract.spreadSlots.isEmpty)
+        #expect(!contract.epubRevisions.isEmpty)
+
+        for vector in contract.spreadSlots {
+            let reading = try #require(
+                TaiyakuReadingDirection(rawValue: vector.direction),
+                "Unknown reading direction \(vector.direction) in vector \(vector.name)"
+            )
+            let spreads = vector.landscape.enumerated().compactMap { $0.element ? $0.offset : nil }
+            let edition = TaiyakuSidecarEdition(
+                label: vector.name,
+                members: [TaiyakuMember(path: "vol.cbz", sha256: "abc", pages: vector.landscape.count)],
+                spreads: spreads
+            )
+            let expected = vector.expectedSlots.map { TaiyakuExpandedSlot(page: $0.page, half: $0.half) }
+            #expect(edition.expandedSlots(reading: reading) == expected)
+        }
+
+        for vector in contract.epubRevisions {
+            let edition = TaiyakuSidecarEdition(
+                label: "Book",
+                members: [TaiyakuMember(path: "book.epub", sha256: vector.sha256, pages: vector.pages)],
+                book: true
+            )
+            #expect(edition.epubRevision == vector.expected)
+        }
+    }
+
     // MARK: - Helpers
+
+    private func loadContract<T: Decodable>(
+        _ name: String,
+        as type: T.Type,
+        filePath: StaticString = #filePath
+    ) throws -> T {
+        var cursor = URL(fileURLWithPath: "\(filePath)").deletingLastPathComponent()
+        var foundURL: URL?
+        for _ in 0..<12 {
+            let candidate = cursor.appendingPathComponent("docs/contracts/\(name).json")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                foundURL = candidate
+                break
+            }
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path {
+                break
+            }
+            cursor = parent
+        }
+        let contractURL = try #require(
+            foundURL,
+            "Missing cross-client contract file docs/contracts/\(name).json"
+        )
+        let data = try Data(contentsOf: contractURL)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
 
     private func makeMockSession(
         handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
@@ -1428,6 +2024,12 @@ private final class LockedBox<Value>: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         value = newValue
+    }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
     }
 }
 

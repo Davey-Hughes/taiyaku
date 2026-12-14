@@ -1309,6 +1309,9 @@ struct AppUITests {
 
         AppUITestURLProtocol.register(host: hostSlow) { request in
             let url = try #require(request.url)
+            if url.path == "/api/library/status" {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
             slowStartedCont.yield()
             _ = allowSlowFinish.wait(timeout: .now() + 5)
             return (
@@ -1318,6 +1321,9 @@ struct AppUITests {
         }
         AppUITestURLProtocol.register(host: hostFast) { request in
             let url = try #require(request.url)
+            if url.path == "/api/library/status" {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
             return (
                 HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
                 emptyCatalogJSON
@@ -1797,110 +1803,79 @@ struct AppUITests {
         #expect(OPDSRootSectionTabs.shouldLoadFeed(hasLoadedFeed: false, loadedFeedURL: rootURL, activeFeedURL: rootURL))
     }
 
-    @Test("Taiyaku testConnection reports total series count including EPUB series")
+    @Test("Taiyaku testConnection uses fast snapshot without series detail fan-out and reports library/series/book counts")
     @MainActor
     func testTaiyakuTestConnectionReportsComicAndEPUBCounts() async throws {
         let host = "taiyaku-conn-\(UUID().uuidString.lowercased()).local"
-        let includeEPUB = AppUITestBox(true)
+        let mode = AppUITestBox(0)
+        let detailRequestCount = AppUITestBox(0)
 
         AppUITestURLProtocol.register(host: host) { request in
             let url = try #require(request.url)
+            if url.path.hasPrefix("/api/library/series/") {
+                detailRequestCount.modify { $0 += 1 }
+                return (HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path == "/api/library/status" {
+                if mode.get() == 0 {
+                    let json = """
+                    {
+                      "libraries": [
+                        { "id": 1, "name": "Manga", "scanned": true },
+                        { "id": 2, "name": "Light Novels", "scanned": true }
+                      ],
+                      "restricted": false
+                    }
+                    """
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        Data(json.utf8)
+                    )
+                }
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
             if url.path == "/api/library/series" {
-                let seriesArray: String
-                if includeEPUB.get() {
-                    seriesArray = """
-                    [
-                      { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
-                      { "id": 2, "title": "Light Novel Series", "works": 1, "editions": 1, "aligned": 0, "added": 101, "unread": 1 },
-                      { "id": 3, "title": "Mixed Series", "works": 2, "editions": 2, "aligned": 0, "added": 102, "unread": 2 }
-                    ]
+                let currentMode = mode.get()
+                let json: String
+                if currentMode == 0 {
+                    json = """
+                    {
+                      "series": [
+                        { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
+                        { "id": 2, "title": "Light Novel Series", "works": 1, "editions": 1, "aligned": 0, "added": 101, "unread": 1 },
+                        { "id": 3, "title": "Mixed Series", "works": 2, "editions": 2, "aligned": 0, "added": 102, "unread": 2 }
+                      ],
+                      "unfiled": []
+                    }
+                    """
+                } else if currentMode == 1 {
+                    json = """
+                    {
+                      "series": [
+                        { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
+                        { "id": 2, "title": "Light Novel Series", "works": 1, "editions": 1, "aligned": 0, "added": 101, "unread": 1 },
+                        { "id": 3, "title": "Mixed Series", "works": 2, "editions": 2, "aligned": 0, "added": 102, "unread": 2 }
+                      ],
+                      "unfiled": [
+                        {
+                          "id": 99, "slug": "solo-novel", "title": "Solo Novel",
+                          "aligned": false, "pages": 250, "opens": "epub", "unread": true,
+                          "editions": [{ "key": "epub", "label": "EPUB", "members": 1, "pages": 250, "missing": 0, "book": true }]
+                        }
+                      ]
+                    }
                     """
                 } else {
-                    seriesArray = """
-                    [
-                      { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
-                      { "id": 3, "title": "Mixed Series", "works": 1, "editions": 1, "aligned": 0, "added": 102, "unread": 1 }
-                    ]
-                    """
-                }
-                let json = """
-                { "series": \(seriesArray), "unfiled": [] }
-                """
-                return (
-                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
-                    Data(json.utf8)
-                )
-            }
-            if url.path == "/api/library/series/1" {
-                let json = """
-                {
-                  "series": { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
-                  "works": [
+                    json = """
                     {
-                      "id": 10, "slug": "manga-1", "title": "Manga 1", "volume": 1,
-                      "aligned": false, "pages": 20, "opens": "raw", "unread": true,
-                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 20, "missing": 0 }]
+                      "series": [
+                        { "id": 1, "title": "Manga Series", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 },
+                        { "id": 3, "title": "Mixed Series", "works": 1, "editions": 1, "aligned": 0, "added": 102, "unread": 1 }
+                      ],
+                      "unfiled": []
                     }
-                  ]
-                }
-                """
-                return (
-                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
-                    Data(json.utf8)
-                )
-            }
-            if url.path == "/api/library/series/2" {
-                let json = """
-                {
-                  "series": { "id": 2, "title": "Light Novel Series", "works": 1, "editions": 1, "aligned": 0, "added": 101, "unread": 1 },
-                  "works": [
-                    {
-                      "id": 20, "slug": "novel-1", "title": "Novel 1", "volume": 1,
-                      "aligned": false, "pages": 300, "opens": "epub", "unread": true,
-                      "editions": [{ "key": "epub", "label": "EPUB", "members": 1, "pages": 300, "missing": 0, "book": true }]
-                    }
-                  ]
-                }
-                """
-                return (
-                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
-                    Data(json.utf8)
-                )
-            }
-            if url.path == "/api/library/series/3" {
-                let worksJSON: String
-                if includeEPUB.get() {
-                    worksJSON = """
-                    [
-                      {
-                        "id": 30, "slug": "mixed-manga", "title": "Mixed Comic", "volume": 1,
-                        "aligned": false, "pages": 25, "opens": "raw", "unread": true,
-                        "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 25, "missing": 0 }]
-                      },
-                      {
-                        "id": 31, "slug": "mixed-novel", "title": "Mixed Novel", "volume": 2,
-                        "aligned": false, "pages": 150, "opens": "epub", "unread": true,
-                        "editions": [{ "key": "epub", "label": "EPUB", "members": 1, "pages": 150, "missing": 0, "book": true }]
-                      }
-                    ]
-                    """
-                } else {
-                    worksJSON = """
-                    [
-                      {
-                        "id": 30, "slug": "mixed-manga", "title": "Mixed Comic", "volume": 1,
-                        "aligned": false, "pages": 25, "opens": "raw", "unread": true,
-                        "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 25, "missing": 0 }]
-                      }
-                    ]
                     """
                 }
-                let json = """
-                {
-                  "series": { "id": 3, "title": "Mixed Series", "works": 2, "editions": 2, "aligned": 0, "added": 102, "unread": 2 },
-                  "works": \(worksJSON)
-                }
-                """
                 return (
                     HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
                     Data(json.utf8)
@@ -1922,15 +1897,22 @@ struct AppUITests {
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
         let baseURL = URL(string: "https://\(host)")!
 
-        // Mixed catalog: 3 total series (1 comic, 1 mixed, 1 EPUB-only).
-        let mixedSummary = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
-        #expect(!mixedSummary.contains("hidden"))
-        #expect(mixedSummary == "Connected • 3 series (1 EPUB)")
+        // 2 libraries, 3 series, 0 standalone books.
+        let withLibraries = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
+        #expect(withLibraries == "Connected • 2 libraries • 3 series")
 
-        // Comic-only catalog: 2 comic series, 0 EPUB-only series.
-        includeEPUB.set(false)
-        let comicOnlySummary = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
-        #expect(comicOnlySummary == "Connected • 2 series")
+        // 0 libraries, 3 series, 1 standalone book.
+        mode.set(1)
+        let withStandaloneBook = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
+        #expect(withStandaloneBook == "Connected • 3 series • 1 book")
+
+        // 0 libraries, 2 series, 0 standalone books.
+        mode.set(2)
+        let seriesOnly = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
+        #expect(seriesOnly == "Connected • 2 series")
+
+        // Fast snapshot must never fan out to /api/library/series/{id}.
+        #expect(detailRequestCount.get() == 0)
     }
 
     @Test("preferredCoverURL returns local thumbnail when downloaded and falls back to remote URL otherwise")
@@ -4923,6 +4905,923 @@ struct AppUITests {
         #expect(addEmptyState.shouldPrefillExistingCredentials == false)
         #expect(addEmptyState.shouldAutoTestOnAppear == false)
     }
+
+    @Test("Navigation destination, library scope, and selectedTab stay synchronized and reset stale selections")
+    @MainActor
+    func testNavigationDestinationScopeAndSelectedTabSynchronization() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let taiyakuSource = Source(
+            id: "tyk-nav",
+            kind: .taiyaku,
+            name: "Taiyaku",
+            baseURL: URL(string: "https://taiyaku.example")!
+        )
+        let opdsSource = Source(
+            id: "opds-nav",
+            kind: .opds,
+            name: "Komga",
+            baseURL: URL(string: "https://komga.example/opds")!
+        )
+        try env.catalogStore.upsertSources([taiyakuSource, opdsSource])
+
+        let libManga = TaiyakuLibrary(
+            id: TaiyakuClient.libraryID(sourceID: taiyakuSource.id, remoteID: 1),
+            sourceID: taiyakuSource.id,
+            remoteID: 1,
+            name: "Manga",
+            scanned: true,
+            sortOrder: 0
+        )
+        let libBooks = TaiyakuLibrary(
+            id: TaiyakuClient.libraryID(sourceID: taiyakuSource.id, remoteID: 2),
+            sourceID: taiyakuSource.id,
+            remoteID: 2,
+            name: "Books",
+            scanned: true,
+            sortOrder: 1
+        )
+        let mangaSeries = Series(
+            id: "tyk-nav:series:1",
+            sourceID: taiyakuSource.id,
+            title: "Manga One",
+            volumeCount: 2,
+            unreadCount: 2,
+            updatedAt: Date()
+        )
+        let opdsSeries = Series(
+            id: "opds-nav:series:1",
+            sourceID: opdsSource.id,
+            title: "Komga One",
+            volumeCount: 1,
+            unreadCount: 1,
+            updatedAt: Date()
+        )
+        let mangaVol = Volume(
+            id: "tyk-nav:work:m1",
+            sourceID: taiyakuSource.id,
+            seriesID: mangaSeries.id,
+            title: "Manga Vol 1",
+            editions: [Edition(id: "tyk-nav:work:m1:raw", key: "raw", label: "Raw", pageCount: 20, isDefault: true, volumeID: "tyk-nav:work:m1")]
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: taiyakuSource.id,
+            series: [mangaSeries],
+            volumes: [mangaVol],
+            editions: mangaVol.editions
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: opdsSource.id,
+            series: [opdsSeries],
+            volumes: []
+        )
+        try env.catalogStore.upsertTaiyakuLibraries(
+            sourceID: taiyakuSource.id,
+            libraries: [libManga, libBooks],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(
+                    libraryID: libManga.id,
+                    seriesID: mangaSeries.id,
+                    sourceID: taiyakuSource.id,
+                    volumeCount: 2,
+                    editionCount: 1,
+                    unreadCount: 2,
+                    sortOrder: 0
+                ),
+            ],
+            volumeMemberships: [
+                TaiyakuLibraryVolumeMembership(libraryID: libManga.id, volumeID: mangaVol.id, sourceID: taiyakuSource.id),
+            ]
+        )
+        try env.progressStore.saveProgress(
+            ReadingProgress(volumeID: mangaVol.id, editionKey: "raw", pageIndex: 5, totalPages: 20)
+        )
+        env.reloadFromStore()
+
+        #expect(env.taiyakuLibraries.count == 2)
+        #expect(env.taiyakuLibraries(for: taiyakuSource.id).map(\.name) == ["Manga", "Books"])
+        #expect(env.taiyakuLibrary(id: libBooks.id)?.name == "Books")
+        #expect(env.scopedSeries(for: .taiyakuLibrary(sourceID: taiyakuSource.id, libraryID: libManga.id)).map(\.id) == [mangaSeries.id])
+        #expect(env.scopedSeries(for: .source(sourceID: opdsSource.id)).map(\.id) == [opdsSeries.id])
+        #expect(env.scopedContinueReading(for: .taiyakuLibrary(sourceID: taiyakuSource.id, libraryID: libManga.id)).map(\.id) == [mangaVol.id])
+        #expect(env.scopedContinueReading(for: .source(sourceID: opdsSource.id)).isEmpty)
+
+        // Switching destination updates scope & tab.
+        let mangaScope = LibraryScope.taiyakuLibrary(sourceID: taiyakuSource.id, libraryID: libManga.id)
+        env.selectedDestination = .library(mangaScope)
+        #expect(env.selectedLibraryScope == mangaScope)
+        #expect(env.selectedTab == .library)
+
+        // Navigating away to .sources preserves selectedLibraryScope, and returning via selectedTab restores it.
+        env.selectedTab = .sources
+        #expect(env.selectedDestination == .sources)
+        #expect(env.selectedLibraryScope == mangaScope)
+        env.selectedTab = .library
+        #expect(env.selectedDestination == .library(mangaScope))
+        #expect(env.selectedLibraryScope == mangaScope)
+
+        // Mutating selectedLibraryScope while on .library updates selectedDestination.
+        env.selectedLibraryScope = .source(sourceID: opdsSource.id)
+        #expect(env.selectedDestination == .library(.source(sourceID: opdsSource.id)))
+
+        // Deleting the selected source resets stale selectedLibraryScope & selectedDestination to .all.
+        try env.deleteSource(opdsSource)
+        #expect(env.selectedLibraryScope == .all)
+        #expect(env.selectedDestination == .library(.all))
+
+        // Removing the selected Taiyaku library from SQLite resets stale selectedLibraryScope to .all inside reloadFromStore().
+        env.selectedDestination = .library(.taiyakuLibrary(sourceID: taiyakuSource.id, libraryID: libBooks.id))
+        try env.catalogStore.upsertTaiyakuLibraries(
+            sourceID: taiyakuSource.id,
+            libraries: [libManga],
+            seriesMemberships: [],
+            volumeMemberships: []
+        )
+        env.reloadFromStore()
+        #expect(env.selectedLibraryScope == .all)
+        #expect(env.selectedDestination == .library(.all))
+    }
+
+    @Test("Scoped refresh hits only target source, clears workDetailCache, and propagates renamed titles")
+    @MainActor
+    func testScopedRefreshOnlyHitsTargetSourceAndClearsWorkDetailCache() async throws {
+        let tykHost = "scoped-tyk-\(UUID().uuidString.lowercased()).local"
+        let opdsHost = "scoped-opds-\(UUID().uuidString.lowercased()).local"
+        let opdsHits = AppUITestBox(0)
+        let currentTitle = AppUITestBox("Original Title")
+        let failWorkDetail = AppUITestBox(false)
+
+        AppUITestURLProtocol.register(host: tykHost) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/status" {
+                let json = """
+                { "libraries": [{ "id": 1, "name": "Manga", "scanned": true }], "restricted": false }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            if url.path == "/api/library/series" {
+                let title = currentTitle.get()
+                let json = """
+                {
+                  "series": [
+                    { "id": 10, "title": "\(title)", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 }
+                  ],
+                  "unfiled": [
+                    {
+                      "id": 50, "slug": "cached-book", "title": "Cached Book",
+                      "aligned": false, "pages": 12, "opens": "raw", "unread": true,
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 12, "missing": 0 }]
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            if url.path == "/api/works/cached-book" {
+                if failWorkDetail.get() {
+                    return (HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                let json = """
+                {
+                  "taiyaku": 1,
+                  "work": { "title": "Cached Book", "reading": "rtl" },
+                  "editions": {
+                    "raw": { "label": "Raw", "members": [{ "path": "raw.cbz", "sha256": "deadbeef", "pages": 12 }], "spreads": [] }
+                  },
+                  "hub": "raw",
+                  "alignments": []
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            if url.path == "/api/works/cached-book/progress" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        AppUITestURLProtocol.register(host: opdsHost) { request in
+            let url = try #require(request.url)
+            opdsHits.modify { $0 += 1 }
+            let feed = #"{"metadata":{"title":"Komga"},"publications":[]}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!, Data(feed.utf8))
+        }
+        defer {
+            AppUITestURLProtocol.unregister(host: tykHost)
+            AppUITestURLProtocol.unregister(host: opdsHost)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let tykSource = Source(id: "tyk-scoped", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(tykHost)")!)
+        let opdsSource = Source(id: "opds-scoped", kind: .opds, name: "Komga", baseURL: URL(string: "https://\(opdsHost)/opds")!)
+        try env.catalogStore.upsertSources([tykSource, opdsSource])
+        env.reloadFromStore()
+
+        let libraryID = TaiyakuClient.libraryID(sourceID: tykSource.id, remoteID: 1)
+        await env.refresh(scope: .taiyakuLibrary(sourceID: tykSource.id, libraryID: libraryID))
+        #expect(opdsHits.get() == 0)
+        #expect(env.series.first(where: { $0.id == "tyk-scoped:series:10" })?.title == "Original Title")
+
+        // Warm workDetailCache for the unfiled book.
+        let cachedVol = try #require(try env.catalogStore.fetchVolume(id: "tyk-scoped:work:cached-book", includeEPUB: true))
+        let prePrep = try await env.prepareTaiyakuReader(for: cachedVol, currentEditions: cachedVol.editions)
+        #expect(prePrep.detail != nil)
+
+        // Rename title on server and make /api/works/cached-book fail to prove cache was evicted.
+        currentTitle.set("Renamed Title")
+        failWorkDetail.set(true)
+        env.selectedLibraryScope = .taiyakuLibrary(sourceID: tykSource.id, libraryID: libraryID)
+        await env.refreshCurrentScope()
+
+        #expect(opdsHits.get() == 0)
+        #expect(env.series.first(where: { $0.id == "tyk-scoped:series:10" })?.title == "Renamed Title")
+        #expect(env.scopedSeries(for: .taiyakuLibrary(sourceID: tykSource.id, libraryID: libraryID)).first(where: { $0.id == "tyk-scoped:series:10" })?.title == "Renamed Title")
+
+        // Because workDetailCache was cleared on refresh and server returns 500, detail falls back to nil (not stale cache).
+        let postPrep = try await env.prepareTaiyakuReader(for: cachedVol, currentEditions: cachedVol.editions)
+        #expect(postPrep.detail == nil)
+    }
+
+    @Test("refreshAllSources runs remote sources in parallel and reloads incrementally as each source finishes")
+    @MainActor
+    func testRefreshAllSourcesRunsInParallelAndReloadsIncrementally() async throws {
+        let tykHost = "par-tyk-\(UUID().uuidString.lowercased()).local"
+        let opdsHost = "par-opds-\(UUID().uuidString.lowercased()).local"
+        let (tykStartedStream, tykStartedCont) = AsyncStream<Void>.makeStream()
+        let (opdsStartedStream, opdsStartedCont) = AsyncStream<Void>.makeStream()
+        let allowTykFinish = DispatchSemaphore(value: 0)
+        let allowOPDSFinish = DispatchSemaphore(value: 0)
+
+        AppUITestURLProtocol.register(host: tykHost) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/status" {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path == "/api/library/series" {
+                tykStartedCont.yield()
+                _ = allowTykFinish.wait(timeout: .now() + 5)
+                let json = """
+                {
+                  "series": [
+                    { "id": 1, "title": "Fast Taiyaku", "works": 1, "editions": 1, "aligned": 0, "added": 100, "unread": 1 }
+                  ],
+                  "unfiled": []
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        AppUITestURLProtocol.register(host: opdsHost) { request in
+            let url = try #require(request.url)
+            opdsStartedCont.yield()
+            _ = allowOPDSFinish.wait(timeout: .now() + 5)
+            let feed = """
+            {
+              "metadata": { "title": "Slow Komga" },
+              "publications": [
+                {
+                  "metadata": { "title": "Slow Book", "identifier": "slow-1", "numberOfPages": 10 },
+                  "links": [{ "rel": "http://opds-spec.org/acquisition", "href": "/slow.cbz", "type": "application/vnd.comicbook+zip" }]
+                }
+              ]
+            }
+            """
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!, Data(feed.utf8))
+        }
+        defer {
+            tykStartedCont.finish()
+            opdsStartedCont.finish()
+            allowTykFinish.signal()
+            allowOPDSFinish.signal()
+            AppUITestURLProtocol.unregister(host: tykHost)
+            AppUITestURLProtocol.unregister(host: opdsHost)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let tykSource = Source(id: "tyk-par", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(tykHost)")!)
+        let opdsSource = Source(id: "opds-par", kind: .opds, name: "Komga", baseURL: URL(string: "https://\(opdsHost)/opds")!)
+        try env.catalogStore.upsertSources([tykSource, opdsSource])
+        env.reloadFromStore()
+
+        let initialVersion = env.dataVersion
+        var tykIter = tykStartedStream.makeAsyncIterator()
+        var opdsIter = opdsStartedStream.makeAsyncIterator()
+
+        let refreshTask = Task { @MainActor in
+            await env.refreshAllSources()
+        }
+
+        // Both remote sources must start concurrently before either finishes.
+        _ = await tykIter.next()
+        _ = await opdsIter.next()
+
+        // Release fast Taiyaku while OPDS remains blocked; verify incremental reload.
+        allowTykFinish.signal()
+        for _ in 0..<200 where env.dataVersion == initialVersion {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let versionAfterTaiyaku = env.dataVersion
+        #expect(versionAfterTaiyaku > initialVersion)
+        #expect(env.series.contains { $0.id == "tyk-par:series:1" })
+        #expect(!env.series.contains { $0.sourceID == opdsSource.id })
+
+        // Now release slow OPDS and wait for full completion.
+        allowOPDSFinish.signal()
+        await refreshTask.value
+        #expect(env.dataVersion > versionAfterTaiyaku)
+        #expect(env.series.contains { $0.sourceID == opdsSource.id })
+        #expect(env.isRefreshing == false)
+    }
+
+    @Test("Foreground auto-refresh enforces 60s cooldown and silently ignores failures without advancing timestamp")
+    @MainActor
+    func testForegroundAutoRefreshCooldownAndSilentFailure() async throws {
+        let host = "auto-refresh-\(UUID().uuidString.lowercased()).local"
+        let requestCount = AppUITestBox(0)
+        let shouldFail = AppUITestBox(false)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/status" {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path == "/api/library/series" {
+                requestCount.modify { $0 += 1 }
+                if shouldFail.get() {
+                    throw URLError(.notConnectedToInternet)
+                }
+                let json = #"{"series":[],"unfiled":[]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-auto", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+
+        #expect(env.autoRefreshCooldown == 60)
+        #expect(env.lastAutoRefreshDate == nil)
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        await env.refreshOnForegroundIfNeeded(now: t0)
+        #expect(requestCount.get() == 1)
+        #expect(env.lastAutoRefreshDate == t0)
+        #expect(env.lastErrorMessage == nil)
+
+        // Within 60s cooldown: no-op.
+        await env.refreshOnForegroundIfNeeded(now: t0.addingTimeInterval(30))
+        #expect(requestCount.get() == 1)
+        #expect(env.lastAutoRefreshDate == t0)
+
+        // Past 60s cooldown: refreshes again.
+        let t61 = t0.addingTimeInterval(61)
+        await env.refreshOnForegroundIfNeeded(now: t61)
+        #expect(requestCount.get() == 2)
+        #expect(env.lastAutoRefreshDate == t61)
+
+        // Failure on background auto-refresh: silent (no lastErrorMessage) and does NOT update lastAutoRefreshDate.
+        shouldFail.set(true)
+        await env.refreshOnForegroundIfNeeded(now: t0.addingTimeInterval(130))
+        #expect(requestCount.get() == 3)
+        #expect(env.lastErrorMessage == nil)
+        #expect(env.lastAutoRefreshDate == t61)
+
+        // Manual refreshAllSources still reports errors via lastErrorMessage.
+        await env.refreshAllSources()
+        #expect(env.lastErrorMessage != nil)
+        #expect(env.lastAutoRefreshDate == t61)
+    }
+
+    @Test("refreshSeriesDetail hydrates volumes on demand and openStandaloneBook launches reader directly")
+    @MainActor
+    func testRefreshSeriesDetailHydratesVolumesAndOpenStandaloneBookLaunchesReader() async throws {
+        let host = "hydrate-detail-\(UUID().uuidString.lowercased()).local"
+        let detailRequestedQuery = AppUITestBox<String?>(nil)
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/library/status" {
+                let json = """
+                { "libraries": [{ "id": 1, "name": "Manga", "scanned": true }], "restricted": false }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            if url.path == "/api/library/series" {
+                let json = """
+                {
+                  "series": [
+                    { "id": 10, "title": "Dragon Tale", "works": 2, "editions": 2, "aligned": 0, "added": 100, "unread": 2 }
+                  ],
+                  "unfiled": [
+                    {
+                      "id": 20, "slug": "solo-book", "title": "Solo Book",
+                      "aligned": false, "pages": 120, "opens": "raw", "unread": true,
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 120, "missing": 0 }]
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            if url.path == "/api/library/series/10" {
+                detailRequestedQuery.set(url.query)
+                let json = """
+                {
+                  "series": { "id": 10, "title": "Dragon Tale", "works": 2, "editions": 2, "aligned": 0, "added": 100, "unread": 2 },
+                  "works": [
+                    {
+                      "id": 101, "slug": "dragon-v1", "title": "Dragon Tale Vol 1", "volume": 1,
+                      "aligned": false, "pages": 180, "opens": "raw", "unread": true,
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 180, "missing": 0 }]
+                    },
+                    {
+                      "id": 102, "slug": "dragon-v2", "title": "Dragon Tale Vol 2", "volume": 2,
+                      "aligned": false, "pages": 190, "opens": "raw", "unread": true,
+                      "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 190, "missing": 0 }]
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-hyd", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+
+        try await env.refreshSource(source)
+        let libraryID = TaiyakuClient.libraryID(sourceID: source.id, remoteID: 1)
+
+        // Grid-only refresh stores series card without eagerly fetching its volumes.
+        let seriesCard = try #require(env.series.first { $0.id == "tyk-hyd:series:10" })
+        #expect(try env.catalogStore.fetchVolumes(seriesID: seriesCard.id, taiyakuLibraryID: libraryID, includeEPUB: true).isEmpty)
+
+        // On-demand detail hydration populates volumes & library memberships into SQLite.
+        await env.refreshSeriesDetail(series: seriesCard, taiyakuLibraryID: libraryID)
+        #expect(detailRequestedQuery.get() == "library=1")
+        let hydratedVolumes = try env.catalogStore.fetchVolumes(seriesID: seriesCard.id, taiyakuLibraryID: libraryID, includeEPUB: true)
+        #expect(hydratedVolumes.map(\.id) == ["tyk-hyd:work:dragon-v1", "tyk-hyd:work:dragon-v2"])
+
+        // Standalone unfiled .book launches straight into the reader.
+        let book = try #require(env.series.first { $0.id == "tyk-hyd:unfiled:solo-book" })
+        #expect(book.itemKind == .book)
+        #expect(book.standaloneVolumeID == "tyk-hyd:work:solo-book")
+        env.openStandaloneBook(series: book)
+        #expect(env.activeReaderSession?.volume.id == book.standaloneVolumeID)
+    }
+
+    @Test("prepareTaiyakuReader preserves hand-edited edition labels while upgrading raw edition keys")
+    @MainActor
+    func testPrepareTaiyakuReaderPreservesHandEditedEditionLabel() async throws {
+        let host = "hand-label-\(UUID().uuidString.lowercased()).local"
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/works/labeled-work" {
+                let json = """
+                {
+                  "taiyaku": 1,
+                  "work": { "title": "Labeled Work", "reading": "rtl" },
+                  "editions": {
+                    "jp": { "label": "Raw", "members": [{ "path": "jp.cbz", "sha256": "aaa", "pages": 24 }], "spreads": [] },
+                    "en": { "label": "English", "members": [{ "path": "en.cbz", "sha256": "bbb", "pages": 24 }], "spreads": [] }
+                  },
+                  "hub": "jp",
+                  "alignments": []
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+            }
+            if url.path == "/api/works/labeled-work/progress" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-lbl", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(host)")!)
+        let series = Series(id: "tyk-lbl:series:1", sourceID: source.id, title: "Labeled Series")
+        let volID = "tyk-lbl:work:labeled-work"
+        let jpEdition = Edition(
+            id: "\(volID):jp",
+            key: "jp",
+            label: "Collector's Japanese",
+            pageCount: 24,
+            isDefault: true,
+            volumeID: volID
+        )
+        let enEdition = Edition(
+            id: "\(volID):en",
+            key: "en",
+            label: "en",
+            pageCount: 24,
+            isDefault: false,
+            volumeID: volID
+        )
+        let volume = Volume(
+            id: volID,
+            sourceID: source.id,
+            seriesID: series.id,
+            title: "Labeled Work",
+            editions: [jpEdition, enEdition]
+        )
+        try env.catalogStore.upsertSources([source])
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [series],
+            volumes: [volume],
+            editions: [jpEdition, enEdition]
+        )
+        env.reloadFromStore()
+
+        let prep = try await env.prepareTaiyakuReader(for: volume, currentEditions: [jpEdition, enEdition])
+        let labelsByKey = Dictionary(uniqueKeysWithValues: prep.comicEditions.map { ($0.key, $0.label) })
+        #expect(labelsByKey["jp"] == "Collector's Japanese")
+        #expect(labelsByKey["en"] == "English")
+    }
+
+    @Test("Local archive import classifies single volume as .book, promotes second volume to .series, and standalone OPDS download uses .book")
+    @MainActor
+    func testLocalImportBookClassificationAndPromotionToSeries() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-book-promo-\(UUID().uuidString)", isDirectory: true)
+        let localDir = tempRoot.appendingPathComponent("Local", isDirectory: true)
+        let batch1Dir = tempRoot.appendingPathComponent("batch1", isDirectory: true)
+        let batch2Dir = tempRoot.appendingPathComponent("batch2", isDirectory: true)
+        let downloadsDir = tempRoot.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: batch1Dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: batch2Dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cbz1 = batch1Dir.appendingPathComponent("Solo Tale.cbz")
+        let cbz2 = batch2Dir.appendingPathComponent("Solo Tale.cbz")
+        try makeMinimalCBZ(at: cbz1)
+        try makeMinimalCBZ(at: cbz2)
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = CapturingTransport()
+        let manager = DownloadManager(downloadStore: downloadStore, transport: transport, downloadsDirectory: downloadsDir)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: manager,
+            localStorageDirectory: localDir,
+            userDefaults: defaults
+        )
+
+        // First import -> standalone .book with standaloneVolumeID == volume.id.
+        let firstCount = try await env.importLocalArchives([cbz1])
+        #expect(firstCount == 1)
+        let firstSeries = try #require(env.series.first { $0.title == "Solo Tale" })
+        let firstVolumes = try env.catalogStore.fetchVolumes(seriesID: firstSeries.id, includeEPUB: true)
+        #expect(firstVolumes.count == 1)
+        #expect(firstSeries.itemKind == .book)
+        #expect(firstSeries.volumeCount == 1)
+        #expect(firstSeries.editionCount == 1)
+        #expect(firstSeries.standaloneVolumeID == firstVolumes[0].id)
+
+        // Second import with same title -> promotes to .series with standaloneVolumeID == nil.
+        let secondCount = try await env.importLocalArchives([cbz2])
+        #expect(secondCount == 1)
+        let promotedSeries = try #require(env.series.first { $0.id == firstSeries.id })
+        let promotedVolumes = try env.catalogStore.fetchVolumes(seriesID: firstSeries.id, includeEPUB: true)
+        #expect(promotedVolumes.count == 2)
+        #expect(promotedSeries.itemKind == .series)
+        #expect(promotedSeries.volumeCount == 2)
+        #expect(promotedSeries.standaloneVolumeID == nil)
+
+        // Standalone OPDS publication download (series == nil) uses :standalone: ID and .book metadata.
+        let opdsSource = Source(
+            id: "opds-standalone",
+            kind: .opds,
+            name: "Komga",
+            baseURL: URL(string: "https://komga.example/opds")!
+        )
+        try env.catalogStore.upsertSources([opdsSource])
+        env.reloadFromStore()
+        let standalonePub = OPDSPublication(
+            id: "pub-solo-42",
+            title: "One Shot Comic",
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://komga.example/books/42.cbz")!,
+                    type: "application/vnd.comicbook+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+            ]
+        )
+        try env.enqueueOPDSPublicationDownload(standalonePub, source: opdsSource)
+        let opdsBook = try #require(env.series.first { $0.id == "opds-standalone:standalone:pub-solo-42" })
+        #expect(opdsBook.itemKind == .book)
+        #expect(opdsBook.editionCount == 1)
+        #expect(opdsBook.standaloneVolumeID == "opds-standalone:vol:pub-solo-42")
+    }
+
+    private struct BrowseTerminologyContract: Decodable {
+        struct CountVector: Decodable {
+            let count: Int
+            let expected: String
+        }
+
+        struct VolumeNumberVector: Decodable {
+            let volume: Double
+            let end: Double?
+            let expected: String
+        }
+
+        let sidebarHeading: String
+        let seriesVolumeCounts: [CountVector]
+        let bookEditionCounts: [CountVector]
+        let volumeNumbers: [VolumeNumberVector]
+    }
+
+    private func loadAppUIContract<T: Decodable>(
+        _ name: String,
+        as type: T.Type,
+        filePath: StaticString = #filePath
+    ) throws -> T {
+        var cursor = URL(fileURLWithPath: "\(filePath)").deletingLastPathComponent()
+        var foundURL: URL?
+        for _ in 0..<12 {
+            let candidate = cursor.appendingPathComponent("docs/contracts/\(name).json")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                foundURL = candidate
+                break
+            }
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path {
+                break
+            }
+            cursor = parent
+        }
+        let contractURL = try #require(
+            foundURL,
+            "Missing cross-client contract file docs/contracts/\(name).json"
+        )
+        let data = try Data(contentsOf: contractURL)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    @Test("Browse terminology matches docs/contracts/browse-terminology.json")
+    func testBrowseTerminologyMatchesCrossClientContract() throws {
+        let contract = try loadAppUIContract("browse-terminology", as: BrowseTerminologyContract.self)
+
+        #expect(BrowseLabelFormatter.sidebarHeading == contract.sidebarHeading)
+
+        for vector in contract.seriesVolumeCounts {
+            let series = Series(
+                id: "series-\(vector.count)",
+                sourceID: "src-1",
+                title: "Series \(vector.count)",
+                volumeCount: vector.count,
+                itemKind: .series
+            )
+            #expect(BrowseLabelFormatter.tileSubtitle(for: series) == vector.expected)
+        }
+
+        for vector in contract.bookEditionCounts {
+            let book = Series(
+                id: "book-\(vector.count)",
+                sourceID: "src-1",
+                title: "Book \(vector.count)",
+                volumeCount: 1,
+                itemKind: .book,
+                editionCount: vector.count,
+                standaloneVolumeID: "vol-\(vector.count)"
+            )
+            #expect(BrowseLabelFormatter.tileSubtitle(for: book) == vector.expected)
+        }
+
+        for vector in contract.volumeNumbers {
+            #expect(
+                TaiyakuFormatters.volumeNumberText(vector.volume, end: vector.end) == vector.expected
+            )
+        }
+    }
+
+    @Test("BrowseLabelFormatter handles zero-volume, grid count summaries, and detail loading states")
+    func testBrowseLabelFormatterEdgeCases() {
+        let zeroSeries = Series(id: "s0", sourceID: "src", title: "Empty Series", volumeCount: 0, itemKind: .series)
+        let negativeSeries = Series(id: "sneg", sourceID: "src", title: "Bad Series", volumeCount: -2, itemKind: .series)
+        #expect(BrowseLabelFormatter.tileSubtitle(for: zeroSeries) == nil)
+        #expect(BrowseLabelFormatter.tileSubtitle(for: negativeSeries) == nil)
+
+        let oneSeries = Series(id: "s1", sourceID: "src", title: "Series 1", volumeCount: 1, itemKind: .series)
+        let twoSeries = Series(id: "s2", sourceID: "src", title: "Series 2", volumeCount: 4, itemKind: .series)
+        let book1 = Series(id: "b1", sourceID: "src", title: "Book 1", volumeCount: 1, itemKind: .book, editionCount: 1, standaloneVolumeID: "v1")
+        let book2 = Series(id: "b2", sourceID: "src", title: "Book 2", volumeCount: 1, itemKind: .book, editionCount: 2, standaloneVolumeID: "v2")
+        let book3 = Series(id: "b3", sourceID: "src", title: "Book 3", volumeCount: 1, itemKind: .book, editionCount: 1, standaloneVolumeID: "v3")
+
+        #expect(BrowseLabelFormatter.gridCountSummary(for: []) == "")
+        #expect(BrowseLabelFormatter.gridCountSummary(for: [book1]) == "1 book")
+        #expect(BrowseLabelFormatter.gridCountSummary(for: [book1, book2, book3]) == "3 books")
+        #expect(BrowseLabelFormatter.gridCountSummary(for: [oneSeries, twoSeries]) == "2 series")
+        #expect(BrowseLabelFormatter.gridCountSummary(for: [oneSeries, book1]) == "2 items")
+
+        #expect(
+            BrowseLabelFormatter.seriesDetailVolumeCountText(loadedCount: 0, fallbackCount: 5, isLoading: true)
+                == "5 volumes"
+        )
+        #expect(
+            BrowseLabelFormatter.seriesDetailVolumeCountText(loadedCount: 0, fallbackCount: 1, isLoading: true)
+                == "1 volume"
+        )
+        #expect(
+            BrowseLabelFormatter.seriesDetailVolumeCountText(loadedCount: 1, fallbackCount: 5, isLoading: false)
+                == "1 volume"
+        )
+        #expect(
+            BrowseLabelFormatter.seriesDetailVolumeCountText(loadedCount: 0, fallbackCount: 0, isLoading: true)
+                == nil
+        )
+        #expect(
+            BrowseLabelFormatter.seriesDetailVolumeCountText(loadedCount: 0, fallbackCount: 0, isLoading: false)
+                == nil
+        )
+        #expect(
+            BrowseLabelFormatter.seriesDetailVolumeCountText(loadedCount: 0, fallbackCount: 5, isLoading: false)
+                == nil
+        )
+
+        #expect(TaiyakuFormatters.volumeNumberText(10.5) == "Vol. 10.5")
+        #expect(TaiyakuFormatters.volumeNumberText(10.5, end: 12) == "Vol. 10.5–12")
+        #expect(TaiyakuFormatters.volumeNumberText(10.25) == "Vol. 10.25")
+    }
+
+    @Test("LibraryEmptyState shows empty-library state for empty scopes and filter state only for search or media filters")
+    func testLibraryEmptyStateDistinguishesEmptyScopeFromActiveFilters() {
+        let scopedLibrary: LibraryScope = .taiyakuLibrary(sourceID: "src-1", libraryID: "src-1:lib:1")
+        let scopedLocalSource: LibraryScope = .source(sourceID: "local")
+
+        let emptyScoped = LibraryEmptyState.resolve(
+            searchText: "",
+            activeScope: scopedLibrary,
+            showMediaFilterChips: false,
+            selectedMediaFilter: .all,
+            canRefreshScope: true
+        )
+        #expect(emptyScoped == .emptyScope(isAllLibraries: false, canRefresh: true))
+        #expect(emptyScoped.title == "No Items Yet")
+        #expect(emptyScoped.systemImage == "book.closed")
+        #expect(emptyScoped.message == "This library has no readable items yet. Pull down to refresh.")
+
+        let emptyLocal = LibraryEmptyState.resolve(
+            searchText: "",
+            activeScope: scopedLocalSource,
+            showMediaFilterChips: false,
+            selectedMediaFilter: .all,
+            canRefreshScope: false
+        )
+        #expect(emptyLocal == .emptyScope(isAllLibraries: false, canRefresh: false))
+        #expect(emptyLocal.title == "No Items Yet")
+        #expect(emptyLocal.systemImage == "book.closed")
+        #expect(emptyLocal.message == "This library has no readable items yet.")
+
+        let emptyAll = LibraryEmptyState.resolve(
+            searchText: "",
+            activeScope: .all,
+            showMediaFilterChips: false,
+            selectedMediaFilter: .all,
+            canRefreshScope: true
+        )
+        #expect(emptyAll == .emptyScope(isAllLibraries: true, canRefresh: true))
+        #expect(emptyAll.title == "No Items Yet")
+        #expect(emptyAll.systemImage == "book.closed")
+
+        let activeSearch = LibraryEmptyState.resolve(
+            searchText: "Kokoro",
+            activeScope: scopedLibrary,
+            showMediaFilterChips: true,
+            selectedMediaFilter: .books,
+            canRefreshScope: true
+        )
+        #expect(activeSearch == .searchNoMatches(query: "Kokoro"))
+        #expect(activeSearch.title == "No Matching Items")
+        #expect(activeSearch.systemImage == "magnifyingglass")
+
+        let activeMediaFilter = LibraryEmptyState.resolve(
+            searchText: "",
+            activeScope: scopedLibrary,
+            showMediaFilterChips: true,
+            selectedMediaFilter: .books,
+            canRefreshScope: true
+        )
+        #expect(activeMediaFilter == .mediaFilterNoMatches)
+        #expect(activeMediaFilter.title == "No Matching Items")
+        #expect(activeMediaFilter.systemImage == "magnifyingglass")
+
+        // When media filter chips are hidden, a stale non-.all selection does not mask an empty library.
+        let hiddenChipsEmptyScope = LibraryEmptyState.resolve(
+            searchText: "",
+            activeScope: scopedLibrary,
+            showMediaFilterChips: false,
+            selectedMediaFilter: .books,
+            canRefreshScope: true
+        )
+        #expect(hiddenChipsEmptyScope == .emptyScope(isAllLibraries: false, canRefresh: true))
+    }
+
+    @Test("Media filter chips stay hidden whenever any scoped series is unhydrated")
+    func testMediaFilterChipsHiddenWhenAnyScopedSeriesIsUnhydrated() {
+        let comicSeries = Series(id: "comic-1", sourceID: "src", title: "Comic", volumeCount: 3, itemKind: .series)
+        let epubBook = Series(id: "book-1", sourceID: "src", title: "Novel", volumeCount: 1, itemKind: .book, standaloneVolumeID: "v-book-1")
+        let unhydratedSeries = Series(id: "unhydrated-1", sourceID: "src", title: "Unopened", volumeCount: 12, itemKind: .series)
+
+        let hydratedKinds: [String: Set<MediaKind>] = [
+            comicSeries.id: [.comic],
+            epubBook.id: [.epub],
+        ]
+        #expect(
+            LibraryMediaClassifier.shouldShowMediaFilterChips(
+                for: [comicSeries, epubBook],
+                mediaKindsBySeriesID: hydratedKinds
+            )
+        )
+
+        var withEmptyUnhydrated = hydratedKinds
+        withEmptyUnhydrated[unhydratedSeries.id] = []
+        #expect(
+            !LibraryMediaClassifier.shouldShowMediaFilterChips(
+                for: [comicSeries, epubBook, unhydratedSeries],
+                mediaKindsBySeriesID: withEmptyUnhydrated
+            )
+        )
+
+        #expect(
+            !LibraryMediaClassifier.shouldShowMediaFilterChips(
+                for: [comicSeries, epubBook, unhydratedSeries],
+                mediaKindsBySeriesID: hydratedKinds
+            )
+        )
+
+        #expect(
+            !LibraryMediaClassifier.shouldShowMediaFilterChips(
+                for: [],
+                mediaKindsBySeriesID: hydratedKinds
+            )
+        )
+    }
 }
 
 private final class RecordingCredentialProvider: CredentialProvider, @unchecked Sendable {
@@ -5238,6 +6137,7 @@ private final class CancellableEPUBURLProtocol: URLProtocol, @unchecked Sendable
         weak var proto: CancellableEPUBURLProtocol?
         let url: URL
         var isCancelled = false
+        var isCompleted = false
 
         init(proto: CancellableEPUBURLProtocol, url: URL) {
             self.proto = proto
@@ -5301,7 +6201,9 @@ private final class CancellableEPUBURLProtocol: URLProtocol, @unchecked Sendable
     static func completeNext(host: String, data: Data) {
         let transfer: ActiveTransfer? = lock.withLock {
             guard let state = states[host], !state.activeTransfers.isEmpty else { return nil }
-            return state.activeTransfers.removeFirst()
+            let next = state.activeTransfers.removeFirst()
+            next.isCompleted = true
+            return next
         }
         guard let transfer, !transfer.isCancelled, let proto = transfer.proto else { return }
         DispatchQueue.global().async {
@@ -5346,6 +6248,7 @@ private final class CancellableEPUBURLProtocol: URLProtocol, @unchecked Sendable
     override func stopLoading() {
         guard let host = currentHost, let transfer = activeTransfer else { return }
         let cont: AsyncStream<Void>.Continuation? = Self.lock.withLock {
+            guard !transfer.isCompleted else { return nil }
             transfer.isCancelled = true
             guard let state = Self.states[host] else { return nil }
             state.activeTransfers.removeAll { $0 === transfer }

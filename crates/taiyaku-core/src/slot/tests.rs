@@ -291,3 +291,50 @@ fn right_to_left_reading_puts_the_right_half_first() {
         ]
     );
 }
+
+#[test]
+fn spread_expansion_matches_cross_client_contract() {
+    #[derive(serde::Deserialize)]
+    struct ExpectedSlot {
+        page: u32,
+        half: Option<Half>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SpreadVector {
+        name: String,
+        landscape: Vec<bool>,
+        direction: Direction,
+        expected_slots: Vec<ExpectedSlot>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProgressProtocolContract {
+        spread_slots: Vec<SpreadVector>,
+    }
+
+    let contract: ProgressProtocolContract = serde_json::from_str(include_str!(
+        "../../../../docs/contracts/progress-protocol.json"
+    ))
+    .expect("valid progress-protocol contract JSON");
+    assert!(!contract.spread_slots.is_empty());
+
+    for vector in contract.spread_slots {
+        let expected: Vec<Slot> = vector
+            .expected_slots
+            .into_iter()
+            .map(|slot| Slot {
+                page: slot.page,
+                half: slot.half,
+            })
+            .collect();
+        assert_eq!(
+            expand(&vector.landscape, vector.direction),
+            expected,
+            "vector: {}",
+            vector.name
+        );
+    }
+}

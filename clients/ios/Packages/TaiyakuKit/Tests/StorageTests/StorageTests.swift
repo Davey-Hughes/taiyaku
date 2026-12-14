@@ -897,4 +897,1269 @@ struct StorageTests {
         #expect(kinds["ser-mixed"] == [.comic, .epub])
         #expect(kinds["ser-bare"] == [.epub])
     }
+
+    @Test func testV5MigrationBackfillsStandaloneBooksAndCreatesLibraryTables() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v4-v5-migration-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("v4.sqlite")
+
+        do {
+            var handle: OpaquePointer?
+            #expect(sqlite3_open(dbURL.path, &handle) == SQLITE_OK)
+            let dbPtr = try #require(handle)
+            defer { sqlite3_close(dbPtr) }
+
+            let setupSQL = """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY);
+            INSERT INTO grdb_migrations (identifier) VALUES ('v1_initial');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v2_edition_stream_metadata');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v3_regroup_breakpoints');
+            INSERT INTO grdb_migrations (identifier) VALUES ('v4_reading_progress_book_locator');
+            CREATE TABLE sources (id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, baseURL TEXT, authRef TEXT);
+            CREATE TABLE series (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, title TEXT NOT NULL, coverURL TEXT, volumeCount INTEGER NOT NULL DEFAULT 0, unreadCount INTEGER NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL);
+            CREATE TABLE volumes (id TEXT NOT NULL PRIMARY KEY, sourceID TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, seriesID TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE, title TEXT NOT NULL, volumeNumber DOUBLE, coverURL TEXT, mediaKind TEXT NOT NULL);
+            CREATE TABLE editions (id TEXT NOT NULL PRIMARY KEY, volumeID TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, editionKey TEXT NOT NULL, label TEXT NOT NULL, pageCount INTEGER NOT NULL, isDefault BOOLEAN NOT NULL, mediaKind TEXT NOT NULL, remoteURL TEXT, streamMetadata BLOB);
+            CREATE TABLE reading_progress (volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, pageIndex INTEGER NOT NULL, totalPages INTEGER NOT NULL, isCompleted BOOLEAN NOT NULL DEFAULT 0, updatedAt DOUBLE NOT NULL, needsSync BOOLEAN NOT NULL DEFAULT 0, bookLocator BLOB, PRIMARY KEY (volumeID, editionKey));
+            CREATE TABLE downloads (sourceID TEXT NOT NULL, volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, remoteURL TEXT, stateKind TEXT NOT NULL, bytesReceived INTEGER NOT NULL DEFAULT 0, totalBytes INTEGER, localPath TEXT, byteSize INTEGER NOT NULL DEFAULT 0, errorReason TEXT, updatedAt DOUBLE NOT NULL, PRIMARY KEY (sourceID, volumeID, editionKey));
+            CREATE TABLE regroup_breakpoints (volumeID TEXT NOT NULL, editionKey TEXT NOT NULL, breakpointsJSON TEXT NOT NULL, updatedAt DOUBLE NOT NULL, PRIMARY KEY (volumeID, editionKey));
+
+            INSERT INTO sources VALUES ('src', 'taiyaku', 'Taiyaku', 'https://taiyaku.example.com', NULL);
+            INSERT INTO sources VALUES ('opds', 'opds', 'Komga', 'https://komga.example.com', NULL);
+            INSERT INTO sources VALUES ('local', 'local', 'Local', NULL, NULL);
+
+            INSERT INTO series VALUES ('src:series:7', 'src', 'Series 7', NULL, 2, 2, 1000);
+            INSERT INTO series VALUES ('src:unfiled:kokoro', 'src', 'Kokoro', NULL, 1, 1, 1000);
+            INSERT INTO series VALUES ('opds:standalone:pub1', 'opds', 'Pub 1', NULL, 1, 1, 1000);
+            INSERT INTO series VALUES ('local:series:solo', 'local', 'Solo Local', NULL, 1, 1, 1000);
+            INSERT INTO series VALUES ('local:series:multi', 'local', 'Multi Local', NULL, 2, 2, 1000);
+
+            INSERT INTO volumes VALUES ('src:work:s7v1', 'src', 'src:series:7', 'Vol 1', 1, NULL, 'comic');
+            INSERT INTO volumes VALUES ('src:work:s7v2', 'src', 'src:series:7', 'Vol 2', 2, NULL, 'comic');
+            INSERT INTO volumes VALUES ('src:work:kokoro', 'src', 'src:unfiled:kokoro', 'Kokoro', NULL, NULL, 'epub');
+            INSERT INTO volumes VALUES ('opds:vol:pub1', 'opds', 'opds:standalone:pub1', 'Pub 1', NULL, NULL, 'epub');
+            INSERT INTO volumes VALUES ('local:vol:solo', 'local', 'local:series:solo', 'Solo Local', 1, NULL, 'comic');
+            INSERT INTO volumes VALUES ('local:vol:m1', 'local', 'local:series:multi', 'Vol 1', 1, NULL, 'comic');
+            INSERT INTO volumes VALUES ('local:vol:m2', 'local', 'local:series:multi', 'Vol 2', 2, NULL, 'comic');
+
+            INSERT INTO editions VALUES ('src:work:kokoro:raw', 'src:work:kokoro', 'raw', 'Raw', 0, 1, 'epub', NULL, NULL);
+            INSERT INTO editions VALUES ('src:work:kokoro:en', 'src:work:kokoro', 'en', 'English', 0, 0, 'epub', NULL, NULL);
+            INSERT INTO editions VALUES ('opds:vol:pub1:epub', 'opds:vol:pub1', 'epub', 'EPUB', 0, 1, 'epub', NULL, NULL);
+            INSERT INTO editions VALUES ('local:vol:solo:cbz', 'local:vol:solo', 'cbz', 'CBZ', 40, 1, 'comic', NULL, NULL);
+            """
+            #expect(sqlite3_exec(dbPtr, setupSQL, nil, nil, nil) == SQLITE_OK)
+        }
+
+        do {
+            _ = try DatabaseManager.onDisk(url: dbURL)
+        }
+
+        var verifyHandle: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &verifyHandle) == SQLITE_OK)
+        let dbPtr = try #require(verifyHandle)
+        defer { sqlite3_close(dbPtr) }
+        #expect(sqlite3_exec(dbPtr, "PRAGMA foreign_keys = ON;", nil, nil, nil) == SQLITE_OK)
+
+        struct SeriesRow {
+            let itemKind: String
+            let editionCount: Int
+            let standaloneVolumeID: String?
+        }
+
+        var rows: [String: SeriesRow] = [:]
+        var stmt: OpaquePointer?
+        let selectSQL = "SELECT id, itemKind, editionCount, standaloneVolumeID FROM series;"
+        #expect(sqlite3_prepare_v2(dbPtr, selectSQL, -1, &stmt, nil) == SQLITE_OK)
+        let prepared = try #require(stmt)
+        defer { sqlite3_finalize(prepared) }
+        while sqlite3_step(prepared) == SQLITE_ROW {
+            let id = String(cString: sqlite3_column_text(prepared, 0))
+            let itemKind = String(cString: sqlite3_column_text(prepared, 1))
+            let editionCount = Int(sqlite3_column_int64(prepared, 2))
+            let standaloneVolumeID: String? = if sqlite3_column_type(prepared, 3) == SQLITE_NULL {
+                nil
+            } else {
+                String(cString: sqlite3_column_text(prepared, 3))
+            }
+            rows[id] = SeriesRow(
+                itemKind: itemKind,
+                editionCount: editionCount,
+                standaloneVolumeID: standaloneVolumeID
+            )
+        }
+
+        #expect(rows["src:series:7"]?.itemKind == "series")
+        #expect(rows["src:series:7"]?.standaloneVolumeID == nil)
+        #expect(rows["src:series:7"]?.editionCount == 1)
+
+        #expect(rows["src:unfiled:kokoro"]?.itemKind == "book")
+        #expect(rows["src:unfiled:kokoro"]?.standaloneVolumeID == "src:work:kokoro")
+        #expect(rows["src:unfiled:kokoro"]?.editionCount == 2)
+
+        #expect(rows["opds:standalone:pub1"]?.itemKind == "book")
+        #expect(rows["opds:standalone:pub1"]?.standaloneVolumeID == "opds:vol:pub1")
+        #expect(rows["opds:standalone:pub1"]?.editionCount == 1)
+
+        #expect(rows["local:series:solo"]?.itemKind == "book")
+        #expect(rows["local:series:solo"]?.standaloneVolumeID == "local:vol:solo")
+        #expect(rows["local:series:solo"]?.editionCount == 1)
+
+        #expect(rows["local:series:multi"]?.itemKind == "series")
+        #expect(rows["local:series:multi"]?.standaloneVolumeID == nil)
+
+        let insertLibrarySQL = """
+        INSERT INTO taiyaku_libraries (id, sourceID, remoteID, name, scanned, sortOrder)
+        VALUES ('src:lib:1', 'src', 1, 'Manga', 1, 0);
+        INSERT INTO taiyaku_library_series (libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder)
+        VALUES ('src:lib:1', 'src:series:7', 'src', NULL, 2, 1, 2, 0);
+        INSERT INTO taiyaku_library_volumes (libraryID, volumeID, sourceID)
+        VALUES ('src:lib:1', 'src:work:s7v1', 'src');
+        """
+        #expect(sqlite3_exec(dbPtr, insertLibrarySQL, nil, nil, nil) == SQLITE_OK)
+
+        func rowCount(in table: String) -> Int {
+            var countStmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(dbPtr, "SELECT COUNT(*) FROM \(table);", -1, &countStmt, nil) == SQLITE_OK)
+            guard let query = countStmt else {
+                Issue.record("Failed to prepare COUNT(*) query for \(table)")
+                return -1
+            }
+            defer { sqlite3_finalize(query) }
+            #expect(sqlite3_step(query) == SQLITE_ROW)
+            return Int(sqlite3_column_int64(query, 0))
+        }
+
+        #expect(rowCount(in: "taiyaku_libraries") == 1)
+        #expect(rowCount(in: "taiyaku_library_series") == 1)
+        #expect(rowCount(in: "taiyaku_library_volumes") == 1)
+
+        #expect(sqlite3_exec(dbPtr, "DELETE FROM sources WHERE id = 'src';", nil, nil, nil) == SQLITE_OK)
+        #expect(rowCount(in: "taiyaku_libraries") == 0)
+        #expect(rowCount(in: "taiyaku_library_series") == 0)
+        #expect(rowCount(in: "taiyaku_library_volumes") == 0)
+    }
+
+    @Test func testTaiyakuLibrariesAndSharedDirectoryPerLibraryProjection() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+        let downloadStore = DownloadStore(database: db)
+
+        let source = Source(
+            id: "src-tyk",
+            kind: .taiyaku,
+            name: "Home Taiyaku",
+            baseURL: URL(string: "https://taiyaku.example.com")
+        )
+        try catalog.upsertSources([source])
+
+        let sharedSeries = Series(
+            id: "src-tyk:series:1",
+            sourceID: source.id,
+            title: "Shared Title",
+            coverURL: URL(string: "https://taiyaku.example.com/covers/global.jpg"),
+            volumeCount: 4,
+            unreadCount: 3,
+            updatedAt: Date(timeIntervalSince1970: 1_000),
+            itemKind: .series,
+            editionCount: 2
+        )
+        let mangaOnlySeries = Series(
+            id: "src-tyk:series:2",
+            sourceID: source.id,
+            title: "Manga Only",
+            coverURL: URL(string: "https://taiyaku.example.com/covers/manga-only.jpg"),
+            volumeCount: 2,
+            unreadCount: 2,
+            updatedAt: Date(timeIntervalSince1970: 2_000),
+            itemKind: .series,
+            editionCount: 1
+        )
+        let standaloneBook = Series(
+            id: "src-tyk:unfiled:kokoro",
+            sourceID: source.id,
+            title: "Kokoro",
+            coverURL: URL(string: "https://taiyaku.example.com/covers/kokoro.jpg"),
+            volumeCount: 1,
+            unreadCount: 1,
+            updatedAt: Date(timeIntervalSince1970: 3_000),
+            itemKind: .book,
+            editionCount: 2,
+            standaloneVolumeID: "src-tyk:work:kokoro"
+        )
+
+        let vSharedManga = Volume(
+            id: "src-tyk:work:shared-m1",
+            sourceID: source.id,
+            seriesID: sharedSeries.id,
+            title: "Shared Manga 1",
+            volumeNumber: 1,
+            mediaKind: .comic
+        )
+        let vSharedBook = Volume(
+            id: "src-tyk:work:shared-b1",
+            sourceID: source.id,
+            seriesID: sharedSeries.id,
+            title: "Shared Novel 1",
+            volumeNumber: 1,
+            mediaKind: .epub
+        )
+        let vMangaOnly = Volume(
+            id: "src-tyk:work:m-only-1",
+            sourceID: source.id,
+            seriesID: mangaOnlySeries.id,
+            title: "Manga Only 1",
+            volumeNumber: 1,
+            mediaKind: .comic
+        )
+        let vBook = Volume(
+            id: "src-tyk:work:kokoro",
+            sourceID: source.id,
+            seriesID: standaloneBook.id,
+            title: "Kokoro",
+            mediaKind: .epub
+        )
+
+        let edBookRaw = Edition(
+            id: "ed-kokoro-raw",
+            key: "raw",
+            label: "Japanese",
+            pageCount: 0,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: vBook.id
+        )
+        let edBookEn = Edition(
+            id: "ed-kokoro-en",
+            key: "en",
+            label: "English",
+            pageCount: 0,
+            isDefault: false,
+            mediaKind: .epub,
+            volumeID: vBook.id
+        )
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [sharedSeries, mangaOnlySeries, standaloneBook],
+            volumes: [vSharedManga, vSharedBook, vMangaOnly, vBook],
+            editions: [edBookRaw, edBookEn]
+        )
+
+        // Verify new series metadata fields round-trip on unscoped fetchSeries.
+        let unscopedSeries = try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true)
+        let fetchedBook = try #require(unscopedSeries.first { $0.id == standaloneBook.id })
+        #expect(fetchedBook.itemKind == .book)
+        #expect(fetchedBook.editionCount == 2)
+        #expect(fetchedBook.standaloneVolumeID == vBook.id)
+
+        let libManga = TaiyakuLibrary(
+            id: "src-tyk:lib:1",
+            sourceID: source.id,
+            remoteID: 1,
+            name: "Manga",
+            scanned: true,
+            sortOrder: 0
+        )
+        let libBooks = TaiyakuLibrary(
+            id: "src-tyk:lib:2",
+            sourceID: source.id,
+            remoteID: 2,
+            name: "Books",
+            scanned: true,
+            sortOrder: 1
+        )
+        let libStale = TaiyakuLibrary(
+            id: "src-tyk:lib:99",
+            sourceID: source.id,
+            remoteID: 99,
+            name: "Removed",
+            scanned: false,
+            sortOrder: 2
+        )
+
+        // Seed including a stale library first, then sync with only libManga + libBooks.
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libBooks, libManga, libStale],
+            seriesMemberships: [],
+            volumeMemberships: []
+        )
+        #expect(try catalog.fetchTaiyakuLibraries(sourceID: source.id).map(\.id) == [libManga.id, libBooks.id, libStale.id])
+
+        let mangaCover = URL(string: "https://taiyaku.example.com/covers/shared-manga.jpg")!
+        let booksCover = URL(string: "https://taiyaku.example.com/covers/shared-books.jpg")!
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libBooks, libManga],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(
+                    libraryID: libManga.id,
+                    seriesID: mangaOnlySeries.id,
+                    sourceID: source.id,
+                    coverURL: nil,
+                    volumeCount: 2,
+                    editionCount: 1,
+                    unreadCount: 2,
+                    sortOrder: 0
+                ),
+                TaiyakuLibrarySeriesMembership(
+                    libraryID: libManga.id,
+                    seriesID: sharedSeries.id,
+                    sourceID: source.id,
+                    coverURL: mangaCover,
+                    volumeCount: 3,
+                    editionCount: 1,
+                    unreadCount: 2,
+                    sortOrder: 1
+                ),
+                TaiyakuLibrarySeriesMembership(
+                    libraryID: libBooks.id,
+                    seriesID: sharedSeries.id,
+                    sourceID: source.id,
+                    coverURL: booksCover,
+                    volumeCount: 1,
+                    editionCount: 2,
+                    unreadCount: 1,
+                    sortOrder: 0
+                ),
+                TaiyakuLibrarySeriesMembership(
+                    libraryID: libBooks.id,
+                    seriesID: standaloneBook.id,
+                    sourceID: source.id,
+                    coverURL: nil,
+                    volumeCount: 1,
+                    editionCount: 2,
+                    unreadCount: 1,
+                    sortOrder: 1
+                ),
+            ],
+            volumeMemberships: [
+                TaiyakuLibraryVolumeMembership(libraryID: libManga.id, volumeID: vSharedManga.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libBooks.id, volumeID: vSharedBook.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libBooks.id, volumeID: vBook.id, sourceID: source.id),
+            ]
+        )
+
+        let libraries = try catalog.fetchTaiyakuLibraries(sourceID: source.id)
+        #expect(libraries == [libManga, libBooks])
+
+        // Per-library series projection respects sortOrder, counts, and coverURL fallback.
+        let mangaSeries = try catalog.fetchSeries(
+            sourceID: source.id,
+            taiyakuLibraryID: libManga.id,
+            includeEPUBOnly: true
+        )
+        #expect(mangaSeries.map(\.id) == [mangaOnlySeries.id, sharedSeries.id])
+        #expect(mangaSeries[1].volumeCount == 3)
+        #expect(mangaSeries[1].editionCount == 1)
+        #expect(mangaSeries[1].unreadCount == 2)
+        #expect(mangaSeries[1].coverURL == mangaCover)
+
+        let booksSeries = try catalog.fetchSeries(
+            sourceID: source.id,
+            taiyakuLibraryID: libBooks.id,
+            includeEPUBOnly: true
+        )
+        #expect(booksSeries.map(\.id) == [sharedSeries.id, standaloneBook.id])
+        #expect(booksSeries[0].volumeCount == 1)
+        #expect(booksSeries[0].editionCount == 2)
+        #expect(booksSeries[0].unreadCount == 1)
+        #expect(booksSeries[0].coverURL == booksCover)
+        #expect(booksSeries[1].coverURL == standaloneBook.coverURL)
+        #expect(booksSeries[1].itemKind == .book)
+        #expect(booksSeries[1].standaloneVolumeID == vBook.id)
+
+        // Scoped includeEPUBOnly: false excludes series whose library-scoped volumes are all EPUB.
+        let booksNonEPUB = try catalog.fetchSeries(
+            sourceID: source.id,
+            taiyakuLibraryID: libBooks.id,
+            includeEPUBOnly: false
+        )
+        #expect(booksNonEPUB.isEmpty)
+
+        // Scoped fetchSeries without sourceID still filters by taiyakuLibraryID.
+        let mangaSeriesAnySource = try catalog.fetchSeries(
+            taiyakuLibraryID: libManga.id,
+            includeEPUBOnly: false
+        )
+        #expect(mangaSeriesAnySource.map(\.id) == [mangaOnlySeries.id, sharedSeries.id])
+
+        // Reading progress and download state for Continue Reading + fetchVolume(id:).
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vSharedManga.id, editionKey: "raw", pageIndex: 10, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 5_000)),
+            needsSync: false
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vMangaOnly.id, editionKey: "raw", pageIndex: 5, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 4_000)),
+            needsSync: false
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vSharedBook.id, editionKey: "raw", pageIndex: 20, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 6_000)),
+            needsSync: false
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vBook.id, editionKey: "raw", pageIndex: 35, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 7_000)),
+            needsSync: false
+        )
+        try downloadStore.updateState(
+            sourceID: source.id,
+            volumeID: vBook.id,
+            editionKey: "raw",
+            state: .completed(localPath: "/Downloads/kokoro.epub", byteSize: 4_096)
+        )
+
+        let mangaContinue = try catalog.fetchContinueReading(
+            limit: 10,
+            sourceID: source.id,
+            taiyakuLibraryID: libManga.id,
+            includeEPUB: true
+        )
+        #expect(mangaContinue.map(\.id) == [vSharedManga.id, vMangaOnly.id])
+
+        let booksContinue = try catalog.fetchContinueReading(
+            limit: 10,
+            sourceID: source.id,
+            taiyakuLibraryID: libBooks.id,
+            includeEPUB: true
+        )
+        #expect(booksContinue.map(\.id) == [vBook.id, vSharedBook.id])
+
+        let hydratedBookVolume = try #require(try catalog.fetchVolume(id: vBook.id, includeEPUB: true))
+        #expect(hydratedBookVolume.id == vBook.id)
+        #expect(hydratedBookVolume.progress?.pageIndex == 35)
+        #expect(hydratedBookVolume.editions.count == 2)
+        let rawEdition = try #require(hydratedBookVolume.editions.first { $0.key == "raw" })
+        #expect(rawEdition.downloadState == .completed(localPath: "/Downloads/kokoro.epub", byteSize: 4_096))
+        #expect(try catalog.fetchVolume(id: vBook.id, includeEPUB: false) == nil)
+    }
+
+    @Test func testGridOnlyRefreshPreservesUntouchedSeriesVolumesAndPrunesRemoved() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+        let downloadStore = DownloadStore(database: db)
+
+        let source = Source(id: "src-grid", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let s1 = Series(id: "src-grid:series:1", sourceID: source.id, title: "Original S1", volumeCount: 1, unreadCount: 1)
+        let s2 = Series(id: "src-grid:series:2", sourceID: source.id, title: "Removed S2", volumeCount: 1, unreadCount: 1)
+        let b1 = Series(
+            id: "src-grid:unfiled:b1",
+            sourceID: source.id,
+            title: "Book 1",
+            volumeCount: 1,
+            unreadCount: 1,
+            itemKind: .book,
+            editionCount: 2,
+            standaloneVolumeID: "src-grid:work:b1"
+        )
+
+        let v1 = Volume(id: "src-grid:work:v1", sourceID: source.id, seriesID: s1.id, title: "S1 Vol 1", volumeNumber: 1)
+        let v2 = Volume(id: "src-grid:work:v2", sourceID: source.id, seriesID: s2.id, title: "S2 Vol 1", volumeNumber: 1)
+        let vB1 = Volume(id: "src-grid:work:b1", sourceID: source.id, seriesID: b1.id, title: "Book 1", mediaKind: .epub)
+
+        let ed1 = Edition(id: "ed-v1-raw", key: "raw", label: "Raw", pageCount: 180, isDefault: true, volumeID: v1.id)
+        let ed2 = Edition(id: "ed-v2-raw", key: "raw", label: "Raw", pageCount: 160, isDefault: true, volumeID: v2.id)
+        let edB1Keep = Edition(id: "ed-b1-raw", key: "raw", label: "Raw", pageCount: 0, isDefault: true, mediaKind: .epub, volumeID: vB1.id)
+        let edB1Stale = Edition(id: "ed-b1-old", key: "old", label: "Old", pageCount: 0, isDefault: false, mediaKind: .epub, volumeID: vB1.id)
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [s1, s2, b1],
+            volumes: [v1, v2, vB1],
+            editions: [ed1, ed2, edB1Keep, edB1Stale]
+        )
+
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: v1.id, editionKey: "raw", pageIndex: 44, totalPages: 180, updatedAt: Date(timeIntervalSince1970: 2_000)),
+            needsSync: false
+        )
+        try downloadStore.updateState(
+            sourceID: source.id,
+            volumeID: v1.id,
+            editionKey: "raw",
+            state: .completed(localPath: "/Downloads/v1.cbz", byteSize: 9_876)
+        )
+
+        // Grid-only refresh: rename s1 (no volumes returned), update b1 (dropping edB1Stale), omit s2.
+        let s1Renamed = Series(id: s1.id, sourceID: source.id, title: "Renamed S1", volumeCount: 1, unreadCount: 1)
+        let b1Updated = Series(
+            id: b1.id,
+            sourceID: source.id,
+            title: "Book 1 Updated",
+            volumeCount: 1,
+            unreadCount: 1,
+            itemKind: .book,
+            editionCount: 1,
+            standaloneVolumeID: vB1.id
+        )
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [s1Renamed, b1Updated],
+            volumes: [vB1],
+            editions: [edB1Keep],
+            pruneMissing: true,
+            pruneVolumesOnlyForSeriesIDs: Set([b1.id])
+        )
+
+        let seriesAfter = try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true)
+        #expect(Set(seriesAfter.map(\.id)) == [s1.id, b1.id])
+        #expect(seriesAfter.first { $0.id == s1.id }?.title == "Renamed S1")
+        #expect(seriesAfter.first { $0.id == b1.id }?.title == "Book 1 Updated")
+
+        // s1's cached volume, edition, download, and reading progress remain intact.
+        let s1Volumes = try catalog.fetchVolumes(seriesID: s1.id, includeEPUB: true)
+        #expect(s1Volumes.map(\.id) == [v1.id])
+        #expect(s1Volumes[0].progress?.pageIndex == 44)
+        #expect(s1Volumes[0].editions.map(\.id) == [ed1.id])
+        #expect(s1Volumes[0].editions[0].downloadState == .completed(localPath: "/Downloads/v1.cbz", byteSize: 9_876))
+
+        // s2 and its volume/edition were removed.
+        #expect(try catalog.fetchVolumes(seriesID: s2.id, includeEPUB: true).isEmpty)
+        #expect(try catalog.fetchVolume(id: v2.id) == nil)
+
+        // b1's stale edition was pruned while edB1Keep remained.
+        #expect(try catalog.fetchEditions(volumeID: vB1.id).map(\.id) == [edB1Keep.id])
+
+        // Empty pruneVolumesOnlyForSeriesIDs still prunes deleted series while keeping surviving series volumes.
+        let libGrid = TaiyakuLibrary(id: "src-grid:lib:1", sourceID: source.id, remoteID: 1, name: "All", scanned: true, sortOrder: 0)
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libGrid],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libGrid.id, seriesID: s1.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libGrid.id, seriesID: b1.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 1),
+            ],
+            volumeMemberships: [
+                TaiyakuLibraryVolumeMembership(libraryID: libGrid.id, volumeID: v1.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libGrid.id, volumeID: vB1.id, sourceID: source.id),
+            ]
+        )
+        // Pruning volume memberships only for b1 preserves hydrated volume membership for s1.
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libGrid],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libGrid.id, seriesID: s1.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libGrid.id, seriesID: b1.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 1),
+            ],
+            volumeMemberships: [],
+            pruneVolumeMembershipsForSeriesIDs: Set([b1.id])
+        )
+        #expect(try catalog.fetchVolumes(seriesID: s1.id, taiyakuLibraryID: libGrid.id, includeEPUB: true).map(\.id) == [v1.id])
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [s1Renamed],
+            volumes: [],
+            editions: [],
+            pruneMissing: true,
+            pruneVolumesOnlyForSeriesIDs: Set()
+        )
+        #expect(try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).map(\.id) == [s1.id])
+        #expect(try catalog.fetchVolumes(seriesID: s1.id, includeEPUB: true).map(\.id) == [v1.id])
+        #expect(try catalog.fetchVolume(id: vB1.id) == nil)
+    }
+
+    @Test func testUpsertSeriesDetailScopedLibraryPreservesSiblingLibraryVolumes() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+
+        let source = Source(id: "src-shared", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let s1 = Series(
+            id: "src-shared:series:1",
+            sourceID: source.id,
+            title: "Shared Series",
+            coverURL: nil,
+            volumeCount: 2,
+            unreadCount: 2
+        )
+        let vA = Volume(id: "src-shared:work:vA", sourceID: source.id, seriesID: s1.id, title: "Vol A Old", volumeNumber: 1)
+        let vB = Volume(id: "src-shared:work:vB", sourceID: source.id, seriesID: s1.id, title: "Vol B", volumeNumber: 2)
+        let edA = Edition(id: "ed-vA-raw", key: "raw", label: "Raw", pageCount: 100, isDefault: true, volumeID: vA.id)
+        let edAStale = Edition(id: "ed-vA-old", key: "old", label: "Old", pageCount: 100, isDefault: false, volumeID: vA.id)
+        let edB = Edition(id: "ed-vB-raw", key: "raw", label: "Raw", pageCount: 120, isDefault: true, volumeID: vB.id)
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [s1],
+            volumes: [vA, vB],
+            editions: [edA, edAStale, edB]
+        )
+
+        let libA = TaiyakuLibrary(id: "src-shared:lib:1", sourceID: source.id, remoteID: 1, name: "Library A", scanned: true, sortOrder: 0)
+        let libB = TaiyakuLibrary(id: "src-shared:lib:2", sourceID: source.id, remoteID: 2, name: "Library B", scanned: true, sortOrder: 1)
+        let libBCover = URL(string: "https://taiyaku.example.com/covers/libB.jpg")!
+
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libA, libB],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: s1.id, sourceID: source.id, coverURL: nil, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libB.id, seriesID: s1.id, sourceID: source.id, coverURL: libBCover, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+            ],
+            volumeMemberships: [
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vA.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libB.id, volumeID: vB.id, sourceID: source.id),
+            ]
+        )
+
+        let libACover = URL(string: "https://taiyaku.example.com/covers/libA.jpg")!
+        let s1LibAUpdated = Series(
+            id: s1.id,
+            sourceID: source.id,
+            title: "Shared Series Renamed",
+            coverURL: libACover,
+            volumeCount: 1,
+            unreadCount: 0,
+            editionCount: 1
+        )
+        let vAUpdated = Volume(
+            id: vA.id,
+            sourceID: source.id,
+            seriesID: s1.id,
+            title: "Vol A Updated",
+            volumeNumber: 1
+        )
+        let edAUpdated = Edition(
+            id: edA.id,
+            key: "raw",
+            label: "Raw HD",
+            pageCount: 110,
+            isDefault: true,
+            volumeID: vAUpdated.id
+        )
+
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: s1LibAUpdated,
+            volumes: [vAUpdated],
+            editions: [edAUpdated],
+            taiyakuLibraryID: libA.id
+        )
+
+        // vB must NEVER be deleted from volumes when hydrating libA.
+        let persistedVB = try #require(try catalog.fetchVolume(id: vB.id))
+        #expect(persistedVB.title == "Vol B")
+        #expect(persistedVB.editions.map(\.id) == [edB.id])
+
+        // Scoped volume queries return each library's respective volumes; sibling/existing editions on
+        // shared works are preserved (not pruned by a library-scoped detail payload).
+        let libAVolumes = try catalog.fetchVolumes(seriesID: s1.id, taiyakuLibraryID: libA.id, includeEPUB: true)
+        #expect(libAVolumes.map(\.id) == [vAUpdated.id])
+        #expect(libAVolumes[0].title == "Vol A Updated")
+        #expect(libAVolumes[0].editions.map(\.id) == [edAUpdated.id, edAStale.id])
+        #expect(libAVolumes[0].editions[0].label == "Raw HD")
+
+        let libBVolumes = try catalog.fetchVolumes(seriesID: s1.id, taiyakuLibraryID: libB.id, includeEPUB: true)
+        #expect(libBVolumes.map(\.id) == [vB.id])
+        #expect(libBVolumes[0].title == "Vol B")
+
+        // Scoped series rows reflect per-library counts/covers while preserving sibling counts.
+        let libASeries = try #require(try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: libA.id, includeEPUBOnly: true).first)
+        #expect(libASeries.title == "Shared Series Renamed")
+        #expect(libASeries.coverURL == libACover)
+        #expect(libASeries.unreadCount == 0)
+
+        let libBSeries = try #require(try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: libB.id, includeEPUBOnly: true).first)
+        #expect(libBSeries.title == "Shared Series Renamed")
+        #expect(libBSeries.coverURL == libBCover)
+        #expect(libBSeries.unreadCount == 1)
+
+        // Global series.coverURL was filled when previously NULL, and is not overwritten by subsequent scoped detail.
+        let globalSeries = try #require(try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first)
+        #expect(globalSeries.coverURL == libACover)
+        #expect(globalSeries.volumeCount == 2)
+
+        // Second scoped detail with a different coverURL must NOT overwrite non-null global series.coverURL.
+        let s1LibBUpdated = Series(
+            id: s1.id,
+            sourceID: source.id,
+            title: "Shared Series Renamed",
+            coverURL: libBCover,
+            volumeCount: 1,
+            unreadCount: 1,
+            editionCount: 1
+        )
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: s1LibBUpdated,
+            volumes: [vB],
+            editions: [edB],
+            taiyakuLibraryID: libB.id
+        )
+        let globalAfterLibB = try #require(try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first)
+        #expect(globalAfterLibB.coverURL == libACover)
+
+        // Global upsertSeriesDetail (taiyakuLibraryID == nil) prunes stale volumes/editions for that series.
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: Series(id: s1.id, sourceID: source.id, title: "Global Refresh", coverURL: libBCover, volumeCount: 1, unreadCount: 1),
+            volumes: [vAUpdated],
+            editions: [edAUpdated],
+            taiyakuLibraryID: nil
+        )
+        let globalVolumes = try catalog.fetchVolumes(seriesID: s1.id, includeEPUB: true)
+        #expect(globalVolumes.map(\.id) == [vAUpdated.id])
+        #expect(globalVolumes[0].editions.map(\.id) == [edAUpdated.id])
+        #expect(try catalog.fetchVolume(id: vB.id) == nil)
+    }
+
+    @Test func testUpsertSeriesDetailScopedLibraryPreservesSiblingLibraryEditionsOnSharedVolume() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+
+        let source = Source(id: "src-shared-ed", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let series = Series(
+            id: "src-shared-ed:series:1",
+            sourceID: source.id,
+            title: "Shared Editions Series",
+            volumeCount: 1,
+            unreadCount: 1
+        )
+        let libA = TaiyakuLibrary(id: "src-shared-ed:lib:1", sourceID: source.id, remoteID: 1, name: "Raw Library", scanned: true, sortOrder: 0)
+        let libB = TaiyakuLibrary(id: "src-shared-ed:lib:2", sourceID: source.id, remoteID: 2, name: "EN Library", scanned: true, sortOrder: 1)
+
+        try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: [], editions: [])
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libA, libB],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: series.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libB.id, seriesID: series.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+            ],
+            volumeMemberships: []
+        )
+
+        let sharedVolume = Volume(
+            id: "src-shared-ed:work:v1",
+            sourceID: source.id,
+            seriesID: series.id,
+            title: "Volume 1",
+            volumeNumber: 1
+        )
+        let edRaw = Edition(
+            id: "\(sharedVolume.id):raw",
+            key: "raw",
+            label: "Raw",
+            pageCount: 180,
+            isDefault: true,
+            volumeID: sharedVolume.id
+        )
+        let edEN = Edition(
+            id: "\(sharedVolume.id):en",
+            key: "en",
+            label: "English",
+            pageCount: 182,
+            isDefault: false,
+            volumeID: sharedVolume.id
+        )
+
+        // Hydrate libB first (inserting `en` for the shared volume).
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: series,
+            volumes: [sharedVolume],
+            editions: [edEN],
+            taiyakuLibraryID: libB.id
+        )
+        #expect(try catalog.fetchEditions(volumeID: sharedVolume.id).map(\.key) == ["en"])
+
+        // Hydrate libA returning only `raw` for the SAME volumeID.
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: series,
+            volumes: [sharedVolume],
+            editions: [edRaw],
+            taiyakuLibraryID: libA.id
+        )
+
+        // Both `raw` and `en` must remain persisted on the shared volume.
+        let persistedKeys = Set(try catalog.fetchEditions(volumeID: sharedVolume.id).map(\.key))
+        #expect(persistedKeys == ["raw", "en"])
+
+        // Global detail (taiyakuLibraryID == nil) still prunes editions omitted from the global response.
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: series,
+            volumes: [sharedVolume],
+            editions: [edRaw],
+            taiyakuLibraryID: nil
+        )
+        #expect(try catalog.fetchEditions(volumeID: sharedVolume.id).map(\.key) == ["raw"])
+    }
+
+    @Test func testRecalculateSeriesCountsPreservesGlobalCountAndUnhydratedSiblingLibraryOnPartialHydration() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+
+        let source = Source(id: "src-partial", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        // 2-library series: Lib A has 2 hydrated volumes, Lib B has 3 unhydrated (unreadCount = 3), global = 5.
+        let sharedSeries = Series(
+            id: "src-partial:series:shared",
+            sourceID: source.id,
+            title: "Partially Hydrated",
+            volumeCount: 5,
+            unreadCount: 5,
+            itemKind: .series
+        )
+        let vA1 = Volume(id: "src-partial:work:a1", sourceID: source.id, seriesID: sharedSeries.id, title: "Vol 1", volumeNumber: 1)
+        let vA2 = Volume(id: "src-partial:work:a2", sourceID: source.id, seriesID: sharedSeries.id, title: "Vol 2", volumeNumber: 2)
+
+        // Single-library globally hydrated series (no taiyaku_library_volumes rows).
+        let singleLibSeries = Series(
+            id: "src-partial:series:single",
+            sourceID: source.id,
+            title: "Globally Hydrated Single Lib",
+            volumeCount: 2,
+            unreadCount: 2,
+            itemKind: .series
+        )
+        let vS1 = Volume(id: "src-partial:work:s1", sourceID: source.id, seriesID: singleLibSeries.id, title: "Single 1", volumeNumber: 1)
+        let vS2 = Volume(id: "src-partial:work:s2", sourceID: source.id, seriesID: singleLibSeries.id, title: "Single 2", volumeNumber: 2)
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [sharedSeries, singleLibSeries],
+            volumes: [vA1, vA2, vS1, vS2],
+            editions: []
+        )
+
+        let libA = TaiyakuLibrary(id: "src-partial:lib:1", sourceID: source.id, remoteID: 1, name: "Lib A", scanned: true, sortOrder: 0)
+        let libB = TaiyakuLibrary(id: "src-partial:lib:2", sourceID: source.id, remoteID: 2, name: "Lib B", scanned: true, sortOrder: 1)
+
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libA, libB],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: sharedSeries.id, sourceID: source.id, volumeCount: 2, editionCount: 1, unreadCount: 2, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libB.id, seriesID: sharedSeries.id, sourceID: source.id, volumeCount: 3, editionCount: 1, unreadCount: 3, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: singleLibSeries.id, sourceID: source.id, volumeCount: 2, editionCount: 1, unreadCount: 2, sortOrder: 1),
+            ],
+            volumeMemberships: [
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vA1.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vA2.id, sourceID: source.id),
+            ]
+        )
+
+        // Mark 1 volume read in Lib A for the partially hydrated 2-library series.
+        try progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: vA1.id,
+                editionKey: "raw",
+                pageIndex: 100,
+                totalPages: 100,
+                isCompleted: true,
+                updatedAt: Date(timeIntervalSince1970: 2_000)
+            ),
+            needsSync: false
+        )
+        try catalog.recalculateUnreadCount(seriesID: sharedSeries.id)
+
+        let globalShared = try #require(
+            try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == sharedSeries.id }
+        )
+        #expect(globalShared.volumeCount == 5)
+        #expect(globalShared.unreadCount == 4)
+
+        let libAShared = try #require(
+            try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: libA.id, includeEPUBOnly: true).first { $0.id == sharedSeries.id }
+        )
+        #expect(libAShared.volumeCount == 2)
+        #expect(libAShared.unreadCount == 1)
+
+        let libBShared = try #require(
+            try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: libB.id, includeEPUBOnly: true).first { $0.id == sharedSeries.id }
+        )
+        #expect(libBShared.volumeCount == 3)
+        #expect(libBShared.unreadCount == 3)
+
+        // Mark 1 volume read in the globally hydrated single-library series (no taiyaku_library_volumes rows).
+        try progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: vS1.id,
+                editionKey: "raw",
+                pageIndex: 100,
+                totalPages: 100,
+                isCompleted: true,
+                updatedAt: Date(timeIntervalSince1970: 3_000)
+            ),
+            needsSync: false
+        )
+        try catalog.recalculateUnreadCount(seriesID: singleLibSeries.id)
+
+        let globalSingle = try #require(
+            try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == singleLibSeries.id }
+        )
+        #expect(globalSingle.volumeCount == 2)
+        #expect(globalSingle.unreadCount == 1)
+
+        let libASingle = try #require(
+            try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: libA.id, includeEPUBOnly: true).first { $0.id == singleLibSeries.id }
+        )
+        #expect(libASingle.volumeCount == 2)
+        #expect(libASingle.unreadCount == 1)
+    }
+
+    @Test func testRecalculateSeriesCountsUpdatesBookUnreadCountAcrossTaiyakuLibraries() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+
+        let source = Source(id: "src-book-lib", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let book = Series(
+            id: "src-book-lib:unfiled:kokoro",
+            sourceID: source.id,
+            title: "Kokoro",
+            volumeCount: 1,
+            unreadCount: 1,
+            itemKind: .book,
+            editionCount: 2,
+            standaloneVolumeID: "src-book-lib:work:kokoro"
+        )
+        let bookVolume = Volume(
+            id: "src-book-lib:work:kokoro",
+            sourceID: source.id,
+            seriesID: book.id,
+            title: "Kokoro",
+            mediaKind: .epub
+        )
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [book],
+            volumes: [bookVolume],
+            editions: []
+        )
+
+        let libBooks = TaiyakuLibrary(id: "src-book-lib:lib:1", sourceID: source.id, remoteID: 1, name: "Books", scanned: true, sortOrder: 0)
+        let libFavorites = TaiyakuLibrary(id: "src-book-lib:lib:2", sourceID: source.id, remoteID: 2, name: "Favorites", scanned: true, sortOrder: 1)
+
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libBooks, libFavorites],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libBooks.id, seriesID: book.id, sourceID: source.id, volumeCount: 1, editionCount: 2, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libFavorites.id, seriesID: book.id, sourceID: source.id, volumeCount: 1, editionCount: 2, unreadCount: 1, sortOrder: 0),
+            ],
+            volumeMemberships: []
+        )
+
+        try progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: bookVolume.id,
+                editionKey: "epub",
+                pageIndex: 100,
+                totalPages: 100,
+                isCompleted: true,
+                updatedAt: Date(timeIntervalSince1970: 2_000)
+            ),
+            needsSync: false
+        )
+        try catalog.recalculateUnreadCount(seriesID: book.id)
+
+        let globalBook = try #require(
+            try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == book.id }
+        )
+        #expect(globalBook.volumeCount == 1)
+        #expect(globalBook.unreadCount == 0)
+
+        let libBooksRow = try #require(
+            try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: libBooks.id, includeEPUBOnly: true).first { $0.id == book.id }
+        )
+        #expect(libBooksRow.volumeCount == 1)
+        #expect(libBooksRow.unreadCount == 0)
+
+        let libFavoritesRow = try #require(
+            try catalog.fetchSeries(sourceID: source.id, taiyakuLibraryID: libFavorites.id, includeEPUBOnly: true).first { $0.id == book.id }
+        )
+        #expect(libFavoritesRow.volumeCount == 1)
+        #expect(libFavoritesRow.unreadCount == 0)
+    }
+
+    @Test func testRecalculateSeriesCountsPreservesBookVolumeCountAndUnhydratedSeries() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+
+        let source = Source(id: "src-counts", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let bookSeries = Series(
+            id: "src-counts:unfiled:novel",
+            sourceID: source.id,
+            title: "Standalone Novel",
+            volumeCount: 1,
+            unreadCount: 1,
+            itemKind: .book,
+            editionCount: 2,
+            standaloneVolumeID: "src-counts:work:novel"
+        )
+        let bookVolume = Volume(
+            id: "src-counts:work:novel",
+            sourceID: source.id,
+            seriesID: bookSeries.id,
+            title: "Standalone Novel",
+            mediaKind: .epub
+        )
+        let unhydratedSeries = Series(
+            id: "src-counts:series:unhydrated",
+            sourceID: source.id,
+            title: "Unhydrated Manga",
+            volumeCount: 12,
+            unreadCount: 9,
+            itemKind: .series,
+            editionCount: 1
+        )
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [bookSeries, unhydratedSeries],
+            volumes: [bookVolume],
+            editions: []
+        )
+
+        // Incomplete book keeps volumeCount == 1 and unreadCount == 1.
+        try catalog.recalculateUnreadCount(seriesID: bookSeries.id)
+        var fetchedBook = try #require(try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == bookSeries.id })
+        #expect(fetchedBook.volumeCount == 1)
+        #expect(fetchedBook.unreadCount == 1)
+
+        // Completing the book updates unreadCount to 0 while keeping volumeCount == 1.
+        try progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: bookVolume.id,
+                editionKey: "epub",
+                pageIndex: 100,
+                totalPages: 100,
+                isCompleted: true,
+                updatedAt: Date(timeIntervalSince1970: 2_000)
+            ),
+            needsSync: false
+        )
+        try catalog.recalculateUnreadCount(seriesID: bookSeries.id)
+        fetchedBook = try #require(try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == bookSeries.id })
+        #expect(fetchedBook.volumeCount == 1)
+        #expect(fetchedBook.unreadCount == 0)
+
+        // Unhydrated series with 0 cached volumes preserves its server-reported volumeCount and unreadCount.
+        try catalog.recalculateUnreadCounts(sourceID: source.id)
+        let fetchedUnhydrated = try #require(try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == unhydratedSeries.id })
+        #expect(fetchedUnhydrated.volumeCount == 12)
+        #expect(fetchedUnhydrated.unreadCount == 9)
+    }
+
+    @Test func testUnhydratedSiblingLibraryDoesNotLeakOtherLibraryVolumesOrHideSeries() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+
+        let source = Source(id: "src-sib", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let sharedSeries = Series(
+            id: "src-sib:series:shared",
+            sourceID: source.id,
+            title: "Shared Work",
+            volumeCount: 2,
+            unreadCount: 2
+        )
+        let unrelatedSeries = Series(
+            id: "src-sib:series:unrelated",
+            sourceID: source.id,
+            title: "Other Library Only",
+            volumeCount: 1,
+            unreadCount: 1
+        )
+        let vUnrelated = Volume(
+            id: "src-sib:work:unrelated-1",
+            sourceID: source.id,
+            seriesID: unrelatedSeries.id,
+            title: "Unrelated Vol 1",
+            volumeNumber: 1,
+            mediaKind: .comic
+        )
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [sharedSeries, unrelatedSeries],
+            volumes: [vUnrelated],
+            editions: []
+        )
+
+        let libManga = TaiyakuLibrary(id: "src-sib:lib:1", sourceID: source.id, remoteID: 1, name: "Manga", scanned: true, sortOrder: 0)
+        let libBooks = TaiyakuLibrary(id: "src-sib:lib:2", sourceID: source.id, remoteID: 2, name: "Books", scanned: true, sortOrder: 1)
+
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libManga, libBooks],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libManga.id, seriesID: sharedSeries.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libBooks.id, seriesID: sharedSeries.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libBooks.id, seriesID: unrelatedSeries.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 1),
+            ],
+            volumeMemberships: []
+        )
+
+        // Hydrate ONLY libBooks with an EPUB volume; libManga remains unhydrated.
+        let vBooksEPUB = Volume(
+            id: "src-sib:work:shared-epub",
+            sourceID: source.id,
+            seriesID: sharedSeries.id,
+            title: "Shared Novel",
+            volumeNumber: 1,
+            mediaKind: .epub
+        )
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: Series(id: sharedSeries.id, sourceID: source.id, title: sharedSeries.title, volumeCount: 1, unreadCount: 1),
+            volumes: [vBooksEPUB],
+            editions: [],
+            taiyakuLibraryID: libBooks.id
+        )
+
+        // libManga (unhydrated) must NOT be hidden by libBooks's EPUB volume when includeEPUBOnly == false.
+        let mangaSeries = try catalog.fetchSeries(
+            sourceID: source.id,
+            taiyakuLibraryID: libManga.id,
+            includeEPUBOnly: false
+        )
+        #expect(mangaSeries.map(\.id) == [sharedSeries.id])
+
+        // libBooks (hydrated with only EPUB) IS hidden when includeEPUBOnly == false.
+        let booksNonEPUB = try catalog.fetchSeries(
+            sourceID: source.id,
+            taiyakuLibraryID: libBooks.id,
+            includeEPUBOnly: false
+        )
+        #expect(booksNonEPUB.map(\.id) == [unrelatedSeries.id])
+
+        // fetchVolumes for unhydrated libManga must NOT return libBooks's pinned volume.
+        #expect(try catalog.fetchVolumes(seriesID: sharedSeries.id, taiyakuLibraryID: libManga.id, includeEPUB: true).isEmpty)
+        #expect(try catalog.fetchVolumes(seriesID: sharedSeries.id, taiyakuLibraryID: libBooks.id, includeEPUB: true).map(\.id) == [vBooksEPUB.id])
+
+        // fetchVolumes for a series NOT belonging to libManga must return empty even for unpinned volumes.
+        #expect(try catalog.fetchVolumes(seriesID: unrelatedSeries.id, taiyakuLibraryID: libManga.id, includeEPUB: true).isEmpty)
+        #expect(try catalog.fetchVolumes(seriesID: unrelatedSeries.id, taiyakuLibraryID: libBooks.id, includeEPUB: true).map(\.id) == [vUnrelated.id])
+    }
+
+    @Test func testLibraryRemovalAndScopedDetailDropDoNotLeakIntoContinueReading() throws {
+        let db = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: db)
+        let progressStore = ProgressStore(database: db)
+
+        let source = Source(id: "src-leak", kind: .taiyaku, name: "Taiyaku")
+        try catalog.upsertSources([source])
+
+        let sShared = Series(id: "src-leak:series:shared", sourceID: source.id, title: "Shared", volumeCount: 2, unreadCount: 2)
+        let sHydrated = Series(id: "src-leak:series:hydrated", sourceID: source.id, title: "Hydrated", volumeCount: 2, unreadCount: 2)
+        let book = Series(
+            id: "src-leak:unfiled:b1",
+            sourceID: source.id,
+            title: "Book",
+            volumeCount: 1,
+            unreadCount: 1,
+            itemKind: .book,
+            standaloneVolumeID: "src-leak:work:b1"
+        )
+
+        let vSharedA = Volume(id: "src-leak:work:sA", sourceID: source.id, seriesID: sShared.id, title: "Shared A", volumeNumber: 1)
+        let vSharedB = Volume(id: "src-leak:work:sB", sourceID: source.id, seriesID: sShared.id, title: "Shared B", volumeNumber: 2)
+        let vH1 = Volume(id: "src-leak:work:h1", sourceID: source.id, seriesID: sHydrated.id, title: "H1", volumeNumber: 1)
+        let vH2 = Volume(id: "src-leak:work:h2", sourceID: source.id, seriesID: sHydrated.id, title: "H2", volumeNumber: 2)
+        let vBook = Volume(id: "src-leak:work:b1", sourceID: source.id, seriesID: book.id, title: "Book")
+
+        try catalog.upsertCatalog(
+            sourceID: source.id,
+            series: [sShared, sHydrated, book],
+            volumes: [vSharedA, vSharedB, vH1, vH2, vBook],
+            editions: []
+        )
+
+        let libA = TaiyakuLibrary(id: "src-leak:lib:1", sourceID: source.id, remoteID: 1, name: "Lib A", scanned: true, sortOrder: 0)
+        let libB = TaiyakuLibrary(id: "src-leak:lib:2", sourceID: source.id, remoteID: 2, name: "Lib B", scanned: true, sortOrder: 1)
+
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libA, libB],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: sShared.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libB.id, seriesID: sShared.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: sHydrated.id, sourceID: source.id, volumeCount: 2, editionCount: 1, unreadCount: 2, sortOrder: 1),
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: book.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 2),
+            ],
+            volumeMemberships: [
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vSharedA.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libB.id, volumeID: vSharedB.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vH1.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vH2.id, sourceID: source.id),
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vBook.id, sourceID: source.id),
+            ]
+        )
+
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vSharedA.id, editionKey: "raw", pageIndex: 5, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 1_000)),
+            needsSync: false
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vSharedB.id, editionKey: "raw", pageIndex: 6, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 2_000)),
+            needsSync: false
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vH1.id, editionKey: "raw", pageIndex: 7, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 3_000)),
+            needsSync: false
+        )
+        try progressStore.saveProgress(
+            ReadingProgress(volumeID: vH2.id, editionKey: "raw", pageIndex: 8, totalPages: 100, updatedAt: Date(timeIntervalSince1970: 4_000)),
+            needsSync: false
+        )
+
+        // Case A: Grid-only refresh removes sShared from libA (surviving in libB) while only pruning book volume memberships.
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [libA, libB],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(libraryID: libB.id, seriesID: sShared.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: sHydrated.id, sourceID: source.id, volumeCount: 2, editionCount: 1, unreadCount: 2, sortOrder: 0),
+                TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: book.id, sourceID: source.id, volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 1),
+            ],
+            volumeMemberships: [
+                TaiyakuLibraryVolumeMembership(libraryID: libA.id, volumeID: vBook.id, sourceID: source.id),
+            ],
+            pruneVolumeMembershipsForSeriesIDs: Set([book.id])
+        )
+
+        // Stale (libA, vSharedA) must be pruned, while (libB, vSharedB) survives.
+        let libAContinueAfterRemoval = try catalog.fetchContinueReading(sourceID: source.id, taiyakuLibraryID: libA.id, includeEPUB: true)
+        #expect(libAContinueAfterRemoval.map(\.id) == [vH2.id, vH1.id])
+        let libBContinueAfterRemoval = try catalog.fetchContinueReading(sourceID: source.id, taiyakuLibraryID: libB.id, includeEPUB: true)
+        #expect(libBContinueAfterRemoval.map(\.id) == [vSharedB.id])
+
+        // Case B: Scoped upsertSeriesDetail for (libA, sHydrated) drops vH2 from libA (leaving vH2 in canonical volumes).
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id,
+            series: Series(id: sHydrated.id, sourceID: source.id, title: sHydrated.title, volumeCount: 1, unreadCount: 1),
+            volumes: [vH1],
+            editions: [],
+            taiyakuLibraryID: libA.id
+        )
+
+        // vH2 remains in canonical volumes, but MUST NOT leak into libA's Continue Reading.
+        #expect(try catalog.fetchVolume(id: vH2.id) != nil)
+        let libAContinueAfterDrop = try catalog.fetchContinueReading(sourceID: source.id, taiyakuLibraryID: libA.id, includeEPUB: true)
+        #expect(libAContinueAfterDrop.map(\.id) == [vH1.id])
+    }
 }

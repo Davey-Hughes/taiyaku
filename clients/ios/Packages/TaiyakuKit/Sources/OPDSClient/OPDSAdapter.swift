@@ -7,6 +7,7 @@ import CoreModels
 public struct OPDSAdapter: Sendable {
     private static let acceptHeader =
         "application/opds+json, application/atom+xml;q=0.9, application/xml;q=0.8, */*;q=0.5"
+    private static let maxChildCrawlConcurrency = 6
 
     private let session: URLSession
     private let maxDepth: Int
@@ -83,6 +84,7 @@ public struct OPDSAdapter: Sendable {
     ) async throws -> (version: OPDSVersion, feed: OPDSFeed) {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(Self.acceptHeader, forHTTPHeaderField: "Accept")
         if let authHeader, !authHeader.isEmpty {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
@@ -118,6 +120,7 @@ public struct OPDSAdapter: Sendable {
     ) async throws -> OPDSPublication {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(
             "application/opds-publication+json, application/divina+json, application/webpub+json, application/json;q=0.8, */*;q=0.5",
             forHTTPHeaderField: "Accept"
@@ -198,6 +201,17 @@ public struct OPDSAdapter: Sendable {
         var fetchedFeedCount = 0
         var collected: [CollectedPublication] = []
         var collectedIndexByID: [String: Int] = [:]
+
+        mutating func recordPublications(from feed: OPDSFeed, seriesContext: SeriesContext?) {
+            for publication in feed.publications {
+                record(publication, seriesContext: seriesContext)
+            }
+            for group in feed.groups {
+                for publication in group.publications {
+                    record(publication, seriesContext: seriesContext)
+                }
+            }
+        }
 
         mutating func record(_ publication: OPDSPublication, seriesContext: SeriesContext?) {
             let key = publication.id
@@ -296,14 +310,7 @@ public struct OPDSAdapter: Sendable {
                 break
             }
 
-            for publication in feed.publications {
-                state.record(publication, seriesContext: seriesContext)
-            }
-            for group in feed.groups {
-                for publication in group.publications {
-                    state.record(publication, seriesContext: seriesContext)
-                }
-            }
+            state.recordPublications(from: feed, seriesContext: seriesContext)
 
             accumulatedNavigation.append(contentsOf: feed.navigation)
             accumulatedGroups.append(contentsOf: feed.groups)
@@ -311,28 +318,182 @@ public struct OPDSAdapter: Sendable {
             currentURL = feed.nextURL
         }
 
-        guard depth < maxDepth, state.fetchedFeedCount < maxFeeds else {
+        try await crawlChildren(
+            navigation: accumulatedNavigation,
+            groups: accumulatedGroups,
+            depth: depth,
+            parentSeriesContext: seriesContext,
+            authHeader: authHeader,
+            state: &state
+        )
+    }
+
+    private struct ChildFirstPageResult: Sendable {
+        let index: Int
+        let feed: OPDSFeed?
+    }
+
+    private func crawlChildren(
+        navigation: [OPDSLink],
+        groups: [OPDSGroup],
+        depth: Int,
+        parentSeriesContext: SeriesContext?,
+        authHeader: String?,
+        state: inout CrawlState
+    ) async throws {
+        guard depth < maxDepth, maxPagesPerFeed > 0, state.fetchedFeedCount < maxFeeds else {
             return
         }
 
         let children = selectNavigationTargets(
-            navigation: accumulatedNavigation,
-            groups: accumulatedGroups,
+            navigation: navigation,
+            groups: groups,
             depth: depth,
             visited: state.visitedURLs
         )
+        guard !children.isEmpty else {
+            return
+        }
 
-        for target in children {
+        var fetchedByIndex: [Int: OPDSFeed] = [:]
+        var nextChildIndex = 0
+
+        try await withThrowingTaskGroup(of: ChildFirstPageResult.self) { group in
+            var inFlight = 0
+            while inFlight < Self.maxChildCrawlConcurrency {
+                try Task.checkCancellation()
+                guard let next = reserveNextChild(
+                    children: children,
+                    nextIndex: &nextChildIndex,
+                    state: &state
+                ) else {
+                    break
+                }
+                inFlight += 1
+                group.addTask {
+                    try await self.fetchChildFirstPage(
+                        index: next.index,
+                        url: next.target.url,
+                        authHeader: authHeader
+                    )
+                }
+            }
+
+            while let result = try await group.next() {
+                inFlight -= 1
+                if let feed = result.feed {
+                    fetchedByIndex[result.index] = feed
+                }
+                try Task.checkCancellation()
+                if let next = reserveNextChild(
+                    children: children,
+                    nextIndex: &nextChildIndex,
+                    state: &state
+                ) {
+                    inFlight += 1
+                    group.addTask {
+                        try await self.fetchChildFirstPage(
+                            index: next.index,
+                            url: next.target.url,
+                            authHeader: authHeader
+                        )
+                    }
+                }
+            }
+        }
+
+        for index in children.indices {
             try Task.checkCancellation()
-            guard state.fetchedFeedCount < maxFeeds else { break }
-            try await crawlFeed(
-                url: target.url,
+            guard let firstFeed = fetchedByIndex[index] else { continue }
+            let target = children[index]
+            let childSeriesContext = target.seriesContext ?? parentSeriesContext
+
+            state.recordPublications(from: firstFeed, seriesContext: childSeriesContext)
+
+            var accumulatedNavigation = firstFeed.navigation
+            var accumulatedGroups = firstFeed.groups
+            var currentURL = firstFeed.nextURL
+            var pagesFetched = 1
+
+            while let pageURL = currentURL,
+                  pagesFetched < maxPagesPerFeed,
+                  state.fetchedFeedCount < maxFeeds
+            {
+                try Task.checkCancellation()
+
+                let canonical = Self.canonicalURLKey(pageURL)
+                guard state.visitedURLs.insert(canonical).inserted else {
+                    break
+                }
+                state.fetchedFeedCount += 1
+                pagesFetched += 1
+
+                let pageFeed: OPDSFeed
+                do {
+                    let fetched = try await detectAndFetchFeed(url: pageURL, authHeader: authHeader)
+                    pageFeed = fetched.feed
+                } catch OPDSError.unauthorized {
+                    throw OPDSError.unauthorized
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    throw urlError
+                } catch {
+                    break
+                }
+
+                state.recordPublications(from: pageFeed, seriesContext: childSeriesContext)
+                accumulatedNavigation.append(contentsOf: pageFeed.navigation)
+                accumulatedGroups.append(contentsOf: pageFeed.groups)
+                currentURL = pageFeed.nextURL
+            }
+
+            try await crawlChildren(
+                navigation: accumulatedNavigation,
+                groups: accumulatedGroups,
                 depth: depth + 1,
-                seriesContext: target.seriesContext ?? seriesContext,
-                isRoot: false,
+                parentSeriesContext: childSeriesContext,
                 authHeader: authHeader,
                 state: &state
             )
+        }
+    }
+
+    private func reserveNextChild(
+        children: [NavigationTarget],
+        nextIndex: inout Int,
+        state: inout CrawlState
+    ) -> (index: Int, target: NavigationTarget)? {
+        while nextIndex < children.count, state.fetchedFeedCount < maxFeeds {
+            let index = nextIndex
+            nextIndex += 1
+            let target = children[index]
+            let canonical = Self.canonicalURLKey(target.url)
+            if state.visitedURLs.insert(canonical).inserted {
+                state.fetchedFeedCount += 1
+                return (index, target)
+            }
+        }
+        return nil
+    }
+
+    private func fetchChildFirstPage(
+        index: Int,
+        url: URL,
+        authHeader: String?
+    ) async throws -> ChildFirstPageResult {
+        try Task.checkCancellation()
+        do {
+            let fetched = try await detectAndFetchFeed(url: url, authHeader: authHeader)
+            return ChildFirstPageResult(index: index, feed: fetched.feed)
+        } catch OPDSError.unauthorized {
+            throw OPDSError.unauthorized
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw urlError
+        } catch {
+            return ChildFirstPageResult(index: index, feed: nil)
         }
     }
 
@@ -468,6 +629,7 @@ public struct OPDSAdapter: Sendable {
         for item in collected {
             let pub = item.publication
             let volumeNumber = pub.series?.position ?? Self.extractVolumeNumber(from: pub.title)
+            let volumeID = "\(sourceID):vol:\(pub.id)"
             let seriesID: String
 
             if let seriesInfo = pub.series, !seriesInfo.name.isEmpty {
@@ -481,6 +643,9 @@ public struct OPDSAdapter: Sendable {
                     fallbackCoverURL: pub.coverURL,
                     volumeNumber: volumeNumber,
                     updatedAt: pub.updatedAt,
+                    itemKind: .series,
+                    editionCount: 1,
+                    standaloneVolumeID: nil,
                     seriesList: &seriesList,
                     seriesIndexByKey: &seriesIndexByKey,
                     hasExplicitSeriesCover: &hasExplicitSeriesCover,
@@ -497,6 +662,9 @@ public struct OPDSAdapter: Sendable {
                     fallbackCoverURL: pub.coverURL,
                     volumeNumber: volumeNumber,
                     updatedAt: pub.updatedAt,
+                    itemKind: .series,
+                    editionCount: 1,
+                    standaloneVolumeID: nil,
                     seriesList: &seriesList,
                     seriesIndexByKey: &seriesIndexByKey,
                     hasExplicitSeriesCover: &hasExplicitSeriesCover,
@@ -513,6 +681,9 @@ public struct OPDSAdapter: Sendable {
                     fallbackCoverURL: pub.coverURL,
                     volumeNumber: volumeNumber,
                     updatedAt: pub.updatedAt,
+                    itemKind: .book,
+                    editionCount: 1,
+                    standaloneVolumeID: volumeID,
                     seriesList: &seriesList,
                     seriesIndexByKey: &seriesIndexByKey,
                     hasExplicitSeriesCover: &hasExplicitSeriesCover,
@@ -520,7 +691,6 @@ public struct OPDSAdapter: Sendable {
                 )
             }
 
-            let volumeID = "\(sourceID):vol:\(pub.id)"
             let mediaKind = pub.mediaKind
             let editionKey = "default"
             let primaryAcq = pub.primaryAcquisitionLink
@@ -565,6 +735,9 @@ public struct OPDSAdapter: Sendable {
         fallbackCoverURL: URL?,
         volumeNumber: Double?,
         updatedAt: Date?,
+        itemKind: CatalogItemKind,
+        editionCount: Int,
+        standaloneVolumeID: String?,
         seriesList: inout [Series],
         seriesIndexByKey: inout [String: Int],
         hasExplicitSeriesCover: inout Set<String>,
@@ -572,6 +745,11 @@ public struct OPDSAdapter: Sendable {
     ) -> String {
         if let idx = seriesIndexByKey[key] {
             seriesList[idx].volumeCount += 1
+            seriesList[idx].editionCount += max(1, editionCount)
+            if seriesList[idx].volumeCount > 1 {
+                seriesList[idx].itemKind = .series
+                seriesList[idx].standaloneVolumeID = nil
+            }
             if let explicitCoverURL, !hasExplicitSeriesCover.contains(key) {
                 seriesList[idx].coverURL = explicitCoverURL
                 hasExplicitSeriesCover.insert(key)
@@ -613,7 +791,10 @@ public struct OPDSAdapter: Sendable {
             coverURL: initialCover,
             volumeCount: 1,
             unreadCount: 0,
-            updatedAt: updatedAt ?? Date()
+            updatedAt: updatedAt ?? Date(),
+            itemKind: itemKind,
+            editionCount: max(1, editionCount),
+            standaloneVolumeID: standaloneVolumeID
         )
         seriesIndexByKey[key] = seriesList.count
         seriesList.append(series)
