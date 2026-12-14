@@ -9,8 +9,8 @@
 //! none of the cross-work data — collections, tags, external ids, users, read
 //! history — so somebody who exported their library still needs this.
 //!
-//! **Restore is out of band** (C4 §5; nothing here does one), by the README's
-//! steps, which move the `-wal` and `-shm` aside and give the server's owner.
+//! **Restore is out of band** (C4 §5; nothing here does one), by the steps in
+//! `docs/guide/backups.md`, which move the `-wal` and `-shm` aside and give the server's owner.
 //!
 //! **The open takes one before every migration** (O263), tagged `-before-v<N>`
 //! for the version it migrates to, or `-before-haiyaku-v<N>` for haiyaku's when

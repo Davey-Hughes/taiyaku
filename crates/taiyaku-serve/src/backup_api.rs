@@ -9,7 +9,7 @@
 //! face, look like "the admin screen hands out the password file".
 //!
 //! **No restore route.** C4 §5 puts restore deliberately out of band, by the
-//! README's steps, because a restore through a running server would have to
+//! steps in `docs/guide/backups.md`, because a restore through a running server would have to
 //! quiesce every writer in the process, and the value of that over "stop the
 //! server" is not worth the failure modes it introduces.
 //!

@@ -230,7 +230,7 @@ fn paged_formats_are_the_readable_ones_less_reflowable_books() {
 #[test]
 fn a_plain_zip_is_a_zip_whatever_it_is_called() {
     let dir = tempdir();
-    // Named .cbr, and README records that this happens constantly.
+    // Named .cbr, and docs/guide/files.md records that this happens constantly.
     let path = zip_with(dir.path(), "volume.cbr", &[("001.jpg", b"x")]);
     assert_eq!(sniff(&path), Ok(Format::Zip));
     assert_eq!(Format::Zip.token(), Some("zip"));

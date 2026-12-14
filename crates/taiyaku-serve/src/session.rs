@@ -402,7 +402,7 @@ pub(crate) fn origin_is_acceptable(
 /// writes `X-Forwarded-Host` for nobody by default and forwards an unrecognised
 /// client header of the same name straight through, so naming a proxy with
 /// `--trusted-proxy` while it writes nothing lets a client choose the authority
-/// its own `Origin` is compared against. `README.md` states the three
+/// its own `Origin` is compared against. `docs/guide/server.md` states the
 /// `proxy_set_header` lines; there is nothing here that can enforce them, which
 /// is why they are written down rather than assumed.
 pub(crate) fn effective_host(

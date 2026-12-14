@@ -6,7 +6,7 @@
  * line, since they are the one a person must not miss before pressing; the
  * other three are behind "How backups work":
  *
- * - **Restore is out of band**, by the README's steps, `-wal` and `-shm` moved
+ * - **Restore is out of band**, by the steps in `docs/guide/backups.md`, `-wal` and `-shm` moved
  *   aside. C4 §5 declines an in-server restore, so there is no button and the
  *   screen says what to do instead of leaving a person hunting for one.
  * - **A backup is the whole database, password hashes included.**
@@ -187,7 +187,8 @@ export function Backup() {
               a running server would have to quiesce every writer in the
               process, and that is not worth the failure modes it brings. One
               taken before a migration needs an image from before it as well;
-              the README’s “Running it on a server” gives the steps.
+              “Rolling back across a migration” in the repository’s
+              docs/guide/server.md gives the steps.
             </p>
             <p>
               <strong>A sidecar export is not a backup.</strong> It writes five
