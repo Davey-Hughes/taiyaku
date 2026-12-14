@@ -2455,6 +2455,60 @@ describe('the library screen', () => {
     ])
   })
 
+  it('passes the opening edition author or work author to a coverless continue card', async () => {
+    vi.mocked(library.home).mockResolvedValue({
+      continuing: [
+        work({
+          slug: 'edition-author-v01',
+          title: 'Edition Author',
+          author: 'Work Author',
+          opens: 'en',
+          editions: [
+            {
+              key: 'en',
+              label: 'En',
+              members: 1,
+              pages: 10,
+              missing: 0,
+              cover: null,
+              author: 'Opening Edition Author',
+            },
+          ],
+        }),
+        work({
+          slug: 'work-author-v01',
+          title: 'Work Fallback',
+          author: 'Work Author',
+          opens: 'raw',
+          editions: [
+            {
+              key: 'raw',
+              label: 'Raw',
+              members: 1,
+              pages: 10,
+              missing: 0,
+              cover: null,
+            },
+          ],
+        }),
+      ],
+      added: [],
+      read: [],
+    })
+    const host = await show()
+    const cards = [...host.querySelectorAll('[data-testid="continue"] li')]
+    expect(
+      cards.map((card) => ({
+        title: card.querySelector('.cover-missing-title')?.textContent ?? null,
+        author:
+          card.querySelector('.cover-missing-author')?.textContent ?? null,
+      })),
+    ).toEqual([
+      { title: 'Edition Author', author: 'Opening Edition Author' },
+      { title: 'Work Fallback', author: 'Work Author' },
+    ])
+  })
+
   it('says which volume a continue card is, and nothing where it has no number', async () => {
     vi.mocked(library.home).mockResolvedValue({
       continuing: [

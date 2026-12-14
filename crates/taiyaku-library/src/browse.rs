@@ -176,6 +176,8 @@ pub struct SeriesCard {
     /// `library` narrows; `None` when no edition of the series holds a member
     /// that access may see.
     pub cover: Option<CoverTarget>,
+    /// The primary author of the series' cover edition, when known.
+    pub author: Option<String>,
 }
 
 /// One edition of one work, as a series page or a work page shows it.
@@ -197,6 +199,8 @@ pub struct EditionCard {
     /// Whether this edition is a reflowable EPUB, read as text rather than as
     /// pages. Its `pages` then counts text blocks. See [`books_among`].
     pub book: bool,
+    /// The primary author declared by this edition's book, when known.
+    pub author: Option<String>,
 }
 
 /// One work, with only the editions this caller may see.
@@ -242,6 +246,9 @@ pub struct WorkCard {
     /// **any** edition: [`SeriesCard::unread`]'s question asked of one work,
     /// so the `Unread` chip can ask it of a work in no series.
     pub unread: bool,
+    /// The primary author of the `opens` edition (falling back to the first
+    /// edition with an author), when known.
+    pub author: Option<String>,
 }
 
 /// One edition pair's alignment, as §3's panel shows it.
@@ -621,31 +628,39 @@ fn aligned_clause(access: &Access, account: &Access) -> String {
 /// NULL when no edition of the series holds a member the caller may see.
 ///
 /// **One ordering for both of [`cover_work`]'s steps.** Only editions with a
-/// visible member are ranked, so a hand-set cover the grant hides is not a
-/// candidate; the hand-set work's editions rank first, then the works in
-/// [`SERIES_ORDER`], the chapter entry standing as the cover only where no
-/// other work can. [`series`] and [`cover_target`] both read this, so for one
-/// access the grid and the `307` cannot choose different covers; a grid
-/// narrowed by `library` reads a narrower access, and its cover can differ.
+/// visible member are ranked, so a hidden hand-set cover is excluded; the
+/// hand-set work ranks first, then editions whose first paged visible member
+/// is not a known-coverless EPUB, then [`SERIES_ORDER`], the chapter entry
+/// standing as cover only where no other work can. [`series`] and
+/// [`cover_target`] both read this so grid and `307` agree for one access (`library` narrows it).
 ///
 /// Within the work, an edition holding no chapter comes before key order, so
 /// a chapter joined to a volume by name never stands for the volume's own
 /// file (Delivery 3). The derive writes one `copy_chapter` to every member of
 /// an edition, so any member answers for it, whatever the grant.
 ///
-/// Requires `s` in scope where the caller has no `cs`, `w`, `e` or `m`, since
-/// it names its own. Contributes one [`member_clause`] group. The `ORDER BY`
-/// reads its own `series cs`: SQLite 3.40 cannot resolve an outer column in a
-/// subquery's `ORDER BY` and refuses the statement with `no such column`.
+/// Requires `s` in scope without `cs`, `w`, `e`, or `m`, and binds
+/// [`cover_edition_bound`]'s two groups. The `ORDER BY` reads its own
+/// `series cs`: SQLite 3.40 fails with `no such column` on an outer column there.
 fn cover_edition(access: &Access) -> String {
     let joined = member_clause(access);
+    let fm_scan = member_scan_for("fm", "fr", "fse");
+    let fm_seen = member_clause_for("fm", access);
+    let coverless = known_coverless_epub("fse");
     format!(
         "(SELECT e.id FROM series cs
            JOIN work w ON w.series_id = cs.id AND w.missing_since IS NULL
            JOIN edition e ON e.work_id = w.id
           WHERE cs.id = s.id
             AND EXISTS (SELECT 1 FROM member m WHERE m.edition_id = e.id{joined})
-          ORDER BY (w.id IS cs.cover_work_id) DESC, {SERIES_ORDER},
+          ORDER BY (w.id IS cs.cover_work_id) DESC,
+                   COALESCE((SELECT {coverless}
+                               FROM member fm
+                               {fm_scan}
+                              WHERE fm.edition_id = e.id AND fm.pages > 0{fm_seen}
+                              ORDER BY fm.ordinal
+                              LIMIT 1), 0),
+                   {SERIES_ORDER},
                    EXISTS (SELECT 1 FROM member cm
                             WHERE cm.edition_id = e.id AND cm.copy_chapter = 1),
                    e.key
@@ -653,29 +668,52 @@ fn cover_edition(access: &Access) -> String {
     )
 }
 
-/// The `sha256` and the path of the member holding edition `alias`'s page 0
-/// as `account` is served it, as two scalar subqueries, NULL when none it sees
-/// holds a page; `(edition_id, ordinal)` is unique, so both name one member.
+/// The root ids bound by [`cover_edition`], in text order.
+fn cover_edition_bound(access: &Access) -> impl Iterator<Item = i64> + '_ {
+    access.bound().iter().chain(access.bound()).copied()
+}
+
+/// The `sha256` and path of `alias`'s page 0 member under `account` as two
+/// scalar subqueries: NULL if none has pages or it is a known-coverless
+/// EPUB (`(edition_id, ordinal)` is unique, so both name one member).
 ///
-/// The page routes narrow an edition to the members `account` sees (spec
-/// §3.8) and locate page 0 in the first that holds pages, so a version read
-/// past the grant would name bytes the thumbnail route does not send, which
-/// it then serves without `COVER_CACHE_CONTROL`. `account` is the caller's
-/// grant, never a listing's library, which the route does not know.
+/// Page routes narrow to `account`'s members (spec §3.8) and take page 0
+/// from the first with pages; otherwise the version read would name bytes the
+/// route does not send and serve without `COVER_CACHE_CONTROL`. `account` is
+/// the caller's grant, never a listing's library, which the route ignores.
 fn page_zero_member(alias: &str, account: &Access) -> String {
     // `member_clause`'s rule: `Access::Every` adds no SQL, any other one
     // `Access::bound` group, here one per column. `pm`, not `m`:
     // `editions_by_work` has a `member m` in scope (see `root_clause`).
     // `alias` is always a literal.
+    let scan = member_scan_for("pm", "pr", "pse");
+    let coverless = known_coverless_epub("pse");
     let seen = member_clause_for("pm", account);
     let column = |name: &str| {
         format!(
-            "(SELECT pm.{name} FROM member pm
+            "(SELECT CASE WHEN {coverless} THEN NULL ELSE pm.{name} END
+                FROM member pm
+                {scan}
                WHERE pm.edition_id = {alias}.id AND pm.pages > 0{seen}
                ORDER BY pm.ordinal LIMIT 1)"
         )
     };
     format!("{}, {}", column("sha256"), column("path"))
+}
+
+/// The first non-null `scan_entry.author` on edition `alias`'s visible members
+/// under `account`, in ordinal order. Contributes one `account.bound()` group.
+fn edition_author(alias: &str, account: &Access) -> String {
+    let scan = member_scan_for("am", "ar", "ase");
+    let seen = member_clause_for("am", account);
+    format!(
+        "(SELECT ase.author
+            FROM member am
+            {scan}
+           WHERE am.edition_id = {alias}.id AND ase.author IS NOT NULL{seen}
+           ORDER BY am.ordinal
+           LIMIT 1)"
+    )
 }
 
 /// A series' display title, the rule [`series`] documents, over `series s`
@@ -734,11 +772,12 @@ fn series_cards(
     let clause = root_clause(access);
     let cover = cover_edition(access);
     let page = page_zero_member("ce", account);
+    let author = edition_author("ce", account);
     // Placeholders bind in text order, all anonymous — `account`'s directory
-    // list twice, the `aligned` count's, the listed one, `user_id`, and the
-    // listed one again:
+    // list twice for `{page}`, once for `{author}`, the `aligned` count's,
+    // the listed one, `user_id`, and `cover_edition_bound` twice for `{cover}`:
     //
-    //   0. the cover's two `{page}` columns, first in the outer `SELECT` list;
+    //   0. the cover's two `{page}` columns and `{author}`, first in the outer `SELECT` list;
     //   1. the `aligned` count's [`pair_bound`], in the inner `SELECT` list;
     //   2. the edition join's `{clause}`;
     //   3. `user_id`, in the progress join below;
@@ -761,7 +800,7 @@ fn series_cards(
     // `COUNT(DISTINCT …)` everywhere else would hide.
     let sql = format!(
         "SELECT g.id, g.title, g.works, g.editions, g.aligned, s.cover_work_id, g.added,
-                g.unread, cw.id, cw.slug, ce.key, {page}
+                g.unread, cw.id, cw.slug, ce.key, {page}, {author}
            FROM (SELECT s.id AS id,
                         {SERIES_TITLE} AS title,
                         COUNT(DISTINCT w.id) AS works,
@@ -782,10 +821,11 @@ fn series_cards(
     );
     let mut params: Vec<i64> = account.bound().to_vec();
     params.extend(account.bound().iter().copied());
+    params.extend(account.bound().iter().copied());
     params.extend(pair_bound(access, account));
     params.extend(access.bound().iter().copied());
     params.push(user_id);
-    params.extend(access.bound().iter().copied());
+    params.extend(cover_edition_bound(access));
 
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the series listing: {e}"))?;
     let rows = stmt
@@ -800,6 +840,7 @@ fn series_cards(
                 added: row.get(6)?,
                 unread: row.get(7)?,
                 cover: cover_at(row, 8)?,
+                author: row.get(13)?,
             })
         })
         .map_err(|e| format!("listing series: {e}"))?;
@@ -881,6 +922,7 @@ fn editions_by_work(
                     page_zero_sha256: row.get(6)?,
                     page_zero_path: row.get(7)?,
                     book: false,
+                    author: None,
                 },
             ))
         })
@@ -890,17 +932,40 @@ fn editions_by_work(
 
     let edition_ids: Vec<i64> = rows.iter().map(|(_, id, _)| *id).collect();
     let missing = missing_by_edition(conn, account, &edition_ids)?;
-    let books = books_among(conn, &edition_ids)?;
+    let mut meta_by_edition = edition_meta_among(conn, account, &edition_ids)?;
 
     let mut by_work: HashMap<i64, Vec<EditionCard>> = HashMap::new();
     for (work_id, edition_id, card) in rows {
+        let (book, coverless, author) = meta_by_edition
+            .remove(&edition_id)
+            .map_or((false, false, None), |m| {
+                (m.book, m.coverless.unwrap_or(false), m.author)
+            });
+        let (page_zero_sha256, page_zero_path) = if coverless {
+            (None, None)
+        } else {
+            (card.page_zero_sha256, card.page_zero_path)
+        };
         by_work.entry(work_id).or_default().push(EditionCard {
             missing: missing.get(&edition_id).copied().unwrap_or(0),
-            book: books.contains(&edition_id),
+            page_zero_sha256,
+            page_zero_path,
+            book,
+            author,
             ..card
         });
     }
     Ok(by_work)
+}
+
+/// The scan row for the exact path of member `member` under its source root.
+fn member_scan_for(member: &str, root: &str, scan: &str) -> String {
+    format!(
+        "LEFT JOIN root {root} ON {root}.id = {member}.root_id
+         LEFT JOIN scan_entry {scan}
+           ON {scan}.root_id  = {member}.root_id
+          AND {scan}.rel_path = ltrim(substr({member}.path, length({root}.path) + 1), '/')"
+    )
 }
 
 /// The scan row for the exact path of member `m` under its source root.
@@ -910,6 +975,92 @@ pub(crate) const MEMBER_SCAN: &str = "
       ON se.root_id  = m.root_id
      AND se.rel_path = ltrim(substr(m.path, length(r.path) + 1), '/')";
 
+/// SQL predicate matching a `scan_entry` alias for a recounted reflowable EPUB
+/// with no built-in raster cover.
+///
+/// Checking `counted_by IS NOT NULL` prevents pre-recount EPUB rows from being
+/// classified as coverless before the post-migration recount fills `cover_entry`.
+fn known_coverless_epub(scan: &str) -> String {
+    let epub = taiyaku_read::Format::EpubReflow
+        .token()
+        .unwrap_or("epub-reflow");
+    format!(
+        "{scan}.format = '{epub}' AND {scan}.counted_by IS NOT NULL AND {scan}.cover_entry IS NULL"
+    )
+}
+
+struct EditionMeta {
+    book: bool,
+    coverless: Option<bool>,
+    author: Option<String>,
+}
+
+/// Batched scan metadata (`book`, first paged visible member's `coverless`,
+/// first non-null `author`) per edition in `edition_ids`, restricted to `access`.
+fn edition_meta_among(
+    conn: &Connection,
+    access: &Access,
+    edition_ids: &[i64],
+) -> Result<HashMap<i64, EditionMeta>, String> {
+    if edition_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let coverless = known_coverless_epub("se");
+    let members = member_clause(access);
+    let sql = format!(
+        "SELECT m.edition_id,
+                COALESCE(se.format = ?, 0),
+                m.pages > 0,
+                COALESCE({coverless}, 0),
+                se.author
+           FROM member m
+           {MEMBER_SCAN}
+          WHERE m.edition_id IN ({}){members}
+          ORDER BY m.edition_id, m.ordinal",
+        holes(edition_ids.len())
+    );
+    let token = taiyaku_read::Format::EpubReflow.token();
+    let mut params: Vec<&dyn rusqlite::ToSql> =
+        Vec::with_capacity(1 + edition_ids.len() + access.bound().len());
+    params.push(&token);
+    params.extend(edition_ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+    params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
+
+    let mut stmt =
+        prepare(conn, &sql).map_err(|e| format!("preparing the edition metadata listing: {e}"))?;
+    let rows = stmt
+        .query_map(params.as_slice(), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|e| format!("listing edition metadata: {e}"))?;
+    let mut out: HashMap<i64, EditionMeta> = HashMap::new();
+    for row in rows {
+        let (edition_id, is_book, has_pages, is_coverless, author) =
+            row.map_err(|e| format!("reading edition metadata: {e}"))?;
+        let entry = out.entry(edition_id).or_insert(EditionMeta {
+            book: false,
+            coverless: None,
+            author: None,
+        });
+        if is_book {
+            entry.book = true;
+        }
+        if entry.coverless.is_none() && has_pages {
+            entry.coverless = Some(is_coverless);
+        }
+        if entry.author.is_none() && author.is_some() {
+            entry.author = author;
+        }
+    }
+    Ok(out)
+}
+
 /// The editions among `edition_ids` whose members were walked as reflowable
 /// EPUBs, read back from `scan_entry` as [`missing_by_edition`] reads, since
 /// a member row holds no format (O69).
@@ -918,27 +1069,32 @@ pub(crate) const MEMBER_SCAN: &str = "
 ///
 /// Returns an error if SQLite fails.
 pub fn books_among(conn: &Connection, edition_ids: &[i64]) -> Result<HashSet<i64>, String> {
-    if edition_ids.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let sql = format!(
-        "SELECT DISTINCT m.edition_id
-           FROM member m
-           {MEMBER_SCAN}
-           WHERE m.edition_id IN ({}) AND se.format = ?",
-        holes(edition_ids.len())
-    );
-    let mut params: Vec<&dyn rusqlite::ToSql> = edition_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::ToSql)
-        .collect();
-    let token = taiyaku_read::Format::EpubReflow.token();
-    params.push(&token);
-    let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the book listing: {e}"))?;
-    stmt.query_map(params.as_slice(), |row| row.get::<_, i64>(0))
-        .map_err(|e| format!("listing books: {e}"))?
-        .collect::<rusqlite::Result<HashSet<i64>>>()
-        .map_err(|e| format!("reading books: {e}"))
+    Ok(edition_meta_among(conn, &Access::Every, edition_ids)?
+        .into_iter()
+        .filter_map(|(id, meta)| meta.book.then_some(id))
+        .collect())
+}
+
+fn filter_edition_keys(
+    conn: &Connection,
+    work_id: i64,
+    keep: impl Fn(&EditionMeta) -> bool,
+) -> Result<HashSet<String>, String> {
+    let failed = |e: rusqlite::Error| format!("reading the editions of work {work_id}: {e}");
+    let keyed: Vec<(i64, String)> = conn
+        .prepare_cached("SELECT id, key FROM edition WHERE work_id = ?1")
+        .map_err(failed)?
+        .query_map([work_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(failed)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(failed)?;
+    let ids: Vec<i64> = keyed.iter().map(|(id, _)| *id).collect();
+    let meta = edition_meta_among(conn, &Access::Every, &ids)?;
+    Ok(keyed
+        .into_iter()
+        .filter(|(id, _)| meta.get(id).is_some_and(&keep))
+        .map(|(_, key)| key)
+        .collect())
 }
 
 /// The keys of work `work_id`'s editions that are books, as [`books_among`]
@@ -949,21 +1105,17 @@ pub fn books_among(conn: &Connection, edition_ids: &[i64]) -> Result<HashSet<i64
 ///
 /// Returns an error if SQLite fails.
 pub fn book_keys(conn: &Connection, work_id: i64) -> Result<HashSet<String>, String> {
-    let failed = |e: rusqlite::Error| format!("reading the editions of work {work_id}: {e}");
-    let keyed: Vec<(i64, String)> = conn
-        .prepare_cached("SELECT id, key FROM edition WHERE work_id = ?1")
-        .map_err(failed)?
-        .query_map([work_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .map_err(failed)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(failed)?;
-    let ids: Vec<i64> = keyed.iter().map(|(id, _)| *id).collect();
-    let books = books_among(conn, &ids)?;
-    Ok(keyed
-        .into_iter()
-        .filter(|(id, _)| books.contains(id))
-        .map(|(_, key)| key)
-        .collect())
+    filter_edition_keys(conn, work_id, |meta| meta.book)
+}
+
+/// The keys of work `work_id`'s editions whose first paged member is a
+/// recounted reflowable EPUB with no built-in raster cover.
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails.
+pub fn coverless_book_keys(conn: &Connection, work_id: i64) -> Result<HashSet<String>, String> {
+    filter_edition_keys(conn, work_id, |meta| meta.coverless.unwrap_or(false))
 }
 
 /// How many of each edition's members no longer exist on disk.
@@ -1178,6 +1330,11 @@ fn works_of(
             } else {
                 editions.first().map_or(named, |e| e.key.clone())
             };
+            let author = editions
+                .iter()
+                .find(|e| e.key == opens)
+                .and_then(|e| e.author.clone())
+                .or_else(|| editions.iter().find_map(|e| e.author.clone()));
             WorkCard {
                 id,
                 slug,
@@ -1189,6 +1346,7 @@ fn works_of(
                 pages,
                 opens,
                 unread,
+                author,
             }
         })
         .collect())
@@ -1855,7 +2013,8 @@ fn cover_target(
         .map(|r| r as &dyn rusqlite::ToSql)
         .collect();
     params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
-    params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
+    let cover_roots: Vec<i64> = cover_edition_bound(access).collect();
+    params.extend(cover_roots.iter().map(|r| r as &dyn rusqlite::ToSql));
     params.push(&series_id);
     query_row(conn, &sql, params.as_slice(), |row| cover_at(row, 0))
 }

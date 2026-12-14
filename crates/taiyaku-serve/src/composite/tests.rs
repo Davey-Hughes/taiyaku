@@ -401,3 +401,76 @@ fn the_cooldown_outlasts_the_fetch_timeout_it_guards() {
     );
     assert_eq!(DOWN_COOLDOWN, std::time::Duration::from_secs(60));
 }
+
+#[test]
+fn composite_source_cover_delegates_to_stump_or_local_cover() {
+    let tmp = crate::test_support::Fixture::new("composite-cover");
+    let work = crate::test_support::work(&tmp);
+    let root = work.path.parent().unwrap().to_path_buf();
+    let sidecar = work.sidecar();
+    let cbz_member = sidecar.editions["raw"].members[0].clone();
+
+    let logo_red = crate::test_support::solid_image([220, 40, 40], 16, 16, image::ImageFormat::Png);
+    let cover_blue =
+        crate::test_support::solid_image([40, 40, 220], 16, 24, image::ImageFormat::Jpeg);
+    crate::test_support::write_test_epub(
+        &root.join("covered.epub"),
+        "Covered",
+        None,
+        Some(&logo_red),
+        Some(("images/z_cover.jpg", &cover_blue)),
+        &["Text."],
+    );
+    crate::test_support::write_test_epub(
+        &root.join("coverless.epub"),
+        "Coverless",
+        None,
+        None,
+        None,
+        &["Text."],
+    );
+    let covered_epub = Member {
+        path: "covered.epub".into(),
+        sha256: "covered-sha".into(),
+        pages: 1,
+    };
+    let coverless_epub = Member {
+        path: "coverless.epub".into(),
+        sha256: "coverless-sha".into(),
+        pages: 1,
+    };
+
+    let fake = FakeTransport::new().on_get(
+        "/api/v2/media/book-1/page/1",
+        "image/png",
+        &png_bytes(b"from-stump"),
+    );
+    let mut resolutions = Resolutions::new();
+    resolutions.insert(cbz_member.sha256.clone(), Some("book-1".into()));
+
+    let composite = CompositeSource::new(
+        LocalLibrary,
+        Some(StumpSide::new(
+            Arc::new(fake),
+            resolutions,
+            Duration::from_secs(30),
+        )),
+    );
+
+    let stump_cover = composite
+        .cover(&root, &cbz_member)
+        .expect("stump cover")
+        .expect("some");
+    assert_eq!(stump_cover.bytes, png_bytes(b"from-stump"));
+
+    let epub_cover = composite
+        .cover(&root, &covered_epub)
+        .expect("epub cover")
+        .expect("some");
+    assert_eq!(epub_cover.bytes, cover_blue);
+
+    let epub_none = composite
+        .cover(&root, &coverless_epub)
+        .expect("coverless epub cover");
+    assert!(epub_none.is_none());
+}

@@ -10,6 +10,8 @@ import {
 } from '../src/browseModule'
 import { GateContext } from '../src/gate'
 import * as library from '../src/library'
+import { VolumeTile } from '../src/VolumeTile'
+import { useGridPanel } from '../src/volumeTile'
 import { flush, land } from './support/async'
 import { GridWithPanel } from './support/grid'
 import { mount } from './support/mount'
@@ -704,5 +706,133 @@ describe('SeriesGrid, a book’s panel', () => {
     await land()
     expect(host.querySelectorAll('.tile-panel')).toHaveLength(0)
     expect(vi.mocked(library.work)).not.toHaveBeenCalled()
+  })
+})
+
+describe('SeriesGrid and VolumeTile, missing-cover author wiring', () => {
+  it('passes s.author to <Cover /> for coverless series tiles and omits it when absent', async () => {
+    const host = await drawn([
+      seriesTile(
+        series({
+          id: 1,
+          title: 'In Search of Lost Time',
+          cover: null,
+          author: 'Marcel Proust',
+        }),
+      ),
+      seriesTile(
+        series({
+          id: 2,
+          title: 'Untitled Series',
+          cover: null,
+        }),
+      ),
+    ])
+    const tiles = [...host.querySelectorAll('ul.grid > li')]
+    expect(
+      tiles.map((li) => ({
+        title: li.querySelector('.cover-missing-title')?.textContent ?? null,
+        author: li.querySelector('.cover-missing-author')?.textContent ?? null,
+      })),
+    ).toEqual([
+      { title: 'In Search of Lost Time', author: 'Marcel Proust' },
+      { title: 'Untitled Series', author: null },
+    ])
+  })
+
+  it('passes edition author or falls back to work author for coverless book tiles', async () => {
+    const host = await drawn([
+      bookTile(
+        book({
+          slug: 'edition-author',
+          title: 'Edition Author Book',
+          author: 'Work Fallback',
+          opens: 'en',
+          editions: [
+            edition('edition-author', 'raw', {
+              cover: null,
+              author: 'Raw Author',
+            }),
+            edition('edition-author', 'en', {
+              cover: null,
+              author: 'English Translator',
+            }),
+          ],
+        }),
+      ),
+      bookTile(
+        book({
+          slug: 'work-author',
+          title: 'Work Author Book',
+          author: 'Primary Author',
+          editions: [edition('work-author', 'raw', { cover: null })],
+        }),
+      ),
+      bookTile(
+        book({
+          slug: 'no-author',
+          title: 'No Author Book',
+          editions: [edition('no-author', 'raw', { cover: null })],
+        }),
+      ),
+    ])
+    const tiles = [...host.querySelectorAll('ul.grid > li')]
+    expect(
+      tiles.map((li) => ({
+        title: li.querySelector('.cover-missing-title')?.textContent ?? null,
+        author: li.querySelector('.cover-missing-author')?.textContent ?? null,
+      })),
+    ).toEqual([
+      { title: 'Edition Author Book', author: 'English Translator' },
+      { title: 'Work Author Book', author: 'Primary Author' },
+      { title: 'No Author Book', author: null },
+    ])
+  })
+
+  it('VolumeTile forwards shown edition or leading edition/work author for coverless volumes', async () => {
+    const w = book({
+      slug: 'volume-author',
+      title: 'Volume One',
+      author: 'Series Author',
+      editions: [
+        edition('volume-author', 'raw', { cover: null, author: 'Lead Author' }),
+        edition('volume-author', 'en', { cover: null }),
+      ],
+    })
+    function Volumes() {
+      const state = useGridPanel({
+        tiles: [],
+        library: undefined,
+        onLateRefusal: () => undefined,
+      })
+      return (
+        <ul className="volumes">
+          <VolumeTile w={w} shown={w.editions[1]} eager={false} state={state} />
+          <VolumeTile w={w} shown={undefined} eager={false} state={state} />
+        </ul>
+      )
+    }
+    let host!: HTMLElement
+    await act(async () => {
+      host = mount(
+        <GateContext value={{ who: READER, signOut: () => undefined }}>
+          <BrowsePrefsContext value={browseModule.defaults}>
+            <MemoryRouter>
+              <Volumes />
+            </MemoryRouter>
+          </BrowsePrefsContext>
+        </GateContext>,
+      )
+    })
+    const tiles = [...host.querySelectorAll('ul.volumes > li')]
+    expect(
+      tiles.map((li) => ({
+        title: li.querySelector('.cover-missing-title')?.textContent ?? null,
+        author: li.querySelector('.cover-missing-author')?.textContent ?? null,
+      })),
+    ).toEqual([
+      { title: 'Volume One', author: 'Series Author' },
+      { title: 'Volume One', author: 'Lead Author' },
+    ])
   })
 })

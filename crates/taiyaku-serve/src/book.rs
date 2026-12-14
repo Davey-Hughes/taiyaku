@@ -28,6 +28,13 @@ pub(crate) fn is_book(key: &str, edition: &taiyaku_core::Edition, books: &HashSe
     edition.members.len() == 1 && books.contains(key)
 }
 
+/// Book and coverless-book edition keys of one work from SQLite.
+#[derive(Default)]
+pub(crate) struct WorkBookKeys {
+    pub(crate) books: HashSet<String>,
+    pub(crate) coverless: HashSet<String>,
+}
+
 /// The keys of `work`'s editions the library's scan read as books
 /// (`browse::book_keys`), none for a work the library holds no row for.
 pub(crate) fn books_of(
@@ -37,6 +44,44 @@ pub(crate) fn books_of(
     match crate::works::find_row(conn, work)? {
         Some(work_id) => taiyaku_library::browse::book_keys(conn, work_id),
         None => Ok(HashSet::new()),
+    }
+}
+
+fn book_keys_of(conn: &rusqlite::Connection, work: &crate::Work) -> Result<WorkBookKeys, String> {
+    match crate::works::find_row(conn, work)? {
+        Some(work_id) => Ok(WorkBookKeys {
+            books: taiyaku_library::browse::book_keys(conn, work_id)?,
+            coverless: taiyaku_library::browse::coverless_book_keys(conn, work_id)?,
+        }),
+        None => Ok(WorkBookKeys::default()),
+    }
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "the `Err` carries a `Response`, for `routes::on_the_grant`'s reason: a \
+              routing handler's refusal path, called once per request"
+)]
+async fn run_book_query<T: Send + 'static>(
+    state: &Arc<ServeState>,
+    work: &Arc<crate::Work>,
+    query: impl FnOnce(&rusqlite::Connection, &crate::Work) -> Result<T, String> + Send + 'static,
+) -> Result<T, Response> {
+    let state = Arc::clone(state);
+    let work = Arc::clone(work);
+    let id = work.id.clone();
+    match tokio::task::spawn_blocking(move || query(&state.library.read(), &work)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(why)) => Err(crate::routes::answered_and_logged(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("work `{id}`'s books could not be read"),
+            &why,
+        )),
+        Err(why) => Err(crate::routes::answered_and_logged(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("work `{id}`'s books could not be read"),
+            &why.to_string(),
+        )),
     }
 }
 
@@ -51,22 +96,21 @@ pub(crate) async fn read_books(
     state: &Arc<ServeState>,
     work: &Arc<crate::Work>,
 ) -> Result<HashSet<String>, Response> {
-    let state = Arc::clone(state);
-    let work = Arc::clone(work);
-    let id = work.id.clone();
-    match tokio::task::spawn_blocking(move || books_of(&state.library.read(), &work)).await {
-        Ok(Ok(books)) => Ok(books),
-        Ok(Err(why)) => Err(crate::routes::answered_and_logged(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("work `{id}`'s books could not be read"),
-            &why,
-        )),
-        Err(why) => Err(crate::routes::answered_and_logged(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("work `{id}`'s books could not be read"),
-            &why.to_string(),
-        )),
-    }
+    run_book_query(state, work, books_of).await
+}
+
+/// [`books_of`] and [`taiyaku_library::browse::coverless_book_keys`] in one
+/// blocking-pool trip.
+#[expect(
+    clippy::result_large_err,
+    reason = "the `Err` carries a `Response`, for `routes::on_the_grant`'s reason: a \
+              routing handler's refusal path, called once per request"
+)]
+pub(crate) async fn read_book_keys(
+    state: &Arc<ServeState>,
+    work: &Arc<crate::Work>,
+) -> Result<WorkBookKeys, Response> {
+    run_book_query(state, work, book_keys_of).await
 }
 
 /// `GET /api/works/{work}/book`: each book edition the caller sees, as text

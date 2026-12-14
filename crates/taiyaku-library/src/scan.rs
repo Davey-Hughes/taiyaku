@@ -1687,9 +1687,10 @@ fn copy_entry(
         "INSERT INTO scan_entry
              (root_id, rel_path, kind, format, size, mtime, pages, title, sha256, first_seen,
               last_seen, held_sha256, held_format, held_pages, held_title, counted_by, layout,
-              held_layout)
+              held_layout, cover_entry, held_cover_entry, author, held_author)
          SELECT ?1, ?2, kind, format, size, mtime, pages, title, sha256, first_seen, last_seen,
-                held_sha256, held_format, held_pages, held_title, counted_by, layout, held_layout
+                held_sha256, held_format, held_pages, held_title, counted_by, layout, held_layout,
+                cover_entry, held_cover_entry, author, held_author
            FROM scan_entry WHERE root_id = ?3 AND rel_path = ?4
          ON CONFLICT (root_id, rel_path) DO NOTHING",
         rusqlite::params![to, to_rel, from, rel_path],
@@ -1735,7 +1736,10 @@ fn carry_reading(
                     held_format = CASE WHEN {holds} THEN o.format ELSE o.held_format END,
                     held_pages = CASE WHEN {holds} THEN o.pages ELSE o.held_pages END,
                     held_title = CASE WHEN {holds} THEN o.title ELSE o.held_title END,
-                    held_layout = CASE WHEN {holds} THEN o.layout ELSE o.held_layout END
+                    held_layout = CASE WHEN {holds} THEN o.layout ELSE o.held_layout END,
+                    held_cover_entry = CASE WHEN {holds} THEN o.cover_entry
+                                            ELSE o.held_cover_entry END,
+                    held_author = CASE WHEN {holds} THEN o.author ELSE o.held_author END
                FROM scan_entry AS o
               WHERE n.root_id = ?1 AND n.rel_path = ?2 AND o.root_id = ?3 AND o.rel_path = ?4
                 AND n.sha256 IS NULL AND n.held_sha256 IS NULL"
@@ -3874,12 +3878,16 @@ fn record(
                 &format!(
                     "UPDATE scan_entry
                         SET format = ?3, pages = ?4, title = ?5, counted_by = ?6, layout = ?7,
+                            cover_entry = ?8, author = ?9,
                             last_seen = datetime('now'),
                             held_sha256 = CASE WHEN {holds} THEN sha256 ELSE held_sha256 END,
                             held_format = CASE WHEN {holds} THEN format ELSE held_format END,
                             held_pages = CASE WHEN {holds} THEN pages ELSE held_pages END,
                             held_title = CASE WHEN {holds} THEN title ELSE held_title END,
-                            held_layout = CASE WHEN {holds} THEN layout ELSE held_layout END
+                            held_layout = CASE WHEN {holds} THEN layout ELSE held_layout END,
+                            held_cover_entry = CASE WHEN {holds} THEN cover_entry
+                                                    ELSE held_cover_entry END,
+                            held_author = CASE WHEN {holds} THEN author ELSE held_author END
                       WHERE root_id = ?1 AND rel_path = ?2"
                 ),
                 rusqlite::params![
@@ -3890,6 +3898,8 @@ fn record(
                     resolved.title,
                     resolved.counted_by,
                     resolved.layout,
+                    resolved.cover_entry,
+                    resolved.author,
                 ],
             )
             .map_err(|e| format!("counting {} again: {e}", seen.rel_path))?;
@@ -3904,7 +3914,8 @@ fn record(
             conn.execute(
                 "UPDATE scan_entry
                     SET kind = ?3, format = ?4, size = ?5, mtime = ?6, pages = ?7,
-                        title = ?8, counted_by = ?9, layout = ?10, sha256 = NULL,
+                        title = ?8, counted_by = ?9, layout = ?10, cover_entry = ?11,
+                        author = ?12, sha256 = NULL,
                         last_seen = datetime('now'),
                         held_sha256 = COALESCE(held_sha256, sha256),
                         held_format = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
@@ -3914,7 +3925,11 @@ fn record(
                         held_title = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
                                           THEN title ELSE held_title END,
                         held_layout = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
-                                           THEN layout ELSE held_layout END
+                                           THEN layout ELSE held_layout END,
+                        held_cover_entry = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
+                                                THEN cover_entry ELSE held_cover_entry END,
+                        held_author = CASE WHEN held_sha256 IS NULL AND sha256 IS NOT NULL
+                                           THEN author ELSE held_author END
                   WHERE root_id = ?1 AND rel_path = ?2",
                 rusqlite::params![
                     root.id,
@@ -3927,6 +3942,8 @@ fn record(
                     resolved.title,
                     resolved.counted_by,
                     resolved.layout,
+                    resolved.cover_entry,
+                    resolved.author,
                 ],
             )
             .map_err(|e| format!("updating {}: {e}", seen.rel_path))?;
@@ -3936,8 +3953,8 @@ fn record(
             conn.execute(
                 "INSERT INTO scan_entry
                      (root_id, rel_path, kind, format, size, mtime, pages, title, counted_by,
-                      layout)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                      layout, cover_entry, author)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 rusqlite::params![
                     root.id,
                     seen.rel_path,
@@ -3949,6 +3966,8 @@ fn record(
                     resolved.title,
                     resolved.counted_by,
                     resolved.layout,
+                    resolved.cover_entry,
+                    resolved.author,
                 ],
             )
             .map_err(|e| format!("recording {}: {e}", seen.rel_path))?;
@@ -4026,6 +4045,8 @@ fn resolve(root: &Root, seen: &Seen) -> (Resolved, Option<String>) {
         title: count.title,
         counted_by,
         layout: count.layout,
+        cover_entry: count.cover_entry,
+        author: count.author,
     };
     (facts, uncounted)
 }
@@ -4039,6 +4060,10 @@ struct Count {
     title: Option<String>,
     /// A PDF's layout, read with its count, as [`Layout::to_column`] writes it.
     layout: Option<String>,
+    /// The resolved archive entry name of an EPUB's raster cover image, if any.
+    cover_entry: Option<String>,
+    /// The primary author it declares, a book's `dc:creator`.
+    author: Option<String>,
 }
 
 /// The [`Count`] of an entry [`due`] reads or counts again; or, for a file
@@ -4074,6 +4099,8 @@ fn pages_of(root: &Root, seen: &Seen, format: Option<&'static str>) -> Result<Co
                 pages: Some(counted.pages),
                 title: None,
                 layout: counted.layout.map(|read| Layout::of(&read).to_column()),
+                cover_entry: None,
+                author: None,
             })
         }
         // A book with no text has no count, as `member_pages` refuses an
@@ -4088,6 +4115,8 @@ fn pages_of(root: &Root, seen: &Seen, format: Option<&'static str>) -> Result<Co
                         .filter(|&blocks| blocks > 0),
                     title: book.title,
                     layout: None,
+                    cover_entry: book.cover_entry,
+                    author: book.author,
                 },
                 Err(_) => Count::default(),
             },
@@ -4138,6 +4167,10 @@ struct Resolved {
     /// A PDF's layout, read with its count, as [`Layout::to_column`] writes
     /// it; `None` for any other entry and for a count that failed.
     layout: Option<String>,
+    /// The resolved archive entry name of an EPUB's raster cover image, if any.
+    cover_entry: Option<String>,
+    /// The primary author the file declares, a book's `dc:creator`.
+    author: Option<String>,
 }
 
 /// One row `scan_entry` already holds for this root, as much of it as the

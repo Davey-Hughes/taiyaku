@@ -2422,6 +2422,7 @@ fn a_work_card_carries_the_end_of_its_range() {
         pages: 2,
         opens: "en".into(),
         unread: true,
+        author: None,
     };
     assert_eq!(
         (
@@ -2457,6 +2458,7 @@ fn a_cover_with_no_page_zero_is_null() {
         added: 7,
         unread: 1,
         cover,
+        author: None,
     };
     assert_eq!(
         super::series_json(&row(None))["cover"],
@@ -2480,6 +2482,7 @@ fn a_cover_with_no_page_zero_is_null() {
         page_zero_sha256: page.map(str::to_string),
         page_zero_path: page.map(|_| format!("w/{key}/W v01.cbz")),
         book: false,
+        author: None,
     };
     let work = WorkCard {
         id: 7,
@@ -2496,6 +2499,7 @@ fn a_cover_with_no_page_zero_is_null() {
         pages: 2,
         opens: "en".into(),
         unread: true,
+        author: None,
     };
     let editions = &super::work_json(&work)["editions"];
     assert_eq!(editions[0]["cover"], serde_json::Value::Null);
@@ -4221,4 +4225,166 @@ mod copies {
             "{work}"
         );
     }
+}
+
+#[tokio::test]
+async fn library_api_emits_author_and_null_cover_for_coverless_epub() {
+    let fixture = test_support::Fixture::new("library-api-epub-author");
+    let tree = fixture.path().join("tree");
+    let logo_red = test_support::solid_image([220, 40, 40], 64, 64, image::ImageFormat::Png);
+    let cover_blue = test_support::solid_image([40, 40, 220], 64, 96, image::ImageFormat::Jpeg);
+    test_support::write_test_epub(
+        &tree.join("Covered/Covered v01.epub"),
+        "Covered",
+        Some("Natsume Soseki"),
+        Some(&logo_red),
+        Some(("images/z_cover.jpg", &cover_blue)),
+        &["I am a cat."],
+    );
+    test_support::write_test_epub(
+        &tree.join("Coverless/Coverless v01.epub"),
+        "Coverless",
+        Some("Marcel Proust"),
+        None,
+        None,
+        &["Longtemps, je me suis couche de bonne heure."],
+    );
+    std::fs::create_dir_all(tree.join("Comic")).expect("creates comic dir");
+    let _ = taiyaku_read::test_support::cbz_pages(&tree.join("Comic"), "Comic v01.cbz", 2, 0);
+
+    let (router, state) = test_support::router_over_scanned_tree(&fixture, &tree);
+    let (coverless_series, coverless_work_id, coverless_slug, coverless_key): (
+        i64,
+        i64,
+        String,
+        String,
+    ) = {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.series_id, w.id, w.slug, e.key
+               FROM work w JOIN edition e ON e.work_id = w.id
+              WHERE w.title = 'Coverless'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("finds coverless work")
+    };
+    let (covered_series, covered_slug): (i64, String) = {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT series_id, slug FROM work WHERE title = 'Covered'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("finds covered work")
+    };
+    let (comic_series, comic_slug): (i64, String) = {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.series_id, w.slug
+               FROM work w JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id
+              WHERE m.path LIKE '%/Comic v01.cbz'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("finds comic work")
+    };
+    {
+        let conn = state.library.conn();
+        conn.execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+             VALUES (1, ?1, ?2, 0, '2026-12-14T00:00:00Z')",
+            rusqlite::params![coverless_work_id, coverless_key],
+        )
+        .expect("seeds progress for /home continuing");
+    }
+
+    let tag = crate::cover::render_tag("Coverless v01.epub").expect("epub tag");
+
+    let home = get_json(&router, "/api/library/home").await;
+    let continuing = home["continuing"].as_array().expect("continuing");
+    let cont_coverless = continuing
+        .iter()
+        .find(|w| w["slug"] == coverless_slug)
+        .expect("coverless in continuing");
+    assert_eq!(cont_coverless["author"], "Marcel Proust");
+    assert_eq!(cont_coverless["editions"][0]["author"], "Marcel Proust");
+    assert_eq!(
+        cont_coverless["editions"][0]["cover"],
+        serde_json::Value::Null
+    );
+
+    let added = home["added"].as_array().expect("added");
+    let added_covered = added
+        .iter()
+        .find(|w| w["slug"] == covered_slug)
+        .expect("covered in added");
+    assert_eq!(added_covered["author"], "Natsume Soseki");
+    assert_eq!(added_covered["editions"][0]["author"], "Natsume Soseki");
+    let covered_url = added_covered["editions"][0]["cover"]
+        .as_str()
+        .expect("covered cover url");
+    assert!(
+        covered_url.contains("?v=") && covered_url.ends_with(&format!("-{tag}")),
+        "{covered_url}"
+    );
+    let added_comic = added
+        .iter()
+        .find(|w| w["slug"] == comic_slug)
+        .expect("comic in added");
+    assert_eq!(added_comic.get("author"), None);
+    assert_eq!(added_comic["editions"][0].get("author"), None);
+
+    let grid = get_json(&router, "/api/library/series").await;
+    let series = grid["series"].as_array().expect("series");
+    let grid_coverless = series
+        .iter()
+        .find(|s| s["id"] == coverless_series)
+        .expect("coverless series");
+    assert_eq!(grid_coverless["author"], "Marcel Proust");
+    assert_eq!(grid_coverless["cover"], serde_json::Value::Null);
+    let grid_covered = series
+        .iter()
+        .find(|s| s["id"] == covered_series)
+        .expect("covered series");
+    assert_eq!(grid_covered["author"], "Natsume Soseki");
+    assert!(
+        grid_covered["cover"]
+            .as_str()
+            .is_some_and(|c| c.ends_with(&format!("-{tag}"))),
+        "{}",
+        grid_covered["cover"]
+    );
+    let grid_comic = series
+        .iter()
+        .find(|s| s["id"] == comic_series)
+        .expect("comic series");
+    assert_eq!(grid_comic.get("author"), None);
+
+    let one = get_json(&router, &format!("/api/library/series/{coverless_series}")).await;
+    assert_eq!(one["series"]["author"], "Marcel Proust");
+    assert_eq!(one["series"]["cover"], serde_json::Value::Null);
+    assert_eq!(one["works"][0]["author"], "Marcel Proust");
+    assert_eq!(one["works"][0]["editions"][0]["author"], "Marcel Proust");
+    assert_eq!(
+        one["works"][0]["editions"][0]["cover"],
+        serde_json::Value::Null
+    );
+
+    let work = get_json(&router, &format!("/api/library/works/{coverless_slug}")).await;
+    assert_eq!(work["author"], "Marcel Proust");
+    assert_eq!(work["editions"][0]["author"], "Marcel Proust");
+    assert_eq!(work["editions"][0]["cover"], serde_json::Value::Null);
+
+    let search = get_json(&router, "/api/library/search?q=Coverless").await;
+    assert_eq!(search["series"][0]["author"], "Marcel Proust");
+    assert_eq!(search["series"][0]["cover"], serde_json::Value::Null);
+
+    let cover_resp = get(
+        &router,
+        &format!("/api/library/series/{coverless_series}/cover"),
+    )
+    .await;
+    assert_eq!(cover_resp.status(), axum::http::StatusCode::NOT_FOUND);
 }

@@ -69,7 +69,29 @@ pub(crate) async fn on_the_library(
 
 /// One work as the browse screens render it.
 fn work_json(w: &browse::WorkCard) -> serde_json::Value {
-    serde_json::json!({
+    let editions: Vec<serde_json::Value> = w
+        .editions
+        .iter()
+        .map(|e| {
+            let mut obj = serde_json::json!({
+                "key": e.key,
+                "label": e.label,
+                "members": e.members,
+                "pages": e.pages,
+                "missing": e.missing,
+                "book": e.book,
+                "cover": e.page_zero_sha256.as_deref().map(|sha256| {
+                    let tag = e.page_zero_path.as_deref().and_then(crate::cover::render_tag);
+                    cover_address(&w.slug, &e.key, sha256, tag.as_deref())
+                }),
+            });
+            if let Some(author) = &e.author {
+                obj["author"] = serde_json::json!(author);
+            }
+            obj
+        })
+        .collect();
+    let mut obj = serde_json::json!({
         "id": w.id,
         "slug": w.slug,
         "title": w.title,
@@ -82,19 +104,12 @@ fn work_json(w: &browse::WorkCard) -> serde_json::Value {
         // `unreadable` asks about this edition rather than about all of them.
         "opens": w.opens,
         "unread": w.unread,
-        "editions": w.editions.iter().map(|e| serde_json::json!({
-            "key": e.key,
-            "label": e.label,
-            "members": e.members,
-            "pages": e.pages,
-            "missing": e.missing,
-            "book": e.book,
-            "cover": e.page_zero_sha256.as_deref().map(|sha256| {
-                let tag = e.page_zero_path.as_deref().and_then(crate::cover::render_tag);
-                cover_address(&w.slug, &e.key, sha256, tag.as_deref())
-            }),
-        })).collect::<Vec<_>>(),
-    })
+        "editions": editions,
+    });
+    if let Some(author) = &w.author {
+        obj["author"] = serde_json::json!(author);
+    }
+    obj
 }
 
 /// `/api/works/{work}/{edition}/pages/0/thumb?v=…`, each segment and the
@@ -137,7 +152,7 @@ fn uri_component(text: &str) -> String {
 
 /// One series tile.
 fn series_json(s: &browse::SeriesCard) -> serde_json::Value {
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "id": s.id,
         "title": s.title,
         "works": s.works,
@@ -154,7 +169,11 @@ fn series_json(s: &browse::SeriesCard) -> serde_json::Value {
                 .as_deref()
                 .map(|sha256| cover_address(&cover.slug, &cover.edition, sha256, tag.as_deref()))
         }),
-    })
+    });
+    if let Some(author) = &s.author {
+        obj["author"] = serde_json::json!(author);
+    }
+    obj
 }
 
 /// The optional `?library=` the home lists carry.
@@ -577,7 +596,15 @@ pub(crate) async fn cover(
         // grant `Manga` (key `en`) and not `Manga (RAW)` (key `raw`, the
         // hub). `target.edition` is one this caller may see (see
         // `browse::cover_work` and `CoverTarget::edition`).
-        let CoverTarget { slug, edition, .. } = target;
+        let CoverTarget {
+            slug,
+            edition,
+            page_zero_sha256,
+            ..
+        } = target;
+        if page_zero_sha256.is_none() {
+            return (StatusCode::NOT_FOUND, format!("series {id} has no cover")).into_response();
+        }
         // Each segment encoded as `cover_address` encodes it: a slug or a key
         // can hold a letter outside ASCII (O262), which a header cannot carry.
         let tile = format!(

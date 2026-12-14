@@ -1009,6 +1009,7 @@ async fn get_page(
                 priority,
             },
             &headers,
+            false,
         )
         .await,
     )
@@ -1041,6 +1042,7 @@ async fn serve_page(
     index: u32,
     req: PageRequest<'_>,
     headers: &HeaderMap,
+    cover: bool,
 ) -> Response {
     let PageRequest {
         long_edge,
@@ -1055,7 +1057,7 @@ async fn serve_page(
     // `304` without a zip decompression or an HTTP round trip to Stump ever
     // happening — the whole point of sending a validator in the first
     // place.
-    let what = page_named(&view, index);
+    let requested_page = index;
     let index = match view.page_to_full(index) {
         Ok(index) => index,
         Err(message) => return not_found(message),
@@ -1087,6 +1089,7 @@ async fn serve_page(
     if if_none_match_hits(headers, &tag) {
         return not_modified(&tag, Some(freshness));
     }
+    let what = page_named(&view, requested_page);
 
     // Reading a page blocks: a zip decompression from disk, or an HTTP round
     // trip to Stump. On a tokio worker that stalls the whole worker, and this
@@ -1118,20 +1121,31 @@ async fn serve_page(
                 edge,
                 render_tag,
                 priority,
-                move || reading.page(&view, index),
+                move || {
+                    if cover {
+                        reading.cover(&view)
+                    } else {
+                        reading.page(&view, index).map(Some)
+                    }
+                },
             )
             .await;
             match fitted {
-                Ok(Ok(crate::cover::Fitted::Resized(bytes))) => Ok(Ok(crate::source::ServedPage {
-                    bytes,
-                    content_type: "image/jpeg".to_string(),
-                })),
+                Ok(Ok(Some(crate::cover::Fitted::Resized(bytes)))) => {
+                    Ok(Ok(Some(crate::source::ServedPage {
+                        bytes,
+                        content_type: "image/jpeg".to_string(),
+                    })))
+                }
                 // A cover's fetch gave its permit back with the page: asking for
                 // a second, for a JPEG XL page's JPEG, while holding the first
                 // would let two such covers hold both and wait for each other.
-                Ok(Ok(crate::cover::Fitted::Original(page))) => {
-                    as_variant(&state, page, &sha256, offset, variant, priority).await
+                Ok(Ok(Some(crate::cover::Fitted::Original(page)))) => {
+                    as_variant(&state, page, &sha256, offset, variant, priority)
+                        .await
+                        .map(|inner| inner.map(Some))
                 }
+                Ok(Ok(None)) => Ok(Ok(None)),
                 Ok(Err(why)) => Ok(Err(why)),
                 Err(panic) => Err(panic),
             }
@@ -1141,15 +1155,25 @@ async fn serve_page(
         // and no permit.
         _ => {
             let reading = Arc::clone(&state);
-            match tokio::task::spawn_blocking(move || reading.page(&view, index)).await {
-                Ok(Ok(page)) => as_variant(&state, page, &sha256, offset, variant, priority).await,
+            let read = tokio::task::spawn_blocking(move || {
+                if cover {
+                    reading.cover(&view)
+                } else {
+                    reading.page(&view, index).map(Some)
+                }
+            })
+            .await;
+            match read {
+                Ok(Ok(Some(page))) => as_variant(&state, page, &sha256, offset, variant, priority)
+                    .await
+                    .map(|inner| inner.map(Some)),
                 other => other,
             }
         }
     };
 
     match fetched {
-        Ok(Ok(page)) => (
+        Ok(Ok(Some(page))) => (
             [
                 (header::CONTENT_TYPE, page.content_type),
                 (header::ETAG, tag),
@@ -1158,6 +1182,11 @@ async fn serve_page(
             page.bytes,
         )
             .into_response(),
+        Ok(Ok(None)) => not_found(format!(
+            "{} has no cover",
+            what.split_once(" of ")
+                .map_or(what.as_str(), |(_, rest)| rest)
+        )),
         Ok(Err(e)) => unreadable(&what, &e),
         Err(e) => panicked("page read", &e),
     }
@@ -1267,6 +1296,7 @@ async fn get_thumb(
                 priority: crate::limit::Priority::Background,
             },
             &headers,
+            true,
         )
         .await;
     }
@@ -1280,7 +1310,8 @@ async fn get_thumb(
     let edge = asked
         .filter(|_| can_stream(&request_extensions))
         .unwrap_or(crate::cover::THUMB_LONG_EDGE);
-    let what = page_named(&view, index);
+    let is_cover = index == 0;
+    let requested_page = index;
     let index = match view.page_to_full(index) {
         Ok(index) => index,
         Err(message) => return not_found(message),
@@ -1313,6 +1344,7 @@ async fn get_thumb(
     if if_none_match_hits(&headers, &tag) {
         return not_modified(&tag, Some(freshness));
     }
+    let what = page_named(&view, requested_page);
     let reading = Arc::clone(&state);
     let fetched = crate::cover::cached_or_generated_thumb(
         &state.thumb_cache_dir(),
@@ -1321,12 +1353,18 @@ async fn get_thumb(
         edge,
         render_tag,
         crate::limit::Priority::Background,
-        move || reading.page(&view, index).map(|p| p.bytes),
+        move || {
+            if is_cover {
+                reading.cover(&view).map(|opt| opt.map(|p| p.bytes))
+            } else {
+                reading.page(&view, index).map(|p| Some(p.bytes))
+            }
+        },
     )
     .await;
 
     match fetched {
-        Ok(Ok(bytes)) => (
+        Ok(Ok(Some(bytes))) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (header::ETAG, tag.as_str()),
@@ -1335,6 +1373,11 @@ async fn get_thumb(
             bytes,
         )
             .into_response(),
+        Ok(Ok(None)) => not_found(format!(
+            "{} has no cover",
+            what.split_once(" of ")
+                .map_or(what.as_str(), |(_, rest)| rest)
+        )),
         Ok(Err(e)) => unreadable(&what, &e),
         Err(e) => panicked("thumbnail read", &e),
     }
@@ -1411,14 +1454,14 @@ pub(crate) async fn get_copy_thumb(
         move || {
             reading
                 .source
-                .page(std::path::Path::new("/"), &member, 0)
-                .map(|page| page.bytes)
+                .cover(std::path::Path::new("/"), &member)
+                .map(|opt| opt.map(|page| page.bytes))
         },
     )
     .await;
 
     match fetched {
-        Ok(Ok(bytes)) => (
+        Ok(Ok(Some(bytes))) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (header::CACHE_CONTROL, PAGE_CACHE_CONTROL),
@@ -1426,6 +1469,7 @@ pub(crate) async fn get_copy_thumb(
             bytes,
         )
             .into_response(),
+        Ok(Ok(None)) => not_found(format!("copy {sha256} has no cover")),
         Ok(Err(why)) => unreadable("the copy's first page", &why),
         Err(e) => panicked("thumbnail read", &e),
     }

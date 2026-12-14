@@ -25,18 +25,19 @@ pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "tif", "tiff", "jxl",
 ];
 
-/// What this reader counts as a page in a container of `format`, a
-/// `scan_entry.format` token, and which backend opens it. A scan stores it with
-/// each file's count and counts again, without hashing, each file whose stored
-/// one differs, so a change here re-counts exactly the files of that format,
-/// and any other change to which entries are pages must change it too.
+/// What this reader counts as a page in a container of `format` (`scan_entry.format`)
+/// and which backend opens it. Scans store this with each count and recount without
+/// re-hashing when it differs, so changes to page rules must change it too.
 ///
-/// `None` for every other format: a folder is counted on every walk, a
-/// reflowable EPUB by its text, and the rest, RAR or PDF in a build without a
-/// backend among them, have no count.
+/// `epub-reflow` carries a version token so cover/author extraction changes trigger
+/// a recount without re-hashing. `None` elsewhere: folders recount on every walk,
+/// and RAR or PDF without a backend have no count.
 #[must_use]
 pub fn reader_signature(format: &str) -> Option<String> {
     let pages = || IMAGE_EXTENSIONS.join(",");
+    if Some(format) == Format::EpubReflow.token() {
+        return Some("epub-reflow:v1".to_string());
+    }
     // A RAR's signature holds the part its backend gives (ruling P2-R5).
     // libarchive's version is the one pkg-config gave when this crate's build
     // script last ran.
@@ -637,6 +638,24 @@ pub fn member_page_names(path: &Path) -> Result<Vec<String>, String> {
     }
 }
 
+/// The cover page of the member at `path`, if it has one.
+///
+/// Dispatches by the container bytes ([`crate::format::sniff`]) rather than
+/// filename extension: a reflowable EPUB resolves its OPF or opening-page
+/// raster cover (returning `Ok(None)` when none exists), while all other
+/// containers return page 0 via [`member_page`].
+///
+/// # Errors
+///
+/// Returns an error if `path` cannot be sniffed or read, or if a non-EPUB
+/// member has no page 0.
+pub fn member_cover(path: &Path) -> Result<Option<Page>, String> {
+    match crate::format::sniff(path)? {
+        Format::EpubReflow => crate::book::epub_cover(path),
+        _ => member_page(path, 0).map(Some),
+    }
+}
+
 /// One page, addressed by its index within the member.
 ///
 /// The name comes back with the bytes because the caller cannot recover it:
@@ -882,7 +901,7 @@ pub(crate) fn bounded_entry_page<R: Read + Seek>(
 }
 
 /// `entry`, the page `name` of the archive at `path`, read whole.
-fn read_entry(
+pub(crate) fn read_entry(
     mut entry: zip::read::ZipFile<'_, BufReader<File>>,
     path: &Path,
     name: String,

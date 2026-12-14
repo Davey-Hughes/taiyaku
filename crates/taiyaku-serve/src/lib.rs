@@ -357,6 +357,19 @@ impl ServeState {
         Err(no_work(id))
     }
 
+    /// Locate `index` in `view` and pass its member and within-member offset
+    /// to `read`.
+    fn read_member<T>(
+        view: &crate::view::EditionView,
+        index: u32,
+        read: impl FnOnce(&std::path::Path, &taiyaku_core::Member, u32) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (member, within) = view.locate(index)?;
+        let work = view.work();
+        let root = work.path.parent().unwrap_or(std::path::Path::new("."));
+        read(root, member, within).map_err(|e| format!("{e} ({})", work.path.display()))
+    }
+
     /// One page of `view`'s edition, by its full index in that edition's flat
     /// sequence, located in the sidecar `view` checked
     /// ([`crate::view::EditionView::locate`]).
@@ -384,12 +397,21 @@ impl ServeState {
         view: &crate::view::EditionView,
         index: u32,
     ) -> Result<ServedPage, String> {
-        let (member, within) = view.locate(index)?;
-        let work = view.work();
-        let root = work.path.parent().unwrap_or(std::path::Path::new("."));
-        self.source
-            .page(root, member, within)
-            .map_err(|e| format!("{e} ({})", work.path.display()))
+        Self::read_member(view, index, |root, member, within| {
+            self.source.page(root, member, within)
+        })
+    }
+
+    /// The cover image of `view`'s first visible member, or `Ok(None)` for a
+    /// coverless reflowable EPUB.
+    pub(crate) fn cover(
+        &self,
+        view: &crate::view::EditionView,
+    ) -> Result<Option<ServedPage>, String> {
+        let first = view.page_to_full(0)?;
+        Self::read_member(view, first, |root, member, _| {
+            self.source.cover(root, member)
+        })
     }
 }
 

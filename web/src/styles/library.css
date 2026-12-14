@@ -679,10 +679,133 @@
   text-decoration: none;
 }
 
-/* The cover, and the tile drawn in its place when it will not load — §8's
- * third empty state. Both share the box so a placeholder occupies exactly the
- * space the artwork would have, and the grid does not reflow as covers arrive
- * or fail. Tokens, not `--box-*`: this is chrome, not artwork. */
+/* The cover, and the book-jacket placeholder drawn when it is absent or fails
+ * to load (§8's third empty state): Paper/Ink tokens keep both themes legible
+ * while matching loaded-cover geometry so grids do not reflow. Declared before
+ * `.grid .cover-missing` so selector specificity only ascends. */
+.cover-missing {
+  --jacket-tint: var(--surface);
+  --jacket-spine: clamp(
+    0.45rem,
+    calc(0.065 * var(--cover-n, 144) * 1px),
+    0.875rem
+  );
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(0.35rem, calc(0.04 * var(--cover-n, 144) * 1px), 0.65rem);
+  min-width: 0;
+  padding: clamp(0.55rem, calc(0.065 * var(--cover-n, 144) * 1px), 1.15rem)
+    clamp(0.55rem, calc(0.06 * var(--cover-n, 144) * 1px), 1.1rem)
+    clamp(0.55rem, calc(0.065 * var(--cover-n, 144) * 1px), 1.15rem)
+    calc(
+      var(--jacket-spine) +
+      clamp(0.55rem, calc(0.06 * var(--cover-n, 144) * 1px), 1.1rem)
+    );
+  overflow: hidden;
+  background:
+    linear-gradient(
+      to right,
+      color-mix(in srgb, var(--jacket-tint) 82%, var(--line-strong)) 0,
+      color-mix(in srgb, var(--jacket-tint) 82%, var(--line-strong))
+        var(--jacket-spine),
+      var(--line) var(--jacket-spine),
+      var(--line) calc(var(--jacket-spine) + 1px),
+      transparent calc(var(--jacket-spine) + 1px)
+    ),
+    var(--jacket-tint);
+  color: var(--text);
+  text-align: center;
+}
+
+.cover-missing::before {
+  content: "";
+  position: absolute;
+  top: 0.35rem;
+  right: 0.35rem;
+  bottom: 0.35rem;
+  left: calc(var(--jacket-spine) + 0.35rem);
+  border: 1px solid color-mix(in srgb, var(--line-strong) 30%, transparent);
+  pointer-events: none;
+}
+
+.cover-missing[data-tone="0"] {
+  --jacket-tint: var(--surface);
+}
+
+.cover-missing[data-tone="1"] {
+  --jacket-tint: color-mix(in srgb, var(--surface) 88%, var(--accent));
+}
+
+.cover-missing[data-tone="2"] {
+  --jacket-tint: color-mix(in srgb, var(--surface) 88%, var(--success));
+}
+
+.cover-missing[data-tone="3"] {
+  --jacket-tint: color-mix(in srgb, var(--surface) 88%, var(--warning));
+}
+
+.cover-missing[data-tone="4"] {
+  --jacket-tint: color-mix(in srgb, var(--surface) 88%, var(--danger));
+}
+
+.cover-missing[data-tone="5"] {
+  --jacket-tint: color-mix(in srgb, var(--surface) 86%, var(--line-strong));
+}
+
+.cover-missing-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  font-family: var(--font-title);
+  font-size: clamp(0.75rem, calc(0.105 * var(--cover-n, 144) * 1px), 1.25rem);
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.cover-missing-author {
+  position: relative;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: min(
+    100%,
+    clamp(1.25rem, calc(0.16 * var(--cover-n, 144) * 1px), 2.25rem)
+  );
+  max-width: 100%;
+  padding-top: clamp(0.35rem, calc(0.04 * var(--cover-n, 144) * 1px), 0.6rem);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  /* Darkened slightly toward --text so the author byline keeps 4.5:1 contrast
+   * across every tinted Paper jacket while staying secondary to the title. */
+  color: color-mix(in srgb, var(--muted) 75%, var(--text));
+  font-family: var(--font-ui);
+  font-size: clamp(
+    0.6875rem,
+    calc(0.072 * var(--cover-n, 144) * 1px),
+    0.875rem
+  );
+  line-height: 1.3;
+}
+
+.cover-missing-author::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: clamp(1.25rem, calc(0.16 * var(--cover-n, 144) * 1px), 2.25rem);
+  height: 1px;
+  background: var(--line-strong);
+  translate: -50% 0;
+}
+
 /* Square corners and a hairline (spec 2026-09-17 §2 and §7.2): the cover is
  * the artwork, and the rule only says where it ends. */
 .grid img,
@@ -694,7 +817,6 @@
   width: 100%;
   aspect-ratio: 2 / 3;
   box-shadow: 0 0 0 1px var(--line);
-  background: var(--surface);
 }
 
 /* A block, as the placeholder is: inline, the image sits on a line and its
@@ -705,21 +827,7 @@
 .continue img {
   display: block;
   object-fit: cover;
-}
-
-.grid .cover-missing,
-.volumes .cover-missing,
-.continue .cover-missing {
-  box-sizing: border-box;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0.5rem;
-  overflow: hidden;
-  color: var(--text);
-  font-size: var(--text-ui);
-  line-height: 1.3;
-  text-align: center;
+  background: var(--surface);
 }
 
 /* In the phone layout a Continue card's height follows its column, so a

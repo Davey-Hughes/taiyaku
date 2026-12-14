@@ -5814,3 +5814,538 @@ fn two_entries_list_after_every_volume_and_neither_is_the_cover() {
     );
     assert_grid_covers(&conn, &Access::Every, &[(series, Some((v1, "raw")))]);
 }
+
+/// Write a minimal EPUB 3 archive with optional raster cover image and `dc:creator`.
+fn write_test_epub(
+    path: &std::path::Path,
+    title: &str,
+    author: Option<&str>,
+    cover_href: Option<&str>,
+    paragraphs: &[&str],
+) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("creates epub parent dir");
+    }
+    let creator = author
+        .map(|a| format!("<dc:creator>{a}</dc:creator>"))
+        .unwrap_or_default();
+    let cover_item = cover_href
+        .map(|href| {
+            format!(
+                r#"<item id="cov" href="{href}" media-type="image/jpeg" properties="cover-image"/>"#
+            )
+        })
+        .unwrap_or_default();
+    let opf = format!(
+        r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    {creator}
+  </metadata>
+  <manifest>
+    {cover_item}
+    <item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#
+    );
+    let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let body = paragraphs.iter().fold(String::new(), |mut acc, p| {
+        let _ = write!(acc, "<p>{p}</p>");
+        acc
+    });
+    let ch1 = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#);
+
+    let options =
+        zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("creates epub"));
+    let mut put = |name: &str, bytes: &[u8]| {
+        zip.start_file(name, options).expect("starts epub entry");
+        zip.write_all(bytes).expect("writes epub entry");
+    };
+    put("mimetype", b"application/epub+zip");
+    put("META-INF/container.xml", container.as_bytes());
+    put("OEBPS/content.opf", opf.as_bytes());
+    if let Some(href) = cover_href {
+        put(
+            &format!("OEBPS/{href}"),
+            format!("cover:{title}:{href}").as_bytes(),
+        );
+    }
+    put("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes());
+    zip.finish().expect("finishes epub");
+}
+
+#[test]
+fn coverless_epub_omits_cover_and_exposes_author() {
+    let dir = crate::tests::tempdir("browse-coverless-epub");
+    let coverless_path = dir.path().join("Coverless Story.epub");
+    let covered_path = dir.path().join("Covered Story.epub");
+    let prerecount_path = dir.path().join("Prerecount Story.epub");
+    let comic_path = dir.path().join("Comic Story.cbz");
+    write_test_epub(
+        &coverless_path,
+        "Coverless Story",
+        Some("Marcel Proust"),
+        None,
+        &["One.", "Two."],
+    );
+    write_test_epub(
+        &covered_path,
+        "Covered Story",
+        Some("Marcel Proust"),
+        Some("images/cover.jpg"),
+        &["One.", "Two."],
+    );
+    write_test_epub(
+        &prerecount_path,
+        "Prerecount Story",
+        Some("Old Author"),
+        None,
+        &["One.", "Two."],
+    );
+    write_archive(&comic_path, 2);
+
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    let root = scan::add_root(&conn, dir.path()).expect("adds root");
+    scan::scan_root(&conn, &root).expect("scans");
+    derive::derive(&conn).expect("derives");
+
+    // Simulate pre-recount EPUB (counted_by = NULL, cover_entry = NULL) between
+    // Migration 046 and the first post-migration scan completing.
+    conn.execute(
+        "UPDATE scan_entry SET counted_by = NULL, cover_entry = NULL, author = NULL
+          WHERE root_id = ?1 AND rel_path = 'Prerecount Story.epub'",
+        [root.id],
+    )
+    .expect("clears recount fields");
+
+    // Add an imported non-EPUB comic work (root_id = NULL) with no scan_entry.
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (999, 'imp-ck', 'imported-comic', 'Imported Comic', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (999, 999, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (999, 999, 0, '/imported/comic.cbz', 'imp-sha', 10, NULL);",
+    )
+    .expect("seeds imported work");
+
+    let unfiled_list = unfiled(&conn, &Access::Every, 1, None).expect("lists unfiled");
+    let by_title = |title: &str| {
+        unfiled_list
+            .iter()
+            .find(|w| w.title == title)
+            .unwrap_or_else(|| panic!("missing unfiled work {title}"))
+            .clone()
+    };
+
+    let coverless = by_title("Coverless Story");
+    assert!(coverless.editions[0].book);
+    assert_eq!(coverless.editions[0].page_zero_sha256, None);
+    assert_eq!(coverless.editions[0].page_zero_path, None);
+    assert_eq!(
+        coverless.editions[0].author.as_deref(),
+        Some("Marcel Proust")
+    );
+    assert_eq!(coverless.author.as_deref(), Some("Marcel Proust"));
+
+    // Verify `work`, `search`, and `home` also populate `WorkCard.author`.
+    let detail = work(&conn, &Access::Every, 1, &coverless.slug)
+        .expect("reads work")
+        .expect("work exists");
+    assert_eq!(detail.card.author.as_deref(), Some("Marcel Proust"));
+    assert_eq!(detail.card.editions[0].page_zero_sha256, None);
+    let hits = search(&conn, &Access::Every, 1, "Coverless", None).expect("searches");
+    assert_eq!(hits.unfiled[0].author.as_deref(), Some("Marcel Proust"));
+    let home_cards = home(&conn, &Access::Every, 1, None).expect("reads home");
+    let home_coverless = home_cards
+        .added
+        .iter()
+        .find(|w| w.id == coverless.id)
+        .expect("in home.added");
+    assert_eq!(home_coverless.author.as_deref(), Some("Marcel Proust"));
+
+    let covered = by_title("Covered Story");
+    assert!(covered.editions[0].page_zero_sha256.is_some());
+    assert!(covered.editions[0].page_zero_path.is_some());
+    assert_eq!(covered.editions[0].author.as_deref(), Some("Marcel Proust"));
+    assert_eq!(covered.author.as_deref(), Some("Marcel Proust"));
+
+    let prerecount = by_title("Prerecount Story");
+    assert!(
+        prerecount.editions[0].page_zero_sha256.is_some(),
+        "pre-recount EPUB keeps cover during zero-flash upgrade window"
+    );
+    assert!(prerecount.editions[0].page_zero_path.is_some());
+
+    let comic = by_title("Comic Story");
+    assert!(comic.editions[0].page_zero_sha256.is_some());
+    assert_eq!(comic.editions[0].author, None);
+    assert_eq!(comic.author, None);
+
+    let imported = by_title("Imported Comic");
+    assert_eq!(
+        imported.editions[0].page_zero_sha256.as_deref(),
+        Some("imp-sha")
+    );
+    assert_eq!(imported.editions[0].author, None);
+    assert_eq!(imported.author, None);
+
+    // WorkCard.author uses `opens` edition's author, falling back to first edition with author.
+    conn.execute_batch(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (1000, 'multi-ck', 'multi-ed', 'Multi Edition', 'ltr', 'cbz');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1001, 1000, 'cbz', 'cbz'),
+                (1002, 1000, 'en', 'en'),
+                (1003, 1000, 'fr', 'fr');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1001, 1001, 0, '/multi/a.cbz', 'sha-cbz', 10, NULL),
+                (1002, 1002, 0, '/multi/en.epub', 'sha-en', 10, NULL),
+                (1003, 1003, 0, '/multi/fr.epub', 'sha-fr', 10, NULL);",
+    )
+    .expect("seeds multi-edition work");
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (50, '/multi');
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry, author)
+         VALUES (50, 'a.cbz', 'file', 'zip', 10, 0, NULL, NULL, NULL),
+                (50, 'en.epub', 'file', 'epub-reflow', 10, 0, 'epub-reflow:v1', NULL, 'EN Author'),
+                (50, 'fr.epub', 'file', 'epub-reflow', 10, 0, 'epub-reflow:v1', NULL, 'FR Author');
+         UPDATE member SET root_id = 50 WHERE id IN (1001, 1002, 1003);",
+    )
+    .expect("attaches multi-edition scan entries");
+    // Hub `cbz` has no author -> falls back to first edition with author (`en`).
+    let multi = work(&conn, &Access::Every, 1, "multi-ed")
+        .expect("reads multi")
+        .expect("multi exists");
+    assert_eq!(multi.card.opens, "cbz");
+    assert_eq!(multi.card.author.as_deref(), Some("EN Author"));
+    // Progress on `fr` changes `opens` to `fr` -> picks `fr`'s author.
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, 1000, 'fr', 1, '2026-12-14 10:00:00')",
+        [],
+    )
+    .expect("saves progress on fr");
+    let multi_fr = work(&conn, &Access::Every, 1, "multi-ed")
+        .expect("reads multi")
+        .expect("multi exists");
+    assert_eq!(multi_fr.card.opens, "fr");
+    assert_eq!(multi_fr.card.author.as_deref(), Some("FR Author"));
+
+    // Grant leak & visibility: a merged edition whose hidden first member is a
+    // coverless EPUB and whose visible second member is a covered EPUB resolves
+    // page 0 and author strictly from the caller's visible members.
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (51, '/secret'), (52, '/public');
+         INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (1001, 'merged-ck', 'merged-ed', 'Merged Edition', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1004, 1001, 'raw', 'raw');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1004, 1004, 0, '/secret/part1.epub', 'sha-secret', 10, 51),
+                (1005, 1004, 1, '/public/part2.epub', 'sha-public', 10, 52);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry, author)
+         VALUES (51, 'part1.epub', 'file', 'epub-reflow', 10, 0, 'epub-reflow:v1', NULL, 'Secret Author'),
+                (52, 'part2.epub', 'file', 'epub-reflow', 10, 0, 'epub-reflow:v1', 'OEBPS/c.jpg', 'Public Author');",
+    )
+    .expect("seeds merged grant test");
+    let public_only = Access::roots(vec![52]);
+    let merged_public = work(&conn, &public_only, 1, "merged-ed")
+        .expect("reads merged under public grant")
+        .expect("visible");
+    assert_eq!(
+        merged_public.card.editions[0].page_zero_sha256.as_deref(),
+        Some("sha-public")
+    );
+    assert_eq!(merged_public.card.author.as_deref(), Some("Public Author"));
+}
+
+#[test]
+fn series_cover_prefers_covered_volume_and_all_coverless_keeps_author() {
+    let dir_mixed = crate::tests::tempdir("browse-series-mixed");
+    let series_mixed = dir_mixed.path().join("Mixed Series");
+    write_test_epub(
+        &series_mixed.join("Mixed Series - v01.epub"),
+        "Mixed Series",
+        Some("Author One"),
+        None,
+        &["Vol 1."],
+    );
+    write_test_epub(
+        &series_mixed.join("Mixed Series - v02.epub"),
+        "Mixed Series",
+        Some("Author Two"),
+        Some("images/cover.jpg"),
+        &["Vol 2."],
+    );
+
+    let dir_all = crate::tests::tempdir("browse-series-all-coverless");
+    let series_all = dir_all.path().join("Proust Series");
+    write_test_epub(
+        &series_all.join("Proust Series - v01.epub"),
+        "Proust Series",
+        Some("Marcel Proust"),
+        None,
+        &["Vol 1."],
+    );
+    write_test_epub(
+        &series_all.join("Proust Series - v02.epub"),
+        "Proust Series",
+        Some("Other Author"),
+        None,
+        &["Vol 2."],
+    );
+
+    let library = Library::open_in_memory().expect("in-memory");
+    let conn = library.conn();
+    let r1 = scan::add_root(&conn, dir_mixed.path()).expect("adds mixed root");
+    let r2 = scan::add_root(&conn, dir_all.path()).expect("adds all-coverless root");
+    scan::scan_root(&conn, &r1).expect("scans r1");
+    scan::scan_root(&conn, &r2).expect("scans r2");
+    derive::derive(&conn).expect("derives");
+
+    let mixed_id: i64 = conn
+        .query_row(
+            "SELECT id FROM series WHERE sort_title = 'Mixed Series'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("mixed series id");
+    let all_id: i64 = conn
+        .query_row(
+            "SELECT id FROM series WHERE sort_title = 'Proust Series'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("all-coverless series id");
+    let work_id_of = |series_id: i64, vol: f64| -> i64 {
+        conn.query_row(
+            "SELECT id FROM work WHERE series_id = ?1 AND volume = ?2",
+            rusqlite::params![series_id, vol],
+            |r| r.get(0),
+        )
+        .expect("work id")
+    };
+    let (mixed_v1, mixed_v2) = (work_id_of(mixed_id, 1.0), work_id_of(mixed_id, 2.0));
+    let all_v1 = work_id_of(all_id, 1.0);
+
+    let grid = series(&conn, &Access::Every, 1, None).expect("lists series");
+    let card_for = |id: i64| {
+        grid.iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing series {id}"))
+            .clone()
+    };
+
+    // Mixed series: Vol 1 is coverless, Vol 2 is covered -> picks Vol 2.
+    let mixed_card = card_for(mixed_id);
+    let mixed_cover = mixed_card.cover.as_ref().expect("mixed cover target");
+    assert_eq!(mixed_cover.work_id, mixed_v2);
+    assert!(mixed_cover.page_zero_sha256.is_some());
+    assert_eq!(mixed_card.author.as_deref(), Some("Author Two"));
+    assert_eq!(
+        mixed_card.cover,
+        cover_work(&conn, &Access::Every, mixed_id).expect("cover_work")
+    );
+
+    // All-coverless series: picks Vol 1 as cover edition, clears page_zero, keeps author.
+    let all_card = card_for(all_id);
+    let all_cover = all_card.cover.as_ref().expect("all-coverless target");
+    assert_eq!(all_cover.work_id, all_v1);
+    assert_eq!(all_cover.page_zero_sha256, None);
+    assert_eq!(all_cover.page_zero_path, None);
+    assert_eq!(all_card.author.as_deref(), Some("Marcel Proust"));
+    assert_eq!(
+        all_card.cover,
+        cover_work(&conn, &Access::Every, all_id).expect("cover_work")
+    );
+
+    // Also verify `one_series` and `search` return identical `SeriesCard` cover and author.
+    let (one_all, _) = one_series(&conn, &Access::Every, 1, all_id, None)
+        .expect("one_series")
+        .expect("exists");
+    assert_eq!(one_all, all_card);
+    let hits = search(&conn, &Access::Every, 1, "Proust", None).expect("search");
+    assert_eq!(hits.series[0], all_card);
+
+    // Explicit `cover_work_id` pinning Vol 1 overrides covered-volume preference.
+    hand_set_cover(&conn, mixed_id, mixed_v1);
+    let pinned_card = one_series(&conn, &Access::Every, 1, mixed_id, None)
+        .expect("one_series")
+        .expect("exists")
+        .0;
+    let pinned_cover = pinned_card.cover.as_ref().expect("pinned target");
+    assert_eq!(pinned_cover.work_id, mixed_v1);
+    assert_eq!(pinned_cover.page_zero_sha256, None);
+    assert_eq!(pinned_cover.page_zero_path, None);
+    assert_eq!(pinned_card.author.as_deref(), Some("Author One"));
+    assert_eq!(
+        pinned_card.cover,
+        cover_work(&conn, &Access::Every, mixed_id).expect("cover_work")
+    );
+
+    // Series with Vol 1 covered and Vol 2 coverless keeps Vol 1.
+    let dir_v1_covered = crate::tests::tempdir("browse-series-v1-covered");
+    let series_v1_cov = dir_v1_covered.path().join("V1 Covered");
+    write_test_epub(
+        &series_v1_cov.join("V1 Covered - v01.epub"),
+        "V1 Covered",
+        Some("First Author"),
+        Some("images/cover.jpg"),
+        &["Vol 1."],
+    );
+    write_test_epub(
+        &series_v1_cov.join("V1 Covered - v02.epub"),
+        "V1 Covered",
+        Some("Second Author"),
+        None,
+        &["Vol 2."],
+    );
+    let r3 = scan::add_root(&conn, dir_v1_covered.path()).expect("adds v1-covered root");
+    scan::scan_root(&conn, &r3).expect("scans r3");
+    derive::derive(&conn).expect("derives");
+    let v1_cov_series_id: i64 = conn
+        .query_row(
+            "SELECT id FROM series WHERE sort_title = 'V1 Covered'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("v1 covered series id");
+    let v1_cov_v1 = work_id_of(v1_cov_series_id, 1.0);
+    let (v1_cov_card, _) = one_series(&conn, &Access::Every, 1, v1_cov_series_id, None)
+        .expect("one_series")
+        .expect("exists");
+    let v1_cov_target = v1_cov_card.cover.as_ref().expect("v1 covered target");
+    assert_eq!(v1_cov_target.work_id, v1_cov_v1);
+    assert!(v1_cov_target.page_zero_sha256.is_some());
+    assert_eq!(v1_cov_card.author.as_deref(), Some("First Author"));
+
+    // Verify restricted `Access::Only` parameter binding on `series`, `one_series`, and `cover_work`.
+    let r2_only = Access::roots(vec![r2.id]);
+    let restricted_grid = series(&conn, &r2_only, 1, None).expect("restricted series");
+    assert_eq!(restricted_grid, vec![all_card.clone()]);
+    assert_eq!(
+        cover_work(&conn, &r2_only, all_id).expect("restricted cover_work"),
+        all_card.cover
+    );
+    let (restricted_one, _) = one_series(&conn, &Access::roots(vec![r1.id]), 1, mixed_id, None)
+        .expect("restricted one_series")
+        .expect("mixed exists");
+    assert_eq!(restricted_one, pinned_card);
+}
+
+#[test]
+fn coverless_book_keys_returns_only_recounted_coverless_editions() {
+    let conn = Connection::open_in_memory().expect("in-memory database");
+    crate::schema::migrate(&conn).expect("migrating");
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (1, 'k1', 'w1', 'Work 1', 'ltr', 'coverless'),
+                (2, 'k2', 'w2', 'Work 2', 'ltr', 'other');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'coverless', 'coverless'),
+                (2, 1, 'covered', 'covered'),
+                (3, 1, 'pre_recount', 'pre_recount'),
+                (4, 1, 'comic', 'comic'),
+                (5, 1, 'imported', 'imported'),
+                (6, 2, 'other', 'other');
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/coverless.epub', 's1', 10, 1),
+                (2, 2, 0, '/library/covered.epub', 's2', 10, 1),
+                (3, 3, 0, '/library/pre.epub', 's3', 10, 1),
+                (4, 4, 0, '/library/comic.cbz', 's4', 10, 1),
+                (5, 5, 0, '/imported/imp.epub', 's5', 10, NULL),
+                (6, 6, 0, '/library/other.epub', 's6', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry)
+         VALUES (1, 'coverless.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL),
+                (1, 'covered.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', 'OEBPS/cover.jpg'),
+                (1, 'pre.epub', 'file', 'epub-reflow', 100, 0, NULL, NULL),
+                (1, 'comic.cbz', 'file', 'zip', 100, 0, NULL, NULL),
+                (1, 'other.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL);",
+    )
+    .expect("seeding");
+
+    assert_eq!(
+        coverless_book_keys(&conn, 1).expect("reads coverless keys"),
+        HashSet::from(["coverless".to_string()])
+    );
+    assert_eq!(
+        coverless_book_keys(&conn, 2).expect("reads work 2"),
+        HashSet::from(["other".to_string()])
+    );
+    assert_eq!(
+        coverless_book_keys(&conn, 999).expect("reads unknown work"),
+        HashSet::new()
+    );
+}
+
+#[test]
+fn leading_zero_page_member_is_skipped_when_resolving_coverless() {
+    let conn = Connection::open_in_memory().expect("in-memory database");
+    crate::schema::migrate(&conn).expect("migrating");
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/library');
+         INSERT INTO series (id, sort_title) VALUES (1, 'Zero Page Test');
+         INSERT INTO work (id, series_id, content_key, slug, title, reading, hub)
+         VALUES (1, 1, 'ck-1', 'work-1', 'Work 1', 'ltr', 'raw'),
+                (2, 1, 'ck-2', 'work-2', 'Work 2', 'ltr', 'raw');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (1, 1, 'raw', 'raw'),
+                (2, 2, 'raw', 'raw');
+         -- Work 1: leading 0-page covered EPUB followed by paged coverless EPUB.
+         -- Work 2: leading 0-page coverless EPUB followed by paged covered EPUB.
+         INSERT INTO member (id, edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (1, 1, 0, '/library/w1_empty.epub', 'sha-w1-0', 0, 1),
+                (2, 1, 1, '/library/w1_coverless.epub', 'sha-w1-1', 10, 1),
+                (3, 2, 0, '/library/w2_empty.epub', 'sha-w2-0', 0, 1),
+                (4, 2, 1, '/library/w2_covered.epub', 'sha-w2-1', 10, 1);
+         INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime, counted_by, cover_entry)
+         VALUES (1, 'w1_empty.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', 'OEBPS/c.jpg'),
+                (1, 'w1_coverless.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL),
+                (1, 'w2_empty.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', NULL),
+                (1, 'w2_covered.epub', 'file', 'epub-reflow', 100, 0, 'epub-reflow:v1', 'OEBPS/c.jpg');",
+    )
+    .expect("seeding");
+
+    // `cover_edition` must skip Work 1's 0-page covered member (its page 0 is coverless)
+    // and pick Work 2 whose first paged member is covered.
+    let target = cover_work(&conn, &Access::Every, 1)
+        .expect("cover_work")
+        .expect("series has cover");
+    assert_eq!(target.work_id, 2);
+    assert_eq!(target.page_zero_sha256.as_deref(), Some("sha-w2-1"));
+
+    // `editions_by_work` / `work` must skip Work 2's leading 0-page coverless member
+    // and preserve `page_zero_sha256` from Work 2's first paged member.
+    let w2 = work(&conn, &Access::Every, 1, "work-2")
+        .expect("reads work 2")
+        .expect("work 2 exists");
+    assert_eq!(
+        w2.card.editions[0].page_zero_sha256.as_deref(),
+        Some("sha-w2-1")
+    );
+    let w1 = work(&conn, &Access::Every, 1, "work-1")
+        .expect("reads work 1")
+        .expect("work 1 exists");
+    assert_eq!(w1.card.editions[0].page_zero_sha256, None);
+
+    assert_eq!(
+        coverless_book_keys(&conn, 1).expect("work 1 keys"),
+        HashSet::from(["raw".to_string()])
+    );
+    assert_eq!(
+        coverless_book_keys(&conn, 2).expect("work 2 keys"),
+        HashSet::new()
+    );
+}

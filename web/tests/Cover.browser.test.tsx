@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { cdp, page } from 'vitest/browser'
 import '../src/index.css'
 import * as aboutApi from '../src/about'
+import { Cover } from '../src/Cover'
 import * as library from '../src/library'
 import { Library } from '../src/Library'
 import { Series } from '../src/Series'
@@ -389,4 +390,260 @@ describe('a cover’s image', () => {
       ).toEqual({ picked, width: 144, density })
     },
   )
+})
+
+describe('a missing cover’s book jacket', () => {
+  async function mountJacket(
+    props: { src: string | null; title: string; author?: string },
+    coverSize = 144,
+  ) {
+    const host = mount(
+      <div className="library" data-cover-size={coverSize}>
+        <ul
+          className="grid"
+          style={{
+            width: `${coverSize}px`,
+            gridTemplateColumns: `${coverSize}px`,
+          }}
+        >
+          <li>
+            <a href="#book">
+              <span className="cover-box">
+                <Cover {...props} />
+              </span>
+            </a>
+          </li>
+        </ul>
+      </div>,
+    )
+    await document.fonts.ready
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    })
+    return host
+  }
+
+  function tokenFont(within: Element, property: string) {
+    const probe = document.createElement('span')
+    probe.style.fontFamily = `var(${property})`
+    within.append(probe)
+    const family = getComputedStyle(probe).fontFamily
+    probe.remove()
+    return family
+  }
+
+  it('renders .cover-missing with aria-hidden, deterministic data-tone, title + author, and zero images', async () => {
+    const createdImages: Array<string | null> = []
+    const watch = new MutationObserver((records) => {
+      for (const { addedNodes } of records) {
+        for (const node of addedNodes) {
+          if (node instanceof Element) {
+            for (const img of [node, ...node.querySelectorAll('img')]) {
+              if (img.tagName === 'IMG') {
+                createdImages.push(img.getAttribute('src'))
+              }
+            }
+          }
+        }
+      }
+    })
+    watch.observe(document.body, { childList: true, subtree: true })
+
+    const host = await mountJacket({
+      src: null,
+      title: 'Finding Time Again',
+      author: 'Marcel Proust',
+    })
+    watch.takeRecords()
+    watch.disconnect()
+
+    expect(createdImages).toEqual([])
+    expect(host.querySelector('img')).toBeNull()
+
+    const missing = host.querySelector('.cover-missing')
+    expect(missing).not.toBeNull()
+    expect(missing?.getAttribute('aria-hidden')).toBe('true')
+    const tone = missing?.getAttribute('data-tone')
+    expect(tone).toMatch(/^[0-5]$/)
+    expect([...(missing?.children ?? [])].map((el) => el.tagName)).toEqual([
+      'SPAN',
+      'SPAN',
+    ])
+
+    const titleEl = missing?.querySelector('.cover-missing-title')
+    const authorEl = missing?.querySelector('.cover-missing-author')
+    expect(titleEl?.textContent).toBe('Finding Time Again')
+    expect(authorEl?.textContent).toBe('Marcel Proust')
+    expect(getComputedStyle(titleEl as Element).fontFamily).toBe(
+      tokenFont(host, '--font-title'),
+    )
+    expect(getComputedStyle(authorEl as Element).fontFamily).toBe(
+      tokenFont(host, '--font-ui'),
+    )
+
+    const again = await mountJacket({
+      src: null,
+      title: 'Finding Time Again',
+      author: 'Marcel Proust',
+    })
+    expect(
+      again.querySelector('.cover-missing')?.getAttribute('data-tone'),
+    ).toBe(tone)
+  })
+
+  it.each([
+    [144, 'Finding Time Again', 'Marcel Proust'],
+    [
+      96,
+      'The Extremely Long Title That Keeps Going On Without Stopping Even At Compact Cover Size',
+      'A Very Long Author Name That Also Wraps Across Two Lines Cleanly',
+    ],
+    [
+      96,
+      'SupercalifragilisticexpialidociousAndEvenLongerUnbrokenWord',
+      'UnbrokenAuthorIdentifierWithoutSpaces',
+    ],
+    [144, '坊っちゃん', '夏目漱石'],
+    [
+      240,
+      '坊っちゃん — 吾輩は猫である・草枕・虞美人草・三四郎・それから・門・彼岸過迄・行人・こころ・道草・明暗',
+      '夏目漱石',
+    ],
+  ])(
+    'stays within its 2:3 container without overflow at %ipx (%s)',
+    async (coverSize, title, author) => {
+      const host = await mountJacket({ src: null, title, author }, coverSize)
+      const missing = host.querySelector('.cover-missing') as HTMLElement
+      const titleEl = host.querySelector('.cover-missing-title') as HTMLElement
+      const authorEl = host.querySelector(
+        '.cover-missing-author',
+      ) as HTMLElement
+
+      const box = missing.getBoundingClientRect()
+      expect(box.width).toBeCloseTo(coverSize, 0)
+      expect(box.height / box.width).toBeCloseTo(1.5, 2)
+      expect(missing.scrollWidth).toBeLessThanOrEqual(missing.clientWidth)
+      expect(missing.scrollHeight).toBeLessThanOrEqual(missing.clientHeight)
+
+      const titleStyle = getComputedStyle(titleEl)
+      const authorStyle = getComputedStyle(authorEl)
+      const titleBox = titleEl.getBoundingClientRect()
+      const authorBox = authorEl.getBoundingClientRect()
+      expect(titleBox.height).toBeLessThanOrEqual(
+        4 * Number.parseFloat(titleStyle.lineHeight) + 2,
+      )
+      expect(authorBox.height).toBeLessThanOrEqual(
+        2 * Number.parseFloat(authorStyle.lineHeight) +
+          Number.parseFloat(authorStyle.paddingTop) +
+          2,
+      )
+      expect(titleBox.left).toBeGreaterThanOrEqual(box.left - 0.5)
+      expect(titleBox.right).toBeLessThanOrEqual(box.right + 0.5)
+      expect(titleBox.top).toBeGreaterThanOrEqual(box.top - 0.5)
+      expect(authorBox.left).toBeGreaterThanOrEqual(box.left - 0.5)
+      expect(authorBox.right).toBeLessThanOrEqual(box.right + 0.5)
+      expect(authorBox.bottom).toBeLessThanOrEqual(box.bottom + 0.5)
+    },
+  )
+
+  it('switches jacket ground and ink cleanly between Paper and Ink themes', async () => {
+    const previousTheme = document.documentElement.dataset.theme
+    onTestFinished(() => {
+      if (previousTheme === undefined) {
+        delete document.documentElement.dataset.theme
+      } else {
+        document.documentElement.dataset.theme = previousTheme
+      }
+    })
+    const host = await mountJacket({
+      src: null,
+      title: 'Finding Time Again',
+      author: 'Marcel Proust',
+    })
+    const missing = host.querySelector('.cover-missing') as HTMLElement
+    const titleEl = host.querySelector('.cover-missing-title') as HTMLElement
+    const authorEl = host.querySelector('.cover-missing-author') as HTMLElement
+
+    document.documentElement.dataset.theme = 'paper'
+    const paper = {
+      bg: getComputedStyle(missing).backgroundColor,
+      title: getComputedStyle(titleEl).color,
+      author: getComputedStyle(authorEl).color,
+    }
+    document.documentElement.dataset.theme = 'ink'
+    const ink = {
+      bg: getComputedStyle(missing).backgroundColor,
+      title: getComputedStyle(titleEl).color,
+      author: getComputedStyle(authorEl).color,
+    }
+    expect(paper.bg).not.toBe(ink.bg)
+    expect(paper.title).not.toBe(ink.title)
+    expect(paper.author).not.toBe(ink.author)
+  })
+
+  it('omits .cover-missing-author when author is absent or blank', async () => {
+    for (const author of [undefined, '', '   ']) {
+      const host = await mountJacket({
+        src: null,
+        title: 'Untitled Comic',
+        author,
+      })
+      const missing = host.querySelector('.cover-missing')
+      expect(missing?.querySelector('.cover-missing-title')?.textContent).toBe(
+        'Untitled Comic',
+      )
+      expect(missing?.querySelector('.cover-missing-author')).toBeNull()
+      expect(missing?.textContent).toBe('Untitled Comic')
+    }
+  })
+
+  it('falls back to the same title + author card when an image fails to load', async () => {
+    const nullHost = await mountJacket({
+      src: null,
+      title: 'Broken',
+      author: 'Author Name',
+    })
+    const expectedTone = nullHost
+      .querySelector('.cover-missing')
+      ?.getAttribute('data-tone')
+
+    const host = await mountJacket({
+      src: FAILS,
+      title: 'Broken',
+      author: 'Author Name',
+    })
+    await expect.poll(() => host.querySelector('img')).toBeNull()
+    const missing = host.querySelector('.cover-missing')
+    expect(missing).not.toBeNull()
+    expect(missing?.getAttribute('aria-hidden')).toBe('true')
+    expect(missing?.getAttribute('data-tone')).toBe(expectedTone)
+    expect(missing?.querySelector('.cover-missing-title')?.textContent).toBe(
+      'Broken',
+    )
+    expect(missing?.querySelector('.cover-missing-author')?.textContent).toBe(
+      'Author Name',
+    )
+  })
+
+  it('keeps .cover-missing-author at least as wide as its hairline for short authors', async () => {
+    for (const [coverSize, author] of [
+      [144, 'Li'],
+      [240, 'Ovid'],
+      [96, '森'],
+    ] as const) {
+      const host = await mountJacket(
+        { src: null, title: 'Short Author', author },
+        coverSize,
+      )
+      const authorEl = host.querySelector(
+        '.cover-missing-author',
+      ) as HTMLElement
+      const authorWidth = authorEl.getBoundingClientRect().width
+      const hairlineWidth = Number.parseFloat(
+        getComputedStyle(authorEl, '::before').width,
+      )
+      expect(hairlineWidth).toBeGreaterThan(0)
+      expect(authorWidth).toBeGreaterThanOrEqual(hairlineWidth - 0.5)
+    }
+  })
 })

@@ -123,11 +123,13 @@ const CHIPS: { id: Chip; label: string }[] = [
  * the home route sends no page — O132.
  */
 function ContinueCard({ w, eager }: { w: WorkCard; eager: boolean }) {
+  const opened = w.editions.find((e) => e.key === w.opens)
   return (
     <>
       <Cover
-        src={w.editions.find((e) => e.key === w.opens)?.cover ?? null}
+        src={opened?.cover ?? null}
         title={w.title}
+        author={opened?.author ?? w.author}
         eager={eager}
       />
       <span className="title">{w.title}</span>

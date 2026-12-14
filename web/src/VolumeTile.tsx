@@ -35,11 +35,13 @@ function VolumeCover({
   /** Whether the editions mark says how many: not where a meta line does. */
   counted: boolean
 }) {
+  const edition = shown ?? w.editions[0]
   return (
     <span className="cover-box">
       <Cover
-        src={(shown ?? w.editions[0])?.cover ?? null}
+        src={edition?.cover ?? null}
         title={w.title}
+        author={edition?.author ?? w.author}
         eager={eager}
       />
       {/* One mark in one place: an alignment joins two editions, so ⇄

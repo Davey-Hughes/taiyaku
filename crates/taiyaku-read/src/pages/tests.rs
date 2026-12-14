@@ -1626,7 +1626,11 @@ fn the_reader_signature_names_every_page_extension_for_zip() {
         zip.as_deref().is_some_and(|zip| zip.ends_with(",jxl")),
         "{zip:?}"
     );
-    for token in ["dir", "epub-reflow", "epub-fixed", "7z", "tar", ""] {
+    assert_eq!(
+        reader_signature("epub-reflow"),
+        Some("epub-reflow:v1".to_string())
+    );
+    for token in ["dir", "epub-fixed", "7z", "tar", ""] {
         assert_eq!(reader_signature(token), None, "{token:?}");
     }
 }

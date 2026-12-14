@@ -3206,3 +3206,136 @@ mod spares {
         }
     }
 }
+
+#[tokio::test]
+async fn opds_work_feed_omits_thumbnail_for_coverless_epub_and_serves_opf_cover() {
+    let fixture = crate::test_support::Fixture::new("opds-epub-cover");
+    let tree = fixture.path().join("tree");
+    let logo_red =
+        crate::test_support::solid_image([220, 40, 40], 300, 300, image::ImageFormat::Png);
+    let cover_blue =
+        crate::test_support::solid_image([40, 40, 220], 300, 400, image::ImageFormat::Jpeg);
+    crate::test_support::write_test_epub(
+        &tree.join("Covered/Covered v01.epub"),
+        "Covered",
+        Some("Author Covered"),
+        Some(&logo_red),
+        Some(("images/z_cover.jpg", &cover_blue)),
+        &["Covered text."],
+    );
+    crate::test_support::write_test_epub(
+        &tree.join("Coverless/Coverless v01.epub"),
+        "Coverless",
+        Some("Author Coverless"),
+        None,
+        None,
+        &["Coverless text."],
+    );
+    let (_authed, state) = crate::test_support::router_over_scanned_tree(&fixture, &tree);
+    let opds = feed_router().with_state(Arc::clone(&state));
+    let info = |title: &str| -> (String, String) {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.slug, e.key
+               FROM work w JOIN edition e ON e.work_id = w.id
+              WHERE w.title = ?1",
+            [title],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("finds scanned epub")
+    };
+    let (covered_slug, covered_key) = info("Covered");
+    let (coverless_slug, coverless_key) = info("Coverless");
+
+    let feed_coverless = opds
+        .clone()
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{coverless_slug}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed_coverless.status(), StatusCode::OK);
+    let xml_coverless = body_of(feed_coverless).await;
+    assert!(xml_coverless.contains("<entry>"), "{xml_coverless}");
+    assert!(
+        !xml_coverless.contains("http://opds-spec.org/image/thumbnail"),
+        "coverless epub must omit OPDS thumbnail link: {xml_coverless}"
+    );
+
+    let miss_cover = opds
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/opds/v1.2/works/{coverless_slug}/{coverless_key}/cover"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss_cover.status(), StatusCode::NOT_FOUND);
+    let miss_body = body_of(miss_cover).await;
+    assert!(
+        !miss_body.contains("could not be read") && !miss_body.contains("server's log"),
+        "{miss_body}"
+    );
+    assert!(
+        !state.cache_dir.exists(),
+        "coverless epub must not write to cache_dir"
+    );
+
+    let feed_covered = opds
+        .clone()
+        .oneshot(
+            Request::get(format!("/opds/v1.2/works/{covered_slug}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed_covered.status(), StatusCode::OK);
+    let xml_covered = body_of(feed_covered).await;
+    assert!(
+        xml_covered.contains("http://opds-spec.org/image/thumbnail"),
+        "{xml_covered}"
+    );
+
+    let hit_cover = opds
+        .oneshot(
+            Request::get(format!(
+                "/opds/v1.2/works/{covered_slug}/{covered_key}/cover"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hit_cover.status(), StatusCode::OK);
+    let cover_bytes = axum::body::to_bytes(hit_cover.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::test_support::colour_of(&cover_bytes),
+        "blue",
+        "OPDS cover must serve OPF cover z_cover.jpg, not 000_logo.png"
+    );
+    let covered_sha256: String = {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT m.sha256
+               FROM work w JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id
+              WHERE w.slug = ?1",
+            [&covered_slug],
+            |r| r.get(0),
+        )
+        .expect("finds covered sha256")
+    };
+    let tag = crate::cover::render_tag("Covered v01.epub").expect("epub tag");
+    assert!(
+        crate::cover::cache_path(&state.cache_dir, &covered_sha256, Some(&tag)).is_file(),
+        "OPDS cover must be cached under the .epub render tag"
+    );
+}

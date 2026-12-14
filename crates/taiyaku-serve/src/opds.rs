@@ -573,8 +573,8 @@ pub(crate) async fn work_feed(
     } else {
         HashMap::new()
     };
-    let books = match crate::book::read_books(&state, &work).await {
-        Ok(books) => books,
+    let book_keys = match crate::book::read_book_keys(&state, &work).await {
+        Ok(keys) => keys,
         Err(refusal) => return refusal,
     };
 
@@ -588,7 +588,7 @@ pub(crate) async fn work_feed(
         // whatever a key actually contains, including a space or a `/`.
         // A book has no pages to stream, so its one link is the download, and
         // without that it has no acquisition link at all, which OPDS forbids.
-        let book = crate::book::is_book(key, edition, &books);
+        let book = crate::book::is_book(key, edition, &book_keys.books);
         if book && !may_download {
             continue;
         }
@@ -641,15 +641,22 @@ pub(crate) async fn work_feed(
                 ),
             )
         };
+        let thumbnail = if book_keys.coverless.contains(key) {
+            String::new()
+        } else {
+            format!(
+                r#"
+    <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg"
+          href="/opds/v1.2/works/{work_href}/{key_href}/cover"/>"#
+            )
+        };
         let _ = writeln!(
             entries,
             r#"  <entry>
     <id>taiyaku:edition:{work_id}:{key_x}</id>
     <title>{title} — {label}</title>
     <updated>1970-01-01T00:00:00Z</updated>
-    <content type="text">{content}</content>
-    <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg"
-          href="/opds/v1.2/works/{work_href}/{key_href}/cover"/>
+    <content type="text">{content}</content>{thumbnail}
     {acquisition}{stream}
   </entry>"#
         );
@@ -870,12 +877,12 @@ pub(crate) async fn cover(
         within,
         render_tag.as_deref(),
         crate::limit::Priority::Background,
-        move || reading.page(&view, first).map(|p| p.bytes),
+        move || reading.cover(&view).map(|opt| opt.map(|p| p.bytes)),
     )
     .await;
 
     match fetched {
-        Ok(Ok(bytes)) => (
+        Ok(Ok(Some(bytes))) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (header::CACHE_CONTROL, crate::routes::PAGE_CACHE_CONTROL),
@@ -883,6 +890,10 @@ pub(crate) async fn cover(
             bytes,
         )
             .into_response(),
+        Ok(Ok(None)) => missing(format!(
+            "{} has no cover",
+            what.strip_prefix("the cover of ").unwrap_or(&what)
+        )),
         Ok(Err(e)) => crate::routes::unreadable(&what, &e),
         Err(e) => crate::routes::panicked("cover generation", &e),
     }

@@ -142,10 +142,10 @@ pub(crate) fn parse(name: &str) -> Option<Parsed<'_>> {
 /// `{digest}-p{offset}-r{edge}v{n}.jpg`, the JPEG of a JPEG XL page
 /// `{digest}-p{offset}-j{n}.jpg` or a book cache file ([`book_key`]). Any
 /// edge, offset and version, so a file of an old version or rung is still a
-/// key. A `.jpg` stem may end with a PDF's render tag (`cover::render_tag`),
-/// of any renderer: a tagged file read as no key would count toward the cap
-/// and never leave (PDF spec §5).
-fn key(name: &str) -> Option<&str> {
+/// key. A `.jpg` stem may end with a PDF or EPUB `cover::render_tag` (of any
+/// version): a tagged file read as no key would count toward the cap and never
+/// leave (PDF spec §5).
+pub(crate) fn key(name: &str) -> Option<&str> {
     if let Some(stem) = name.strip_suffix(".zst") {
         return book_key(stem);
     }
