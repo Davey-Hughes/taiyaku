@@ -132,7 +132,7 @@ fn oneshot(label: &str, pages: usize) -> crate::tests::TempDir {
 /// A root whose one series arrives as four **bare-numbered** directories,
 /// which is a layout the rules deliberately resolve nothing from:
 /// `volume_number_marked` refuses a number with no `v`, `vol` or `第` in front
-/// of it in any name but an EPUB's, precisely so every `c001` file in the
+/// of it in any name but an EPUB's or a PDF's, precisely so every `c001` file in the
 /// corpus does not acquire volume 1, and `chapter_number` has no fallback either. So all four resolve
 /// a series and nothing else.
 ///
@@ -5235,6 +5235,111 @@ fn a_scanned_pdf_derives_a_work_of_its_pages() {
             }
         );
         assert_eq!((works, editions, pages), (0, 0, Vec::new()));
+    }
+}
+
+/// O897: a PDF's leading number is its volume as an EPUB's is, so a PDF of
+/// Livy's Books 1-5 is volume 1 of the series an EPUB of his Books 6-10 is
+/// volume 2 of. A build without a PDF backend refuses the PDF by its format,
+/// and the numbered EPUB alone still makes its directory a series.
+#[test]
+fn a_numbered_pdf_beside_a_numbered_epub_is_the_volume_it_names() {
+    let tree = crate::tests::tempdir("derive-pdf-leading-number");
+    let _ = taiyaku_read::test_support::copy_pdf_fixture(
+        "colours.pdf",
+        &tree.path().join("Livy/1 - The Rise of Rome.pdf"),
+    );
+    a_book(tree.path(), "Livy/2 - Italian Wars.epub", None);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    scanned_root(&conn, tree.path(), None);
+
+    let report = derive::derive(&conn).expect("derives");
+
+    let livy = |volume: f64, path: &str| -> Shelf {
+        (
+            Some("Livy".to_owned()),
+            Some(volume),
+            vec![edition("raw", &[path])],
+        )
+    };
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(report.unreadable, derive::Unreadable::default());
+        assert_eq!(
+            works_under(&conn, tree.path()),
+            [
+                livy(1.0, "Livy/1 - The Rise of Rome.pdf"),
+                livy(2.0, "Livy/2 - Italian Wars.epub"),
+            ]
+        );
+    } else {
+        assert_eq!(
+            report.unreadable,
+            derive::Unreadable {
+                by_format: formats(&[("pdf", 1)]),
+                ..derive::Unreadable::default()
+            }
+        );
+        assert_eq!(
+            works_under(&conn, tree.path()),
+            [livy(2.0, "Livy/2 - Italian Wars.epub")]
+        );
+    }
+}
+
+/// O897: an EPUB and a PDF of one leading number in one directory are one
+/// volume, so they are copies of its one edition. The EPUB's eight blocks
+/// outnumber `colours.pdf`'s five pages, as a novel's paragraphs outnumber
+/// its pages, so the EPUB is the member. A build without a PDF backend
+/// refuses the PDF by its format, and the EPUB alone is volume 1.
+#[test]
+fn a_pdf_and_an_epub_with_one_leading_number_are_one_volume() {
+    let tree = crate::tests::tempdir("derive-pdf-epub-one-volume");
+    let pdf = "Carl/1 - First (Dandy House).pdf";
+    let _ = taiyaku_read::test_support::copy_pdf_fixture("colours.pdf", &tree.path().join(pdf));
+    let paragraphs: Vec<String> = (1..=8).map(|n| format!("Paragraph {n}")).collect();
+    let paragraphs: Vec<&str> = paragraphs.iter().map(String::as_str).collect();
+    let _ = taiyaku_read::test_support::epub_with(
+        &tree.path().join("Carl"),
+        "1 - First.epub",
+        "",
+        &paragraphs,
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        works_under(&conn, tree.path()),
+        [(
+            Some("Carl".to_owned()),
+            Some(1.0),
+            vec![edition("raw", &["Carl/1 - First.epub"])]
+        )]
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT pages FROM member"),
+        8,
+        "the EPUB's blocks"
+    );
+    if taiyaku_read::Format::Pdf.is_readable() {
+        assert_eq!(report.unreadable, derive::Unreadable::default());
+        // The pick weighs blocks against pages, so the PDF is hidden (O901).
+        assert_eq!(
+            spare_rows_of(&conn, the_work(&conn)),
+            [named_spare(&conn, &root, pdf, 0, 5)]
+        );
+    } else {
+        assert_eq!(
+            report.unreadable,
+            derive::Unreadable {
+                by_format: formats(&[("pdf", 1)]),
+                ..derive::Unreadable::default()
+            }
+        );
+        assert_eq!(spare_paths(&conn), Vec::<String>::new());
     }
 }
 

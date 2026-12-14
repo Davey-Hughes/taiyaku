@@ -292,7 +292,7 @@ fn a_name_with_no_digits_has_no_number_rather_than_a_wrong_one() {
 }
 
 /// `volume_number_marked` is `volume_number`'s marker scan with the fallback
-/// narrowed to an EPUB's leading number, so the two agree on every
+/// narrowed to an EPUB's or a PDF's leading number, so the two agree on every
 /// whole-number case above that does not rely on the fallback — but not in
 /// general: see `volume_number_marked_reads_a_decimal_part_volume_number_does_not`
 /// for the other place they diverge.
@@ -323,9 +323,9 @@ fn volume_number_marked_reads_a_decimal_part_volume_number_does_not() {
 /// with no marker anywhere in the name, `volume_number` falls back to the
 /// first bare digit run — right for `inventory`, which is handed a directory
 /// that is a volume by construction — while `volume_number_marked` answers
-/// `None` (an EPUB's leading number aside), which is right for the scanner's
-/// `builtin-volume` rule (§4), applied to every filename in a library rather
-/// than to a directory known in advance to be one.
+/// `None` (an EPUB's or a PDF's leading number aside), which is right for the
+/// scanner's `builtin-volume` rule (§4), applied to every filename in a
+/// library rather than to a directory known in advance to be one.
 #[test]
 fn volume_number_marked_does_not_fall_back_to_a_bare_digit_run() {
     assert_eq!(volume_number("069"), Some(69));
@@ -335,10 +335,10 @@ fn volume_number_marked_does_not_fall_back_to_a_bare_digit_run() {
     assert_eq!(volume_number_marked("Kaguya-sama - c001.cbz"), None);
 }
 
-/// An EPUB's leading number is its volume, and a marker in the name wins
-/// over it. It reads a volume alone, never a range.
+/// An EPUB's or a PDF's leading number is its volume, and a marker in the
+/// name wins over it. It reads a volume alone, never a range.
 #[test]
-fn an_epubs_leading_number_is_its_volume() {
+fn a_books_leading_number_is_its_volume() {
     for (name, volume) in [
         ("1 - Dungeon Crawler Carl.epub", 1.0),
         ("012 - X.EPUB", 12.0),
@@ -348,6 +348,12 @@ fn an_epubs_leading_number_is_its_volume() {
             2.0,
         ),
         ("3 - Title v05.epub", 5.0),
+        ("1 - Dungeon Crawler Carl (Dandy House).pdf", 1.0),
+        ("012 - X.PDF", 12.0),
+        ("3 - Title v05.pdf", 5.0),
+        // The rule goes by extension alone, so a PDF named as a chapter
+        // still reads a volume (O897).
+        ("01 - Chapter.pdf", 1.0),
     ] {
         assert_eq!(
             (volume_number_marked(name), volume_range_marked(name)),
@@ -358,10 +364,11 @@ fn an_epubs_leading_number_is_its_volume() {
 }
 
 /// A leading number counts only as one to three digits, then exactly ` - `,
-/// at the very start of an EPUB's name: a year is no volume, a comic's
-/// `01 - Chapter.cbz` numbers a chapter, and a directory has no extension.
+/// at the very start of an EPUB's or a PDF's name: a year is no volume, a
+/// comic archive's `01 - Chapter.cbz` numbers a chapter, and a directory has
+/// no extension.
 #[test]
-fn a_leading_number_reads_only_at_the_start_of_an_epubs_name() {
+fn a_leading_number_reads_only_at_the_start_of_a_books_name() {
     for name in [
         "1000 - X.epub",
         "2001 - A Space Odyssey.epub",
@@ -371,6 +378,10 @@ fn a_leading_number_reads_only_at_the_start_of_an_epubs_name() {
         "1- X.epub",
         "1 - X",
         "Book 1 - X.epub",
+        "1000 - X.pdf",
+        "2001 - A Space Odyssey.pdf",
+        "1 -X.pdf",
+        "Book 1 - X.pdf",
     ] {
         assert_eq!(volume_number_marked(name), None, "{name}");
     }

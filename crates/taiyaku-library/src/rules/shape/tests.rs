@@ -98,6 +98,23 @@ fn one_numbered_book_makes_a_series_directory() {
     );
 }
 
+/// A PDF's leading number numbers it as an EPUB's does, so one makes a series
+/// directory, in a build that reads PDFs. A build without a PDF backend counts
+/// no PDF as a book, so its directory holds none.
+#[test]
+fn one_numbered_pdf_makes_a_series_directory() {
+    let entries = [dir("P", 0), file("P/1 - X.pdf", "pdf")];
+    let held = if taiyaku_read::Format::Pdf.is_readable() {
+        series("P")
+    } else {
+        None
+    };
+    assert_eq!(
+        series_of_each(&entries),
+        [("P", None), ("P/1 - X.pdf", held)]
+    );
+}
+
 #[test]
 fn the_root_is_never_a_series_directory() {
     let entries = [
