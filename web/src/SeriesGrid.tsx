@@ -134,7 +134,12 @@ function TileList({
           <li key={`series:${s.id}`}>
             <Link to={narrowedTo(`/series/${s.id}`, library)}>
               <span className="cover-box cover-stack">
-                <Cover src={s.cover} title={s.title} eager={eager} />
+                <Cover
+                  src={s.cover}
+                  title={s.title}
+                  author={s.author}
+                  eager={eager}
+                />
                 {s.aligned > 0 ? (
                   <span className="aligned">⇄ {s.aligned}</span>
                 ) : (

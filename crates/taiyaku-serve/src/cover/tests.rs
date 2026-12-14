@@ -35,8 +35,9 @@ fn cached_or_generated(
         0,
         None,
         Priority::Background,
-        page,
+        || page().map(Some),
     )))
+    .map(|opt| opt.expect("test cover page"))
 }
 
 /// [`super::cached_or_generated_thumb`], at a tile's priority.
@@ -54,8 +55,9 @@ fn cached_or_generated_thumb(
         long_edge,
         None,
         Priority::Background,
-        page,
+        || page().map(Some),
     )))
+    .map(|opt| opt.expect("test thumb page"))
 }
 
 /// [`super::cached_or_generated_page`], at a reading page's priority.
@@ -73,8 +75,9 @@ fn cached_or_generated_page<P: AsRef<[u8]> + Send + 'static>(
         long_edge,
         None,
         Priority::Active,
-        page,
+        || page().map(Some),
     )))
+    .map(|opt| opt.expect("test fitted page"))
 }
 
 /// [`super::cached_or_generated_jxl_jpeg`], at a reading page's priority.
@@ -109,9 +112,10 @@ fn page_resized_by(
         long_edge,
         None,
         Priority::Active,
-        page,
+        || page().map(Some),
         resize,
     )))
+    .map(|opt| opt.expect("test resized page"))
 }
 
 /// [`super::thumbnail_at`] at a cover's long edge, its decoded size dropped.
@@ -925,10 +929,11 @@ fn a_cold_background_page_waits_for_a_permit_before_it_fetches() {
             Priority::Background,
             move || {
                 fetched.store(true, Ordering::SeqCst);
-                Ok(real_page_bytes())
+                Ok(Some(real_page_bytes()))
             },
         )))
-        .unwrap();
+        .unwrap()
+        .expect("background page");
         assert!(
             matches!(served, Fitted::Resized(_)),
             "a 16x16 page asked for at 8 is resized"
@@ -2369,9 +2374,10 @@ fn a_made_tile_or_cover_remembers_the_size_the_header_gives() {
             2,
             None,
             Priority::Background,
-            move || Ok(page),
+            move || Ok(Some(page)),
         )))
-        .unwrap();
+        .unwrap()
+        .expect("cover");
         assert_eq!(
             cached_dimensions(&tile_sha, 5),
             Some(header),
@@ -2613,4 +2619,81 @@ fn cover_long_edges_match_cross_client_contract() {
     ))
     .expect("valid cover-geometry contract JSON");
     assert_eq!(COVER_LONG_EDGES.as_slice(), contract.long_edges.as_slice());
+}
+
+#[test]
+fn render_tag_tags_epub_and_passes_cache_sweep() {
+    let epub_lower = render_tag("book.epub").expect(".epub is tagged");
+    let epub_upper = render_tag("BOOK.EPUB").expect(".EPUB is tagged");
+    assert_eq!(epub_lower, epub_upper);
+    let digits = epub_lower.strip_prefix('x').unwrap_or_default();
+    assert!(
+        digits.len() == 8
+            && digits
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "{epub_lower}: expected `x` and eight lowercase hex digits"
+    );
+    assert_ne!(
+        Some(epub_lower.as_str()),
+        render_tag("book.pdf").as_deref(),
+        ".epub tag must differ from .pdf tag"
+    );
+    assert_eq!(render_tag("comic.cbz"), None);
+
+    let digest = "a".repeat(64);
+    let file = cache_path(Path::new("/cache"), &digest, Some(&epub_lower));
+    let name = file.file_name().and_then(|n| n.to_str()).expect("filename");
+    assert_eq!(
+        crate::cache_sweep::key(name),
+        Some(digest.as_str()),
+        "{name}"
+    );
+}
+
+#[test]
+fn missing_cover_skips_cache_write_across_all_generators() {
+    let dir = tempdir_for_test();
+    let cover = ran(run(super::cached_or_generated(
+        dir.path(),
+        "missing-cover",
+        0,
+        None,
+        Priority::Background,
+        || Ok(None),
+    )))
+    .expect("missing cover is Ok");
+    assert_eq!(cover, None);
+
+    let thumb = ran(run(super::cached_or_generated_thumb(
+        dir.path(),
+        "missing-thumb",
+        0,
+        THUMB_LONG_EDGE,
+        None,
+        Priority::Background,
+        || Ok(None),
+    )))
+    .expect("missing thumb is Ok");
+    assert_eq!(thumb, None);
+
+    for priority in [Priority::Background, Priority::Active] {
+        let fitted = ran(run(super::cached_or_generated_page::<Vec<u8>>(
+            dir.path(),
+            "missing-page",
+            0,
+            256,
+            None,
+            priority,
+            || Ok(None),
+        )))
+        .expect("missing fitted page is Ok");
+        assert_eq!(fitted, None);
+    }
+
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("reads dir").count(),
+        0,
+        "missing cover must write no cache files"
+    );
 }

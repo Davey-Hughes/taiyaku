@@ -153,72 +153,84 @@ impl CompositeSource {
             .get(&member.sha256)?
             .clone()
     }
+    fn stump_page(&self, member: &Member, within: u32) -> Option<ServedPage> {
+        let (side, id) = (self.stump.as_ref()?, self.book_for(member)?);
+        if side.is_down() {
+            // The latch is in force: go straight to disk without
+            // touching the network. Not logging here is deliberate — one
+            // log per suppressed request is exactly the noise the latch
+            // exists to trade for a slow request instead.
+            return None;
+        }
+        // `within` stays 0-based here. `page_bytes` owns the conversion to
+        // Stump's 1-based numbering, so this call site cannot get it wrong.
+        match api::page_bytes(side.transport.as_ref(), &id, within) {
+            // **The declared `Content-Type` is not trusted here.**
+            // `source.rs` sniffs local page bytes because a declared type
+            // is frequently wrong (some page entries are PNGs named
+            // `.jpg`), and the design doc records that a stale path on the
+            // real instance falls through to Stump's SPA and returns HTML
+            // with a 200. Believing the header there would serve a reader
+            // that HTML as every page, and with a populated
+            // `taiyaku.stump.json` the resolve-time page-hash confirmation
+            // never runs again to catch it. Sniffing is applied only here,
+            // at the live serving path — not inside `page_bytes` itself,
+            // which `resolve_member` also calls for its own byte-for-byte
+            // confirmation, a strictly stronger check that must not be
+            // weakened into an unsniffable-content refusal.
+            Ok(page) => match crate::source::sniffed_type(&page.bytes) {
+                Some(sniffed) => {
+                    side.note_success();
+                    return Some(ServedPage {
+                        content_type: sniffed.to_string(),
+                        bytes: page.bytes,
+                    });
+                }
+                None => {
+                    eprintln!(
+                        "taiyaku: stump book {id} page {within}: response declared \
+                         `{}` but did not sniff as an image — falling back to disk",
+                        page.content_type
+                    );
+                    // Stump answered, just not with a page — most likely
+                    // its SPA's HTML after a moved API path. Not a
+                    // transport failure, so this must not latch the
+                    // cooldown; falling through to disk below.
+                }
+            },
+            // Disk is the fallback, not the failure. A member that is also
+            // on disk must not become unreadable because the NAS rebooted,
+            // and this library keeps most of its members there anyway.
+            Err(err) => {
+                eprintln!(
+                    "taiyaku: stump book {id} page {within}: {} — falling back to disk",
+                    err.message
+                );
+                // A 404 is Stump answering "no", not Stump being down —
+                // latching on it would demote the whole instance for one
+                // member the library genuinely does not have there.
+                if err.transport {
+                    side.note_failure(&id, &err.message);
+                }
+            }
+        }
+        None
+    }
 }
 
 impl PageSource for CompositeSource {
     fn page(&self, root: &Path, member: &Member, within: u32) -> Result<ServedPage, String> {
-        if let (Some(side), Some(id)) = (self.stump.as_ref(), self.book_for(member)) {
-            if side.is_down() {
-                // The latch is in force: go straight to disk without
-                // touching the network. Not logging here is deliberate — one
-                // log per suppressed request is exactly the noise the latch
-                // exists to trade for a slow request instead.
-                return self.local.page(root, member, within);
-            }
-            // `within` stays 0-based here. `page_bytes` owns the conversion to
-            // Stump's 1-based numbering, so this call site cannot get it wrong.
-            match api::page_bytes(side.transport.as_ref(), &id, within) {
-                // **The declared `Content-Type` is not trusted here.**
-                // `source.rs` sniffs local page bytes because a declared type
-                // is frequently wrong (some page entries are PNGs named
-                // `.jpg`), and the design doc records that a stale path on the
-                // real instance falls through to Stump's SPA and returns HTML
-                // with a 200. Believing the header there would serve a reader
-                // that HTML as every page, and with a populated
-                // `taiyaku.stump.json` the resolve-time page-hash confirmation
-                // never runs again to catch it. Sniffing is applied only here,
-                // at the live serving path — not inside `page_bytes` itself,
-                // which `resolve_member` also calls for its own byte-for-byte
-                // confirmation, a strictly stronger check that must not be
-                // weakened into an unsniffable-content refusal.
-                Ok(page) => match crate::source::sniffed_type(&page.bytes) {
-                    Some(sniffed) => {
-                        side.note_success();
-                        return Ok(ServedPage {
-                            content_type: sniffed.to_string(),
-                            bytes: page.bytes,
-                        });
-                    }
-                    None => {
-                        eprintln!(
-                            "taiyaku: stump book {id} page {within}: response declared \
-                             `{}` but did not sniff as an image — falling back to disk",
-                            page.content_type
-                        );
-                        // Stump answered, just not with a page — most likely
-                        // its SPA's HTML after a moved API path. Not a
-                        // transport failure, so this must not latch the
-                        // cooldown; falling through to disk below.
-                    }
-                },
-                // Disk is the fallback, not the failure. A member that is also
-                // on disk must not become unreadable because the NAS rebooted,
-                // and this library keeps most of its members there anyway.
-                Err(err) => {
-                    eprintln!(
-                        "taiyaku: stump book {id} page {within}: {} — falling back to disk",
-                        err.message
-                    );
-                    // A 404 is Stump answering "no", not Stump being down —
-                    // latching on it would demote the whole instance for one
-                    // member the library genuinely does not have there.
-                    if err.transport {
-                        side.note_failure(&id, &err.message);
-                    }
-                }
-            }
+        if let Some(page) = self.stump_page(member, within) {
+            return Ok(page);
         }
         self.local.page(root, member, within)
+    }
+
+    fn cover(&self, root: &Path, member: &Member) -> Result<Option<ServedPage>, String> {
+        if let Some(page) = self.stump_page(member, 0) {
+            return Ok(Some(page));
+        }
+        self.local.cover(root, member)
     }
 }
 

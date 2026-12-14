@@ -14438,7 +14438,11 @@ fn a_pdf_earlier_builds_left_uncounted_is_counted_after_the_upgrade() {
     let conn = library.conn();
     let root = add_root(&conn, tree.path()).expect("add");
     conn.execute_batch(
-        "ALTER TABLE scan_entry DROP COLUMN held_layout;
+        "ALTER TABLE scan_entry DROP COLUMN held_author;
+         ALTER TABLE scan_entry DROP COLUMN author;
+         ALTER TABLE scan_entry DROP COLUMN held_cover_entry;
+         ALTER TABLE scan_entry DROP COLUMN cover_entry;
+         ALTER TABLE scan_entry DROP COLUMN held_layout;
          ALTER TABLE scan_entry DROP COLUMN layout;
          UPDATE meta SET value = '44' WHERE key = 'schema_version';",
     )
@@ -15589,4 +15593,375 @@ fn a_directory_lost_after_a_nested_short_walk_found_more_pages_has_the_digest_ta
         taiyaku_read::member_digest(&volume).expect("hashes the folder")
     );
     assert_eq!(member_pages_of(&conn, &taken), 6);
+}
+
+fn write_epub_with_cover(
+    path: &Path,
+    title: &str,
+    author: Option<&str>,
+    cover_href: Option<&str>,
+    paragraphs: &[&str],
+) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir");
+    }
+    let creator = author
+        .map(|name| format!("<dc:creator>{name}</dc:creator>"))
+        .unwrap_or_default();
+    let cover_item = cover_href
+        .map(|href| {
+            format!(
+                r#"<item id="cov" href="{href}" media-type="image/jpeg" properties="cover-image"/>"#
+            )
+        })
+        .unwrap_or_default();
+    let opf = format!(
+        r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    {creator}
+  </metadata>
+  <manifest>
+    <item id="logo" href="images/000_logo.png" media-type="image/png"/>
+    {cover_item}
+    <item id="ch1" href="xhtml/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#
+    );
+    let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let body = paragraphs.iter().fold(String::new(), |mut acc, p| {
+        let _ = write!(acc, "<p>{p}</p>");
+        acc
+    });
+    let ch1 = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#);
+
+    let options =
+        zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("create epub"));
+    let mut put = |name: &str, bytes: &[u8]| {
+        zip.start_file(name, options).expect("start entry");
+        zip.write_all(bytes).expect("write entry");
+    };
+    put("mimetype", b"application/epub+zip");
+    put("META-INF/container.xml", container.as_bytes());
+    put("OEBPS/content.opf", opf.as_bytes());
+    put("OEBPS/images/000_logo.png", b"logo-trap");
+    if let Some(href) = cover_href {
+        let cover_bytes = format!("cover:{title}:{href}");
+        put(&format!("OEBPS/{href}"), cover_bytes.as_bytes());
+    }
+    put("OEBPS/xhtml/ch1.xhtml", ch1.as_bytes());
+    zip.finish().expect("finish epub");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EpubRow {
+    cover_entry: Option<String>,
+    author: Option<String>,
+    counted_by: Option<String>,
+    held_cover_entry: Option<String>,
+    held_author: Option<String>,
+}
+
+fn epub_cover_author_at(conn: &Connection, root_id: i64, rel_path: &str) -> EpubRow {
+    conn.query_row(
+        "SELECT cover_entry, author, counted_by, held_cover_entry, held_author
+           FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+        rusqlite::params![root_id, rel_path],
+        |r| {
+            Ok(EpubRow {
+                cover_entry: r.get(0)?,
+                author: r.get(1)?,
+                counted_by: r.get(2)?,
+                held_cover_entry: r.get(3)?,
+                held_author: r.get(4)?,
+            })
+        },
+    )
+    .unwrap_or_else(|e| panic!("{rel_path} has a row: {e}"))
+}
+
+#[test]
+fn epub_scan_stores_cover_entry_author_and_counted_by() {
+    let top = crate::tests::tempdir("scan-epub-cover-author");
+    write_epub_with_cover(
+        &top.path().join("with-cover.epub"),
+        "Book One",
+        Some("Ada Lovelace"),
+        Some("images/z_cover.jpg"),
+        &["One.", "Two."],
+    );
+    let _ = taiyaku_read::test_support::epub_with(
+        top.path(),
+        "text-only.epub",
+        "<dc:title>Book Two</dc:title><dc:creator>Grace Hopper</dc:creator>",
+        &["Only text."],
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, top.path()).expect("add");
+
+    scan_root(&conn, &root).expect("scan");
+
+    assert_eq!(
+        epub_cover_author_at(&conn, root.id, "with-cover.epub"),
+        EpubRow {
+            cover_entry: Some("OEBPS/images/z_cover.jpg".to_owned()),
+            author: Some("Ada Lovelace".to_owned()),
+            counted_by: Some("epub-reflow:v1".to_owned()),
+            held_cover_entry: None,
+            held_author: None,
+        }
+    );
+    assert_eq!(
+        epub_cover_author_at(&conn, root.id, "text-only.epub"),
+        EpubRow {
+            cover_entry: None,
+            author: Some("Grace Hopper".to_owned()),
+            counted_by: Some("epub-reflow:v1".to_owned()),
+            held_cover_entry: None,
+            held_author: None,
+        }
+    );
+    assert_eq!(
+        scanned_reading(&conn, &root).1,
+        Some(0),
+        "already counted by epub-reflow:v1"
+    );
+}
+
+#[test]
+fn epub_recount_populates_cover_and_author_without_clearing_sha256() {
+    let top = crate::tests::tempdir("scan-epub-recount");
+    write_epub_with_cover(
+        &top.path().join("book.epub"),
+        "The Book",
+        Some("Ada Lovelace"),
+        Some("images/z_cover.jpg"),
+        &["One.", "Two."],
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, top.path()).expect("add");
+    scan_root(&conn, &root).expect("initial scan");
+    let digest = planted('e');
+    conn.execute(
+        "UPDATE scan_entry
+            SET counted_by = NULL, cover_entry = NULL, author = NULL, sha256 = ?2
+          WHERE root_id = ?1 AND rel_path = 'book.epub'",
+        rusqlite::params![root.id, digest],
+    )
+    .expect("seeds pre-v46 epub row");
+
+    let (report, of) = scanned_reading(&conn, &root);
+
+    assert_eq!(of, Some(1), "recounts the epub");
+    assert_eq!((report.updated, report.added), (0, 0));
+    assert_eq!(
+        count_at(&conn, root.id, "book.epub"),
+        (Some(2), Some(digest), Some("epub-reflow:v1".to_owned()))
+    );
+    assert_eq!(
+        epub_cover_author_at(&conn, root.id, "book.epub"),
+        EpubRow {
+            cover_entry: Some("OEBPS/images/z_cover.jpg".to_owned()),
+            author: Some("Ada Lovelace".to_owned()),
+            counted_by: Some("epub-reflow:v1".to_owned()),
+            held_cover_entry: None,
+            held_author: None,
+        }
+    );
+}
+
+#[test]
+fn epub_move_and_carry_reading_preserve_cover_entry_and_author() {
+    let top = crate::tests::tempdir("scan-epub-move-carry");
+    let outer_dir = top.path().join("m");
+    let same_rel = "kids/Series/Same.epub";
+    let changed_rel = "kids/Series/Changed.epub";
+    write_epub_with_cover(
+        &outer_dir.join(same_rel),
+        "Same Book",
+        Some("Ada Lovelace"),
+        Some("images/same_cover.jpg"),
+        &["One.", "Two."],
+    );
+    write_epub_with_cover(
+        &outer_dir.join(changed_rel),
+        "Changed Book",
+        Some("Ada Lovelace"),
+        Some("images/v1_cover.jpg"),
+        &["One.", "Two."],
+    );
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let outer = add_root_checked_in(&conn, &outer_dir, InLibrary::Named("Books"))
+        .expect("adds outer")
+        .root;
+    scan_root(&conn, &outer).expect("scans outer");
+    crate::derive::derive(&conn).expect("derives outer");
+    let same_sha = digest_at(&conn, &outer, same_rel).expect("same sha256");
+    let changed_v1_sha = digest_at(&conn, &outer, changed_rel).expect("changed v1 sha256");
+
+    let kids_dir = outer_dir.join("kids");
+    let kids = add_root_checked_in(&conn, &kids_dir, InLibrary::Named("Kids"))
+        .expect("adds nested")
+        .root;
+    // Rewrite Changed.epub on disk before nested scan so carry_reading holds v1's cover & author.
+    write_epub_with_cover(
+        &outer_dir.join(changed_rel),
+        "Changed Book",
+        Some("Grace Hopper"),
+        Some("images/v2_cover.jpg"),
+        &["One.", "Two.", "Three."],
+    );
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::open(outer_dir.join(changed_rel))
+        .expect("open changed")
+        .set_times(std::fs::FileTimes::new().set_modified(later))
+        .expect("bump mtime");
+    scan_root(&conn, &kids).expect("scans nested");
+
+    assert_eq!(
+        (
+            digest_at(&conn, &kids, "Series/Same.epub"),
+            epub_cover_author_at(&conn, kids.id, "Series/Same.epub"),
+        ),
+        (
+            Some(same_sha.clone()),
+            EpubRow {
+                cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
+                author: Some("Ada Lovelace".to_owned()),
+                counted_by: Some("epub-reflow:v1".to_owned()),
+                held_cover_entry: None,
+                held_author: None,
+            },
+        ),
+        "carry_reading preserves unchanged sha256, cover_entry, and author"
+    );
+    assert_eq!(
+        (
+            held_reading(&conn, kids.id, "Series/Changed.epub").0,
+            epub_cover_author_at(&conn, kids.id, "Series/Changed.epub"),
+        ),
+        (
+            Some(changed_v1_sha.clone()),
+            EpubRow {
+                cover_entry: Some("OEBPS/images/v2_cover.jpg".to_owned()),
+                author: Some("Grace Hopper".to_owned()),
+                counted_by: Some("epub-reflow:v1".to_owned()),
+                held_cover_entry: Some("OEBPS/images/v1_cover.jpg".to_owned()),
+                held_author: Some("Ada Lovelace".to_owned()),
+            },
+        ),
+        "carry_reading captures held_cover_entry and held_author when bytes change"
+    );
+
+    // Pause outer before removing nested so derive freezes outer and copy_entry's held columns stay observable.
+    pause(&conn, std::slice::from_ref(&outer)).expect("pauses outer");
+    remove_root(&conn, kids.id).expect("removes nested and hands back");
+
+    assert_eq!(
+        (
+            digest_at(&conn, &outer, same_rel),
+            epub_cover_author_at(&conn, outer.id, same_rel),
+        ),
+        (
+            Some(same_sha.clone()),
+            EpubRow {
+                cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
+                author: Some("Ada Lovelace".to_owned()),
+                counted_by: Some("epub-reflow:v1".to_owned()),
+                held_cover_entry: None,
+                held_author: None,
+            },
+        ),
+        "copy_entry preserves unchanged cover_entry and author"
+    );
+    assert_eq!(
+        (
+            held_reading(&conn, outer.id, changed_rel).0,
+            epub_cover_author_at(&conn, outer.id, changed_rel),
+        ),
+        (
+            Some(changed_v1_sha),
+            EpubRow {
+                cover_entry: Some("OEBPS/images/v2_cover.jpg".to_owned()),
+                author: Some("Grace Hopper".to_owned()),
+                counted_by: Some("epub-reflow:v1".to_owned()),
+                held_cover_entry: Some("OEBPS/images/v1_cover.jpg".to_owned()),
+                held_author: Some("Ada Lovelace".to_owned()),
+            },
+        ),
+        "copy_entry preserves held_cover_entry and held_author"
+    );
+
+    unpause(&conn, std::slice::from_ref(&outer)).expect("unpauses outer");
+    crate::derive::derive(&conn).expect("derives updated work and drops held");
+
+    assert_eq!(
+        (
+            held_reading(&conn, outer.id, changed_rel).0,
+            epub_cover_author_at(&conn, outer.id, changed_rel),
+        ),
+        (
+            None,
+            EpubRow {
+                cover_entry: Some("OEBPS/images/v2_cover.jpg".to_owned()),
+                author: Some("Grace Hopper".to_owned()),
+                counted_by: Some("epub-reflow:v1".to_owned()),
+                held_cover_entry: None,
+                held_author: None,
+            },
+        ),
+        "drop_held clears held_cover_entry and held_author"
+    );
+
+    // Touch Same.epub's mtime without changing bytes -> Due::Read update holds cover/author,
+    // then derive::digest hashes identical bytes and clears held_cover_entry & held_author.
+    std::fs::File::open(outer_dir.join(same_rel))
+        .expect("open same")
+        .set_times(std::fs::FileTimes::new().set_modified(later))
+        .expect("touch same mtime");
+    scan_root(&conn, &outer).expect("scans touched same");
+    assert_eq!(
+        epub_cover_author_at(&conn, outer.id, same_rel),
+        EpubRow {
+            cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
+            author: Some("Ada Lovelace".to_owned()),
+            counted_by: Some("epub-reflow:v1".to_owned()),
+            held_cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
+            held_author: Some("Ada Lovelace".to_owned()),
+        },
+        "Due::Read update holds previous cover_entry and author"
+    );
+
+    crate::derive::derive(&conn).expect("derives unchanged bytes via digest");
+    assert_eq!(
+        (
+            digest_at(&conn, &outer, same_rel),
+            held_reading(&conn, outer.id, same_rel).0,
+            epub_cover_author_at(&conn, outer.id, same_rel),
+        ),
+        (
+            Some(same_sha),
+            None,
+            EpubRow {
+                cover_entry: Some("OEBPS/images/same_cover.jpg".to_owned()),
+                author: Some("Ada Lovelace".to_owned()),
+                counted_by: Some("epub-reflow:v1".to_owned()),
+                held_cover_entry: None,
+                held_author: None,
+            },
+        ),
+        "derive::digest clears held_cover_entry and held_author when bytes match"
+    );
 }

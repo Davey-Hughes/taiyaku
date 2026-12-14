@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_forty_five() {
-    assert_eq!(SCHEMA_VERSION, 45);
+fn the_schema_version_is_forty_six() {
+    assert_eq!(SCHEMA_VERSION, 46);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -3840,6 +3840,61 @@ fn the_layout_migration_frees_the_pdf_rows_earlier_builds_stamped() {
             row("b.cbz", Some(&zip)),
             row("c.pdf", None),
             row("d.pdf", Some(pdf)),
+        ]
+    );
+}
+
+/// Migration 046 adds the EPUB cover and author columns without clearing
+/// `mtime`, so recount runs on `reader_signature("epub-reflow")` and keeps
+/// every existing `sha256`.
+#[test]
+fn migration_46_adds_epub_cover_and_author_columns() {
+    let zip = taiyaku_read::reader_signature("zip").expect("every build counts a zip");
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..45]).expect("migrates to 45");
+    conn.execute_batch(&format!(
+        "INSERT INTO root (id, path) VALUES (7, '/srv/books');
+         INSERT INTO scan_entry
+             (root_id, rel_path, kind, format, size, mtime, pages, sha256, counted_by)
+         VALUES (7, 'a.epub', 'file', 'epub-reflow', 10, 12345, 5, 'abc123', NULL),
+                (7, 'b.cbz', 'file', 'zip', 10, 12345, 3, 'def456', '{zip}');"
+    ))
+    .expect("seeds two schema-45 entries");
+
+    migrate(&conn).expect("migrates to 46");
+
+    assert_eq!(version(&conn).expect("reads the version"), 46);
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT rel_path, mtime, sha256, counted_by, cover_entry, held_cover_entry, author,
+                    held_author
+               FROM scan_entry
+              ORDER BY rel_path"
+        ),
+        [
+            [
+                r#"Text("a.epub")"#.to_owned(),
+                "Integer(12345)".to_owned(),
+                r#"Text("abc123")"#.to_owned(),
+                "Null".to_owned(),
+                "Null".to_owned(),
+                "Null".to_owned(),
+                "Null".to_owned(),
+                "Null".to_owned(),
+            ],
+            [
+                r#"Text("b.cbz")"#.to_owned(),
+                "Integer(12345)".to_owned(),
+                r#"Text("def456")"#.to_owned(),
+                format!("Text({zip:?})"),
+                "Null".to_owned(),
+                "Null".to_owned(),
+                "Null".to_owned(),
+                "Null".to_owned(),
+            ],
         ]
     );
 }

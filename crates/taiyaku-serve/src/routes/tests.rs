@@ -9503,6 +9503,7 @@ mod narrowing {
                 priority: crate::limit::Priority::Active,
             },
             &axum::http::HeaderMap::new(),
+            false,
         )
         .await;
         assert_eq!(served.status(), StatusCode::OK);
@@ -15126,4 +15127,180 @@ async fn a_tile_sent_smaller_than_its_rung_is_not_kept_for_good() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cache_control(&headers), COVER_CACHE_CONTROL);
+}
+
+#[tokio::test]
+async fn epub_thumb_serves_opf_cover_not_first_zip_image() {
+    let fixture = crate::test_support::Fixture::new("routes-epub-opf-cover");
+    let tree = fixture.path().join("tree");
+    let logo_red =
+        crate::test_support::solid_image([220, 40, 40], 300, 300, image::ImageFormat::Png);
+    let cover_blue =
+        crate::test_support::solid_image([40, 40, 220], 300, 400, image::ImageFormat::Jpeg);
+    crate::test_support::write_test_epub(
+        &tree.join("Novel/Novel v01.epub"),
+        "Novel",
+        Some("Author One"),
+        Some(&logo_red),
+        Some(("images/z_cover.jpg", &cover_blue)),
+        &["Chapter one."],
+    );
+    let (router, state) = crate::test_support::router_over_scanned_tree(&fixture, &tree);
+    let (slug, key, sha256): (String, String, String) = {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.slug, e.key, m.sha256
+               FROM work w JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("finds scanned epub")
+    };
+
+    for uri in [
+        format!("/api/works/{slug}/{key}/pages/0/thumb?w=256"),
+        format!("/api/works/{slug}/{key}/pages/0/thumb"),
+        format!("/api/library/copies/{sha256}/thumb"),
+    ] {
+        let (status, _, body) = fetch_accepting(&router, &uri, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(
+            crate::test_support::colour_of(&body),
+            "blue",
+            "{uri} must serve OPF cover z_cover.jpg, not 000_logo.png"
+        );
+    }
+    let tag = crate::cover::render_tag("Novel v01.epub").expect("epub tag");
+    assert!(
+        crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha256, 0, 256, Some(&tag))
+            .is_file(),
+        "cover page must be cached under the .epub render tag"
+    );
+    assert!(
+        crate::cover::thumb_cache_path(
+            &state.thumb_cache_dir(),
+            &sha256,
+            0,
+            crate::cover::THUMB_LONG_EDGE,
+            Some(&tag)
+        )
+        .is_file(),
+        "tile must be cached under the .epub render tag"
+    );
+}
+
+#[tokio::test]
+async fn coverless_epub_thumb_returns_404_cleanly() {
+    let fixture = crate::test_support::Fixture::new("routes-coverless-epub");
+    let tree = fixture.path().join("tree");
+    crate::test_support::write_test_epub(
+        &tree.join("Story/Story v01.epub"),
+        "Story",
+        Some("Marcel Proust"),
+        None,
+        None,
+        &["Text only."],
+    );
+    let (router, state) = crate::test_support::router_over_scanned_tree(&fixture, &tree);
+    let (slug, key, sha256): (String, String, String) = {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.slug, e.key, m.sha256
+               FROM work w JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("finds scanned coverless epub")
+    };
+
+    for uri in [
+        format!("/api/works/{slug}/{key}/pages/0/thumb?w=256"),
+        format!("/api/works/{slug}/{key}/pages/0/thumb"),
+        format!("/api/library/copies/{sha256}/thumb"),
+    ] {
+        let (status, _, body) = fetch_accepting(&router, &uri, None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("could not be read") && !text.contains("server's log"),
+            "{uri} must not report corrupt archive: {text}"
+        );
+    }
+    assert!(
+        !state.thumb_cache_dir().exists(),
+        "coverless epub must not create thumb cache files"
+    );
+}
+
+#[tokio::test]
+async fn misnamed_comic_epub_and_book_zip_serve_correct_covers() {
+    let fixture = crate::test_support::Fixture::new("routes-misnamed-covers");
+    let tree = fixture.path().join("tree");
+    let logo_red =
+        crate::test_support::solid_image([220, 40, 40], 300, 300, image::ImageFormat::Png);
+    let cover_blue =
+        crate::test_support::solid_image([40, 40, 220], 300, 400, image::ImageFormat::Jpeg);
+    crate::test_support::write_test_epub(
+        &tree.join("Story/Story v01.zip"),
+        "Story",
+        Some("Book Author"),
+        Some(&logo_red),
+        Some(("images/z_cover.jpg", &cover_blue)),
+        &["One.", "Two."],
+    );
+    let comic_dir = tree.join("Comic");
+    std::fs::create_dir_all(&comic_dir).expect("creates comic dir");
+    let comic_green =
+        crate::test_support::solid_image([40, 190, 40], 300, 400, image::ImageFormat::Png);
+    let comic_red =
+        crate::test_support::solid_image([220, 40, 40], 300, 400, image::ImageFormat::Png);
+    {
+        use std::io::Write as _;
+        let options =
+            zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
+        let mut zip =
+            zip::ZipWriter::new(std::fs::File::create(comic_dir.join("Comic v01.epub")).unwrap());
+        for (name, bytes) in [("000.png", &comic_green), ("001.png", &comic_red)] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let (router, state) = crate::test_support::router_over_scanned_tree(&fixture, &tree);
+    let edition_for = |file: &str| -> (String, String) {
+        let conn = state.library.conn();
+        conn.query_row(
+            "SELECT w.slug, e.key
+               FROM work w JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id
+              WHERE m.path LIKE ?1",
+            [format!("%/{file}")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("finds misnamed edition")
+    };
+    let (book_slug, book_key) = edition_for("Story v01.zip");
+    let (comic_slug, comic_key) = edition_for("Comic v01.epub");
+
+    let (status, _, body) = fetch_accepting(
+        &router,
+        &format!("/api/works/{comic_slug}/{comic_key}/pages/0/thumb?w=256"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(crate::test_support::colour_of(&body), "green");
+
+    let (status, _, body) = fetch_accepting(
+        &router,
+        &format!("/api/works/{book_slug}/{book_key}/pages/0/thumb?w=256"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(crate::test_support::colour_of(&body), "blue");
 }

@@ -293,3 +293,60 @@ fn jpeg_xl_bytes_sniff_as_jpeg_xl() {
     );
     assert_eq!(type_from_extension("p.JXL"), "image/jxl");
 }
+
+#[test]
+fn local_library_cover_sniffs_container_and_distinguishes_coverless_epub() {
+    let tmp = crate::test_support::Fixture::new("source-cover");
+    let logo_red = crate::test_support::solid_image([220, 40, 40], 16, 16, image::ImageFormat::Png);
+    let cover_blue =
+        crate::test_support::solid_image([40, 40, 220], 16, 24, image::ImageFormat::Jpeg);
+    crate::test_support::write_test_epub(
+        &tmp.join("covered.epub"),
+        "Covered",
+        None,
+        Some(&logo_red),
+        Some(("images/z_cover.jpg", &cover_blue)),
+        &["Chapter one."],
+    );
+    crate::test_support::write_test_epub(
+        &tmp.join("coverless.epub"),
+        "Coverless",
+        None,
+        None,
+        None,
+        &["Text only."],
+    );
+    crate::test_support::write_test_epub(
+        &tmp.join("misnamed-book.zip"),
+        "Misnamed Book",
+        None,
+        Some(&logo_red),
+        Some(("images/z_cover.jpg", &cover_blue)),
+        &["Misnamed book."],
+    );
+    let _ = taiyaku_read::test_support::cbz_pages(&tmp, "misnamed-comic.epub", 2, 0);
+
+    let covered = LocalLibrary
+        .cover(&tmp, &member("covered.epub", 1))
+        .expect("covered epub succeeds")
+        .expect("covered epub has cover");
+    assert_eq!(covered.content_type, "image/jpeg");
+    assert_eq!(covered.bytes, cover_blue);
+
+    let coverless = LocalLibrary
+        .cover(&tmp, &member("coverless.epub", 1))
+        .expect("coverless epub succeeds");
+    assert!(coverless.is_none(), "coverless epub returns Ok(None)");
+
+    let misnamed_book = LocalLibrary
+        .cover(&tmp, &member("misnamed-book.zip", 1))
+        .expect("misnamed book succeeds")
+        .expect("misnamed book has OPF cover");
+    assert_eq!(misnamed_book.bytes, cover_blue);
+
+    let misnamed_comic = LocalLibrary
+        .cover(&tmp, &member("misnamed-comic.epub", 2))
+        .expect("misnamed comic succeeds")
+        .expect("misnamed comic has page 0");
+    assert_eq!(misnamed_comic.content_type, "image/png");
+}
