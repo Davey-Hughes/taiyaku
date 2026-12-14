@@ -26,6 +26,7 @@ public struct BookViewportMetrics: Sendable, Equatable, Hashable {
 public enum BookThemeCSSGenerator {
     public static let styleElementID = "taiyaku-reader-style"
     public static let scriptElementID = "taiyaku-reader-script"
+    public static let searchHitClassName = "taiyaku-search-hit"
     public static let twoColumnMinWidth: Double = 760.0
 
     /// Returns `2` on wide viewports when paged and two-column spread is enabled, otherwise `1`.
@@ -198,7 +199,7 @@ public enum BookThemeCSSGenerator {
               background-color: \(theme.backgroundHex) !important;
               color: \(theme.textHex) !important;
             }
-            body *:not(a):not(a *):not(svg):not(svg *) {
+            body *:not(a):not(a *):not(svg):not(svg *):not(mark.\(searchHitClassName)):not(mark.\(searchHitClassName) *) {
               color: \(theme.textHex) !important;
               background-color: transparent !important;
               border-color: \(theme.subtleSurfaceHex) !important;
@@ -228,9 +229,23 @@ public enum BookThemeCSSGenerator {
             """
         }
 
+        let searchHighlightBG = theme.isDark
+            ? "rgba(232, 168, 72, 0.38)"
+            : "rgba(255, 204, 64, 0.45)"
+        let searchHighlightFG = theme.isDark ? "#FFFFFF" : "#1A1A1A"
+        let searchHighlightCSS = """
+        mark.\(searchHitClassName) {
+          background-color: \(searchHighlightBG) !important;
+          color: \(searchHighlightFG) !important;
+          border-radius: 2px;
+          padding: 0;
+        }
+        """
+
         return """
         \(layoutCSS)
         \(colorOverrideCSS)
+        \(searchHighlightCSS)
         html, body {
           font-size: \(fontSizeStr)px !important;
           line-height: \(lineSpacingStr) !important;
@@ -330,6 +345,19 @@ public enum BookThemeCSSGenerator {
 
           function captureAnchor() {
             var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
+            var hits = document.body ? document.body.querySelectorAll('mark.\(searchHitClassName)') : [];
+            for (var hi = 0; hi < hits.length; hi++) {
+              var hit = hits[hi];
+              var hitRect = hit.getBoundingClientRect();
+              if (hitRect.width > 0 || hitRect.height > 0) {
+                var hitVisible = state.isPaged
+                  ? (hitRect.right > 4 && hitRect.left < Math.max(w, window.innerWidth || 0) - 4)
+                  : (hitRect.bottom > 4 && hitRect.top < window.innerHeight);
+                if (hitVisible) {
+                  return { searchHit: hit, index: -1, metrics: computeMetrics() };
+                }
+              }
+            }
             var nodes = document.body ? document.body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, div') : [];
             var bestIdx = -1;
             var bestScore = Infinity;
@@ -360,6 +388,21 @@ public enum BookThemeCSSGenerator {
           function restoreAnchor(anchor) {
             if (!anchor) { return computeMetrics(); }
             var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
+            if (anchor.searchHit && document.body && document.body.contains(anchor.searchHit)) {
+              var hitRects = anchor.searchHit.getClientRects ? anchor.searchHit.getClientRects() : [];
+              var hitRect = (hitRects && hitRects.length > 0) ? hitRects[0] : anchor.searchHit.getBoundingClientRect();
+              if (state.isPaged) {
+                var hitAbsX = hitRect.left + (window.scrollX || document.documentElement.scrollLeft || 0);
+                var hitMetrics = computeMetrics();
+                var hitPage = Math.min(hitMetrics.pageCount - 1, Math.max(0, Math.floor((hitAbsX + 4) / w)));
+                window.scrollTo(hitPage * w, 0);
+                return computeMetrics();
+              } else {
+                var hitAbsY = hitRect.top + (window.scrollY || document.documentElement.scrollTop || 0);
+                window.scrollTo(0, Math.max(0, hitAbsY - window.innerHeight * 0.3));
+                return computeMetrics();
+              }
+            }
             var nodes = document.body ? document.body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, div') : [];
             if (anchor.index >= 0 && anchor.index < nodes.length) {
               var rect = nodes[anchor.index].getBoundingClientRect();
@@ -427,11 +470,432 @@ public enum BookThemeCSSGenerator {
             return restoreAnchor(anchor);
           }
 
+          var SEARCH_SKIP_TAGS = {
+            head: true, script: true, style: true, noscript: true, svg: true, rt: true, rp: true
+          };
+          var SEARCH_PRESERVE_TAGS = {
+            pre: true, code: true
+          };
+          var SEARCH_BLOCK_TAGS = {
+            p: true, div: true, li: true,
+            h1: true, h2: true, h3: true, h4: true, h5: true, h6: true,
+            blockquote: true, pre: true, br: true, tr: true, td: true, th: true,
+            dt: true, dd: true, section: true, article: true, hr: true,
+            header: true, footer: true, nav: true, aside: true, main: true,
+            figure: true, figcaption: true, caption: true
+          };
+          var SEARCH_WS_RE = /[\\s\\u0085]/;
+          var SEARCH_WS_GLOBAL_RE = /[\\s\\u0085]+/g;
+          var SEARCH_VARIATION_RE = /[\\uFE00-\\uFE0F\\u{E0100}-\\u{E01EF}]/gu;
+          var SEARCH_JOINS_BASE_RE = /^[\\p{M}\\uFF9E\\uFF9F\\u1160-\\u11FF\\uD7B0-\\uD7FF\\uFE00-\\uFE0F\\u{E0100}-\\u{E01EF}]/u;
+          var SEARCH_STARTS_COMBINING_RE = /^\\p{M}/u;
+          var SEARCH_SPECIAL_FOLD_RE = /[ßςı]|i\\u0307/g;
+          var SEARCH_SPECIAL_FOLD_MAP = {
+            'ß': 'ss',
+            'ς': 'σ',
+            'ı': 'i',
+            'i\\u0307': 'i'
+          };
+
+          function searchTagName(el) {
+            return (el && el.tagName) ? el.tagName.toLowerCase() : '';
+          }
+
+          function normalizeQueryWhitespace(raw) {
+            return String(raw || '').trim().replace(SEARCH_WS_GLOBAL_RE, ' ');
+          }
+
+          function foldSearchPiece(raw) {
+            var stripped = raw.replace(SEARCH_VARIATION_RE, '');
+            if (!stripped) { return ''; }
+            var normalized = stripped.normalize('NFKC').normalize('NFC').toLowerCase();
+            return normalized.replace(SEARCH_SPECIAL_FOLD_RE, function(ch) {
+              return SEARCH_SPECIAL_FOLD_MAP[ch] || ch;
+            });
+          }
+
+          function foldSearchText(text) {
+            var folded = '';
+            var startMap = [];
+            var endMap = [];
+            var lastOrigStart = 0;
+            var lastFoldedLen = 0;
+            var i = 0;
+            var n = text.length;
+            while (i < n) {
+              var start = i;
+              var code = text.charCodeAt(i);
+              var next = i + 1 < n ? text.charCodeAt(i + 1) : -1;
+              if (code < 0x80 && (next === -1 || next < 0x300)) {
+                var ch = (code >= 65 && code <= 90) ? String.fromCharCode(code + 32) : text.charAt(i);
+                folded += ch;
+                startMap.push(start);
+                endMap.push(start + 1);
+                lastOrigStart = start;
+                lastFoldedLen = 1;
+                i += 1;
+                continue;
+              }
+              var cp = text.codePointAt(i);
+              i += cp > 0xFFFF ? 2 : 1;
+              while (i < n) {
+                var nextCp = text.codePointAt(i);
+                var nextStr = String.fromCodePoint(nextCp);
+                if (!SEARCH_JOINS_BASE_RE.test(nextStr)) { break; }
+                i += nextStr.length;
+              }
+              var end = i;
+              var piece = foldSearchPiece(text.slice(start, end));
+              if (!piece) { continue; }
+              if (lastFoldedLen > 0 && SEARCH_STARTS_COMBINING_RE.test(piece)) {
+                var prevPiece = folded.slice(folded.length - lastFoldedLen);
+                folded = folded.slice(0, folded.length - lastFoldedLen);
+                startMap.length -= lastFoldedLen;
+                endMap.length -= lastFoldedLen;
+                var merged = foldSearchPiece(prevPiece + piece);
+                folded += merged;
+                for (var m = 0; m < merged.length; m++) {
+                  startMap.push(lastOrigStart);
+                  endMap.push(end);
+                }
+                lastFoldedLen = merged.length;
+              } else {
+                folded += piece;
+                for (var k = 0; k < piece.length; k++) {
+                  startMap.push(start);
+                  endMap.push(end);
+                }
+                lastOrigStart = start;
+                lastFoldedLen = piece.length;
+              }
+            }
+            return { folded: folded, startMap: startMap, endMap: endMap };
+          }
+
+          function searchNodeAncestorState(textNode) {
+            var preserve = false;
+            var p = textNode.parentNode;
+            while (p && p !== document.body && p !== document) {
+              if (p.nodeType === 1) {
+                if (p.id === 'taiyaku-col-pad') {
+                  return { skip: true, preserve: false };
+                }
+                var tag = searchTagName(p);
+                if (SEARCH_SKIP_TAGS[tag]) {
+                  return { skip: true, preserve: false };
+                }
+                if (SEARCH_PRESERVE_TAGS[tag]) {
+                  preserve = true;
+                }
+              }
+              p = p.parentNode;
+            }
+            return { skip: false, preserve: preserve };
+          }
+
+          function isDirectRubyTextNode(textNode) {
+            var p = textNode.parentNode;
+            return !!(p && p.nodeType === 1 && searchTagName(p) === 'ruby');
+          }
+
+          function crossedSearchBlockBoundary(fromNode, toNode) {
+            if (!fromNode || !toNode || fromNode === toNode) { return false; }
+            var n = fromNode;
+            while (n && n !== toNode) {
+              while (n && !n.nextSibling) {
+                n = n.parentNode;
+                if (!n || n === document.body) { return false; }
+                if (n.nodeType === 1 && n.id !== 'taiyaku-col-pad') {
+                  var exitTag = searchTagName(n);
+                  if (!SEARCH_SKIP_TAGS[exitTag] && SEARCH_BLOCK_TAGS[exitTag]) {
+                    return true;
+                  }
+                }
+              }
+              if (!n || n === document.body) { return false; }
+              n = n.nextSibling;
+              while (n && n !== toNode) {
+                if (n.nodeType === 1) {
+                  if (n.id === 'taiyaku-col-pad') { break; }
+                  var enterTag = searchTagName(n);
+                  if (SEARCH_SKIP_TAGS[enterTag]) { break; }
+                  if (SEARCH_BLOCK_TAGS[enterTag]) { return true; }
+                  if (n.firstChild) {
+                    n = n.firstChild;
+                    continue;
+                  }
+                }
+                break;
+              }
+            }
+            return false;
+          }
+
+          function collectVisibleSearchText() {
+            var visible = '';
+            var unitNodes = [];
+            var unitStarts = [];
+            var unitEnds = [];
+            if (!document.body) {
+              return { text: visible, unitNodes: unitNodes, unitStarts: unitStarts, unitEnds: unitEnds };
+            }
+            var pendingSpace = false;
+            var pendingSpaceNode = null;
+            var pendingSpaceStart = 0;
+            var pendingSpaceEnd = 0;
+            var prevTextNode = null;
+
+            function markBlockBoundary() {
+              if (visible.length > 0 && !SEARCH_WS_RE.test(visible.charAt(visible.length - 1))) {
+                if (!pendingSpace) {
+                  pendingSpace = true;
+                  pendingSpaceNode = null;
+                  pendingSpaceStart = 0;
+                  pendingSpaceEnd = 0;
+                }
+              }
+            }
+
+            function flushPendingSpace() {
+              if (pendingSpace && visible.length > 0) {
+                visible += ' ';
+                unitNodes.push(pendingSpaceNode);
+                unitStarts.push(pendingSpaceStart);
+                unitEnds.push(pendingSpaceEnd);
+              }
+              pendingSpace = false;
+              pendingSpaceNode = null;
+            }
+
+            var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var node;
+            while ((node = walker.nextNode())) {
+              var stateInfo = searchNodeAncestorState(node);
+              if (stateInfo.skip) { continue; }
+              if (prevTextNode && crossedSearchBlockBoundary(prevTextNode, node)) {
+                markBlockBoundary();
+              }
+              prevTextNode = node;
+
+              var raw = node.nodeValue || '';
+              if (!raw) { continue; }
+
+              if (stateInfo.preserve) {
+                flushPendingSpace();
+                var pIdx = 0;
+                while (pIdx < raw.length) {
+                  var pch = raw.charAt(pIdx);
+                  if (pch === '\\r') {
+                    var rEnd = (pIdx + 1 < raw.length && raw.charAt(pIdx + 1) === '\\n') ? pIdx + 2 : pIdx + 1;
+                    visible += '\\n';
+                    unitNodes.push(node);
+                    unitStarts.push(pIdx);
+                    unitEnds.push(rEnd);
+                    pIdx = rEnd;
+                  } else {
+                    visible += pch;
+                    unitNodes.push(node);
+                    unitStarts.push(pIdx);
+                    unitEnds.push(pIdx + 1);
+                    pIdx++;
+                  }
+                }
+                continue;
+              }
+
+              var sliceStart = 0;
+              var sliceEnd = raw.length;
+              if (isDirectRubyTextNode(node)) {
+                while (sliceStart < sliceEnd && SEARCH_WS_RE.test(raw.charAt(sliceStart))) {
+                  sliceStart++;
+                }
+                while (sliceEnd > sliceStart && SEARCH_WS_RE.test(raw.charAt(sliceEnd - 1))) {
+                  sliceEnd--;
+                }
+                if (sliceStart >= sliceEnd) {
+                  continue;
+                }
+              }
+
+              var idx = sliceStart;
+              while (idx < sliceEnd) {
+                var ch = raw.charAt(idx);
+                if (SEARCH_WS_RE.test(ch)) {
+                  var wsStart = idx;
+                  idx++;
+                  while (idx < sliceEnd && SEARCH_WS_RE.test(raw.charAt(idx))) {
+                    idx++;
+                  }
+                  if (visible.length > 0 && !pendingSpace) {
+                    pendingSpace = true;
+                    pendingSpaceNode = node;
+                    pendingSpaceStart = wsStart;
+                    pendingSpaceEnd = idx;
+                  }
+                } else {
+                  flushPendingSpace();
+                  visible += ch;
+                  unitNodes.push(node);
+                  unitStarts.push(idx);
+                  unitEnds.push(idx + 1);
+                  idx++;
+                }
+              }
+            }
+            return { text: visible, unitNodes: unitNodes, unitStarts: unitStarts, unitEnds: unitEnds };
+          }
+
+          function clearSearchHighlight() {
+            var marks = document.querySelectorAll('mark.\(searchHitClassName)');
+            if (!marks || marks.length === 0) { return; }
+            var parents = [];
+            for (var i = 0; i < marks.length; i++) {
+              var mark = marks[i];
+              var parent = mark.parentNode;
+              if (!parent) { continue; }
+              if (parents.indexOf(parent) === -1) {
+                parents.push(parent);
+              }
+              while (mark.firstChild) {
+                parent.insertBefore(mark.firstChild, mark);
+              }
+              parent.removeChild(mark);
+            }
+            for (var j = 0; j < parents.length; j++) {
+              if (parents[j].normalize) {
+                parents[j].normalize();
+              }
+            }
+          }
+
+          function highlightSearchMatch(query, occurrenceInChapter, fallbackUTF16Offset) {
+            clearSearchHighlight();
+            var normalizedQuery = normalizeQueryWhitespace(query);
+            if (!normalizedQuery || !document.body) {
+              return { found: false, metrics: computeMetrics() };
+            }
+            var foldedQuery = foldSearchText(normalizedQuery).folded;
+            if (!foldedQuery) {
+              return { found: false, metrics: computeMetrics() };
+            }
+
+            var collected = collectVisibleSearchText();
+            if (!collected.text) {
+              return { found: false, metrics: computeMetrics() };
+            }
+            var foldedDoc = foldSearchText(collected.text);
+            var foldedText = foldedDoc.folded;
+            if (!foldedText || foldedText.length < foldedQuery.length) {
+              return { found: false, metrics: computeMetrics() };
+            }
+
+            var matches = [];
+            var pos = 0;
+            while (pos <= foldedText.length - foldedQuery.length) {
+              var foundIdx = foldedText.indexOf(foldedQuery, pos);
+              if (foundIdx === -1) { break; }
+              var visStart = foldedDoc.startMap[foundIdx];
+              var visEnd = foldedDoc.endMap[foundIdx + foldedQuery.length - 1];
+              matches.push({ start: visStart, end: visEnd });
+              pos = foundIdx + foldedQuery.length;
+            }
+            if (matches.length === 0) {
+              return { found: false, metrics: computeMetrics() };
+            }
+
+            var chosen = null;
+            if (typeof occurrenceInChapter === 'number' && isFinite(occurrenceInChapter)) {
+              var occ = Math.trunc(occurrenceInChapter);
+              if (occ >= 0 && occ < matches.length) {
+                chosen = matches[occ];
+              }
+            }
+            if (!chosen) {
+              var fallback = (typeof fallbackUTF16Offset === 'number' && isFinite(fallbackUTF16Offset))
+                ? fallbackUTF16Offset
+                : 0;
+              var bestDist = Infinity;
+              for (var mi = 0; mi < matches.length; mi++) {
+                var dist = Math.abs(matches[mi].start - fallback);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  chosen = matches[mi];
+                }
+              }
+            }
+
+            var slices = [];
+            for (var u = chosen.start; u < chosen.end; u++) {
+              var uNode = collected.unitNodes[u];
+              if (!uNode) { continue; }
+              var uStart = collected.unitStarts[u];
+              var uEnd = collected.unitEnds[u];
+              if (uStart >= uEnd) { continue; }
+              var prevSlice = slices.length > 0 ? slices[slices.length - 1] : null;
+              if (prevSlice && prevSlice.node === uNode && uStart <= prevSlice.end) {
+                if (uStart < prevSlice.start) { prevSlice.start = uStart; }
+                if (uEnd > prevSlice.end) { prevSlice.end = uEnd; }
+              } else {
+                slices.push({ node: uNode, start: uStart, end: uEnd });
+              }
+            }
+            if (slices.length === 0) {
+              return { found: false, metrics: computeMetrics() };
+            }
+
+            var firstMark = null;
+            for (var si = slices.length - 1; si >= 0; si--) {
+              var slice = slices[si];
+              var textNode = slice.node;
+              var parent = textNode.parentNode;
+              if (!parent) { continue; }
+              var nodeLen = textNode.nodeValue ? textNode.nodeValue.length : 0;
+              var sStart = Math.max(0, Math.min(slice.start, nodeLen));
+              var sEnd = Math.max(sStart, Math.min(slice.end, nodeLen));
+              if (sStart >= sEnd) { continue; }
+
+              var targetNode = textNode;
+              if (sEnd < nodeLen) {
+                targetNode.splitText(sEnd);
+              }
+              if (sStart > 0) {
+                targetNode = targetNode.splitText(sStart);
+              }
+              var mark = document.createElementNS
+                ? document.createElementNS('http://www.w3.org/1999/xhtml', 'mark')
+                : document.createElement('mark');
+              mark.setAttribute('class', '\(searchHitClassName)');
+              parent.insertBefore(mark, targetNode);
+              mark.appendChild(targetNode);
+              firstMark = mark;
+            }
+
+            if (!firstMark) {
+              return { found: false, metrics: computeMetrics() };
+            }
+
+            var rects = firstMark.getClientRects ? firstMark.getClientRects() : [];
+            var rect = (rects && rects.length > 0) ? rects[0] : firstMark.getBoundingClientRect();
+            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
+            if (state.isPaged) {
+              var absX = rect.left + (window.scrollX || document.documentElement.scrollLeft || 0);
+              var m = computeMetrics();
+              var page = Math.min(m.pageCount - 1, Math.max(0, Math.floor((absX + 4) / w)));
+              window.scrollTo(page * w, 0);
+            } else {
+              var absY = rect.top + (window.scrollY || document.documentElement.scrollTop || 0);
+              window.scrollTo(0, Math.max(0, absY - window.innerHeight * 0.3));
+            }
+            return { found: true, metrics: computeMetrics() };
+          }
+
           window.__taiyakuReader = {
             computeMetrics: computeMetrics,
             applyStyle: applyStyle,
             scrollToProgress: scrollToProgress,
-            scrollToFragment: scrollToFragment
+            scrollToFragment: scrollToFragment,
+            clearSearchHighlight: clearSearchHighlight,
+            highlightSearchMatch: highlightSearchMatch
           };
 
           function notifyReady() {

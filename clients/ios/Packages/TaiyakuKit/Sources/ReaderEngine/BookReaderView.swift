@@ -67,6 +67,7 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
     let preferences: BookReaderPreferences
     let bridge: BookReaderBridge
     let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    let onSearchHighlightCleared: (@MainActor () -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -97,12 +98,14 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
             bridge?.presentNotice(message)
         }
         controller.onProgressChange = onProgressChange
+        controller.onSearchHighlightCleared = onSearchHighlightCleared
 
         return controller
     }
 
     func updateUIViewController(_ uiViewController: BookReaderViewController, context: Context) {
         uiViewController.onProgressChange = onProgressChange
+        uiViewController.onSearchHighlightCleared = onSearchHighlightCleared
         uiViewController.applyPreferences(preferences)
 
         if context.coordinator.lastArchiveFileURL != archive.fileURL
@@ -143,12 +146,20 @@ public struct BookReaderView: View {
 
     @State private var bridge: BookReaderBridge
     @State private var preferences: BookReaderPreferences
+    @State private var searchController: BookSearchController
     @State private var showAppearanceSheet = false
     @State private var showTOCSheet = false
     @State private var showEditionSheet = false
+    @State private var showSearchPanel = false
+    @State private var shouldFocusSearchOnOpen = false
+    @State private var searchFocusTrigger = 0
 
-    private var usesSideAppearancePanel: Bool {
+    private var usesSidePanel: Bool {
         horizontalSizeClass == .regular
+    }
+
+    private var showSearchStepperPill: Bool {
+        !bridge.showHUD && !showSearchPanel && !showAppearanceSheet && searchController.hasActiveHighlight
     }
 
     public init(
@@ -194,6 +205,7 @@ public struct BookReaderView: View {
         )
         _bridge = State(initialValue: BookReaderBridge(initialSnapshot: initialSnapshot))
         _preferences = State(initialValue: initialPreferences)
+        _searchController = State(initialValue: BookSearchController(archive: archive))
     }
 
     private var themeBackgroundColor: Color {
@@ -210,6 +222,121 @@ public struct BookReaderView: View {
         ZStack {
             themeBackgroundColor.ignoresSafeArea()
 
+            HStack(spacing: 0) {
+                readerStage
+
+                if usesSidePanel && showSearchPanel {
+                    dockedSearchPanel
+                }
+            }
+        }
+        .background {
+            keyboardShortcutButtons
+        }
+        .tint(TaiyakuTheme.accent)
+        .preferredColorScheme(preferences.theme.isDark ? .dark : .light)
+        .onChange(of: preferences) { _, updated in
+            onPreferencesChange?(updated)
+        }
+        .onChange(of: archive.fileURL) { _, _ in
+            searchController.updateArchive(archive)
+        }
+        .onChange(of: activeEditionKey) { _, _ in
+            searchController.updateArchive(archive)
+            searchController.clearActiveMatch()
+            bridge.controller?.clearSearchHighlight()
+        }
+        .onChange(of: bridge.snapshot.chapterIndex) { _, newChapterIndex in
+            if let activeIndex = searchController.activeMatchIndex,
+               let results = searchController.results,
+               results.allLocators.indices.contains(activeIndex),
+               results.allLocators[activeIndex].spineIndex != newChapterIndex
+            {
+                searchController.clearActiveMatch()
+            }
+        }
+        .onChange(of: searchController.hasActiveHighlight) { wasActive, isActive in
+            if wasActive && !isActive {
+                bridge.controller?.clearSearchHighlight()
+            }
+        }
+        .onChange(of: showSearchPanel) { wasOpen, isOpen in
+            if wasOpen && !isOpen {
+                shouldFocusSearchOnOpen = false
+                if searchController.isSearching {
+                    searchController.cancelInFlightSearch()
+                }
+                if searchController.hasActiveHighlight && !showAppearanceSheet {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        bridge.showHUD = false
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            searchController.cancelInFlightSearch()
+        }
+        .sheet(isPresented: Binding(
+            get: { !usesSidePanel && showAppearanceSheet },
+            set: { newValue in
+                if !usesSidePanel {
+                    showAppearanceSheet = newValue
+                }
+            }
+        )) {
+            BookAppearanceSheet(preferences: $preferences)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        }
+        .sheet(isPresented: Binding(
+            get: { !usesSidePanel && showSearchPanel },
+            set: { newValue in
+                if !usesSidePanel {
+                    showSearchPanel = newValue
+                }
+            }
+        )) {
+            makeSearchPanelView(isDocked: false)
+                .tint(TaiyakuTheme.accent)
+                .preferredColorScheme(preferences.theme.isDark ? .dark : .light)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showTOCSheet) {
+            BookTOCSheet(
+                title: bridge.snapshot.bookTitle,
+                items: archive.tableOfContents,
+                currentSpineIndex: bridge.snapshot.chapterIndex,
+                onSelect: { item in
+                    showTOCSheet = false
+                    searchController.clearActiveMatch()
+                    bridge.controller?.navigateToTOCItem(item)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showEditionSheet) {
+            BookEditionSwitcherSheet(
+                editions: editions,
+                activeEditionKey: activeEditionKey,
+                onSelect: { edition in
+                    showEditionSheet = false
+                    onSelectEdition?(edition)
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    private var readerStage: some View {
+        let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
+        let stepperBottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
+        let activeSearchController = searchController
+
+        return ZStack {
             BookReaderRepresentable(
                 volume: volume,
                 archive: archive,
@@ -218,12 +345,15 @@ public struct BookReaderView: View {
                 initialLocator: initialLocator,
                 preferences: preferences,
                 bridge: bridge,
-                onProgressChange: onProgressChange
+                onProgressChange: onProgressChange,
+                onSearchHighlightCleared: { [weak activeSearchController] in
+                    activeSearchController?.clearActiveMatch()
+                }
             )
             .ignoresSafeArea()
 
             // Minimal always-visible reading footer (sits cleanly inside reserved bottom margin).
-            if !bridge.showHUD {
+            if !bridge.showHUD && !showSearchStepperPill {
                 VStack {
                     Spacer()
                     minimalFooter
@@ -240,6 +370,41 @@ public struct BookReaderView: View {
                 }
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
+            }
+
+            // Compact floating match stepper when reading with an active search highlight.
+            if showSearchStepperPill, let stepperLabel = searchController.stepperLabel {
+                VStack {
+                    Spacer()
+                    BookSearchStepperPill(
+                        label: stepperLabel,
+                        canGoBack: bridge.snapshot.canGoBack,
+                        totalMatches: searchController.results?.allLocators.count ?? 0,
+                        onBack: {
+                            bridge.controller?.navigateBack()
+                            searchController.clearActiveMatch()
+                        },
+                        onSearch: {
+                            openSearchPanel(focusSearchField: false)
+                        },
+                        onPrevious: {
+                            stepSearchMatch(delta: -1)
+                        },
+                        onNext: {
+                            stepSearchMatch(delta: 1)
+                        },
+                        onClear: {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                searchController.clearActiveMatch()
+                                bridge.controller?.clearSearchHighlight()
+                            }
+                        }
+                    )
+                    .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+                    .padding(.bottom, stepperBottomFloat)
+                }
+                .ignoresSafeArea(edges: .bottom)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             // Ephemeral toast notice (start/end of book, etc.).
@@ -259,7 +424,7 @@ public struct BookReaderView: View {
             }
 
             // Undimmed floating side panel on iPad / regular-width screens so text stays visible live.
-            if usesSideAppearancePanel && showAppearanceSheet {
+            if usesSidePanel && showAppearanceSheet {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     BookAppearanceSheet(preferences: $preferences) {
@@ -282,48 +447,151 @@ public struct BookReaderView: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
-        .tint(TaiyakuTheme.accent)
-        .preferredColorScheme(preferences.theme.isDark ? .dark : .light)
-        .onChange(of: preferences) { _, updated in
-            onPreferencesChange?(updated)
+    }
+
+    private var dockedSearchPanel: some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.12))
+                .frame(width: 1)
+                .ignoresSafeArea()
+
+            makeSearchPanelView(isDocked: true)
         }
-        .sheet(isPresented: Binding(
-            get: { !usesSideAppearancePanel && showAppearanceSheet },
-            set: { newValue in
-                if !usesSideAppearancePanel {
-                    showAppearanceSheet = newValue
-                }
+        .frame(width: 340)
+        .transition(.move(edge: .trailing))
+    }
+
+    private func makeSearchPanelView(isDocked: Bool) -> BookSearchPanelView {
+        BookSearchPanelView(
+            controller: searchController,
+            focusOnAppear: shouldFocusSearchOnOpen,
+            focusTrigger: searchFocusTrigger,
+            isDocked: isDocked,
+            onSelectMatch: { index in
+                selectSearchMatch(at: index)
+            },
+            onSubmitSearch: {
+                submitSearch()
+            },
+            onClose: {
+                closeSearchPanel()
             }
-        )) {
-            BookAppearanceSheet(preferences: $preferences)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-        }
-        .sheet(isPresented: $showTOCSheet) {
-            BookTOCSheet(
-                title: bridge.snapshot.bookTitle,
-                items: archive.tableOfContents,
-                currentSpineIndex: bridge.snapshot.chapterIndex,
-                onSelect: { item in
-                    showTOCSheet = false
-                    bridge.controller?.navigateToTOCItem(item)
+        )
+    }
+
+    private var keyboardShortcutButtons: some View {
+        Group {
+            Button("Search Book") {
+                openSearchPanel(focusSearchField: true)
+            }
+            .keyboardShortcut("f", modifiers: .command)
+
+            if let results = searchController.results, !results.allLocators.isEmpty {
+                Button("Next Search Match") {
+                    stepSearchMatch(delta: 1)
                 }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showEditionSheet) {
-            BookEditionSwitcherSheet(
-                editions: editions,
-                activeEditionKey: activeEditionKey,
-                onSelect: { edition in
-                    showEditionSheet = false
-                    onSelectEdition?(edition)
+                .keyboardShortcut("g", modifiers: .command)
+
+                Button("Previous Search Match") {
+                    stepSearchMatch(delta: -1)
                 }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+            }
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0.001)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func openSearchPanel(focusSearchField: Bool) {
+        shouldFocusSearchOnOpen = focusSearchField
+        withAnimation(.easeOut(duration: 0.2)) {
+            showAppearanceSheet = false
+            showTOCSheet = false
+            showEditionSheet = false
+            showSearchPanel = true
+        }
+        if focusSearchField {
+            searchFocusTrigger &+= 1
+        }
+    }
+
+    private func closeSearchPanel() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            showSearchPanel = false
+            if searchController.hasActiveHighlight {
+                bridge.showHUD = false
+            }
+        }
+    }
+
+    private func toggleSearchPanel() {
+        if showSearchPanel {
+            closeSearchPanel()
+        } else {
+            openSearchPanel(focusSearchField: true)
+        }
+    }
+
+    private func applySearchJump(
+        _ jump: (locator: EPUBSearchLocator, query: String, shouldRecordBackStack: Bool)?,
+        dismissCompactSheet: Bool
+    ) {
+        guard let jump else { return }
+        bridge.controller?.navigateToSearchLocator(
+            jump.locator,
+            query: jump.query,
+            recordBackStack: jump.shouldRecordBackStack
+        )
+        if dismissCompactSheet && !usesSidePanel {
+            withAnimation(.easeOut(duration: 0.18)) {
+                showSearchPanel = false
+                bridge.showHUD = false
+            }
+        }
+    }
+
+    private func selectSearchMatch(at index: Int) {
+        applySearchJump(
+            searchController.selectMatch(at: index),
+            dismissCompactSheet: true
+        )
+    }
+
+    private func stepSearchMatch(delta: Int) {
+        applySearchJump(
+            searchController.stepMatch(
+                delta: delta,
+                currentChapter: bridge.snapshot.chapterIndex,
+                currentProgress: bridge.snapshot.chapterProgress
+            ),
+            dismissCompactSheet: false
+        )
+    }
+
+    private func submitSearch() {
+        let submittedQuery = searchController.query
+        Task { @MainActor in
+            let normalized = EPUBSearchQueryRules.normalizeQueryWhitespace(submittedQuery)
+            if searchController.isSearching || searchController.results?.query != normalized {
+                await searchController.runSearchImmediately(query: submittedQuery)
+            }
+            guard showSearchPanel,
+                  EPUBSearchQueryRules.normalizeQueryWhitespace(searchController.query) == normalized,
+                  searchController.results?.query == normalized
+            else {
+                return
+            }
+            applySearchJump(
+                searchController.stepMatch(
+                    delta: 1,
+                    currentChapter: bridge.snapshot.chapterIndex,
+                    currentProgress: bridge.snapshot.chapterProgress
+                ),
+                dismissCompactSheet: true
             )
-            .presentationDetents([.medium])
-            .presentationDragIndicator(.visible)
         }
     }
 
@@ -357,7 +625,12 @@ public struct BookReaderView: View {
     // MARK: - Top HUD Bar
 
     private var topHUD: some View {
-        let controlSpacing: CGFloat = horizontalSizeClass == .compact ? 8 : 10
+        let isCompact = horizontalSizeClass == .compact
+        let controlSpacing: CGFloat = isCompact ? 6 : 10
+        let buttonDiameter: CGFloat = isCompact ? 36 : 40
+        let iconFontSize: CGFloat = isCompact ? 14 : 15
+        let isSearchHighlighted = showSearchPanel || searchController.hasActiveHighlight
+
         return TaiyakuGlassGroup(spacing: controlSpacing) {
             HStack(spacing: controlSpacing) {
                 Button {
@@ -368,9 +641,9 @@ public struct BookReaderView: View {
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: isCompact ? 15 : 16, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
+                        .frame(width: buttonDiameter, height: buttonDiameter)
                         .contentShape(Circle())
                 }
                 .taiyakuGlassSurface(in: Circle(), role: .regularChrome, interactive: true)
@@ -388,21 +661,22 @@ public struct BookReaderView: View {
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, isCompact ? 12 : 14)
                 .padding(.vertical, 7)
                 .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: isCompact ? 4 : 8)
 
                 if bridge.snapshot.canGoBack {
                     Button {
                         bridge.controller?.navigateBack()
+                        searchController.clearActiveMatch()
                     } label: {
-                        if horizontalSizeClass == .compact {
+                        if isCompact {
                             Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: iconFontSize, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
+                                .frame(width: buttonDiameter, height: buttonDiameter)
                                 .contentShape(Circle())
                         } else {
                             Label("Back", systemImage: "arrow.uturn.backward")
@@ -427,9 +701,9 @@ public struct BookReaderView: View {
                         showEditionSheet = true
                     } label: {
                         Image(systemName: "books.vertical")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: iconFontSize, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .frame(width: 40, height: 40)
+                            .frame(width: buttonDiameter, height: buttonDiameter)
                             .contentShape(Circle())
                     }
                     .taiyakuGlassSurface(in: Circle(), role: .regularChrome, interactive: true)
@@ -437,12 +711,29 @@ public struct BookReaderView: View {
                 }
 
                 Button {
+                    toggleSearchPanel()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: iconFontSize, weight: .semibold))
+                        .foregroundStyle(isSearchHighlighted ? .white : .primary)
+                        .frame(width: buttonDiameter, height: buttonDiameter)
+                        .contentShape(Circle())
+                }
+                .taiyakuGlassSurface(
+                    in: Circle(),
+                    role: .regularChrome,
+                    interactive: true,
+                    tint: isSearchHighlighted ? TaiyakuTheme.accent : nil
+                )
+                .accessibilityLabel("Search Book")
+
+                Button {
                     showTOCSheet = true
                 } label: {
                     Image(systemName: "list.bullet")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: iconFontSize, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
+                        .frame(width: buttonDiameter, height: buttonDiameter)
                         .contentShape(Circle())
                 }
                 .taiyakuGlassSurface(in: Circle(), role: .regularChrome, interactive: true)
@@ -450,13 +741,17 @@ public struct BookReaderView: View {
 
                 Button {
                     withAnimation(.easeOut(duration: 0.2)) {
-                        showAppearanceSheet.toggle()
+                        let willShow = !showAppearanceSheet
+                        if willShow {
+                            showSearchPanel = false
+                        }
+                        showAppearanceSheet = willShow
                     }
                 } label: {
                     Text("Aa")
-                        .font(.system(size: 16, weight: .semibold, design: .serif))
+                        .font(.system(size: isCompact ? 15 : 16, weight: .semibold, design: .serif))
                         .foregroundStyle(showAppearanceSheet ? .white : .primary)
-                        .frame(width: 40, height: 40)
+                        .frame(width: buttonDiameter, height: buttonDiameter)
                         .contentShape(Circle())
                 }
                 .taiyakuGlassSurface(
@@ -480,6 +775,7 @@ public struct BookReaderView: View {
         return VStack(spacing: 8) {
             HStack(spacing: 10) {
                 Button {
+                    searchController.clearActiveMatch()
                     bridge.controller?.turnToPreviousChapter(landAtEnd: false)
                 } label: {
                     Image(systemName: "chevron.backward.to.line")
@@ -501,6 +797,7 @@ public struct BookReaderView: View {
                     onEditingChanged: { editing in
                         bridge.isScrubbing = editing
                         if !editing {
+                            searchController.clearActiveMatch()
                             bridge.controller?.scrubToBookProgress(bridge.scrubProgress)
                         }
                     }
@@ -508,6 +805,7 @@ public struct BookReaderView: View {
                 .tint(TaiyakuTheme.accent)
 
                 Button {
+                    searchController.clearActiveMatch()
                     bridge.controller?.turnToNextChapter()
                 } label: {
                     Image(systemName: "chevron.forward.to.line")

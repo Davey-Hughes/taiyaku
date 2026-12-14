@@ -60,7 +60,14 @@ public final class BookReaderViewController: UIViewController {
     private enum ChapterTransitionDirection {
         case forward
         case backward
+        case fade
         case none
+    }
+
+    private struct PendingSearchHighlight: Equatable {
+        let query: String
+        let occurrenceInChapter: Int
+        let fallbackUTF16Offset: Int
     }
 
     private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
@@ -82,6 +89,7 @@ public final class BookReaderViewController: UIViewController {
     public var onToggleHUD: (@MainActor () -> Void)?
     public var onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     public var onNotice: (@MainActor (String) -> Void)?
+    public var onSearchHighlightCleared: (@MainActor () -> Void)?
 
     public private(set) var archive: EPUBArchive
     public private(set) var preferences: BookReaderPreferences
@@ -103,6 +111,8 @@ public final class BookReaderViewController: UIViewController {
     private var currentChapterProgress: Double
     private var pendingTargetProgress: Double?
     private var pendingTargetFragment: String?
+    private var pendingSearchHighlight: PendingSearchHighlight?
+    private var activeSearchHighlight: (chapterIndex: Int, target: PendingSearchHighlight)?
     private var pendingTransitionDirection: ChapterTransitionDirection = .none
     private var isChapterReady: Bool = false
     private var hasLoadedInitialChapter: Bool = false
@@ -111,6 +121,7 @@ public final class BookReaderViewController: UIViewController {
     private var lastReportedProgress: ReadingProgress?
     private var suppressProgressEmit = false
     private var chapterLoadGeneration: UInt64 = 0
+    private var searchHighlightGeneration: UInt64 = 0
     private var dragStartPage: Int = 0
     private var expectedAnimatedOffsetX: CGFloat?
 
@@ -291,8 +302,11 @@ public final class BookReaderViewController: UIViewController {
 
         if cssAffectingChange && hasLoadedInitialChapter {
             if layoutChanged {
-                // Keep exact progress when toggling between Paged and Scroll modes without
-                // writing an unsolicited progress event or clobbering completion state.
+                // Keep exact progress (and re-apply any active chapter highlight) when toggling
+                // between Paged and Scroll modes without writing an unsolicited progress event.
+                let preservedSearch = (activeSearchHighlight?.chapterIndex == currentChapterIndex)
+                    ? activeSearchHighlight?.target
+                    : nil
                 let preservedProgress = currentChapterProgress
                 loadChapter(
                     index: currentChapterIndex,
@@ -302,6 +316,10 @@ public final class BookReaderViewController: UIViewController {
                     recordBackStack: false,
                     suppressProgressOnReady: true
                 )
+                if let preservedSearch {
+                    pendingTargetProgress = nil
+                    pendingSearchHighlight = preservedSearch
+                }
             } else {
                 applyLiveStyleUpdate(metrics: metrics)
             }
@@ -314,6 +332,7 @@ public final class BookReaderViewController: UIViewController {
         editionKey: String,
         editions updatedEditions: [Edition]
     ) {
+        clearSearchHighlight()
         let currentBookFraction = archive.bookProgress(
             chapterIndex: currentChapterIndex,
             chapterProgress: currentChapterProgress
@@ -340,6 +359,7 @@ public final class BookReaderViewController: UIViewController {
         guard let targetSpine = item.spineIndex ?? archive.spineIndex(forPath: item.href) else {
             return
         }
+        clearSearchHighlight()
         if targetSpine == currentChapterIndex, let fragment = item.fragment {
             pushCurrentLocationToBackStack()
             scrollToFragment(fragment)
@@ -354,8 +374,80 @@ public final class BookReaderViewController: UIViewController {
         )
     }
 
+    /// Jumps to a full-book search match locator, highlighting the matched text transiently.
+    public func navigateToSearchLocator(
+        _ locator: EPUBSearchLocator,
+        query: String,
+        recordBackStack: Bool
+    ) {
+        guard archive.spine.indices.contains(locator.spineIndex) else { return }
+        let target = PendingSearchHighlight(
+            query: query,
+            occurrenceInChapter: locator.occurrenceInChapter,
+            fallbackUTF16Offset: locator.utf16Start
+        )
+
+        if !hasLoadedInitialChapter {
+            currentChapterIndex = locator.spineIndex
+            pendingTargetFragment = nil
+            pendingTargetProgress = nil
+            pendingSearchHighlight = target
+            emitSnapshot()
+            return
+        }
+
+        if locator.spineIndex == currentChapterIndex {
+            if recordBackStack {
+                pushCurrentLocationToBackStack()
+            }
+            if isChapterReady {
+                pendingSearchHighlight = nil
+                applySearchHighlightInCurrentChapter(target)
+                return
+            }
+            searchHighlightGeneration &+= 1
+            pendingTargetFragment = nil
+            pendingTargetProgress = nil
+            pendingSearchHighlight = target
+            emitSnapshot()
+            return
+        }
+
+        let estimatedProgress = locator.chapterUTF16Length > 0
+            ? Double(locator.utf16Start) / Double(locator.chapterUTF16Length)
+            : 0.0
+        activeSearchHighlight = nil
+        loadChapter(
+            index: locator.spineIndex,
+            targetProgress: estimatedProgress,
+            fragment: nil,
+            transition: .fade,
+            recordBackStack: recordBackStack
+        )
+        pendingTargetFragment = nil
+        pendingTargetProgress = nil
+        pendingSearchHighlight = target
+    }
+
+    /// Removes any active or pending transient search highlight from the reader.
+    public func clearSearchHighlight() {
+        let hadHighlight = pendingSearchHighlight != nil || activeSearchHighlight != nil
+        searchHighlightGeneration &+= 1
+        pendingSearchHighlight = nil
+        activeSearchHighlight = nil
+        removePageFlipSnapshot()
+        if hasLoadedInitialChapter, webView != nil {
+            let js = "window.__taiyakuReader && window.__taiyakuReader.clearSearchHighlight()"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+        if hadHighlight {
+            onSearchHighlightCleared?()
+        }
+    }
+
     /// Jumps to an overall book progress fraction (`0.0...1.0`), e.g. from the bottom scrubber.
     public func scrubToBookProgress(_ fraction: Double) {
+        clearSearchHighlight()
         let target = archive.location(forBookProgress: fraction)
         if target.chapterIndex == currentChapterIndex {
             jumpWithinCurrentChapter(toProgress: target.chapterProgress, animated: false)
@@ -429,6 +521,7 @@ public final class BookReaderViewController: UIViewController {
             onNotice?("End of book")
             return
         }
+        clearSearchHighlight()
         loadChapter(
             index: currentChapterIndex + 1,
             targetProgress: 0.0,
@@ -444,6 +537,7 @@ public final class BookReaderViewController: UIViewController {
             onNotice?("Start of book")
             return
         }
+        clearSearchHighlight()
         loadChapter(
             index: currentChapterIndex - 1,
             targetProgress: landAtEnd ? 1.0 : 0.0,
@@ -456,6 +550,7 @@ public final class BookReaderViewController: UIViewController {
     /// Returns to the location saved before the last TOC or internal link jump.
     public func navigateBack() {
         guard let previous = backStack.popLast() else { return }
+        clearSearchHighlight()
         if previous.chapterIndex == currentChapterIndex {
             jumpWithinCurrentChapter(toProgress: previous.chapterProgress, animated: false)
             emitSnapshot()
@@ -472,6 +567,9 @@ public final class BookReaderViewController: UIViewController {
 
     public func cleanup() {
         chapterLoadGeneration &+= 1
+        searchHighlightGeneration &+= 1
+        pendingSearchHighlight = nil
+        activeSearchHighlight = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "taiyakuBook")
         webView?.stopLoading()
     }
@@ -560,6 +658,7 @@ public final class BookReaderViewController: UIViewController {
         }
 
         chapterLoadGeneration &+= 1
+        searchHighlightGeneration &+= 1
         suppressProgressEmit = suppressProgressOnReady
         isChapterReady = false
         currentChapterIndex = index
@@ -705,6 +804,13 @@ public final class BookReaderViewController: UIViewController {
             switch direction {
             case .forward: shift = -width
             case .backward: shift = width
+            case .fade:
+                UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                    snap.alpha = 0
+                } completion: { _ in
+                    snap.removeFromSuperview()
+                }
+                return
             case .none: shift = 0
             }
             if shift == 0 {
@@ -771,6 +877,57 @@ public final class BookReaderViewController: UIViewController {
         }
     }
 
+    private func makeHighlightSearchMatchJS(_ target: PendingSearchHighlight) -> String {
+        let escapedQuery = jsStringLiteral(target.query)
+        return "window.__taiyakuReader && window.__taiyakuReader.highlightSearchMatch(\(escapedQuery), \(target.occurrenceInChapter), \(target.fallbackUTF16Offset))"
+    }
+
+    private func applySearchHighlightInCurrentChapter(_ target: PendingSearchHighlight) {
+        expectedAnimatedOffsetX = nil
+        if webView.scrollView.isDecelerating {
+            webView.scrollView.setContentOffset(webView.scrollView.contentOffset, animated: false)
+        }
+        searchHighlightGeneration &+= 1
+        let highlightGeneration = searchHighlightGeneration
+        let loadGeneration = chapterLoadGeneration
+        let previousPage = currentPageInChapter
+        let snap = (preferences.layoutMode == .paged && transitionSnapshotView == nil)
+            ? captureOrReusePageFlipSnapshot()
+            : nil
+        let js = makeHighlightSearchMatchJS(target)
+
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self,
+                  self.chapterLoadGeneration == loadGeneration,
+                  self.searchHighlightGeneration == highlightGeneration
+            else {
+                return
+            }
+            let payload = result as? [String: Any]
+            let found = (payload?["found"] as? Bool) ?? false
+            if found {
+                self.activeSearchHighlight = (chapterIndex: self.currentChapterIndex, target: target)
+                self.applyMetricsDictionary(payload?["metrics"] as? [String: Any], emitProgress: true)
+            } else {
+                self.activeSearchHighlight = nil
+                self.emitSnapshot()
+            }
+            if let snap {
+                if found && self.currentPageInChapter != previousPage {
+                    self.revealPageAfterWebKitPaint(
+                        snapshot: snap,
+                        animatedFade: self.preferences.pageTransition == .fade
+                    )
+                } else {
+                    self.removePageFlipSnapshot()
+                }
+            }
+            if !found {
+                self.onSearchHighlightCleared?()
+            }
+        }
+    }
+
     private func handleScriptMessage(_ message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let type = body["type"] as? String
@@ -792,18 +949,36 @@ public final class BookReaderViewController: UIViewController {
         applyMetricsDictionary(metricsDict, emitProgress: false)
         let expectedGeneration = chapterLoadGeneration
 
-        if let fragment = pendingTargetFragment {
+        if let searchTarget = pendingSearchHighlight {
+            pendingSearchHighlight = nil
+            pendingTargetFragment = nil
+            pendingTargetProgress = nil
+            let expectedHighlightGeneration = searchHighlightGeneration
+            let js = makeHighlightSearchMatchJS(searchTarget)
+            webView.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let self else { return }
+                let payload = result as? [String: Any]
+                let found = (payload?["found"] as? Bool) ?? false
+                self.completeAsyncReadyStep(
+                    expectedGeneration: expectedGeneration,
+                    metricsDict: payload?["metrics"] as? [String: Any],
+                    searchApplied: (
+                        target: searchTarget,
+                        found: found,
+                        expectedHighlightGeneration: expectedHighlightGeneration
+                    )
+                )
+            }
+        } else if let fragment = pendingTargetFragment {
             pendingTargetFragment = nil
             pendingTargetProgress = nil
             let escaped = jsStringLiteral(fragment)
             let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToFragment(\(escaped))"
             webView.evaluateJavaScript(js) { [weak self] result, _ in
-                guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
-                let shouldEmit = !self.suppressProgressEmit
-                self.suppressProgressEmit = false
-                self.isChapterReady = true
-                self.applyMetricsDictionary(result as? [String: Any], emitProgress: shouldEmit)
-                self.revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+                self?.completeAsyncReadyStep(
+                    expectedGeneration: expectedGeneration,
+                    metricsDict: result as? [String: Any]
+                )
             }
         } else if let targetProgress = pendingTargetProgress {
             pendingTargetProgress = nil
@@ -823,18 +998,57 @@ public final class BookReaderViewController: UIViewController {
             } else {
                 let js = "window.__taiyakuReader && window.__taiyakuReader.scrollToProgress(\(targetProgress))"
                 webView.evaluateJavaScript(js) { [weak self] result, _ in
-                    guard let self, self.chapterLoadGeneration == expectedGeneration else { return }
-                    let shouldEmit = !self.suppressProgressEmit
-                    self.suppressProgressEmit = false
-                    self.isChapterReady = true
-                    self.applyMetricsDictionary(result as? [String: Any], emitProgress: shouldEmit)
-                    self.revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+                    self?.completeAsyncReadyStep(
+                        expectedGeneration: expectedGeneration,
+                        metricsDict: result as? [String: Any]
+                    )
                 }
             }
         } else {
             suppressProgressEmit = false
             isChapterReady = true
             completeChapterTransition()
+        }
+    }
+
+    private func completeAsyncReadyStep(
+        expectedGeneration: UInt64,
+        metricsDict: [String: Any]?,
+        searchApplied: (target: PendingSearchHighlight, found: Bool, expectedHighlightGeneration: UInt64)? = nil
+    ) {
+        guard chapterLoadGeneration == expectedGeneration else { return }
+        let shouldEmit = !suppressProgressEmit
+        suppressProgressEmit = false
+        isChapterReady = true
+
+        if let deferredSearch = pendingSearchHighlight {
+            pendingSearchHighlight = nil
+            pendingTargetFragment = nil
+            pendingTargetProgress = nil
+            activeSearchHighlight = nil
+            applySearchHighlightInCurrentChapter(deferredSearch)
+            revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+            return
+        }
+
+        var shouldNotifyHighlightCleared = false
+        if let searchApplied {
+            if searchHighlightGeneration == searchApplied.expectedHighlightGeneration {
+                activeSearchHighlight = searchApplied.found
+                    ? (chapterIndex: currentChapterIndex, target: searchApplied.target)
+                    : nil
+                shouldNotifyHighlightCleared = !searchApplied.found
+                applyMetricsDictionary(metricsDict, emitProgress: shouldEmit)
+            } else {
+                activeSearchHighlight = nil
+                applyMetricsDictionary(metricsDict, emitProgress: shouldEmit)
+            }
+        } else {
+            applyMetricsDictionary(metricsDict, emitProgress: shouldEmit)
+        }
+        revealChapterAfterWebKitPaint(expectedGeneration: expectedGeneration)
+        if shouldNotifyHighlightCleared {
+            onSearchHighlightCleared?()
         }
     }
 
@@ -1021,13 +1235,21 @@ public final class BookReaderViewController: UIViewController {
     }
 
     private func recoverFromFailedOrUnbridgedLoad(notice: String?) {
+        searchHighlightGeneration &+= 1
         pendingTargetFragment = nil
         pendingTargetProgress = nil
+        pendingSearchHighlight = nil
+        activeSearchHighlight = nil
         pendingTransitionDirection = .none
         suppressProgressEmit = false
         isChapterReady = true
         removeTransitionSnapshot()
+        if hasLoadedInitialChapter, webView != nil {
+            let js = "window.__taiyakuReader && window.__taiyakuReader.clearSearchHighlight()"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
         emitSnapshot()
+        onSearchHighlightCleared?()
         if let notice {
             onNotice?(notice)
         }
@@ -1068,11 +1290,13 @@ extension BookReaderViewController: WKNavigationDelegate {
                 if let targetSpine = archive.spineIndex(forPath: targetPath) {
                     if targetSpine == currentChapterIndex {
                         if let fragment {
+                            clearSearchHighlight()
                             pushCurrentLocationToBackStack()
                             scrollToFragment(fragment)
                             emitSnapshot()
                         }
                     } else {
+                        clearSearchHighlight()
                         loadChapter(
                             index: targetSpine,
                             targetProgress: 0.0,
