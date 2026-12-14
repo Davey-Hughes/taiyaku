@@ -40450,3 +40450,65 @@ timeout in `api.ts` would answer for every read rather than for this one.
 - **O895:** All notes reads as empty when the notes read fails.
 - **O896:** the book reader's Notes panel says "No notes yet" while the notes
   read is out.
+
+## O897: a PDF's leading number (2026-12-14)
+
+The PR that closes O897 reads a PDF named `N - Title.pdf` as volume N, as it
+reads an EPUB named that way: `naming::leading_number` takes a name ending
+`.epub` or `.pdf`, in any case. It opens O901 and widens O868 and O822 to
+PDFs. The plan is `docs/superpowers/plans/2026-12-14-o897-pdf-leading-number.md`;
+its pre-flight, read-only, is under
+`~/.local/state/agents/taiyaku/o897-pdf-leading-number/evidence/`, not
+committed.
+
+### The rulings
+
+The owner ruled three things on 2026-12-14:
+
+1. A PDF named `N - Title.pdf` takes N as its volume, as an EPUB named that
+   way does: one rule for both book formats. Dungeon Crawler Carl's PDFs are
+   volumes.
+2. This PR ships the rule only, and opens O901 for what it does to a volume
+   held as both an EPUB and a PDF (below).
+3. O868 stays open, its wording widened to PDFs.
+
+The books-with-no-series spec read the leading number for EPUBs only, its
+designer's call so that no manga or comics name would change meaning; that
+sentence stays, marked. The rule reads by extension alone, as it does for an
+EPUB, and a library has no kind, so it reaches a PDF in any library: a
+comic's `01 - Chapter.pdf` reads volume 1 too. No live comic PDF has a
+leading number (below).
+
+### What it reaches
+
+The live Literature and Poetry libraries, which hold the Books PDFs named
+with a leading number (below), exclude `*.[pP][dD][fF]`, so nothing changes
+there until the exclusions are lifted. A derive reads every name afresh, so
+the first scan after the lift applies the rule, with nothing to re-stamp. A
+read-only `find` over the owner's library for the pre-flight found 21 PDFs
+named with a leading number: 11 under Books, 10 under Music Library, and none
+under Manga, Comics or Magazines. None of them names a part, so O868 meets
+none. The Books eleven:
+
+- `Literature/Matt Dinniman/Dungeon Crawler Carl`: `1 - Dungeon Crawler Carl (Dandy House).pdf`
+  to `7 - This Inevitable Ruin (Dandy House).pdf`, each beside an EPUB of the
+  same name; volume 8 is an EPUB alone. Each PDF becomes a spare of its
+  EPUB's volume (O901).
+- `Literature/Livy/Ab Urbe Condita/1 - The Rise of Rome, Books 1-5 (Oxford, Luce).pdf`,
+  beside `2 - Rome's Italian Wars, Books 6-10 (Oxford, Yardley).epub`: volume
+  1 of that series. No copy set forms, and `Books 1-5` reads no range.
+- `Poetry/Emily Dickinson/The Poems of Emily Dickinson - Variorum (Harvard, Franklin)/`:
+  `1 - Volume I.pdf`, `2 - Volume II.pdf` and `3 - Volume III.pdf` read
+  volumes 1 to 3, where without the rule each would be a work with no volume.
+
+Music Library's ten are liner notes, each named `0 - Liner Notes` or
+`00 - Liner Notes`, one with a catalogue number after it. Each would read
+volume 0 if Music Library were a root, which no record read for the
+pre-flight names it.
+
+### O901: an EPUB and a PDF of one volume
+
+O901's row in `docs/status.md` gives the grouping, the pick and the ruling it
+waits on. `derive::tests::a_pdf_and_an_epub_with_one_leading_number_are_one_volume`
+pins its outcome with an EPUB of eight blocks against a PDF of five pages. At
+the lift O901 reaches Dungeon Crawler Carl's seven EPUB and PDF pairs, above.

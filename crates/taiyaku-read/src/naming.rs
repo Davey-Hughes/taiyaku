@@ -285,7 +285,7 @@ fn marked_at(chars: &[char], markers: &[Marker], from: usize) -> Option<(f64, us
 }
 
 /// The volume number in a name, **only where a marker says so**, or an
-/// EPUB's `leading_number` where no marker does.
+/// EPUB's or a PDF's `leading_number` where no marker does.
 ///
 /// [`volume_number`] falls back to the first bare digit run when no marker
 /// appears, which is right for `inventory` — it is handed a directory that is a
@@ -304,16 +304,17 @@ pub fn volume_number_marked(name: &str) -> Option<f64> {
     marked_number(name, &VOLUME_MARKERS).or_else(|| leading_number(name))
 }
 
-/// An EPUB's leading number, `1 - Dungeon Crawler Carl.epub`: one to three
-/// ASCII digits at the very start of a name ending `.epub` in any case, then
-/// exactly ` - `. It makes a directory of numbered novels a series. EPUBs
-/// only, because a comic's `01 - Chapter.cbz` numbers a chapter; three digits
-/// at most, because `2001 - A Space Odyssey.epub` opens on a year. A marker
-/// wins over it, since it names the volume outright where this may only order
-/// a set.
+/// A book's leading number, `1 - Dungeon Crawler Carl.epub`: one to three
+/// ASCII digits at the very start of a name ending `.epub` or `.pdf` in any
+/// case, then exactly ` - `. It makes a directory of numbered books a series.
+/// Comic archives are left out, because a comic's `01 - Chapter.cbz` numbers
+/// a chapter; a PDF is read as an EPUB is, a comic's `01 - Chapter.pdf`
+/// included (O897). Three digits at most, because `2001 - A Space
+/// Odyssey.epub` opens on a year. A marker wins over it, since it names the
+/// volume outright where this may only order a set.
 fn leading_number(name: &str) -> Option<f64> {
     let (_, extension) = name.rsplit_once('.')?;
-    if !extension.eq_ignore_ascii_case("epub") {
+    if !(extension.eq_ignore_ascii_case("epub") || extension.eq_ignore_ascii_case("pdf")) {
         return None;
     }
     let digits = name.bytes().take_while(u8::is_ascii_digit).count();
@@ -325,7 +326,8 @@ fn leading_number(name: &str) -> Option<f64> {
 
 /// A range of volumes in a name, `v01-03`, as its first and last volume,
 /// **only where a marker says so**; the first is [`volume_number_marked`]'s,
-/// since a marker wins there. An EPUB's leading number reads no range.
+/// since a marker wins there. An EPUB's or a PDF's leading number reads no
+/// range.
 ///
 /// The `-` touches both numbers and the last is larger, so names that look
 /// like a range keep their volume alone: `Series - v01 - 003` (a chapter),
