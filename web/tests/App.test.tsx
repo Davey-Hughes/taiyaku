@@ -1075,6 +1075,94 @@ describe('a work that fails to load — O176', () => {
   })
 
   /**
+   * A wasm module that fails to load beside a 404 does not take the
+   * 404's sentence from it, in either order. The warm-up is `STARTUP_PORTS`'
+   * `ensureWasmInit`, so failing it is failing the real `openWork`'s; both
+   * reads are held and failed by hand so the order is this test's.
+   */
+  describe('a 404 beside a wasm module that failed to load', () => {
+    const wasmFailed = () => new Error('wasm did not compile')
+
+    it.each([
+      [
+        'WorkNotFound',
+        'wasm first',
+        () =>
+          new WorkNotFound('vol-01', 'loading vol-01: 404 no work `vol-01`'),
+        'The server found no work named vol-01.',
+      ],
+      [
+        'WorkNotFound',
+        'sidecar first',
+        () =>
+          new WorkNotFound('vol-01', 'loading vol-01: 404 no work `vol-01`'),
+        'The server found no work named vol-01.',
+      ],
+      [
+        'WorkMissing',
+        'wasm first',
+        () =>
+          new WorkMissing(
+            'vol-01',
+            'loading vol-01: 404 {"error":"missing","missing":true}',
+          ),
+        'The files of vol-01 are missing from every directory that held them. It opens again once a scan finds them.',
+      ],
+      [
+        'WorkMissing',
+        'sidecar first',
+        () =>
+          new WorkMissing(
+            'vol-01',
+            'loading vol-01: 404 {"error":"missing","missing":true}',
+          ),
+        'The files of vol-01 are missing from every directory that held them. It opens again once a scan finds them.',
+      ],
+    ] as const)(
+      'says the %s sentence when the wasm module also fails, %s',
+      async (_, order, make, sentence) => {
+        const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+        const sidecarRead = deferred<never>()
+        const warm = deferred<void>()
+        ports.getSidecarWithEtag.mockReturnValue(sidecarRead.promise)
+        ports.ensureWasmInit.mockReturnValue(warm.promise)
+        const err = make()
+        const host = await open()
+        await act(async () => {
+          if (order === 'wasm first') {
+            warm.reject(wasmFailed())
+            await Promise.resolve()
+            sidecarRead.reject(err)
+          } else {
+            sidecarRead.reject(err)
+            await Promise.resolve()
+            warm.reject(wasmFailed())
+          }
+        })
+        await settle()
+        expect(alerts(host)).toEqual([['P', sentence]])
+        expect(host.textContent).not.toContain('wasm did not compile')
+        // The 404 is what the console is told of, once; the wasm failure
+        // under it is not reported beside it.
+        expect(logged.mock.calls).toEqual([[err]])
+        logged.mockRestore()
+      },
+    )
+
+    /** With the sidecar read answered, the wasm module's failure is the screen's. */
+    it('shows the wasm failure when the sidecar read answered', async () => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const wasm = wasmFailed()
+      ports.ensureWasmInit.mockRejectedValue(wasm)
+      const host = await open()
+      expect(alerts(host)).toEqual([['P', 'wasm did not compile']])
+      expect(host.querySelectorAll('code')).toHaveLength(0)
+      expect(logged.mock.calls).toEqual([[wasm]])
+      logged.mockRestore()
+    })
+  })
+
+  /**
    * The screen asks what was thrown, not what it says. This is the string a
    * `WorkNotFound` carries, on a plain `Error`, and it is shown as any other
    * plain `Error`'s is.
@@ -4487,6 +4575,63 @@ describe('notes that arrive after the first page — O564', () => {
         ]),
       }),
     )
+  })
+
+  /**
+   * All notes opens while the read is out, and says it is loading
+   * rather than "0 notes" and the empty state's call to press `n` — a key
+   * that is still held back. Once the read answers, the list is the notes.
+   */
+  it('says the notes are loading in All notes until the read answers, then lists them', async () => {
+    const held = deferred<{ doc: NotesDoc; etag: string }>()
+    ports.getNotes.mockReturnValue(held.promise)
+    const host = await open()
+    press('a')
+    const review = () => dialog(host, 'All notes') as HTMLElement
+    expect(review().querySelector('strong')?.textContent).toBe('Loading notes…')
+    expect(review().textContent).not.toContain('0 notes')
+    expect(review().textContent).not.toContain('Nothing written yet')
+    // `n` is still held back while the list says so, and the list stays.
+    expect(press('n').defaultPrevented).toBe(true)
+    expect(dialog(host, 'Note')).toBeNull()
+    expect(review()).not.toBeNull()
+
+    await act(async () => {
+      held.resolve({
+        doc: {
+          work: WORK,
+          notes: [
+            {
+              id: 'note-1',
+              edition: 'raw',
+              slot: 4,
+              body: 'over there',
+              created: '2026-01-01T00:00:00.000Z',
+              updated: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        },
+        etag: 'n1',
+      })
+    })
+    await settle()
+    expect(review().querySelector('strong')?.textContent).toBe('1 note')
+    expect(review().textContent).toContain('over there')
+    expect(review().textContent).not.toContain('Loading notes')
+  })
+
+  it('gives All notes its empty state once a read with no notes answers', async () => {
+    const held = deferred<{ doc: NotesDoc; etag: string }>()
+    ports.getNotes.mockReturnValue(held.promise)
+    const host = await open()
+    press('a')
+    await act(async () => {
+      held.resolve({ doc: emptyNotes(), etag: 'n1' })
+    })
+    await settle()
+    const review = dialog(host, 'All notes') as HTMLElement
+    expect(review.querySelector('strong')?.textContent).toBe('0 notes')
+    expect(review.textContent).toContain('Nothing written yet')
   })
 
   /**

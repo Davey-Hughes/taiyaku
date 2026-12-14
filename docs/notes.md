@@ -40417,3 +40417,36 @@ read off the page with no log kept, so none is given here. From the logs, in
   `shots/06-1440-two-dinomania-fantagraphics-books-t2.png` is the record). In
   right-to-left reading a page with no partner sits in the left cell (O893,
   from `shots/04-r2l-two-t1-left-1440.png`).
+
+## The reader's first open (2026-12-14)
+
+The PR makes a failed sidecar read the reader's failure ahead of a
+failed wasm module, has All notes say its notes are loading until their read
+answers, and counts a paged book's pages again as an image after the
+reader's place loads or fails.
+
+### A failed sidecar read ahead of a failed wasm module
+
+`startup.ts`'s `built` reports a failed sidecar read at once and holds a
+failed wasm warm-up until the sidecar read has answered. Whichever fails
+first, a 404 says what it is (`WorkNotFound`,
+`WorkMissing`), and not that the wasm module failed. By the owner's ruling
+any failed sidecar read wins, not only a 404: the failure shown then does not
+hang on which of the two arrives first, and a 401's sign-in redirect has no
+wasm message drawn under it.
+
+The cost is a sidecar read that stalls. `api.ts` gives no request a
+timeout, so such a read leaves the reader on its loading state, and a wasm
+module that failed meanwhile is not reported until the read ends. That is
+accepted because no order of reporting avoids it: reported before the
+sidecar answers, the wasm failure would stand in for a 404 still on its way,
+the case the rule is for. A stalled read is a fault of its own, which a
+timeout in `api.ts` would answer for every read rather than for this one.
+
+### What follows
+
+- **O894:** a late font, or the sizing of the flows after a drawing, changes
+  a paged book's pages with nothing counting them again.
+- **O895:** All notes reads as empty when the notes read fails.
+- **O896:** the book reader's Notes panel says "No notes yet" while the notes
+  read is out.

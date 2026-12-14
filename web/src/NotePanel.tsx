@@ -44,6 +44,13 @@ export interface NotePanelProps {
   entries: ReviewEntry[]
   /** What export writes out: the server's document, less what a read adds. */
   doc: NotesDoc
+  /**
+   * Whether the notes read is still out (`startup.ts`'s `notesReady`): the
+   * reader opens before it answers. The review list says so in place of its
+   * count and its empty state, which would otherwise tell a reader with notes
+   * that they have none.
+   */
+  loading: boolean
   work: string
   /** The edition being read, which is what "reachable from here" is relative to. */
   viewing: string
@@ -87,6 +94,7 @@ export function NotePanel({
   draft,
   entries,
   doc,
+  loading,
   work,
   viewing,
   busy,
@@ -235,7 +243,9 @@ export function NotePanel({
             }}
           >
             <strong className="reader-panel-title">
-              {entries.length} note{entries.length === 1 ? '' : 's'}
+              {loading
+                ? 'Loading notes…'
+                : `${entries.length} note${entries.length === 1 ? '' : 's'}`}
             </strong>
             <span style={{ display: 'flex', gap: 8 }}>
               {/* Undo and redo live here as well as on their keys, because
@@ -273,7 +283,7 @@ export function NotePanel({
             </span>
           </div>
           {notice && <p style={{ margin: 0 }}>{notice}</p>}
-          {entries.length === 0 && (
+          {!loading && entries.length === 0 && (
             <p className="reader-muted" style={{ margin: 0 }}>
               Nothing written yet. <em>n</em> starts a note on the page you are
               reading.
