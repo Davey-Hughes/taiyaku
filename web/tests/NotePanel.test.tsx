@@ -35,6 +35,7 @@ function baseProps(overrides: Partial<NotePanelProps> = {}): NotePanelProps {
     draft: note(),
     entries: [],
     doc: { work: 'gotoubun-v01', notes: [] },
+    loading: false,
     work: 'gotoubun-v01',
     viewing: 'en-mono',
     busy: false,
@@ -381,6 +382,74 @@ describe('NotePanel, reviewing', () => {
       />,
     )
     expect(host.textContent).not.toContain('Nothing written yet')
+  })
+
+  /**
+   * The reader opens before its notes read answers, and until it has
+   * the list cannot say how many there are, nor that there are none — a
+   * reader with forty notes would be told "0 notes" and to press `n` for a
+   * first one.
+   */
+  it('says the notes are loading in place of the count and the empty state while the read is out', () => {
+    const host = mount(
+      <NotePanel
+        {...baseProps({
+          mode: 'review',
+          draft: undefined,
+          entries: [],
+          loading: true,
+        })}
+      />,
+    )
+    const dialog = host.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog.getAttribute('aria-label')).toBe('All notes')
+    expect(host.querySelector('strong')?.textContent).toBe('Loading notes…')
+    expect(host.textContent).not.toContain('0 notes')
+    expect(host.textContent).not.toContain('Nothing written yet')
+    // The panel's own controls are still there: it is the list that waits.
+    expect(
+      [...host.querySelectorAll('button')].map((b) => [
+        b.textContent,
+        b.disabled,
+      ]),
+    ).toEqual([
+      ['↶', true],
+      ['↷', true],
+      ['Export', true],
+      ['Close', false],
+    ])
+  })
+
+  it('gives the count and the empty state back once the read has answered', () => {
+    const host = mount(
+      <NotePanel
+        {...baseProps({
+          mode: 'review',
+          draft: undefined,
+          entries: [],
+          loading: true,
+        })}
+      />,
+    )
+    rerender(
+      <NotePanel
+        {...baseProps({
+          mode: 'review',
+          draft: undefined,
+          entries: [],
+          loading: false,
+        })}
+      />,
+    )
+    expect(host.querySelector('strong')?.textContent).toBe('0 notes')
+    expect(host.textContent).toContain('Nothing written yet')
+    expect(host.textContent).not.toContain('Loading notes')
+  })
+
+  /** The editor has no count to stand in for: `n` is not offered until the read answers. */
+  it('says nothing of loading in the editor', () => {
+    const host = mount(<NotePanel {...baseProps({ loading: true })} />)
+    expect(host.textContent).not.toContain('Loading notes')
   })
 
   it('shows a notice banner in review mode too', () => {

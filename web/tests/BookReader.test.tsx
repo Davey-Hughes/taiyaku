@@ -30,7 +30,7 @@ import { deferred, flush, land } from './support/async'
 import { ADA, MARA, NED, naming } from './support/characters'
 import './support/dialog'
 import { typeInto } from './support/input'
-import { mount, rerender } from './support/mount'
+import { mount, rerender, unmount } from './support/mount'
 import { fakeStorage } from './support/storage'
 
 vi.mock('../src/Account', () => ({
@@ -264,9 +264,10 @@ function doubleTap(host: HTMLElement, block: number, at = later()) {
 /**
  * A paged text 600 px wide, starting at the left edge, each block `i` on page
  * `pages[i]`, or running from one page to another, `[first, last]`, and each
- * figure, in the order drawn, on page `figures[i]`, or page 0; turned by
- * `scrollTo`, which scrolls as a browser would. When not paged, the blocks
- * before `above` are scrolled past. Answers the page shown.
+ * figure, in the order drawn, on page `figures[i]`, or page 0, both read as
+ * measured, so a test may change them; turned by `scrollTo`, which scrolls
+ * as a browser would. When not paged, the blocks before `above` are scrolled
+ * past. Answers the page shown.
  */
 function paging(
   pages: (number | [number, number])[],
@@ -288,10 +289,13 @@ function paging(
     const at = page * 600 - left + 24
     return { left: at, right: at + 552, top: 0, bottom } as DOMRect
   }
-  const last = Math.max(
-    ...pages.map((on) => (typeof on === 'number' ? on : on[1])),
-    ...figures,
-  )
+  // Counted as asked, so a test that changes `pages` or `figures` in place,
+  // as an image loading would, lengthens the book.
+  const last = () =>
+    Math.max(
+      ...pages.map((on) => (typeof on === 'number' ? on : on[1])),
+      ...figures,
+    )
   vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(
     function (this: Element) {
       return isText(this) ? 600 : 0
@@ -302,7 +306,7 @@ function paging(
   )
   vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockImplementation(
     function (this: Element) {
-      return isText(this) ? (last + 1) * 600 : 0
+      return isText(this) ? (last() + 1) * 600 : 0
     },
   )
   Element.prototype.scrollTo = vi.fn(function (
@@ -7574,6 +7578,316 @@ describe('a book’s images between blocks', () => {
       before.dispatchEvent(new Event('load'))
     })
     expect(scrolls.mock.calls).toEqual([[{ left: 4 * 600 }]])
+  })
+
+  describe('the pages counted again, paged, as an image after the reader’s place loads or fails', () => {
+    /**
+     * `book` with a plate in chapter one, before block 2, and a figure closing
+     * the book: each its words' pages, and the figures', as drawn before any
+     * image loads.
+     */
+    const recounted = {
+      ...book,
+      editions: {
+        en: {
+          ...book.editions.en,
+          figures: [
+            { before: 2, image: 7, alt: 'a plate' },
+            { before: 6, image: 8, alt: 'the end' },
+          ],
+        },
+      },
+      alignments: [],
+    }
+
+    /** Each image of the text loaded, and the frame its count waits for drawn. */
+    async function loads(...images: Element[]) {
+      await act(async () => {
+        for (const image of images) image.dispatchEvent(new Event('load'))
+        await new Promise((done) => requestAnimationFrame(done))
+      })
+    }
+
+    it('counts the pages of the book and of its chapter again, and leaves the page shown, for a figure in the chapter read', async () => {
+      paged()
+      // Chapter one on pages 0 and 1, the plate on page 1 with block 2.
+      const pages: (number | [number, number])[] = [0, 0, 1, 2, 3, 3]
+      const figures = [1, 3]
+      const page = paging(pages, 0, figures)
+      const { host } = await opened(undefined, recounted)
+      touch(host, { x: 300 })
+      expect(readout(host)).toBe(
+        'page 1 of 4 · <1m read · CHAPTER ONE · page 1 of 2',
+      )
+      const scrolls = vi.mocked(Element.prototype.scrollTo)
+      scrolls.mockClear()
+      // The plate loaded at its size takes a page of its own, and pushes
+      // block 2 and all after it a page on.
+      pages.splice(0, pages.length, 0, 0, 2, 3, 4, 4)
+      figures.splice(0, figures.length, 1, 4)
+      await loads(host.querySelectorAll('.book-figure img')[0])
+      expect(scrolls).not.toHaveBeenCalled()
+      expect(page()).toBe(0)
+      expect(readout(host)).toBe(
+        'page 1 of 5 · <1m read · CHAPTER ONE · page 1 of 3',
+      )
+    })
+
+    it('counts a page the figure closing the book adds to the book and to its last chapter, on the book’s last page', async () => {
+      paged()
+      const figures = [1, 3]
+      const page = paging([0, 0, 1, 2, 3, 3], 0, figures)
+      const { host } = await opened({ edition: 'en', slot: 5 }, recounted)
+      expect(page()).toBe(3)
+      touch(host, { x: 300 })
+      expect(readout(host)).toBe(
+        'page 4 of 4 · <1m read · The End · page 2 of 2',
+      )
+      // Chapter two's heading and The End's run on as one entry, from page 2.
+      // Loaded, the figure no longer fits on the last page and opens one more.
+      figures[1] = 4
+      await loads(host.querySelectorAll('.book-figure img')[1])
+      expect(page()).toBe(3)
+      expect(readout(host)).toBe(
+        'page 4 of 5 · <1m read · The End · page 2 of 3',
+      )
+    })
+
+    it('counts by the chapter turned to where a page turn and the load come in the same frame', async () => {
+      paged()
+      const figures = [1, 3]
+      const page = paging([0, 0, 1, 2, 3, 3], 0, figures)
+      const { host } = await opened(undefined, recounted)
+      touch(host, { x: 300 })
+      const text = host.querySelector('.book-text') as HTMLElement
+      // The figure closing the book loads, and the reader turns to chapter
+      // two's first page, before the frame the count waits for: the count is
+      // the new chapter's, and not the one the reader has left.
+      figures[1] = 4
+      await act(async () => {
+        host
+          .querySelectorAll('.book-figure img')[1]
+          .dispatchEvent(new Event('load'))
+        text.scrollTo({ left: 2 * 600 })
+        await new Promise((done) => requestAnimationFrame(done))
+      })
+      expect(page()).toBe(2)
+      expect(readout(host)).toBe(
+        'page 3 of 5 · <1m read · The End · page 1 of 3',
+      )
+    })
+
+    it('still goes back to the place for a figure before it, loaded in the same frame as one after it', async () => {
+      paged()
+      const pages: (number | [number, number])[] = [0, 1, 2, 3, 4, 5]
+      const figures = [1, 5]
+      const page = paging(pages, 0, figures)
+      const { host } = await opened({ edition: 'en', slot: 4 }, recounted)
+      expect(page()).toBe(4)
+      touch(host, { x: 300 })
+      const scrolls = vi.mocked(Element.prototype.scrollTo)
+      scrolls.mockClear()
+      // The plate, before the place, moves block 4 a page on; the reader is
+      // taken back to it, and the count is the one the move made.
+      pages.splice(0, pages.length, 0, 1, 3, 4, 5, 6)
+      figures.splice(0, figures.length, 2, 6)
+      const [before, after] = host.querySelectorAll('.book-figure img')
+      await loads(after, before)
+      expect(scrolls.mock.calls).toEqual([[{ left: 5 * 600 }]])
+      expect(page()).toBe(5)
+      expect(readout(host)).toBe(
+        'page 6 of 7 · <1m read · The End · page 2 of 3',
+      )
+    })
+
+    it('counts the pages again for a figure in the chapter read whose image fails, and leaves the page shown', async () => {
+      paged()
+      const pages: (number | [number, number])[] = [0, 0, 1, 2, 3, 3]
+      const figures = [1, 3]
+      const page = paging(pages, 0, figures)
+      const { host } = await opened(undefined, recounted)
+      touch(host, { x: 300 })
+      const scrolls = vi.mocked(Element.prototype.scrollTo)
+      scrolls.mockClear()
+      // A broken image is drawn at another size, here one that takes a page
+      // of its own and pushes block 2 and all after it a page on.
+      pages.splice(0, pages.length, 0, 0, 2, 3, 4, 4)
+      figures.splice(0, figures.length, 1, 4)
+      await act(async () => {
+        host
+          .querySelectorAll('.book-figure img')[0]
+          .dispatchEvent(new Event('error'))
+        await new Promise((done) => requestAnimationFrame(done))
+      })
+      expect(scrolls).not.toHaveBeenCalled()
+      expect(page()).toBe(0)
+      expect(readout(host)).toBe(
+        'page 1 of 5 · <1m read · CHAPTER ONE · page 1 of 3',
+      )
+    })
+
+    it('still saves the place a turn lands on where a figure after it loads before the frame the save waits for', async () => {
+      paged()
+      const figures = [1, 3]
+      const page = paging([0, 0, 1, 2, 3, 3], 0, figures)
+      const { host, puts } = await opened(undefined, recounted)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      press('PageDown')
+      expect(page()).toBe(1)
+      // The count waits for a frame of its own: taking the save's would
+      // lose the turn's place.
+      figures[1] = 4
+      act(() => {
+        host
+          .querySelectorAll('.book-figure img')[1]
+          .dispatchEvent(new Event('load'))
+      })
+      await savedProgress()
+      expect(puts).toEqual([{ edition: 'en', slot: 2 }])
+      touch(host, { x: 300 })
+      expect(readout(host)).toBe(
+        'page 2 of 5 · <1m read · CHAPTER ONE · page 2 of 2',
+      )
+    })
+
+    it('counts the pages again for a figure `/book` sizes whose image fails, as WebKit draws it at another size', async () => {
+      paged()
+      const pages: (number | [number, number])[] = [0, 0, 1, 2, 3, 3]
+      const figures = [1, 3]
+      const page = paging(pages, 0, figures)
+      const [plate, end] = recounted.editions.en.figures
+      const sized = {
+        ...recounted,
+        editions: {
+          en: {
+            ...recounted.editions.en,
+            figures: [{ ...plate, width: 600, height: 800 }, end],
+          },
+        },
+      }
+      const { host } = await opened(undefined, sized)
+      const image = host.querySelectorAll('.book-figure img')[0]
+      // Given its size, so its `load` keeps its box and counts nothing.
+      expect(image.getAttribute('width')).toBe('600')
+      touch(host, { x: 300 })
+      const scrolls = vi.mocked(Element.prototype.scrollTo)
+      scrolls.mockClear()
+      pages.splice(0, pages.length, 0, 0, 2, 3, 4, 4)
+      figures.splice(0, figures.length, 1, 4)
+      await act(async () => {
+        image.dispatchEvent(new Event('error'))
+        await new Promise((done) => requestAnimationFrame(done))
+      })
+      expect(scrolls).not.toHaveBeenCalled()
+      expect(page()).toBe(0)
+      expect(readout(host)).toBe(
+        'page 1 of 5 · <1m read · CHAPTER ONE · page 1 of 3',
+      )
+    })
+
+    it('counts by the block at the top of a book end put back, after a turn that goes nowhere', async () => {
+      paged()
+      // The whole book on its first page, so putting its end back scrolls
+      // nothing, and a turn on, kept inside the text as a browser keeps it,
+      // scrolls nothing either: no scroll counts the pages again before the
+      // figure closing the book loads.
+      const figures = [0, 0]
+      const page = paging([0, 0, 0, 0, 0, 0], 0, figures)
+      const unclamped = Element.prototype.scrollTo as (
+        to: ScrollToOptions,
+      ) => void
+      Element.prototype.scrollTo = vi.fn(function (
+        this: Element,
+        to: ScrollToOptions,
+      ) {
+        const most = this.scrollWidth - this.clientWidth
+        const left = Math.min(Math.max(to.left ?? 0, 0), most)
+        unclamped.call(this, { ...to, left })
+      }) as Element['scrollTo']
+      vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(
+        function (this: Element) {
+          return this.classList.contains('book-text') ? 800 : 0
+        },
+      )
+      const revision = 'r1'
+      const ending = {
+        ...recounted,
+        editions: {
+          en: { ...recounted.editions.en, progress_revision: revision },
+        },
+      }
+      // Saved at the end where block 5 opens the last page, as a narrower
+      // screen lays the book out.
+      const saved = { edition: 'en', slot: 5, end: { kind: 'epub', revision } }
+      const { host } = await opened(saved, ending)
+      touch(host, { x: 300 })
+      // Counted by block 0, at the top of the page the end is on.
+      expect(readout(host)).toBe(
+        'page 1 of 1 · <1m read · CHAPTER ONE · page 1 of 1',
+      )
+      press('PageDown')
+      expect(page()).toBe(0)
+      figures[1] = 1
+      await loads(host.querySelectorAll('.book-figure img')[1])
+      expect(readout(host)).toBe(
+        'page 1 of 2 · <1m read · CHAPTER ONE · page 1 of 1',
+      )
+    })
+
+    it('counts once for images after the place that load in one frame', async () => {
+      paged()
+      const pages: (number | [number, number])[] = [0, 0, 1, 2, 3, 3]
+      const figures = [1, 3]
+      paging(pages, 0, figures)
+      const { host } = await opened(undefined, recounted)
+      touch(host, { x: 300 })
+      // The plate takes a page of its own and the figure closing the book
+      // one more: both counted by the one count.
+      pages.splice(0, pages.length, 0, 0, 2, 3, 4, 4)
+      figures.splice(0, figures.length, 1, 5)
+      // The opening's own frame drawn first, so the frames asked for below
+      // are the count's alone.
+      await act(() => new Promise((done) => requestAnimationFrame(done)))
+      const frames = vi.spyOn(window, 'requestAnimationFrame')
+      const [plate, end] = host.querySelectorAll('.book-figure img')
+      act(() => {
+        plate.dispatchEvent(new Event('load'))
+        end.dispatchEvent(new Event('load'))
+      })
+      // Each count lays the book out, so a second in the frame is waste.
+      expect(frames).toHaveBeenCalledTimes(1)
+      await act(() => new Promise((done) => requestAnimationFrame(done)))
+      expect(readout(host)).toBe(
+        'page 1 of 6 · <1m read · CHAPTER ONE · page 1 of 3',
+      )
+    })
+
+    it('counts nothing once the reader is closed before the frame its count waits for', async () => {
+      paged()
+      const figures = [1, 3]
+      paging([0, 0, 1, 2, 3, 3], 0, figures)
+      const { host } = await opened(undefined, recounted)
+      figures[1] = 4
+      act(() => {
+        host
+          .querySelectorAll('.book-figure img')[1]
+          .dispatchEvent(new Event('load'))
+      })
+      const text = host.querySelector('.book-text')
+      const width = vi.mocked(
+        Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth')
+          ?.get as () => number,
+      )
+      const measures = () =>
+        width.mock.contexts.filter((measured) => measured === text).length
+      const errors = vi.spyOn(console, 'error')
+      unmount(host)
+      const measured = measures()
+      await act(() => new Promise((done) => requestAnimationFrame(done)))
+      // The count's frame given back, nothing measures a text no longer shown.
+      expect(measures()).toBe(measured)
+      expect(errors).not.toHaveBeenCalled()
+    })
   })
 
   it('leaves a scrolled reader to the browser when an image loads', async () => {

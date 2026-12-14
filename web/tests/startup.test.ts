@@ -7,10 +7,15 @@
  * only with `resolver.ts` mocked. The resolver arrives here as `ports.resolve`,
  * which is what lets `fakeResolver` stand in for the wasm one.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { deferred } from './support/async'
 import { bSlots, fakeResolver, whole } from './support/fixtures'
-import type { FetchedNotes, FetchedSidecar } from '../src/api'
+import {
+  type FetchedNotes,
+  type FetchedSidecar,
+  WorkMissing,
+  WorkNotFound,
+} from '../src/api'
 import type { Resolver } from '../src/resolver'
 import { allSlots, openWork, type StartupPorts } from '../src/startup'
 
@@ -189,6 +194,148 @@ describe('openWork', () => {
     await expect(openWork(ports, 'gotoubun')).rejects.toThrow(
       'wasm did not compile',
     )
+  })
+
+  /**
+   * A work not in the library is told by the sidecar read's 404,
+   * and a wasm module that failed to load says nothing of the kind, so the
+   * 404 is the open's failure in whichever order the two arrive — for a
+   * `WorkMissing` as for a `WorkNotFound`, the two kept apart because
+   * `App.tsx` says each in a sentence of its own. Both reads are held open
+   * and failed by hand, so the order is the test's rather than the event
+   * loop's.
+   */
+  describe('a sidecar 404 and a wasm module that failed to load', () => {
+    const wasmFailed = () => new Error('wasm did not compile')
+    const notFound = () =>
+      new WorkNotFound('gotoubun', 'loading gotoubun: 404 no work `gotoubun`')
+    const missing = () =>
+      new WorkMissing(
+        'gotoubun',
+        'loading gotoubun: 404 {"error":"the files of work `gotoubun` are missing","missing":true}',
+      )
+
+    /** Both reads held, and every rejection the page would report recorded. */
+    function held() {
+      const sidecarRead = deferred<FetchedSidecar>()
+      const warm = deferred<void>()
+      const { calls, ports } = scripted({
+        sidecar: () => sidecarRead.promise,
+        warmWasm: () => warm.promise,
+      })
+      const unhandled: unknown[] = []
+      const record = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      process.on('unhandledRejection', record)
+      onTestFinished(() => {
+        process.off('unhandledRejection', record)
+      })
+      return { sidecarRead, warm, calls, ports, unhandled }
+    }
+
+    /** Whether `opening` has settled, after letting every queued turn run. */
+    async function settled(opening: Promise<unknown>): Promise<boolean> {
+      let done = false
+      opening.then(
+        () => {
+          done = true
+        },
+        () => {
+          done = true
+        },
+      )
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      return done
+    }
+
+    it.each([
+      ['WorkNotFound', notFound],
+      ['WorkMissing', missing],
+    ] as const)(
+      'fails with the %s when the wasm failure arrives first',
+      async (_, make) => {
+        const { sidecarRead, warm, calls, ports, unhandled } = held()
+        const err = make()
+        const opening = openWork(ports, 'gotoubun')
+        warm.reject(wasmFailed())
+        // The warm-up's failure alone settles nothing: the sidecar read may
+        // yet say this is a work the library does not hold.
+        expect(await settled(opening)).toBe(false)
+        sidecarRead.reject(err)
+        await expect(opening).rejects.toBe(err)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(unhandled).toEqual([])
+        expect(calls).not.toContain('resolve')
+      },
+    )
+
+    it.each([
+      ['WorkNotFound', notFound],
+      ['WorkMissing', missing],
+    ] as const)(
+      'fails with the %s when it arrives first, and the later wasm failure is handled',
+      async (_, make) => {
+        const { sidecarRead, warm, ports, unhandled } = held()
+        const err = make()
+        const opening = openWork(ports, 'gotoubun')
+        sidecarRead.reject(err)
+        await expect(opening).rejects.toBe(err)
+        warm.reject(wasmFailed())
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(unhandled).toEqual([])
+      },
+    )
+
+    /** A known 404 is the open's answer at once: a warm-up still out is not waited for. */
+    it('fails with a 404 at once while the warm-up is still out', async () => {
+      const { sidecarRead, ports } = held()
+      const err = notFound()
+      const opening = openWork(ports, 'gotoubun')
+      sidecarRead.reject(err)
+      expect(await settled(opening)).toBe(true)
+      await expect(opening).rejects.toBe(err)
+    })
+
+    /**
+     * And the warm-up stays a read sent beside the sidecar rather than after
+     * it: holding the sidecar for the warm-up's verdict is not holding the
+     * warm-up for the sidecar.
+     */
+    it('still starts the warm-up beside the sidecar read', () => {
+      const { calls, ports } = scripted({
+        sidecar: () => {
+          calls.push('sidecar')
+          return new Promise<never>(() => {})
+        },
+      })
+      void openWork(ports, 'gotoubun')
+      expect(calls).toContain('warmWasm')
+    })
+
+    /** Where the sidecar answers, the wasm failure is the open's. */
+    it('fails with the wasm error once the sidecar has answered', async () => {
+      const { sidecarRead, warm, calls, ports, unhandled } = held()
+      const wasm = wasmFailed()
+      const opening = openWork(ports, 'gotoubun')
+      warm.reject(wasm)
+      expect(await settled(opening)).toBe(false)
+      sidecarRead.resolve({ json: sidecar(), etag: '"v1"' })
+      await expect(opening).rejects.toBe(wasm)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(unhandled).toEqual([])
+      expect(calls).not.toContain('resolve')
+    })
+
+    it('fails with the wasm error when the sidecar answers first', async () => {
+      const { sidecarRead, warm, ports } = held()
+      const wasm = wasmFailed()
+      const opening = openWork(ports, 'gotoubun')
+      sidecarRead.resolve({ json: sidecar(), etag: '"v1"' })
+      expect(await settled(opening)).toBe(false)
+      warm.reject(wasm)
+      await expect(opening).rejects.toBe(wasm)
+    })
   })
 
   /**

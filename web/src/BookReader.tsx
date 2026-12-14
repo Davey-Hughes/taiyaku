@@ -65,6 +65,7 @@ import {
   counterpart,
   editionOrder,
   entryAt,
+  type Entry,
   type Excerpt,
   type Figure,
   isPageImage,
@@ -877,6 +878,15 @@ export function BookReader({
       },
     [edition],
   )
+  // What the pages were last counted by, the contents and the block at the
+  // top, for a count made between those, as an image's `load` or `error`
+  // asks. Set where they are counted and not as the reader is drawn: a
+  // scroll's own drawing can come after the frame that count waits for, and
+  // the block drawn then would be the chapter the reader has turned out of.
+  const counted = useRef<{ entries: Entry[]; top: number }>({
+    entries: [],
+    top: 0,
+  })
   const firsts = useMemo(
     () => edition && firstSentences(edition.blocks),
     [edition],
@@ -1649,6 +1659,7 @@ export function BookReader({
     progressRange.current = scrollRange(host)
     const block = restored ? topBlock(host) : place.block
     setTop(block)
+    counted.current = { entries: layout?.entries ?? [], top: block }
     setPages(pagesOf(host, layout?.entries ?? [], block))
     if (place === readingPlace.current || place === freshPlace.current) {
       observeMove(place === freshPlace.current)
@@ -1811,14 +1822,23 @@ export function BookReader({
     }
   }, [vertical, pagedPref, loaded, linePx, beginReadingMove, observeMove])
 
-  // An image drawn once the text is laid out pushes what follows it on, a
-  // page or more where the text is paged, so the reader goes back to the
-  // anchor taken before it loaded (`movesAnchor` says when). Not `kept`:
-  // measured now, the anchor may already be off the page the image moved it
-  // from. Caught on the way down, since an image's `load` does not bubble.
+  // An image drawn once the text is laid out pushes what follows it on, so
+  // paged the reader goes back to the anchor taken before it loaded
+  // (`movesAnchor` says when). Not `kept`: measured now, the anchor may be
+  // off the page the image moved it from. One after the anchor moves no page
+  // but can add pages, so they are counted again, once a frame: a paged book
+  // asks for each unsized figure as it opens, and each count lays the book
+  // out. Going back counts them itself. Caught on the way down, since an
+  // image's `load` does not bubble.
   useEffect(() => {
     const host = text.current
     if (!host || !loaded) return
+    let frame = 0
+    const recount = () => {
+      frame = 0
+      const { entries, top } = counted.current
+      setPages(pagesOf(host, entries, top))
+    }
     const keep = (event: Event) => {
       const image = event.target
       if (!(image instanceof HTMLImageElement)) return
@@ -1841,8 +1861,11 @@ export function BookReader({
         cancelAnimationFrame(observationFrame.current)
         const retry = move && awaitsEnd(move) ? move : undefined
         setPlace((p) => backTo(p, committed, held, retry))
-      } else if (move && (!move.end || move.end === 'pending')) {
-        observe(move)
+      } else {
+        if (move && (!move.end || move.end === 'pending')) observe(move)
+        if (!boxed && host.dataset.paged !== undefined) {
+          frame ||= requestAnimationFrame(recount)
+        }
       }
     }
     host.addEventListener('load', keep, true)
@@ -1861,6 +1884,7 @@ export function BookReader({
       host.removeEventListener('load', keep, true)
       host.removeEventListener('error', keep, true)
       document.fonts?.removeEventListener('loadingdone', fonts)
+      cancelAnimationFrame(frame)
     }
   }, [loaded, observe])
 
@@ -3044,6 +3068,7 @@ export function BookReader({
               anchor.current = anchorOf(host)
             }
             setTop(now)
+            counted.current = { entries, top: now }
             setPages(pagesOf(text.current, entries, now))
             if (!placing && !sight && !reflow && !readingPlace.current) {
               beginReadingMove()
