@@ -851,14 +851,15 @@ pub(crate) async fn cover(
     // below actually reads bytes from — caching the generated cover under the
     // wrong member's hash. A narrowed edition's page 0 is the first page of
     // its first visible member, so the member's hash still names its cover.
-    let sha256 = match view.locate(first) {
-        Ok((member, _within)) => member.sha256.clone(),
+    let (sha256, within) = match view.locate(first) {
+        Ok((member, within)) => (member.sha256.clone(), within),
         Err(message) => return missing(message),
     };
     let reading = Arc::clone(&state);
     let fetched = crate::cover::cached_or_generated(
         &state.cache_dir,
         &sha256,
+        within,
         crate::limit::Priority::Background,
         move || reading.page(&view, first).map(|p| p.bytes),
     )

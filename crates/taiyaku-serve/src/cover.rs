@@ -364,7 +364,7 @@ pub(crate) fn within_long_edge(width: u32, height: u32, long_edge: u32) -> bool 
 /// up as readily as down, so on a page already inside `long_edge` this would
 /// enlarge it.
 ///
-/// Always JPEG, for `thumbnail_at`'s reason: one declared content type rather
+/// Always JPEG, for `encode_jpeg`'s reason: one declared content type rather
 /// than whatever the archive happened to hold. Drawn by the page's EXIF
 /// orientation, for [`exif_orientation`]'s reason.
 fn resize_to_long_edge(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
@@ -652,8 +652,9 @@ pub(crate) const MAX_CONCURRENT_GENERATIONS: usize = 2;
 pub(crate) static GENERATION_LIMIT: PrioritySemaphore =
     PrioritySemaphore::new(MAX_CONCURRENT_GENERATIONS);
 
-/// How many pages' sizes [`remember_dimensions`] keeps: a few volumes' worth,
-/// a few hundred kilobytes at most.
+/// How many pages' sizes [`remember_dimensions`] keeps.
+/// This cap on entries and the access queue's compaction bound, a multiple of
+/// it (`LruCache::compact_if_needed`), are what bound the cache's memory.
 const DIMENSIONS_CACHE_CAP: usize = 4096;
 
 type DimensionsCache = crate::lru::LruCache<(String, u32), (u32, u32)>;
@@ -661,10 +662,14 @@ type DimensionsCache = crate::lru::LruCache<(String, u32), (u32, u32)>;
 /// Each page's width and height, by its member's `sha256` and its offset
 /// within it. Keyed by content, as the image caches are, so an entry never
 /// goes stale: a replaced member has another `sha256`.
+///
+/// Filled by [`fits_within`] from a page's header and by a tile or a cover
+/// from the page it has just decoded.
 static DIMENSIONS_CACHE: std::sync::LazyLock<std::sync::Mutex<DimensionsCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(DimensionsCache::new(DIMENSIONS_CACHE_CAP)));
 
-/// The size [`fits_within`] last read for this page, if it is still held.
+/// The size [`fits_within`] or a tile or cover last read for this page, if it
+/// is still held.
 pub(crate) fn cached_dimensions(sha256: &str, offset: u32) -> Option<(u32, u32)> {
     let mut cache = DIMENSIONS_CACHE
         .lock()
@@ -672,7 +677,8 @@ pub(crate) fn cached_dimensions(sha256: &str, offset: u32) -> Option<(u32, u32)>
     cache.get(&(sha256.to_string(), offset)).copied()
 }
 
-/// Records a page's size, read from its header by [`fits_within`].
+/// Records a page's size, read from its header by [`fits_within`] or decoded
+/// by a tile or a cover ([`thumbnail_at`]).
 pub(crate) fn remember_dimensions(sha256: &str, offset: u32, dims: (u32, u32)) {
     let mut cache = DIMENSIONS_CACHE
         .lock()
@@ -733,32 +739,26 @@ fn encode_jpeg(
     Ok(out.into_inner())
 }
 
-/// Shrink a page into a cover.
-///
-/// Always JPEG, whatever came in: an OPDS entry declares one type per link and
-/// a client is entitled to believe it, so emitting whatever the page happened
-/// to be would make that declaration a guess.
-pub fn thumbnail(page: &[u8]) -> Result<Vec<u8>, String> {
-    thumbnail_at(page, LONG_EDGE)
-}
-
-/// `thumbnail`, with the long edge as an argument.
-///
-/// Split out for the filmstrip, which wants the same decode limits, the same
-/// always-JPEG rule and a different size. One decoder rather than two, so a
-/// change to the limits cannot reach covers and miss tiles.
+/// Shrink a page to fit inside `long_edge`, always as a JPEG, handing
+/// `decoded_size` the page's width and height as decoded, before any EXIF
+/// turn, which is what [`fits_within`] reads from the header. A made
+/// tile or cover records it with [`remember_dimensions`].
 ///
 /// **A page within `long_edge` is never enlarged (O147)**, by the rule
-/// [`fits_within`] uses: `thumbnail` scales up as readily as down, and what
-/// this returns is cached under `long_edge`'s name for every later request, so
-/// a small page enlarged once would be served blurred from then on.
-pub fn thumbnail_at(page: &[u8], long_edge: u32) -> Result<Vec<u8>, String> {
+/// [`fits_within`] uses, since what this returns is cached under `long_edge`'s
+/// name and a small page enlarged once would be served blurred from then on.
+fn thumbnail_at(
+    page: &[u8],
+    long_edge: u32,
+    decoded_size: impl FnOnce((u32, u32)),
+) -> Result<Vec<u8>, String> {
     // Read before the decode, so the header parse's copy of the page is gone
     // by the time the decoded image is in memory.
     let orientation = exif_orientation(page);
     // Decoded first even for a page handed back whole, so that bytes that are
     // not an image fail as a cover's, not as the page route's "fit".
     let decoded = decode_limited(page, "cover")?;
+    decoded_size((decoded.width(), decoded.height()));
     if within_long_edge(decoded.width(), decoded.height(), long_edge) {
         // A whole JPEG is its own bytes, as the reading page hands back a page
         // that fits: a re-encode costs quality and gains no pixels. Only a
@@ -869,18 +869,27 @@ fn onto_white(image: image::DynamicImage) -> image::RgbImage {
 /// A cache that cannot be written is not an error — the cover was generated
 /// and the client should get it. Failing here would make a read-only cache
 /// directory break the feed rather than merely slow it.
+///
+/// The cover is cached by the member alone; `offset`, the cover page's offset
+/// within it, names only whose size a made cover remembers.
 pub(crate) async fn cached_or_generated(
     dir: &Path,
     sha256: &str,
+    offset: u32,
     priority: Priority,
     page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
 ) -> Offloaded<Vec<u8>> {
+    let remembered = sha256.to_string();
     at_path(
         cache_path(dir, sha256),
         dir.to_path_buf(),
         priority,
         page,
-        |bytes| thumbnail(&bytes),
+        move |bytes| {
+            thumbnail_at(&bytes, LONG_EDGE, |dims| {
+                remember_dimensions(&remembered, offset, dims);
+            })
+        },
     )
     .await
 }
@@ -891,6 +900,9 @@ pub(crate) async fn cached_or_generated(
 /// a single argument: a file named for one size holding the pixels of another
 /// is a cache poisoning no later request can detect, since the bytes decode
 /// perfectly at the wrong size.
+///
+/// A tile that is made remembers the page's size; a hit decodes nothing and
+/// so remembers nothing.
 pub(crate) async fn cached_or_generated_thumb(
     dir: &Path,
     sha256: &str,
@@ -899,12 +911,17 @@ pub(crate) async fn cached_or_generated_thumb(
     priority: Priority,
     page: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
 ) -> Offloaded<Vec<u8>> {
+    let remembered = sha256.to_string();
     at_path(
         thumb_cache_path(dir, sha256, offset, long_edge),
         dir.to_path_buf(),
         priority,
         page,
-        move |bytes| thumbnail_at(&bytes, long_edge),
+        move |bytes| {
+            thumbnail_at(&bytes, long_edge, |dims| {
+                remember_dimensions(&remembered, offset, dims);
+            })
+        },
     )
     .await
 }
