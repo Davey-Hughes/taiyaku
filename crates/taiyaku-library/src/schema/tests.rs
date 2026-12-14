@@ -879,7 +879,7 @@ fn a_migration_that_keeps_failing_takes_one_backup_while_the_database_is_unchang
     );
 }
 
-/// The README's restore moves a file into place, which keeps its older
+/// The restore in `docs/guide/backups.md` moves a file into place, which keeps its older
 /// modification time. Where a rename sets the change time, as this test's
 /// temporary directory must, the skip counts it and backs up again (O263).
 #[test]
