@@ -79,6 +79,8 @@ struct EPUBArchiveTests {
         #expect(epub.metadata.authors == ["Natsume Soseki"])
         #expect(epub.metadata.language == "ja")
         #expect(epub.metadata.pageProgressionDirection == .rtl)
+        #expect(epub.metadataJapaneseHint == true)
+        #expect(await epub.detectIsJapanese() == true)
 
         #expect(epub.spine.count == 2)
         #expect(epub.spine[0].path == "OEBPS/Text/chapter 1.xhtml")
@@ -296,6 +298,614 @@ struct EPUBArchiveTests {
             #expect(loc.chapterProgress.isFinite)
             #expect(loc.chapterProgress == 0.0)
         }
+    }
+
+    @Test func testJapaneseMetadataHintAndTextHeuristic() {
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "ja") == true)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "JA-JP") == true)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "jpn_JP") == true)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "en-US") == false)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "jav") == false)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "jam") == false)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "zh-Hans") == false)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: nil) == nil)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "  ") == nil)
+        #expect(EPUBJapaneseDetector.metadataHint(forLanguage: "und") == nil)
+
+        #expect(EPUBJapaneseDetector.isJapaneseText("吾輩は猫である。名前はまだ無い。") == true)
+        #expect(EPUBJapaneseDetector.isJapaneseText("日本語カタカナテスト") == true)
+        // Pure-kanji Chinese has zero kana -> false.
+        #expect(EPUBJapaneseDetector.isJapaneseText("天地玄黃宇宙洪荒日月盈昃辰宿列張") == false)
+        #expect(EPUBJapaneseDetector.isJapaneseText("Hello world, this is English text.") == false)
+        #expect(EPUBJapaneseDetector.isJapaneseText("・・・") == false)
+        #expect(EPUBJapaneseDetector.isJapaneseText("") == false)
+    }
+
+    @Test func testDetectIsJapaneseFromMetadataAndSampledSpine() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let coverBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        // 1. Metadata "ja" (Botchan) fast-paths to true.
+        let botchanURL = tempDir.appendingPathComponent("botchan.epub")
+        try makeEPUB(
+            at: botchanURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Botchan</dc:title>
+                    <dc:language>ja</dc:language>
+                    <dc:identifier id="uid">urn:uuid:botchan</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/ch1.xhtml", Data("<html><body><p>English fallback body</p></body></html>".utf8)),
+            ]
+        )
+        let botchan = try EPUBArchive(fileURL: botchanURL)
+        #expect(botchan.metadataJapaneseHint == true)
+        #expect(await botchan.detectIsJapanese() == true)
+
+        // 2. Metadata "und" with image cover at spine 0 and Japanese XHTML at spine 1.
+        let undJapaneseURL = tempDir.appendingPathComponent("und-ja.epub")
+        try makeEPUB(
+            at: undJapaneseURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Undetermined Japanese</dc:title>
+                    <dc:language>und</dc:language>
+                    <dc:identifier id="uid">urn:uuid:und-ja</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="cover" href="cover.png" media-type="image/png"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="cover"/>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("cover.png", coverBytes),
+                ("ch1.xhtml", Data("<html><body><p>親譲りの無鉄砲で小供の時から損ばかりしている。</p></body></html>".utf8)),
+            ]
+        )
+        let undJapanese = try EPUBArchive(fileURL: undJapaneseURL)
+        #expect(undJapanese.metadataJapaneseHint == nil)
+        #expect(await undJapanese.detectIsJapanese() == true)
+
+        // 3. Metadata "und" with image cover at spine 0 and pure-kanji Chinese XHTML at spine 1.
+        let undChineseURL = tempDir.appendingPathComponent("und-zh.epub")
+        try makeEPUB(
+            at: undChineseURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Undetermined Chinese</dc:title>
+                    <dc:language>und</dc:language>
+                    <dc:identifier id="uid">urn:uuid:und-zh</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="cover" href="cover.png" media-type="image/png"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="cover"/>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("cover.png", coverBytes),
+                ("ch1.xhtml", Data("<html><body><p>天地玄黃宇宙洪荒日月盈昃辰宿列張寒來暑往秋收冬藏</p></body></html>".utf8)),
+            ]
+        )
+        let undChinese = try EPUBArchive(fileURL: undChineseURL)
+        #expect(undChinese.metadataJapaneseHint == nil)
+        #expect(await undChinese.detectIsJapanese() == false)
+    }
+
+    @Test func testDetectIsJapaneseRespectsLinearAndSamplingLimits() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Non-linear Japanese frontmatter + 5 English linear chapters + 6th Japanese chapter -> false
+        // because non-linear is skipped and sampling stops after 5 searchable linear items.
+        let fiveItemLimitURL = tempDir.appendingPathComponent("limit-5.epub")
+        try makeEPUB(
+            at: fiveItemLimitURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Sampling Cap</dc:title>
+                    <dc:identifier id="uid">urn:uuid:cap-5</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="nl" href="nl.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c4" href="c4.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c5" href="c5.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c6" href="c6.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="nl" linear="no"/>
+                    <itemref idref="c1"/>
+                    <itemref idref="c2"/>
+                    <itemref idref="c3"/>
+                    <itemref idref="c4"/>
+                    <itemref idref="c5"/>
+                    <itemref idref="c6"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("nl.xhtml", Data("<html><body><p>日本語の非線形ページです。</p></body></html>".utf8)),
+                ("c1.xhtml", Data("<html><body><p>English chapter one.</p></body></html>".utf8)),
+                ("c2.xhtml", Data("<html><body><p>English chapter two.</p></body></html>".utf8)),
+                ("c3.xhtml", Data("<html><body><p>English chapter three.</p></body></html>".utf8)),
+                ("c4.xhtml", Data("<html><body><p>English chapter four.</p></body></html>".utf8)),
+                ("c5.xhtml", Data("<html><body><p>English chapter five.</p></body></html>".utf8)),
+                ("c6.xhtml", Data("<html><body><p>\(String(repeating: "あいうえお", count: 200))</p></body></html>".utf8)),
+            ]
+        )
+        let limited = try EPUBArchive(fileURL: fiveItemLimitURL)
+        #expect(limited.metadataJapaneseHint == nil)
+        #expect(await limited.detectIsJapanese() == false)
+
+        // 4,000-letter budget in chapter 1 stops sampling before Japanese chapter 2.
+        let letterBudgetURL = tempDir.appendingPathComponent("limit-letters.epub")
+        try makeEPUB(
+            at: letterBudgetURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Letter Budget</dc:title>
+                    <dc:identifier id="uid">urn:uuid:cap-letters</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="c1"/>
+                    <itemref idref="c2"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("c1.xhtml", Data("<html><body><p>\(String(repeating: "a", count: 4_000))</p></body></html>".utf8)),
+                ("c2.xhtml", Data("<html><body><p>\(String(repeating: "あいうえお", count: 1_000))</p></body></html>".utf8)),
+            ]
+        )
+        let budgetLimited = try EPUBArchive(fileURL: letterBudgetURL)
+        #expect(await budgetLimited.detectIsJapanese() == false)
+    }
+
+    @Test func testDetectIsJapaneseSkipsIllustrationFrontmatterUpToInspectionCap() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func makeIllustrationBook(
+            name: String,
+            illustrationCount: Int
+        ) throws -> EPUBArchive {
+            let url = tempDir.appendingPathComponent(name)
+            var manifestItems = [String]()
+            var spineItems = [String]()
+            var entries: [(String, Data)] = [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+            ]
+
+            for i in 1...illustrationCount {
+                let id = "illus\(i)"
+                let href = "illus\(i).xhtml"
+                manifestItems.append(#"<item id="\#(id)" href="\#(href)" media-type="application/xhtml+xml"/>"#)
+                spineItems.append(#"<itemref idref="\#(id)"/>"#)
+                let body = i.isMultiple(of: 2)
+                    ? #"<html><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><image href="p.jpg" width="100" height="100"/></svg></body></html>"#
+                    : #"<html><body><div class="cover"><img src="p.jpg" alt=""/></div></body></html>"#
+                entries.append((href, Data(body.utf8)))
+            }
+
+            manifestItems.append(#"<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#)
+            spineItems.append(#"<itemref idref="ch1"/>"#)
+            entries.append(("ch1.xhtml", Data("<html><body><p>親譲りの無鉄砲で小供の時から損ばかりしている。</p></body></html>".utf8)))
+
+            let opf = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:title>Illustration Frontmatter</dc:title>
+                <dc:language>und</dc:language>
+                <dc:identifier id="uid">urn:uuid:\(name)</dc:identifier>
+              </metadata>
+              <manifest>
+                \(manifestItems.joined(separator: "\n    "))
+              </manifest>
+              <spine>
+                \(spineItems.joined(separator: "\n    "))
+              </spine>
+            </package>
+            """
+            entries.append(("content.opf", Data(opf.utf8)))
+
+            try makeEPUB(at: url, entries: entries)
+            return try EPUBArchive(fileURL: url)
+        }
+
+        // 6 illustration-only XHTML frontmatter items should not exhaust the 5-item text sampling cap.
+        let sixIllustrations = try makeIllustrationBook(name: "illus-6.epub", illustrationCount: 6)
+        #expect(sixIllustrations.metadataJapaneseHint == nil)
+        #expect(await sixIllustrations.detectIsJapanese() == true)
+
+        // 20 illustration-only XHTML items hit the bounded inspection safety cap before reaching spine item 21.
+        let twentyIllustrations = try makeIllustrationBook(name: "illus-20.epub", illustrationCount: 20)
+        #expect(twentyIllustrations.metadataJapaneseHint == nil)
+        #expect(await twentyIllustrations.detectIsJapanese() == false)
+    }
+
+    @Test func testVerticalWritingMetadataHintAndCSSRuleDetection() {
+        #expect(EPUBJapaneseDetector.metadataVerticalHint(pageProgression: .rtl, primaryWritingMode: nil) == true)
+        #expect(EPUBJapaneseDetector.metadataVerticalHint(pageProgression: .ltr, primaryWritingMode: "vertical-rl") == false)
+        #expect(EPUBJapaneseDetector.metadataVerticalHint(pageProgression: .default, primaryWritingMode: "vertical-rl") == true)
+        #expect(EPUBJapaneseDetector.metadataVerticalHint(pageProgression: .default, primaryWritingMode: "horizontal-tb") == false)
+        #expect(EPUBJapaneseDetector.metadataVerticalHint(pageProgression: .default, primaryWritingMode: nil) == nil)
+
+        // Direct html/body CSS declarations (standard, -epub-, -webkit-)
+        #expect(EPUBJapaneseDetector.declaresVerticalWriting(cssTexts: ["html { writing-mode: vertical-rl; }"], htmlSamples: []) == true)
+        #expect(EPUBJapaneseDetector.declaresVerticalWriting(cssTexts: ["body { -epub-writing-mode: vertical-rl; }"], htmlSamples: []) == true)
+        #expect(EPUBJapaneseDetector.declaresVerticalWriting(cssTexts: [":root { -webkit-writing-mode: vertical-rl; }"], htmlSamples: []) == true)
+
+        // EBPAJ-style shared template stylesheet with both .vrtl and .hltr classes
+        let sharedTemplateCSS = """
+        .vrtl { -epub-writing-mode: vertical-rl; writing-mode: vertical-rl; }
+        .hltr { -epub-writing-mode: horizontal-tb; writing-mode: horizontal-tb; }
+        """
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: [sharedTemplateCSS],
+                htmlSamples: ["<html class=\"vrtl\"><body><p>縦書き</p></body></html>"]
+            ) == true
+        )
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: [sharedTemplateCSS],
+                htmlSamples: ["<html class=\"hltr\"><body><p>横書き</p></body></html>"]
+            ) == false
+        )
+
+        // Commented-out CSS and non-root component classes must not trigger vertical mode
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: ["/* html { writing-mode: vertical-rl; } */\n.side-note { writing-mode: vertical-rl; }"],
+                htmlSamples: ["<html><body><p>横書き</p></body></html>"]
+            ) == false
+        )
+
+        // Inline style on <html> or <body> and inline <style> tag
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: [],
+                htmlSamples: ["<html><body style=\"-webkit-writing-mode: vertical-rl;\"><p>縦書き</p></body></html>"]
+            ) == true
+        )
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: [],
+                htmlSamples: ["<html><head><style>body { writing-mode: vertical-rl; }</style></head><body><p>縦書き</p></body></html>"]
+            ) == true
+        )
+    }
+
+    @Test func testDetectPrefersVerticalWritingAcrossOPFMetaCSSAndExplicitLTR() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func makeStyledBook(
+            name: String,
+            spineAttr: String = "",
+            extraMeta: String = "",
+            css: String? = nil,
+            htmlTag: String = "<html>"
+        ) throws -> EPUBArchive {
+            let url = tempDir.appendingPathComponent(name)
+            let cssManifest = css != nil ? #"<item id="css" href="Styles/style.css" media-type="text/css"/>"# : ""
+            let spineOpen = spineAttr.isEmpty ? "<spine>" : "<spine \(spineAttr)>"
+            let opf = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:title>\(name)</dc:title>
+                <dc:language>ja</dc:language>
+                <dc:identifier id="uid">urn:uuid:\(name)</dc:identifier>
+                \(extraMeta)
+              </metadata>
+              <manifest>
+                \(cssManifest)
+                <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              \(spineOpen)
+                <itemref idref="ch1"/>
+              </spine>
+            </package>
+            """
+            var entries: [(String, Data)] = [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data(opf.utf8)),
+                ("OEBPS/Text/ch1.xhtml", Data("\(htmlTag)<body><p>吾輩は猫である。</p></body></html>".utf8)),
+            ]
+            if let css {
+                entries.append(("OEBPS/Styles/style.css", Data(css.utf8)))
+            }
+            try makeEPUB(at: url, entries: entries)
+            return try EPUBArchive(fileURL: url)
+        }
+
+        // 1. EPUB 2 / Kindle <meta name="primary-writing-mode" content="vertical-rl"/> without spine rtl
+        let metaAttrBook = try makeStyledBook(
+            name: "meta-attr.epub",
+            extraMeta: #"<meta name="primary-writing-mode" content="vertical-rl"/>"#
+        )
+        #expect(metaAttrBook.metadata.primaryWritingMode == "vertical-rl")
+        #expect(metaAttrBook.metadataVerticalHint == true)
+        #expect(await metaAttrBook.detectPrefersVerticalWriting() == true)
+
+        // 2. EPUB 3 <meta property="primary-writing-mode">vertical-rl</meta>
+        let metaPropBook = try makeStyledBook(
+            name: "meta-prop.epub",
+            extraMeta: #"<meta property="primary-writing-mode">vertical-rl</meta>"#
+        )
+        #expect(metaPropBook.metadataVerticalHint == true)
+        #expect(await metaPropBook.detectPrefersVerticalWriting() == true)
+
+        // 3. CSS-only vertical-rl with omitted page-progression-direction
+        let cssOnlyBook = try makeStyledBook(
+            name: "css-only.epub",
+            css: "html { -epub-writing-mode: vertical-rl; writing-mode: vertical-rl; }"
+        )
+        #expect(cssOnlyBook.metadataVerticalHint == nil)
+        #expect(await cssOnlyBook.detectPrefersVerticalWriting() == true)
+
+        // 4. Shared EBPAJ template CSS with <html class="hltr"> stays horizontal
+        let sharedHorizontalBook = try makeStyledBook(
+            name: "shared-hltr.epub",
+            css: ".vrtl { writing-mode: vertical-rl; } .hltr { writing-mode: horizontal-tb; }",
+            htmlTag: #"<html class="hltr">"#
+        )
+        #expect(sharedHorizontalBook.metadataVerticalHint == nil)
+        #expect(await sharedHorizontalBook.detectPrefersVerticalWriting() == false)
+
+        // 5. Explicit page-progression-direction="ltr" overrides vertical CSS
+        let explicitLTRBook = try makeStyledBook(
+            name: "explicit-ltr.epub",
+            spineAttr: #"page-progression-direction="ltr""#,
+            css: "html { writing-mode: vertical-rl; }"
+        )
+        #expect(explicitLTRBook.metadataVerticalHint == false)
+        #expect(await explicitLTRBook.detectPrefersVerticalWriting() == false)
+
+        // 6. <meta refines="#cover" property="rendition:writing-mode"> must not hijack package primaryWritingMode
+        let refinedMetaBook = try makeStyledBook(
+            name: "refined-meta.epub",
+            extraMeta: """
+            <meta refines="#cover" property="rendition:writing-mode">horizontal-tb</meta>
+            <meta property="primary-writing-mode">vertical-rl</meta>
+            """
+        )
+        #expect(refinedMetaBook.metadata.primaryWritingMode == "vertical-rl")
+        #expect(refinedMetaBook.metadataVerticalHint == true)
+
+        // 7. Linked stylesheet & @import take precedence over unlinked manifest CSS
+        let linkedURL = tempDir.appendingPathComponent("linked-vs-unlinked.epub")
+        try makeEPUB(
+            at: linkedURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Linked CSS</dc:title>
+                    <dc:language>ja</dc:language>
+                    <dc:identifier id="uid">urn:uuid:linked</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="css-v" href="Styles/unused-vertical.css" media-type="text/css"/>
+                    <item id="css-h" href="Styles/horizontal.css" media-type="text/css; charset=utf-8"/>
+                    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/Styles/unused-vertical.css", Data("html { writing-mode: vertical-rl; }".utf8)),
+                ("OEBPS/Styles/horizontal.css", Data("html { writing-mode: horizontal-tb; }".utf8)),
+                ("OEBPS/Text/ch1.xhtml", Data("""
+                <html><head><link rel="stylesheet" href="../Styles/horizontal.css"/></head><body><p>横書きの本文です。</p></body></html>
+                """.utf8)),
+            ]
+        )
+        let linkedHorizontalBook = try EPUBArchive(fileURL: linkedURL)
+        #expect(await linkedHorizontalBook.detectPrefersVerticalWriting() == false)
+
+        // 8. @import from linked stylesheet resolves vertical-rl (even with BOM)
+        let importedURL = tempDir.appendingPathComponent("imported-vertical.epub")
+        try makeEPUB(
+            at: importedURL,
+            entries: [
+                ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8)),
+                ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Imported Vertical</dc:title>
+                    <dc:language>ja</dc:language>
+                    <dc:identifier id="uid">urn:uuid:imported</dc:identifier>
+                  </metadata>
+                  <manifest>
+                    <item id="css-main" href="Styles/main.css" media-type="text/css"/>
+                    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                  </spine>
+                </package>
+                """.utf8)),
+                ("OEBPS/Styles/main.css", Data("\u{FEFF}@import url(\"vertical.css\");".utf8)),
+                ("OEBPS/Styles/vertical.css", Data("\u{FEFF}html { writing-mode: tb-rl; }".utf8)),
+                ("OEBPS/Text/ch1.xhtml", Data("""
+                <html><head><link rel="stylesheet" href="../Styles/main.css"/></head><body><p>縦書きの本文です。</p></body></html>
+                """.utf8)),
+            ]
+        )
+        let importedVerticalBook = try EPUBArchive(fileURL: importedURL)
+        #expect(await importedVerticalBook.detectPrefersVerticalWriting() == true)
+    }
+
+    @Test func testVerticalCSSDetectorEdgeCasesUnicodeStringsOverridesAndMedia() {
+        // Unicode characters whose .lowercased() changes UTF-8 byte length (İ, ẞ, K, Ω) must never crash or corrupt slicing
+        let trickyHTML = """
+        <!-- İẞKΩ <html class="vrtl"> -->
+        <html lang="ja" data-note="İẞKΩ" class="vrtl"><head><title>İẞKΩ</title><style>/* İ */ html.vrtl { writing-mode: vertical-rl; }</style></head><body><p>縦書き</p></body></html>
+        """
+        #expect(EPUBJapaneseDetector.declaresVerticalWriting(cssTexts: [], htmlSamples: [trickyHTML]) == true)
+
+        // Quoted braces inside CSS content strings, stray closing brace, and leading BOM
+        let quotedBraceCSS = """
+        \u{FEFF}.ornament::before { content: "{"; }
+        .other::after { content: "}"; }
+        }
+        html { writing-mode: vertical-rl; }
+        """
+        #expect(EPUBJapaneseDetector.declaresVerticalWriting(cssTexts: [quotedBraceCSS], htmlSamples: ["<html><body></body></html>"]) == true)
+
+        // Later horizontal-tb override (in same block, later rule, or inline style) wins over earlier vertical-rl
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: ["html { writing-mode: vertical-rl; writing-mode: horizontal-tb; }"],
+                htmlSamples: ["<html><body></body></html>"]
+            ) == false
+        )
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: ["body { writing-mode: vertical-rl; } body.hltr { writing-mode: horizontal-tb; }"],
+                htmlSamples: ["<html><body class=\"hltr\"></body></html>"]
+            ) == false
+        )
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: ["html { writing-mode: vertical-rl; }"],
+                htmlSamples: ["<html><body style=\"writing-mode: horizontal-tb;\"></body></html>"]
+            ) == false
+        )
+
+        // @media print is ignored; CSS nesting on html still detects top-level vertical-rl
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: ["@media print { html { writing-mode: vertical-rl; } }"],
+                htmlSamples: ["<html><body></body></html>"]
+            ) == false
+        )
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: ["html { writing-mode: vertical-rl; & p { margin: 0; } }"],
+                htmlSamples: ["<html><body></body></html>"]
+            ) == true
+        )
+
+        // htmlClasses and bodyClasses stay distinct (body class does not match html.cls)
+        #expect(
+            EPUBJapaneseDetector.declaresVerticalWriting(
+                cssTexts: ["html.vrtl { writing-mode: vertical-rl; }"],
+                htmlSamples: ["<html><body class=\"vrtl\"></body></html>"]
+            ) == false
+        )
     }
 
     private func makeTempDirectory() throws -> URL {

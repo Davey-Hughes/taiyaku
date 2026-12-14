@@ -15,19 +15,22 @@ public struct EPUBMetadata: Sendable, Equatable, Hashable {
     public let language: String?
     public let identifier: String?
     public let pageProgressionDirection: EPUBPageProgressionDirection
+    public let primaryWritingMode: String?
 
     public init(
         title: String,
         authors: [String] = [],
         language: String? = nil,
         identifier: String? = nil,
-        pageProgressionDirection: EPUBPageProgressionDirection = .default
+        pageProgressionDirection: EPUBPageProgressionDirection = .default,
+        primaryWritingMode: String? = nil
     ) {
         self.title = title
         self.authors = authors
         self.language = language
         self.identifier = identifier
         self.pageProgressionDirection = pageProgressionDirection
+        self.primaryWritingMode = primaryWritingMode
     }
 }
 
@@ -110,6 +113,11 @@ public enum EPUBArchiveError: Error, LocalizedError, Sendable, Equatable {
 /// Zero-extraction, random-access EPUB 2 & EPUB 3 archive reader backed by `ZIPFoundation`.
 public actor EPUBArchive {
     private static let maxPreallocationBytes: UInt64 = 16 * 1024 * 1024
+    private static let japaneseSampleMaxItems = 5
+    private static let japaneseSampleMaxInspectedItems = 20
+    private static let japaneseSampleMaxLetters = 4_000
+    private static let verticalCSSMaxFiles = 10
+    private static let verticalCSSMaxBytes = 256 * 1024
 
     public nonisolated let fileURL: URL
     public nonisolated let metadata: EPUBMetadata
@@ -117,6 +125,7 @@ public actor EPUBArchive {
     public nonisolated let tableOfContents: [EPUBTOCItem]
     public nonisolated let coverImagePath: String?
 
+    private nonisolated let stylesheetPaths: [String]
     private nonisolated let spineIndexByPath: [String: Int]
     private nonisolated let spineIndexByLowerPath: [String: Int]
     private nonisolated let cumulativeWeights: [Double]
@@ -325,17 +334,38 @@ public actor EPUBArchive {
         let fallbackTitle = fileURL.deletingPathExtension().lastPathComponent
         let resolvedTitle = opf.title.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        var cssPaths: [String] = []
+        var seenCSSPaths: Set<String> = []
+        for item in opf.manifest {
+            let baseMime = item.mediaType
+                .split(separator: ";", maxSplits: 1)
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            let resolved = Self.resolveRelativePath(item.href, relativeTo: opfPath).path
+            if baseMime == "text/css" || resolved.lowercased().hasSuffix(".css"),
+               let entry = Self.lookupEntry(path: resolved, byPath: byPath, byLowerPath: byLowerPath)
+            {
+                let normalized = Self.normalizePath(entry.path)
+                if seenCSSPaths.insert(normalized).inserted {
+                    cssPaths.append(normalized)
+                }
+            }
+        }
+
         self.fileURL = fileURL
         self.metadata = EPUBMetadata(
             title: resolvedTitle.isEmpty ? fallbackTitle : resolvedTitle,
             authors: opf.authors,
             language: opf.language,
             identifier: opf.identifier,
-            pageProgressionDirection: opf.pageProgressionDirection
+            pageProgressionDirection: opf.pageProgressionDirection,
+            primaryWritingMode: opf.primaryWritingMode
         )
         self.spine = spineItems
         self.tableOfContents = tocItems
         self.coverImagePath = resolvedCoverPath
+        self.stylesheetPaths = cssPaths
         self.spineIndexByPath = idxByPath
         self.spineIndexByLowerPath = idxByLower
         self.cumulativeWeights = cumulative
@@ -374,6 +404,142 @@ public actor EPUBArchive {
     public func coverImageData() throws -> Data? {
         guard let coverImagePath else { return nil }
         return try resourceData(forPath: coverImagePath)
+    }
+
+    /// Tri-state Japanese hint derived synchronously from OPF `dc:language` metadata.
+    public nonisolated var metadataJapaneseHint: Bool? {
+        EPUBJapaneseDetector.metadataHint(forLanguage: metadata.language)
+    }
+
+    /// Tri-state vertical-writing hint derived synchronously from OPF `page-progression-direction`
+    /// and `primary-writing-mode` metadata.
+    public nonisolated var metadataVerticalHint: Bool? {
+        EPUBJapaneseDetector.metadataVerticalHint(
+            pageProgression: metadata.pageProgressionDirection,
+            primaryWritingMode: metadata.primaryWritingMode
+        )
+    }
+
+    /// Detects whether this EPUB declares vertical (`vertical-rl`) layout, fast-pathing OPF
+    /// `page-progression-direction` / `primary-writing-mode` metadata and otherwise inspecting
+    /// stylesheets linked (or `@import`ed) by sampled prose spine HTML/XHTML documents (falling
+    /// back to manifest CSS only when no stylesheets are linked).
+    public func detectPrefersVerticalWriting() async -> Bool {
+        if let hint = metadataVerticalHint {
+            return hint
+        }
+
+        var proseSamples: [(path: String, html: String)] = []
+        var fallbackSamples: [(path: String, html: String)] = []
+        var inspectedItems = 0
+        for item in spine where item.linear && EPUBTextExtractor.isSearchableMediaType(item.mediaType) {
+            guard inspectedItems < Self.japaneseSampleMaxInspectedItems,
+                  proseSamples.count < Self.japaneseSampleMaxItems
+            else {
+                break
+            }
+            inspectedItems += 1
+
+            guard let data = try? resourceData(forPath: item.path),
+                  let html = EPUBJapaneseDetector.decodeDocumentText(data)
+            else {
+                continue
+            }
+            if let text = EPUBTextExtractor.extractVisibleText(from: data, mediaType: item.mediaType),
+               text.contains(where: { !$0.isWhitespace })
+            {
+                proseSamples.append((path: item.path, html: html))
+            } else if fallbackSamples.count < Self.japaneseSampleMaxItems {
+                fallbackSamples.append((path: item.path, html: html))
+            }
+        }
+
+        let chosenSamples = proseSamples.isEmpty ? fallbackSamples : proseSamples
+        var linkedQueue: [(path: String, depth: Int)] = []
+        var seenCSSPaths: Set<String> = []
+        for sample in chosenSamples {
+            for href in EPUBJapaneseDetector.extractLinkedStylesheetHrefs(from: sample.html) {
+                let resolved = Self.resolveRelativePath(href, relativeTo: sample.path).path
+                if seenCSSPaths.insert(resolved.lowercased()).inserted {
+                    linkedQueue.append((path: resolved, depth: 0))
+                }
+            }
+        }
+
+        if linkedQueue.isEmpty {
+            for path in stylesheetPaths.prefix(Self.verticalCSSMaxFiles) {
+                if seenCSSPaths.insert(path.lowercased()).inserted {
+                    linkedQueue.append((path: path, depth: 0))
+                }
+            }
+        }
+
+        var cssTexts: [String] = []
+        var queueIndex = 0
+        while queueIndex < linkedQueue.count && cssTexts.count < Self.verticalCSSMaxFiles {
+            let entry = linkedQueue[queueIndex]
+            queueIndex += 1
+            guard let data = try? resourceData(forPath: entry.path),
+                  data.count <= Self.verticalCSSMaxBytes,
+                  let text = EPUBJapaneseDetector.decodeDocumentText(data)
+            else {
+                continue
+            }
+            cssTexts.append(text)
+            if entry.depth < 2 {
+                for importHref in EPUBJapaneseDetector.extractCSSImportHrefs(from: text) {
+                    let resolved = Self.resolveRelativePath(importHref, relativeTo: entry.path).path
+                    if seenCSSPaths.insert(resolved.lowercased()).inserted {
+                        linkedQueue.append((path: resolved, depth: entry.depth + 1))
+                    }
+                }
+            }
+        }
+
+        return EPUBJapaneseDetector.declaresVerticalWriting(
+            cssTexts: cssTexts,
+            htmlSamples: chosenSamples.map(\.html)
+        )
+    }
+
+    /// Detects whether this EPUB is Japanese, fast-pathing `metadataJapaneseHint` when definitive
+    /// and otherwise sampling up to 5 non-empty linear searchable spine items (inspecting at most 20 items
+    /// or 4,000 alphabetic letters).
+    public func detectIsJapanese() async -> Bool {
+        if let hint = metadataJapaneseHint {
+            return hint
+        }
+
+        var sampledText = ""
+        var sampledLetters = 0
+        var sampledItems = 0
+        var inspectedItems = 0
+
+        for item in spine where item.linear && EPUBTextExtractor.isSearchableMediaType(item.mediaType) {
+            guard inspectedItems < Self.japaneseSampleMaxInspectedItems,
+                  sampledItems < Self.japaneseSampleMaxItems,
+                  sampledLetters < Self.japaneseSampleMaxLetters
+            else {
+                break
+            }
+            inspectedItems += 1
+
+            guard let data = try? resourceData(forPath: item.path),
+                  let text = EPUBTextExtractor.extractVisibleText(from: data, mediaType: item.mediaType),
+                  text.contains(where: { !$0.isWhitespace })
+            else {
+                continue
+            }
+
+            sampledItems += 1
+            if !sampledText.isEmpty {
+                sampledText.append("\n")
+            }
+            sampledText.append(text)
+            sampledLetters += EPUBJapaneseDetector.letterCount(in: text)
+        }
+
+        return EPUBJapaneseDetector.isJapaneseText(sampledText)
     }
 
     /// Returns the 0-based spine index matching `path`, if present.
@@ -625,6 +791,7 @@ private struct ParsedOPF {
     var coverMetaID: String?
     var spineTOCID: String?
     var pageProgressionDirection: EPUBPageProgressionDirection = .default
+    var primaryWritingMode: String?
     var manifest: [OPFManifestItem] = []
     var spineRefs: [OPFSpineRef] = []
 }
@@ -680,11 +847,24 @@ private final class OPFPackageParser: NSObject, XMLParserDelegate {
             currentElement = local
             currentText = ""
         case "meta":
-            if attributeDict["name"]?.lowercased() == "cover",
+            let nameLower = attributeDict["name"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if nameLower == "cover",
                let content = attributeDict["content"],
                !content.isEmpty
             {
                 result.coverMetaID = content
+            } else if nameLower == "primary-writing-mode",
+                      let content = attributeDict["content"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !content.isEmpty,
+                      result.primaryWritingMode == nil
+            {
+                result.primaryWritingMode = content
+            } else if let propLower = attributeDict["property"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      propLower == "primary-writing-mode" || propLower == "rendition:writing-mode",
+                      (attributeDict["refines"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            {
+                currentElement = "meta-primary-writing-mode"
+                currentText = ""
             }
         case "item":
             guard let id = attributeDict["id"], !id.isEmpty,
@@ -701,7 +881,10 @@ private final class OPFPackageParser: NSObject, XMLParserDelegate {
             )
         case "spine":
             result.spineTOCID = attributeDict["toc"]
-            if let dirRaw = attributeDict["page-progression-direction"]?.lowercased() {
+            if let dirRaw = attributeDict["page-progression-direction"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            {
                 result.pageProgressionDirection = EPUBPageProgressionDirection(rawValue: dirRaw) ?? .default
             }
         case "itemref":
@@ -726,26 +909,33 @@ private final class OPFPackageParser: NSObject, XMLParserDelegate {
         qualifiedName qName: String?
     ) {
         let local = localName(of: elementName)
-        guard local == currentElement else { return }
+        let matchedPrimaryWritingMode = local == "meta" && currentElement == "meta-primary-writing-mode"
+        guard local == currentElement || matchedPrimaryWritingMode else { return }
         let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            switch local {
-            case "title":
-                if result.title.isEmpty {
-                    result.title = trimmed
+            if matchedPrimaryWritingMode {
+                if result.primaryWritingMode == nil {
+                    result.primaryWritingMode = trimmed
                 }
-            case "creator":
-                result.authors.append(trimmed)
-            case "language":
-                if result.language == nil {
-                    result.language = trimmed
+            } else {
+                switch local {
+                case "title":
+                    if result.title.isEmpty {
+                        result.title = trimmed
+                    }
+                case "creator":
+                    result.authors.append(trimmed)
+                case "language":
+                    if result.language == nil {
+                        result.language = trimmed
+                    }
+                case "identifier":
+                    if result.identifier == nil {
+                        result.identifier = trimmed
+                    }
+                default:
+                    break
                 }
-            case "identifier":
-                if result.identifier == nil {
-                    result.identifier = trimmed
-                }
-            default:
-                break
             }
         }
         currentElement = nil

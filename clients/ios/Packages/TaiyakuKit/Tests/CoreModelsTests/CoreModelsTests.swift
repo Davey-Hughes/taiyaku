@@ -292,3 +292,29 @@ import Testing
     #expect(decoded.lineSpacing == 1.5)
     _ = try JSONEncoder().encode(decoded)
 }
+
+@Test func bookWritingDirectionResolutionMatrix() {
+    #expect(BookWritingDirection.auto.resolvesToVertical(isJapanese: true, prefersVertical: true) == true)
+    #expect(BookWritingDirection.auto.resolvesToVertical(isJapanese: true, prefersVertical: false) == false)
+    #expect(BookWritingDirection.auto.resolvesToVertical(isJapanese: false, prefersVertical: true) == false)
+    #expect(BookWritingDirection.vertical.resolvesToVertical(isJapanese: true, prefersVertical: false) == true)
+    #expect(BookWritingDirection.vertical.resolvesToVertical(isJapanese: false, prefersVertical: true) == false)
+    #expect(BookWritingDirection.horizontal.resolvesToVertical(isJapanese: true, prefersVertical: true) == false)
+}
+
+@Test func bookReaderPreferencesVerticalAndFuriganaRoundTripAndLegacyDecode() throws {
+    let custom = BookReaderPreferences(writingDirection: .vertical, showFurigana: false)
+    let encoded = try JSONEncoder().encode(custom)
+    let decoded = try JSONDecoder().decode(BookReaderPreferences.self, from: encoded)
+    #expect(decoded == custom)
+    #expect(decoded.writingDirection == .vertical)
+    #expect(decoded.showFurigana == false)
+
+    let legacyJSON = """
+    {"theme":"sepia","fontFamily":"charter","fontSize":20,"lineSpacing":1.6,"marginSize":"wide","textAlignment":"justified","pageTransition":"fade","layoutMode":"paged","twoColumnOnWideScreens":true,"overridePublisherColors":false}
+    """
+    let legacy = try JSONDecoder().decode(BookReaderPreferences.self, from: Data(legacyJSON.utf8))
+    #expect(legacy.writingDirection == .auto)
+    #expect(legacy.showFurigana == true)
+    #expect(legacy.theme == .sepia)
+}

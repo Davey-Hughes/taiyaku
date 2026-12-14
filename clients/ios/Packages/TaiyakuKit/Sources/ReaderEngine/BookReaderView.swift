@@ -188,6 +188,12 @@ public struct BookReaderView: View {
         let startChapter = min(max(initialLocator?.chapterIndex ?? 0, 0), max(0, archive.spine.count - 1))
         let rawFraction = initialLocator?.chapterProgress ?? 0.0
         let startFraction = rawFraction.isFinite ? min(max(rawFraction, 0.0), 1.0) : 0.0
+        let initialJapanese = archive.metadataJapaneseHint ?? false
+        let initialPrefersVertical = archive.metadataVerticalHint ?? false
+        let initialVertical = initialPreferences.writingDirection.resolvesToVertical(
+            isJapanese: initialJapanese,
+            prefersVertical: initialPrefersVertical
+        )
         let initialSnapshot = BookReaderSnapshot(
             bookTitle: archive.metadata.title.isEmpty ? volume.title : archive.metadata.title,
             chapterIndex: startChapter,
@@ -197,11 +203,13 @@ public struct BookReaderView: View {
             pagesInChapter: 1,
             chapterProgress: startFraction,
             bookProgress: archive.bookProgress(chapterIndex: startChapter, chapterProgress: startFraction),
-            isRTL: archive.metadata.pageProgressionDirection == .rtl,
+            isRTL: initialVertical,
             canGoBack: false,
             activeEditionKey: activeEditionKey,
             activeEditionLabel: activeEdition?.label ?? activeEditionKey,
-            editions: editions
+            editions: editions,
+            isVertical: initialVertical,
+            isJapanese: initialJapanese
         )
         _bridge = State(initialValue: BookReaderBridge(initialSnapshot: initialSnapshot))
         _preferences = State(initialValue: initialPreferences)
@@ -223,10 +231,14 @@ public struct BookReaderView: View {
             themeBackgroundColor.ignoresSafeArea()
 
             HStack(spacing: 0) {
+                if usesSidePanel && showSearchPanel && bridge.snapshot.isVertical {
+                    dockedSearchPanel(isLeading: true)
+                }
+
                 readerStage
 
-                if usesSidePanel && showSearchPanel {
-                    dockedSearchPanel
+                if usesSidePanel && showSearchPanel && !bridge.snapshot.isVertical {
+                    dockedSearchPanel(isLeading: false)
                 }
             }
         }
@@ -284,7 +296,11 @@ public struct BookReaderView: View {
                 }
             }
         )) {
-            BookAppearanceSheet(preferences: $preferences)
+            BookAppearanceSheet(
+                preferences: $preferences,
+                isJapaneseBook: bridge.snapshot.isJapanese,
+                isVerticalActive: bridge.snapshot.isVertical
+            )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
@@ -427,7 +443,11 @@ public struct BookReaderView: View {
             if usesSidePanel && showAppearanceSheet {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
-                    BookAppearanceSheet(preferences: $preferences) {
+                    BookAppearanceSheet(
+                        preferences: $preferences,
+                        isJapaneseBook: bridge.snapshot.isJapanese,
+                        isVerticalActive: bridge.snapshot.isVertical
+                    ) {
                         withAnimation(.easeOut(duration: 0.2)) {
                             showAppearanceSheet = false
                         }
@@ -449,17 +469,26 @@ public struct BookReaderView: View {
         }
     }
 
-    private var dockedSearchPanel: some View {
+    private func dockedSearchPanel(isLeading: Bool) -> some View {
         HStack(spacing: 0) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.12))
-                .frame(width: 1)
-                .ignoresSafeArea()
+            if !isLeading {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 1)
+                    .ignoresSafeArea()
+            }
 
             makeSearchPanelView(isDocked: true)
+
+            if isLeading {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 1)
+                    .ignoresSafeArea()
+            }
         }
         .frame(width: 340)
-        .transition(.move(edge: .trailing))
+        .transition(.move(edge: isLeading ? .leading : .trailing))
     }
 
     private func makeSearchPanelView(isDocked: Bool) -> BookSearchPanelView {
@@ -817,6 +846,7 @@ public struct BookReaderView: View {
                 .accessibilityLabel("Next Chapter")
             }
             .foregroundStyle(.primary)
+            .environment(\.layoutDirection, bridge.snapshot.isRTL ? .rightToLeft : .leftToRight)
 
             HStack {
                 Text(scrubChapterLabel)
@@ -866,6 +896,8 @@ public struct BookReaderView: View {
 @MainActor
 private struct BookAppearanceSheet: View {
     @Binding var preferences: BookReaderPreferences
+    let isJapaneseBook: Bool
+    let isVerticalActive: Bool
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
@@ -997,16 +1029,31 @@ private struct BookAppearanceSheet: View {
                         )
                     }
                     .padding(.vertical, 2)
+
+                    Toggle("Show Furigana", isOn: $preferences.showFurigana)
                 }
 
                 // 3. Page Transitions & Layout
-                Section("Page Turns & Layout") {
+                Section {
                     Picker("Layout", selection: $preferences.layoutMode) {
                         ForEach(BookLayoutMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    if isJapaneseBook {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Writing Direction")
+                            Picker("Writing Direction", selection: $preferences.writingDirection) {
+                                ForEach(BookWritingDirection.allCases) { direction in
+                                    Text(direction.displayName).tag(direction)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        .padding(.vertical, 2)
+                    }
 
                     Picker("Page Transition", selection: $preferences.pageTransition) {
                         ForEach(BookPageTransition.allCases) { transition in
@@ -1020,6 +1067,16 @@ private struct BookAppearanceSheet: View {
                         .disabled(preferences.layoutMode == .scroll)
 
                     Toggle("Override Publisher Colors", isOn: $preferences.overridePublisherColors)
+                } header: {
+                    Text("Page Turns & Layout")
+                } footer: {
+                    if isJapaneseBook && preferences.writingDirection == .auto {
+                        Text(
+                            isVerticalActive
+                                ? "Auto uses Vertical layout for this Japanese book."
+                                : "Auto uses Horizontal layout based on this book’s layout metadata."
+                        )
+                    }
                 }
 
                 Section {

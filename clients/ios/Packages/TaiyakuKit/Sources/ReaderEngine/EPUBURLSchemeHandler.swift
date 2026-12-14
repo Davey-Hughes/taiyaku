@@ -23,24 +23,28 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
     private(set) var archiveHost: String = UUID().uuidString.lowercased()
     private var preferences: BookReaderPreferences
     private var metrics: BookViewportMetrics
+    private var isVertical: Bool
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stoppedTasks: Set<ObjectIdentifier> = []
 
     init(
         archive: EPUBArchive,
         preferences: BookReaderPreferences,
-        metrics: BookViewportMetrics
+        metrics: BookViewportMetrics,
+        isVertical: Bool = false
     ) {
         self.archive = archive
         self.preferences = preferences
         self.metrics = metrics
+        self.isVertical = isVertical
         super.init()
     }
 
     func update(
         archive: EPUBArchive? = nil,
         preferences: BookReaderPreferences? = nil,
-        metrics: BookViewportMetrics? = nil
+        metrics: BookViewportMetrics? = nil,
+        isVertical: Bool? = nil
     ) {
         if let archive {
             self.archive = archive
@@ -48,6 +52,7 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         if let preferences { self.preferences = preferences }
         if let metrics { self.metrics = metrics }
+        if let isVertical { self.isVertical = isVertical }
     }
 
     nonisolated static func url(forArchivePath path: String, host: String = host) -> URL {
@@ -107,6 +112,7 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let currentHost = requestURL.host ?? archiveHost
         let currentPrefs = preferences
         let currentMetrics = metrics
+        let currentIsVertical = isVertical
 
         activeTasks[taskID] = Task(priority: .userInitiated) { [weak self] in
             do {
@@ -116,7 +122,8 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     path: path,
                     isTopLevelSpine: isTopLevelSpine,
                     preferences: currentPrefs,
-                    metrics: currentMetrics
+                    metrics: currentMetrics,
+                    isVertical: currentIsVertical
                 )
 
                 guard let self else { return }
@@ -173,7 +180,8 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
         path: String,
         isTopLevelSpine: Bool,
         preferences: BookReaderPreferences,
-        metrics: BookViewportMetrics
+        metrics: BookViewportMetrics,
+        isVertical: Bool
     ) async throws -> ResourcePayload {
         let rawData = try await archive.resourceData(forPath: path)
         let mime = EPUBArchive.mimeType(forPath: path)
@@ -192,11 +200,14 @@ final class EPUBURLSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             let css = BookThemeCSSGenerator.makeCSS(
                 preferences: preferences,
-                metrics: metrics
+                metrics: metrics,
+                isVertical: isVertical
             )
             let script = BookThemeCSSGenerator.makeBridgeScript(
                 viewportWidth: metrics.width,
-                isPaged: preferences.layoutMode == .paged
+                viewportHeight: metrics.height,
+                isPaged: preferences.layoutMode == .paged,
+                isVertical: isVertical
             )
             let injected = BookThemeCSSGenerator.injectReaderAssets(
                 into: htmlString,

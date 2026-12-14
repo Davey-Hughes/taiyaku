@@ -307,6 +307,34 @@ public enum BookLayoutMode: String, Sendable, Hashable, Codable, CaseIterable, I
     }
 }
 
+/// Writing direction override for Japanese EPUB rendering.
+public enum BookWritingDirection: String, Sendable, Hashable, Codable, CaseIterable, Identifiable {
+    case auto
+    case horizontal
+    case vertical
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .horizontal: return "Horizontal"
+        case .vertical: return "Vertical"
+        }
+    }
+
+    /// Resolves whether the book should render in vertical writing mode (`tategaki`).
+    /// Vertical layout is only enabled for Japanese books.
+    public func resolvesToVertical(isJapanese: Bool, prefersVertical: Bool) -> Bool {
+        guard isJapanese else { return false }
+        switch self {
+        case .auto: return prefersVertical
+        case .horizontal: return false
+        case .vertical: return true
+        }
+    }
+}
+
 /// User typography, theme, layout, and transition preferences for the iOS EPUB reader.
 public struct BookReaderPreferences: Sendable, Hashable, Codable {
     public static let fontSizeRange: ClosedRange<Double> = 12.0...34.0
@@ -322,6 +350,8 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
     public var layoutMode: BookLayoutMode
     public var twoColumnOnWideScreens: Bool
     public var overridePublisherColors: Bool
+    public var writingDirection: BookWritingDirection
+    public var showFurigana: Bool
 
     public static let `default` = BookReaderPreferences()
 
@@ -335,7 +365,9 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         pageTransition: BookPageTransition = .slide,
         layoutMode: BookLayoutMode = .paged,
         twoColumnOnWideScreens: Bool = true,
-        overridePublisherColors: Bool = true
+        overridePublisherColors: Bool = true,
+        writingDirection: BookWritingDirection = .auto,
+        showFurigana: Bool = true
     ) {
         self.theme = theme
         self.fontFamily = fontFamily
@@ -347,6 +379,8 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         self.layoutMode = layoutMode
         self.twoColumnOnWideScreens = twoColumnOnWideScreens
         self.overridePublisherColors = overridePublisherColors
+        self.writingDirection = writingDirection
+        self.showFurigana = showFurigana
     }
 
     public init(from decoder: Decoder) throws {
@@ -363,6 +397,8 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         self.layoutMode = try container.decodeIfPresent(BookLayoutMode.self, forKey: .layoutMode) ?? .paged
         self.twoColumnOnWideScreens = try container.decodeIfPresent(Bool.self, forKey: .twoColumnOnWideScreens) ?? true
         self.overridePublisherColors = try container.decodeIfPresent(Bool.self, forKey: .overridePublisherColors) ?? true
+        self.writingDirection = try container.decodeIfPresent(BookWritingDirection.self, forKey: .writingDirection) ?? .auto
+        self.showFurigana = try container.decodeIfPresent(Bool.self, forKey: .showFurigana) ?? true
     }
 
     private static func clamp(_ value: Double, to range: ClosedRange<Double>, fallback: Double) -> Double {
