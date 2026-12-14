@@ -27,6 +27,7 @@ public enum BookThemeCSSGenerator {
     public static let styleElementID = "taiyaku-reader-style"
     public static let scriptElementID = "taiyaku-reader-script"
     public static let searchHitClassName = "taiyaku-search-hit"
+    public static let uprightClassName = "taiyaku-upright"
     public static let twoColumnMinWidth: Double = 760.0
 
     /// Returns `2` on wide viewports when paged and two-column spread is enabled, otherwise `1`.
@@ -47,114 +48,20 @@ public enum BookThemeCSSGenerator {
     /// Generates the complete CSS stylesheet for the active reader preferences and viewport geometry.
     public static func makeCSS(
         preferences: BookReaderPreferences,
-        metrics: BookViewportMetrics
+        metrics: BookViewportMetrics,
+        isVertical: Bool = false
     ) -> String {
         let theme = preferences.theme
-        let margin = Double(preferences.marginSize.horizontalPaddingPX)
-        let columns = columnCount(for: preferences, viewportWidth: metrics.width)
-        let widthStr = format2(metrics.width)
-        let heightStr = format2(metrics.height)
-        let topPad = format2(metrics.topInset)
-        let bottomPad = format2(metrics.bottomInset)
-        let maxMediaHeight = format2(max(metrics.height - metrics.topInset - metrics.bottomInset - 16, 120))
         let safeFontSize = finiteClamp(preferences.fontSize, range: BookReaderPreferences.fontSizeRange, fallback: 18.0)
         let safeLineSpacing = finiteClamp(preferences.lineSpacing, range: BookReaderPreferences.lineSpacingRange, fallback: 1.5)
         let fontSizeStr = format1(safeFontSize)
         let lineSpacingStr = format2(safeLineSpacing)
 
-        let layoutCSS: String
-        switch preferences.layoutMode {
-        case .paged:
-            let colGap = margin * 2.0
-            let colWidth: Double
-            if columns == 2 {
-                colWidth = max((metrics.width - (margin * 4.0)) / 2.0, 120)
-            } else {
-                colWidth = max(metrics.width - (margin * 2.0), 120)
-            }
-            layoutCSS = """
-            html {
-              height: \(heightStr)px !important;
-              margin: 0 !important;
-              padding: 0 !important;
-              overflow-y: hidden !important;
-              -webkit-text-size-adjust: none !important;
-            }
-            body {
-              box-sizing: border-box !important;
-              margin: 0 !important;
-              padding: \(topPad)px \(format2(margin))px \(bottomPad)px \(format2(margin))px !important;
-              height: \(heightStr)px !important;
-              width: \(widthStr)px !important;
-              column-width: \(format2(colWidth))px !important;
-              -webkit-column-width: \(format2(colWidth))px !important;
-              column-gap: \(format2(colGap))px !important;
-              -webkit-column-gap: \(format2(colGap))px !important;
-              column-fill: auto !important;
-              overflow-wrap: break-word !important;
-              word-wrap: break-word !important;
-            }
-            img, svg, figure, video {
-              max-width: 100% !important;
-              max-height: \(maxMediaHeight)px !important;
-              height: auto !important;
-              width: auto !important;
-              object-fit: contain !important;
-              break-inside: avoid !important;
-              -webkit-column-break-inside: avoid !important;
-            }
-            .taiyaku-spine-media {
-              display: flex !important;
-              align-items: center !important;
-              justify-content: center !important;
-              width: 100% !important;
-              height: \(maxMediaHeight)px !important;
-            }
-            .taiyaku-spine-media svg {
-              width: 100% !important;
-              height: 100% !important;
-            }
-            """
-        case .scroll:
-            layoutCSS = """
-            html {
-              height: auto !important;
-              width: 100% !important;
-              margin: 0 !important;
-              padding: 0 !important;
-              overflow-x: hidden !important;
-              -webkit-text-size-adjust: none !important;
-            }
-            body {
-              box-sizing: border-box !important;
-              margin: 0 auto !important;
-              padding: \(topPad)px \(format2(margin))px \(bottomPad)px \(format2(margin))px !important;
-              max-width: 740px !important;
-              width: 100% !important;
-              height: auto !important;
-              column-width: auto !important;
-              -webkit-column-width: auto !important;
-              column-count: auto !important;
-              overflow-wrap: break-word !important;
-              word-wrap: break-word !important;
-            }
-            img, svg, figure, video {
-              max-width: 100% !important;
-              height: auto !important;
-              object-fit: contain !important;
-            }
-            .taiyaku-spine-media {
-              display: flex !important;
-              align-items: center !important;
-              justify-content: center !important;
-              width: 100% !important;
-            }
-            .taiyaku-spine-media svg {
-              width: 100% !important;
-              height: auto !important;
-            }
-            """
-        }
+        let layoutCSS = makeLayoutCSS(
+            preferences: preferences,
+            metrics: metrics,
+            isVertical: isVertical
+        )
 
         let fontCSS: String
         if let stack = preferences.fontFamily.cssFontFamily {
@@ -213,7 +120,7 @@ public enum BookThemeCSSGenerator {
             }
             hr {
               border: 0 !important;
-              border-top: 1px solid \(theme.subtleSurfaceHex) !important;
+              border-block-start: 1px solid \(theme.subtleSurfaceHex) !important;
             }
             \(darkMediaRule)
             """
@@ -242,6 +149,10 @@ public enum BookThemeCSSGenerator {
         }
         """
 
+        let rubyHideCSS = preferences.showFurigana
+            ? ""
+            : "\nruby rt, ruby rp { display: none !important; }"
+
         return """
         \(layoutCSS)
         \(colorOverrideCSS)
@@ -264,6 +175,12 @@ public enum BookThemeCSSGenerator {
         }
         ruby rt {
           line-height: 1.0 !important;
+          -webkit-user-select: none !important;
+          user-select: none !important;
+        }\(rubyHideCSS)
+        .\(uprightClassName) {
+          text-combine-upright: all !important;
+          -webkit-text-combine: horizontal !important;
         }
         ::selection {
           background-color: \(theme.linkHex)38 !important;
@@ -273,21 +190,251 @@ public enum BookThemeCSSGenerator {
         """
     }
 
-    /// Lightweight inline JavaScript bridge for pagination math, anchor-preserving live reflow,
-    /// fragment jumping, and link-safe tap zone reporting.
+    private static func makeLayoutCSS(
+        preferences: BookReaderPreferences,
+        metrics: BookViewportMetrics,
+        isVertical: Bool
+    ) -> String {
+        let margin = Double(preferences.marginSize.horizontalPaddingPX)
+        let columns = columnCount(for: preferences, viewportWidth: metrics.width)
+        let widthStr = format2(metrics.width)
+        let heightStr = format2(metrics.height)
+        let topPad = format2(metrics.topInset)
+        let bottomPad = format2(metrics.bottomInset)
+        let marginStr = format2(margin)
+        let maxMediaHeight = format2(max(metrics.height - metrics.topInset - metrics.bottomInset - 16, 120))
+
+        switch (isVertical, preferences.layoutMode) {
+        case (false, .paged):
+            let colGap = margin * 2.0
+            let colWidth: Double
+            if columns == 2 {
+                colWidth = max((metrics.width - (margin * 4.0)) / 2.0, 120)
+            } else {
+                colWidth = max(metrics.width - (margin * 2.0), 120)
+            }
+            return """
+            html, body {
+              writing-mode: horizontal-tb !important;
+              -webkit-writing-mode: horizontal-tb !important;
+            }
+            html {
+              height: \(heightStr)px !important;
+              margin: 0 !important;
+              padding: 0 !important;
+              overflow-y: hidden !important;
+              -webkit-text-size-adjust: none !important;
+            }
+            body {
+              box-sizing: border-box !important;
+              margin: 0 !important;
+              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
+              height: \(heightStr)px !important;
+              width: \(widthStr)px !important;
+              column-width: \(format2(colWidth))px !important;
+              -webkit-column-width: \(format2(colWidth))px !important;
+              column-gap: \(format2(colGap))px !important;
+              -webkit-column-gap: \(format2(colGap))px !important;
+              column-fill: auto !important;
+              overflow-wrap: break-word !important;
+              word-wrap: break-word !important;
+            }
+            img, svg, figure, video {
+              max-width: 100% !important;
+              max-height: \(maxMediaHeight)px !important;
+              height: auto !important;
+              width: auto !important;
+              object-fit: contain !important;
+              break-inside: avoid !important;
+              -webkit-column-break-inside: avoid !important;
+            }
+            .taiyaku-spine-media {
+              display: flex !important;
+              align-items: center !important;
+              justify-content: center !important;
+              width: 100% !important;
+              height: \(maxMediaHeight)px !important;
+            }
+            .taiyaku-spine-media svg {
+              width: 100% !important;
+              height: 100% !important;
+            }
+            """
+        case (false, .scroll):
+            return """
+            html, body {
+              writing-mode: horizontal-tb !important;
+              -webkit-writing-mode: horizontal-tb !important;
+            }
+            html {
+              height: auto !important;
+              width: 100% !important;
+              margin: 0 !important;
+              padding: 0 !important;
+              overflow-x: hidden !important;
+              -webkit-text-size-adjust: none !important;
+            }
+            body {
+              box-sizing: border-box !important;
+              margin: 0 auto !important;
+              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
+              max-width: 740px !important;
+              width: 100% !important;
+              height: auto !important;
+              column-width: auto !important;
+              -webkit-column-width: auto !important;
+              column-count: auto !important;
+              overflow-wrap: break-word !important;
+              word-wrap: break-word !important;
+            }
+            img, svg, figure, video {
+              max-width: 100% !important;
+              height: auto !important;
+              object-fit: contain !important;
+            }
+            .taiyaku-spine-media {
+              display: flex !important;
+              align-items: center !important;
+              justify-content: center !important;
+              width: 100% !important;
+            }
+            .taiyaku-spine-media svg {
+              width: 100% !important;
+              height: auto !important;
+            }
+            """
+        case (true, .paged):
+            let bodyWidth = columns == 2 ? (metrics.width / 2.0) : metrics.width
+            let colGap = margin * 2.0
+            let maxMediaWidth = format2(max(bodyWidth - (margin * 2.0), 120))
+            return """
+            html {
+              writing-mode: vertical-rl !important;
+              -webkit-writing-mode: vertical-rl !important;
+              text-orientation: mixed !important;
+              -webkit-text-orientation: mixed !important;
+              height: \(heightStr)px !important;
+              width: \(widthStr)px !important;
+              margin: 0 !important;
+              padding: 0 !important;
+              overflow-y: hidden !important;
+              position: relative !important;
+              -webkit-text-size-adjust: none !important;
+            }
+            body {
+              writing-mode: vertical-rl !important;
+              -webkit-writing-mode: vertical-rl !important;
+              box-sizing: border-box !important;
+              margin: 0 !important;
+              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
+              height: \(heightStr)px !important;
+              width: \(format2(bodyWidth))px !important;
+              -webkit-column-axis: horizontal !important;
+              column-count: 1 !important;
+              -webkit-column-count: 1 !important;
+              column-gap: \(format2(colGap))px !important;
+              -webkit-column-gap: \(format2(colGap))px !important;
+              column-fill: auto !important;
+              overflow-wrap: break-word !important;
+              word-wrap: break-word !important;
+            }
+            img, svg, figure, video {
+              max-block-size: \(maxMediaWidth)px !important;
+              max-inline-size: \(maxMediaHeight)px !important;
+              width: auto !important;
+              height: auto !important;
+              object-fit: contain !important;
+              break-inside: avoid !important;
+              -webkit-column-break-inside: avoid !important;
+            }
+            .taiyaku-spine-media {
+              display: flex !important;
+              align-items: center !important;
+              justify-content: center !important;
+              max-block-size: \(maxMediaWidth)px !important;
+              max-inline-size: \(maxMediaHeight)px !important;
+              width: \(maxMediaWidth)px !important;
+              height: \(maxMediaHeight)px !important;
+            }
+            .taiyaku-spine-media svg {
+              width: 100% !important;
+              height: 100% !important;
+            }
+            """
+        case (true, .scroll):
+            return """
+            html {
+              writing-mode: vertical-rl !important;
+              -webkit-writing-mode: vertical-rl !important;
+              text-orientation: mixed !important;
+              -webkit-text-orientation: mixed !important;
+              height: \(heightStr)px !important;
+              margin: 0 !important;
+              padding: 0 !important;
+              overflow-y: hidden !important;
+              -webkit-text-size-adjust: none !important;
+            }
+            body {
+              writing-mode: vertical-rl !important;
+              -webkit-writing-mode: vertical-rl !important;
+              box-sizing: border-box !important;
+              margin: 0 !important;
+              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
+              height: \(heightStr)px !important;
+              width: auto !important;
+              max-width: none !important;
+              column-width: auto !important;
+              -webkit-column-width: auto !important;
+              column-count: auto !important;
+              -webkit-column-count: auto !important;
+              overflow-wrap: break-word !important;
+              word-wrap: break-word !important;
+            }
+            img, svg, figure, video {
+              max-inline-size: \(maxMediaHeight)px !important;
+              max-block-size: 100% !important;
+              width: auto !important;
+              height: auto !important;
+              object-fit: contain !important;
+            }
+            .taiyaku-spine-media {
+              display: flex !important;
+              align-items: center !important;
+              justify-content: center !important;
+              max-inline-size: \(maxMediaHeight)px !important;
+              height: \(maxMediaHeight)px !important;
+              width: auto !important;
+            }
+            .taiyaku-spine-media svg {
+              width: auto !important;
+              height: 100% !important;
+            }
+            """
+        }
+    }
+
+    /// Lightweight inline JavaScript bridge for pagination math, axis-aware vertical/RTL scrolling,
+    /// anchor-preserving live reflow, tate-chu-yoko upright numbers, and link-safe tap reporting.
     public static func makeBridgeScript(
         viewportWidth: Double,
-        isPaged: Bool
+        viewportHeight: Double = 800,
+        isPaged: Bool,
+        isVertical: Bool = false
     ) -> String {
         let safeWidth = viewportWidth.isFinite ? max(viewportWidth, 200) : 200
+        let safeHeight = viewportHeight.isFinite ? max(viewportHeight, 200) : 200
         let widthStr = format2(safeWidth)
+        let heightStr = format2(safeHeight)
         let pagedLiteral = isPaged ? "true" : "false"
+        let verticalLiteral = isVertical ? "true" : "false"
         return """
         (function() {
           if (window.__taiyakuReader) { return; }
           var state = {
             viewportWidth: \(widthStr),
-            isPaged: \(pagedLiteral)
+            viewportHeight: \(heightStr),
+            isPaged: \(pagedLiteral),
+            isVertical: \(verticalLiteral)
           };
 
           function post(type, payload) {
@@ -299,26 +446,144 @@ public enum BookThemeCSSGenerator {
             } catch (_) {}
           }
 
+          function getViewportWidth() {
+            return Math.max(1, state.viewportWidth || window.innerWidth || 1);
+          }
+
+          function getViewportHeight() {
+            return Math.max(1, state.viewportHeight || window.innerHeight || 1);
+          }
+
+          function getScrollX() {
+            return window.scrollX || (document.documentElement && document.documentElement.scrollLeft) || 0;
+          }
+
+          function getScrollY() {
+            return window.scrollY || (document.documentElement && document.documentElement.scrollTop) || 0;
+          }
+
+          function getDocScrollWidth(w) {
+            var rootSW = document.documentElement ? (document.documentElement.scrollWidth || 0) : 0;
+            var bodySW = document.body ? (document.body.scrollWidth || 0) : 0;
+            return Math.max(rootSW, bodySW, w);
+          }
+
+          function getDocScrollHeight() {
+            return document.documentElement ? (document.documentElement.scrollHeight || 0) : 0;
+          }
+
+          function makeAxis() {
+            var w = getViewportWidth();
+            var h = getViewportHeight();
+            var isPaged = !!state.isPaged;
+            var isVertical = !!state.isVertical;
+
+            return {
+              isPaged: isPaged,
+              isVertical: isVertical,
+              w: w,
+              h: h,
+              readingOffset: function() {
+                if (isVertical) { return Math.max(0, -getScrollX()); }
+                return isPaged ? Math.max(0, getScrollX()) : Math.max(0, getScrollY());
+              },
+              maxScroll: function() {
+                if (isPaged) {
+                  var sw = getDocScrollWidth(w);
+                  var pages = Math.max(1, Math.ceil((sw - 2) / w));
+                  return Math.max(0, (pages - 1) * w);
+                }
+                return isVertical
+                  ? Math.max(0, getDocScrollWidth(w) - w)
+                  : Math.max(0, getDocScrollHeight() - h);
+              },
+              scrollToOffset: function(d) {
+                var val = Math.max(0, Number(d) || 0);
+                if (isVertical) {
+                  if (!isPaged) {
+                    var maxScrollX = Math.max(0, getDocScrollWidth(w) - w);
+                    val = Math.min(maxScrollX, val);
+                  }
+                  window.scrollTo(val === 0 ? 0 : -val, 0);
+                } else if (isPaged) {
+                  window.scrollTo(val, 0);
+                } else {
+                  window.scrollTo(0, val);
+                }
+              },
+              elementStart: function(rect) {
+                if (isVertical) { return w - rect.right - getScrollX(); }
+                return isPaged ? (rect.left + getScrollX()) : (rect.top + getScrollY());
+              },
+              isRectVisible: function(rect) {
+                return (isPaged || isVertical)
+                  ? (rect.right > 4 && rect.left < w - 4)
+                  : (rect.bottom > 4 && rect.top < h);
+              },
+              anchorScore: function(rect) {
+                if (isVertical) {
+                  return Math.abs(w - rect.right) + (isPaged ? Math.max(0, rect.top) * 0.1 : 0);
+                }
+                return isPaged
+                  ? (Math.abs(rect.left) + Math.max(0, rect.top) * 0.1)
+                  : Math.abs(rect.top);
+              },
+              pagedTarget: function(start, pageCount) {
+                return Math.min(pageCount - 1, Math.max(0, Math.floor((start + 4) / w))) * w;
+              },
+              anchorScrollTarget: function(start, pageCount) {
+                return isPaged ? this.pagedTarget(start, pageCount) : Math.max(0, start - 48);
+              },
+              fragmentScrollTarget: function(start, pageCount) {
+                if (isPaged) { return this.pagedTarget(start, pageCount); }
+                return Math.max(0, start - (isVertical ? 48 : 52));
+              },
+              searchHitScrollTarget: function(start, pageCount) {
+                if (isPaged) { return this.pagedTarget(start, pageCount); }
+                return Math.max(0, start - (isVertical ? w : h) * 0.3);
+              }
+            };
+          }
+
+          function removeElementById(id) {
+            var existing = document.getElementById(id);
+            if (existing && existing.parentNode) {
+              existing.parentNode.removeChild(existing);
+            }
+          }
+
           function syncPagedWidth() {
             var body = document.body;
             var root = document.documentElement;
             if (!body || !root) { return 1; }
-            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
-            var existing = document.getElementById('taiyaku-col-pad');
-            if (existing && existing.parentNode) {
-              existing.parentNode.removeChild(existing);
-            }
-            if (!state.isPaged) {
+            var ax = makeAxis();
+            removeElementById('taiyaku-col-pad');
+            removeElementById('taiyaku-rtl-end');
+            if (!ax.isPaged) {
               return 1;
             }
-            var sw = Math.max(root.scrollWidth || 0, body.scrollWidth || 0, w);
-            var pages = Math.max(1, Math.ceil((sw - 2) / w));
-            // In 2-column mode, an odd column count leaves the last spread ~half-width,
+            var sw = getDocScrollWidth(ax.w);
+            var pages = Math.max(1, Math.ceil((sw - 2) / ax.w));
+            if (ax.isVertical) {
+              if (pages > 1) {
+                var sentinel = document.createElementNS
+                  ? document.createElementNS('http://www.w3.org/1999/xhtml', 'div')
+                  : document.createElement('div');
+                sentinel.setAttribute('id', 'taiyaku-rtl-end');
+                sentinel.setAttribute('aria-hidden', 'true');
+                sentinel.style.cssText = 'position:absolute;top:0;left:' + (-(pages - 1) * ax.w) + 'px;width:1px;height:1px;pointer-events:none;visibility:hidden;';
+                root.appendChild(sentinel);
+              }
+              return pages;
+            }
+            // In 2-column LTR mode, an odd column count leaves the last spread ~half-width,
             // preventing UIScrollView from snapping cleanly to the final page. Adding a
             // trailing column break inside body balances the spread without altering <html>.
-            if ((pages * w) - sw > w * 0.25) {
-              var pad = document.createElementNS('http://www.w3.org/1999/xhtml', 'div');
-              pad.id = 'taiyaku-col-pad';
+            if ((pages * ax.w) - sw > ax.w * 0.25) {
+              var pad = document.createElementNS
+                ? document.createElementNS('http://www.w3.org/1999/xhtml', 'div')
+                : document.createElement('div');
+              pad.setAttribute('id', 'taiyaku-col-pad');
               pad.setAttribute('aria-hidden', 'true');
               pad.style.cssText = 'break-before:column;-webkit-column-break-before:always;width:1px;height:1px;margin:0;padding:0;visibility:hidden;pointer-events:none;';
               body.appendChild(pad);
@@ -327,58 +592,45 @@ public enum BookThemeCSSGenerator {
           }
 
           function computeMetrics() {
-            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
-            if (!state.isPaged) {
-              var maxScrollY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-              var curY = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
-              var frac = maxScrollY > 0 ? Math.min(1, Math.max(0, curY / maxScrollY)) : 0;
-              return { pageCount: 1, currentPage: 0, progress: frac, scrollWidth: w };
+            var ax = makeAxis();
+            if (!ax.isPaged) {
+              var maxScroll = ax.maxScroll();
+              var cur = ax.readingOffset();
+              var frac = maxScroll > 0 ? Math.min(1, Math.max(0, cur / maxScroll)) : 0;
+              var reportedSW = ax.isVertical ? getDocScrollWidth(ax.w) : ax.w;
+              return { pageCount: 1, currentPage: 0, progress: frac, scrollWidth: reportedSW };
             }
-            var sw = Math.max(document.documentElement.scrollWidth || 0, document.body ? document.body.scrollWidth : 0, w);
+            var sw = getDocScrollWidth(ax.w);
             // Allow 2px tolerance so subpixel rounding never produces a phantom trailing page.
-            var pages = Math.max(1, Math.ceil((sw - 2) / w));
-            var curX = Math.max(0, window.scrollX || document.documentElement.scrollLeft || 0);
-            var page = Math.min(pages - 1, Math.max(0, Math.round(curX / w)));
+            var pages = Math.max(1, Math.ceil((sw - 2) / ax.w));
+            var curOffset = ax.readingOffset();
+            var page = Math.min(pages - 1, Math.max(0, Math.round(curOffset / ax.w)));
             var progress = pages > 1 ? page / (pages - 1) : 0;
-            return { pageCount: pages, currentPage: page, progress: progress, scrollWidth: pages * w };
+            return { pageCount: pages, currentPage: page, progress: progress, scrollWidth: pages * ax.w };
           }
 
           function captureAnchor() {
-            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
+            var ax = makeAxis();
             var hits = document.body ? document.body.querySelectorAll('mark.\(searchHitClassName)') : [];
             for (var hi = 0; hi < hits.length; hi++) {
               var hit = hits[hi];
               var hitRect = hit.getBoundingClientRect();
-              if (hitRect.width > 0 || hitRect.height > 0) {
-                var hitVisible = state.isPaged
-                  ? (hitRect.right > 4 && hitRect.left < Math.max(w, window.innerWidth || 0) - 4)
-                  : (hitRect.bottom > 4 && hitRect.top < window.innerHeight);
-                if (hitVisible) {
-                  return { searchHit: hit, index: -1, metrics: computeMetrics() };
-                }
+              if ((hitRect.width > 0 || hitRect.height > 0) && ax.isRectVisible(hitRect)) {
+                return { searchHit: hit, index: -1, metrics: computeMetrics() };
               }
             }
             var nodes = document.body ? document.body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, div') : [];
             var bestIdx = -1;
             var bestScore = Infinity;
             for (var i = 0; i < nodes.length; i++) {
+              if (isSentinelElement(nodes[i])) { continue; }
               var rect = nodes[i].getBoundingClientRect();
               if (rect.width === 0 && rect.height === 0) { continue; }
-              if (state.isPaged) {
-                if (rect.right > 4 && rect.left < w - 4) {
-                  var score = Math.abs(rect.left) + Math.max(0, rect.top) * 0.1;
-                  if (score < bestScore) {
-                    bestScore = score;
-                    bestIdx = i;
-                  }
-                }
-              } else {
-                if (rect.bottom > 4 && rect.top < window.innerHeight) {
-                  var vScore = Math.abs(rect.top);
-                  if (vScore < bestScore) {
-                    bestScore = vScore;
-                    bestIdx = i;
-                  }
+              if (ax.isRectVisible(rect)) {
+                var score = ax.anchorScore(rect);
+                if (score < bestScore) {
+                  bestScore = score;
+                  bestIdx = i;
                 }
               }
             }
@@ -387,85 +639,79 @@ public enum BookThemeCSSGenerator {
 
           function restoreAnchor(anchor) {
             if (!anchor) { return computeMetrics(); }
-            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
+            var ax = makeAxis();
+            var m = computeMetrics();
             if (anchor.searchHit && document.body && document.body.contains(anchor.searchHit)) {
               var hitRects = anchor.searchHit.getClientRects ? anchor.searchHit.getClientRects() : [];
               var hitRect = (hitRects && hitRects.length > 0) ? hitRects[0] : anchor.searchHit.getBoundingClientRect();
-              if (state.isPaged) {
-                var hitAbsX = hitRect.left + (window.scrollX || document.documentElement.scrollLeft || 0);
-                var hitMetrics = computeMetrics();
-                var hitPage = Math.min(hitMetrics.pageCount - 1, Math.max(0, Math.floor((hitAbsX + 4) / w)));
-                window.scrollTo(hitPage * w, 0);
-                return computeMetrics();
-              } else {
-                var hitAbsY = hitRect.top + (window.scrollY || document.documentElement.scrollTop || 0);
-                window.scrollTo(0, Math.max(0, hitAbsY - window.innerHeight * 0.3));
-                return computeMetrics();
-              }
+              var hitStart = ax.elementStart(hitRect);
+              ax.scrollToOffset(ax.searchHitScrollTarget(hitStart, m.pageCount));
+              return computeMetrics();
             }
             var nodes = document.body ? document.body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, div') : [];
             if (anchor.index >= 0 && anchor.index < nodes.length) {
               var rect = nodes[anchor.index].getBoundingClientRect();
-              if (state.isPaged) {
-                var absX = rect.left + (window.scrollX || 0);
-                var page = Math.max(0, Math.floor((absX + 4) / w));
-                var m = computeMetrics();
-                var clamped = Math.min(m.pageCount - 1, page);
-                window.scrollTo(clamped * w, 0);
-                return computeMetrics();
-              } else {
-                var absY = rect.top + (window.scrollY || 0);
-                window.scrollTo(0, Math.max(0, absY - 48));
-                return computeMetrics();
-              }
+              var start = ax.elementStart(rect);
+              ax.scrollToOffset(ax.anchorScrollTarget(start, m.pageCount));
+              return computeMetrics();
             }
             return scrollToProgress(anchor.metrics ? anchor.metrics.progress : 0);
           }
 
           function scrollToProgress(fraction) {
             var f = Math.min(1, Math.max(0, Number(fraction) || 0));
-            var m = computeMetrics();
-            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
-            if (state.isPaged) {
+            var ax = makeAxis();
+            if (ax.isPaged) {
+              var m = computeMetrics();
               var targetPage = m.pageCount > 1 ? Math.round(f * (m.pageCount - 1)) : 0;
-              window.scrollTo(targetPage * w, 0);
+              ax.scrollToOffset(targetPage * ax.w);
             } else {
-              var maxScrollY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-              window.scrollTo(0, Math.round(f * maxScrollY));
+              ax.scrollToOffset(Math.round(f * ax.maxScroll()));
             }
             return computeMetrics();
           }
 
           function scrollToFragment(fragmentId) {
             if (!fragmentId) { return computeMetrics(); }
-            var el = document.getElementById(fragmentId) || document.getElementsByName(fragmentId)[0];
+            var el = document.getElementById(fragmentId) || (document.getElementsByName ? document.getElementsByName(fragmentId)[0] : null);
             if (!el) { return computeMetrics(); }
-            var rect = el.getBoundingClientRect();
-            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
-            if (state.isPaged) {
-              var absX = rect.left + (window.scrollX || 0);
-              var m = computeMetrics();
-              var page = Math.min(m.pageCount - 1, Math.max(0, Math.floor((absX + 4) / w)));
-              window.scrollTo(page * w, 0);
-            } else {
-              var absY = rect.top + (window.scrollY || 0);
-              window.scrollTo(0, Math.max(0, absY - 52));
-            }
+            var ax = makeAxis();
+            var m = computeMetrics();
+            var start = ax.elementStart(el.getBoundingClientRect());
+            ax.scrollToOffset(ax.fragmentScrollTarget(start, m.pageCount));
             return computeMetrics();
           }
 
-          function applyStyle(cssText, viewportWidth, isPaged) {
+          function applyStyle(cssText, viewportWidth, viewportHeightOrIsPaged, isPaged, isVertical) {
             var anchor = captureAnchor();
-            state.viewportWidth = viewportWidth || state.viewportWidth;
-            state.isPaged = !!isPaged;
+            if (typeof viewportHeightOrIsPaged === 'boolean') {
+              state.viewportWidth = viewportWidth || state.viewportWidth;
+              state.isPaged = viewportHeightOrIsPaged;
+              if (typeof isPaged === 'boolean') {
+                state.isVertical = isPaged;
+              }
+            } else {
+              state.viewportWidth = viewportWidth || state.viewportWidth;
+              if (typeof viewportHeightOrIsPaged === 'number' && isFinite(viewportHeightOrIsPaged) && viewportHeightOrIsPaged > 0) {
+                state.viewportHeight = viewportHeightOrIsPaged;
+              }
+              state.isPaged = !!isPaged;
+              if (typeof isVertical === 'boolean') {
+                state.isVertical = isVertical;
+              }
+            }
             var el = document.getElementById('\(styleElementID)');
             if (!el) {
               el = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
-              el.id = '\(styleElementID)';
+              el.setAttribute('id', '\(styleElementID)');
               (document.head || document.documentElement).appendChild(el);
             }
             el.textContent = cssText;
-            // Force synchronous reflow and pad paged root width to an exact multiple of viewportWidth.
+            clearUprightNumbers();
+            if (state.isVertical) {
+              applyUprightNumbers();
+            }
+            // Force synchronous reflow and pad/anchor root width to an exact multiple of viewportWidth.
             syncPagedWidth();
             return restoreAnchor(anchor);
           }
@@ -572,12 +818,16 @@ public enum BookThemeCSSGenerator {
             return { folded: folded, startMap: startMap, endMap: endMap };
           }
 
+          function isSentinelElement(el) {
+            return !!(el && el.nodeType === 1 && (el.id === 'taiyaku-col-pad' || el.id === 'taiyaku-rtl-end'));
+          }
+
           function searchNodeAncestorState(textNode) {
             var preserve = false;
             var p = textNode.parentNode;
             while (p && p !== document.body && p !== document) {
               if (p.nodeType === 1) {
-                if (p.id === 'taiyaku-col-pad') {
+                if (isSentinelElement(p)) {
                   return { skip: true, preserve: false };
                 }
                 var tag = searchTagName(p);
@@ -598,16 +848,16 @@ public enum BookThemeCSSGenerator {
             return !!(p && p.nodeType === 1 && searchTagName(p) === 'ruby');
           }
 
-          function crossedSearchBlockBoundary(fromNode, toNode) {
+          function crossedNodeBoundary(fromNode, toNode, boundaryTags, boundaryBeforeSkip) {
             if (!fromNode || !toNode || fromNode === toNode) { return false; }
             var n = fromNode;
             while (n && n !== toNode) {
               while (n && !n.nextSibling) {
                 n = n.parentNode;
                 if (!n || n === document.body) { return false; }
-                if (n.nodeType === 1 && n.id !== 'taiyaku-col-pad') {
+                if (n.nodeType === 1 && !isSentinelElement(n)) {
                   var exitTag = searchTagName(n);
-                  if (!SEARCH_SKIP_TAGS[exitTag] && SEARCH_BLOCK_TAGS[exitTag]) {
+                  if (!SEARCH_SKIP_TAGS[exitTag] && boundaryTags[exitTag]) {
                     return true;
                   }
                 }
@@ -616,10 +866,11 @@ public enum BookThemeCSSGenerator {
               n = n.nextSibling;
               while (n && n !== toNode) {
                 if (n.nodeType === 1) {
-                  if (n.id === 'taiyaku-col-pad') { break; }
+                  if (isSentinelElement(n)) { break; }
                   var enterTag = searchTagName(n);
+                  if (boundaryBeforeSkip && boundaryTags[enterTag]) { return true; }
                   if (SEARCH_SKIP_TAGS[enterTag]) { break; }
-                  if (SEARCH_BLOCK_TAGS[enterTag]) { return true; }
+                  if (boundaryTags[enterTag]) { return true; }
                   if (n.firstChild) {
                     n = n.firstChild;
                     continue;
@@ -629,6 +880,164 @@ public enum BookThemeCSSGenerator {
               }
             }
             return false;
+          }
+
+          function crossedSearchBlockBoundary(fromNode, toNode) {
+            return crossedNodeBoundary(fromNode, toNode, SEARCH_BLOCK_TAGS, false);
+          }
+
+          var UPRIGHT_BOUNDARY_TAGS = Object.assign({
+            img: true, svg: true, video: true, audio: true, canvas: true,
+            iframe: true, object: true, input: true, textarea: true, select: true
+          }, SEARCH_BLOCK_TAGS);
+          var UPRIGHT_NO_WRAP_TAGS = {
+            pre: true, code: true
+          };
+          var UPRIGHT_ASCII_RUN_RE = /[0-9]+/g;
+          var UPRIGHT_ANY_DIGIT_RE = /[0-9\\uFF10-\\uFF19]/;
+
+          function hasElementClass(el, className) {
+            if (!el || el.nodeType !== 1) { return false; }
+            var raw = el.getAttribute ? el.getAttribute('class') : '';
+            if (!raw) { return false; }
+            return raw.split(/\\s+/).indexOf(className) !== -1;
+          }
+
+          function hasInlineTextCombine(el) {
+            if (!el || el.nodeType !== 1) { return false; }
+            var st = el.style;
+            if (st) {
+              var tcu = st.getPropertyValue ? st.getPropertyValue('text-combine-upright') : st.textCombineUpright;
+              var wtcu = st.getPropertyValue ? st.getPropertyValue('-webkit-text-combine') : st.webkitTextCombine;
+              if ((tcu && tcu !== 'none') || (wtcu && wtcu !== 'none')) {
+                return true;
+              }
+            }
+            var rawStyle = el.getAttribute ? el.getAttribute('style') : '';
+            if (rawStyle && /(?:text-combine-upright|-webkit-text-combine)\\s*:\\s*(?!none\\b)/i.test(rawStyle)) {
+              return true;
+            }
+            return false;
+          }
+
+          function uprightNodeAncestorState(textNode) {
+            var wrappable = true;
+            var p = textNode.parentNode;
+            while (p && p !== document.body && p !== document) {
+              if (p.nodeType === 1) {
+                if (isSentinelElement(p)) {
+                  return { skipStream: true, wrappable: false };
+                }
+                var tag = searchTagName(p);
+                if (SEARCH_SKIP_TAGS[tag]) {
+                  return { skipStream: true, wrappable: false };
+                }
+                if (
+                  UPRIGHT_NO_WRAP_TAGS[tag] ||
+                  hasElementClass(p, '\(uprightClassName)') ||
+                  (tag === 'mark' && hasElementClass(p, '\(searchHitClassName)')) ||
+                  hasInlineTextCombine(p)
+                ) {
+                  wrappable = false;
+                }
+              }
+              p = p.parentNode;
+            }
+            return { skipStream: false, wrappable: wrappable };
+          }
+
+          function unwrapElements(selector) {
+            var els = document.querySelectorAll(selector);
+            if (!els || els.length === 0) { return; }
+            var parents = [];
+            for (var i = 0; i < els.length; i++) {
+              var el = els[i];
+              var parent = el.parentNode;
+              if (!parent) { continue; }
+              if (parents.indexOf(parent) === -1) {
+                parents.push(parent);
+              }
+              while (el.firstChild) {
+                parent.insertBefore(el.firstChild, el);
+              }
+              parent.removeChild(el);
+            }
+            for (var j = 0; j < parents.length; j++) {
+              if (parents[j].normalize) {
+                parents[j].normalize();
+              }
+            }
+          }
+
+          function clearUprightNumbers() {
+            unwrapElements('span.\(uprightClassName)');
+          }
+
+          function applyUprightNumbers() {
+            if (!document.body) { return; }
+            var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            var entries = [];
+            var node;
+            while ((node = walker.nextNode())) {
+              var st = uprightNodeAncestorState(node);
+              if (st.skipStream) { continue; }
+              var raw = node.nodeValue || '';
+              if (!raw) { continue; }
+              entries.push({ node: node, text: raw, wrappable: st.wrappable });
+            }
+            for (var i = 0; i < entries.length; i++) {
+              var entry = entries[i];
+              if (!entry.wrappable) { continue; }
+              var text = entry.text;
+              UPRIGHT_ASCII_RUN_RE.lastIndex = 0;
+              var ranges = [];
+              var match;
+              while ((match = UPRIGHT_ASCII_RUN_RE.exec(text)) !== null) {
+                var run = match[0];
+                var start = match.index;
+                var end = start + run.length;
+                if (run.length < 1 || run.length > 2) { continue; }
+                var prevChar = '';
+                if (start > 0) {
+                  prevChar = text.charAt(start - 1);
+                } else if (i > 0 && !crossedNodeBoundary(entries[i - 1].node, entry.node, UPRIGHT_BOUNDARY_TAGS, true)) {
+                  var prevText = entries[i - 1].text;
+                  prevChar = prevText.charAt(prevText.length - 1);
+                }
+                var nextChar = '';
+                if (end < text.length) {
+                  nextChar = text.charAt(end);
+                } else if (i + 1 < entries.length && !crossedNodeBoundary(entry.node, entries[i + 1].node, UPRIGHT_BOUNDARY_TAGS, true)) {
+                  nextChar = entries[i + 1].text.charAt(0);
+                }
+                if ((prevChar && UPRIGHT_ANY_DIGIT_RE.test(prevChar)) || (nextChar && UPRIGHT_ANY_DIGIT_RE.test(nextChar))) {
+                  continue;
+                }
+                ranges.push({ start: start, end: end });
+              }
+              if (ranges.length === 0) { continue; }
+              var targetNode = entry.node;
+              var parent = targetNode.parentNode;
+              if (!parent) { continue; }
+              for (var ri = ranges.length - 1; ri >= 0; ri--) {
+                var r = ranges[ri];
+                var nodeLen = targetNode.nodeValue ? targetNode.nodeValue.length : 0;
+                if (r.start >= r.end || r.end > nodeLen) { continue; }
+                var sliceNode = targetNode;
+                if (r.end < nodeLen) {
+                  sliceNode.splitText(r.end);
+                }
+                if (r.start > 0) {
+                  sliceNode = sliceNode.splitText(r.start);
+                }
+                var span = document.createElementNS
+                  ? document.createElementNS('http://www.w3.org/1999/xhtml', 'span')
+                  : document.createElement('span');
+                span.setAttribute('class', '\(uprightClassName)');
+                parent.insertBefore(span, sliceNode);
+                span.appendChild(sliceNode);
+              }
+            }
           }
 
           function collectVisibleSearchText() {
@@ -745,48 +1154,43 @@ public enum BookThemeCSSGenerator {
             return { text: visible, unitNodes: unitNodes, unitStarts: unitStarts, unitEnds: unitEnds };
           }
 
+          function unwrapSearchMarks() {
+            unwrapElements('mark.\(searchHitClassName)');
+          }
+
           function clearSearchHighlight() {
-            var marks = document.querySelectorAll('mark.\(searchHitClassName)');
-            if (!marks || marks.length === 0) { return; }
-            var parents = [];
-            for (var i = 0; i < marks.length; i++) {
-              var mark = marks[i];
-              var parent = mark.parentNode;
-              if (!parent) { continue; }
-              if (parents.indexOf(parent) === -1) {
-                parents.push(parent);
-              }
-              while (mark.firstChild) {
-                parent.insertBefore(mark.firstChild, mark);
-              }
-              parent.removeChild(mark);
-            }
-            for (var j = 0; j < parents.length; j++) {
-              if (parents[j].normalize) {
-                parents[j].normalize();
-              }
+            unwrapSearchMarks();
+            if (state.isVertical) {
+              applyUprightNumbers();
             }
           }
 
           function highlightSearchMatch(query, occurrenceInChapter, fallbackUTF16Offset) {
-            clearSearchHighlight();
+            unwrapSearchMarks();
+            clearUprightNumbers();
+            function finishNotFound() {
+              if (state.isVertical) {
+                applyUprightNumbers();
+              }
+              return { found: false, metrics: computeMetrics() };
+            }
             var normalizedQuery = normalizeQueryWhitespace(query);
             if (!normalizedQuery || !document.body) {
-              return { found: false, metrics: computeMetrics() };
+              return finishNotFound();
             }
             var foldedQuery = foldSearchText(normalizedQuery).folded;
             if (!foldedQuery) {
-              return { found: false, metrics: computeMetrics() };
+              return finishNotFound();
             }
 
             var collected = collectVisibleSearchText();
             if (!collected.text) {
-              return { found: false, metrics: computeMetrics() };
+              return finishNotFound();
             }
             var foldedDoc = foldSearchText(collected.text);
             var foldedText = foldedDoc.folded;
             if (!foldedText || foldedText.length < foldedQuery.length) {
-              return { found: false, metrics: computeMetrics() };
+              return finishNotFound();
             }
 
             var matches = [];
@@ -800,7 +1204,7 @@ public enum BookThemeCSSGenerator {
               pos = foundIdx + foldedQuery.length;
             }
             if (matches.length === 0) {
-              return { found: false, metrics: computeMetrics() };
+              return finishNotFound();
             }
 
             var chosen = null;
@@ -840,7 +1244,7 @@ public enum BookThemeCSSGenerator {
               }
             }
             if (slices.length === 0) {
-              return { found: false, metrics: computeMetrics() };
+              return finishNotFound();
             }
 
             var firstMark = null;
@@ -871,21 +1275,19 @@ public enum BookThemeCSSGenerator {
             }
 
             if (!firstMark) {
-              return { found: false, metrics: computeMetrics() };
+              return finishNotFound();
             }
 
+            if (state.isVertical) {
+              applyUprightNumbers();
+            }
+
+            var ax = makeAxis();
+            var m = computeMetrics();
             var rects = firstMark.getClientRects ? firstMark.getClientRects() : [];
             var rect = (rects && rects.length > 0) ? rects[0] : firstMark.getBoundingClientRect();
-            var w = Math.max(1, state.viewportWidth || window.innerWidth || 1);
-            if (state.isPaged) {
-              var absX = rect.left + (window.scrollX || document.documentElement.scrollLeft || 0);
-              var m = computeMetrics();
-              var page = Math.min(m.pageCount - 1, Math.max(0, Math.floor((absX + 4) / w)));
-              window.scrollTo(page * w, 0);
-            } else {
-              var absY = rect.top + (window.scrollY || document.documentElement.scrollTop || 0);
-              window.scrollTo(0, Math.max(0, absY - window.innerHeight * 0.3));
-            }
+            var start = ax.elementStart(rect);
+            ax.scrollToOffset(ax.searchHitScrollTarget(start, m.pageCount));
             return { found: true, metrics: computeMetrics() };
           }
 
@@ -899,6 +1301,9 @@ public enum BookThemeCSSGenerator {
           };
 
           function notifyReady() {
+            if (state.isVertical) {
+              applyUprightNumbers();
+            }
             syncPagedWidth();
             // Wait two animation frames so WebKit commits & paints the initial tiles
             // before Swift removes the transition snapshot (prevents blank-frame flash).
