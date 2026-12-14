@@ -1,12 +1,23 @@
+import type { PageProgressionDirection } from '../book'
 import type { ReaderModule } from '../module'
+
+/** How a Japanese edition's writing direction is chosen. */
+export type WritingDirection = 'auto' | 'horizontal' | 'vertical'
+
+export const WRITING_DIRECTIONS: readonly WritingDirection[] = [
+  'auto',
+  'horizontal',
+  'vertical',
+]
 
 /**
  * How a book's text is set: its size in pixels, the space between its lines
  * as a multiple of that size, the column's width in ems, the typeface, whether
  * lines are justified and hyphenated, whether a paragraph opens indented
  * rather than spaced from the last, whether a ruby's reading is drawn over
- * its base, the page's colours, and whether a Japanese edition is set
- * vertically, top to bottom and right to left.
+ * its base, the page's colours, and how a Japanese edition's writing direction
+ * is chosen (`auto` sets RTL Japanese EPUBs vertically; `vertical` and
+ * `horizontal` override).
  */
 export interface BookTextPrefs {
   textSize: number
@@ -17,7 +28,7 @@ export interface BookTextPrefs {
   indent: boolean
   furigana: boolean
   page: string
-  vertical: boolean
+  writingDirection: WritingDirection
 }
 
 export const LARGER_INTENT = 'book-text:larger'
@@ -54,13 +65,31 @@ export const bookTextModule: ReaderModule<BookTextPrefs> = {
     indent: true,
     furigana: true,
     page: 'dark',
-    vertical: false,
+    writingDirection: 'auto',
   },
   options: {
     typeface: ['serif', 'sans'],
     page: ['dark', 'paper'],
+    writingDirection: [...WRITING_DIRECTIONS],
   },
   fieldRanges: { textSize: [SMALLEST, LARGEST] },
+}
+
+/**
+ * Whether an edition is set vertically under `writingDirection`: non-Japanese
+ * editions stay horizontal, `vertical` sets any Japanese edition vertically,
+ * `horizontal` keeps it horizontal, and `auto` (or any unrecognized value)
+ * follows OPF `page-progression-direction="rtl"`.
+ */
+export function isVertical(
+  writingDirection: string,
+  japanese: boolean,
+  pageProgressionDirection?: PageProgressionDirection | null,
+): boolean {
+  if (!japanese) return false
+  if (writingDirection === 'vertical') return true
+  if (writingDirection === 'horizontal') return false
+  return pageProgressionDirection === 'rtl'
 }
 
 /** `prefs` with the text size `intent` asks for, or unchanged for any other intent. */

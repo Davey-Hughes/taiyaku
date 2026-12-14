@@ -106,10 +106,14 @@ export interface Block {
  */
 export type Link = [number, number, number, number]
 
+export type PageProgressionDirection = 'ltr' | 'rtl'
+
 export interface Edition {
   label: string
   /** The EPUB's `dc:language`, or null where it declares none. */
   language: string | null
+  /** The EPUB spine's `page-progression-direction`, or null/absent where none or `default`. */
+  page_progression_direction?: PageProgressionDirection | null
   blocks: Block[]
   /** Its images between blocks, in order; none sent where it has none. */
   figures?: Figure[]

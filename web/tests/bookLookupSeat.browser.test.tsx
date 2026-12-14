@@ -93,7 +93,7 @@ async function openFlow(
   await windowOf(...size)
   const prefs: Record<string, object> = {
     lookup: { on: true },
-    'book-text': { vertical },
+    'book-text': { writingDirection: vertical ? 'vertical' : 'horizontal' },
     'book-layout': { mode: 'scroll', paged },
   }
   for (const [id, value] of Object.entries(prefs)) {

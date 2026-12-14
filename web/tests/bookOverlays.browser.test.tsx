@@ -237,7 +237,7 @@ describe('a match stepped to with the search open', () => {
         const host = await opened(
           flow.edition,
           { paged: flow.paged },
-          { vertical: flow.vertical },
+          { writingDirection: flow.vertical ? 'vertical' : 'horizontal' },
           [],
           view,
         )
@@ -280,7 +280,7 @@ describe('a match stepped to with the search open', () => {
 
 describe('the selection bar', () => {
   it('is on screen for a selection in the rightmost vertical column', async () => {
-    const host = await opened('ja', {}, { vertical: true })
+    const host = await opened('ja', {}, { writingDirection: 'vertical' })
     const picked = await select(host, 0, 0, 4)
     const bar = host
       .querySelector('.book-selection-bar')
@@ -365,7 +365,10 @@ describe('a note’s mark', () => {
           const host = await opened(
             flow.edition,
             { paged: flow.paged },
-            { vertical: flow.vertical, ...size.typeset },
+            {
+              writingDirection: flow.vertical ? 'vertical' : 'horizontal',
+              ...size.typeset,
+            },
             [blockNote(flow.edition)],
             size.view,
             sent,

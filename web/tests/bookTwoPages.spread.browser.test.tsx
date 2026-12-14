@@ -979,7 +979,7 @@ describe('the two-page test material', () => {
       LANDSCAPE,
       botchan(),
       { paged: true },
-      { vertical: true },
+      { writingDirection: 'vertical' },
     )
     expect(text.matches('[data-vertical]')).toBe(true)
     expect(getComputedStyle(text).writingMode).toBe('vertical-rl')

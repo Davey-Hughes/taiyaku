@@ -530,7 +530,7 @@ fn catalog_revisions(
 /// The version of the document [`get_book`] sends for the same inputs, in
 /// its tag ([`book_tag`]): bumped when [`document`] changes what it sends,
 /// so a client's copy of the old document is not answered `304`.
-const BOOK_RESPONSE_VERSION: u32 = 7;
+const BOOK_RESPONSE_VERSION: u32 = 8;
 
 /// The serialized cache and `304` must share the file identity and catalog
 /// eligibility of the response that supplied the revision.
@@ -938,6 +938,7 @@ fn document<'a>(
             let mut sent = serde_json::json!({
                 "label": edition.label,
                 "language": read.book.language,
+                "page_progression_direction": read.book.page_progression_direction,
                 "blocks": blocks,
             });
             if let Some((digest, _)) = &read.archive {
@@ -1161,7 +1162,7 @@ const KEPT: usize = 32;
 /// old files to the sweep. A book image's `?v=` and tag carry it, since an
 /// index is a place in `images`: a renumbering gives an image a new address
 /// rather than other bytes at one a browser keeps for good.
-pub(crate) const BOOK_CACHE_VERSION: u32 = 5;
+pub(crate) const BOOK_CACHE_VERSION: u32 = 6;
 /// Earlier image URLs could be cached with the wrong archive's bytes.
 const FIRST_VERIFIED_IMAGE_VERSION: u32 = 4;
 

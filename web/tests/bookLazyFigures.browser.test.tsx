@@ -267,7 +267,7 @@ async function opened(
   if (layout === 'vertical') {
     localStorage.setItem(
       'taiyaku.prefs.book-text',
-      JSON.stringify({ vertical: true }),
+      JSON.stringify({ writingDirection: 'vertical' }),
     )
   } else {
     localStorage.removeItem('taiyaku.prefs.book-text')

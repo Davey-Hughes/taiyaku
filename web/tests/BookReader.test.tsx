@@ -2185,7 +2185,12 @@ describe('BookReader', () => {
         return [spreadIn(host), button?.getAttribute('title') ?? null]
       }
       const vertical = () =>
-        spreadWith({ paged: true }, { vertical: true }, 'ja', japanese)
+        spreadWith(
+          { paged: true },
+          { writingDirection: 'vertical' },
+          'ja',
+          japanese,
+        )
       expect(await spreadWith({ paged: false })).toEqual([undefined, null])
       expect(await spreadWith({ paged: true, mode: 'compare' })).toEqual([
         undefined,
@@ -3290,7 +3295,7 @@ describe('BookReader', () => {
       on()
       localStorage.setItem(
         'taiyaku.prefs.book-text',
-        JSON.stringify({ vertical: true }),
+        JSON.stringify({ writingDirection: 'vertical' }),
       )
       paged()
       paging([0, [0, 1]])
@@ -6693,64 +6698,125 @@ describe('another edition’s marks beside the one read', () => {
 })
 
 describe('vertical Japanese', () => {
-  /** The reader opened on `edition` of `twoEditions`, with `vertical` and `layout` as the prefs. */
+  /** The reader opened on `edition` of `twoEditions`, with `writingDirection` and `layout` as the prefs. */
   async function verticalOn(
     edition: string,
-    vertical: boolean,
+    writingDirection: 'auto' | 'horizontal' | 'vertical',
     layout: object = {},
+    direction?: 'ltr' | 'rtl' | null,
   ) {
     localStorage.setItem(
       'taiyaku.prefs.book-text',
-      JSON.stringify({ vertical }),
+      JSON.stringify({ writingDirection }),
     )
     localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(layout))
     // jsdom has no `scrollTo`, which placing a paged text calls.
     Element.prototype.scrollTo = vi.fn()
-    const { host } = await opened(
-      { edition, slot: 0 },
-      twoEditions(japaneseMarks),
-    )
+    const base = twoEditions(japaneseMarks)
+    const sent =
+      direction === undefined
+        ? base
+        : {
+            ...base,
+            editions: {
+              ...base.editions,
+              [edition]: {
+                ...base.editions[edition as keyof typeof base.editions],
+                page_progression_direction: direction,
+              },
+            },
+          }
+    const { host } = await opened({ edition, slot: 0 }, sent)
     return host.querySelector<HTMLElement>('.book-text')?.dataset.vertical
   }
 
-  it('sets a Japanese edition vertically with the setting on, scrolled or paged', async () => {
-    expect(await verticalOn('ja', true)).toBe('true')
-    expect(await verticalOn('ja', true, { paged: true })).toBe('true')
+  it('sets a Japanese edition vertically with vertical selected, scrolled or paged', async () => {
+    expect(await verticalOn('ja', 'vertical')).toBe('true')
+    expect(await verticalOn('ja', 'vertical', { paged: true })).toBe('true')
   })
 
-  it('leaves the text horizontal for an edition not Japanese, or with the setting off', async () => {
-    expect(await verticalOn('en', true)).toBeUndefined()
-    expect(await verticalOn('ja', false)).toBeUndefined()
+  it('auto-enables vertical for Japanese RTL EPUBs, scrolled or paged, and leaves LTR/omitted/non-Japanese horizontal', async () => {
+    expect(await verticalOn('ja', 'auto', {}, 'rtl')).toBe('true')
+    expect(await verticalOn('ja', 'auto', { paged: true }, 'rtl')).toBe('true')
+    expect(await verticalOn('ja', 'auto', {}, 'ltr')).toBeUndefined()
+    expect(await verticalOn('ja', 'auto', {}, null)).toBeUndefined()
+    expect(await verticalOn('ja', 'auto')).toBeUndefined()
+    expect(await verticalOn('en', 'auto', {}, 'rtl')).toBeUndefined()
+  })
+
+  it('leaves the text horizontal for an edition not Japanese, or with horizontal selected even on RTL', async () => {
+    expect(await verticalOn('en', 'vertical', {}, 'rtl')).toBeUndefined()
+    expect(await verticalOn('ja', 'horizontal', {}, 'rtl')).toBeUndefined()
+    expect(await verticalOn('ja', 'horizontal')).toBeUndefined()
   })
 
   it('leaves the text horizontal compared or interlinear', async () => {
-    expect(await verticalOn('ja', true, { mode: 'compare' })).toBeUndefined()
     expect(
-      await verticalOn('ja', true, { mode: 'interlinear' }),
+      await verticalOn('ja', 'vertical', { mode: 'compare' }),
+    ).toBeUndefined()
+    expect(
+      await verticalOn('ja', 'vertical', { mode: 'interlinear' }),
+    ).toBeUndefined()
+    expect(
+      await verticalOn('ja', 'auto', { mode: 'compare' }, 'rtl'),
+    ).toBeUndefined()
+    expect(
+      await verticalOn('ja', 'auto', { mode: 'interlinear' }, 'rtl'),
     ).toBeUndefined()
   })
 
-  it('is off by default, and turned on in settings', async () => {
+  it('defaults to auto and lets settings switch between auto, horizontal, vertical, and reset', async () => {
     localStorage.setItem(
       'taiyaku.prefs.book-text',
       JSON.stringify({ justify: true }),
     )
-    const { host } = await opened(
-      { edition: 'ja', slot: 0 },
-      twoEditions(japaneseMarks),
-    )
+    const base = twoEditions(japaneseMarks)
+    const rtlBook = {
+      ...base,
+      editions: {
+        ...base.editions,
+        ja: { ...base.editions.ja, page_progression_direction: 'rtl' as const },
+      },
+    }
+    const { host } = await opened({ edition: 'ja', slot: 0 }, rtlBook)
     const text = () => host.querySelector<HTMLElement>('.book-text')
-    expect(text()?.dataset.vertical).toBeUndefined()
+    expect(text()?.dataset.vertical).toBe('true')
     press('s')
     const settings = host.querySelector('[aria-label="Settings"]')
     const row = (name: string) =>
-      [...(settings?.querySelectorAll('label') ?? [])]
-        .find((label) => label.textContent === name)
-        ?.querySelector<HTMLInputElement>('input[type="checkbox"]')
-    expect(row('justify')?.checked).toBe(true)
-    const box = row('vertical')
-    expect(box?.checked).toBe(false)
-    act(() => box?.click())
+      [...(settings?.querySelectorAll('label') ?? [])].find(
+        (label) => label.querySelector('span')?.textContent === name,
+      )
+    expect(
+      row('justify')?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+        ?.checked,
+    ).toBe(true)
+    const select = row('writing direction')?.querySelector('select')
+    expect(select?.value).toBe('auto')
+    const pick = (value: string) =>
+      act(() => {
+        if (!select) throw new Error('missing writing direction select')
+        Object.getOwnPropertyDescriptor(
+          HTMLSelectElement.prototype,
+          'value',
+        )?.set?.call(select, value)
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    pick('horizontal')
+    expect(text()?.dataset.vertical).toBeUndefined()
+    pick('vertical')
+    expect(text()?.dataset.vertical).toBe('true')
+    pick('horizontal')
+    expect(text()?.dataset.vertical).toBeUndefined()
+    const textSection = [
+      ...(settings?.querySelectorAll('.reader-section') ?? []),
+    ].find((section) => section.querySelector('h3')?.textContent === 'Text')
+    act(() => {
+      textSection
+        ?.querySelector<HTMLButtonElement>('.reader-section-head button')
+        ?.click()
+    })
+    expect(select?.value).toBe('auto')
     expect(text()?.dataset.vertical).toBe('true')
   })
 
@@ -6758,16 +6824,28 @@ describe('vertical Japanese', () => {
   const BEFORE = 'the page or screen before'
 
   it.each([
-    ['horizontal', 'ja', false, {}, undefined],
-    ['horizontal, not Japanese', 'en', true, {}, undefined],
-    ['horizontal, compared', 'ja', true, { mode: 'compare' }, undefined],
-    ['horizontal, interlinear', 'ja', true, { mode: 'interlinear' }, undefined],
-    ['vertical, scrolled', 'ja', true, {}, 'true'],
-    ['vertical, paged', 'ja', true, { paged: true }, 'true'],
+    ['horizontal', 'ja', 'horizontal' as const, {}, undefined],
+    ['horizontal, not Japanese', 'en', 'vertical' as const, {}, undefined],
+    [
+      'horizontal, compared',
+      'ja',
+      'vertical' as const,
+      { mode: 'compare' },
+      undefined,
+    ],
+    [
+      'horizontal, interlinear',
+      'ja',
+      'vertical' as const,
+      { mode: 'interlinear' },
+      undefined,
+    ],
+    ['vertical, scrolled', 'ja', 'vertical' as const, {}, 'true'],
+    ['vertical, paged', 'ja', 'vertical' as const, { paged: true }, 'true'],
   ])(
     'lists in Help the arrow each step takes, %s, Page Down and Up as ever',
-    async (_, edition, vertical, layout, drawn) => {
-      expect(await verticalOn(edition, vertical, layout)).toBe(drawn)
+    async (_, edition, writingDirection, layout, drawn) => {
+      expect(await verticalOn(edition, writingDirection, layout)).toBe(drawn)
       press('?')
       const steps = [
         ...document.querySelectorAll('[aria-label="Keyboard help"] dl > div'),
@@ -6793,7 +6871,7 @@ describe('vertical Japanese', () => {
 
   /** The vertical reader, `layout` its layout, its text a screen 500 px wide that records `scrollBy`. */
   async function verticalText(layout: object = {}) {
-    await verticalOn('ja', true, layout)
+    await verticalOn('ja', 'vertical', layout)
     const text = document.querySelector('.book-text') as HTMLElement
     vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(500)
     text.scrollBy = vi.fn()

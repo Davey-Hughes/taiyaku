@@ -2008,7 +2008,11 @@ describe('a finger’s tap on two pages side by side', () => {
 
   describe.each([
     { name: 'horizontal', typeset: {}, vertical: false },
-    { name: 'vertical', typeset: { vertical: true }, vertical: true },
+    {
+      name: 'vertical',
+      typeset: { writingDirection: 'vertical' },
+      vertical: true,
+    },
   ])('$name', ({ typeset, vertical }) => {
     it('on a spread, turns two pages at once from a finger’s tap on either outer third, leftward when vertical, and shows the bars from the middle', async () => {
       // Small, so the spread is narrower than the area where it is set
@@ -2224,7 +2228,11 @@ describe('a finger’s tap on two pages side by side', () => {
   })
 
   it('on a vertical spread with the look-up mode on, turns at once from a finger’s tap on the room above or below the pages in an outer third, looking nothing up', async () => {
-    const { text, area } = await landscape(SPREAD, { vertical: true }, true)
+    const { text, area } = await landscape(
+      SPREAD,
+      { writingDirection: 'vertical' },
+      true,
+    )
     expect(text.dataset.spread).toBe('true')
     await pressed('PageDown')
     const box = text.getBoundingClientRect()

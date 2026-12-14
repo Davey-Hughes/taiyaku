@@ -415,6 +415,63 @@ fn a_package_with_no_metadata_has_no_title_or_language() {
 }
 
 #[test]
+fn spine_page_progression_direction_is_read_for_rtl_and_ltr_and_none_otherwise() {
+    let read_with_spine = |label: &str, spine_attrs: &str| {
+        let dir = TempDir::new(label);
+        let package = format!(
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language>ja</dc:language></metadata>
+  <manifest><item id="d" href="doc.xhtml" media-type="{XHTML}"/></manifest>
+  <spine{spine_attrs}><itemref idref="d"/></spine>
+</package>"#
+        );
+        let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let path = dir.path().join("book.epub");
+        let file = std::fs::File::create(&path).expect("create");
+        let mut zip = zip::ZipWriter::new(file);
+        let doc = xhtml("<p>本文。</p>");
+        for (name, text) in [
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("content.opf", package.as_str()),
+            ("doc.xhtml", doc.as_str()),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("start");
+            std::io::Write::write_all(&mut zip, text.as_bytes()).expect("write");
+        }
+        zip.finish().expect("finish");
+        read_book(&path).expect("reads").page_progression_direction
+    };
+
+    assert_eq!(
+        read_with_spine("ppd-rtl", r#" page-progression-direction="rtl""#),
+        Some(PageProgressionDirection::Rtl)
+    );
+    assert_eq!(
+        read_with_spine("ppd-rtl-case", r#" page-progression-direction=" RTL ""#),
+        Some(PageProgressionDirection::Rtl)
+    );
+    assert_eq!(
+        read_with_spine("ppd-ltr", r#" page-progression-direction="ltr""#),
+        Some(PageProgressionDirection::Ltr)
+    );
+    assert_eq!(
+        read_with_spine("ppd-default", r#" page-progression-direction="default""#),
+        None
+    );
+    assert_eq!(read_with_spine("ppd-absent", ""), None);
+    assert_eq!(
+        read_with_spine("ppd-unknown", r#" page-progression-direction="ttb""#),
+        None
+    );
+}
+
+#[test]
 fn percent_decoding_refuses_a_truncated_or_non_hex_escape() {
     assert_eq!(percent_decode("a%20b").as_deref(), Some("a b"));
     assert_eq!(percent_decode("a%2"), None);

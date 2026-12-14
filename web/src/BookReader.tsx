@@ -202,6 +202,7 @@ import {
 import {
   type BookTextPrefs,
   bookTextModule,
+  isVertical,
   LARGEST,
   resized,
   stepped,
@@ -953,7 +954,13 @@ export function BookReader({
   // Compared or interlinear, editions sit side by side or line by line, which
   // a column of vertical text beside a horizontal one cannot.
   const vertical =
-    typeset.vertical && japanese === true && !comparing && !interlinear
+    !comparing &&
+    !interlinear &&
+    isVertical(
+      typeset.writingDirection,
+      japanese === true,
+      edition?.page_progression_direction,
+    )
   // Two pages side by side are pages, so only paged, and not compared, whose
   // columns already share the width. Vertical, only where the browser has an
   // engine setting for it; elsewhere the choice is kept and its switch says

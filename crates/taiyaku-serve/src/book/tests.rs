@@ -150,6 +150,118 @@ async fn json_of(response: Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+fn epub_with_spine_attr(
+    dir: &std::path::Path,
+    name: &str,
+    dc: &str,
+    spine_attr: &str,
+    body: &str,
+) -> std::path::PathBuf {
+    use std::io::Write;
+    let path = dir.join(name);
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create epub"));
+    let mut write = |entry: &str, bytes: &[u8]| {
+        zip.start_file(entry, zip::write::SimpleFileOptions::default())
+            .expect("start entry");
+        zip.write_all(bytes).expect("write entry");
+    };
+    write("mimetype", b"application/epub+zip");
+    write(
+        "META-INF/container.xml",
+        br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#,
+    );
+    write(
+        "content.opf",
+        format!(
+            r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">{dc}</metadata><manifest><item id="t0" href="text.xhtml" media-type="application/xhtml+xml"/></manifest><spine{spine_attr}><itemref idref="t0"/></spine></package>"#
+        )
+        .as_bytes(),
+    );
+    write(
+        "text.xhtml",
+        format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>"#)
+            .as_bytes(),
+    );
+    zip.finish().expect("finish epub");
+    path
+}
+
+#[tokio::test]
+async fn an_editions_page_progression_direction_is_served() {
+    let tmp = crate::test_support::Fixture::new("book-page-progression-direction");
+    let shelf = tmp.to_string_lossy().into_owned();
+    let _ = epub_with_spine_attr(
+        &tmp,
+        "ja-rtl.epub",
+        "<dc:language>ja</dc:language>",
+        r#" page-progression-direction="rtl""#,
+        "<p>縦書き。</p>",
+    );
+    let _ = epub_with_spine_attr(
+        &tmp,
+        "ja-ltr.epub",
+        "<dc:language>ja</dc:language>",
+        r#" page-progression-direction="ltr""#,
+        "<p>横書き。</p>",
+    );
+    let _ = epub_with_spine_attr(
+        &tmp,
+        "ja-default.epub",
+        "<dc:language>ja</dc:language>",
+        r#" page-progression-direction="default""#,
+        "<p>既定。</p>",
+    );
+    let digest = |file: &str| crate::test_support::sha256_of(&tmp.join(file));
+    let (rtl, ltr, def) = (
+        digest("ja-rtl.epub"),
+        digest("ja-ltr.epub"),
+        digest("ja-default.epub"),
+    );
+    let json = format!(
+        r#"{{
+          "taiyaku": 1,
+          "work": {{ "title": "T", "reading": "ltr" }},
+          "editions": {{
+            "rtl": {{ "label": "RTL", "members": [{{ "path": "{shelf}/ja-rtl.epub", "sha256": "{rtl}", "pages": 1 }}], "spreads": [] }},
+            "ltr": {{ "label": "LTR", "members": [{{ "path": "{shelf}/ja-ltr.epub", "sha256": "{ltr}", "pages": 1 }}], "spreads": [] }},
+            "def": {{ "label": "Default", "members": [{{ "path": "{shelf}/ja-default.epub", "sha256": "{def}", "pages": 1 }}], "spreads": [] }}
+          }},
+          "hub": "rtl",
+          "alignments": []
+        }}"#
+    );
+    let sidecar = Sidecar::from_json(&json).unwrap();
+    let mut state = crate::test_support::state(&tmp);
+    state.library = crate::test_support::library();
+    crate::test_support::held_as_scanned(
+        &state.library,
+        &tmp,
+        &sidecar,
+        &[
+            ("ja-rtl.epub", "epub-reflow"),
+            ("ja-ltr.epub", "epub-reflow"),
+            ("ja-default.epub", "epub-reflow"),
+        ],
+    );
+    state.works = crate::Works::fixed(vec![crate::Work::new(
+        "t".into(),
+        tmp.join("taiyaku.json"),
+        sidecar,
+    )]);
+    let response = get(&Arc::new(state), reader()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let book = json_of(response).await;
+    assert_eq!(book["editions"]["rtl"]["page_progression_direction"], "rtl");
+    assert_eq!(book["editions"]["ltr"]["page_progression_direction"], "ltr");
+    assert!(
+        book["editions"]["def"]
+            .as_object()
+            .unwrap()
+            .get("page_progression_direction")
+            .is_some_and(serde_json::Value::is_null)
+    );
+}
+
 #[tokio::test]
 async fn a_book_is_sent_as_blocks_with_the_hubs_alignment_to_each_edition() {
     let tmp = crate::test_support::Fixture::new("book-route");
@@ -174,6 +286,14 @@ async fn a_book_is_sent_as_blocks_with_the_hubs_alignment_to_each_edition() {
             .get("language")
             .is_some_and(serde_json::Value::is_null),
         "a book that declares no language says so"
+    );
+    assert!(
+        book["editions"]["en"]
+            .as_object()
+            .unwrap()
+            .get("page_progression_direction")
+            .is_some_and(serde_json::Value::is_null),
+        "a book that declares no page-progression-direction says so"
     );
     assert_eq!(
         book["editions"]["en"]["blocks"][1]["text"],
@@ -4154,8 +4274,8 @@ async fn a_book_images_tag_carries_its_format_version() {
 /// The digest [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
 /// expects of its fixture under [`BOOK_CACHE_VERSION`].
 const KEPT_OUTPUT: (u32, &str) = (
-    5,
-    "51d2ec816676701147c83400837cf2d4707366e2c24dec34f26c6c9689ca0808",
+    6,
+    "fc97337c03813e1fe3537ed07dd8074eb937ec23e3344138f8fa4fa4c6df5188",
 );
 
 /// The aligner-only pair [`a_change_to_the_output_kept_on_disk_bumps_book_cache_version`]
