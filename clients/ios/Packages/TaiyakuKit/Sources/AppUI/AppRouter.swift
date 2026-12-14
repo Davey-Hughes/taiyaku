@@ -333,6 +333,22 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable, Hashable {
     }
 }
 
+/// Active scope for the Library browse view (all sources, a specific Taiyaku server library,
+/// or a single non-library source).
+public enum LibraryScope: Sendable, Hashable {
+    case all
+    case taiyakuLibrary(sourceID: String, libraryID: String)
+    case source(sourceID: String)
+}
+
+/// Unified sidebar & tab navigation destination shared by iPad `NavigationSplitView` and iPhone `TabView`.
+public enum SidebarDestination: Sendable, Hashable {
+    case library(LibraryScope)
+    case downloads
+    case sources
+    case settings
+}
+
 /// Errors surfaced by `AppEnvironment` user actions.
 public enum AppEnvironmentError: LocalizedError, Sendable {
     case invalidURL
@@ -470,7 +486,49 @@ public final class AppEnvironment {
     public let localStorageDirectory: URL
     public let epubCacheDirectory: URL
 
-    public var selectedTab: AppTab = .library
+    public var selectedDestination: SidebarDestination = .library(.all) {
+        didSet {
+            if case .library(let scope) = selectedDestination,
+               selectedLibraryScope != scope
+            {
+                selectedLibraryScope = scope
+            }
+        }
+    }
+
+    public var selectedLibraryScope: LibraryScope = .all {
+        didSet {
+            if case .library(let currentScope) = selectedDestination,
+               currentScope != selectedLibraryScope
+            {
+                selectedDestination = .library(selectedLibraryScope)
+            }
+        }
+    }
+
+    public var selectedTab: AppTab {
+        get {
+            switch selectedDestination {
+            case .library: return .library
+            case .downloads: return .downloads
+            case .sources: return .sources
+            case .settings: return .settings
+            }
+        }
+        set {
+            switch newValue {
+            case .library:
+                selectedDestination = .library(selectedLibraryScope)
+            case .downloads:
+                selectedDestination = .downloads
+            case .sources:
+                selectedDestination = .sources
+            case .settings:
+                selectedDestination = .settings
+            }
+        }
+    }
+
     public var preferences: ReaderPreferences {
         didSet {
             persistPreferences()
@@ -479,9 +537,12 @@ public final class AppEnvironment {
     }
 
     public private(set) var sources: [Source] = []
+    public private(set) var taiyakuLibraries: [TaiyakuLibrary] = []
     public private(set) var series: [Series] = []
     public private(set) var continueReading: [Volume] = []
     public private(set) var isRefreshing: Bool = false
+    public var autoRefreshCooldown: TimeInterval = 60
+    public private(set) var lastAutoRefreshDate: Date?
     public private(set) var dataVersion: Int = 0
     public var lastErrorMessage: String?
     public var activeReaderSession: ReaderSession?
@@ -761,6 +822,7 @@ public final class AppEnvironment {
     @ObservationIgnored private var activePendingProgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var activeRefreshCount: Int = 0
     @ObservationIgnored private var activeRefreshAllTask: Task<Void, Never>?
+    @ObservationIgnored private var shouldReportActiveRefreshAllErrors: Bool = false
     @ObservationIgnored private var inFlightEPUBCacheTasks: [String: InFlightEPUBCacheDownload] = [:]
 
     public init(
@@ -839,16 +901,94 @@ public final class AppEnvironment {
         credentialsCache.removeAll(keepingCapacity: true)
         do {
             sources = try catalogStore.fetchSources()
+            taiyakuLibraries = try catalogStore.fetchTaiyakuLibraries()
             series = try catalogStore.fetchSeries(sourceID: nil, includeEPUBOnly: true)
             continueReading = try catalogStore.fetchContinueReading(limit: 20, includeEPUB: true)
+            reconcileSelectedLibraryScope()
             dataVersion &+= 1
         } catch {
             lastErrorMessage = error.localizedDescription
         }
     }
 
+    private func reconcileSelectedLibraryScope() {
+        switch selectedLibraryScope {
+        case .all:
+            break
+        case .source(let sourceID):
+            if !sources.contains(where: { $0.id == sourceID }) {
+                selectedLibraryScope = .all
+            }
+        case .taiyakuLibrary(let sourceID, let libraryID):
+            let hasSource = sources.contains { $0.id == sourceID }
+            let hasLibrary = taiyakuLibraries.contains { $0.id == libraryID && $0.sourceID == sourceID }
+            if !hasSource || !hasLibrary {
+                selectedLibraryScope = .all
+            }
+        }
+    }
+
     public func source(id: String) -> Source? {
         sources.first { $0.id == id }
+    }
+
+    public func taiyakuLibraries(for sourceID: String) -> [TaiyakuLibrary] {
+        taiyakuLibraries.filter { $0.sourceID == sourceID }
+    }
+
+    public func taiyakuLibrary(id: String) -> TaiyakuLibrary? {
+        taiyakuLibraries.first { $0.id == id }
+    }
+
+    public func scopedSeries(for scope: LibraryScope) -> [Series] {
+        _ = dataVersion
+        switch scope {
+        case .all:
+            return (try? catalogStore.fetchSeries(
+                sourceID: nil,
+                taiyakuLibraryID: nil,
+                includeEPUBOnly: true
+            )) ?? series
+        case .source(let sourceID):
+            return (try? catalogStore.fetchSeries(
+                sourceID: sourceID,
+                taiyakuLibraryID: nil,
+                includeEPUBOnly: true
+            )) ?? []
+        case .taiyakuLibrary(let sourceID, let libraryID):
+            return (try? catalogStore.fetchSeries(
+                sourceID: sourceID,
+                taiyakuLibraryID: libraryID,
+                includeEPUBOnly: true
+            )) ?? []
+        }
+    }
+
+    public func scopedContinueReading(for scope: LibraryScope) -> [Volume] {
+        _ = dataVersion
+        switch scope {
+        case .all:
+            return (try? catalogStore.fetchContinueReading(
+                limit: 20,
+                sourceID: nil,
+                taiyakuLibraryID: nil,
+                includeEPUB: true
+            )) ?? continueReading
+        case .source(let sourceID):
+            return (try? catalogStore.fetchContinueReading(
+                limit: 20,
+                sourceID: sourceID,
+                taiyakuLibraryID: nil,
+                includeEPUB: true
+            )) ?? []
+        case .taiyakuLibrary(let sourceID, let libraryID):
+            return (try? catalogStore.fetchContinueReading(
+                limit: 20,
+                sourceID: sourceID,
+                taiyakuLibraryID: libraryID,
+                includeEPUB: true
+            )) ?? []
+        }
     }
 
     private func cachedAuth(for authRef: String) -> CachedSourceAuth? {
@@ -1065,19 +1205,20 @@ public final class AppEnvironment {
                 credentials: sourceCredentials?.taiyakuCredentials,
                 session: urlSession
             )
-            let catalog = try await client.fetchCatalog(sourceID: "connection-test")
-            let volumesBySeriesID = Dictionary(grouping: catalog.volumes, by: \.seriesID)
-            let comicSeriesCount = catalog.series.filter { series in
-                guard let volumes = volumesBySeriesID[series.id], !volumes.isEmpty else {
-                    return true
-                }
-                return volumes.contains { $0.mediaKind != .epub }
-            }.count
-            let epubOnlySeriesCount = catalog.series.count - comicSeriesCount
-            if epubOnlySeriesCount > 0 {
-                return "Connected • \(catalog.series.count) series (\(epubOnlySeriesCount) EPUB)"
+            let snapshot = try await client.fetchCatalogSnapshot(sourceID: "connection-test")
+            let seriesCount = snapshot.series.filter { $0.itemKind == .series }.count
+            let bookCount = snapshot.series.filter { $0.itemKind == .book }.count
+            var parts = ["Connected"]
+            if !snapshot.libraries.isEmpty {
+                parts.append("\(snapshot.libraries.count) \(snapshot.libraries.count == 1 ? "library" : "libraries")")
             }
-            return "Connected • \(catalog.series.count) series"
+            if seriesCount > 0 || bookCount == 0 {
+                parts.append("\(seriesCount) series")
+            }
+            if bookCount > 0 {
+                parts.append("\(bookCount) \(bookCount == 1 ? "book" : "books")")
+            }
+            return parts.joined(separator: " • ")
         case .opds:
             let adapter = OPDSAdapter(session: urlSession)
             let (version, feed) = try await adapter.detectAndFetchFeed(
@@ -1155,6 +1296,7 @@ public final class AppEnvironment {
             try? credentials.deleteCredentials(for: authRef)
             credentialsCache.removeValue(forKey: authRef)
         }
+        clearWorkDetailCache(for: source.id)
         try catalogStore.deleteSource(id: source.id)
         reloadFromStore()
     }
@@ -1189,14 +1331,56 @@ public final class AppEnvironment {
     }
 
     public func refreshAllSources() async {
+        await refreshAllSources(reportErrors: true, timestamp: Date())
+    }
+
+    public func refresh(scope: LibraryScope) async {
+        switch scope {
+        case .all:
+            await refreshAllSources()
+        case .taiyakuLibrary(let sourceID, _), .source(let sourceID):
+            guard let target = source(id: sourceID) else {
+                reloadFromStore()
+                return
+            }
+            if target.kind == .local {
+                reloadFromStore()
+                return
+            }
+            await refreshSourceReportingError(target)
+        }
+    }
+
+    public func refreshCurrentScope() async {
+        await refresh(scope: selectedLibraryScope)
+    }
+
+    public func refreshOnForegroundIfNeeded(now: Date = Date()) async {
+        guard sources.contains(where: { $0.kind != .local }) else { return }
+        if let lastAutoRefreshDate,
+           now.timeIntervalSince(lastAutoRefreshDate) < autoRefreshCooldown
+        {
+            return
+        }
+        await refreshAllSources(reportErrors: false, timestamp: now)
+    }
+
+    private func refreshAllSources(reportErrors: Bool, timestamp: Date) async {
         let task: Task<Void, Never>
         if let existing = activeRefreshAllTask {
+            if reportErrors {
+                shouldReportActiveRefreshAllErrors = true
+            }
             task = existing
         } else {
+            shouldReportActiveRefreshAllErrors = reportErrors
             let newTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.activeRefreshAllTask = nil }
-                await self.runRefreshAllSources()
+                defer {
+                    self.activeRefreshAllTask = nil
+                    self.shouldReportActiveRefreshAllErrors = false
+                }
+                await self.runRefreshAllSources(timestamp: timestamp)
             }
             activeRefreshAllTask = newTask
             task = newTask
@@ -1204,24 +1388,53 @@ public final class AppEnvironment {
         await task.value
     }
 
-    private func runRefreshAllSources() async {
+    private func runRefreshAllSources(timestamp: Date) async {
         beginRefresh()
         defer { endRefresh() }
 
-        let currentSources = sources
+        let remoteSources = sources.filter { $0.kind != .local }
+        guard !remoteSources.isEmpty else {
+            reloadFromStore()
+            return
+        }
+
         var firstError: String?
-        for source in currentSources where source.kind != .local {
-            do {
-                try await refreshSourceInternal(source)
-            } catch {
-                if !Self.isCancellationError(error), firstError == nil {
-                    firstError = "\(source.name): \(error.localizedDescription)"
+        var succeededCount = 0
+
+        await withTaskGroup(of: (Bool, String?).self) { group in
+            for source in remoteSources {
+                group.addTask {
+                    await self.refreshSingleSourceForGroup(source)
+                }
+            }
+
+            for await (succeeded, errorMessage) in group {
+                if succeeded {
+                    succeededCount += 1
+                    reloadFromStore()
+                } else if let errorMessage, firstError == nil {
+                    firstError = errorMessage
                 }
             }
         }
-        reloadFromStore()
-        if let firstError {
+
+        if succeededCount > 0 {
+            lastAutoRefreshDate = timestamp
+        }
+        if shouldReportActiveRefreshAllErrors, let firstError {
             lastErrorMessage = firstError
+        }
+    }
+
+    private func refreshSingleSourceForGroup(_ source: Source) async -> (Bool, String?) {
+        do {
+            try await refreshSourceInternal(source)
+            return (true, nil)
+        } catch {
+            if Self.isCancellationError(error) {
+                return (false, nil)
+            }
+            return (false, "\(source.name): \(error.localizedDescription)")
         }
     }
 
@@ -1230,6 +1443,67 @@ public final class AppEnvironment {
         defer { endRefresh() }
         try await refreshSourceInternal(source)
         reloadFromStore()
+        if source.kind != .local {
+            lastAutoRefreshDate = Date()
+        }
+    }
+
+    /// Hydrates volumes and editions for a Taiyaku series on demand via `GET /api/library/series/{id}`
+    /// (with optional `?library=N`), persisting them to SQLite and reloading UI state.
+    public func refreshSeriesDetail(series: Series, taiyakuLibraryID: String? = nil) async {
+        guard let source = source(id: series.sourceID),
+              source.kind == .taiyaku,
+              let baseURL = source.baseURL,
+              let remoteSeriesID = TaiyakuClient.remoteSeriesID(fromSeriesID: series.id, sourceID: source.id)
+        else {
+            return
+        }
+
+        let resolvedLibraryID: String?
+        let resolvedLibraryRemoteID: Int?
+        if let taiyakuLibraryID {
+            let matchedLibrary = taiyakuLibrary(id: taiyakuLibraryID)
+                ?? (try? catalogStore.fetchTaiyakuLibraries(sourceID: source.id))?.first(where: { $0.id == taiyakuLibraryID })
+            resolvedLibraryID = matchedLibrary?.id
+            resolvedLibraryRemoteID = matchedLibrary?.remoteID
+        } else {
+            resolvedLibraryID = nil
+            resolvedLibraryRemoteID = nil
+        }
+
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: source)?.taiyakuCredentials,
+            session: urlSession
+        )
+
+        do {
+            guard let hydrated = try await client.fetchSeriesVolumes(
+                sourceID: source.id,
+                remoteSeriesID: remoteSeriesID,
+                libraryRemoteID: resolvedLibraryRemoteID
+            ) else {
+                return
+            }
+            try catalogStore.upsertSeriesDetail(
+                sourceID: source.id,
+                series: hydrated.series,
+                volumes: hydrated.volumes,
+                editions: hydrated.editions,
+                taiyakuLibraryID: resolvedLibraryID
+            )
+            reloadFromStore()
+        } catch {
+            guard !Self.isCancellationError(error) else { return }
+            let hasCachedVolumes = ((try? catalogStore.fetchVolumes(
+                seriesID: series.id,
+                taiyakuLibraryID: resolvedLibraryID,
+                includeEPUB: true
+            )) ?? []).isEmpty == false
+            if !hasCachedVolumes {
+                lastErrorMessage = "\(source.name): \(error.localizedDescription)"
+            }
+        }
     }
 
     private func beginRefresh() {
@@ -1240,6 +1514,11 @@ public final class AppEnvironment {
     private func endRefresh() {
         activeRefreshCount = max(0, activeRefreshCount - 1)
         isRefreshing = activeRefreshCount > 0
+    }
+
+    private func clearWorkDetailCache(for sourceID: String) {
+        let workPrefix = "\(sourceID):work:"
+        workDetailCache = workDetailCache.filter { !$0.key.hasPrefix(workPrefix) }
     }
 
     /// Refreshes a single source and surfaces any sync failure on `lastErrorMessage`.
@@ -1256,19 +1535,28 @@ public final class AppEnvironment {
         switch source.kind {
         case .taiyaku:
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
+            clearWorkDetailCache(for: source.id)
             await syncPendingProgress(for: source.id)
             let client = TaiyakuClient(
                 baseURL: baseURL,
                 credentials: credentials(for: source)?.taiyakuCredentials,
                 session: urlSession
             )
-            let catalog = try await client.fetchCatalog(sourceID: source.id)
+            let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
             try catalogStore.upsertCatalog(
                 sourceID: source.id,
-                series: catalog.series,
-                volumes: catalog.volumes,
-                editions: catalog.editions,
-                pruneMissing: true
+                series: snapshot.series,
+                volumes: snapshot.volumes,
+                editions: snapshot.editions,
+                pruneMissing: true,
+                pruneVolumesOnlyForSeriesIDs: snapshot.prunableVolumeSeriesIDs
+            )
+            try catalogStore.upsertTaiyakuLibraries(
+                sourceID: source.id,
+                libraries: snapshot.libraries,
+                seriesMemberships: snapshot.librarySeries,
+                volumeMemberships: snapshot.libraryVolumes,
+                pruneVolumeMembershipsForSeriesIDs: snapshot.prunableVolumeSeriesIDs
             )
 
         case .opds:
@@ -1450,14 +1738,19 @@ public final class AppEnvironment {
             let existingSeries = batchSeriesByID[seriesID]
                 ?? (try? catalogStore.fetchSeries(sourceID: localSource.id, includeEPUBOnly: true))?.first { $0.id == seriesID }
             let existingUnreadCount = existingVolumes.filter { $0.progress?.isCompleted != true }.count
+            let newVolumeCount = existingVolumes.count + 1
+            let isStandaloneBook = newVolumeCount == 1
             let seriesEntry = Series(
                 id: seriesID,
                 sourceID: localSource.id,
                 title: existingSeries?.title ?? imported.title,
                 coverURL: existingSeries?.coverURL ?? resolvedCoverURL,
-                volumeCount: existingVolumes.count + 1,
+                volumeCount: newVolumeCount,
                 unreadCount: existingUnreadCount + 1,
-                updatedAt: Date()
+                updatedAt: Date(),
+                itemKind: isStandaloneBook ? .book : .series,
+                editionCount: 1,
+                standaloneVolumeID: isStandaloneBook ? volumeID : nil
             )
             batchSeriesByID[seriesID] = seriesEntry
             let edition = Edition(
@@ -1981,6 +2274,20 @@ public final class AppEnvironment {
         return proportionalBookLocator(pageIndex: saved.pageIndex, totalPages: total)
     }
 
+    /// Launches the reader directly for a standalone `.book` tile without pushing `SeriesDetailView`.
+    public func openStandaloneBook(series: Series, editionKey: String? = nil) {
+        let resolvedVolume: Volume?
+        if let volumeID = series.standaloneVolumeID,
+           let direct = try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true)
+        {
+            resolvedVolume = direct
+        } else {
+            resolvedVolume = (try? catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: true))?.first
+        }
+        guard let volume = resolvedVolume else { return }
+        openReader(volume: volume, editionKey: editionKey)
+    }
+
     public func openReader(volume: Volume, editionKey: String? = nil, page: Int? = nil) {
         let allEditions = effectiveEditions(for: volume)
         let resolvedTargetKind: MediaKind
@@ -2201,15 +2508,24 @@ public final class AppEnvironment {
         let acquisitionURL = primaryAcquisition.href
 
         let volumeID = "\(source.id):vol:\(publication.id)"
-        let seriesTitle = publication.series?.name ?? publication.title
-        let seriesKey = publication.series?.identifier ?? seriesTitle.lowercased()
-        let seriesID = "\(source.id):series:\(seriesKey)"
+        let hasSeriesMetadata = publication.series.map { !$0.name.isEmpty } ?? false
+        let seriesTitle: String
+        let seriesID: String
+        if let seriesInfo = publication.series, !seriesInfo.name.isEmpty {
+            seriesTitle = seriesInfo.name
+            let seriesKey = (seriesInfo.identifier?.isEmpty == false ? seriesInfo.identifier! : seriesInfo.name.lowercased())
+            seriesID = "\(source.id):series:\(seriesKey)"
+        } else {
+            seriesTitle = publication.title
+            seriesID = "\(source.id):standalone:\(publication.id)"
+        }
 
         let existingSeries = series.first { $0.id == seriesID }
         let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         let alreadyIndexed = existingVolumes.contains { $0.id == volumeID }
         let volumeCount = max(existingSeries?.volumeCount ?? 0, existingVolumes.count + (alreadyIndexed ? 0 : 1))
         let unreadCount = max(existingSeries?.unreadCount ?? 0, existingVolumes.filter { $0.progress?.isCompleted != true }.count + (alreadyIndexed ? 0 : 1))
+        let isStandaloneBook = !hasSeriesMetadata && volumeCount == 1
 
         let resolvedSeries = Series(
             id: seriesID,
@@ -2218,7 +2534,10 @@ public final class AppEnvironment {
             coverURL: existingSeries?.coverURL ?? publication.coverURL,
             volumeCount: volumeCount,
             unreadCount: unreadCount,
-            updatedAt: publication.updatedAt ?? existingSeries?.updatedAt ?? Date()
+            updatedAt: publication.updatedAt ?? existingSeries?.updatedAt ?? Date(),
+            itemKind: isStandaloneBook ? .book : .series,
+            editionCount: max(1, existingSeries?.editionCount ?? 1),
+            standaloneVolumeID: isStandaloneBook ? volumeID : nil
         )
         let editionLabel: String
         if let media = primaryAcquisition.normalizedMediaType {
@@ -2678,7 +2997,9 @@ public final class AppEnvironment {
             for edition in currentEditions {
                 if let sidecarEdition = detail.editions[edition.key] {
                     var copy = edition
-                    if !sidecarEdition.label.isEmpty {
+                    if !sidecarEdition.label.isEmpty,
+                       edition.label.isEmpty || edition.label == edition.key
+                    {
                         copy.label = sidecarEdition.label
                     }
                     if sidecarEdition.totalPages > 0 {
@@ -3066,8 +3387,8 @@ private final class InFlightEPUBCacheDownload: @unchecked Sendable {
 }
 
 #if canImport(UIKit)
-/// Adaptive root navigation shell: 4-tab `.sidebarAdaptable` `TabView` on iOS 18+,
-/// falling back on iOS 17 to `NavigationSplitView` on iPad (regular width) and `TabView` on iPhone (compact width).
+/// Adaptive root navigation shell: `NavigationSplitView` on regular width (iPad / large screens)
+/// and native 4-tab `TabView` on compact width (iPhone) across iOS 17, 18, and 26+.
 @MainActor
 public struct RootNavigationView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -3080,14 +3401,10 @@ public struct RootNavigationView: View {
 
     public var body: some View {
         Group {
-            if #available(iOS 18.0, *) {
-                adaptiveTabShell
+            if horizontalSizeClass == .regular {
+                splitViewShell
             } else {
-                if horizontalSizeClass == .regular {
-                    splitViewShell
-                } else {
-                    tabViewShell
-                }
+                tabViewShell
             }
         }
         .environment(environment)
@@ -3149,37 +3466,6 @@ public struct RootNavigationView: View {
         }
     }
 
-    @available(iOS 18.0, *)
-    private var adaptiveTabShell: some View {
-        TabView(selection: $environment.selectedTab) {
-            Tab(AppTab.library.title, systemImage: AppTab.library.systemImage, value: AppTab.library) {
-                NavigationStack {
-                    LibraryView()
-                }
-            }
-
-            Tab(AppTab.downloads.title, systemImage: AppTab.downloads.systemImage, value: AppTab.downloads) {
-                NavigationStack {
-                    DownloadsView()
-                }
-            }
-            .badge(environment.activeDownloadCount)
-
-            Tab(AppTab.sources.title, systemImage: AppTab.sources.systemImage, value: AppTab.sources) {
-                NavigationStack {
-                    SourcesView()
-                }
-            }
-
-            Tab(AppTab.settings.title, systemImage: AppTab.settings.systemImage, value: AppTab.settings) {
-                NavigationStack {
-                    SettingsView()
-                }
-            }
-        }
-        .tabViewStyle(.sidebarAdaptable)
-    }
-
     private var tabViewShell: some View {
         TabView(selection: $environment.selectedTab) {
             NavigationStack {
@@ -3217,40 +3503,189 @@ public struct RootNavigationView: View {
         }
     }
 
+    private var sidebarSelectionBinding: Binding<SidebarDestination?> {
+        Binding(
+            get: { environment.selectedDestination },
+            set: { next in
+                if let next {
+                    environment.selectedDestination = next
+                }
+            }
+        )
+    }
+
+    private var taiyakuSourcesWithLibraries: [(source: Source, libraries: [TaiyakuLibrary])] {
+        environment.sources.compactMap { source in
+            guard source.kind == .taiyaku else { return nil }
+            let libraries = environment.taiyakuLibraries(for: source.id)
+            guard !libraries.isEmpty else { return nil }
+            return (source: source, libraries: libraries)
+        }
+    }
+
+    private var otherSources: [Source] {
+        environment.sources.filter { source in
+            if source.kind != .taiyaku {
+                return true
+            }
+            return environment.taiyakuLibraries(for: source.id).isEmpty
+        }
+    }
+
     private var splitViewShell: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(AppTab.allCases, selection: Binding<AppTab?>(
-                get: { environment.selectedTab },
-                set: { if let next = $0 { environment.selectedTab = next } }
-            )) { tab in
-                NavigationLink(value: tab) {
-                    HStack {
-                        Label(tab.title, systemImage: tab.systemImage)
-                        if tab == .downloads, environment.activeDownloadCount > 0 {
-                            Spacer()
-                            Text("\(environment.activeDownloadCount)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(TaiyakuTheme.accent, in: Capsule())
+        let groupedTaiyaku = taiyakuSourcesWithLibraries
+        let remainingSources = otherSources
+
+        return NavigationSplitView(columnVisibility: $columnVisibility) {
+            List(selection: sidebarSelectionBinding) {
+                if groupedTaiyaku.count == 1 && remainingSources.isEmpty {
+                    Section(BrowseLabelFormatter.sidebarHeading) {
+                        allLibrariesRow
+                        ForEach(groupedTaiyaku[0].libraries) { library in
+                            taiyakuLibraryRow(
+                                sourceID: groupedTaiyaku[0].source.id,
+                                library: library
+                            )
+                        }
+                    }
+                } else if environment.sources.isEmpty {
+                    Section(BrowseLabelFormatter.sidebarHeading) {
+                        allLibrariesRow
+                    }
+                } else {
+                    Section(BrowseLabelFormatter.sidebarHeading) {
+                        allLibrariesRow
+                    }
+
+                    ForEach(groupedTaiyaku, id: \.source.id) { entry in
+                        Section(entry.source.name) {
+                            ForEach(entry.libraries) { library in
+                                taiyakuLibraryRow(
+                                    sourceID: entry.source.id,
+                                    library: library
+                                )
+                            }
+                        }
+                    }
+
+                    if !remainingSources.isEmpty {
+                        Section("Other Sources") {
+                            ForEach(remainingSources) { source in
+                                otherSourceRow(source)
+                            }
                         }
                     }
                 }
             }
             .navigationTitle("Taiyaku")
             .listStyle(.sidebar)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                sidebarFooter
+            }
         } detail: {
             NavigationStack {
-                detailView(for: environment.selectedTab)
+                detailView(for: environment.selectedDestination)
             }
-            .id(environment.selectedTab)
+            .id(environment.selectedDestination)
         }
     }
 
+    private var allLibrariesRow: some View {
+        NavigationLink(value: SidebarDestination.library(.all)) {
+            Label("All Libraries", systemImage: "books.vertical")
+        }
+    }
+
+    private func taiyakuLibraryRow(sourceID: String, library: TaiyakuLibrary) -> some View {
+        NavigationLink(
+            value: SidebarDestination.library(
+                .taiyakuLibrary(sourceID: sourceID, libraryID: library.id)
+            )
+        ) {
+            Label(library.name, systemImage: "tray.full")
+        }
+    }
+
+    private func otherSourceRow(_ source: Source) -> some View {
+        NavigationLink(value: SidebarDestination.library(.source(sourceID: source.id))) {
+            Label(source.name, systemImage: Self.sidebarIcon(for: source.kind))
+        }
+    }
+
+    private var sidebarFooter: some View {
+        VStack(spacing: 0) {
+            Divider()
+            VStack(spacing: 2) {
+                sidebarFooterButton(
+                    title: AppTab.downloads.title,
+                    systemImage: AppTab.downloads.systemImage,
+                    destination: .downloads,
+                    badgeCount: environment.activeDownloadCount
+                )
+                sidebarFooterButton(
+                    title: AppTab.sources.title,
+                    systemImage: AppTab.sources.systemImage,
+                    destination: .sources,
+                    badgeCount: 0
+                )
+                sidebarFooterButton(
+                    title: AppTab.settings.title,
+                    systemImage: AppTab.settings.systemImage,
+                    destination: .settings,
+                    badgeCount: 0
+                )
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+        .background(.bar)
+    }
+
+    private func sidebarFooterButton(
+        title: String,
+        systemImage: String,
+        destination: SidebarDestination,
+        badgeCount: Int
+    ) -> some View {
+        let isSelected = environment.selectedDestination == destination
+
+        return Button {
+            environment.selectedDestination = destination
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.body.weight(isSelected ? .semibold : .regular))
+                    .frame(width: 24)
+                Text(title)
+                    .font(.body.weight(isSelected ? .semibold : .regular))
+                Spacer()
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(TaiyakuTheme.accent, in: Capsule())
+                }
+            }
+            .foregroundStyle(isSelected ? TaiyakuTheme.accent : .primary)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(TaiyakuTheme.accent.opacity(0.16))
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
     @ViewBuilder
-    private func detailView(for tab: AppTab) -> some View {
-        switch tab {
+    private func detailView(for destination: SidebarDestination) -> some View {
+        switch destination {
         case .library:
             LibraryView()
         case .downloads:
@@ -3259,6 +3694,14 @@ public struct RootNavigationView: View {
             SourcesView()
         case .settings:
             SettingsView()
+        }
+    }
+
+    private static func sidebarIcon(for kind: SourceKind) -> String {
+        switch kind {
+        case .taiyaku: return "books.vertical.fill"
+        case .opds: return "globe"
+        case .local: return "folder"
         }
     }
 }

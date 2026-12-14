@@ -1,0 +1,46 @@
+{
+  "valid": [
+    {
+      "origin": "https://taiyaku.example.com",
+      "key": "tyk_secret123",
+      "expectedURI": "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_secret123",
+      "expectedNormalizedURL": "https://taiyaku.example.com"
+    },
+    {
+      "origin": "https://taiyaku.example.com/",
+      "key": "tyk_root_slash",
+      "expectedURI": "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_root_slash",
+      "expectedNormalizedURL": "https://taiyaku.example.com"
+    },
+    {
+      "origin": "https://taiyaku.example.com///",
+      "key": "tyk_multi_slash",
+      "expectedURI": "taiyaku://connect?url=https%3A%2F%2Ftaiyaku.example.com&key=tyk_multi_slash",
+      "expectedNormalizedURL": "https://taiyaku.example.com"
+    },
+    {
+      "origin": "http://100.64.0.1:8484",
+      "key": "tyk_lan_42",
+      "expectedURI": "taiyaku://connect?url=http%3A%2F%2F100.64.0.1%3A8484&key=tyk_lan_42",
+      "expectedNormalizedURL": "http://100.64.0.1:8484"
+    },
+    {
+      "origin": "https://host.example/taiyaku/",
+      "key": "tyk_subpath+1/2",
+      "expectedURI": "taiyaku://connect?url=https%3A%2F%2Fhost.example%2Ftaiyaku&key=tyk_subpath%2B1%2F2",
+      "expectedNormalizedURL": "https://host.example/taiyaku"
+    }
+  ],
+  "invalid": [
+    { "raw": "taiyaku://connect?url=javascript%3Aalert(1)&key=tyk_secret123" },
+    { "raw": "taiyaku://connect?url=ftp%3A%2F%2Fhost&key=tyk_secret123" },
+    { "raw": "taiyaku://connect?url=host-without-scheme&key=tyk_secret123" },
+    { "raw": "taiyaku://connect?key=tyk_secret123" },
+    { "raw": "taiyaku://connect?url=https%3A%2F%2Fhost" },
+    { "raw": "taiyaku://connect?url=https%3A%2F%2Fhost&key=not_a_key" },
+    { "raw": "taiyaku://connect?url=https%3A%2F%2Fhost&key=tyk_" },
+    { "raw": "tyk_" },
+    { "raw": "https://taiyaku.example.com" },
+    { "raw": "   \n  " }
+  ]
+}

@@ -81,6 +81,21 @@ public enum LibraryMediaClassifier: Sendable {
         return false
     }
 
+    /// Returns `true` only when every item in `series` has hydrated media-kind metadata
+    /// and the scope contains both `.comic` and `.epub` items.
+    public static func shouldShowMediaFilterChips(
+        for series: [Series],
+        mediaKindsBySeriesID: [String: Set<MediaKind>]
+    ) -> Bool {
+        guard !series.isEmpty else { return false }
+        for item in series {
+            guard let kinds = mediaKindsBySeriesID[item.id], !kinds.isEmpty else {
+                return false
+            }
+        }
+        return hasBothMediaKinds(for: series, mediaKindsBySeriesID: mediaKindsBySeriesID)
+    }
+
     public static func matches(_ filter: LibraryMediaFilter, kinds: Set<MediaKind>) -> Bool {
         switch filter {
         case .all: return true
@@ -214,20 +229,144 @@ public enum VolumeProgressFormatter: Sendable {
     }
 }
 
+/// Canonical browse labels shared between Taiyaku web and iOS (`docs/contracts/browse-terminology.json`).
+public enum BrowseLabelFormatter: Sendable {
+    public static let sidebarHeading = "Libraries"
+
+    public static func tileSubtitle(for series: Series) -> String? {
+        switch series.itemKind {
+        case .book:
+            return series.editionCount > 1 ? "\(series.editionCount) editions" : "Book"
+        case .series:
+            guard series.volumeCount > 0 else { return nil }
+            return series.volumeCount == 1 ? "1 volume" : "\(series.volumeCount) volumes"
+        }
+    }
+
+    public static func gridCountSummary(for items: [Series]) -> String {
+        guard !items.isEmpty else { return "" }
+        if items.allSatisfy({ $0.itemKind == .book }) {
+            return items.count == 1 ? "1 book" : "\(items.count) books"
+        }
+        if items.allSatisfy({ $0.itemKind == .series }) {
+            return "\(items.count) series"
+        }
+        return items.count == 1 ? "1 item" : "\(items.count) items"
+    }
+
+    public static func seriesDetailVolumeCountText(
+        loadedCount: Int,
+        fallbackCount: Int,
+        isLoading: Bool
+    ) -> String? {
+        let resolved = (loadedCount == 0 && isLoading) ? fallbackCount : loadedCount
+        guard resolved > 0 else { return nil }
+        return resolved == 1 ? "1 volume" : "\(resolved) volumes"
+    }
+}
+
+/// Pure empty-state model separating active search/media filters from an empty library or source.
+public enum LibraryEmptyState: Equatable, Sendable {
+    case searchNoMatches(query: String)
+    case mediaFilterNoMatches
+    case emptyScope(isAllLibraries: Bool, canRefresh: Bool)
+
+    public static func resolve(
+        searchText: String,
+        activeScope: LibraryScope,
+        showMediaFilterChips: Bool,
+        selectedMediaFilter: LibraryMediaFilter,
+        canRefreshScope: Bool
+    ) -> LibraryEmptyState {
+        if !searchText.isEmpty {
+            return .searchNoMatches(query: searchText)
+        }
+        let hasActiveMediaFilter = showMediaFilterChips && selectedMediaFilter != .all
+        if hasActiveMediaFilter {
+            return .mediaFilterNoMatches
+        }
+        return .emptyScope(isAllLibraries: activeScope == .all, canRefresh: canRefreshScope)
+    }
+
+    public var title: String {
+        switch self {
+        case .searchNoMatches, .mediaFilterNoMatches:
+            return "No Matching Items"
+        case .emptyScope:
+            return "No Items Yet"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .searchNoMatches, .mediaFilterNoMatches:
+            return "magnifyingglass"
+        case .emptyScope:
+            return "book.closed"
+        }
+    }
+
+    public var message: String {
+        switch self {
+        case .searchNoMatches(let query):
+            return "No items match “\(query)”."
+        case .mediaFilterNoMatches:
+            return "No items match the selected filters."
+        case .emptyScope(let isAllLibraries, let canRefresh):
+            if isAllLibraries {
+                return "Pull down to refresh your sources or import local CBZ & EPUB volumes."
+            }
+            if canRefresh {
+                return "This library has no readable items yet. Pull down to refresh."
+            }
+            return "This library has no readable items yet."
+        }
+    }
+}
+
 #if canImport(UIKit)
+import DownloadEngine
 import SwiftUI
 import TaiyakuDesign
 
-/// Cover-first editorial library view featuring a Continue Reading shelf, source and media filter chips,
-/// and an adaptive grid of series tiles.
+/// Cover-first editorial library view featuring a Continue Reading shelf, library-scoped filter chips,
+/// media-type chips, and an adaptive grid of series and standalone book tiles.
 @MainActor
 public struct LibraryView: View {
+    private struct ScopeChipItem: Identifiable, Hashable {
+        let id: String
+        let title: String
+        let systemImage: String
+        let scope: LibraryScope
+    }
+
+    private struct BookPickerRequest: Identifiable {
+        let id = UUID()
+        let title: String
+        let subtitle: String?
+        let options: [EditionPickerOption]
+        let mode: EditionPickerSheet.Mode
+        let series: Series
+        let volume: Volume
+    }
+
+    private struct BrowseSnapshot {
+        let scopedSeries: [Series]
+        let scopedContinueReading: [Volume]
+        let showMediaFilterChips: Bool
+        let filteredContinueReading: [Volume]
+        let filteredSeries: [Series]
+    }
+
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(AppEnvironment.self) private var environment
 
-    @State private var selectedSourceID: String?
     @State private var selectedMediaFilter: LibraryMediaFilter = .all
     @State private var mediaKindsBySeriesID: [String: Set<MediaKind>] = [:]
+    @State private var standaloneVolumesBySeriesID: [String: Volume] = [:]
     @State private var searchText = ""
+    @State private var bookPickerRequest: BookPickerRequest?
+    @State private var activeBookModalID: UUID?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 122, maximum: 172), spacing: 14, alignment: .top),
@@ -235,24 +374,70 @@ public struct LibraryView: View {
 
     public init() {}
 
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private var activeScope: LibraryScope {
+        environment.selectedLibraryScope
+    }
+
+    private var activeTaiyakuLibraryID: String? {
+        if case .taiyakuLibrary(_, let libraryID) = activeScope {
+            return libraryID
+        }
+        return nil
+    }
+
+    private var activeScopeTitle: String {
+        switch activeScope {
+        case .all:
+            return BrowseLabelFormatter.sidebarHeading
+        case .taiyakuLibrary(_, let libraryID):
+            return environment.taiyakuLibrary(id: libraryID)?.name ?? BrowseLabelFormatter.sidebarHeading
+        case .source(let sourceID):
+            return environment.source(id: sourceID)?.name ?? BrowseLabelFormatter.sidebarHeading
+        }
+    }
+
+    private var navigationTitleText: String {
+        isRegularWidth ? activeScopeTitle : "Library"
+    }
+
+    private var canRefreshCurrentScope: Bool {
+        switch activeScope {
+        case .all:
+            return environment.sources.contains { $0.kind != .local }
+        case .taiyakuLibrary(let sourceID, _), .source(let sourceID):
+            guard let source = environment.source(id: sourceID) else { return false }
+            return source.kind != .local
+        }
+    }
+
     public var body: some View {
+        let snapshot = buildSnapshot()
+
         Group {
             if environment.sources.isEmpty && environment.series.isEmpty {
                 emptyNoSourcesView
             } else {
-                libraryScrollView
+                libraryScrollView(snapshot: snapshot)
             }
         }
-        .navigationTitle("Library")
+        .navigationTitle(navigationTitleText)
         .navigationDestination(for: Series.self) { series in
-            SeriesDetailView(series: series)
+            SeriesDetailView(series: series, taiyakuLibraryID: activeTaiyakuLibraryID)
         }
-        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search series")
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "Search library"
+        )
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     Task {
-                        await environment.refreshAllSources()
+                        await environment.refreshCurrentScope()
                     }
                 } label: {
                     if environment.isRefreshing {
@@ -262,35 +447,51 @@ public struct LibraryView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
-                .disabled(environment.isRefreshing || environment.sources.allSatisfy { $0.kind == .local })
+                .disabled(environment.isRefreshing || !canRefreshCurrentScope)
                 .accessibilityLabel("Refresh Library")
             }
         }
-        .onChange(of: environment.sources) { _, newSources in
-            if let selectedSourceID, !newSources.contains(where: { $0.id == selectedSourceID }) {
-                self.selectedSourceID = nil
+        .coordinatedChildSheet(
+            item: $bookPickerRequest,
+            activeModalID: $activeBookModalID,
+            environment: environment
+        ) { request in
+            EditionPickerSheet(
+                title: request.title,
+                subtitle: request.subtitle,
+                options: request.options,
+                mode: request.mode,
+                onConfirmDownload: { selectedKeys in
+                    enqueueSelectedBookKeys(selectedKeys, for: request.volume)
+                },
+                onSelectForReader: { selectedKey in
+                    environment.openStandaloneBook(series: request.series, editionKey: selectedKey)
+                }
+            )
+        }
+        .onChange(of: snapshot.showMediaFilterChips) { _, shouldShow in
+            if !shouldShow && selectedMediaFilter != .all {
+                selectedMediaFilter = .all
             }
         }
         .task(id: environment.dataVersion) {
-            refreshMediaKinds()
+            refreshCachedMetadata()
         }
     }
 
     // MARK: - Filtered Collections
 
-    private var hasBothMediaKinds: Bool {
-        LibraryMediaClassifier.hasBothMediaKinds(
-            for: environment.series,
+    private func buildSnapshot() -> BrowseSnapshot {
+        let scopedSeries = environment.scopedSeries(for: activeScope)
+        let scopedContinueReading = environment.scopedContinueReading(for: activeScope)
+        let showMediaChips = LibraryMediaClassifier.shouldShowMediaFilterChips(
+            for: scopedSeries,
             mediaKindsBySeriesID: mediaKindsBySeriesID
         )
-    }
+        let effectiveMediaFilter = showMediaChips ? selectedMediaFilter : .all
 
-    private var filteredContinueReading: [Volume] {
-        environment.continueReading.filter { volume in
-            if let selectedSourceID, volume.sourceID != selectedSourceID {
-                return false
-            }
-            if hasBothMediaKinds && !LibraryMediaClassifier.matches(selectedMediaFilter, volume: volume) {
+        let filteredContinueReading = scopedContinueReading.filter { volume in
+            if showMediaChips && !LibraryMediaClassifier.matches(effectiveMediaFilter, volume: volume) {
                 return false
             }
             if !searchText.isEmpty {
@@ -298,16 +499,11 @@ public struct LibraryView: View {
             }
             return true
         }
-    }
 
-    private var filteredSeries: [Series] {
-        environment.series.filter { item in
-            if let selectedSourceID, item.sourceID != selectedSourceID {
-                return false
-            }
-            if hasBothMediaKinds && selectedMediaFilter != .all {
+        let filteredSeries = scopedSeries.filter { item in
+            if showMediaChips && effectiveMediaFilter != .all {
                 let kinds = mediaKindsBySeriesID[item.id] ?? []
-                if !LibraryMediaClassifier.matches(selectedMediaFilter, kinds: kinds) {
+                if !LibraryMediaClassifier.matches(effectiveMediaFilter, kinds: kinds) {
                     return false
                 }
             }
@@ -316,32 +512,97 @@ public struct LibraryView: View {
             }
             return true
         }
+
+        return BrowseSnapshot(
+            scopedSeries: scopedSeries,
+            scopedContinueReading: scopedContinueReading,
+            showMediaFilterChips: showMediaChips,
+            filteredContinueReading: filteredContinueReading,
+            filteredSeries: filteredSeries
+        )
+    }
+
+    private var compactScopeChips: [ScopeChipItem] {
+        var sourceIDsByLibraryName: [String: Set<String>] = [:]
+        for source in environment.sources where source.kind == .taiyaku {
+            for library in environment.taiyakuLibraries(for: source.id) {
+                sourceIDsByLibraryName[library.name.lowercased(), default: []].insert(source.id)
+            }
+        }
+
+        var chips: [ScopeChipItem] = [
+            ScopeChipItem(
+                id: "scope:all",
+                title: "All",
+                systemImage: "square.grid.2x2",
+                scope: .all
+            ),
+        ]
+
+        for source in environment.sources {
+            if source.kind == .taiyaku {
+                let libraries = environment.taiyakuLibraries(for: source.id)
+                if !libraries.isEmpty {
+                    for library in libraries {
+                        let isDuplicateAcrossSources =
+                            (sourceIDsByLibraryName[library.name.lowercased()]?.count ?? 0) > 1
+                        let chipTitle = isDuplicateAcrossSources
+                            ? "\(library.name) (\(source.name))"
+                            : library.name
+                        chips.append(
+                            ScopeChipItem(
+                                id: "scope:taiyaku:\(source.id):\(library.id)",
+                                title: chipTitle,
+                                systemImage: "books.vertical.fill",
+                                scope: .taiyakuLibrary(sourceID: source.id, libraryID: library.id)
+                            )
+                        )
+                    }
+                    continue
+                }
+            }
+            chips.append(
+                ScopeChipItem(
+                    id: "scope:source:\(source.id)",
+                    title: source.name,
+                    systemImage: Self.icon(for: source.kind),
+                    scope: .source(sourceID: source.id)
+                )
+            )
+        }
+
+        return chips
     }
 
     // MARK: - Main Content
 
-    private var libraryScrollView: some View {
-        ScrollView {
+    private func libraryScrollView(snapshot: BrowseSnapshot) -> some View {
+        let showCompactScopeBar = !isRegularWidth && !environment.sources.isEmpty
+
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                if !filteredContinueReading.isEmpty && searchText.isEmpty {
-                    continueReadingSection
+                if !snapshot.filteredContinueReading.isEmpty && searchText.isEmpty {
+                    continueReadingSection(volumes: snapshot.filteredContinueReading)
                 }
 
-                if !environment.sources.isEmpty || hasBothMediaKinds {
+                if showCompactScopeBar || snapshot.showMediaFilterChips {
                     VStack(alignment: .leading, spacing: 10) {
-                        if !environment.sources.isEmpty {
-                            sourceFilterBar
+                        if showCompactScopeBar {
+                            scopeFilterBar
                         }
-                        if hasBothMediaKinds {
+                        if snapshot.showMediaFilterChips {
                             mediaFilterBar
                         }
                     }
                 }
 
-                if filteredSeries.isEmpty {
-                    filteredEmptyView
+                if snapshot.filteredSeries.isEmpty {
+                    filteredEmptyView(showMediaFilterChips: snapshot.showMediaFilterChips)
                 } else {
-                    seriesGridSection
+                    seriesGridSection(
+                        items: snapshot.filteredSeries,
+                        showMediaFilterChips: snapshot.showMediaFilterChips
+                    )
                 }
             }
             .padding(.top, 8)
@@ -349,19 +610,19 @@ public struct LibraryView: View {
         }
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
-            await environment.refreshAllSources()
+            await environment.refreshCurrentScope()
         }
     }
 
     // MARK: - Continue Reading
 
-    private var continueReadingSection: some View {
+    private func continueReadingSection(volumes: [Volume]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Continue Reading")
                     .font(.title3.weight(.bold))
                 Spacer()
-                Text("\(filteredContinueReading.count)")
+                Text("\(volumes.count)")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -369,7 +630,7 @@ public struct LibraryView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(filteredContinueReading) { volume in
+                    ForEach(volumes) { volume in
                         ContinueReadingCard(
                             volume: volume,
                             coverURL: environment.preferredCoverURL(for: volume),
@@ -389,28 +650,18 @@ public struct LibraryView: View {
 
     // MARK: - Filter Chips
 
-    private var sourceFilterBar: some View {
+    private var scopeFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             TaiyakuGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
-                    FilterChip(
-                        title: "All",
-                        systemImage: "square.grid.2x2",
-                        isSelected: selectedSourceID == nil
-                    ) {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            selectedSourceID = nil
-                        }
-                    }
-
-                    ForEach(environment.sources) { source in
+                    ForEach(compactScopeChips) { chip in
                         FilterChip(
-                            title: source.name,
-                            systemImage: Self.icon(for: source.kind),
-                            isSelected: selectedSourceID == source.id
+                            title: chip.title,
+                            systemImage: chip.systemImage,
+                            isSelected: activeScope == chip.scope
                         ) {
                             withAnimation(.easeInOut(duration: 0.15)) {
-                                selectedSourceID = source.id
+                                environment.selectedLibraryScope = chip.scope
                             }
                         }
                     }
@@ -445,47 +696,256 @@ public struct LibraryView: View {
 
     // MARK: - Series Grid
 
-    private var seriesGridSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private func seriesGridSection(items: [Series], showMediaFilterChips: Bool) -> some View {
+        let countSummary = BrowseLabelFormatter.gridCountSummary(for: items)
+        let showSourceSuffix = activeScope == .all && environment.sources.count > 1
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(sectionHeading)
+                Text(sectionHeading(showMediaFilterChips: showMediaFilterChips))
                     .font(.title3.weight(.bold))
                 Spacer()
-                Text("\(filteredSeries.count) series")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if !countSummary.isEmpty {
+                    Text(countSummary)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 16)
 
             LazyVGrid(columns: gridColumns, spacing: 18) {
-                ForEach(filteredSeries) { item in
-                    NavigationLink(value: item) {
-                        SeriesGridTile(
-                            series: item,
-                            authHeader: environment.authHeader(for: item.sourceID),
-                            sourceName: selectedSourceID == nil && environment.sources.count > 1
-                                ? environment.source(id: item.sourceID)?.name
-                                : nil
-                        )
+                ForEach(items) { item in
+                    let sourceName = showSourceSuffix
+                        ? environment.source(id: item.sourceID)?.name
+                        : nil
+
+                    if item.itemKind == .book {
+                        let standaloneVolume = resolvedStandaloneVolume(for: item)
+                        let bookCoverURL = standaloneVolume.flatMap {
+                            environment.preferredCoverURL(for: $0)
+                        } ?? item.coverURL
+                        Button {
+                            environment.openStandaloneBook(series: item)
+                        } label: {
+                            SeriesGridTile(
+                                series: item,
+                                coverURL: bookCoverURL,
+                                authHeader: environment.authHeader(for: item.sourceID),
+                                sourceName: sourceName,
+                                isOffline: isStandaloneBookOffline(standaloneVolume)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            standaloneBookContextMenu(for: item)
+                        }
+                    } else {
+                        NavigationLink(value: item) {
+                            SeriesGridTile(
+                                series: item,
+                                coverURL: item.coverURL,
+                                authHeader: environment.authHeader(for: item.sourceID),
+                                sourceName: sourceName,
+                                isOffline: false
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)
         }
     }
 
-    private var sectionHeading: String {
-        if let selectedSourceID, let source = environment.source(id: selectedSourceID) {
-            if hasBothMediaKinds && selectedMediaFilter != .all {
-                return "\(source.name) · \(selectedMediaFilter.title)"
+    private func sectionHeading(showMediaFilterChips: Bool) -> String {
+        switch activeScope {
+        case .all:
+            if showMediaFilterChips && selectedMediaFilter != .all {
+                return selectedMediaFilter.headingTitle
             }
-            return source.name
+            return "All Libraries"
+        case .taiyakuLibrary, .source:
+            if showMediaFilterChips && selectedMediaFilter != .all {
+                return "\(activeScopeTitle) · \(selectedMediaFilter.title)"
+            }
+            return activeScopeTitle
         }
-        if hasBothMediaKinds && selectedMediaFilter != .all {
-            return selectedMediaFilter.headingTitle
+    }
+
+    // MARK: - Standalone Book Actions
+
+    private func resolvedStandaloneVolume(for item: Series) -> Volume? {
+        if let cached = standaloneVolumesBySeriesID[item.id] {
+            return cached
         }
-        return "All Series"
+        return loadStandaloneVolumeFromStore(for: item)
+    }
+
+    private func loadStandaloneVolumeFromStore(for item: Series) -> Volume? {
+        if let volumeID = item.standaloneVolumeID,
+           let direct = try? environment.catalogStore.fetchVolume(id: volumeID, includeEPUB: true)
+        {
+            return direct
+        }
+        return (try? environment.catalogStore.fetchVolumes(seriesID: item.id, includeEPUB: true))?.first
+    }
+
+    private func availableEditions(for volume: Volume) -> [Edition] {
+        environment.effectiveEditions(for: volume).filter {
+            $0.mediaKind == .comic || $0.mediaKind == .epub
+        }
+    }
+
+    private func isStandaloneBookOffline(_ volume: Volume?) -> Bool {
+        guard let volume else { return false }
+        return availableEditions(for: volume).contains {
+            environment.isEditionAvailableOffline(volume: volume, edition: $0)
+        }
+    }
+
+    @ViewBuilder
+    private func standaloneBookContextMenu(for item: Series) -> some View {
+        let volume = resolvedStandaloneVolume(for: item)
+        let editions = volume.map { availableEditions(for: $0) } ?? []
+        let canDownloadRemote = environment.source(id: item.sourceID)?.kind != .local
+
+        Button {
+            environment.openStandaloneBook(series: item)
+        } label: {
+            Label(volume?.progress != nil ? "Continue Reading" : "Read", systemImage: "book.fill")
+        }
+
+        if let volume {
+            if editions.count > 1 {
+                Button {
+                    presentBookEditionReaderPicker(for: item, volume: volume, editions: editions)
+                } label: {
+                    Label("Choose Edition", systemImage: "books.vertical")
+                }
+            }
+
+            let downloadable = editions.filter {
+                !environment.isEditionAvailableOffline(volume: volume, edition: $0)
+            }
+            if canDownloadRemote && !downloadable.isEmpty {
+                Button {
+                    requestStandaloneBookDownload(series: item, volume: volume, editions: editions)
+                } label: {
+                    Label("Download", systemImage: "arrow.down.circle")
+                }
+            }
+
+            let downloaded = editions.filter { $0.downloadState.isCompleted }
+            if !downloaded.isEmpty {
+                Button(role: .destructive) {
+                    for edition in downloaded {
+                        try? environment.deleteDownload(
+                            sourceID: volume.sourceID,
+                            volumeID: volume.id,
+                            editionKey: edition.key
+                        )
+                    }
+                    refreshCachedMetadata()
+                } label: {
+                    Label("Remove Download", systemImage: "trash")
+                }
+            }
+
+            Divider()
+
+            if volume.progress?.isCompleted == true {
+                Button {
+                    environment.markVolume(volume, completed: false)
+                    refreshCachedMetadata()
+                } label: {
+                    Label("Mark as Unread", systemImage: "circle")
+                }
+            } else {
+                Button {
+                    environment.markVolume(volume, completed: true)
+                    refreshCachedMetadata()
+                } label: {
+                    Label("Mark as Read", systemImage: "checkmark.circle")
+                }
+            }
+        }
+    }
+
+    private func presentBookEditionReaderPicker(for item: Series, volume: Volume, editions: [Edition]) {
+        let options = editions.map { edition in
+            EditionPickerOption(
+                key: edition.key,
+                label: edition.label,
+                subtitle: editionOptionSubtitle(for: edition),
+                isDefault: edition.isDefault,
+                isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
+            )
+        }
+        bookPickerRequest = BookPickerRequest(
+            title: item.title,
+            subtitle: "Choose an edition to read.",
+            options: options,
+            mode: .openReader(activeEditionKey: volume.progress?.editionKey),
+            series: item,
+            volume: volume
+        )
+    }
+
+    private func requestStandaloneBookDownload(series: Series, volume: Volume, editions: [Edition]) {
+        let decision = EditionDownloadPlanner.resolveEditions(
+            for: volume,
+            editions: editions,
+            activeEditionKey: volume.progress?.editionKey,
+            policy: environment.preferences.multiEditionDownloadPolicy
+        )
+        switch decision {
+        case .enqueue(let targets):
+            do {
+                try environment.enqueueDownload(volume: volume, editions: targets)
+            } catch {
+                environment.lastErrorMessage = error.localizedDescription
+            }
+        case .needsUserSelection(let choices):
+            let options = choices.map { edition in
+                EditionPickerOption(
+                    key: edition.key,
+                    label: edition.label,
+                    subtitle: editionOptionSubtitle(for: edition),
+                    isDefault: edition.isDefault,
+                    isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
+                )
+            }
+            bookPickerRequest = BookPickerRequest(
+                title: series.title,
+                subtitle: "Choose which edition(s) to download for offline reading.",
+                options: options,
+                mode: .download,
+                series: series,
+                volume: volume
+            )
+        }
+    }
+
+    private func enqueueSelectedBookKeys(_ selectedKeys: [String], for volume: Volume) {
+        let keySet = Set(selectedKeys)
+        let editions = availableEditions(for: volume)
+        let matching = editions.filter { keySet.contains($0.key) }
+        do {
+            if !matching.isEmpty {
+                try environment.enqueueDownload(volume: volume, editions: matching)
+            } else if editions.count == 1 {
+                try environment.enqueueDownload(volume: volume, editions: editions)
+            }
+        } catch {
+            environment.lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func editionOptionSubtitle(for edition: Edition) -> String? {
+        if edition.mediaKind == .epub {
+            return edition.label.caseInsensitiveCompare("EPUB") == .orderedSame ? nil : "EPUB"
+        }
+        return edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil
     }
 
     // MARK: - Empty States
@@ -508,52 +968,64 @@ public struct LibraryView: View {
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
     }
 
-    private var filteredEmptyView: some View {
-        let hasActiveFilters = selectedSourceID != nil || (hasBothMediaKinds && selectedMediaFilter != .all)
+    private func filteredEmptyView(showMediaFilterChips: Bool) -> some View {
+        let state = LibraryEmptyState.resolve(
+            searchText: searchText,
+            activeScope: activeScope,
+            showMediaFilterChips: showMediaFilterChips,
+            selectedMediaFilter: selectedMediaFilter,
+            canRefreshScope: canRefreshCurrentScope
+        )
 
         return ContentUnavailableView {
-            Label(
-                searchText.isEmpty && !hasActiveFilters ? "No Series Yet" : "No Matching Series",
-                systemImage: searchText.isEmpty && !hasActiveFilters ? "book.closed" : "magnifyingglass"
-            )
+            Label(state.title, systemImage: state.systemImage)
         } description: {
-            if !searchText.isEmpty {
-                Text("No series match “\(searchText)”.")
-            } else if hasActiveFilters {
-                Text("No series match the selected filters.")
-            } else {
-                Text("Pull down to refresh your sources or import local CBZ & EPUB volumes.")
-            }
+            Text(state.message)
         } actions: {
-            if !searchText.isEmpty {
+            switch state {
+            case .searchNoMatches:
                 Button("Clear Search") {
                     searchText = ""
                 }
                 .taiyakuGlassButtonStyle(prominent: false)
-            } else if hasActiveFilters {
+            case .mediaFilterNoMatches:
                 Button("Clear Filters") {
-                    selectedSourceID = nil
                     selectedMediaFilter = .all
                 }
                 .taiyakuGlassButtonStyle(prominent: false)
-            } else {
-                Button("Refresh Sources") {
-                    Task {
-                        await environment.refreshAllSources()
+            case .emptyScope(_, let canRefresh):
+                if canRefresh {
+                    Button("Refresh") {
+                        Task {
+                            await environment.refreshCurrentScope()
+                        }
                     }
+                    .taiyakuGlassButtonStyle(prominent: false)
+                    .disabled(environment.isRefreshing)
                 }
-                .taiyakuGlassButtonStyle(prominent: false)
             }
         }
         .padding(.top, 36)
     }
 
-    private func refreshMediaKinds() {
+    private func refreshCachedMetadata() {
         mediaKindsBySeriesID = LibraryMediaClassifier.loadMediaKindsBySeriesID(
             for: environment.series,
             catalogStore: environment.catalogStore
         )
-        if !hasBothMediaKinds {
+        var bookVolumes: [String: Volume] = [:]
+        for item in environment.series where item.itemKind == .book {
+            if let volume = loadStandaloneVolumeFromStore(for: item) {
+                bookVolumes[item.id] = volume
+            }
+        }
+        standaloneVolumesBySeriesID = bookVolumes
+
+        let scoped = environment.scopedSeries(for: activeScope)
+        if !LibraryMediaClassifier.shouldShowMediaFilterChips(
+            for: scoped,
+            mediaKindsBySeriesID: mediaKindsBySeriesID
+        ) {
             selectedMediaFilter = .all
         }
     }
@@ -629,13 +1101,15 @@ private struct ContinueReadingCard: View {
                     Text(volume.title)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .lineLimit(2)
+                        .lineLimit(2, reservesSpace: true)
                         .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
 
                     if !progressCaption.isEmpty {
                         Text(progressCaption)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 .frame(width: 112, alignment: .leading)
@@ -695,49 +1169,68 @@ private struct FilterChip: View {
 @MainActor
 private struct SeriesGridTile: View {
     let series: Series
+    let coverURL: URL?
     let authHeader: String?
     let sourceName: String?
+    let isOffline: Bool
 
     var body: some View {
+        let subtitle = BrowseLabelFormatter.tileSubtitle(for: series)
+
         VStack(alignment: .leading, spacing: 7) {
             AuthenticatedCoverImage(
-                url: series.coverURL,
+                url: coverURL ?? series.coverURL,
                 authHeader: authHeader,
                 title: series.title,
                 cornerRadius: TaiyakuTheme.cardCornerRadius
             )
             .overlay(alignment: .topTrailing) {
-                if series.unreadCount > 0 {
-                    Text("\(series.unreadCount)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .taiyakuCoverBadge(in: Capsule())
-                        .padding(6)
+                if isOffline || series.unreadCount > 0 {
+                    HStack(spacing: 4) {
+                        if isOffline {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white, Color.green)
+                        }
+                        if series.unreadCount > 0 {
+                            Text("\(series.unreadCount)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.55), radius: 1.5, y: 0.5)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .taiyakuCoverBadge(in: Capsule())
+                        }
+                    }
+                    .padding(6)
                 }
             }
             .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(series.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(2, reservesSpace: true)
                     .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
 
                 HStack(spacing: 4) {
-                    Text(series.volumeCount == 1 ? "1 vol" : "\(series.volumeCount) vols")
-                        .monospacedDigit()
+                    if let subtitle {
+                        Text(subtitle)
+                            .monospacedDigit()
+                    }
                     if let sourceName {
-                        Text("·")
+                        if subtitle != nil {
+                            Text("·")
+                        }
                         Text(sourceName)
                             .lineLimit(1)
                     }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

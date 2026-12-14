@@ -152,6 +152,120 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v5_taiyaku_libraries_and_item_metadata") { db in
+            let seriesColumns = Set(try db.columns(in: "series").map(\.name))
+            if !seriesColumns.contains("itemKind") {
+                try db.alter(table: "series") { t in
+                    t.add(column: "itemKind", .text).notNull().defaults(to: "series")
+                }
+            }
+            if !seriesColumns.contains("editionCount") {
+                try db.alter(table: "series") { t in
+                    t.add(column: "editionCount", .integer).notNull().defaults(to: 1)
+                }
+            }
+            if !seriesColumns.contains("standaloneVolumeID") {
+                try db.alter(table: "series") { t in
+                    t.add(column: "standaloneVolumeID", .text)
+                }
+            }
+
+            try db.execute(sql: """
+                UPDATE series
+                SET
+                    itemKind = 'book',
+                    standaloneVolumeID = (
+                        SELECT v.id
+                        FROM volumes v
+                        WHERE v.seriesID = series.id
+                        ORDER BY v.id ASC
+                        LIMIT 1
+                    ),
+                    editionCount = MAX(
+                        1,
+                        (
+                            SELECT COUNT(*)
+                            FROM editions e
+                            INNER JOIN volumes v ON v.id = e.volumeID
+                            WHERE v.seriesID = series.id
+                        )
+                    )
+                WHERE
+                    id LIKE '%:unfiled:%'
+                    OR id LIKE '%:standalone:%'
+                    OR (
+                        sourceID IN (SELECT id FROM sources WHERE kind = 'local')
+                        AND volumeCount = 1
+                        AND (SELECT COUNT(*) FROM volumes v WHERE v.seriesID = series.id) = 1
+                    )
+                """)
+
+            try db.create(table: "taiyaku_libraries", options: [.ifNotExists]) { t in
+                t.primaryKey("id", .text).notNull()
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.column("remoteID", .integer).notNull()
+                t.column("name", .text).notNull()
+                t.column("scanned", .boolean).notNull().defaults(to: false)
+                t.column("sortOrder", .integer).notNull().defaults(to: 0)
+            }
+            try db.create(
+                index: "idx_taiyaku_libraries_source_remote",
+                on: "taiyaku_libraries",
+                columns: ["sourceID", "remoteID"],
+                unique: true,
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_taiyaku_libraries_sourceID",
+                on: "taiyaku_libraries",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "taiyaku_library_series", options: [.ifNotExists]) { t in
+                t.column("libraryID", .text).notNull().references("taiyaku_libraries", onDelete: .cascade)
+                t.column("seriesID", .text).notNull().references("series", onDelete: .cascade)
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.column("coverURL", .text)
+                t.column("volumeCount", .integer).notNull().defaults(to: 0)
+                t.column("editionCount", .integer).notNull().defaults(to: 1)
+                t.column("unreadCount", .integer).notNull().defaults(to: 0)
+                t.column("sortOrder", .integer).notNull().defaults(to: 0)
+                t.primaryKey(["libraryID", "seriesID"])
+            }
+            try db.create(
+                index: "idx_taiyaku_library_series_seriesID",
+                on: "taiyaku_library_series",
+                columns: ["seriesID"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_taiyaku_library_series_sourceID",
+                on: "taiyaku_library_series",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+
+            try db.create(table: "taiyaku_library_volumes", options: [.ifNotExists]) { t in
+                t.column("libraryID", .text).notNull().references("taiyaku_libraries", onDelete: .cascade)
+                t.column("volumeID", .text).notNull().references("volumes", onDelete: .cascade)
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.primaryKey(["libraryID", "volumeID"])
+            }
+            try db.create(
+                index: "idx_taiyaku_library_volumes_volumeID",
+                on: "taiyaku_library_volumes",
+                columns: ["volumeID"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_taiyaku_library_volumes_sourceID",
+                on: "taiyaku_library_volumes",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }

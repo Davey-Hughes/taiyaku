@@ -1,0 +1,18 @@
+{
+  "sidebarHeading": "Libraries",
+  "seriesVolumeCounts": [
+    { "count": 1, "expected": "1 volume" },
+    { "count": 42, "expected": "42 volumes" }
+  ],
+  "bookEditionCounts": [
+    { "count": 1, "expected": "Book" },
+    { "count": 2, "expected": "2 editions" },
+    { "count": 3, "expected": "3 editions" }
+  ],
+  "volumeNumbers": [
+    { "volume": 0, "end": null, "expected": "Vol. 0" },
+    { "volume": 3, "end": null, "expected": "Vol. 3" },
+    { "volume": 1.5, "end": null, "expected": "Vol. 1.5" },
+    { "volume": 1, "end": 3, "expected": "Vol. 1–3" }
+  ]
+}

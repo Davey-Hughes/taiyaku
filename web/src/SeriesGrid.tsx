@@ -1,26 +1,12 @@
 import { useId, useRef } from 'react'
 import { Link } from 'react-router'
 import { coverSizeOf, keepsApart, useBrowsePrefs } from './browseModule'
+import { editionCount, volumeCount } from './browseTerminology'
 import { Cover } from './Cover'
-import {
-  firstScreenCovers,
-  narrowedTo,
-  type Tile,
-  type WorkCard,
-} from './library'
+import { firstScreenCovers, narrowedTo, type Tile } from './library'
 import { useReseat } from './reseat'
 import type { PanelState } from './volumePanel'
 import { SeveralEditions, VolumeTile } from './VolumeTile'
-
-/** "42 volumes", "1 volume": a series' `works`, as its tile says it. */
-function volumeCount(works: number): string {
-  return works === 1 ? '1 volume' : `${works} volumes`
-}
-
-/** "Book", or "2 editions": the editions of a book this caller sees. */
-function editionCount(w: WorkCard): string {
-  return w.editions.length > 1 ? `${w.editions.length} editions` : 'Book'
-}
 
 /**
  * The library's tiles: a series as a stack of covers, and a work in no
@@ -139,7 +125,7 @@ function TileList({
               shown={w.editions.find((e) => e.key === w.opens) ?? w.editions[0]}
               eager={eager}
               state={state}
-              meta={editionCount(w)}
+              meta={editionCount(w.editions.length)}
             />
           )
         }

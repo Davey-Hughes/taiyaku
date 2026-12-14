@@ -34,3 +34,38 @@ impl EndObservation {
             .transpose()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::EndObservation;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct EpubRevisionVector {
+        sha256: String,
+        pages: u32,
+        expected: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProgressProtocolContract {
+        epub_revisions: Vec<EpubRevisionVector>,
+    }
+
+    #[test]
+    fn epub_revision_matches_cross_client_contract() {
+        let contract: ProgressProtocolContract = serde_json::from_str(include_str!(
+            "../../../docs/contracts/progress-protocol.json"
+        ))
+        .expect("valid progress-protocol contract JSON");
+        assert!(!contract.epub_revisions.is_empty());
+
+        for vector in contract.epub_revisions {
+            assert_eq!(
+                EndObservation::epub_revision(&vector.sha256, vector.pages),
+                vector.expected
+            );
+        }
+    }
+}
