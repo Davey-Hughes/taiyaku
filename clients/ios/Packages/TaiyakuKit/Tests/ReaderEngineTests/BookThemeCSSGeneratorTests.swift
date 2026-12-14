@@ -77,6 +77,80 @@ struct BookThemeCSSGeneratorTests {
         #expect(css.contains("height: auto !important"))
     }
 
+    @Test func testHorizontalCSSForcesHorizontalWritingModeAndLogicalHR() {
+        let prefs = BookReaderPreferences(
+            layoutMode: .paged,
+            overridePublisherColors: true,
+            showFurigana: true
+        )
+        let metrics = BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44)
+        let css = BookThemeCSSGenerator.makeCSS(preferences: prefs, metrics: metrics, isVertical: false)
+
+        #expect(css.contains("writing-mode: horizontal-tb !important"))
+        #expect(css.contains("-webkit-writing-mode: horizontal-tb !important"))
+        #expect(css.contains("border-block-start: 1px solid"))
+        #expect(!css.contains("border-top: 1px solid"))
+        #expect(css.contains("ruby rt"))
+        #expect(css.contains("user-select: none !important"))
+        #expect(css.contains("-webkit-user-select: none !important"))
+        #expect(!css.contains("ruby rt, ruby rp { display: none"))
+    }
+
+    @Test func testShowFuriganaFalseHidesRubyRTAndRPInBothModes() {
+        let prefs = BookReaderPreferences(layoutMode: .paged, showFurigana: false)
+        let metrics = BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44)
+
+        let horizontalCSS = BookThemeCSSGenerator.makeCSS(preferences: prefs, metrics: metrics, isVertical: false)
+        let verticalCSS = BookThemeCSSGenerator.makeCSS(preferences: prefs, metrics: metrics, isVertical: true)
+
+        #expect(horizontalCSS.contains("ruby rt, ruby rp { display: none !important; }"))
+        #expect(verticalCSS.contains("ruby rt, ruby rp { display: none !important; }"))
+    }
+
+    @Test func testVerticalPagedSingleAndTwoColumnCSS() {
+        let phonePrefs = BookReaderPreferences(
+            marginSize: .normal,
+            layoutMode: .paged,
+            twoColumnOnWideScreens: true
+        )
+        let phoneMetrics = BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44)
+        let phoneCSS = BookThemeCSSGenerator.makeCSS(preferences: phonePrefs, metrics: phoneMetrics, isVertical: true)
+
+        #expect(phoneCSS.contains("writing-mode: vertical-rl !important"))
+        #expect(phoneCSS.contains("text-orientation: mixed !important"))
+        #expect(phoneCSS.contains("-webkit-column-axis: horizontal !important"))
+        #expect(phoneCSS.contains("column-count: 1 !important"))
+        #expect(phoneCSS.contains("width: 390.00px !important"))
+        #expect(phoneCSS.contains("column-gap: 48.00px !important"))
+        #expect(phoneCSS.contains("position: relative !important"))
+        #expect(phoneCSS.contains(".\(BookThemeCSSGenerator.uprightClassName)"))
+        #expect(phoneCSS.contains("text-combine-upright: all !important"))
+
+        let ipadPrefs = BookReaderPreferences(
+            marginSize: .wide,
+            layoutMode: .paged,
+            twoColumnOnWideScreens: true
+        )
+        let ipadMetrics = BookViewportMetrics(width: 1024, height: 768, topInset: 48, bottomInset: 40)
+        let ipadCSS = BookThemeCSSGenerator.makeCSS(preferences: ipadPrefs, metrics: ipadMetrics, isVertical: true)
+
+        #expect(ipadCSS.contains("width: 512.00px !important"))
+        #expect(ipadCSS.contains("column-gap: 76.00px !important"))
+        #expect(ipadCSS.contains("max-block-size: 436.00px !important"))
+    }
+
+    @Test func testVerticalScrollCSSOmitsHTMLOverflowXAutoAndDisablesColumns() {
+        let prefs = BookReaderPreferences(layoutMode: .scroll)
+        let metrics = BookViewportMetrics(width: 1024, height: 768, topInset: 48, bottomInset: 40)
+        let css = BookThemeCSSGenerator.makeCSS(preferences: prefs, metrics: metrics, isVertical: true)
+
+        #expect(css.contains("writing-mode: vertical-rl !important"))
+        #expect(css.contains("height: 768.00px !important"))
+        #expect(css.contains("overflow-y: hidden !important"))
+        #expect(css.contains("column-count: auto !important"))
+        #expect(!css.contains("overflow-x: auto"))
+    }
+
     @Test func testInjectsStyleAndScriptIntoXHTMLWithoutBreakingXMLDeclaration() {
         let xhtml = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -144,12 +218,17 @@ struct BookThemeCSSGeneratorTests {
         prefs.fontSize = .nan
         prefs.lineSpacing = .infinity
         let css = BookThemeCSSGenerator.makeCSS(preferences: prefs, metrics: metrics)
-        let script = BookThemeCSSGenerator.makeBridgeScript(viewportWidth: .nan, isPaged: true)
+        let script = BookThemeCSSGenerator.makeBridgeScript(
+            viewportWidth: .nan,
+            viewportHeight: .infinity,
+            isPaged: true
+        )
         #expect(css.contains("font-size: 18.0px !important"))
         #expect(css.contains("line-height: 1.50 !important"))
         #expect(!css.lowercased().contains("nanpx"))
         #expect(!css.lowercased().contains("infpx"))
         #expect(script.contains("viewportWidth: 200.00"))
+        #expect(script.contains("viewportHeight: 200.00"))
         #expect(BookThemeCSSGenerator.columnCount(for: prefs, viewportWidth: .infinity) == 1)
         #expect(BookThemeCSSGenerator.columnCount(for: prefs, viewportWidth: .nan) == 1)
     }
@@ -317,6 +396,101 @@ struct BookThemeCSSGeneratorTests {
         #expect(cancelledBackward == .stayInChapter(targetPage: 0))
     }
 
+    @Test func testChapterBoundaryDetectorHandlesRTLVerticalPaging() {
+        let viewportWidth = 1024.0
+        let contentWidth = 3072.0
+        let pageCount = 3
+
+        #expect(BookChapterBoundaryDetector.contentOffsetX(forPage: 0, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: true) == 2048.0)
+        #expect(BookChapterBoundaryDetector.contentOffsetX(forPage: 1, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: true) == 1024.0)
+        #expect(BookChapterBoundaryDetector.contentOffsetX(forPage: 2, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: true) == 0.0)
+
+        #expect(BookChapterBoundaryDetector.contentOffsetX(forPage: 0, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: false) == 0.0)
+        #expect(BookChapterBoundaryDetector.contentOffsetX(forPage: 1, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: false) == 1024.0)
+        #expect(BookChapterBoundaryDetector.contentOffsetX(forPage: 2, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: false) == 2048.0)
+
+        #expect(BookChapterBoundaryDetector.pageIndex(forOffsetX: 2048.0, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: true) == 0)
+        #expect(BookChapterBoundaryDetector.pageIndex(forOffsetX: 1024.0, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: true) == 1)
+        #expect(BookChapterBoundaryDetector.pageIndex(forOffsetX: 0.0, viewportWidth: viewportWidth, contentWidth: contentWidth, pageCount: pageCount, isRTL: true) == 2)
+
+        // Swiping left-to-right from page 0 advances to page 1.
+        let landOnMiddle = BookChapterBoundaryDetector.resolveEndDragging(
+            dragStartPage: 0,
+            pageCount: pageCount,
+            viewportWidth: viewportWidth,
+            contentWidth: contentWidth,
+            contentOffsetX: 1900.0,
+            targetOffsetX: 1024.0,
+            velocityX: -0.9,
+            isRTL: true
+        )
+        #expect(landOnMiddle == .stayInChapter(targetPage: 1))
+
+        // Over-pulling / flicking past page 2 (leftmost) advances to next chapter.
+        let nextChapter = BookChapterBoundaryDetector.resolveEndDragging(
+            dragStartPage: 2,
+            pageCount: pageCount,
+            viewportWidth: viewportWidth,
+            contentWidth: contentWidth,
+            contentOffsetX: -16.0,
+            targetOffsetX: 0.0,
+            velocityX: -0.4,
+            isRTL: true
+        )
+        #expect(nextChapter == .nextChapter)
+
+        // Over-pulling / flicking back past page 0 (rightmost) retreats to previous chapter.
+        let previousChapter = BookChapterBoundaryDetector.resolveEndDragging(
+            dragStartPage: 0,
+            pageCount: pageCount,
+            viewportWidth: viewportWidth,
+            contentWidth: contentWidth,
+            contentOffsetX: 2070.0,
+            targetOffsetX: 2048.0,
+            velocityX: 0.4,
+            isRTL: true
+        )
+        #expect(previousChapter == .previousChapter)
+
+        // Cancelled over-pull at page 2 stays on page 2.
+        let cancelledAtEnd = BookChapterBoundaryDetector.resolveEndDragging(
+            dragStartPage: 2,
+            pageCount: pageCount,
+            viewportWidth: viewportWidth,
+            contentWidth: contentWidth,
+            contentOffsetX: -36.0,
+            targetOffsetX: 0.0,
+            velocityX: 0.45,
+            isRTL: true
+        )
+        #expect(cancelledAtEnd == .stayInChapter(targetPage: 2))
+
+        // Single-page RTL cover: flick left-to-right -> .nextChapter, right-to-left -> .previousChapter.
+        let singleForward = BookChapterBoundaryDetector.resolveEndDragging(
+            dragStartPage: 0,
+            pageCount: 1,
+            viewportWidth: viewportWidth,
+            contentWidth: viewportWidth,
+            contentOffsetX: -14.0,
+            targetOffsetX: 0.0,
+            velocityX: -0.35,
+            isRTL: true
+        )
+        #expect(singleForward == .nextChapter)
+
+        let singleBackward = BookChapterBoundaryDetector.resolveEndDragging(
+            dragStartPage: 0,
+            pageCount: 1,
+            viewportWidth: viewportWidth,
+            contentWidth: viewportWidth,
+            contentOffsetX: 14.0,
+            targetOffsetX: 0.0,
+            velocityX: 0.35,
+            isRTL: true
+        )
+        #expect(singleBackward == .previousChapter)
+    }
+
     @Test func testCSSIncludesSearchHighlightStyleAndPreservesItUnderPublisherColorOverride() {
         #expect(BookThemeCSSGenerator.searchHitClassName == "taiyaku-search-hit")
         let metrics = BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44)
@@ -382,25 +556,62 @@ struct BookThemeCSSGeneratorTests {
         #expect(captureBody.contains("mark.taiyaku-search-hit"))
     }
 
-    @Test func testBridgeScriptSearchHighlightRuntimeDOMAndFoldingParity() {
-        let script = BookThemeCSSGenerator.makeBridgeScript(viewportWidth: 400, isPaged: true)
-        let context = JSContext()!
-        var exceptionMessage: String?
-        context.exceptionHandler = { _, exception in
-            exceptionMessage = exception?.toString()
-        }
-
-        // Minimal DOM + CSSOM shim inside JavaScriptCore to execute the real bridge script.
-        let domShim = """
+    private func makeDOMShimScript(
+        innerWidth: Double = 400,
+        innerHeight: Double = 800,
+        scrollWidth: Double = 1200,
+        scrollHeight: Double = 800,
+        readyState: String = "loading",
+        executeRAFs: Bool = false
+    ) -> String {
+        let rafImpl = executeRAFs
+            ? "function(cb) { if (typeof cb === 'function') { cb(); } }"
+            : "function() {}"
+        return """
         var window = this;
-        window.innerWidth = 400;
-        window.innerHeight = 800;
+        window.innerWidth = \(innerWidth);
+        window.innerHeight = \(innerHeight);
         window.scrollX = 0;
         window.scrollY = 0;
         window.scrollTo = function(x, y) { window.scrollX = x; window.scrollY = y; };
-        window.requestAnimationFrame = function() {};
+        window.requestAnimationFrame = \(rafImpl);
         window.addEventListener = function() {};
+        window.__postedMessages = [];
+        window.webkit = {
+          messageHandlers: {
+            taiyakuBook: {
+              postMessage: function(msg) { window.__postedMessages.push(msg); }
+            }
+          }
+        };
         var NodeFilter = { SHOW_TEXT: 4 };
+
+        function makeStyleObject() {
+          var st = {};
+          var raw = '';
+          Object.defineProperty(st, 'cssText', {
+            enumerable: true,
+            get: function() { return raw; },
+            set: function(val) {
+              raw = String(val || '');
+              var decls = raw.split(';');
+              for (var i = 0; i < decls.length; i++) {
+                var idx = decls[i].indexOf(':');
+                if (idx === -1) { continue; }
+                var prop = decls[i].slice(0, idx).trim().toLowerCase();
+                var v = decls[i].slice(idx + 1).trim();
+                if (!prop) { continue; }
+                var camel = prop.replace(/^-webkit-/, 'webkit-').replace(/-([a-z])/g, function(_, ch) { return ch.toUpperCase(); });
+                st[camel] = v;
+                st[prop] = v;
+              }
+            }
+          });
+          st.getPropertyValue = function(name) {
+            return st[String(name || '').toLowerCase()] || '';
+          };
+          return st;
+        }
 
         function MockNode(nodeType) {
           this.nodeType = nodeType;
@@ -408,7 +619,6 @@ struct BookThemeCSSGeneratorTests {
           this.childNodes = [];
           this.firstChild = null;
           this.nextSibling = null;
-          this._rect = { left: 0, right: 100, top: 0, bottom: 20, width: 100, height: 20 };
         }
         MockNode.prototype.relayout = function() {
           for (var i = 0; i < this.childNodes.length; i++) {
@@ -491,10 +701,45 @@ struct BookThemeCSSGeneratorTests {
           this.tagName = tag.toUpperCase();
           this.attrs = {};
           this.id = '';
-          this.scrollWidth = 1200;
-          this.scrollHeight = 800;
+          this.style = makeStyleObject();
+          this.scrollWidth = \(scrollWidth);
+          this.scrollHeight = \(scrollHeight);
+          this._customRect = null;
         }
         ElementNode.prototype = Object.create(MockNode.prototype);
+        Object.defineProperty(ElementNode.prototype, '_rect', {
+          configurable: true,
+          get: function() {
+            var cur = this;
+            while (cur) {
+              if (cur._customRect) { return cur._customRect; }
+              cur = cur.parentNode;
+            }
+            return { left: 0, right: 100, top: 0, bottom: 20, width: 100, height: 20 };
+          },
+          set: function(v) {
+            this._customRect = v;
+          }
+        });
+        Object.defineProperty(ElementNode.prototype, 'textContent', {
+          configurable: true,
+          get: function() {
+            var out = '';
+            for (var i = 0; i < this.childNodes.length; i++) {
+              var c = this.childNodes[i];
+              out += (c.nodeType === 3) ? (c.nodeValue || '') : (c.textContent || '');
+            }
+            return out;
+          },
+          set: function(v) {
+            this.childNodes = [];
+            if (v !== null && v !== undefined && String(v).length > 0) {
+              this.appendChild(new TextNode(String(v)));
+            } else {
+              this.relayout();
+            }
+          }
+        });
         ElementNode.prototype.setAttribute = function(k, v) {
           this.attrs[k] = v;
           if (k === 'id') { this.id = v; }
@@ -503,13 +748,14 @@ struct BookThemeCSSGeneratorTests {
           return this.attrs[k] || null;
         };
         ElementNode.prototype.getBoundingClientRect = function() {
+          var r = this._rect;
           return {
-            left: this._rect.left - window.scrollX,
-            right: this._rect.right - window.scrollX,
-            top: this._rect.top - window.scrollY,
-            bottom: this._rect.bottom - window.scrollY,
-            width: this._rect.width,
-            height: this._rect.height
+            left: r.left - window.scrollX,
+            right: r.right - window.scrollX,
+            top: r.top - window.scrollY,
+            bottom: r.bottom - window.scrollY,
+            width: r.width,
+            height: r.height
           };
         };
         ElementNode.prototype.getClientRects = function() {
@@ -517,18 +763,33 @@ struct BookThemeCSSGeneratorTests {
         };
         ElementNode.prototype.querySelectorAll = function(selector) {
           var out = [];
-          function matches(el, sel) {
-            if (sel === 'mark.taiyaku-search-hit') {
-              return el.tagName === 'MARK' && (el.attrs['class'] || '').split(/\\s+/).indexOf('taiyaku-search-hit') !== -1;
+          var selectors = selector.split(',').map(function(s) { return s.trim(); });
+          function matchesSingle(el, sel) {
+            if (sel === '*') { return true; }
+            if (sel.charAt(0) === '#') {
+              return el.id === sel.slice(1);
             }
-            var parts = sel.split(',').map(function(s) { return s.trim().toUpperCase(); });
-            return parts.indexOf(el.tagName) !== -1;
+            var dotIdx = sel.indexOf('.');
+            if (dotIdx !== -1) {
+              var tagPart = sel.slice(0, dotIdx).toUpperCase();
+              var clsPart = sel.slice(dotIdx + 1);
+              if (tagPart && el.tagName !== tagPart) { return false; }
+              var classes = (el.attrs['class'] || '').split(/\\s+/);
+              return classes.indexOf(clsPart) !== -1;
+            }
+            return el.tagName === sel.toUpperCase();
+          }
+          function matches(el) {
+            for (var i = 0; i < selectors.length; i++) {
+              if (matchesSingle(el, selectors[i])) { return true; }
+            }
+            return false;
           }
           function walk(node) {
             for (var i = 0; i < node.childNodes.length; i++) {
               var ch = node.childNodes[i];
               if (ch.nodeType === 1) {
-                if (matches(ch, selector)) { out.push(ch); }
+                if (matches(ch)) { out.push(ch); }
                 walk(ch);
               }
             }
@@ -540,8 +801,17 @@ struct BookThemeCSSGeneratorTests {
           return this.querySelectorAll(selector)[0] || null;
         };
 
+        function makeEl(tag, children) {
+          var el = new ElementNode(tag);
+          for (var i = 0; i < (children || []).length; i++) {
+            var c = children[i];
+            el.appendChild(typeof c === 'string' ? new TextNode(c) : c);
+          }
+          return el;
+        }
+
         var document = {
-          readyState: 'loading',
+          readyState: '\(readyState)',
           documentElement: new ElementNode('html'),
           head: new ElementNode('head'),
           body: new ElementNode('body'),
@@ -549,7 +819,7 @@ struct BookThemeCSSGeneratorTests {
           createElementNS: function(ns, tag) { return new ElementNode(tag); },
           createElement: function(tag) { return new ElementNode(tag); },
           getElementById: function(id) {
-            var all = document.documentElement.querySelectorAll('div, style, p');
+            var all = document.documentElement.querySelectorAll('*');
             for (var i = 0; i < all.length; i++) {
               if (all[i].id === id) { return all[i]; }
             }
@@ -578,8 +848,17 @@ struct BookThemeCSSGeneratorTests {
         document.documentElement.appendChild(document.head);
         document.documentElement.appendChild(document.body);
         """
+    }
 
-        context.evaluateScript(domShim)
+    @Test func testBridgeScriptSearchHighlightRuntimeDOMAndFoldingParity() {
+        let script = BookThemeCSSGenerator.makeBridgeScript(viewportWidth: 400, isPaged: true)
+        let context = JSContext()!
+        var exceptionMessage: String?
+        context.exceptionHandler = { _, exception in
+            exceptionMessage = exception?.toString()
+        }
+
+        context.evaluateScript(makeDOMShimScript())
         #expect(exceptionMessage == nil)
         context.evaluateScript(script)
         #expect(exceptionMessage == nil)
@@ -591,14 +870,6 @@ struct BookThemeCSSGeneratorTests {
         // <p>line1<br/>line2</p>
         // <script>漢字 ignored</script><svg><text>漢字 svg</text></svg>
         let buildDOMJS = """
-        function makeEl(tag, children) {
-          var el = new ElementNode(tag);
-          for (var i = 0; i < (children || []).length; i++) {
-            var c = children[i];
-            el.appendChild(typeof c === 'string' ? new TextNode(c) : c);
-          }
-          return el;
-        }
         var pRuby = makeEl('p', [
           '私は',
           makeEl('ruby', [
@@ -741,6 +1012,315 @@ struct BookThemeCSSGeneratorTests {
         #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit').length")!.toInt32() == 0)
         #expect(context.evaluateScript("p1.childNodes.length")!.toInt32() == 1)
         #expect(context.evaluateScript("p1.firstChild.nodeValue")!.toString() == "quick\n  brown")
+        #expect(exceptionMessage == nil)
+    }
+
+    @Test func testBridgeScriptVerticalPagedAxisMetricsSentinelAndAnchors() {
+        let script = BookThemeCSSGenerator.makeBridgeScript(
+            viewportWidth: 1024,
+            viewportHeight: 768,
+            isPaged: true,
+            isVertical: true
+        )
+        let context = JSContext()!
+        var exceptionMessage: String?
+        context.exceptionHandler = { _, exception in
+            exceptionMessage = exception?.toString()
+        }
+
+        context.evaluateScript(makeDOMShimScript(
+            innerWidth: 1024,
+            innerHeight: 768,
+            scrollWidth: 6120,
+            scrollHeight: 768,
+            readyState: "complete",
+            executeRAFs: true
+        ))
+        #expect(exceptionMessage == nil)
+
+        context.evaluateScript("""
+        var p0 = makeEl('p', ['第12章のはじめ']);
+        p0._rect = { left: 100, right: 980, top: 40, bottom: 80, width: 880, height: 40 };
+        var pVis = makeEl('p', ['見えている12段落']);
+        Object.defineProperty(pVis, '_rect', {
+          configurable: true,
+          get: function() {
+            var st = document.getElementById('taiyaku-reader-style');
+            if (st && st.textContent && st.textContent.indexOf('horizontal-tb') !== -1) {
+              return { left: 2100, right: 2900, top: 40, bottom: 80, width: 800, height: 40 };
+            }
+            return { left: -900, right: -100, top: 40, bottom: 80, width: 800, height: 40 };
+          }
+        });
+        var pLast = makeEl('p', ['最後の段落']);
+        pLast.setAttribute('id', 'pLast');
+        pLast._rect = { left: -4350, right: -4301, top: 40, bottom: 80, width: 49, height: 40 };
+        document.body.appendChild(p0);
+        document.body.appendChild(pVis);
+        document.body.appendChild(pLast);
+        """)
+        #expect(exceptionMessage == nil)
+
+        context.evaluateScript(script)
+        #expect(exceptionMessage == nil)
+
+        // 1. #taiyaku-rtl-end sentinel created on documentElement at left: -5120px when pages == 6.
+        #expect(context.evaluateScript("document.getElementById('taiyaku-rtl-end') !== null")!.toBool() == true)
+        #expect(context.evaluateScript("document.getElementById('taiyaku-rtl-end').parentNode === document.documentElement")!.toBool() == true)
+        #expect(context.evaluateScript("document.getElementById('taiyaku-rtl-end').style.left")!.toString() == "-5120px")
+        #expect(context.evaluateScript("window.__postedMessages.length")!.toInt32() == 1)
+        #expect(context.evaluateScript("window.__postedMessages[0].pageCount")!.toInt32() == 6)
+
+        // 2. scrollToProgress(0) and scrollToProgress(1) and computeMetrics() at -1024.
+        let p0Metrics = context.evaluateScript("window.__taiyakuReader.scrollToProgress(0)")!
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == 0)
+        #expect(context.evaluateScript("Object.is(window.scrollX, -0)")!.toBool() == false)
+        #expect(p0Metrics.objectForKeyedSubscript("currentPage").toInt32() == 0)
+
+        let pEndMetrics = context.evaluateScript("window.__taiyakuReader.scrollToProgress(1)")!
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == -5120)
+        #expect(pEndMetrics.objectForKeyedSubscript("currentPage").toInt32() == 5)
+        #expect(pEndMetrics.objectForKeyedSubscript("pageCount").toInt32() == 6)
+
+        context.evaluateScript("window.scrollX = -1024;")
+        let midMetrics = context.evaluateScript("window.__taiyakuReader.computeMetrics()")!
+        #expect(midMetrics.objectForKeyedSubscript("currentPage").toInt32() == 1)
+        #expect(midMetrics.objectForKeyedSubscript("pageCount").toInt32() == 6)
+        #expect(midMetrics.objectForKeyedSubscript("scrollWidth").toInt32() == 6144)
+
+        // 3. scrollToFragment and highlightSearchMatch compute W - rect.right - scrollX -> -page * W.
+        context.evaluateScript("window.scrollX = 0;")
+        let fragMetrics = context.evaluateScript("window.__taiyakuReader.scrollToFragment('pLast')")!
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == -5120)
+        #expect(fragMetrics.objectForKeyedSubscript("currentPage").toInt32() == 5)
+
+        context.evaluateScript("window.scrollX = -1024;")
+        let fragFromPage1 = context.evaluateScript("window.__taiyakuReader.scrollToFragment('pLast')")!
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == -5120)
+        #expect(fragFromPage1.objectForKeyedSubscript("currentPage").toInt32() == 5)
+
+        context.evaluateScript("window.scrollX = 0;")
+        let hitResult = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('最後の段落', 0, 0)")!
+        #expect(hitResult.objectForKeyedSubscript("found").toBool() == true)
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == -5120)
+        #expect(hitResult.objectForKeyedSubscript("metrics").objectForKeyedSubscript("currentPage").toInt32() == 5)
+        context.evaluateScript("window.__taiyakuReader.clearSearchHighlight()")
+
+        // 4. Sentinel omitted when pages == 1.
+        context.evaluateScript("document.documentElement.scrollWidth = 1024; document.body.scrollWidth = 1024;")
+        let singleMetrics = context.evaluateScript("window.__taiyakuReader.applyStyle('body {}', 1024, 768, true, true)")!
+        #expect(singleMetrics.objectForKeyedSubscript("pageCount").toInt32() == 1)
+        #expect(context.evaluateScript("document.getElementById('taiyaku-rtl-end') === null")!.toBool() == true)
+
+        // 5. Switching vertical -> horizontal removes #taiyaku-rtl-end, unwraps .taiyaku-upright, and restores visible anchor in LTR.
+        context.evaluateScript("document.documentElement.scrollWidth = 6120; document.body.scrollWidth = 6120;")
+        context.evaluateScript("window.__taiyakuReader.applyStyle('body {}', 1024, 768, true, true);")
+        #expect(context.evaluateScript("document.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 2)
+        context.evaluateScript("window.scrollX = -1024;")
+
+        let ltrMetrics = context.evaluateScript("window.__taiyakuReader.applyStyle('html, body { writing-mode: horizontal-tb !important; }', 1024, 768, true, false)")!
+        #expect(context.evaluateScript("document.getElementById('taiyaku-rtl-end') === null")!.toBool() == true)
+        #expect(context.evaluateScript("document.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("pVis.childNodes.length")!.toInt32() == 1)
+        #expect(context.evaluateScript("pVis.firstChild.nodeValue")!.toString() == "見えている12段落")
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == 2048)
+        #expect(ltrMetrics.objectForKeyedSubscript("currentPage").toInt32() == 2)
+        #expect(exceptionMessage == nil)
+    }
+
+    @Test func testBridgeScriptVerticalScrollAxis() {
+        let script = BookThemeCSSGenerator.makeBridgeScript(
+            viewportWidth: 1024,
+            viewportHeight: 768,
+            isPaged: false,
+            isVertical: true
+        )
+        let context = JSContext()!
+        var exceptionMessage: String?
+        context.exceptionHandler = { _, exception in
+            exceptionMessage = exception?.toString()
+        }
+
+        context.evaluateScript(makeDOMShimScript(
+            innerWidth: 1024,
+            innerHeight: 768,
+            scrollWidth: 5148,
+            scrollHeight: 768,
+            readyState: "complete",
+            executeRAFs: true
+        ))
+        #expect(exceptionMessage == nil)
+
+        context.evaluateScript("""
+        var pStart = makeEl('p', ['冒頭の文章']);
+        pStart._rect = { left: 850, right: 980, top: 40, bottom: 80, width: 130, height: 40 };
+        var pMid = makeEl('p', ['途中の目標語を含む段落']);
+        pMid._rect = { left: -2100, right: -1976, top: 40, bottom: 80, width: 124, height: 40 };
+        var pFrag = makeEl('p', ['移動先']);
+        pFrag.setAttribute('id', 'pFrag');
+        pFrag._rect = { left: -500, right: -376, top: 40, bottom: 80, width: 124, height: 40 };
+        document.body.appendChild(pStart);
+        document.body.appendChild(pMid);
+        document.body.appendChild(pFrag);
+        """)
+        context.evaluateScript(script)
+        #expect(exceptionMessage == nil)
+
+        #expect(context.evaluateScript("document.getElementById('taiyaku-rtl-end') === null")!.toBool() == true)
+
+        let halfMetrics = context.evaluateScript("window.__taiyakuReader.scrollToProgress(0.5)")!
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == -2062)
+        #expect(halfMetrics.objectForKeyedSubscript("pageCount").toInt32() == 1)
+        #expect(abs(halfMetrics.objectForKeyedSubscript("progress").toDouble() - 0.5) < 0.0001)
+
+        let readBack = context.evaluateScript("window.__taiyakuReader.computeMetrics()")!
+        #expect(abs(readBack.objectForKeyedSubscript("progress").toDouble() - 0.5) < 0.0001)
+
+        // highlightSearchMatch scrolls window.scrollTo(-Math.max(0, start - W * 0.3), 0).
+        // With scrollX = -2062, rect.right = -1976 - (-2062) = 86, so start = 1024 - 86 - (-2062) = 3000.
+        let hitResult = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('目標語', 0, 0)")!
+        #expect(hitResult.objectForKeyedSubscript("found").toBool() == true)
+        #expect(abs(context.evaluateScript("window.scrollX")!.toDouble() - (-2692.8)) < 0.001)
+
+        let nearStartHit = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('冒頭', 0, 0)")!
+        #expect(nearStartHit.objectForKeyedSubscript("found").toBool() == true)
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == 0)
+
+        context.evaluateScript("window.__taiyakuReader.scrollToFragment('pFrag')")
+        #expect(context.evaluateScript("window.scrollX")!.toDouble() == -1352)
+        #expect(exceptionMessage == nil)
+    }
+
+    @Test func testBridgeScriptTateChuYokoRulesAndSearchOffsetParity() {
+        let script = BookThemeCSSGenerator.makeBridgeScript(
+            viewportWidth: 1024,
+            viewportHeight: 768,
+            isPaged: true,
+            isVertical: true
+        )
+        let context = JSContext()!
+        var exceptionMessage: String?
+        context.exceptionHandler = { _, exception in
+            exceptionMessage = exception?.toString()
+        }
+
+        context.evaluateScript(makeDOMShimScript(
+            innerWidth: 1024,
+            innerHeight: 768,
+            scrollWidth: 2048,
+            scrollHeight: 768,
+            readyState: "complete",
+            executeRAFs: true
+        ))
+        #expect(exceptionMessage == nil)
+
+        context.evaluateScript("""
+        var chapter = makeEl('p', [
+          '第12章と3年、123人、１2個、1２個、',
+          makeEl('span', ['1']),
+          makeEl('span', ['2']),
+          '、',
+          makeEl('span', ['1']),
+          makeEl('span', ['23']),
+          '、',
+          makeEl('ruby', ['漢字', makeEl('rt', ['12']), makeEl('rp', ['99'])]),
+          '、'
+        ]);
+        chapter.setAttribute('id', 'chapter');
+        var preEl = makeEl('pre', ['45']);
+        var codeEl = makeEl('p', [makeEl('code', ['88'])]);
+        var scriptEl = makeEl('script', ['67']);
+        var styleEl = makeEl('style', ['56']);
+        var noscriptEl = makeEl('noscript', ['34']);
+        var svgEl = makeEl('svg', [makeEl('text', ['21'])]);
+        document.body.appendChild(chapter);
+        document.body.appendChild(preEl);
+        document.body.appendChild(codeEl);
+        document.body.appendChild(scriptEl);
+        document.body.appendChild(styleEl);
+        document.body.appendChild(noscriptEl);
+        document.body.appendChild(svgEl);
+        """)
+        context.evaluateScript(script)
+        #expect(exceptionMessage == nil)
+
+        // 1. Only standalone 1-2 ASCII digits ("12" and "3") are wrapped in span.taiyaku-upright.
+        let uprightTexts = context.evaluateScript("""
+        Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) {
+          return s.textContent;
+        }).join('|');
+        """)!.toString()
+        #expect(uprightTexts == "12|3")
+
+        // Skipped tags and split spans must contain zero .taiyaku-upright wrappers.
+        #expect(context.evaluateScript("preEl.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("codeEl.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("scriptEl.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("styleEl.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("noscriptEl.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("svgEl.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("chapter.querySelector('rt').querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("chapter.querySelector('rp').querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+
+        // 2. highlightSearchMatch("12章", 0, 0) highlights exact match without broken .taiyaku-upright inside <mark>,
+        // and clearSearchHighlight() restores <span class="taiyaku-upright">12</span>.
+        let fullHit = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('12章', 0, 0)")!
+        #expect(fullHit.objectForKeyedSubscript("found").toBool() == true)
+        #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit').length")!.toInt32() == 1)
+        #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit')[0].textContent")!.toString() == "12章")
+        #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit')[0].querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "3")
+
+        context.evaluateScript("window.__taiyakuReader.clearSearchHighlight()")
+        #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "12|3")
+
+        // 3. highlightSearchMatch("2章", 0, 0) splits "12" mid-number, leaving adjacent "1" unwrapped while highlighted,
+        // and restores <span class="taiyaku-upright">12</span> after clearSearchHighlight().
+        let splitHit = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('2章', 0, 0)")!
+        #expect(splitHit.objectForKeyedSubscript("found").toBool() == true)
+        #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit').length")!.toInt32() == 1)
+        #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit')[0].textContent")!.toString() == "2章")
+        #expect(context.evaluateScript("chapter.firstChild.nodeValue")!.toString() == "第1")
+        #expect(context.evaluateScript("Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "3")
+
+        context.evaluateScript("window.__taiyakuReader.clearSearchHighlight()")
+        #expect(context.evaluateScript("document.querySelectorAll('mark.taiyaku-search-hit').length")!.toInt32() == 0)
+        #expect(context.evaluateScript("Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "12|3")
+        #expect(context.evaluateScript("chapter.firstChild.nodeValue")!.toString() == "第")
+        #expect(context.evaluateScript("chapter.childNodes[1].textContent")!.toString() == "12")
+
+        // 4. Non-matching search preserves upright spans in vertical mode.
+        let missHit = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('存在しない', 0, 0)")!
+        #expect(missHit.objectForKeyedSubscript("found").toBool() == false)
+        #expect(context.evaluateScript("Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "12|3")
+
+        // 5. Reverse split ("第1") leaves trailing "2" unwrapped, while non-splitting adjacent match ("章") keeps "12" upright.
+        let prefixSplit = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('第1', 0, 0)")!
+        #expect(prefixSplit.objectForKeyedSubscript("found").toBool() == true)
+        #expect(context.evaluateScript("Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "3")
+
+        let adjacentHit = context.evaluateScript("window.__taiyakuReader.highlightSearchMatch('章', 0, 0)")!
+        #expect(adjacentHit.objectForKeyedSubscript("found").toBool() == true)
+        #expect(context.evaluateScript("Array.prototype.map.call(document.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "12|3")
+        context.evaluateScript("window.__taiyakuReader.clearSearchHighlight()")
+
+        // 6. Ruby base digits, <br/>-separated digits, and inline text-combine-upright handling.
+        context.evaluateScript("""
+        var inlineCombined = makeEl('span', ['77']);
+        inlineCombined.setAttribute('style', 'text-combine-upright: all');
+        var extra = makeEl('p', [
+          makeEl('ruby', ['20歳', makeEl('rt', ['はたち'])]),
+          '、',
+          '5', makeEl('br', []), '6',
+          '、',
+          inlineCombined
+        ]);
+        document.body.appendChild(extra);
+        window.__taiyakuReader.applyStyle('body {}', 1024, 768, true, true);
+        """)
+        #expect(context.evaluateScript("Array.prototype.map.call(extra.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "20|5|6")
+        #expect(context.evaluateScript("inlineCombined.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
         #expect(exceptionMessage == nil)
     }
 }
