@@ -356,6 +356,7 @@ public struct SourcesView: View {
             try await environment.refreshSource(source)
             connectionResultByID[source.id] = "Synced just now"
         } catch {
+            guard !AppEnvironment.isCancellationError(error) else { return }
             connectionResultByID[source.id] = "Sync failed: \(error.localizedDescription)"
         }
     }
