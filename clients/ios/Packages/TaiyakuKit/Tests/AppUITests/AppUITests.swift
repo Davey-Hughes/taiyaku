@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 import ZIPFoundation
 @testable import AppUI
 import ArchiveReader
@@ -778,6 +779,7 @@ struct AppUITests {
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
         let opdsSource = Source(id: "opds-1", kind: .opds, name: "Komga", baseURL: URL(string: "https://\(host)/opds")!)
         try env.catalogStore.upsertSources([opdsSource])
+        env.reloadFromStore()
 
         // Mark b1 completed BEFORE refreshing OPDS; refresh should set volumeCount=2, unreadCount=1 (not 0!).
         try env.progressStore.saveProgress(
@@ -1551,9 +1553,9 @@ struct AppUITests {
         #expect(OPDSRootSectionTabs.shouldLoadFeed(hasLoadedFeed: false, loadedFeedURL: rootURL, activeFeedURL: rootURL))
     }
 
-    @Test("Taiyaku testConnection reports comic series count and hidden EPUB series count")
+    @Test("Taiyaku testConnection reports total series count including EPUB series")
     @MainActor
-    func testTaiyakuTestConnectionReportsComicAndHiddenEPUBCounts() async throws {
+    func testTaiyakuTestConnectionReportsComicAndEPUBCounts() async throws {
         let host = "taiyaku-conn-\(UUID().uuidString.lowercased()).local"
         let includeEPUB = AppUITestBox(true)
 
@@ -1676,9 +1678,10 @@ struct AppUITests {
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
         let baseURL = URL(string: "https://\(host)")!
 
-        // Mixed catalog: 2 comic series (series 1 + mixed series 3) and 1 EPUB-only series (series 2).
+        // Mixed catalog: 3 total series (1 comic, 1 mixed, 1 EPUB-only).
         let mixedSummary = try await env.testConnection(kind: .taiyaku, baseURL: baseURL, sourceCredentials: nil)
-        #expect(mixedSummary == "Connected • 2 comic series (1 EPUB hidden in v1)")
+        #expect(!mixedSummary.contains("hidden"))
+        #expect(mixedSummary == "Connected • 3 series (1 EPUB)")
 
         // Comic-only catalog: 2 comic series, 0 EPUB-only series.
         includeEPUB.set(false)
@@ -2464,6 +2467,1541 @@ struct AppUITests {
         #expect(CoverImageCacheKey.authFingerprint(for: nil) == "none")
         #expect(CoverImageCacheKey.authFingerprint(for: "") == "none")
     }
+
+    // MARK: - EPUB Support Tests
+
+    @Test("reloadFromStore surfaces EPUB series and Continue Reading entries, and openReader preserves EPUB locators")
+    @MainActor
+    func testEPUBSeriesVisibilityContinueReadingAndOpenReader() throws {
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults)
+        let source = Source(
+            id: "tyk-epub",
+            kind: .taiyaku,
+            name: "Books",
+            baseURL: URL(string: "https://books.example.com")!
+        )
+        try env.catalogStore.upsertSources([source])
+
+        let epubEd1 = Edition(
+            id: "tyk-epub:work:kokoro:epub",
+            key: "epub",
+            label: "Japanese EPUB",
+            pageCount: 201,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: "tyk-epub:work:kokoro"
+        )
+        let epubEd2 = Edition(
+            id: "tyk-epub:work:kokoro:en",
+            key: "en",
+            label: "English EPUB",
+            pageCount: 180,
+            isDefault: false,
+            mediaKind: .epub,
+            volumeID: "tyk-epub:work:kokoro"
+        )
+        let epubVol = Volume(
+            id: "tyk-epub:work:kokoro",
+            sourceID: source.id,
+            seriesID: "tyk-epub:series:soseki",
+            title: "Kokoro",
+            volumeNumber: 1,
+            mediaKind: .epub,
+            editions: [epubEd1, epubEd2]
+        )
+        let epubSeries = Series(
+            id: "tyk-epub:series:soseki",
+            sourceID: source.id,
+            title: "Natsume Soseki",
+            volumeCount: 1,
+            unreadCount: 1
+        )
+
+        let webSyncedVol = Volume(
+            id: "tyk-epub:work:botchan",
+            sourceID: source.id,
+            seriesID: "tyk-epub:series:soseki2",
+            title: "Botchan",
+            volumeNumber: 1,
+            mediaKind: .epub,
+            editions: [
+                Edition(
+                    id: "tyk-epub:work:botchan:epub",
+                    key: "epub",
+                    label: "EPUB",
+                    pageCount: 101,
+                    isDefault: true,
+                    mediaKind: .epub,
+                    volumeID: "tyk-epub:work:botchan"
+                ),
+            ]
+        )
+        let webSyncedSeries = Series(
+            id: "tyk-epub:series:soseki2",
+            sourceID: source.id,
+            title: "Botchan",
+            volumeCount: 1,
+            unreadCount: 1
+        )
+
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [epubSeries, webSyncedSeries],
+            volumes: [epubVol, webSyncedVol],
+            editions: epubVol.editions + webSyncedVol.editions
+        )
+
+        let savedLocator = BookLocator(chapterIndex: 4, chapterProgress: 0.35, bookProgress: 0.42)
+        try env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: epubVol.id,
+                editionKey: "epub",
+                pageIndex: 84,
+                totalPages: 201,
+                isCompleted: false,
+                updatedAt: Date(timeIntervalSince1970: 2_000),
+                bookLocator: savedLocator
+            ),
+            needsSync: false
+        )
+        // Web-synced progress without a BookLocator (proportional pageIndex / totalPages).
+        try env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: webSyncedVol.id,
+                editionKey: "epub",
+                pageIndex: 50,
+                totalPages: 101,
+                isCompleted: false,
+                updatedAt: Date(timeIntervalSince1970: 1_500),
+                bookLocator: nil
+            ),
+            needsSync: false
+        )
+
+        env.reloadFromStore()
+
+        // 1. Both EPUB-only series and both in-progress EPUB volumes appear.
+        #expect(env.series.count == 2)
+        #expect(Set(env.series.map(\.id)) == Set([epubSeries.id, webSyncedSeries.id]))
+        #expect(env.continueReading.map(\.id) == [epubVol.id, webSyncedVol.id])
+
+        // 2. openReader keeps all .epub editions and resolves saved BookLocator.
+        env.openReader(volume: env.continueReading[0])
+        let session1 = try #require(env.activeReaderSession)
+        #expect(session1.editions.map(\.key) == ["epub", "en"])
+        #expect(session1.initialEditionKey == "epub")
+        #expect(session1.initialBookLocator == savedLocator)
+
+        // 3. openReader maps proportional pageIndex / totalPages when BookLocator is absent.
+        env.openReader(volume: env.continueReading[1])
+        let session2 = try #require(env.activeReaderSession)
+        let webLocator = try #require(session2.initialBookLocator)
+        #expect(abs(webLocator.bookProgress - 0.5) < 1e-9)
+
+        // 4. markVolume(completed: true) populates bookLocator at 1.0, and completed reopen resets locator to nil.
+        env.markVolume(epubVol, completed: true)
+        let completedProgress = try #require(try env.progressStore.fetchProgress(volumeID: epubVol.id, editionKey: "epub"))
+        #expect(completedProgress.isCompleted == true)
+        #expect(completedProgress.bookLocator?.bookProgress == 1.0)
+        #expect(env.continueReading.map(\.id) == [webSyncedVol.id])
+
+        let completedVol = try #require(try env.catalogStore.fetchVolumes(seriesID: epubSeries.id, includeEPUB: true).first)
+        env.openReader(volume: completedVol)
+        let reopenedCompleted = try #require(env.activeReaderSession)
+        #expect(reopenedCompleted.initialPage == 0)
+        #expect(reopenedCompleted.initialBookLocator == nil)
+
+        // 5. markVolume(completed: false) populates bookLocator at 0.0 and restores unread count.
+        env.markVolume(completedVol, completed: false)
+        let resetProgress = try #require(try env.progressStore.fetchProgress(volumeID: epubVol.id, editionKey: "epub"))
+        #expect(resetProgress.isCompleted == false)
+        #expect(resetProgress.bookLocator?.bookProgress == 0.0)
+    }
+
+    @Test("Local EPUB import extracts metadata title and cover image and launches EPUB reader session")
+    @MainActor
+    func testLocalEPUBImportExtractsMetadataCoverAndLaunchesReader() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-local-epub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let coverBytes = Data([
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ])
+
+        let epubWithMetadata = tempRoot.appendingPathComponent("opaque-filename-01.epub")
+        try makeMinimalEPUB(
+            at: epubWithMetadata,
+            title: "光の庭園",
+            coverData: coverBytes
+        )
+
+        let epubWithoutTitle = tempRoot.appendingPathComponent("無題の本.epub")
+        try makeMinimalEPUB(
+            at: epubWithoutTitle,
+            title: nil,
+            coverData: nil
+        )
+
+        let db = try DatabaseManager.inMemory()
+        let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
+        let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            localStorageDirectory: storageDir,
+            epubCacheDirectory: cacheDir,
+            userDefaults: defaults
+        )
+
+        let imported = try await env.importLocalEPUBFiles([epubWithMetadata, epubWithoutTitle])
+        #expect(imported == 2)
+        #expect(env.series.count == 2)
+
+        let titledSeries = try #require(env.series.first { $0.title == "光の庭園" })
+        let fallbackSeries = try #require(env.series.first { $0.title == "無題の本" })
+
+        let titledCoverURL = try #require(titledSeries.coverURL)
+        #expect(titledCoverURL.isFileURL)
+        #expect(try Data(contentsOf: titledCoverURL) == coverBytes)
+        #expect(fallbackSeries.coverURL == nil)
+
+        let titledVols = try env.catalogStore.fetchVolumes(seriesID: titledSeries.id, includeEPUB: true)
+        #expect(titledVols.count == 1)
+        let vol = titledVols[0]
+        #expect(vol.mediaKind == .epub)
+        #expect(vol.title == "光の庭園")
+        #expect(vol.coverURL == titledCoverURL)
+        #expect(vol.editions.count == 1)
+        #expect(vol.editions[0].mediaKind == .epub)
+        #expect(vol.editions[0].label == "EPUB")
+
+        // Reader launch + local EPUB resolution without network.
+        env.openReader(volume: vol)
+        let session = try #require(env.activeReaderSession)
+        #expect(session.volume.mediaKind == .epub)
+        #expect(session.editions.count == 1)
+        let resolvedURL = try await env.resolveLocalEPUBFile(for: session.volume, edition: session.editions[0])
+        #expect(resolvedURL == vol.editions[0].remoteURL)
+        let parsedArchive = try EPUBArchive(fileURL: resolvedURL)
+        #expect(parsedArchive.metadata.title == "光の庭園")
+
+        // Invalid EPUB throws and cleans up storage.
+        let badEPUB = tempRoot.appendingPathComponent("corrupt.epub")
+        try Data("not-a-zip".utf8).write(to: badEPUB)
+        await #expect(throws: AppEnvironmentError.self) {
+            _ = try await env.importLocalEPUBFiles([badEPUB])
+        }
+    }
+
+    @Test("Remote Taiyaku EPUB prepares book editions, caches on open with auth, and syncs book progress")
+    @MainActor
+    func testRemoteTaiyakuEPUBCacheOnOpenAndProgressSync() async throws {
+        let host = "taiyaku-epub-\(UUID().uuidString.lowercased()).local"
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-remote-epub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let jaEPUBURL = tempRoot.appendingPathComponent("ja.epub")
+        let enEPUBURL = tempRoot.appendingPathComponent("en.epub")
+        try makeMinimalEPUB(at: jaEPUBURL, title: "こころ", coverData: nil)
+        try makeMinimalEPUB(at: enEPUBURL, title: "Kokoro", coverData: nil)
+        let jaEPUBData = try Data(contentsOf: jaEPUBURL)
+        let enEPUBData = try Data(contentsOf: enEPUBURL)
+
+        let downloadCountJA = AppUITestBox(0)
+        let putPayloads = AppUITestBox<[TaiyakuPutProgressRequestDTO]>([])
+        let expectedAuth = SourceCredentials.apiKey("tyk_epub_secret").authorizationHeaderValue
+
+        let sidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Kokoro", "reading": "rtl" },
+          "editions": {
+            "ja": {
+              "label": "Japanese EPUB",
+              "members": [{ "path": "kokoro-ja.epub", "sha256": "hashja", "pages": 101 }],
+              "spreads": [],
+              "book": true
+            },
+            "en": {
+              "label": "English EPUB",
+              "members": [{ "path": "kokoro-en.epub", "sha256": "hashen", "pages": 201 }],
+              "spreads": [],
+              "book": true
+            }
+          },
+          "hub": "ja",
+          "alignments": []
+        }
+        """
+
+        let progressJSON = """
+        {
+          "positions": [
+            { "edition": "ja", "slot": 50, "updated": "2099-01-01 00:00:00" }
+          ]
+        }
+        """
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            let method = request.httpMethod ?? "GET"
+            #expect(request.value(forHTTPHeaderField: "Authorization") == expectedAuth)
+
+            if method == "GET" && url.path == "/api/works/kokoro-novel" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(sidecarJSON.utf8)
+                )
+            }
+            if method == "GET" && url.path == "/api/works/kokoro-novel/progress" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(progressJSON.utf8)
+                )
+            }
+            if method == "GET" && url.path == "/api/works/kokoro-novel/ja/download" {
+                downloadCountJA.modify { $0 += 1 }
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/epub+zip"])!,
+                    jaEPUBData
+                )
+            }
+            if method == "GET" && url.path == "/api/works/kokoro-novel/en/download" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/epub+zip"])!,
+                    enEPUBData
+                )
+            }
+            if method == "PUT" && url.path == "/api/works/kokoro-novel/progress" {
+                if let body = AppUITestURLProtocol.readBody(from: request),
+                   let dto = try? JSONDecoder().decode(TaiyakuPutProgressRequestDTO.self, from: body)
+                {
+                    putPayloads.modify { $0.append(dto) }
+                }
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
+        let creds = InMemoryCredentialProvider(initial: ["source.tyk-1": .apiKey("tyk_epub_secret")])
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            credentials: creds,
+            epubCacheDirectory: cacheDir,
+            userDefaults: defaults,
+            urlSession: session,
+            progressSyncDebounceInterval: .milliseconds(30)
+        )
+        let source = Source(
+            id: "tyk-1",
+            kind: .taiyaku,
+            name: "Books",
+            baseURL: URL(string: "https://\(host)")!,
+            authRef: "source.tyk-1"
+        )
+        try env.catalogStore.upsertSources([source])
+
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "kokoro-novel")
+        let jaEd = Edition(
+            id: TaiyakuClient.editionID(sourceID: source.id, slug: "kokoro-novel", key: "ja"),
+            key: "ja",
+            label: "JA",
+            pageCount: 0,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: volID
+        )
+        let vol = Volume(
+            id: volID,
+            sourceID: source.id,
+            seriesID: "tyk-1:series:1",
+            title: "Kokoro",
+            mediaKind: .epub,
+            editions: [jaEd]
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [Series(id: "tyk-1:series:1", sourceID: source.id, title: "Soseki", volumeCount: 1, unreadCount: 1)],
+            volumes: [vol],
+            editions: [jaEd]
+        )
+        env.reloadFromStore()
+
+        // 1. prepareTaiyakuReader keeps book editions, discovers "en", and adopts remote bookProgress.
+        let prep = try await env.prepareTaiyakuReader(for: vol, currentEditions: [jaEd])
+        #expect(prep.comicEditions.isEmpty)
+        #expect(prep.bookEditions.map(\.key).sorted() == ["en", "ja"])
+        #expect(prep.resolvedEditionKey == "ja")
+        #expect(prep.didAdoptRemoteProgress == true)
+        let adoptedLocator = try #require(prep.resolvedBookLocator)
+        #expect(abs(adoptedLocator.bookProgress - 0.5) < 1e-9)
+
+        // 2. resolveLocalEPUBFile downloads with Authorization header, caches atomically, and hits cache on second call.
+        let hydratedJA = try #require(prep.bookEditions.first { $0.key == "ja" })
+        let cachedJAURL = try await env.resolveLocalEPUBFile(for: vol, edition: hydratedJA)
+        #expect(downloadCountJA.get() == 1)
+        #expect(cachedJAURL.deletingLastPathComponent().standardizedFileURL == cacheDir.standardizedFileURL)
+        #expect(cachedJAURL.pathExtension == "epub")
+        #expect(EPUBArchive.isEPUBArchive(at: cachedJAURL))
+
+        let cachedJAURL2 = try await env.resolveLocalEPUBFile(for: vol, edition: hydratedJA)
+        #expect(downloadCountJA.get() == 1)
+        #expect(cachedJAURL2 == cachedJAURL)
+
+        // Also resolves second edition on demand (edition switching).
+        let hydratedEN = try #require(prep.bookEditions.first { $0.key == "en" })
+        let cachedENURL = try await env.resolveLocalEPUBFile(for: vol, edition: hydratedEN)
+        #expect(cachedENURL != cachedJAURL)
+        #expect(try EPUBArchive(fileURL: cachedENURL).metadata.title == "Kokoro")
+
+        // 3. saveProgress with BookLocator syncs scaled slot + epub end observation.
+        env.saveProgress(
+            ReadingProgress(
+                volumeID: volID,
+                editionKey: "ja",
+                pageIndex: 600,
+                totalPages: 1000,
+                isCompleted: false,
+                updatedAt: Date(),
+                bookLocator: BookLocator(chapterIndex: 1, chapterProgress: 0.25, bookProgress: 0.6)
+            ),
+            sourceID: source.id,
+            seriesID: vol.seriesID,
+            refreshUI: false,
+            debounceSync: true
+        )
+        await env.waitForPendingProgressSyncs()
+        let syncedMid = try #require(putPayloads.get().last)
+        #expect(syncedMid.edition == "ja")
+        #expect(syncedMid.slot == 60)
+        #expect(syncedMid.end == nil)
+
+        // 4. markVolume(completed: true) sends epub end observation with revision.
+        env.markVolume(vol, completed: true)
+        await env.waitForPendingProgressSyncs()
+        let syncedEnd = try #require(putPayloads.get().last)
+        #expect(syncedEnd.slot == 100)
+        #expect(syncedEnd.end == TaiyakuEndObservationDTO(kind: "epub", at: nil, revision: "epub-v1:hashja:101"))
+    }
+
+    @Test("OPDS EPUB supports openOPDSPublication cache-on-open, enqueueOPDSPublicationDownload, and openDownloadedRecord")
+    @MainActor
+    func testOPDSEPUBOpenDownloadEnqueueAndOpenDownloadedRecord() async throws {
+        let host = "opds-epub-\(UUID().uuidString.lowercased()).local"
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-opds-epub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let epubFileURL = tempRoot.appendingPathComponent("opds-book.epub")
+        try makeMinimalEPUB(at: epubFileURL, title: "OPDS Novel", coverData: nil)
+        let epubData = try Data(contentsOf: epubFileURL)
+        let expectedAuth = SourceCredentials.basic(username: "reader", password: "pw").authorizationHeaderValue
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/books/novel-1.epub" {
+                #expect(request.value(forHTTPHeaderField: "Authorization") == expectedAuth)
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/epub+zip"])!,
+                    epubData
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = CapturingTransport()
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot.appendingPathComponent("Downloads", isDirectory: true)
+        )
+        let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
+        let creds = InMemoryCredentialProvider(initial: [
+            "source.opds-epub": .basic(username: "reader", password: "pw"),
+        ])
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: manager,
+            credentials: creds,
+            epubCacheDirectory: cacheDir,
+            userDefaults: defaults,
+            urlSession: session
+        )
+        let opdsSource = Source(
+            id: "opds-epub",
+            kind: .opds,
+            name: "Calibre OPDS",
+            baseURL: URL(string: "https://\(host)/opds")!,
+            authRef: "source.opds-epub"
+        )
+        try env.catalogStore.upsertSources([opdsSource])
+        env.reloadFromStore()
+
+        let acqURL = URL(string: "https://\(host)/books/novel-1.epub")!
+        let epubPub = OPDSPublication(
+            id: "novel-1",
+            title: "OPDS Novel",
+            series: OPDSSeriesInfo(name: "OPDS Novels", identifier: "opds-novels", position: 1),
+            links: [
+                OPDSLink(
+                    href: acqURL,
+                    type: "application/epub+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+            ]
+        )
+
+        // 1. openOPDSPublication creates a .epub ReaderSession and restores saved BookLocator.
+        let opdsVolID = "\(opdsSource.id):vol:\(epubPub.id)"
+        let savedLocator = BookLocator(chapterIndex: 1, chapterProgress: 0.5, bookProgress: 0.65)
+        try env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: opdsVolID,
+                editionKey: "default",
+                pageIndex: 650,
+                totalPages: 1000,
+                isCompleted: false,
+                bookLocator: savedLocator
+            ),
+            needsSync: false
+        )
+
+        try await env.openOPDSPublication(epubPub, source: opdsSource)
+        let openSession = try #require(env.activeReaderSession)
+        #expect(openSession.volume.mediaKind == .epub)
+        #expect(openSession.editions.count == 1)
+        #expect(openSession.editions[0].mediaKind == .epub)
+        #expect(openSession.editions[0].remoteURL == acqURL)
+        #expect(openSession.initialBookLocator == savedLocator)
+
+        let cachedURL = try await env.resolveLocalEPUBFile(for: openSession.volume, edition: openSession.editions[0])
+        #expect(EPUBArchive.isEPUBArchive(at: cachedURL))
+
+        // 2. enqueueOPDSPublicationDownload persists .epub series/volume/edition and starts .epub download.
+        try env.enqueueOPDSPublicationDownload(epubPub, source: opdsSource)
+        #expect(transport.startedRequests.count == 1)
+        #expect(transport.startedRequests[0].remoteURL == acqURL)
+        #expect(transport.startedRequests[0].authHeader == expectedAuth)
+        #expect(env.series.contains { $0.title == "OPDS Novels" })
+        let indexedVols = try env.catalogStore.fetchVolumes(seriesID: "\(opdsSource.id):series:opds-novels", includeEPUB: true)
+        #expect(indexedVols.count == 1)
+        #expect(indexedVols[0].mediaKind == .epub)
+        #expect(indexedVols[0].editions.first?.mediaKind == .epub)
+        #expect(indexedVols[0].editions.first?.label == "EPUB")
+
+        // 3. openDownloadedRecord detects unindexed downloaded EPUB and opens BookReaderView session with locator.
+        let orphanEPUB = manager.destinationURL(
+            sourceID: "orphan-src",
+            volumeID: "orphan-src:vol:dl-book",
+            editionKey: "default",
+            mediaKind: .epub
+        )
+        try FileManager.default.createDirectory(at: orphanEPUB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try epubData.write(to: orphanEPUB)
+        try downloadStore.enqueue(
+            sourceID: "orphan-src",
+            volumeID: "orphan-src:vol:dl-book",
+            editionKey: "default",
+            remoteURL: URL(string: "https://example.com/orphan.epub")!
+        )
+        try downloadStore.updateState(
+            sourceID: "orphan-src",
+            volumeID: "orphan-src:vol:dl-book",
+            editionKey: "default",
+            state: .completed(localPath: orphanEPUB.path, byteSize: Int64(epubData.count))
+        )
+        let dlManagerReloaded = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: tempRoot.appendingPathComponent("Downloads", isDirectory: true)
+        )
+        let envReloaded = AppEnvironment(
+            database: db,
+            downloadManager: dlManagerReloaded,
+            epubCacheDirectory: cacheDir,
+            userDefaults: defaults
+        )
+        let orphanLocator = BookLocator(chapterIndex: 1, chapterProgress: 0.2, bookProgress: 0.4)
+        try envReloaded.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: "orphan-src:vol:dl-book",
+                editionKey: "default",
+                pageIndex: 400,
+                totalPages: 1000,
+                isCompleted: false,
+                bookLocator: orphanLocator
+            ),
+            needsSync: false
+        )
+
+        let recordID = DownloadManager.downloadID(sourceID: "orphan-src", volumeID: "orphan-src:vol:dl-book", editionKey: "default")
+        let record = try #require(dlManagerReloaded.record(for: recordID))
+        envReloaded.openDownloadedRecord(record, catalogVolume: nil)
+        let dlSession = try #require(envReloaded.activeReaderSession)
+        #expect(dlSession.volume.mediaKind == .epub)
+        #expect(dlSession.editions.first?.mediaKind == .epub)
+        #expect(dlSession.editions.first?.label == "EPUB")
+        #expect(dlSession.initialBookLocator == orphanLocator)
+        let resolvedOffline = try await envReloaded.resolveLocalEPUBFile(for: dlSession.volume, edition: dlSession.editions[0])
+        #expect(resolvedOffline == orphanEPUB)
+    }
+
+    @Test("resolveLocalEPUBFile handles corrupt cache recovery, invalid server payloads, file-URL safety, and mixed-edition routing")
+    @MainActor
+    func testEPUBCacheSafetyMixedEditionsAndPreferencesPersistence() async throws {
+        let host = "taiyaku-epub-edge-\(UUID().uuidString.lowercased()).local"
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-epub-edge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let validEPUB = tempRoot.appendingPathComponent("valid.epub")
+        try makeMinimalEPUB(at: validEPUB, title: "Valid Book", coverData: nil)
+        let validEPUBData = try Data(contentsOf: validEPUB)
+        let cbzFile = tempRoot.appendingPathComponent("comic.cbz")
+        try makeMinimalCBZ(at: cbzFile)
+
+        let returnValidEPUB = AppUITestBox(false)
+        let fetchCount = AppUITestBox(0)
+
+        let mixedSidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Mixed", "reading": "rtl" },
+          "editions": {
+            "raw": { "label": "Raw", "members": [{ "path": "raw.cbz", "sha256": "aaaa", "pages": 10 }], "spreads": [] },
+            "novel": { "label": "Novel", "members": [{ "path": "novel.epub", "sha256": "bbbb", "pages": 100 }], "spreads": [], "book": true }
+          },
+          "hub": "raw",
+          "alignments": []
+        }
+        """
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/works/mixed-work" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(mixedSidecarJSON.utf8)
+                )
+            }
+            if url.path == "/api/works/mixed-work/progress" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(#"{"positions":[{"edition":"novel","slot":25,"updated":"2099-01-01 00:00:00"}]}"#.utf8)
+                )
+            }
+            if url.path == "/api/works/mixed-work/novel/download" {
+                fetchCount.modify { $0 += 1 }
+                let payload = returnValidEPUB.get() ? validEPUBData : Data("<html>Not an EPUB</html>".utf8)
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/epub+zip"])!,
+                    payload
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
+        let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            localStorageDirectory: storageDir,
+            epubCacheDirectory: cacheDir,
+            userDefaults: defaults,
+            urlSession: session
+        )
+        let source = Source(id: "tyk-mix", kind: .taiyaku, name: "Mixed", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "mixed-work")
+        let comicEd = Edition(id: "\(volID):raw", key: "raw", label: "Raw", pageCount: 10, isDefault: true, mediaKind: .comic, volumeID: volID)
+        let novelEd = Edition(id: "\(volID):novel", key: "novel", label: "Novel", pageCount: 100, isDefault: false, mediaKind: .epub, volumeID: volID)
+        let mixedVol = Volume(id: volID, sourceID: source.id, seriesID: "tyk-mix:s:1", title: "Mixed", mediaKind: .comic, editions: [comicEd, novelEd])
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [Series(id: "tyk-mix:s:1", sourceID: source.id, title: "Mixed")],
+            volumes: [mixedVol],
+            editions: [comicEd, novelEd]
+        )
+        env.reloadFromStore()
+
+        // 1. Corrupt/non-EPUB server payload throws and writes nothing to EPUBCache.
+        await #expect(throws: AppEnvironmentError.self) {
+            _ = try await env.resolveLocalEPUBFile(for: mixedVol, edition: novelEd)
+        }
+        let cacheContentsAfterFail = (try? FileManager.default.contentsOfDirectory(atPath: cacheDir.path)) ?? []
+        #expect(cacheContentsAfterFail.isEmpty)
+
+        // 2. Corrupt pre-existing cache file is purged and replaced cleanly on next fetch.
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let expectedCacheURL = env.cachedEPUBURL(for: mixedVol, edition: novelEd)
+        try Data("corrupt-cache".utf8).write(to: expectedCacheURL)
+        returnValidEPUB.set(true)
+        let recoveredURL = try await env.resolveLocalEPUBFile(for: mixedVol, edition: novelEd)
+        #expect(recoveredURL == expectedCacheURL)
+        #expect(EPUBArchive.isEPUBArchive(at: recoveredURL))
+        #expect(fetchCount.get() == 2)
+
+        // 3. Remote source with injected file:// URL is rejected instead of reading local disk.
+        let injectedFileEd = Edition(
+            id: "\(volID):evil",
+            key: "evil",
+            label: "Evil",
+            pageCount: 1,
+            isDefault: false,
+            mediaKind: .epub,
+            volumeID: volID,
+            remoteURL: validEPUB
+        )
+        let evilSessionVol = Volume(id: volID, sourceID: source.id, seriesID: "tyk-mix:s:1", title: "Mixed", mediaKind: .epub, editions: [injectedFileEd])
+        // When remoteURL is file:// on a Taiyaku source, resolvedRemoteDownloadURL constructs the HTTP download URL -> 404 from server rather than reading validEPUB directly.
+        await #expect(throws: Error.self) {
+            _ = try await env.resolveLocalEPUBFile(for: evilSessionVol, edition: injectedFileEd)
+        }
+
+        // 4. Mixed volume: explicit editionKey "novel" opens EPUB session & prepares book target.
+        env.openReader(volume: mixedVol, editionKey: "novel")
+        let novelSession = try #require(env.activeReaderSession)
+        #expect(novelSession.editions.map(\.key) == ["novel"])
+        #expect(novelSession.initialEditionKey == "novel")
+
+        let mixedPrep = try await env.prepareTaiyakuReader(for: mixedVol, currentEditions: [comicEd, novelEd], explicitEditionKey: "novel")
+        #expect(mixedPrep.isBookTarget == true)
+        #expect(mixedPrep.bookEditions.map(\.key) == ["novel"])
+        #expect(mixedPrep.resolvedEditionKey == "novel")
+        let mixedLocator = try #require(mixedPrep.resolvedBookLocator)
+        #expect(abs(mixedLocator.bookProgress - (25.0 / 99.0)) < 1e-9)
+
+        // 5. importLocalArchives imports mixed [CBZ, EPUB] batch cleanly.
+        let mixedImportCount = try await env.importLocalArchives([cbzFile, validEPUB])
+        #expect(mixedImportCount == 2)
+        #expect(env.series.contains { $0.title == "Valid Book" })
+        #expect(env.series.contains { $0.title == "comic" })
+
+        // 6. BookReaderPreferences persist via AppEnvironment.preferences.bookPreferences.
+        var customBookPrefs = BookReaderPreferences.default
+        customBookPrefs.theme = .midnight
+        customBookPrefs.fontFamily = .newYork
+        customBookPrefs.fontSize = 23.0
+        customBookPrefs.layoutMode = .scroll
+        env.preferences.bookPreferences = customBookPrefs
+
+        let envReloadedPrefs = AppEnvironment(database: db, userDefaults: defaults)
+        #expect(envReloadedPrefs.preferences.bookPreferences == customBookPrefs)
+    }
+
+    @Test("LibraryMediaClassifier detects mixed libraries, loads CatalogStore kinds, and filters series and Continue Reading")
+    @MainActor
+    func testLibraryMediaFilterAndClassifier() async throws {
+        let db = try DatabaseManager.inMemory()
+        let catalogStore = CatalogStore(database: db)
+        let source = Source(id: "src-1", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://example.com")!)
+        try catalogStore.upsertSources([source])
+
+        let mangaSeries = Series(id: "s-manga", sourceID: source.id, title: "Manga Only", volumeCount: 1, unreadCount: 1)
+        let mangaEd = Edition(id: "v-manga:cbz", key: "cbz", label: "CBZ", pageCount: 20, isDefault: true, mediaKind: .comic, volumeID: "v-manga")
+        let mangaVol = Volume(id: "v-manga", sourceID: source.id, seriesID: mangaSeries.id, title: "Manga Vol 1", mediaKind: .comic, editions: [mangaEd])
+
+        let bookSeries = Series(id: "s-book", sourceID: source.id, title: "Book Only", volumeCount: 1, unreadCount: 1)
+        let bookEd = Edition(id: "v-book:epub", key: "epub", label: "EPUB", pageCount: 0, isDefault: true, mediaKind: .epub, volumeID: "v-book")
+        let bookVol = Volume(id: "v-book", sourceID: source.id, seriesID: bookSeries.id, title: "Novel Vol 1", mediaKind: .epub, editions: [bookEd])
+
+        let mixedSeries = Series(id: "s-mixed", sourceID: source.id, title: "Mixed Series", volumeCount: 1, unreadCount: 1)
+        let mixedComicEd = Edition(id: "v-mixed:raw", key: "raw", label: "Raw", pageCount: 24, isDefault: true, mediaKind: .comic, volumeID: "v-mixed")
+        let mixedBookEd = Edition(id: "v-mixed:novel", key: "novel", label: "Novel", pageCount: 120, isDefault: false, mediaKind: .epub, volumeID: "v-mixed")
+        let mixedVol = Volume(
+            id: "v-mixed",
+            sourceID: source.id,
+            seriesID: mixedSeries.id,
+            title: "Mixed Vol 1",
+            mediaKind: .comic,
+            editions: [mixedComicEd, mixedBookEd],
+            progress: ReadingProgress(
+                volumeID: "v-mixed",
+                editionKey: "novel",
+                pageIndex: 30,
+                totalPages: 120,
+                bookLocator: BookLocator(chapterIndex: 1, chapterProgress: 0.2, bookProgress: 0.25)
+            )
+        )
+
+        let emptySeries = Series(id: "s-empty", sourceID: source.id, title: "Empty Series", volumeCount: 0, unreadCount: 0)
+
+        // Comic-only library does not show dual-media filter.
+        try catalogStore.upsertCatalog(sourceID: source.id, series: [mangaSeries], volumes: [mangaVol], editions: [mangaEd])
+        let comicOnlyKinds = LibraryMediaClassifier.loadMediaKindsBySeriesID(for: [mangaSeries], catalogStore: catalogStore)
+        #expect(!LibraryMediaClassifier.hasBothMediaKinds(for: [mangaSeries], mediaKindsBySeriesID: comicOnlyKinds))
+
+        // Book-only library does not show dual-media filter.
+        try catalogStore.upsertCatalog(sourceID: source.id, series: [bookSeries], volumes: [bookVol], editions: [bookEd])
+        let bookOnlyKinds = LibraryMediaClassifier.loadMediaKindsBySeriesID(for: [bookSeries], catalogStore: catalogStore)
+        #expect(!LibraryMediaClassifier.hasBothMediaKinds(for: [bookSeries], mediaKindsBySeriesID: bookOnlyKinds))
+
+        // Mixed library shows dual-media filter and filters accurately.
+        try catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [mangaSeries, bookSeries, mixedSeries, emptySeries],
+            volumes: [mangaVol, bookVol, mixedVol],
+            editions: [mangaEd, bookEd, mixedComicEd, mixedBookEd]
+        )
+        let allSeries = [mangaSeries, bookSeries, mixedSeries, emptySeries]
+        let allKinds = LibraryMediaClassifier.loadMediaKindsBySeriesID(for: allSeries, catalogStore: catalogStore)
+        #expect(LibraryMediaClassifier.hasBothMediaKinds(for: allSeries, mediaKindsBySeriesID: allKinds))
+
+        #expect(allSeries.filter { LibraryMediaClassifier.matches(.all, kinds: allKinds[$0.id] ?? []) }.map(\.id) == ["s-manga", "s-book", "s-mixed", "s-empty"])
+        #expect(allSeries.filter { LibraryMediaClassifier.matches(.manga, kinds: allKinds[$0.id] ?? []) }.map(\.id) == ["s-manga", "s-mixed"])
+        #expect(allSeries.filter { LibraryMediaClassifier.matches(.books, kinds: allKinds[$0.id] ?? []) }.map(\.id) == ["s-book", "s-mixed"])
+
+        // Continue Reading volume filtering treats mixed volume with active EPUB progress as .epub.
+        #expect(LibraryMediaClassifier.effectiveMediaKind(for: mangaVol) == .comic)
+        #expect(LibraryMediaClassifier.effectiveMediaKind(for: bookVol) == .epub)
+        #expect(LibraryMediaClassifier.effectiveMediaKind(for: mixedVol) == .epub)
+        #expect(LibraryMediaClassifier.matches(.books, volume: mixedVol))
+        #expect(!LibraryMediaClassifier.matches(.manga, volume: mixedVol))
+    }
+
+    @Test("VolumeProgressFormatter renders % captions for EPUBs and page counts for comics")
+    func testVolumeProgressFormatter() {
+        let epubEd = Edition(id: "e1", key: "default", label: "EPUB", pageCount: 120, isDefault: true, mediaKind: .epub, volumeID: "v1")
+        let epubWithLocator = Volume(
+            id: "v1",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Book",
+            mediaKind: .epub,
+            editions: [epubEd],
+            progress: ReadingProgress(
+                volumeID: "v1",
+                editionKey: "default",
+                pageIndex: 420,
+                totalPages: 1000,
+                bookLocator: BookLocator(chapterIndex: 3, chapterProgress: 0.5, bookProgress: 0.42)
+            )
+        )
+        #expect(VolumeProgressFormatter.continueReadingCaption(for: epubWithLocator) == "42%")
+        #expect(abs(VolumeProgressFormatter.progressFraction(for: epubWithLocator) - 0.42) < 1e-9)
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithLocator, editions: [epubEd]) == "42%")
+
+        // Fallback when bookLocator is absent on an EPUB volume.
+        let epubWithoutLocator = Volume(
+            id: "v2",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Book Fallback",
+            mediaKind: .epub,
+            editions: [epubEd],
+            progress: ReadingProgress(volumeID: "v2", editionKey: "default", pageIndex: 420, totalPages: 1000)
+        )
+        #expect(VolumeProgressFormatter.continueReadingCaption(for: epubWithoutLocator) == "42%")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: epubWithoutLocator, editions: [epubEd]) == "42%")
+
+        // Unread EPUB does not show block count as pages; completed EPUB shows Completed.
+        let unreadEPUB = Volume(id: "v3", sourceID: "s1", seriesID: "ser1", title: "Unread Book", mediaKind: .epub, editions: [epubEd])
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unreadEPUB, editions: [epubEd]) == nil)
+
+        let completedEPUB = Volume(
+            id: "v4",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Done Book",
+            mediaKind: .epub,
+            editions: [epubEd],
+            progress: ReadingProgress(volumeID: "v4", editionKey: "default", pageIndex: 999, totalPages: 1000, isCompleted: true)
+        )
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: completedEPUB, editions: [epubEd]) == "Completed")
+        #expect(VolumeProgressFormatter.progressFraction(for: completedEPUB) == 1.0)
+
+        // Comic formatting stays p. X / Y and N pages.
+        let comicEd = Edition(id: "e5", key: "default", label: "CBZ", pageCount: 24, isDefault: true, mediaKind: .comic, volumeID: "v5")
+        let comicVol = Volume(
+            id: "v5",
+            sourceID: "s1",
+            seriesID: "ser1",
+            title: "Manga",
+            mediaKind: .comic,
+            editions: [comicEd],
+            progress: ReadingProgress(volumeID: "v5", editionKey: "default", pageIndex: 4, totalPages: 24)
+        )
+        #expect(VolumeProgressFormatter.continueReadingCaption(for: comicVol) == "p. 5 / 24")
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: comicVol, editions: [comicEd]) == "p. 5 / 24")
+        let unreadComic = Volume(id: "v6", sourceID: "s1", seriesID: "ser1", title: "Manga 2", mediaKind: .comic, editions: [comicEd])
+        #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unreadComic, editions: [comicEd]) == "24 pages")
+    }
+
+    @Test("LocalImportTypes allows ZIP, CBZ, and EPUB container UTTypes without duplicates")
+    func testLocalImportAllowedContentTypes() {
+        let types = LocalImportTypes.allowedContentTypes
+        #expect(types.contains(.zip))
+        if let cbz = UTType(filenameExtension: "cbz") {
+            #expect(types.contains(cbz))
+        }
+        if let epubExt = UTType(filenameExtension: "epub") {
+            #expect(types.contains(epubExt))
+        }
+        if let epubContainer = UTType("org.idpf.epub-container") {
+            #expect(types.contains(epubContainer))
+        }
+        #expect(Set(types).count == types.count)
+    }
+
+    @Test("OPDSPublicationActions enables Read and Download for EPUB and streaming/acquisition comics")
+    func testOPDSPublicationActionAvailability() {
+        let epubAcqOnly = OPDSPublication(
+            id: "epub-1",
+            title: "Book 1",
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://opds.example.com/books/1.epub")!,
+                    type: "application/epub+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+            ]
+        )
+        #expect(OPDSPublicationActions.canOpenForReading(epubAcqOnly))
+        #expect(OPDSPublicationActions.canDownload(epubAcqOnly))
+
+        let epubDirectLinkNoAcqRel = OPDSPublication(
+            id: "epub-2",
+            title: "Book 2",
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://opds.example.com/books/2.epub")!,
+                    type: "application/epub+zip",
+                    rels: ["alternate"]
+                ),
+            ]
+        )
+        #expect(OPDSPublicationActions.canOpenForReading(epubDirectLinkNoAcqRel))
+        #expect(!OPDSPublicationActions.canDownload(epubDirectLinkNoAcqRel))
+
+        let comicAcqOnly = OPDSPublication(
+            id: "comic-1",
+            title: "Comic 1",
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://opds.example.com/comics/1.cbz")!,
+                    type: "application/vnd.comicbook+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+            ]
+        )
+        #expect(!OPDSPublicationActions.canOpenForReading(comicAcqOnly))
+        #expect(OPDSPublicationActions.canDownload(comicAcqOnly))
+
+        let comicStreamable = OPDSPublication(
+            id: "comic-2",
+            title: "Comic 2",
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://opds.example.com/comics/2.cbz")!,
+                    type: "application/vnd.comicbook+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+                OPDSLink(
+                    href: URL(string: "https://opds.example.com/comics/2/manifest")!,
+                    type: "application/divina+json",
+                    rels: ["self"]
+                ),
+            ]
+        )
+        #expect(OPDSPublicationActions.canOpenForReading(comicStreamable))
+        #expect(OPDSPublicationActions.canDownload(comicStreamable))
+    }
+
+    @Test("prepareTaiyakuReader preserves .epub classification for .zip-named EPUBs when sidecar omits book field")
+    @MainActor
+    func testPrepareTaiyakuReaderPreservesZipNamedEPUB() async throws {
+        let host = "taiyaku-zip-epub-\(UUID().uuidString.lowercased()).local"
+        // Server grid knows this is a book (`book: true`), but the sidecar omits `"book"` and uses `.zip`.
+        let sidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Zip EPUB", "reading": "ltr" },
+          "editions": {
+            "default": {
+              "label": "EPUB in ZIP",
+              "members": [{ "path": "novel.zip", "sha256": "ziphash", "pages": 101 }],
+              "spreads": []
+            }
+          },
+          "hub": "default",
+          "alignments": []
+        }
+        """
+        let progressJSON = """
+        {
+          "positions": [
+            { "edition": "default", "slot": 25, "updated": "2099-01-01 00:00:00" }
+          ]
+        }
+        """
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/works/zip-epub" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(sidecarJSON.utf8)
+                )
+            }
+            if url.path == "/api/works/zip-epub/progress" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(progressJSON.utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-zip", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "zip-epub")
+        let epubEdition = Edition(
+            id: TaiyakuClient.editionID(sourceID: source.id, slug: "zip-epub", key: "default"),
+            key: "default",
+            label: "EPUB",
+            pageCount: 101,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: volID
+        )
+        let vol = Volume(
+            id: volID,
+            sourceID: source.id,
+            seriesID: "tyk-zip:series:1",
+            title: "Zip EPUB",
+            mediaKind: .epub,
+            editions: [epubEdition]
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [Series(id: "tyk-zip:series:1", sourceID: source.id, title: "Zip EPUB", volumeCount: 1, unreadCount: 1)],
+            volumes: [vol],
+            editions: [epubEdition]
+        )
+        env.reloadFromStore()
+
+        let prep = try await env.prepareTaiyakuReader(for: vol, currentEditions: [epubEdition])
+        #expect(prep.isBookTarget == true)
+        #expect(prep.comicEditions.isEmpty)
+        #expect(prep.bookEditions.map(\.key) == ["default"])
+        #expect(prep.bookEditions.first?.mediaKind == .epub)
+        let locator = try #require(prep.resolvedBookLocator)
+        #expect(abs(locator.bookProgress - 0.25) < 1e-9)
+    }
+
+    @Test("resolveLocalEPUBFile deduplicates concurrent callers and propagates caller cancellation cleanly")
+    @MainActor
+    func testResolveLocalEPUBFileDeduplicationAndCancellation() async throws {
+        let host = "taiyaku-epub-cancel-\(UUID().uuidString.lowercased()).local"
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-epub-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let epubFile = tempRoot.appendingPathComponent("book.epub")
+        try makeMinimalEPUB(at: epubFile, title: "Cancelable Book", coverData: nil)
+        let epubData = try Data(contentsOf: epubFile)
+
+        CancellableEPUBURLProtocol.register(host: host)
+        defer { CancellableEPUBURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CancellableEPUBURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            epubCacheDirectory: cacheDir,
+            userDefaults: defaults,
+            urlSession: session
+        )
+        let source = Source(id: "tyk-cancel", kind: .taiyaku, name: "Slow", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "slow-book")
+        let edA = Edition(
+            id: "\(volID):a",
+            key: "a",
+            label: "Edition A",
+            pageCount: 100,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: volID,
+            remoteURL: URL(string: "https://\(host)/api/works/slow-book/a/download")!
+        )
+        let edB = Edition(
+            id: "\(volID):b",
+            key: "b",
+            label: "Edition B",
+            pageCount: 100,
+            isDefault: false,
+            mediaKind: .epub,
+            volumeID: volID,
+            remoteURL: URL(string: "https://\(host)/api/works/slow-book/b/download")!
+        )
+        let vol = Volume(
+            id: volID,
+            sourceID: source.id,
+            seriesID: "tyk-cancel:s:1",
+            title: "Slow Book",
+            mediaKind: .epub,
+            editions: [edA, edB]
+        )
+
+        // 1. Two concurrent callers for edition A deduplicate to 1 network request; cancelling caller 1
+        //    unblocks caller 1 immediately with CancellationError while keeping the transfer alive for caller 2.
+        var startIter = CancellableEPUBURLProtocol.startStream(host: host).makeAsyncIterator()
+        var stopIter = CancellableEPUBURLProtocol.stopStream(host: host).makeAsyncIterator()
+
+        let waiter1 = Task { @MainActor in
+            try await env.resolveLocalEPUBFile(for: vol, edition: edA)
+        }
+        _ = await startIter.next()
+        #expect(CancellableEPUBURLProtocol.requestCount(host: host) == 1)
+
+        let waiter2 = Task { @MainActor in
+            try await env.resolveLocalEPUBFile(for: vol, edition: edA)
+        }
+        while env.activeEPUBCacheWaiterCount(for: vol, edition: edA) < 2 {
+            await Task.yield()
+        }
+        #expect(CancellableEPUBURLProtocol.requestCount(host: host) == 1)
+
+        waiter1.cancel()
+        do {
+            _ = try await waiter1.value
+            Issue.record("Expected waiter1 to throw CancellationError")
+        } catch is CancellationError {
+            // Expected immediate cancellation.
+        } catch {
+            Issue.record("Unexpected error for cancelled waiter1: \(error)")
+        }
+
+        #expect(CancellableEPUBURLProtocol.stopCount(host: host) == 0)
+
+        CancellableEPUBURLProtocol.completeNext(host: host, data: epubData)
+        let resolved2 = try await waiter2.value
+        #expect(EPUBArchive.isEPUBArchive(at: resolved2))
+        #expect(CancellableEPUBURLProtocol.requestCount(host: host) == 1)
+
+        // 2. Cancelling the sole/last waiter for edition B cancels the underlying URLSession task
+        //    and leaves a subsequent non-cancelled fetch free to start cleanly.
+        let soleWaiter = Task { @MainActor in
+            try await env.resolveLocalEPUBFile(for: vol, edition: edB)
+        }
+        _ = await startIter.next()
+        #expect(CancellableEPUBURLProtocol.requestCount(host: host) == 2)
+
+        soleWaiter.cancel()
+        do {
+            _ = try await soleWaiter.value
+            Issue.record("Expected soleWaiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            // Also acceptable cancellation surface.
+        }
+
+        _ = await stopIter.next()
+        #expect(CancellableEPUBURLProtocol.stopCount(host: host) == 1)
+        #expect(!FileManager.default.fileExists(atPath: env.cachedEPUBURL(for: vol, edition: edB).path))
+
+        // Fresh retry succeeds via a new transfer.
+        let retryTask = Task { @MainActor in
+            try await env.resolveLocalEPUBFile(for: vol, edition: edB)
+        }
+        _ = await startIter.next()
+        #expect(CancellableEPUBURLProtocol.requestCount(host: host) == 3)
+        CancellableEPUBURLProtocol.completeNext(host: host, data: epubData)
+        let retriedURL = try await retryTask.value
+        #expect(EPUBArchive.isEPUBArchive(at: retriedURL))
+    }
+
+    @Test("openDownloadedRecord resolves empty localPath via .epub destination fallback")
+    @MainActor
+    func testOpenDownloadedRecordEmptyLocalPathEPUBFallback() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-empty-localpath-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = CapturingTransport()
+        let downloadsDir = tempRoot.appendingPathComponent("Downloads", isDirectory: true)
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: downloadsDir
+        )
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, downloadManager: manager, userDefaults: defaults)
+
+        let sourceID = "src-empty-path"
+        let volumeID = "src-empty-path:vol:b1"
+        let editionKey = "default"
+        let epubDest = manager.destinationURL(
+            sourceID: sourceID,
+            volumeID: volumeID,
+            editionKey: editionKey,
+            mediaKind: .epub
+        )
+        try FileManager.default.createDirectory(at: epubDest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeMinimalEPUB(at: epubDest, title: "Fallback EPUB", coverData: nil)
+        let byteSize = Int64((try Data(contentsOf: epubDest)).count)
+
+        let savedLocator = BookLocator(chapterIndex: 1, chapterProgress: 0.4, bookProgress: 0.72)
+        try env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: volumeID,
+                editionKey: editionKey,
+                pageIndex: 720,
+                totalPages: 1000,
+                isCompleted: false,
+                bookLocator: savedLocator
+            ),
+            needsSync: false
+        )
+
+        let record = DownloadRecord(
+            sourceID: sourceID,
+            volumeID: volumeID,
+            editionKey: editionKey,
+            remoteURL: URL(string: "https://example.com/fallback.epub"),
+            state: .completed(localPath: "", byteSize: byteSize)
+        )
+
+        env.openDownloadedRecord(record, catalogVolume: nil)
+        let session = try #require(env.activeReaderSession)
+        #expect(session.volume.mediaKind == .epub)
+        #expect(session.editions.first?.mediaKind == .epub)
+        #expect(session.editions.first?.label == "EPUB")
+        #expect(session.editions.first?.downloadState.localPath == epubDest.path)
+        #expect(session.initialBookLocator == savedLocator)
+    }
+
+    @Test("openReader and prepareTaiyakuReader fall back to savedProgress.totalPages when edition.pageCount is 0")
+    @MainActor
+    func testZeroPageCountFallsBackToSavedProgressTotalPages() async throws {
+        let host = "taiyaku-zero-total-\(UUID().uuidString.lowercased()).local"
+        let sidecarJSON = """
+        {
+          "taiyaku": 1,
+          "work": { "title": "Zero PageCount Book", "reading": "ltr" },
+          "editions": {
+            "default": {
+              "label": "EPUB",
+              "members": [{ "path": "book.epub", "sha256": "abc", "pages": 0 }],
+              "spreads": [],
+              "book": true
+            }
+          },
+          "hub": "default",
+          "alignments": []
+        }
+        """
+
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/works/zero-total" {
+                return (
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                    Data(sidecarJSON.utf8)
+                )
+            }
+            if url.path == "/api/works/zero-total/progress" {
+                return (HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "tyk-z", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://\(host)")!)
+        try env.catalogStore.upsertSources([source])
+
+        let volID = TaiyakuClient.volumeID(sourceID: source.id, slug: "zero-total")
+        let edition = Edition(
+            id: "\(volID):default",
+            key: "default",
+            label: "EPUB",
+            pageCount: 0,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: volID
+        )
+        let vol = Volume(
+            id: volID,
+            sourceID: source.id,
+            seriesID: "tyk-z:s:1",
+            title: "Zero PageCount Book",
+            mediaKind: .epub,
+            editions: [edition]
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [Series(id: "tyk-z:s:1", sourceID: source.id, title: "Zero PageCount Book", volumeCount: 1, unreadCount: 1)],
+            volumes: [vol],
+            editions: [edition]
+        )
+        // Saved progress has totalPages = 101 and pageIndex = 25 (no bookLocator).
+        try env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: volID,
+                editionKey: "default",
+                pageIndex: 25,
+                totalPages: 101,
+                isCompleted: false,
+                updatedAt: Date(),
+                bookLocator: nil
+            ),
+            needsSync: false
+        )
+        env.reloadFromStore()
+
+        // 1. openReader with explicit page when edition.pageCount == 0 falls back to savedProgress.totalPages.
+        env.openReader(volume: vol, editionKey: "default", page: 25)
+        let explicitSession = try #require(env.activeReaderSession)
+        let explicitLocator = try #require(explicitSession.initialBookLocator)
+        #expect(abs(explicitLocator.bookProgress - 0.25) < 1e-9)
+
+        // 2. openReader without explicit page also resolves proportional bookProgress = 0.25.
+        env.openReader(volume: vol, editionKey: "default", page: nil)
+        let resumedSession = try #require(env.activeReaderSession)
+        let resumedLocator = try #require(resumedSession.initialBookLocator)
+        #expect(abs(resumedLocator.bookProgress - 0.25) < 1e-9)
+
+        // 3. prepareTaiyakuReader with explicitPage when sidecar/edition pageCount == 0 falls back to saved.totalPages.
+        let prep = try await env.prepareTaiyakuReader(
+            for: vol,
+            currentEditions: [edition],
+            explicitEditionKey: "default",
+            explicitPage: 50
+        )
+        let prepLocator = try #require(prep.resolvedBookLocator)
+        #expect(abs(prepLocator.bookProgress - 0.50) < 1e-9)
+    }
+
+    @Test("importLocalArchives preserves series cover when a subsequent file in the same batch has no cover")
+    @MainActor
+    func testImportLocalArchivesPreservesSeriesCoverAcrossBatch() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-batch-cover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let coverBytes = Data([
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ])
+
+        let firstFile = tempRoot.appendingPathComponent("vol1.epub")
+        let secondFile = tempRoot.appendingPathComponent("vol2.epub")
+        // Both share the same OPF <dc:title>, so they map to the same Local Imports seriesID.
+        try makeMinimalEPUB(at: firstFile, title: "Shared Anthology", coverData: coverBytes)
+        try makeMinimalEPUB(at: secondFile, title: "Shared Anthology", coverData: nil)
+
+        let db = try DatabaseManager.inMemory()
+        let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            localStorageDirectory: storageDir,
+            userDefaults: defaults
+        )
+
+        let imported = try await env.importLocalArchives([firstFile, secondFile])
+        #expect(imported == 2)
+        #expect(env.series.count == 1)
+
+        let series = try #require(env.series.first)
+        #expect(series.title == "Shared Anthology")
+        #expect(series.volumeCount == 2)
+        let preservedCoverURL = try #require(series.coverURL)
+        #expect(try Data(contentsOf: preservedCoverURL) == coverBytes)
+    }
+
+    private func makeMinimalEPUB(at url: URL, title: String?, coverData: Data?) throws {
+        let titleElement = title.map { "<dc:title>\($0)</dc:title>" } ?? ""
+        let coverManifest = coverData != nil
+            ? #"<item id="cover-img" href="Images/cover.png" media-type="image/png" properties="cover-image"/>"#
+            : ""
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            \(titleElement)
+            <dc:language>ja</dc:language>
+            <dc:identifier id="uid">urn:uuid:\(UUID().uuidString)</dc:identifier>
+          </metadata>
+          <manifest>
+            \(coverManifest)
+            <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ch2" href="Text/ch2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="ch1"/>
+            <itemref idref="ch2"/>
+          </spine>
+        </package>
+        """
+        let container = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles>
+            <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+          </rootfiles>
+        </container>
+        """
+        var entries: [(String, Data)] = [
+            ("mimetype", Data("application/epub+zip".utf8)),
+            ("META-INF/container.xml", Data(container.utf8)),
+            ("OEBPS/content.opf", Data(opf.utf8)),
+            ("OEBPS/Text/ch1.xhtml", Data("<html><body><p>Chapter 1</p></body></html>".utf8)),
+            ("OEBPS/Text/ch2.xhtml", Data("<html><body><p>Chapter 2</p></body></html>".utf8)),
+        ]
+        if let coverData {
+            entries.append(("OEBPS/Images/cover.png", coverData))
+        }
+        let archive = try Archive(url: url, accessMode: .create)
+        for (path, data) in entries {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    data.subdata(in: Int(position)..<Int(position) + size)
+                }
+            )
+        }
+    }
+
+    @Test("clearImageCache removes cached streamed EPUB files without deleting explicit downloads")
+    @MainActor
+    func testClearImageCacheEvictsCachedEPUBFiles() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-clear-epub-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
+        let downloadsDir = tempRoot.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let cachedEPUB = cacheDir.appendingPathComponent("abc123.epub")
+        let inFlightTemp = cacheDir.appendingPathComponent("in-flight.tmp")
+        let downloadedEPUB = downloadsDir.appendingPathComponent("kept.epub")
+        try Data("cached".utf8).write(to: cachedEPUB)
+        try Data("inflight".utf8).write(to: inFlightTemp)
+        try Data("downloaded".utf8).write(to: downloadedEPUB)
+
+        let db = try DatabaseManager.inMemory()
+        let env = AppEnvironment(
+            database: db,
+            localStorageDirectory: downloadsDir,
+            epubCacheDirectory: cacheDir
+        )
+
+        env.clearImageCache()
+
+        #expect(!FileManager.default.fileExists(atPath: cachedEPUB.path))
+        #expect(FileManager.default.fileExists(atPath: inFlightTemp.path))
+        #expect(FileManager.default.fileExists(atPath: downloadedEPUB.path))
+    }
 }
 
 private final class RecordingCredentialProvider: CredentialProvider, @unchecked Sendable {
@@ -2771,5 +4309,128 @@ struct AppIconPickerTests {
         controller.currentAlternateIconName = "AppIconBookplate"
         model.refresh()
         #expect(model.selectedIcon == .bookplate)
+    }
+}
+
+private final class CancellableEPUBURLProtocol: URLProtocol, @unchecked Sendable {
+    private final class ActiveTransfer: @unchecked Sendable {
+        weak var proto: CancellableEPUBURLProtocol?
+        let url: URL
+        var isCancelled = false
+
+        init(proto: CancellableEPUBURLProtocol, url: URL) {
+            self.proto = proto
+            self.url = url
+        }
+    }
+
+    private final class HostState: @unchecked Sendable {
+        var requestCount = 0
+        var stopCount = 0
+        var activeTransfers: [ActiveTransfer] = []
+        let startStream: AsyncStream<Void>
+        let startCont: AsyncStream<Void>.Continuation
+        let stopStream: AsyncStream<Void>
+        let stopCont: AsyncStream<Void>.Continuation
+
+        init() {
+            let (sStream, sCont) = AsyncStream<Void>.makeStream()
+            let (tStream, tCont) = AsyncStream<Void>.makeStream()
+            self.startStream = sStream
+            self.startCont = sCont
+            self.stopStream = tStream
+            self.stopCont = tCont
+        }
+    }
+
+    private static let lock = NSLock()
+    private static nonisolated(unsafe) var states: [String: HostState] = [:]
+
+    private var currentHost: String?
+    private var activeTransfer: ActiveTransfer?
+
+    static func register(host: String) {
+        lock.withLock {
+            states[host] = HostState()
+        }
+    }
+
+    static func unregister(host: String) {
+        let removed = lock.withLock { states.removeValue(forKey: host) }
+        removed?.startCont.finish()
+        removed?.stopCont.finish()
+    }
+
+    static func startStream(host: String) -> AsyncStream<Void> {
+        lock.withLock { states[host]?.startStream } ?? AsyncStream { $0.finish() }
+    }
+
+    static func stopStream(host: String) -> AsyncStream<Void> {
+        lock.withLock { states[host]?.stopStream } ?? AsyncStream { $0.finish() }
+    }
+
+    static func requestCount(host: String) -> Int {
+        lock.withLock { states[host]?.requestCount ?? 0 }
+    }
+
+    static func stopCount(host: String) -> Int {
+        lock.withLock { states[host]?.stopCount ?? 0 }
+    }
+
+    static func completeNext(host: String, data: Data) {
+        let transfer: ActiveTransfer? = lock.withLock {
+            guard let state = states[host], !state.activeTransfers.isEmpty else { return nil }
+            return state.activeTransfers.removeFirst()
+        }
+        guard let transfer, !transfer.isCancelled, let proto = transfer.proto else { return }
+        DispatchQueue.global().async {
+            guard !transfer.isCancelled else { return }
+            let response = HTTPURLResponse(
+                url: transfer.url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/epub+zip"]
+            )!
+            proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didLoad: data)
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let transfer = ActiveTransfer(proto: self, url: url)
+        self.currentHost = host
+        self.activeTransfer = transfer
+        let cont: AsyncStream<Void>.Continuation? = Self.lock.withLock {
+            guard let state = Self.states[host] else { return nil }
+            state.requestCount += 1
+            state.activeTransfers.append(transfer)
+            return state.startCont
+        }
+        cont?.yield()
+    }
+
+    override func stopLoading() {
+        guard let host = currentHost, let transfer = activeTransfer else { return }
+        let cont: AsyncStream<Void>.Continuation? = Self.lock.withLock {
+            transfer.isCancelled = true
+            guard let state = Self.states[host] else { return nil }
+            state.activeTransfers.removeAll { $0 === transfer }
+            state.stopCount += 1
+            return state.stopCont
+        }
+        cont?.yield()
     }
 }

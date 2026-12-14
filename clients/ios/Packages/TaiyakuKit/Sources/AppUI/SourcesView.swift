@@ -1,11 +1,28 @@
+import UniformTypeIdentifiers
+
+/// Supported `UTType` values accepted by the local archive file importer (`.cbz`, `.zip`, and `.epub`).
+public enum LocalImportTypes: Sendable {
+    public static var allowedContentTypes: [UTType] {
+        var types: [UTType] = [.zip]
+        let candidates: [UTType?] = [
+            UTType(filenameExtension: "cbz"),
+            UTType("org.idpf.epub-container"),
+            UTType(filenameExtension: "epub"),
+        ]
+        for candidate in candidates.compactMap({ $0 }) where !types.contains(candidate) {
+            types.append(candidate)
+        }
+        return types
+    }
+}
+
 #if canImport(UIKit)
 import CoreModels
 import SwiftUI
 import TaiyakuAPI
 import TaiyakuDesign
-import UniformTypeIdentifiers
 
-/// Manages configured Taiyaku servers, Komga/Stump OPDS catalogs, and local CBZ imports.
+/// Manages configured Taiyaku servers, Komga/Stump OPDS catalogs, and local CBZ & EPUB imports.
 @MainActor
 public struct SourcesView: View {
     private enum EditorPresentation: Identifiable {
@@ -23,7 +40,7 @@ public struct SourcesView: View {
     @Environment(AppEnvironment.self) private var environment
 
     @State private var editorPresentation: EditorPresentation?
-    @State private var isImportingCBZ = false
+    @State private var isImportingArchives = false
     @State private var isImportingInProgress = false
     @State private var refreshingSourceID: String?
     @State private var connectionResultByID: [String: String] = [:]
@@ -59,7 +76,7 @@ public struct SourcesView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("No Sources Configured")
                             .font(.headline)
-                        Text("Add your Taiyaku server, connect a Komga or Stump OPDS catalog, or import local CBZ archives.")
+                        Text("Add your Taiyaku server, connect a Komga or Stump OPDS catalog, or import local CBZ or EPUB archives.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -121,14 +138,14 @@ public struct SourcesView: View {
                 }
 
                 Button {
-                    isImportingCBZ = true
+                    isImportingArchives = true
                 } label: {
                     Label {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Import Local CBZ")
+                                Text("Import Local Books & Comics")
                                     .foregroundStyle(.primary)
-                                Text("Copy and index .cbz or .zip manga archives on device")
+                                Text("Copy and index .cbz, .zip, or .epub files on device")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -167,9 +184,9 @@ public struct SourcesView: View {
                         Label("OPDS Server", systemImage: "globe")
                     }
                     Button {
-                        isImportingCBZ = true
+                        isImportingArchives = true
                     } label: {
-                        Label("Import Local CBZ", systemImage: "doc.badge.plus")
+                        Label("Import Local Books & Comics", systemImage: "doc.badge.plus")
                     }
                 } label: {
                     Image(systemName: "plus")
@@ -190,8 +207,8 @@ public struct SourcesView: View {
             }
         }
         .fileImporter(
-            isPresented: $isImportingCBZ,
-            allowedContentTypes: Self.importableComicTypes,
+            isPresented: $isImportingArchives,
+            allowedContentTypes: LocalImportTypes.allowedContentTypes,
             allowsMultipleSelection: true
         ) { result in
             handleFileImport(result)
@@ -368,8 +385,8 @@ public struct SourcesView: View {
             Task {
                 defer { isImportingInProgress = false }
                 do {
-                    let count = try await environment.importLocalCBZFiles(urls)
-                    importFeedback = "Imported \(count) \(count == 1 ? "archive" : "archives") into Local Imports."
+                    let count = try await environment.importLocalArchives(urls)
+                    importFeedback = "Imported \(count) \(count == 1 ? "file" : "files") into Local Imports."
                 } catch {
                     environment.lastErrorMessage = error.localizedDescription
                 }
@@ -380,14 +397,6 @@ public struct SourcesView: View {
     }
 
     // MARK: - Helpers
-
-    private static var importableComicTypes: [UTType] {
-        var types: [UTType] = [.zip]
-        if let cbz = UTType(filenameExtension: "cbz") {
-            types.append(cbz)
-        }
-        return types
-    }
 
     private static func icon(for kind: SourceKind) -> String {
         switch kind {

@@ -12,18 +12,20 @@ public struct ProgressStore: Sendable {
 
     /// Saves or updates reading progress for a volume and edition.
     public func saveProgress(_ progress: ReadingProgress, needsSync: Bool = false) throws {
+        let locatorData = try progress.bookLocator.map { try JSONEncoder().encode($0) }
         try database.dbQueue.write { db in
             try db.execute(
                 sql: """
                 INSERT INTO reading_progress (
-                    volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, needsSync
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, needsSync, bookLocator
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(volumeID, editionKey) DO UPDATE SET
                     pageIndex = excluded.pageIndex,
                     totalPages = excluded.totalPages,
                     isCompleted = excluded.isCompleted,
                     updatedAt = excluded.updatedAt,
-                    needsSync = excluded.needsSync
+                    needsSync = excluded.needsSync,
+                    bookLocator = excluded.bookLocator
                 """,
                 arguments: [
                     progress.volumeID,
@@ -33,6 +35,7 @@ public struct ProgressStore: Sendable {
                     progress.isCompleted,
                     progress.updatedAt.timeIntervalSince1970,
                     needsSync,
+                    locatorData,
                 ]
             )
         }
@@ -44,7 +47,7 @@ public struct ProgressStore: Sendable {
             let row = try Row.fetchOne(
                 db,
                 sql: """
-                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt
+                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, bookLocator
                 FROM reading_progress
                 WHERE volumeID = ? AND editionKey = ?
                 """,
@@ -60,7 +63,7 @@ public struct ProgressStore: Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt
+                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, bookLocator
                 FROM reading_progress
                 WHERE volumeID = ?
                 ORDER BY updatedAt DESC, editionKey ASC
@@ -77,7 +80,7 @@ public struct ProgressStore: Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt
+                SELECT volumeID, editionKey, pageIndex, totalPages, isCompleted, updatedAt, bookLocator
                 FROM reading_progress
                 WHERE needsSync = 1
                 ORDER BY updatedAt ASC, volumeID ASC, editionKey ASC
@@ -120,13 +123,16 @@ public struct ProgressStore: Sendable {
     }
 
     static func decodeProgress(from row: Row) -> ReadingProgress {
-        ReadingProgress(
+        let locatorData: Data? = row["bookLocator"]
+        let locator = locatorData.flatMap { try? JSONDecoder().decode(BookLocator.self, from: $0) }
+        return ReadingProgress(
             volumeID: row["volumeID"],
             editionKey: row["editionKey"],
             pageIndex: row["pageIndex"],
             totalPages: row["totalPages"],
             isCompleted: row["isCompleted"],
-            updatedAt: Date(timeIntervalSince1970: row["updatedAt"])
+            updatedAt: Date(timeIntervalSince1970: row["updatedAt"]),
+            bookLocator: locator
         )
     }
 }

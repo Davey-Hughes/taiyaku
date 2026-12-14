@@ -1,0 +1,988 @@
+#if canImport(UIKit)
+import ArchiveReader
+import CoreModels
+import Observation
+import SwiftUI
+import TaiyakuDesign
+import UIKit
+
+@MainActor
+@Observable
+private final class BookReaderBridge {
+    weak var controller: BookReaderViewController?
+    var snapshot: BookReaderSnapshot
+    var showHUD = false
+    var noticeMessage: String?
+    var isScrubbing = false
+    var scrubProgress: Double
+
+    private var noticeDismissTask: Task<Void, Never>?
+
+    init(initialSnapshot: BookReaderSnapshot) {
+        self.snapshot = initialSnapshot
+        let rawProgress = initialSnapshot.bookProgress
+        self.scrubProgress = rawProgress.isFinite ? min(max(rawProgress, 0.0), 1.0) : 0.0
+    }
+
+    func update(from newSnapshot: BookReaderSnapshot) {
+        snapshot = newSnapshot
+        if !isScrubbing {
+            let rawProgress = newSnapshot.bookProgress
+            scrubProgress = rawProgress.isFinite ? min(max(rawProgress, 0.0), 1.0) : 0.0
+        }
+    }
+
+    func toggleHUD() {
+        withAnimation(.easeOut(duration: 0.14)) {
+            showHUD.toggle()
+        }
+    }
+
+    func presentNotice(_ message: String) {
+        noticeDismissTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            noticeMessage = message
+        }
+        noticeDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                self?.noticeMessage = nil
+            }
+        }
+    }
+}
+
+private struct BookReaderRepresentable: UIViewControllerRepresentable {
+    final class Coordinator {
+        var lastArchiveFileURL: URL?
+        var lastEditionKey: String?
+    }
+
+    let volume: Volume
+    let archive: EPUBArchive
+    let editions: [Edition]
+    let activeEditionKey: String
+    let initialLocator: BookLocator?
+    let preferences: BookReaderPreferences
+    let bridge: BookReaderBridge
+    let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIViewController(context: Context) -> BookReaderViewController {
+        let controller = BookReaderViewController(
+            volume: volume,
+            archive: archive,
+            editions: editions,
+            activeEditionKey: activeEditionKey,
+            initialLocator: initialLocator,
+            preferences: preferences
+        )
+        context.coordinator.lastArchiveFileURL = archive.fileURL
+        context.coordinator.lastEditionKey = activeEditionKey
+
+        bridge.controller = controller
+        bridge.update(from: controller.currentSnapshot)
+
+        controller.onStateChange = { [weak bridge] snapshot in
+            bridge?.update(from: snapshot)
+        }
+        controller.onToggleHUD = { [weak bridge] in
+            bridge?.toggleHUD()
+        }
+        controller.onNotice = { [weak bridge] message in
+            bridge?.presentNotice(message)
+        }
+        controller.onProgressChange = onProgressChange
+
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: BookReaderViewController, context: Context) {
+        uiViewController.onProgressChange = onProgressChange
+        uiViewController.applyPreferences(preferences)
+
+        if context.coordinator.lastArchiveFileURL != archive.fileURL
+            || context.coordinator.lastEditionKey != activeEditionKey
+        {
+            context.coordinator.lastArchiveFileURL = archive.fileURL
+            context.coordinator.lastEditionKey = activeEditionKey
+            uiViewController.switchArchive(
+                archive,
+                editionKey: activeEditionKey,
+                editions: editions
+            )
+        }
+    }
+
+    static func dismantleUIViewController(_ uiViewController: BookReaderViewController, coordinator: Coordinator) {
+        uiViewController.cleanup()
+    }
+}
+
+/// Full-screen SwiftUI EPUB reader hosting `BookReaderViewController` with theme-matched chrome,
+/// live `Aa` appearance customization, Table of Contents navigation, and edition switching.
+@MainActor
+public struct BookReaderView: View {
+    private let volume: Volume
+    private let archive: EPUBArchive
+    private let editions: [Edition]
+    private let activeEditionKey: String
+    private let initialLocator: BookLocator?
+    private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
+    private let onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)?
+    private let onSelectEdition: (@MainActor (Edition) -> Void)?
+    private let onDismiss: (@MainActor () -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    @State private var bridge: BookReaderBridge
+    @State private var preferences: BookReaderPreferences
+    @State private var showAppearanceSheet = false
+    @State private var showTOCSheet = false
+    @State private var showEditionSheet = false
+
+    private var usesSideAppearancePanel: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    public init(
+        volume: Volume,
+        archive: EPUBArchive,
+        editions: [Edition],
+        activeEditionKey: String,
+        initialLocator: BookLocator? = nil,
+        initialPreferences: BookReaderPreferences = .default,
+        onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
+        onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)? = nil,
+        onSelectEdition: (@MainActor (Edition) -> Void)? = nil,
+        onDismiss: (@MainActor () -> Void)? = nil
+    ) {
+        self.volume = volume
+        self.archive = archive
+        self.editions = editions
+        self.activeEditionKey = activeEditionKey
+        self.initialLocator = initialLocator
+        self.onProgressChange = onProgressChange
+        self.onPreferencesChange = onPreferencesChange
+        self.onSelectEdition = onSelectEdition
+        self.onDismiss = onDismiss
+
+        let activeEdition = editions.first(where: { $0.key == activeEditionKey })
+        let startChapter = min(max(initialLocator?.chapterIndex ?? 0, 0), max(0, archive.spine.count - 1))
+        let rawFraction = initialLocator?.chapterProgress ?? 0.0
+        let startFraction = rawFraction.isFinite ? min(max(rawFraction, 0.0), 1.0) : 0.0
+        let initialSnapshot = BookReaderSnapshot(
+            bookTitle: archive.metadata.title.isEmpty ? volume.title : archive.metadata.title,
+            chapterIndex: startChapter,
+            chapterCount: archive.spine.count,
+            chapterTitle: archive.chapterTitle(forSpineIndex: startChapter),
+            pageInChapter: 0,
+            pagesInChapter: 1,
+            chapterProgress: startFraction,
+            bookProgress: archive.bookProgress(chapterIndex: startChapter, chapterProgress: startFraction),
+            isRTL: archive.metadata.pageProgressionDirection == .rtl,
+            canGoBack: false,
+            activeEditionKey: activeEditionKey,
+            activeEditionLabel: activeEdition?.label ?? activeEditionKey,
+            editions: editions
+        )
+        _bridge = State(initialValue: BookReaderBridge(initialSnapshot: initialSnapshot))
+        _preferences = State(initialValue: initialPreferences)
+    }
+
+    private var themeBackgroundColor: Color {
+        let rgb = preferences.theme.backgroundRGB
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    private var themeMutedColor: Color {
+        let rgb = preferences.theme.mutedTextRGB
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    public var body: some View {
+        ZStack {
+            themeBackgroundColor.ignoresSafeArea()
+
+            BookReaderRepresentable(
+                volume: volume,
+                archive: archive,
+                editions: editions,
+                activeEditionKey: activeEditionKey,
+                initialLocator: initialLocator,
+                preferences: preferences,
+                bridge: bridge,
+                onProgressChange: onProgressChange
+            )
+            .ignoresSafeArea()
+
+            // Minimal always-visible reading footer (sits cleanly inside reserved bottom margin).
+            if !bridge.showHUD {
+                VStack {
+                    Spacer()
+                    minimalFooter
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Full HUD overlays toggled by tapping center of screen.
+            if bridge.showHUD {
+                VStack(spacing: 0) {
+                    topHUD
+                    Spacer()
+                    bottomHUD
+                }
+                .ignoresSafeArea(edges: .bottom)
+                .transition(.opacity)
+            }
+
+            // Ephemeral toast notice (start/end of book, etc.).
+            if let notice = bridge.noticeMessage {
+                VStack {
+                    Text(notice)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
+                        .padding(.top, bridge.showHUD ? 72 : 16)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Undimmed floating side panel on iPad / regular-width screens so text stays visible live.
+            if usesSideAppearancePanel && showAppearanceSheet {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    BookAppearanceSheet(preferences: $preferences) {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showAppearanceSheet = false
+                        }
+                    }
+                    .frame(width: 360)
+                    .frame(maxHeight: 680)
+                    .clipShape(RoundedRectangle(cornerRadius: TaiyakuChromeMetrics.hudCornerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TaiyakuChromeMetrics.hudCornerRadius, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                    )
+                    .shadow(color: Color.black.opacity(0.24), radius: 24, x: 0, y: 10)
+                    .padding(.trailing, TaiyakuChromeMetrics.horizontalFloatMargin)
+                    .padding(.top, bridge.showHUD ? 68 : 20)
+                    .padding(.bottom, bridge.showHUD ? 116 : 24)
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .tint(TaiyakuTheme.accent)
+        .preferredColorScheme(preferences.theme.isDark ? .dark : .light)
+        .onChange(of: preferences) { _, updated in
+            onPreferencesChange?(updated)
+        }
+        .sheet(isPresented: Binding(
+            get: { !usesSideAppearancePanel && showAppearanceSheet },
+            set: { newValue in
+                if !usesSideAppearancePanel {
+                    showAppearanceSheet = newValue
+                }
+            }
+        )) {
+            BookAppearanceSheet(preferences: $preferences)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        }
+        .sheet(isPresented: $showTOCSheet) {
+            BookTOCSheet(
+                title: bridge.snapshot.bookTitle,
+                items: archive.tableOfContents,
+                currentSpineIndex: bridge.snapshot.chapterIndex,
+                onSelect: { item in
+                    showTOCSheet = false
+                    bridge.controller?.navigateToTOCItem(item)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showEditionSheet) {
+            BookEditionSwitcherSheet(
+                editions: editions,
+                activeEditionKey: activeEditionKey,
+                onSelect: { edition in
+                    showEditionSheet = false
+                    onSelectEdition?(edition)
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    // MARK: - Minimal Reading Footer
+
+    private var minimalFooter: some View {
+        HStack(spacing: 12) {
+            Text(bridge.snapshot.chapterTitle ?? bridge.snapshot.bookTitle)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 8)
+            Text(footerProgressText)
+                .monospacedDigit()
+        }
+        .font(.system(size: 11, weight: .regular))
+        .foregroundStyle(themeMutedColor.opacity(0.85))
+        .padding(.horizontal, 22)
+        .padding(.bottom, 6)
+    }
+
+    private var footerProgressText: String {
+        let raw = bridge.snapshot.bookProgress
+        let clamped = raw.isFinite ? min(max(raw, 0.0), 1.0) : 0.0
+        let pct = Int((clamped * 100.0).rounded())
+        if preferences.layoutMode == .paged && bridge.snapshot.pagesInChapter > 1 {
+            return "\(bridge.snapshot.pageInChapter + 1) / \(bridge.snapshot.pagesInChapter)  •  \(pct)%"
+        }
+        return "\(pct)%"
+    }
+
+    // MARK: - Top HUD Bar
+
+    private var topHUD: some View {
+        let controlSpacing: CGFloat = horizontalSizeClass == .compact ? 8 : 10
+        return TaiyakuGlassGroup(spacing: controlSpacing) {
+            HStack(spacing: controlSpacing) {
+                Button {
+                    if let onDismiss {
+                        onDismiss()
+                    } else {
+                        dismiss()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                }
+                .taiyakuGlassSurface(in: Circle(), role: .regularChrome, interactive: true)
+                .accessibilityLabel("Close Reader")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bridge.snapshot.bookTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let chapterTitle = bridge.snapshot.chapterTitle, !chapterTitle.isEmpty {
+                        Text(chapterTitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
+
+                Spacer(minLength: 8)
+
+                if bridge.snapshot.canGoBack {
+                    Button {
+                        bridge.controller?.navigateBack()
+                    } label: {
+                        if horizontalSizeClass == .compact {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 40)
+                                .contentShape(Circle())
+                        } else {
+                            Label("Back", systemImage: "arrow.uturn.backward")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .contentShape(Capsule())
+                        }
+                    }
+                    .taiyakuGlassSurface(
+                        in: Capsule(),
+                        role: .regularChrome,
+                        interactive: true,
+                        tint: TaiyakuTheme.accent
+                    )
+                    .accessibilityLabel("Return to Previous Location")
+                }
+
+                if editions.count > 1 {
+                    Button {
+                        showEditionSheet = true
+                    } label: {
+                        Image(systemName: "books.vertical")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                    }
+                    .taiyakuGlassSurface(in: Circle(), role: .regularChrome, interactive: true)
+                    .accessibilityLabel("Switch Edition")
+                }
+
+                Button {
+                    showTOCSheet = true
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                }
+                .taiyakuGlassSurface(in: Circle(), role: .regularChrome, interactive: true)
+                .accessibilityLabel("Table of Contents")
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        showAppearanceSheet.toggle()
+                    }
+                } label: {
+                    Text("Aa")
+                        .font(.system(size: 16, weight: .semibold, design: .serif))
+                        .foregroundStyle(showAppearanceSheet ? .white : .primary)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                }
+                .taiyakuGlassSurface(
+                    in: Circle(),
+                    role: .regularChrome,
+                    interactive: true,
+                    tint: showAppearanceSheet ? TaiyakuTheme.accent : nil
+                )
+                .accessibilityLabel("Appearance Settings")
+            }
+        }
+        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+        .padding(.top, 8)
+    }
+
+    // MARK: - Bottom HUD Bar
+
+    private var bottomHUD: some View {
+        let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
+        let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
+        return VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    bridge.controller?.turnToPreviousChapter(landAtEnd: false)
+                } label: {
+                    Image(systemName: "chevron.backward.to.line")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .disabled(bridge.snapshot.chapterIndex <= 0)
+                .accessibilityLabel("Previous Chapter")
+
+                Slider(
+                    value: Binding(
+                        get: { bridge.scrubProgress },
+                        set: { newValue in
+                            bridge.scrubProgress = newValue
+                        }
+                    ),
+                    in: 0.0...1.0,
+                    onEditingChanged: { editing in
+                        bridge.isScrubbing = editing
+                        if !editing {
+                            bridge.controller?.scrubToBookProgress(bridge.scrubProgress)
+                        }
+                    }
+                )
+                .tint(TaiyakuTheme.accent)
+
+                Button {
+                    bridge.controller?.turnToNextChapter()
+                } label: {
+                    Image(systemName: "chevron.forward.to.line")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .disabled(bridge.snapshot.chapterIndex >= max(0, bridge.snapshot.chapterCount - 1))
+                .accessibilityLabel("Next Chapter")
+            }
+            .foregroundStyle(.primary)
+
+            HStack {
+                Text(scrubChapterLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Text(scrubPositionReadout)
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .taiyakuGlassSurface(
+            in: RoundedRectangle(cornerRadius: TaiyakuChromeMetrics.hudCornerRadius, style: .continuous),
+            role: .regularChrome
+        )
+        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+        .padding(.bottom, bottomFloat)
+    }
+
+    private var scrubChapterLabel: String {
+        if bridge.isScrubbing {
+            let loc = archive.location(forBookProgress: bridge.scrubProgress)
+            return archive.chapterTitle(forSpineIndex: loc.chapterIndex)
+                ?? "Chapter \(loc.chapterIndex + 1) of \(archive.spine.count)"
+        }
+        return bridge.snapshot.chapterTitle
+            ?? "Chapter \(bridge.snapshot.chapterIndex + 1) of \(bridge.snapshot.chapterCount)"
+    }
+
+    private var scrubPositionReadout: String {
+        let raw = bridge.isScrubbing ? bridge.scrubProgress : bridge.snapshot.bookProgress
+        let clamped = raw.isFinite ? min(max(raw, 0.0), 1.0) : 0.0
+        let pct = Int((clamped * 100.0).rounded())
+        if !bridge.isScrubbing && preferences.layoutMode == .paged && bridge.snapshot.pagesInChapter > 1 {
+            return "Page \(bridge.snapshot.pageInChapter + 1) of \(bridge.snapshot.pagesInChapter) • \(pct)%"
+        }
+        return "\(pct)%"
+    }
+}
+
+// MARK: - Appearance Sheet (`Aa`)
+
+@MainActor
+private struct BookAppearanceSheet: View {
+    @Binding var preferences: BookReaderPreferences
+    var onClose: (() -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
+
+    private let themeColumns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // 1. Background Color Swatches
+                Section("Theme & Background") {
+                    LazyVGrid(columns: themeColumns, spacing: 10) {
+                        ForEach(BookTheme.allCases) { theme in
+                            themeSwatch(theme)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+
+                // 2. Font & Size
+                Section("Typography") {
+                    NavigationLink {
+                        BookFontPickerView(selectedFont: $preferences.fontFamily, onClose: onClose)
+                    } label: {
+                        HStack {
+                            Text("Font")
+                            Spacer()
+                            Text(preferences.fontFamily.displayName)
+                                .font(previewFont(for: preferences.fontFamily, size: 15))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    VStack(spacing: 8) {
+                        HStack {
+                            Button {
+                                preferences.fontSize = max(
+                                    BookReaderPreferences.fontSizeRange.lowerBound,
+                                    preferences.fontSize - 1
+                                )
+                            } label: {
+                                Text("A−")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 44, height: 32)
+                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(preferences.fontSize <= BookReaderPreferences.fontSizeRange.lowerBound)
+
+                            Slider(
+                                value: $preferences.fontSize,
+                                in: BookReaderPreferences.fontSizeRange,
+                                step: 1
+                            )
+
+                            Button {
+                                preferences.fontSize = min(
+                                    BookReaderPreferences.fontSizeRange.upperBound,
+                                    preferences.fontSize + 1
+                                )
+                            } label: {
+                                Text("A+")
+                                    .font(.headline.weight(.semibold))
+                                    .frame(width: 44, height: 32)
+                                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(preferences.fontSize >= BookReaderPreferences.fontSizeRange.upperBound)
+                        }
+
+                        HStack {
+                            Text("Size")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            let safeFontSize = preferences.fontSize.isFinite
+                                ? min(max(preferences.fontSize, BookReaderPreferences.fontSizeRange.lowerBound), BookReaderPreferences.fontSizeRange.upperBound)
+                                : 18.0
+                            Text("\(Int(safeFontSize.rounded())) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text("Line Spacing")
+                            Spacer()
+                            Text(String(format: "%.2f×", preferences.lineSpacing))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: $preferences.lineSpacing,
+                            in: BookReaderPreferences.lineSpacingRange,
+                            step: 0.05
+                        )
+                    }
+                    .padding(.vertical, 2)
+
+                    Picker("Alignment", selection: $preferences.textAlignment) {
+                        ForEach(BookTextAlignment.allCases) { alignment in
+                            Text(alignment.displayName).tag(alignment)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text("Margins")
+                            Spacer()
+                            Text(preferences.marginSize.displayName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: {
+                                    Double(BookMarginSize.allCases.firstIndex(of: preferences.marginSize) ?? 1)
+                                },
+                                set: { newValue in
+                                    let presets = BookMarginSize.allCases
+                                    let idx = min(max(Int(newValue.rounded()), 0), presets.count - 1)
+                                    preferences.marginSize = presets[idx]
+                                }
+                            ),
+                            in: 0...Double(max(0, BookMarginSize.allCases.count - 1)),
+                            step: 1
+                        )
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                // 3. Page Transitions & Layout
+                Section("Page Turns & Layout") {
+                    Picker("Layout", selection: $preferences.layoutMode) {
+                        ForEach(BookLayoutMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("Page Transition", selection: $preferences.pageTransition) {
+                        ForEach(BookPageTransition.allCases) { transition in
+                            Text(transition.displayName).tag(transition)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(preferences.layoutMode == .scroll)
+
+                    Toggle("Two Columns on Wide Screens", isOn: $preferences.twoColumnOnWideScreens)
+                        .disabled(preferences.layoutMode == .scroll)
+
+                    Toggle("Override Publisher Colors", isOn: $preferences.overridePublisherColors)
+                }
+
+                Section {
+                    Button("Reset Appearance to Defaults", role: .destructive) {
+                        preferences = .default
+                    }
+                }
+            }
+            .navigationTitle("Appearance")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        if let onClose {
+                            onClose()
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func themeSwatch(_ theme: BookTheme) -> some View {
+        let isSelected = preferences.theme == theme
+        let bgRGB = theme.backgroundRGB
+        let textRGB = theme.textRGB
+        return Button {
+            preferences.theme = theme
+        } label: {
+            VStack(spacing: 4) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(red: bgRGB.r, green: bgRGB.g, blue: bgRGB.b))
+                        .frame(height: 44)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? TaiyakuTheme.accent : Color.secondary.opacity(0.32),
+                                    lineWidth: isSelected ? 2.5 : 1
+                                )
+                        )
+
+                    Text("Aa")
+                        .font(.system(size: 16, weight: .medium, design: .serif))
+                        .foregroundStyle(Color(red: textRGB.r, green: textRGB.g, blue: textRGB.b))
+                }
+
+                Text(theme.displayName)
+                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? TaiyakuTheme.accent : .secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(theme.displayName) theme")
+    }
+}
+
+// MARK: - Font Picker View
+
+@MainActor
+private struct BookFontPickerView: View {
+    @Binding var selectedFont: BookFontFamily
+    var onClose: (() -> Void)? = nil
+
+    private let serifFonts: [BookFontFamily] = [
+        .iowanOldStyle, .palatino, .baskerville, .charter, .georgia, .newYork,
+    ]
+    private let sansFonts: [BookFontFamily] = [
+        .sanFrancisco, .avenirNext, .verdana,
+    ]
+    private let cjkAndMonoFonts: [BookFontFamily] = [
+        .hiraginoMincho, .hiraginoSans, .sfMono,
+    ]
+
+    var body: some View {
+        List {
+            Section {
+                fontRow(.publisher, sample: "Uses the book’s own typography")
+            } header: {
+                Text("Default")
+            }
+
+            Section("Serif") {
+                ForEach(serifFonts) { font in
+                    fontRow(font, sample: "The quick brown fox jumps over the lazy dog.")
+                }
+            }
+
+            Section("Sans-Serif") {
+                ForEach(sansFonts) { font in
+                    fontRow(font, sample: "The quick brown fox jumps over the lazy dog.")
+                }
+            }
+
+            Section("Japanese & Monospace") {
+                ForEach(cjkAndMonoFonts) { font in
+                    let sample = (font == .sfMono)
+                        ? "let page = reader.turnNext()"
+                        : "親譲りの無鉄砲で小供の時から損ばかりしている。"
+                    fontRow(font, sample: sample)
+                }
+            }
+        }
+        .navigationTitle("Font")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let onClose {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        onClose()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func fontRow(_ font: BookFontFamily, sample: String) -> some View {
+        Button {
+            selectedFont = font
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(font.displayName)
+                        .font(previewFont(for: font, size: 17))
+                        .foregroundStyle(.primary)
+                    Text(sample)
+                        .font(previewFont(for: font, size: 13))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if selectedFont == font {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(TaiyakuTheme.accent)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+@MainActor
+private func previewFont(for font: BookFontFamily, size: CGFloat) -> Font {
+    if let customName = font.previewFontName {
+        return .custom(customName, size: size)
+    }
+    switch font {
+    case .newYork:
+        return .system(size: size, design: .serif)
+    case .sfMono:
+        return .system(size: size, design: .monospaced)
+    case .sanFrancisco, .publisher:
+        return .system(size: size, design: .default)
+    default:
+        return .system(size: size)
+    }
+}
+
+// MARK: - Table of Contents Sheet
+
+@MainActor
+private struct BookTOCSheet: View {
+    let title: String
+    let items: [EPUBTOCItem]
+    let currentSpineIndex: Int
+    let onSelect: (EPUBTOCItem) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(items) { item in
+                let isCurrent = item.spineIndex == currentSpineIndex
+                Button {
+                    onSelect(item)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(item.title)
+                            .font(item.level == 0 ? .subheadline.weight(isCurrent ? .semibold : .regular) : .footnote)
+                            .foregroundStyle(isCurrent ? TaiyakuTheme.accent : .primary)
+                            .padding(.leading, CGFloat(min(item.level, 4) * 16))
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        if isCurrent {
+                            Image(systemName: "bookmark.fill")
+                                .font(.caption)
+                                .foregroundStyle(TaiyakuTheme.accent)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .navigationTitle("Contents")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Edition Switcher Sheet
+
+@MainActor
+private struct BookEditionSwitcherSheet: View {
+    let editions: [Edition]
+    let activeEditionKey: String
+    let onSelect: (Edition) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(editions) { edition in
+                Button {
+                    onSelect(edition)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(edition.label)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(edition.downloadState.isCompleted ? "Downloaded" : "Streams on demand")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if edition.key == activeEditionKey {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(TaiyakuTheme.accent)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .navigationTitle("Switch Edition")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+#endif

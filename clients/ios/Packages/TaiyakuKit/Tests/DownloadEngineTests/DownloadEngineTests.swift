@@ -195,32 +195,48 @@ struct DownloadEngineTests {
             editions: [rawEdition, enEdition, epubEdition]
         )
 
-        // `.prompt` asks user when >1 comic edition exists (filtering out `.epub`).
+        // `.prompt` asks user when >1 edition exists (including `.epub`).
         let promptMulti = EditionDownloadPlanner.resolveEditions(
             for: multiVolume,
             editions: multiVolume.editions,
             activeEditionKey: "raw",
             policy: .prompt
         )
-        #expect(promptMulti == .needsUserSelection([rawEdition, enEdition]))
+        #expect(promptMulti == .needsUserSelection([rawEdition, enEdition, epubEdition]))
 
-        // `.prompt` enqueues directly for single comic edition (even if an `.epub` sibling exists).
-        let singleVolume = Volume(
+        // `.prompt` enqueues directly when only a single edition exists.
+        let singleComicVolume = Volume(
+            id: "vol-2a",
+            sourceID: "src-1",
+            seriesID: "ser-1",
+            title: "Volume 2a",
+            editions: [rawEdition]
+        )
+        let promptSingleComic = EditionDownloadPlanner.resolveEditions(
+            for: singleComicVolume,
+            editions: singleComicVolume.editions,
+            activeEditionKey: nil,
+            policy: .prompt
+        )
+        #expect(promptSingleComic == .enqueue([rawEdition]))
+
+        // `.prompt` asks user when a comic and an `.epub` edition coexist.
+        let mixedTwoVolume = Volume(
             id: "vol-2",
             sourceID: "src-1",
             seriesID: "ser-1",
             title: "Volume 2",
             editions: [rawEdition, epubEdition]
         )
-        let promptSingle = EditionDownloadPlanner.resolveEditions(
-            for: singleVolume,
-            editions: singleVolume.editions,
+        let promptMixedTwo = EditionDownloadPlanner.resolveEditions(
+            for: mixedTwoVolume,
+            editions: mixedTwoVolume.editions,
             activeEditionKey: nil,
             policy: .prompt
         )
-        #expect(promptSingle == .enqueue([rawEdition]))
+        #expect(promptMixedTwo == .needsUserSelection([rawEdition, epubEdition]))
 
-        // `.defaultOnly` prefers activeEditionKey when it matches a comic edition.
+        // `.defaultOnly` prefers activeEditionKey when it matches any edition (comic or `.epub`).
         let defaultWithActive = EditionDownloadPlanner.resolveEditions(
             for: multiVolume,
             editions: multiVolume.editions,
@@ -229,7 +245,7 @@ struct DownloadEngineTests {
         )
         #expect(defaultWithActive == .enqueue([enEdition]))
 
-        // `.defaultOnly` falls back to `isDefault == true` when activeEditionKey is nil or non-comic.
+        // `.defaultOnly` falls back to `isDefault == true` when activeEditionKey is nil.
         let defaultWithoutActive = EditionDownloadPlanner.resolveEditions(
             for: multiVolume,
             editions: multiVolume.editions,
@@ -244,18 +260,18 @@ struct DownloadEngineTests {
             activeEditionKey: "novel",
             policy: .defaultOnly
         )
-        #expect(defaultWithEPUBActive == .enqueue([rawEdition]))
+        #expect(defaultWithEPUBActive == .enqueue([epubEdition]))
 
-        // `.allEditions` picks every `.comic` edition and skips `.epub`.
+        // `.allEditions` picks every edition including `.epub`.
         let allEditions = EditionDownloadPlanner.resolveEditions(
             for: multiVolume,
             editions: multiVolume.editions,
             activeEditionKey: nil,
             policy: .allEditions
         )
-        #expect(allEditions == .enqueue([rawEdition, enEdition]))
+        #expect(allEditions == .enqueue([rawEdition, enEdition, epubEdition]))
 
-        // EPUB-only volume produces empty enqueue under all policies.
+        // EPUB-only single-edition volume enqueues its `.epub` edition under all policies.
         let epubOnlyVolume = Volume(
             id: "vol-3",
             sourceID: "src-1",
@@ -271,8 +287,62 @@ struct DownloadEngineTests {
                 activeEditionKey: "novel",
                 policy: policy
             )
-            #expect(decision == .enqueue([]))
+            #expect(decision == .enqueue([epubEdition]))
         }
+
+        // Multi-EPUB volume respects `.prompt`, `.defaultOnly`, and `.allEditions`.
+        let altEPUBEdition = Edition(
+            id: "ed-epub-en",
+            key: "novel-en",
+            label: "Light Novel EPUB (EN)",
+            pageCount: 0,
+            isDefault: true,
+            mediaKind: .epub,
+            volumeID: "vol-4",
+            remoteURL: URL(string: "https://example.com/vol-4/novel-en.epub")
+        )
+        let multiEPUBVolume = Volume(
+            id: "vol-4",
+            sourceID: "src-1",
+            seriesID: "ser-1",
+            title: "Multi-EPUB Novel",
+            mediaKind: .epub,
+            editions: [epubEdition, altEPUBEdition]
+        )
+        #expect(
+            EditionDownloadPlanner.resolveEditions(
+                for: multiEPUBVolume,
+                editions: multiEPUBVolume.editions,
+                activeEditionKey: nil,
+                policy: .prompt
+            ) == .needsUserSelection([epubEdition, altEPUBEdition])
+        )
+        #expect(
+            EditionDownloadPlanner.resolveEditions(
+                for: multiEPUBVolume,
+                editions: multiEPUBVolume.editions,
+                activeEditionKey: nil,
+                policy: .defaultOnly
+            ) == .enqueue([altEPUBEdition])
+        )
+        #expect(
+            EditionDownloadPlanner.resolveEditions(
+                for: multiEPUBVolume,
+                editions: multiEPUBVolume.editions,
+                activeEditionKey: nil,
+                policy: .allEditions
+            ) == .enqueue([epubEdition, altEPUBEdition])
+        )
+
+        // Empty edition list yields empty enqueue.
+        #expect(
+            EditionDownloadPlanner.resolveEditions(
+                for: epubOnlyVolume,
+                editions: [],
+                activeEditionKey: nil,
+                policy: .allEditions
+            ) == .enqueue([])
+        )
     }
 
     // MARK: - Test 2: Concurrency cap enforces two active downloads
@@ -1397,6 +1467,135 @@ struct DownloadEngineTests {
         #expect(manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-3", editionKey: "raw") != nil)
     }
 
+    // MARK: - Test 17: EPUB download passes ZIP verification and generates OPF cover thumbnail
+
+    @Test @MainActor func testEPUBDownloadPassesZIPVerificationAndGeneratesOPFCoverThumbnail() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let stagingDir = tempDir.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: downloadStore,
+            transport: transport,
+            downloadsDirectory: downloadsDir,
+            maxConcurrentDownloads: 2
+        )
+
+        // Verify backward-compatible default (.cbz) and explicit .epub destination + thumbnail URLs.
+        let defaultDest = manager.destinationURL(sourceID: "src-1", volumeID: "vol-1", editionKey: "novel_2.0")
+        #expect(defaultDest.pathExtension == "cbz")
+        let epubDestCheck = manager.destinationURL(
+            sourceID: "src-1",
+            volumeID: "vol-1",
+            editionKey: "novel_2.0",
+            mediaKind: .epub
+        )
+        #expect(epubDestCheck.lastPathComponent == "novel_2.0.epub")
+        #expect(
+            DownloadManager.thumbnailURL(forArchiveURL: epubDestCheck).lastPathComponent
+                == "novel_2.0.thumb.jpg"
+        )
+
+        // 1. Download an EPUB with explicit mediaKind: .epub and an extensionless Taiyaku download URL.
+        let idWithKind = try manager.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-novel",
+            editionKey: "epub",
+            remoteURL: URL(string: "https://example.com/api/works/vol-novel/epub/download")!,
+            mediaKind: .epub
+        )
+        let coverPNG = try makePNGData(width: 1200, height: 800)
+        let epubTemp1 = stagingDir.appendingPathComponent("novel-1.tmp")
+        try makeValidEPUB(at: epubTemp1, coverImageData: coverPNG)
+        transport.emitFinished(id: idWithKind, temporaryFileURL: epubTemp1, statusCode: 200)
+        await manager.waitForPendingCommits()
+
+        let expectedEPUBDest = manager.destinationURL(
+            sourceID: "src-1",
+            volumeID: "vol-novel",
+            editionKey: "epub",
+            mediaKind: .epub
+        )
+        #expect(expectedEPUBDest.pathExtension == "epub")
+        #expect(FileManager.default.fileExists(atPath: expectedEPUBDest.path))
+        #expect(ZIPVerifier.isValidZIPHeader(at: expectedEPUBDest))
+        #expect(EPUBArchive.isEPUBArchive(at: expectedEPUBDest))
+
+        let completedState = manager.state(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub")
+        #expect(completedState.isCompleted)
+        #expect(completedState.localPath == expectedEPUBDest.path)
+        let storedRecord = try downloadStore.fetchDownload(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub")
+        #expect(storedRecord?.state.localPath == expectedEPUBDest.path)
+
+        let thumbURL = try #require(
+            manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub")
+        )
+        #expect(thumbURL.lastPathComponent == "epub.thumb.jpg")
+        #expect(FileManager.default.fileExists(atPath: thumbURL.path))
+        #expect(
+            manager.localThumbnailURL(forVolumeID: "vol-novel", preferredEditionKey: "epub")?.standardizedFileURL
+                == thumbURL.standardizedFileURL
+        )
+
+        // Verify generated thumbnail is a valid JPEG resized to <= 600px on the long edge.
+        let thumbSource = try #require(CGImageSourceCreateWithURL(thumbURL as CFURL, nil))
+        #expect(CGImageSourceGetType(thumbSource) as String? == UTType.jpeg.identifier)
+        let thumbProps = try #require(CGImageSourceCopyPropertiesAtIndex(thumbSource, 0, nil) as? [CFString: Any])
+        let thumbWidth = try #require((thumbProps[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue)
+        let thumbHeight = try #require((thumbProps[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue)
+        #expect(max(thumbWidth, thumbHeight) == 600)
+        #expect(min(thumbWidth, thumbHeight) == 400)
+
+        // 2. Download an EPUB WITHOUT explicit mediaKind and WITHOUT .epub URL suffix (e.g. relaunch/retry path).
+        let idInferred = try manager.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-novel-inferred",
+            editionKey: "book",
+            remoteURL: URL(string: "https://example.com/api/works/vol-novel-inferred/book/download")!
+        )
+        let epubTemp2 = stagingDir.appendingPathComponent("novel-2.tmp")
+        try makeValidEPUB(at: epubTemp2, coverImageData: coverPNG)
+        transport.emitFinished(id: idInferred, temporaryFileURL: epubTemp2, statusCode: 200)
+        await manager.waitForPendingCommits()
+
+        let inferredDest = manager.destinationURL(
+            sourceID: "src-1",
+            volumeID: "vol-novel-inferred",
+            editionKey: "book",
+            mediaKind: .epub
+        )
+        #expect(FileManager.default.fileExists(atPath: inferredDest.path))
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-novel-inferred", editionKey: "book").localPath == inferredDest.path)
+        #expect(manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-novel-inferred", editionKey: "book") != nil)
+
+        // 3. EPUB without a declared cover image still completes cleanly without thumbnail.
+        let idNoCover = try manager.enqueue(
+            sourceID: "src-1",
+            volumeID: "vol-novel-nocover",
+            editionKey: "epub",
+            remoteURL: URL(string: "https://example.com/books/no-cover.epub")!,
+            mediaKind: .epub
+        )
+        let epubTemp3 = stagingDir.appendingPathComponent("novel-3.tmp")
+        try makeValidEPUB(at: epubTemp3, coverImageData: nil)
+        transport.emitFinished(id: idNoCover, temporaryFileURL: epubTemp3, statusCode: 200)
+        await manager.waitForPendingCommits()
+
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-novel-nocover", editionKey: "epub").isCompleted)
+        #expect(manager.thumbnailURL(sourceID: "src-1", volumeID: "vol-novel-nocover", editionKey: "epub") == nil)
+
+        // 4. Delete removes both `.epub` file and sibling `.thumb.jpg`.
+        try manager.deleteDownload(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub")
+        #expect(!FileManager.default.fileExists(atPath: expectedEPUBDest.path))
+        #expect(!FileManager.default.fileExists(atPath: thumbURL.path))
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-novel", editionKey: "epub") == .remote)
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory() throws -> URL {
@@ -1455,6 +1654,45 @@ struct DownloadEngineTests {
                 }
             )
         }
+    }
+
+    private func makeValidEPUB(at url: URL, coverImageData: Data?) throws {
+        let coverManifest = coverImageData == nil
+            ? ""
+            : #"<item id="cover-img" href="Images/cover.png" media-type="image/png" properties="cover-image"/>"#
+        var entries: [(String, Data)] = [
+            ("mimetype", Data("application/epub+zip".utf8)),
+            ("META-INF/container.xml", Data("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """.utf8)),
+            ("OEBPS/content.opf", Data("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:title>Test Light Novel</dc:title>
+                <dc:language>ja</dc:language>
+                <dc:identifier id="uid">urn:uuid:novel-1</dc:identifier>
+              </metadata>
+              <manifest>
+                \(coverManifest)
+                <item id="ch1" href="Text/chapter1.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine>
+                <itemref idref="ch1"/>
+              </spine>
+            </package>
+            """.utf8)),
+            ("OEBPS/Text/chapter1.xhtml", Data("<html><body><p>Chapter 1</p></body></html>".utf8)),
+        ]
+        if let coverImageData {
+            entries.append(("OEBPS/Images/cover.png", coverImageData))
+        }
+        try makeValidZIP(at: url, entries: entries)
     }
 }
 
