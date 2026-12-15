@@ -266,6 +266,24 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v6_catalog_author") { db in
+            for table in ["series", "volumes", "taiyaku_library_series"] {
+                let columns = Set(try db.columns(in: table).map(\.name))
+                if !columns.contains("author") {
+                    try db.alter(table: table) { t in
+                        t.add(column: "author", .text)
+                    }
+                }
+            }
+        }
+
+        migrator.registerMigration("v7_library_volume_author") { db in
+            try db.alter(table: "taiyaku_library_volumes") { t in
+                t.add(column: "author", .text)
+                t.add(column: "hasAuthorProjection", .boolean).notNull().defaults(to: false)
+            }
+        }
+
         return migrator
     }
 }

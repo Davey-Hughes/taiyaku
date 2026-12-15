@@ -339,6 +339,7 @@ public struct DownloadsView: View {
                         url: coverURL,
                         authHeader: environment.authHeader(for: record.sourceID),
                         title: title,
+                        author: meta?.volume.author,
                         cornerRadius: 4
                     )
                     .frame(width: 34)
@@ -540,6 +541,7 @@ public struct DownloadsView: View {
                     url: coverURL,
                     authHeader: environment.authHeader(for: record.sourceID),
                     title: metadata?.volume.title ?? record.volumeID,
+                    author: metadata?.volume.author,
                     cornerRadius: 5
                 )
                 .frame(width: 40)

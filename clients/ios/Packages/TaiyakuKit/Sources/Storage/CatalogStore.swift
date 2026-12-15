@@ -4,6 +4,13 @@ import GRDB
 
 /// Persists and queries sources, series, volumes, editions, and Continue Reading state.
 public struct CatalogStore: Sendable {
+    /// Controls which author is written when a volume ID already exists.
+    public enum VolumeAuthorUpdate: Sendable {
+        case replace
+        case preserveExisting
+        case preserveIfMissing
+    }
+
     private let database: DatabaseManager
 
     public init(database: DatabaseManager) {
@@ -89,13 +96,16 @@ public struct CatalogStore: Sendable {
     /// `pruneVolumesOnlyForSeriesIDs` is `nil`, stale volumes and editions are pruned across
     /// the entire source; when non-nil, stale volumes and editions are pruned only for series
     /// in that set (preserving cached volumes and editions for untouched surviving series).
+    /// For partial entries, `volumeAuthorUpdate` can preserve the saved author for the same
+    /// volume ID unconditionally or only when the new entry has no author.
     public func upsertCatalog(
         sourceID: String,
         series: [Series],
         volumes: [Volume],
         editions: [Edition] = [],
         pruneMissing: Bool = true,
-        pruneVolumesOnlyForSeriesIDs: Set<String>? = nil
+        pruneVolumesOnlyForSeriesIDs: Set<String>? = nil,
+        volumeAuthorUpdate: VolumeAuthorUpdate = .replace
     ) throws {
         let collectedEditions = Self.collectEditions(from: volumes, explicitEditions: editions)
         let encoder = JSONEncoder()
@@ -105,7 +115,7 @@ public struct CatalogStore: Sendable {
                 try Self.upsertSeriesRow(item, sourceID: sourceID, db: db)
             }
 
-            try Self.upsertVolumes(volumes, sourceID: sourceID, db: db)
+            try Self.upsertVolumes(volumes, sourceID: sourceID, authorUpdate: volumeAuthorUpdate, db: db)
             try Self.upsertEditions(collectedEditions, encoder: encoder, db: db)
 
             if pruneMissing {
@@ -220,16 +230,17 @@ public struct CatalogStore: Sendable {
                 try db.execute(
                     sql: """
                     INSERT INTO taiyaku_library_series (
-                        libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder
+                        libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder, author
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(libraryID, seriesID) DO UPDATE SET
                         sourceID = excluded.sourceID,
                         coverURL = excluded.coverURL,
                         volumeCount = excluded.volumeCount,
                         editionCount = excluded.editionCount,
                         unreadCount = excluded.unreadCount,
-                        sortOrder = excluded.sortOrder
+                        sortOrder = excluded.sortOrder,
+                        author = excluded.author
                     """,
                     arguments: [
                         membership.libraryID,
@@ -240,23 +251,18 @@ public struct CatalogStore: Sendable {
                         membership.editionCount,
                         membership.unreadCount,
                         membership.sortOrder,
+                        membership.author,
                     ]
                 )
             }
 
             for membership in volumeMemberships {
-                try db.execute(
-                    sql: """
-                    INSERT INTO taiyaku_library_volumes (libraryID, volumeID, sourceID)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(libraryID, volumeID) DO UPDATE SET
-                        sourceID = excluded.sourceID
-                    """,
-                    arguments: [
-                        membership.libraryID,
-                        membership.volumeID,
-                        sourceID,
-                    ]
+                try Self.upsertLibraryVolumeMembership(
+                    libraryID: membership.libraryID,
+                    volumeID: membership.volumeID,
+                    sourceID: sourceID,
+                    authorProjection: membership.authorProjection,
+                    db: db
                 )
             }
 
@@ -304,10 +310,10 @@ public struct CatalogStore: Sendable {
     ///
     /// When `taiyakuLibraryID` is `nil`, replaces stale volumes and editions for `series.id`
     /// globally. When `taiyakuLibraryID` is provided, updates `series.title` (and `coverURL`
-    /// only when currently `NULL`), updates the `(taiyakuLibraryID, series.id)` projection in
+    /// and `author` only when currently `NULL`), updates the `(taiyakuLibraryID, series.id)` projection in
     /// `taiyaku_library_series`, upserts returned volumes and editions without deleting volumes
-    /// or editions belonging to sibling libraries, and replaces `taiyaku_library_volumes` rows for
-    /// `(taiyakuLibraryID, series.id)`.
+    /// or editions belonging to sibling libraries, and replaces the memberships and their author
+    /// projections for `(taiyakuLibraryID, series.id)`. Existing global volume authors are preserved.
     public func upsertSeriesDetail(
         sourceID: String,
         series: Series,
@@ -326,13 +332,14 @@ public struct CatalogStore: Sendable {
                     sql: """
                     INSERT INTO series (
                         id, sourceID, title, coverURL, volumeCount, unreadCount, updatedAt,
-                        itemKind, editionCount, standaloneVolumeID
+                        itemKind, editionCount, standaloneVolumeID, author
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         coverURL = COALESCE(series.coverURL, excluded.coverURL),
-                        updatedAt = excluded.updatedAt
+                        updatedAt = excluded.updatedAt,
+                        author = COALESCE(series.author, excluded.author)
                     """,
                     arguments: [
                         series.id,
@@ -345,21 +352,23 @@ public struct CatalogStore: Sendable {
                         series.itemKind.rawValue,
                         series.editionCount,
                         series.standaloneVolumeID,
+                        series.author,
                     ]
                 )
 
                 try db.execute(
                     sql: """
                     INSERT INTO taiyaku_library_series (
-                        libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder
+                        libraryID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder, author
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
                     ON CONFLICT(libraryID, seriesID) DO UPDATE SET
                         sourceID = excluded.sourceID,
                         coverURL = COALESCE(excluded.coverURL, taiyaku_library_series.coverURL),
                         volumeCount = excluded.volumeCount,
                         editionCount = excluded.editionCount,
-                        unreadCount = excluded.unreadCount
+                        unreadCount = excluded.unreadCount,
+                        author = COALESCE(excluded.author, taiyaku_library_series.author)
                     """,
                     arguments: [
                         taiyakuLibraryID,
@@ -369,10 +378,11 @@ public struct CatalogStore: Sendable {
                         series.volumeCount,
                         series.editionCount,
                         series.unreadCount,
+                        series.author,
                     ]
                 )
 
-                try Self.upsertVolumes(volumes, sourceID: sourceID, db: db)
+                try Self.upsertVolumes(volumes, sourceID: sourceID, authorUpdate: .preserveExisting, db: db)
                 try Self.upsertEditions(collectedEditions, encoder: encoder, db: db)
 
                 try db.execute(
@@ -384,14 +394,12 @@ public struct CatalogStore: Sendable {
                     arguments: [taiyakuLibraryID, series.id]
                 )
                 for volume in volumes {
-                    try db.execute(
-                        sql: """
-                        INSERT INTO taiyaku_library_volumes (libraryID, volumeID, sourceID)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(libraryID, volumeID) DO UPDATE SET
-                            sourceID = excluded.sourceID
-                        """,
-                        arguments: [taiyakuLibraryID, volume.id, sourceID]
+                    try Self.upsertLibraryVolumeMembership(
+                        libraryID: taiyakuLibraryID,
+                        volumeID: volume.id,
+                        sourceID: sourceID,
+                        authorProjection: .init(volume.author),
+                        db: db
                     )
                 }
             } else {
@@ -599,10 +607,14 @@ public struct CatalogStore: Sendable {
                         s.updatedAt,
                         s.itemKind,
                         ls.editionCount AS editionCount,
-                        s.standaloneVolumeID
+                        s.standaloneVolumeID,
+                        CASE WHEN s.itemKind = 'book' AND lv.hasAuthorProjection
+                             THEN lv.author ELSE COALESCE(ls.author, s.author) END AS author
                     FROM series s
                     INNER JOIN taiyaku_library_series ls
                         ON ls.seriesID = s.id AND ls.libraryID = ?
+                    LEFT JOIN taiyaku_library_volumes lv
+                        ON lv.volumeID = s.standaloneVolumeID AND lv.libraryID = ls.libraryID
                     \(whereClause)
                     ORDER BY ls.sortOrder ASC, s.title COLLATE NOCASE ASC, s.id ASC
                     """,
@@ -640,7 +652,8 @@ public struct CatalogStore: Sendable {
                     s.updatedAt,
                     s.itemKind,
                     s.editionCount,
-                    s.standaloneVolumeID
+                    s.standaloneVolumeID,
+                    s.author
                 FROM series s
                 \(whereClause)
                 ORDER BY s.updatedAt DESC, s.title ASC, s.id ASC
@@ -659,12 +672,18 @@ public struct CatalogStore: Sendable {
         includeEPUB: Bool = false
     ) throws -> [Volume] {
         try database.dbQueue.read { db in
+            let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
             var sql = """
-            SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind
-            FROM volumes
-            WHERE seriesID = ?
+            SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author
+            FROM volumes v
             """
-            var arguments: StatementArguments = [seriesID]
+            var arguments: StatementArguments = []
+            if let taiyakuLibraryID {
+                sql += "\n" + Self.scopedVolumeJoinSQL
+                arguments += [taiyakuLibraryID]
+            }
+            sql += " WHERE v.seriesID = ?"
+            arguments += [seriesID]
 
             if let taiyakuLibraryID {
                 let hasScopedMemberships = try Int.fetchOne(
@@ -680,19 +699,18 @@ public struct CatalogStore: Sendable {
                 ) != nil
 
                 if hasScopedMemberships {
-                    sql += " AND id IN (SELECT volumeID FROM taiyaku_library_volumes WHERE libraryID = ?)"
-                    arguments += [taiyakuLibraryID]
+                    sql += " AND lv.volumeID IS NOT NULL"
                 } else {
                     sql += """
                      AND EXISTS (
                          SELECT 1
                          FROM taiyaku_library_series ls
-                         WHERE ls.libraryID = ? AND ls.seriesID = volumes.seriesID
+                         WHERE ls.libraryID = ? AND ls.seriesID = v.seriesID
                      )
                      AND NOT EXISTS (
                          SELECT 1
                          FROM taiyaku_library_volumes lv_other
-                         WHERE lv_other.volumeID = volumes.id AND lv_other.libraryID != ?
+                         WHERE lv_other.volumeID = v.id AND lv_other.libraryID != ?
                      )
                     """
                     arguments += [taiyakuLibraryID, taiyakuLibraryID]
@@ -700,11 +718,11 @@ public struct CatalogStore: Sendable {
             }
 
             if !includeEPUB {
-                sql += " AND mediaKind != ?"
+                sql += " AND v.mediaKind != ?"
                 arguments += [MediaKind.epub.rawValue]
             }
 
-            sql += " ORDER BY COALESCE(volumeNumber, 1e18) ASC, title ASC, id ASC"
+            sql += " ORDER BY COALESCE(v.volumeNumber, 1e18) ASC, v.title ASC, v.id ASC"
 
             let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
             return try Self.hydrateVolumes(
@@ -720,7 +738,7 @@ public struct CatalogStore: Sendable {
     public func fetchVolume(id: String, includeEPUB: Bool = true) throws -> Volume? {
         try database.dbQueue.read { db in
             var sql = """
-            SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind
+            SELECT id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author
             FROM volumes
             WHERE id = ?
             """
@@ -773,6 +791,12 @@ public struct CatalogStore: Sendable {
             var whereClauses = ["rp.isCompleted = 0"]
             var arguments: StatementArguments = []
 
+            let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
+            let libraryJoin = taiyakuLibraryID == nil ? "" : Self.scopedVolumeJoinSQL
+            if let taiyakuLibraryID {
+                arguments += [taiyakuLibraryID]
+            }
+
             if let sourceID {
                 whereClauses.append("v.sourceID = ?")
                 arguments += [sourceID]
@@ -781,11 +805,7 @@ public struct CatalogStore: Sendable {
             if let taiyakuLibraryID {
                 whereClauses.append("""
                 (
-                    EXISTS (
-                        SELECT 1
-                        FROM taiyaku_library_volumes lv
-                        WHERE lv.libraryID = ? AND lv.volumeID = v.id
-                    )
+                    lv.volumeID IS NOT NULL
                     OR (
                         EXISTS (
                             SELECT 1
@@ -806,7 +826,7 @@ public struct CatalogStore: Sendable {
                     )
                 )
                 """)
-                arguments += [taiyakuLibraryID, taiyakuLibraryID, taiyakuLibraryID, taiyakuLibraryID]
+                arguments += [taiyakuLibraryID, taiyakuLibraryID, taiyakuLibraryID]
             }
 
             if !includeEPUB {
@@ -819,10 +839,11 @@ public struct CatalogStore: Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind,
+                SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.coverURL, v.mediaKind, \(authorSQL) AS author,
                        MAX(rp.updatedAt) AS latestProgressAt
                 FROM volumes v
                 INNER JOIN reading_progress rp ON rp.volumeID = v.id
+                \(libraryJoin)
                 WHERE \(whereClauses.joined(separator: " AND "))
                 GROUP BY v.id
                 ORDER BY latestProgressAt DESC, v.id ASC
@@ -841,14 +862,40 @@ public struct CatalogStore: Sendable {
 
     // MARK: - Helpers
 
+    private static let scopedVolumeJoinSQL = """
+        LEFT JOIN taiyaku_library_volumes lv ON lv.volumeID = v.id AND lv.libraryID = ?
+        """
+
+    private static let scopedVolumeAuthorSQL = "CASE WHEN lv.hasAuthorProjection THEN lv.author ELSE v.author END"
+
+    private static func upsertLibraryVolumeMembership(
+        libraryID: String,
+        volumeID: String,
+        sourceID: String,
+        authorProjection: TaiyakuLibraryVolumeMembership.AuthorProjection?,
+        db: Database
+    ) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO taiyaku_library_volumes (libraryID, volumeID, sourceID, author, hasAuthorProjection)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(libraryID, volumeID) DO UPDATE SET
+                sourceID = excluded.sourceID,
+                author = excluded.author,
+                hasAuthorProjection = excluded.hasAuthorProjection
+            """,
+            arguments: [libraryID, volumeID, sourceID, authorProjection?.name, authorProjection != nil]
+        )
+    }
+
     private static func upsertSeriesRow(_ item: Series, sourceID: String, db: Database) throws {
         try db.execute(
             sql: """
             INSERT INTO series (
                 id, sourceID, title, coverURL, volumeCount, unreadCount, updatedAt,
-                itemKind, editionCount, standaloneVolumeID
+                itemKind, editionCount, standaloneVolumeID, author
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 sourceID = excluded.sourceID,
                 title = excluded.title,
@@ -858,7 +905,8 @@ public struct CatalogStore: Sendable {
                 updatedAt = excluded.updatedAt,
                 itemKind = excluded.itemKind,
                 editionCount = excluded.editionCount,
-                standaloneVolumeID = excluded.standaloneVolumeID
+                standaloneVolumeID = excluded.standaloneVolumeID,
+                author = excluded.author
             """,
             arguments: [
                 item.id,
@@ -871,23 +919,35 @@ public struct CatalogStore: Sendable {
                 item.itemKind.rawValue,
                 item.editionCount,
                 item.standaloneVolumeID,
+                item.author,
             ]
         )
     }
 
-    private static func upsertVolumes(_ volumes: [Volume], sourceID: String, db: Database) throws {
+    private static func upsertVolumes(
+        _ volumes: [Volume],
+        sourceID: String,
+        authorUpdate: VolumeAuthorUpdate = .replace,
+        db: Database
+    ) throws {
+        let authorOnConflict = switch authorUpdate {
+        case .replace: "excluded.author"
+        case .preserveExisting: "volumes.author"
+        case .preserveIfMissing: "COALESCE(excluded.author, volumes.author)"
+        }
         for volume in volumes {
             try db.execute(
                 sql: """
-                INSERT INTO volumes (id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO volumes (id, sourceID, seriesID, title, volumeNumber, coverURL, mediaKind, author)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     sourceID = excluded.sourceID,
                     seriesID = excluded.seriesID,
                     title = excluded.title,
                     volumeNumber = excluded.volumeNumber,
                     coverURL = excluded.coverURL,
-                    mediaKind = excluded.mediaKind
+                    mediaKind = excluded.mediaKind,
+                    author = \(authorOnConflict)
                 """,
                 arguments: [
                     volume.id,
@@ -897,6 +957,7 @@ public struct CatalogStore: Sendable {
                     volume.volumeNumber,
                     volume.coverURL?.absoluteString,
                     volume.mediaKind.rawValue,
+                    volume.author,
                 ]
             )
         }
@@ -1020,7 +1081,8 @@ public struct CatalogStore: Sendable {
                 coverURL: coverURLString.flatMap(URL.init(string:)),
                 mediaKind: mediaKind,
                 editions: editionsByVolume[id] ?? [],
-                progress: progressByVolume[id]
+                progress: progressByVolume[id],
+                author: row["author"]
             )
         }
     }
@@ -1359,7 +1421,8 @@ public struct CatalogStore: Sendable {
             updatedAt: Date(timeIntervalSince1970: row["updatedAt"]),
             itemKind: itemKind,
             editionCount: row["editionCount"],
-            standaloneVolumeID: row["standaloneVolumeID"]
+            standaloneVolumeID: row["standaloneVolumeID"],
+            author: row["author"]
         )
     }
 }

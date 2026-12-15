@@ -139,6 +139,7 @@ public struct SeriesDetailView: View {
                 url: liveSeries.coverURL ?? volumes.first.flatMap { environment.preferredCoverURL(for: $0) },
                 authHeader: environment.authHeader(for: series.sourceID),
                 title: liveSeries.title,
+                author: liveSeries.author ?? volumes.compactMap(\.author).first,
                 cornerRadius: TaiyakuTheme.heroCornerRadius
             )
             .frame(width: 112)
@@ -307,6 +308,7 @@ public struct SeriesDetailView: View {
                         url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
                         authHeader: environment.authHeader(for: volume.sourceID),
                         title: volume.title,
+                        author: volume.author,
                         cornerRadius: TaiyakuTheme.cardCornerRadius
                     )
 
@@ -390,6 +392,7 @@ public struct SeriesDetailView: View {
                         url: environment.preferredCoverURL(for: volume) ?? liveSeries.coverURL,
                         authHeader: environment.authHeader(for: volume.sourceID),
                         title: volume.title,
+                        author: volume.author,
                         cornerRadius: 6
                     )
                     volumeProgressBar(for: volume, editions: editions)

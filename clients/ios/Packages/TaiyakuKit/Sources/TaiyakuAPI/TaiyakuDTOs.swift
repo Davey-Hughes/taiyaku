@@ -45,6 +45,7 @@ public struct TaiyakuSeriesCardDTO: Codable, Sendable, Equatable {
     public let added: Int
     public let unread: Int
     public let cover: String?
+    public let author: String?
 
     public init(
         id: Int,
@@ -54,7 +55,8 @@ public struct TaiyakuSeriesCardDTO: Codable, Sendable, Equatable {
         aligned: Int,
         added: Int,
         unread: Int,
-        cover: String? = nil
+        cover: String? = nil,
+        author: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -64,6 +66,7 @@ public struct TaiyakuSeriesCardDTO: Codable, Sendable, Equatable {
         self.added = added
         self.unread = unread
         self.cover = cover
+        self.author = author
     }
 }
 
@@ -87,6 +90,7 @@ public struct TaiyakuEditionCardDTO: Codable, Sendable, Equatable {
     public let missing: Int
     public let book: Bool?
     public let cover: String?
+    public let author: String?
 
     public init(
         key: String,
@@ -95,7 +99,8 @@ public struct TaiyakuEditionCardDTO: Codable, Sendable, Equatable {
         pages: Int,
         missing: Int,
         book: Bool? = nil,
-        cover: String? = nil
+        cover: String? = nil,
+        author: String? = nil
     ) {
         self.key = key
         self.label = label
@@ -104,6 +109,7 @@ public struct TaiyakuEditionCardDTO: Codable, Sendable, Equatable {
         self.missing = missing
         self.book = book
         self.cover = cover
+        self.author = author
     }
 }
 
@@ -119,6 +125,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
     public let opens: String
     public let unread: Bool
     public let editions: [TaiyakuEditionCardDTO]
+    public let author: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -131,6 +138,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         case opens
         case unread
         case editions
+        case author
     }
 
     public init(
@@ -143,7 +151,8 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         pages: Int,
         opens: String,
         unread: Bool,
-        editions: [TaiyakuEditionCardDTO]
+        editions: [TaiyakuEditionCardDTO],
+        author: String? = nil
     ) {
         self.id = id
         self.slug = slug
@@ -155,6 +164,7 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         self.opens = opens
         self.unread = unread
         self.editions = editions
+        self.author = author
     }
 }
 

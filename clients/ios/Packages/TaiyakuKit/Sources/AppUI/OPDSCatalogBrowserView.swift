@@ -563,6 +563,7 @@ public struct OPDSCatalogBrowserView: View {
                 url: publication.coverURL,
                 authHeader: environment.authHeader(for: source),
                 title: publication.title,
+                author: publication.primaryAuthor,
                 cornerRadius: 6
             )
             .frame(width: 52)

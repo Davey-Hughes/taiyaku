@@ -12,6 +12,7 @@ public enum EPUBPageProgressionDirection: String, Sendable, Equatable, Hashable,
 public struct EPUBMetadata: Sendable, Equatable, Hashable {
     public let title: String
     public let authors: [String]
+    public let primaryAuthor: String?
     public let language: String?
     public let identifier: String?
     public let pageProgressionDirection: EPUBPageProgressionDirection
@@ -20,6 +21,7 @@ public struct EPUBMetadata: Sendable, Equatable, Hashable {
     public init(
         title: String,
         authors: [String] = [],
+        primaryAuthor: String? = nil,
         language: String? = nil,
         identifier: String? = nil,
         pageProgressionDirection: EPUBPageProgressionDirection = .default,
@@ -27,6 +29,7 @@ public struct EPUBMetadata: Sendable, Equatable, Hashable {
     ) {
         self.title = title
         self.authors = authors
+        self.primaryAuthor = primaryAuthor ?? authors.first
         self.language = language
         self.identifier = identifier
         self.pageProgressionDirection = pageProgressionDirection
@@ -357,6 +360,7 @@ public actor EPUBArchive {
         self.metadata = EPUBMetadata(
             title: resolvedTitle.isEmpty ? fallbackTitle : resolvedTitle,
             authors: opf.authors,
+            primaryAuthor: opf.primaryAuthor,
             language: opf.language,
             identifier: opf.identifier,
             pageProgressionDirection: opf.pageProgressionDirection,
@@ -786,6 +790,7 @@ private struct OPFSpineRef {
 private struct ParsedOPF {
     var title: String = ""
     var authors: [String] = []
+    var primaryAuthor: String?
     var language: String?
     var identifier: String?
     var coverMetaID: String?
@@ -822,15 +827,27 @@ private final class ContainerXMLParser: NSObject, XMLParserDelegate {
 }
 
 private final class OPFPackageParser: NSObject, XMLParserDelegate {
+    private struct CreatorEntry {
+        let name: String
+        let id: String?
+        let roleAttr: String?
+    }
+
     private var result = ParsedOPF()
     private var currentElement: String?
     private var currentText = ""
+    private var currentCreatorID: String?
+    private var currentCreatorRoleAttr: String?
+    private var currentMetaRefinedID: String?
+    private var creators: [CreatorEntry] = []
+    private var autRefinedIDs: Set<String> = []
 
     static func parse(data: Data) -> ParsedOPF {
         let delegate = OPFPackageParser()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.parse()
+        delegate.resolvePrimaryAuthor()
         return delegate.result
     }
 
@@ -843,7 +860,13 @@ private final class OPFPackageParser: NSObject, XMLParserDelegate {
     ) {
         let local = localName(of: elementName)
         switch local {
-        case "title", "creator", "language", "identifier":
+        case "creator":
+            currentElement = local
+            currentText = ""
+            let rawID = attributeDict["id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            currentCreatorID = (rawID?.isEmpty == false) ? rawID : nil
+            currentCreatorRoleAttr = Self.roleAttributeValue(in: attributeDict)
+        case "title", "language", "identifier":
             currentElement = local
             currentText = ""
         case "meta":
@@ -859,12 +882,21 @@ private final class OPFPackageParser: NSObject, XMLParserDelegate {
                       result.primaryWritingMode == nil
             {
                 result.primaryWritingMode = content
-            } else if let propLower = attributeDict["property"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                      propLower == "primary-writing-mode" || propLower == "rendition:writing-mode",
-                      (attributeDict["refines"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            {
-                currentElement = "meta-primary-writing-mode"
-                currentText = ""
+            } else if let propLower = attributeDict["property"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                let refines = attributeDict["refines"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if (propLower == "primary-writing-mode" || propLower == "rendition:writing-mode"),
+                   refines.isEmpty
+                {
+                    currentElement = "meta-primary-writing-mode"
+                    currentText = ""
+                } else if propLower == "role", refines.hasPrefix("#") {
+                    let refinedID = String(refines.dropFirst())
+                    if !refinedID.isEmpty {
+                        currentElement = "meta-role"
+                        currentMetaRefinedID = refinedID
+                        currentText = ""
+                    }
+                }
             }
         case "item":
             guard let id = attributeDict["id"], !id.isEmpty,
@@ -902,6 +934,12 @@ private final class OPFPackageParser: NSObject, XMLParserDelegate {
         }
     }
 
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if let text = String(data: CDATABlock, encoding: .utf8) {
+            self.parser(parser, foundCharacters: text)
+        }
+    }
+
     func parser(
         _ parser: XMLParser,
         didEndElement elementName: String,
@@ -910,36 +948,88 @@ private final class OPFPackageParser: NSObject, XMLParserDelegate {
     ) {
         let local = localName(of: elementName)
         let matchedPrimaryWritingMode = local == "meta" && currentElement == "meta-primary-writing-mode"
-        guard local == currentElement || matchedPrimaryWritingMode else { return }
-        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            if matchedPrimaryWritingMode {
-                if result.primaryWritingMode == nil {
-                    result.primaryWritingMode = trimmed
-                }
-            } else {
-                switch local {
-                case "title":
-                    if result.title.isEmpty {
-                        result.title = trimmed
+        let matchedMetaRole = local == "meta" && currentElement == "meta-role"
+        guard local == currentElement || matchedPrimaryWritingMode || matchedMetaRole else { return }
+
+        if matchedMetaRole {
+            let roleValue = currentText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if roleValue == "aut", let refinedID = currentMetaRefinedID {
+                autRefinedIDs.insert(refinedID)
+            }
+        } else if local == "creator" {
+            let collapsed = collapseWhitespace(currentText)
+            if !collapsed.isEmpty {
+                result.authors.append(collapsed)
+                creators.append(
+                    CreatorEntry(
+                        name: collapsed,
+                        id: currentCreatorID,
+                        roleAttr: currentCreatorRoleAttr
+                    )
+                )
+            }
+        } else {
+            let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if matchedPrimaryWritingMode {
+                    if result.primaryWritingMode == nil {
+                        result.primaryWritingMode = trimmed
                     }
-                case "creator":
-                    result.authors.append(trimmed)
-                case "language":
-                    if result.language == nil {
-                        result.language = trimmed
+                } else {
+                    switch local {
+                    case "title":
+                        if result.title.isEmpty {
+                            result.title = trimmed
+                        }
+                    case "language":
+                        if result.language == nil {
+                            result.language = trimmed
+                        }
+                    case "identifier":
+                        if result.identifier == nil {
+                            result.identifier = trimmed
+                        }
+                    default:
+                        break
                     }
-                case "identifier":
-                    if result.identifier == nil {
-                        result.identifier = trimmed
-                    }
-                default:
-                    break
                 }
             }
         }
         currentElement = nil
         currentText = ""
+        currentCreatorID = nil
+        currentCreatorRoleAttr = nil
+        currentMetaRefinedID = nil
+    }
+
+    private func resolvePrimaryAuthor() {
+        if let autCreator = creators.first(where: { creator in
+            if let roleAttr = creator.roleAttr, roleAttr.lowercased() == "aut" {
+                return true
+            }
+            if let id = creator.id, autRefinedIDs.contains(id) {
+                return true
+            }
+            return false
+        }) {
+            result.primaryAuthor = autCreator.name
+        } else {
+            result.primaryAuthor = creators.first?.name
+        }
+    }
+
+    private static func roleAttributeValue(in attributes: [String: String]) -> String? {
+        var firstRole: String?
+        for (key, value) in attributes where localName(of: key) == "role" {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased() == "aut" {
+                return trimmed
+            }
+            if firstRole == nil {
+                firstRole = trimmed
+            }
+        }
+        return firstRole
     }
 }
 

@@ -3782,6 +3782,82 @@ struct AppUITests {
         #expect(abs(locator.bookProgress - 0.25) < 1e-9)
     }
 
+    @Test(arguments: ["Library Author" as String?, nil]) @MainActor
+    func testPrepareTaiyakuReaderPreservesSharedAuthorWhenHydratingScopedEPUB(scopedAuthor: String?) async throws {
+        let host = "taiyaku-scoped-reader-\(UUID().uuidString.lowercased()).local"
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            if url.path == "/api/works/scoped-book" {
+                let sidecar = """
+                {
+                  "taiyaku": 1,
+                  "work": { "title": "Scoped Book", "reading": "ltr" },
+                  "editions": {
+                    "raw": {
+                      "label": "Novel", "book": true,
+                      "members": [{ "path": "novel.epub", "sha256": "bookhash", "pages": 101 }],
+                      "spreads": []
+                    }
+                  },
+                  "hub": "raw", "alignments": []
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(sidecar.utf8))
+            }
+            let status = url.path == "/api/works/scoped-book/progress" ? 204 : 404
+            return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let env = AppEnvironment(
+            database: try DatabaseManager.inMemory(), userDefaults: defaults, urlSession: URLSession(configuration: config)
+        )
+        let source = Source(id: "src", kind: .taiyaku, name: "Home", baseURL: URL(string: "https://\(host)"))
+        let series = Series(id: "src:series:1", sourceID: source.id, title: "Series")
+        let library = TaiyakuLibrary(id: "src:library:1", sourceID: source.id, remoteID: 1, name: "Books", scanned: true, sortOrder: 0)
+        let volumeID = "src:work:scoped-book"
+        let staleEdition = Edition(
+            id: "src:work:scoped-book:raw", key: "raw", label: "raw", pageCount: 1,
+            isDefault: true, mediaKind: .comic, volumeID: volumeID
+        )
+        let shared = Volume(
+            id: volumeID, sourceID: source.id, seriesID: series.id, title: "Scoped Book",
+            mediaKind: .comic, editions: [staleEdition], author: "Global Author"
+        )
+        try env.catalogStore.upsertSources([source])
+        try env.catalogStore.upsertCatalog(sourceID: source.id, series: [series], volumes: [shared])
+        try env.catalogStore.upsertTaiyakuLibraries(
+            sourceID: source.id, libraries: [library], seriesMemberships: [], volumeMemberships: []
+        )
+        var scopedDetail = shared
+        scopedDetail.author = scopedAuthor
+        try env.catalogStore.upsertSeriesDetail(
+            sourceID: source.id, series: series, volumes: [scopedDetail], taiyakuLibraryID: library.id
+        )
+        env.reloadFromStore()
+
+        let scoped = try #require(try env.catalogStore.fetchVolumes(seriesID: series.id, taiyakuLibraryID: library.id).first)
+        #expect(scoped.author == scopedAuthor)
+        let prep = try await env.prepareTaiyakuReader(for: scoped, currentEditions: scoped.editions)
+        #expect(prep.isBookTarget)
+
+        let hydrated = try #require(try env.catalogStore.fetchVolume(id: volumeID))
+        #expect(hydrated.author == "Global Author")
+        #expect(hydrated.mediaKind == .epub)
+        #expect(hydrated.editions.map(\.mediaKind) == [.epub])
+        #expect(hydrated.editions.map(\.label) == ["Novel"])
+        #expect(hydrated.editions.map(\.pageCount) == [101])
+        let hydratedScoped = try env.catalogStore.fetchVolumes(
+            seriesID: series.id, taiyakuLibraryID: library.id, includeEPUB: true
+        )
+        #expect(hydratedScoped.map(\.author) == [scopedAuthor])
+    }
+
     @Test("resolveLocalEPUBFile deduplicates concurrent callers and propagates caller cancellation cleanly")
     @MainActor
     func testResolveLocalEPUBFileDeduplicationAndCancellation() async throws {
@@ -4142,16 +4218,22 @@ struct AppUITests {
         #expect(try Data(contentsOf: preservedCoverURL) == coverBytes)
     }
 
-    private func makeMinimalEPUB(at url: URL, title: String?, coverData: Data?) throws {
+    private func makeMinimalEPUB(
+        at url: URL,
+        title: String?,
+        coverData: Data?,
+        creatorsXML: String = ""
+    ) throws {
         let titleElement = title.map { "<dc:title>\($0)</dc:title>" } ?? ""
         let coverManifest = coverData != nil
             ? #"<item id="cover-img" href="Images/cover.png" media-type="image/png" properties="cover-image"/>"#
             : ""
         let opf = """
         <?xml version="1.0" encoding="UTF-8"?>
-        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+        <package xmlns="http://www.idpf.org/2007/opf" xmlns:opf="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
           <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
             \(titleElement)
+            \(creatorsXML)
             <dc:language>ja</dc:language>
             <dc:identifier id="uid">urn:uuid:\(UUID().uuidString)</dc:identifier>
           </metadata>
@@ -5154,6 +5236,72 @@ struct AppUITests {
         #expect(postPrep.detail == nil)
     }
 
+    @Test(arguments: [true, false]) @MainActor
+    func testUnfiledSnapshotKeepsLibraryAuthorsOnStandaloneTilesAndContinueReading(inGlobalGrid: Bool) async throws {
+        let host = "unfiled-authors-\(UUID().uuidString.lowercased()).local"
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            let author: String
+            switch (url.path, url.query) {
+            case ("/api/library/status", _):
+                let status = """
+                {"libraries":[{"id":1,"name":"First","scanned":true},{"id":2,"name":"Second","scanned":true}],"restricted":false}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(status.utf8))
+            case ("/api/library/series", "library=1"): author = "\"Library Author\""
+            case ("/api/library/series", "library=2"): author = "null"
+            case ("/api/library/series", nil):
+                guard inGlobalGrid else {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"series":[],"unfiled":[]}"#.utf8)
+                    )
+                }
+                author = "\"Global Author\""
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let grid = """
+            {"series":[],"unfiled":[{
+              "id":1,"slug":"shared","title":"Shared","aligned":false,"pages":10,"opens":"raw","unread":true,
+              "editions":[{"key":"raw","label":"Raw","members":1,"pages":10,"missing":0,"author":\(author)}]
+            }]}
+            """
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(grid.utf8))
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let db = try DatabaseManager.inMemory()
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: URLSession(configuration: config))
+        let source = Source(id: "src", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(host)"))
+        try env.catalogStore.upsertSources([source])
+        env.reloadFromStore()
+        await env.refresh(scope: .source(sourceID: source.id))
+
+        try ProgressStore(database: db).saveProgress(
+            ReadingProgress(
+                volumeID: "src:work:shared", editionKey: "raw", pageIndex: 1, totalPages: 10,
+                isCompleted: false, updatedAt: Date()
+            ),
+            needsSync: false
+        )
+        let offline = AppEnvironment(database: db, userDefaults: defaults)
+        for (remoteID, author) in [(1, "Library Author" as String?), (2, nil)] {
+            let libraryID = TaiyakuClient.libraryID(sourceID: source.id, remoteID: remoteID)
+            let scope = LibraryScope.taiyakuLibrary(sourceID: source.id, libraryID: libraryID)
+            #expect(offline.scopedSeries(for: scope).filter { $0.itemKind == .book }.map(\.author) == [author])
+            #expect(offline.scopedContinueReading(for: scope).map(\.author) == [author])
+        }
+        let globalAuthor = inGlobalGrid ? "Global Author" : "Library Author"
+        #expect(offline.scopedSeries(for: .source(sourceID: source.id)).map(\.author) == [globalAuthor])
+        #expect(offline.scopedContinueReading(for: .source(sourceID: source.id)).map(\.author) == [globalAuthor])
+    }
+
     @Test("refreshAllSources runs remote sources in parallel and reloads incrementally as each source finishes")
     @MainActor
     func testRefreshAllSourcesRunsInParallelAndReloadsIncrementally() async throws {
@@ -5415,6 +5563,87 @@ struct AppUITests {
         #expect(book.standaloneVolumeID == "tyk-hyd:work:solo-book")
         env.openStandaloneBook(series: book)
         #expect(env.activeReaderSession?.volume.id == book.standaloneVolumeID)
+    }
+
+    @Test func testScopedSeriesDetailWithoutAuthorPreservesLibraryAuthor() async throws {
+        let host = "detail-author-\(UUID().uuidString.lowercased()).local"
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            guard url.path == "/api/library/series/10", url.query == "library=1" else {
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let json = """
+            {
+              "series": {
+                "id": 10, "title": "Collected Stories", "works": 1, "editions": 1,
+                "aligned": 0, "added": 20, "unread": 1, "cover": null
+              },
+              "works": [
+                {
+                  "id": 20, "slug": "collected-stories-v1", "title": "Volume One",
+                  "volume": 1, "volume_end": null, "aligned": false, "pages": 100,
+                  "opens": "epub", "unread": true, "author": "Author B",
+                  "editions": [
+                    {
+                      "key": "epub", "label": "EPUB", "members": 1, "pages": 100,
+                      "missing": 0, "book": true, "cover": null, "author": "Author B"
+                    }
+                  ]
+                }
+              ]
+            }
+            """
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                Data(json.utf8)
+            )
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let baseURL = try #require(URL(string: "https://\(host)"))
+        let source = Source(id: "tyk-author", kind: .taiyaku, name: "Taiyaku", baseURL: baseURL)
+        let series = Series(
+            id: "tyk-author:series:10", sourceID: source.id, title: "Collected Stories",
+            volumeCount: 1, unreadCount: 1, updatedAt: Date(timeIntervalSince1970: 20)
+        )
+        let library = TaiyakuLibrary(
+            id: "tyk-author:lib:1", sourceID: source.id, remoteID: 1, name: "Books", scanned: true, sortOrder: 0
+        )
+        let catalog = CatalogStore(database: try DatabaseManager.inMemory())
+        try catalog.upsertSources([source])
+        try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: [])
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id,
+            libraries: [library],
+            seriesMemberships: [
+                TaiyakuLibrarySeriesMembership(
+                    libraryID: library.id, seriesID: series.id, sourceID: source.id,
+                    volumeCount: 1, editionCount: 1, unreadCount: 1, sortOrder: 0, author: "Author A"
+                ),
+            ],
+            volumeMemberships: []
+        )
+
+        let client = TaiyakuClient(baseURL: baseURL, session: session)
+        let detail = try #require(try await client.fetchSeriesVolumes(
+            sourceID: source.id, remoteSeriesID: 10, libraryRemoteID: library.remoteID
+        ))
+        try catalog.upsertSeriesDetail(
+            sourceID: source.id, series: detail.series, volumes: detail.volumes,
+            editions: detail.editions, taiyakuLibraryID: library.id
+        )
+
+        let scopedSeries = try catalog.fetchSeries(
+            sourceID: source.id, taiyakuLibraryID: library.id, includeEPUBOnly: true
+        )
+        let scopedVolumes = try catalog.fetchVolumes(seriesID: series.id, taiyakuLibraryID: library.id, includeEPUB: true)
+        #expect(scopedVolumes.map(\.author) == ["Author B"])
+        let refreshedSeries = try #require(scopedSeries.first { $0.id == series.id })
+        #expect(refreshedSeries.author == "Author A")
     }
 
     @Test("prepareTaiyakuReader preserves hand-edited edition labels while upgrading raw edition keys")
@@ -5821,6 +6050,319 @@ struct AppUITests {
                 mediaKindsBySeriesID: hydratedKinds
             )
         )
+    }
+
+    @Test("CoverPlaceholderContent normalizes title/author and hides author below minimum width")
+    func testCoverPlaceholderContentWithAndWithoutAuthor() {
+        #expect(CoverPlaceholderContent.minimumAuthorWidth == 64)
+
+        let full = CoverPlaceholderContent.make(
+            title: "Finding Time Again",
+            author: "Marcel Proust",
+            width: 120
+        )
+        #expect(full.title == "Finding Time Again")
+        #expect(full.author == "Marcel Proust")
+        #expect(full.showsDivider == true)
+
+        let nilAuthor = CoverPlaceholderContent.make(
+            title: "Finding Time Again",
+            author: nil,
+            width: 120
+        )
+        #expect(nilAuthor.title == "Finding Time Again")
+        #expect(nilAuthor.author == nil)
+        #expect(nilAuthor.showsDivider == false)
+
+        let blankAuthor = CoverPlaceholderContent.make(
+            title: "Finding Time Again",
+            author: "   \n ",
+            width: 120
+        )
+        #expect(blankAuthor.title == "Finding Time Again")
+        #expect(blankAuthor.author == nil)
+        #expect(blankAuthor.showsDivider == false)
+
+        let compact = CoverPlaceholderContent.make(
+            title: "Finding Time Again",
+            author: "Marcel Proust",
+            width: 40
+        )
+        #expect(compact.title == "Finding Time Again")
+        #expect(compact.author == nil)
+        #expect(compact.showsDivider == false)
+
+        let boundaryAtMinWidth = CoverPlaceholderContent.make(
+            title: "Finding Time Again",
+            author: "  Marcel Proust  ",
+            width: 64
+        )
+        #expect(boundaryAtMinWidth.author == "Marcel Proust")
+        #expect(boundaryAtMinWidth.showsDivider == true)
+
+        let defaultWidth = CoverPlaceholderContent.make(
+            title: "Finding Time Again",
+            author: "Marcel Proust"
+        )
+        #expect(defaultWidth.author == "Marcel Proust")
+        #expect(defaultWidth.showsDivider == true)
+
+        let blankTitle = CoverPlaceholderContent.make(
+            title: "   ",
+            author: "Marcel Proust",
+            width: 120
+        )
+        #expect(blankTitle.title == nil)
+        #expect(blankTitle.author == "Marcel Proust")
+        #expect(blankTitle.showsDivider == false)
+    }
+
+    @Test("Local EPUB import extracts aut-first primaryAuthor and persists it on Series and Volume")
+    @MainActor
+    func testLocalEPUBImportPersistsPrimaryAuthorOnSeriesAndVolume() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-epub-author-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let epubURL = tempRoot.appendingPathComponent("kokoro.epub")
+        try makeMinimalEPUB(
+            at: epubURL,
+            title: "こころ",
+            coverData: nil,
+            creatorsXML: """
+            <dc:creator opf:role="ill">Artist</dc:creator>
+            <dc:creator opf:role="aut">Natsume Soseki</dc:creator>
+            """
+        )
+
+        let db = try DatabaseManager.inMemory()
+        let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
+        let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            localStorageDirectory: storageDir,
+            epubCacheDirectory: cacheDir,
+            userDefaults: defaults
+        )
+
+        let imported = try await env.importLocalEPUBFiles([epubURL])
+        #expect(imported == 1)
+        #expect(env.series.count == 1)
+
+        let importedSeries = try #require(env.series.first)
+        #expect(importedSeries.coverURL == nil)
+        #expect(importedSeries.author == "Natsume Soseki")
+
+        let persistedSeries = try env.catalogStore.fetchSeries(sourceID: importedSeries.sourceID, includeEPUBOnly: true)
+        #expect(persistedSeries.first?.author == "Natsume Soseki")
+
+        let volumes = try env.catalogStore.fetchVolumes(seriesID: importedSeries.id, includeEPUB: true)
+        #expect(volumes.count == 1)
+        #expect(volumes[0].author == "Natsume Soseki")
+    }
+
+    @Test @MainActor
+    func testSparseOPDSDownloadPreservesOnlyTheExactIndexedVolumeAuthor() async throws {
+        let host = "opds-sparse-author-\(UUID().uuidString.lowercased()).local"
+        let feedURL = try #require(URL(string: "https://\(host)/feed"))
+        func entry(id: String, position: Int, authorJSON: String) -> String {
+            """
+            {
+              "metadata": {
+                "identifier": "\(id)", "title": "Book \(position)", "author": \(authorJSON),
+                "belongsTo": {"series":{"name":"Series","identifier":"series","position":\(position)}}
+              },
+              "links": [{"rel":"http://opds-spec.org/acquisition","href":"/\(id).epub","type":"application/epub+zip"}]
+            }
+            """
+        }
+        let entries = [
+            entry(id: "shared", position: 1, authorJSON: "null"),
+            entry(id: "shared", position: 1, authorJSON: #"[{"name":"Indexed Author"}]"#),
+            entry(id: "shared", position: 1, authorJSON: #"[{"name":"Explicit Author"}]"#),
+            entry(id: "sibling", position: 2, authorJSON: "null"),
+        ].joined(separator: ",")
+        let feedJSON = """
+        {"metadata":{"title":"OPDS"},"publications":[\(entries)]}
+        """
+        AppUITestURLProtocol.register(host: host) { request in
+            let url = try #require(request.url)
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/opds+json"])!,
+                Data(feedJSON.utf8)
+            )
+        }
+        defer { AppUITestURLProtocol.unregister(host: host) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AppUITestURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-opds-sparse-author-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let db = try DatabaseManager.inMemory()
+        let manager = DownloadManager(downloadStore: DownloadStore(database: db), transport: CapturingTransport(), downloadsDirectory: tempRoot)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let env = AppEnvironment(database: db, downloadManager: manager, userDefaults: defaults, urlSession: session)
+        let source = Source(id: "opds", kind: .opds, name: "OPDS", baseURL: feedURL)
+        try env.catalogStore.upsertSources([source])
+        try await env.refreshSource(source)
+        #expect(try env.catalogStore.fetchVolume(id: "opds:vol:shared")?.author == "Indexed Author")
+
+        let feed = try await OPDSAdapter(session: session).detectAndFetchFeed(url: feedURL, authHeader: nil).feed
+        let sparseDuplicate = try #require(feed.publications.first { $0.id == "shared" && $0.primaryAuthor == nil })
+        try env.enqueueOPDSPublicationDownload(sparseDuplicate, source: source)
+        #expect(try env.catalogStore.fetchVolume(id: "opds:vol:shared")?.author == "Indexed Author")
+
+        let sibling = try #require(feed.publications.first { $0.id == "sibling" })
+        try env.enqueueOPDSPublicationDownload(sibling, source: source)
+        let downloadedSibling = try #require(try env.catalogStore.fetchVolume(id: "opds:vol:sibling"))
+        #expect(downloadedSibling.author == nil)
+
+        let explicitDuplicate = try #require(feed.publications.first { $0.primaryAuthor == "Explicit Author" })
+        try env.enqueueOPDSPublicationDownload(explicitDuplicate, source: source)
+        #expect(try env.catalogStore.fetchVolume(id: "opds:vol:shared")?.author == "Explicit Author")
+        #expect(env.series.first { $0.id == "opds:series:series" }?.author == "Indexed Author")
+    }
+
+    @Test("OPDS publication download persists author and preserves existing series author")
+    @MainActor
+    func testEnqueueOPDSPublicationDownloadPreservesAndPersistsAuthor() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-appui-opds-author-\(UUID().uuidString)", isDirectory: true)
+        let downloadsDir = tempRoot.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let transport = CapturingTransport()
+        let manager = DownloadManager(downloadStore: downloadStore, transport: transport, downloadsDirectory: downloadsDir)
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            database: db,
+            downloadManager: manager,
+            userDefaults: defaults
+        )
+        let source = Source(
+            id: "opds-author",
+            kind: .opds,
+            name: "OPDS",
+            baseURL: URL(string: "https://opds.example/feed")!
+        )
+        let existingSeries = Series(
+            id: "opds-author:series:series-1",
+            sourceID: source.id,
+            title: "Series One",
+            volumeCount: 1,
+            unreadCount: 1,
+            author: "Existing Series Author"
+        )
+        try env.catalogStore.upsertSources([source])
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [existingSeries],
+            volumes: [],
+            editions: [],
+            pruneMissing: false
+        )
+        env.reloadFromStore()
+
+        let standalonePub = OPDSPublication(
+            id: "solo-book",
+            title: "Solo Book",
+            authors: ["  Marcel Proust  "],
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://opds.example/solo.epub")!,
+                    type: "application/epub+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+            ]
+        )
+        try env.enqueueOPDSPublicationDownload(standalonePub, source: source)
+
+        let standaloneSeries = try #require(env.series.first { $0.id == "opds-author:standalone:solo-book" })
+        #expect(standaloneSeries.author == "Marcel Proust")
+        let standaloneVolumes = try env.catalogStore.fetchVolumes(seriesID: standaloneSeries.id, includeEPUB: true)
+        #expect(standaloneVolumes.first?.author == "Marcel Proust")
+
+        for authors in [["  Revised   Byline  "], []] {
+            let update = OPDSPublication(
+                id: standalonePub.id, title: standalonePub.title, authors: authors, links: standalonePub.links
+            )
+            try env.enqueueOPDSPublicationDownload(update, source: source)
+            let tile = try #require(env.scopedSeries(for: .source(sourceID: source.id)).first { $0.id == standaloneSeries.id })
+            #expect(tile.itemKind == .book)
+            #expect(tile.author == "Revised Byline")
+            let saved = try #require(try env.catalogStore.fetchVolume(id: "opds-author:vol:solo-book"))
+            #expect(saved.author == "Revised Byline")
+        }
+
+        let volumeWithoutAuthor = OPDSPublication(
+            id: "vol-2",
+            title: "Series One Vol. 2",
+            authors: [],
+            series: OPDSSeriesInfo(name: "Series One", identifier: "series-1", position: 2),
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://opds.example/vol2.epub")!,
+                    type: "application/epub+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+            ]
+        )
+        try env.enqueueOPDSPublicationDownload(volumeWithoutAuthor, source: source)
+
+        let updatedSeries = try #require(env.series.first { $0.id == existingSeries.id })
+        #expect(updatedSeries.author == "Existing Series Author")
+
+        // Out-of-band persisted series (not yet loaded into env.series) also preserves its author.
+        let uncachedSeries = Series(
+            id: "opds-author:series:series-2",
+            sourceID: source.id,
+            title: "Series Two",
+            volumeCount: 1,
+            unreadCount: 1,
+            author: "Persisted Store Author"
+        )
+        try env.catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [uncachedSeries],
+            volumes: [],
+            editions: [],
+            pruneMissing: false
+        )
+        let uncachedVolumeWithoutAuthor = OPDSPublication(
+            id: "vol-2b",
+            title: "Series Two Vol. 2",
+            authors: [],
+            series: OPDSSeriesInfo(name: "Series Two", identifier: "series-2", position: 2),
+            links: [
+                OPDSLink(
+                    href: URL(string: "https://opds.example/vol2b.epub")!,
+                    type: "application/epub+zip",
+                    rels: ["http://opds-spec.org/acquisition"]
+                ),
+            ]
+        )
+        try env.enqueueOPDSPublicationDownload(uncachedVolumeWithoutAuthor, source: source)
+
+        let persistedUncachedSeries = try #require(
+            env.catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true).first { $0.id == uncachedSeries.id }
+        )
+        #expect(persistedUncachedSeries.author == "Persisted Store Author")
     }
 }
 

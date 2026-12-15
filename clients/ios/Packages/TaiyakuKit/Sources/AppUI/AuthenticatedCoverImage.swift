@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 
@@ -134,6 +135,40 @@ public enum TaiyakuFormatters: Sendable {
     }
 }
 
+/// Normalized text and layout visibility model for `AuthenticatedCoverImage`'s coverless placeholder.
+public struct CoverPlaceholderContent: Sendable, Equatable, Hashable {
+    public static let minimumAuthorWidth: CGFloat = 64
+
+    public let title: String?
+    public let author: String?
+    public let showsDivider: Bool
+
+    public init(title: String?, author: String?, showsDivider: Bool) {
+        self.title = title
+        self.author = author
+        self.showsDivider = showsDivider
+    }
+
+    public static func make(
+        title: String,
+        author: String?,
+        width: CGFloat? = nil
+    ) -> CoverPlaceholderContent {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTitle = trimmedTitle.isEmpty ? nil : trimmedTitle
+
+        let allowsAuthor = width.map { $0.isFinite && $0 >= minimumAuthorWidth } ?? true
+        let trimmedAuthor = author?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedAuthor = (allowsAuthor && trimmedAuthor?.isEmpty == false) ? trimmedAuthor : nil
+
+        return CoverPlaceholderContent(
+            title: normalizedTitle,
+            author: normalizedAuthor,
+            showsDivider: normalizedTitle != nil && normalizedAuthor != nil
+        )
+    }
+}
+
 #if canImport(UIKit)
 /// Editorial 2:3 cover image view that supports `Authorization` headers and local `file://` covers.
 @MainActor
@@ -143,6 +178,7 @@ public struct AuthenticatedCoverImage: View {
     private let url: URL?
     private let authHeader: String?
     private let title: String
+    private let author: String?
     private let cornerRadius: CGFloat
     private let explicitCache: CoverImageCache?
 
@@ -154,12 +190,14 @@ public struct AuthenticatedCoverImage: View {
         url: URL?,
         authHeader: String? = nil,
         title: String = "",
+        author: String? = nil,
         cornerRadius: CGFloat = 8,
         cache: CoverImageCache? = nil
     ) {
         self.url = url
         self.authHeader = authHeader
         self.title = title
+        self.author = author
         self.cornerRadius = cornerRadius
         self.explicitCache = cache
     }
@@ -179,8 +217,6 @@ public struct AuthenticatedCoverImage: View {
     public var body: some View {
         GeometryReader { proxy in
             ZStack {
-                placeholderView
-
                 if let image = displayedImage {
                     Image(uiImage: image)
                         .resizable()
@@ -188,6 +224,8 @@ public struct AuthenticatedCoverImage: View {
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipped()
                         .transition(.opacity.animation(.easeOut(duration: 0.16)))
+                } else {
+                    placeholderView(width: proxy.size.width)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -211,8 +249,10 @@ public struct AuthenticatedCoverImage: View {
         return resolvedCache.image(forKey: key)
     }
 
-    private var placeholderView: some View {
-        ZStack {
+    private func placeholderView(width: CGFloat) -> some View {
+        let content = CoverPlaceholderContent.make(title: title, author: author, width: width)
+
+        return ZStack {
             LinearGradient(
                 colors: [
                     Color(uiColor: .secondarySystemFill),
@@ -226,12 +266,28 @@ public struct AuthenticatedCoverImage: View {
                 Image(systemName: "book.closed")
                     .font(.system(size: 20, weight: .light))
                     .foregroundStyle(.secondary.opacity(0.7))
-                if !title.isEmpty {
-                    Text(title)
+
+                if let displayTitle = content.title {
+                    Text(displayTitle)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .lineLimit(3)
+                        .padding(.horizontal, 8)
+                }
+
+                if content.showsDivider {
+                    Rectangle()
+                        .fill(Color.secondary.opacity(0.28))
+                        .frame(width: 24, height: 0.75)
+                }
+
+                if let displayAuthor = content.author {
+                    Text(displayAuthor)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
                         .padding(.horizontal, 8)
                 }
             }

@@ -76,6 +76,7 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
     public var itemKind: CatalogItemKind
     public var editionCount: Int
     public var standaloneVolumeID: String?
+    public var author: String?
 
     public init(
         id: String,
@@ -87,7 +88,8 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
         updatedAt: Date = Date(),
         itemKind: CatalogItemKind = .series,
         editionCount: Int = 1,
-        standaloneVolumeID: String? = nil
+        standaloneVolumeID: String? = nil,
+        author: String? = nil
     ) {
         self.id = id
         self.sourceID = sourceID
@@ -99,6 +101,7 @@ public struct Series: Identifiable, Sendable, Hashable, Codable {
         self.itemKind = itemKind
         self.editionCount = editionCount
         self.standaloneVolumeID = standaloneVolumeID
+        self.author = author
     }
 }
 
@@ -138,6 +141,7 @@ public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
     public var editionCount: Int
     public var unreadCount: Int
     public var sortOrder: Int
+    public var author: String?
 
     public init(
         libraryID: String,
@@ -147,7 +151,8 @@ public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
         volumeCount: Int = 0,
         editionCount: Int = 1,
         unreadCount: Int = 0,
-        sortOrder: Int = 0
+        sortOrder: Int = 0,
+        author: String? = nil
     ) {
         self.libraryID = libraryID
         self.seriesID = seriesID
@@ -157,23 +162,36 @@ public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
         self.editionCount = editionCount
         self.unreadCount = unreadCount
         self.sortOrder = sortOrder
+        self.author = author
     }
 }
 
-/// Standalone volume membership for a Taiyaku library.
+/// Volume membership for a Taiyaku library.
 public struct TaiyakuLibraryVolumeMembership: Sendable, Hashable, Codable {
+    public struct AuthorProjection: Sendable, Hashable, Codable {
+        public let name: String?
+
+        public init(_ name: String?) {
+            self.name = name
+        }
+    }
+
     public var libraryID: String
     public var volumeID: String
     public var sourceID: String
+    /// A missing projection falls back to the global author; a projection with no name is uncredited.
+    public var authorProjection: AuthorProjection?
 
     public init(
         libraryID: String,
         volumeID: String,
-        sourceID: String
+        sourceID: String,
+        authorProjection: AuthorProjection? = nil
     ) {
         self.libraryID = libraryID
         self.volumeID = volumeID
         self.sourceID = sourceID
+        self.authorProjection = authorProjection
     }
 }
 
@@ -307,6 +325,7 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
     public var mediaKind: MediaKind
     public var editions: [Edition]
     public var progress: ReadingProgress?
+    public var author: String?
 
     public init(
         id: String,
@@ -317,7 +336,8 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
         coverURL: URL? = nil,
         mediaKind: MediaKind = .comic,
         editions: [Edition] = [],
-        progress: ReadingProgress? = nil
+        progress: ReadingProgress? = nil,
+        author: String? = nil
     ) {
         self.id = id
         self.sourceID = sourceID
@@ -328,5 +348,6 @@ public struct Volume: Identifiable, Sendable, Hashable, Codable {
         self.mediaKind = mediaKind
         self.editions = editions
         self.progress = progress
+        self.author = author
     }
 }
