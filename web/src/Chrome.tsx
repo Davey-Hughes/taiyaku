@@ -289,6 +289,8 @@ export interface ChromeProps extends FilmstripProps {
   layouts: readonly Layout[]
   mode: Layout
   onMode: (mode: Layout) => void
+  /** Whether browser fullscreen is active, and its toggle — `TopBar`'s `fullscreen`. */
+  fullscreen?: { active: boolean; onToggle: () => void }
   /** Whether the settings panel is open; ⚙ toggles it. */
   settingsOpen: boolean
   onSettings: () => void
@@ -355,6 +357,7 @@ export function Chrome({
   layouts,
   mode,
   onMode,
+  fullscreen,
   settingsOpen,
   onSettings,
   onHelp,
@@ -597,6 +600,7 @@ export function Chrome({
           layoutWords={PAGE_LAYOUT_WORDS}
           mode={mode}
           onMode={onMode}
+          fullscreen={fullscreen}
           settingsOpen={settingsOpen}
           onSettings={onSettings}
           onLeave={onLeave}

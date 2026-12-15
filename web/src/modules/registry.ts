@@ -4,6 +4,7 @@ import { borrowModule } from './borrow'
 import { creditsModule } from './credits'
 import { directionModule } from './direction'
 import { fitModule } from './fit'
+import { fullscreenModule } from './fullscreen'
 import { helpModule } from './help'
 import { layoutModule } from './layout'
 import { motionModule } from './motion'
@@ -78,6 +79,7 @@ import { zoomModule } from './zoom'
  * style, which is why registration plus one wrapped binding is the whole of it.
  */
 const modules = [
+  fullscreenModule,
   directionModule,
   motionModule,
   regroupModule,

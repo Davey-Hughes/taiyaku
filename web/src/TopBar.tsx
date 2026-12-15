@@ -5,15 +5,18 @@ import {
   type ReactNode,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react'
 import { Link } from 'react-router'
 import { HeldButton } from './HeldButton'
 import { type AnyLayout, PAGED_WORDS } from './layouts'
+import { TOGGLE_KEY as FULLSCREEN_KEY } from './modules/fullscreen'
 import { READ_KEY } from './modules/readAloud'
 import { TOGGLE_KEY as SETTINGS_KEY } from './modules/settings'
 import type { Mode } from './pairing'
+import { PHONE_LAYOUT } from './phoneLayout'
 
 /**
  * Each layout drawn rather than named (spec 2026-09-17 §8.3): at 390 px the
@@ -80,7 +83,7 @@ const PAGED_ICON = (
 
 // Docked to the reader's top edge like the bottom bar to its bottom, and for
 // the same reason: absolutely positioned against `App.tsx`'s root, so showing
-// it never resizes the page area. The height is the bar's 52 px plus the top
+// it never resizes the page area. The height is the bar's rows plus the top
 // safe area, which the padding keeps clear. `zIndex: 3` stands it over the
 // page's own layers — `Annotations`' overlay is at 2.
 const barStyle: CSSProperties = {
@@ -91,7 +94,7 @@ const barStyle: CSSProperties = {
   zIndex: 3,
   boxSizing: 'border-box',
   height: 'calc(var(--reader-top-bar) + var(--safe-top))',
-  display: 'flex',
+  display: 'var(--reader-top-display, flex)',
   alignItems: 'center',
   gap: 'var(--reader-bar-gap, var(--space-2))',
   padding:
@@ -153,6 +156,8 @@ export interface TopBarProps<L extends AnyLayout = Mode> {
    * drawn before ⚙ only where given, so the page reader's bar is as it was.
    */
   readAloud?: { open: boolean; onToggle: () => void }
+  /** Whether browser fullscreen is active, and its toggle, drawn before ⚙ where given. */
+  fullscreen?: { active: boolean; onToggle: () => void }
   /** Whether the settings panel is open, which ⚙ toggles. */
   settingsOpen: boolean
   onSettings: () => void
@@ -192,6 +197,7 @@ export function TopBar<L extends AnyLayout = Mode>({
   twoPagesIdle,
   twoPagesKey,
   readAloud,
+  fullscreen,
   settingsOpen,
   onSettings,
   onLeave,
@@ -200,6 +206,21 @@ export function TopBar<L extends AnyLayout = Mode>({
 }: TopBarProps<L>) {
   const switchable = layouts && mode !== undefined && onMode
   const [menuOpen, setMenuOpen] = useState<MenuOpen>(false)
+  const fullscreenButton = useRef<HTMLButtonElement>(null)
+  const settingsButton = useRef<HTMLButtonElement>(null)
+  const fullscreenActive = fullscreen?.active
+  useLayoutEffect(() => {
+    if (
+      fullscreenActive === false &&
+      document.activeElement === fullscreenButton.current &&
+      window.matchMedia?.(PHONE_LAYOUT).matches
+    ) {
+      settingsButton.current?.focus()
+    }
+  }, [fullscreenActive])
+  const fullscreenWord = fullscreen?.active
+    ? 'Exit fullscreen'
+    : 'Enter fullscreen'
   return (
     <div
       className="reader-top-bar"
@@ -318,8 +339,30 @@ export function TopBar<L extends AnyLayout = Mode>({
           <span className="visually-hidden">Read aloud</span>
         </button>
       )}
+      {fullscreen && (
+        <button
+          type="button"
+          ref={fullscreenButton}
+          className="reader-icon-button reader-fullscreen"
+          aria-pressed={fullscreen.active}
+          title={`${fullscreenWord} (${FULLSCREEN_KEY})`}
+          onClick={fullscreen.onToggle}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d={
+                fullscreen.active
+                  ? 'M9 4v5H4M15 4v5h5M20 15h-5v5M4 15h5v5'
+                  : 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5'
+              }
+            />
+          </svg>
+          <span className="visually-hidden">{fullscreenWord}</span>
+        </button>
+      )}
       <button
         type="button"
+        ref={settingsButton}
         className="reader-icon-button"
         aria-expanded={settingsOpen}
         title={`Settings (${SETTINGS_KEY})`}

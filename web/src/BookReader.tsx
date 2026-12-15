@@ -167,6 +167,7 @@ import { type Here, isJapanese, type Match, stepFrom } from './bookSearch'
 import { Contents } from './Contents'
 import { debounce } from './debounce'
 import { useKeyboardBars } from './focus'
+import { useFullscreen } from './fullscreen'
 import { useGate } from './gate'
 import { TAP_HOLD, TAP_SLOP } from './gestures'
 import { Help } from './Help'
@@ -219,6 +220,10 @@ import {
   TOGGLE_INTENT as CONTENTS_TOGGLE,
 } from './modules/contents'
 import { fitModule } from './modules/fit'
+import {
+  fullscreenModule,
+  TOGGLE_INTENT as FULLSCREEN_TOGGLE_INTENT,
+} from './modules/fullscreen'
 import {
   enabledModules,
   TOGGLE_KEY as HELP_KEY,
@@ -434,6 +439,7 @@ function helpKeys(vertical: boolean): ReaderBinding[] {
 }
 
 const registry = buildRegistry([
+  fullscreenModule,
   settingsModule,
   helpModule,
   bookTextModule,
@@ -662,6 +668,7 @@ export function BookReader({
   const [top, setTop] = useState(0)
   const [bars, setBars] = useState(false)
   const keyboardBars = useKeyboardBars()
+  const fullscreen = useFullscreen()
   const [panel, setPanel] = useState<Panel>()
   const docked = panel !== undefined && DOCKED.has(panel)
   const [peek, setPeek] = useState<Peeked>()
@@ -2456,6 +2463,10 @@ export function BookReader({
         )
         setPrefs(twoPagesToggled)
       }
+      if (own?.intent === FULLSCREEN_TOGGLE_INTENT && fullscreen.supported) {
+        event.preventDefault()
+        fullscreen.toggle()
+      }
       if (own?.intent === UNDO_INTENT) notes.undo()
       if (own?.intent === REDO_INTENT) notes.redo()
       if (own?.intent === PIN_INTENT && admin && pinnable) {
@@ -2497,6 +2508,8 @@ export function BookReader({
     turnReading,
     topRead,
     readFromTop,
+    fullscreen.supported,
+    fullscreen.toggle,
   ])
 
   // The route hears once that the text is drawn (`onDrawn`): `book` and
@@ -2846,6 +2859,7 @@ export function BookReader({
   return (
     <main
       className="reader book-reader"
+      data-fullscreen={fullscreen.active || undefined}
       style={rootStyle}
       data-page={typeset.page}
       data-vertical={vertical || undefined}
@@ -3222,6 +3236,11 @@ export function BookReader({
             open: panel === 'read-aloud',
             onToggle: () => toggle('read-aloud'),
           }}
+          fullscreen={
+            fullscreen.supported
+              ? { active: fullscreen.active, onToggle: fullscreen.toggle }
+              : undefined
+          }
           settingsOpen={panel === 'settings'}
           onSettings={() => toggle('settings')}
           onLeave={onLeave}
@@ -3638,7 +3657,7 @@ export function BookReader({
         modules={enabledModules(registry.all(), {
           ...prefs,
           [helpModule.id]: helpModule.defaults,
-        })}
+        }).filter((m) => fullscreen.supported || m.id !== fullscreenModule.id)}
         bindings={helpKeys(vertical)}
         putsSeriesUnder={putsSeriesUnder}
         onClose={() => setPanel(undefined)}

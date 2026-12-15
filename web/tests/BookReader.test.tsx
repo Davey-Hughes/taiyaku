@@ -2526,49 +2526,49 @@ describe('BookReader', () => {
       expect(await spreadWith({ paged: false })).toEqual([undefined, null])
       expect(await spreadWith({ paged: true, mode: 'compare' })).toEqual([
         undefined,
-        'Two pages: on, not while editions are compared (f)',
+        'Two pages: on, not while editions are compared (F)',
       ])
       expect(await vertical()).toEqual([
         undefined,
-        'Two pages: on, not for vertical text in this browser (f)',
+        'Two pages: on, not for vertical text in this browser (F)',
       ])
       // Chromium's setting needs both properties: wrapped columns of no
       // set height are not pages.
       supports.mockImplementation((property) => property === 'column-wrap')
       expect(await vertical()).toEqual([
         undefined,
-        'Two pages: on, not for vertical text in this browser (f)',
+        'Two pages: on, not for vertical text in this browser (F)',
       ])
       supports.mockImplementation(
         (property, value) =>
           property === '-webkit-column-axis' && value === 'horizontal',
       )
-      expect(await vertical()).toEqual(['true', 'Two pages: on (f)'])
+      expect(await vertical()).toEqual(['true', 'Two pages: on (F)'])
       supports.mockImplementation(
         (property, value) =>
           (property === 'column-wrap' && value === 'wrap') ||
           (property === 'column-height' && value === '1px'),
       )
-      expect(await vertical()).toEqual(['true', 'Two pages: on (f)'])
+      expect(await vertical()).toEqual(['true', 'Two pages: on (F)'])
     })
 
-    it('turns two pages on and off with f while paged, and leaves it with f while scrolled', async () => {
+    it('turns two pages on and off with F while paged, and leaves it with F while scrolled', async () => {
       paged()
       paging([0, 0, 1, 1, 2, 2])
       const { host } = await opened({ edition: 'en', slot: 3 })
       vi.mocked(Element.prototype.scrollTo).mockClear()
-      press('f')
+      press('F')
       expect(savedLayout().twoPages).toBe(true)
       expect(spreadIn(host)).toBe('true')
       // The key sets no place of its own, so the layout's switch puts the
       // reader back on the page its anchor is on.
       expect(Element.prototype.scrollTo).toHaveBeenCalledWith({ left: 600 })
-      press('f')
+      press('F')
       expect(savedLayout().twoPages).toBe(false)
       expect(spreadIn(host)).toBeUndefined()
       press('Tab')
       act(() => layoutButton(host, 'Page turning').click())
-      press('f')
+      press('F')
       expect(savedLayout()).toEqual({
         mode: 'scroll',
         paged: false,
@@ -2579,7 +2579,7 @@ describe('BookReader', () => {
       })
     })
 
-    it('holds Two pages in the bar and ignores f while comparing editions', async () => {
+    it('holds Two pages in the bar and ignores F while comparing editions', async () => {
       localStorage.setItem(
         'taiyaku.prefs.book-layout',
         JSON.stringify({ mode: 'compare', paged: true, twoPages: false }),
@@ -2591,7 +2591,7 @@ describe('BookReader', () => {
       expect(two.getAttribute('aria-disabled')).toBe('true')
       act(() => two.click())
       expect(savedLayout().twoPages).toBe(false)
-      press('f')
+      press('F')
       expect(savedLayout().twoPages).toBe(false)
     })
 
@@ -2788,7 +2788,7 @@ describe('BookReader', () => {
       ]).toEqual(['true', undefined, undefined, undefined, undefined])
     })
 
-    it("lists f in the book's help under Layout", async () => {
+    it("lists F in the book's help under Layout", async () => {
       const { host } = await opened()
       press('?')
       const layout = [
@@ -2799,7 +2799,7 @@ describe('BookReader', () => {
           row.querySelector('kbd')?.textContent,
           row.querySelector('dd')?.textContent,
         ]),
-      ).toEqual([['f', 'two pages side by side, while page turning is on']])
+      ).toEqual([['F', 'two pages side by side, while page turning is on']])
     })
   })
 
@@ -9433,6 +9433,275 @@ describe('sentences requiring general run construction', () => {
       expect(pieces).toHaveBeenCalledOnce()
     },
   )
+})
+
+describe('fullscreen', () => {
+  function stubFullscreen() {
+    const restores: (() => void)[] = []
+    onTestFinished(() => {
+      for (const restore of restores.splice(0).reverse()) restore()
+    })
+    const define = (
+      target: object,
+      key: string,
+      descriptor: PropertyDescriptor,
+    ) => {
+      const hadOwn = Object.hasOwn(target, key)
+      const prev = Object.getOwnPropertyDescriptor(target, key)
+      Object.defineProperty(target, key, descriptor)
+      restores.push(() => {
+        if (hadOwn && prev) Object.defineProperty(target, key, prev)
+        else Reflect.deleteProperty(target, key)
+      })
+    }
+
+    let current: Element | null = null
+    const requestFullscreen = vi.fn(() => {
+      current = document.documentElement
+      document.dispatchEvent(new Event('fullscreenchange'))
+      return Promise.resolve()
+    })
+    const exitFullscreen = vi.fn(() => {
+      current = null
+      document.dispatchEvent(new Event('fullscreenchange'))
+      return Promise.resolve()
+    })
+
+    define(document, 'fullscreenEnabled', {
+      value: true,
+      configurable: true,
+      writable: true,
+    })
+    define(document, 'fullscreenElement', {
+      get: () => current,
+      configurable: true,
+    })
+    define(document, 'exitFullscreen', {
+      value: exitFullscreen,
+      configurable: true,
+      writable: true,
+    })
+    define(document.documentElement, 'requestFullscreen', {
+      value: requestFullscreen,
+      configurable: true,
+      writable: true,
+    })
+
+    return { requestFullscreen, exitFullscreen }
+  }
+
+  const topBarButton = (host: HTMLElement, name: string) =>
+    [...host.querySelectorAll<HTMLElement>('.reader-top-bar button')].find(
+      (b) => b.textContent === name,
+    )
+
+  const helpRows = (host: HTMLElement, heading: string) => {
+    const section = [
+      ...host.querySelectorAll('[aria-label="Keyboard help"] section'),
+    ].find((s) => s.querySelector('h3')?.textContent === heading)
+    if (!section) return undefined
+    return [...section.querySelectorAll('dl > div')].map((row) => [
+      row.querySelector('kbd')?.textContent,
+      row.querySelector('dd')?.textContent,
+    ])
+  }
+
+  it('toggles fullscreen with f and the TopBar button when supported', async () => {
+    const { requestFullscreen, exitFullscreen } = stubFullscreen()
+    const { host } = await opened()
+
+    expect(press('f').defaultPrevented).toBe(true)
+    expect(requestFullscreen).toHaveBeenCalledTimes(1)
+    expect(press('f').defaultPrevented).toBe(true)
+    expect(exitFullscreen).toHaveBeenCalledTimes(1)
+
+    press('Tab')
+    const enter = topBarButton(host, 'Enter fullscreen')
+    expect(enter).toBeDefined()
+    expect(enter?.getAttribute('aria-pressed')).toBe('false')
+    expect(enter?.getAttribute('title')).toBe('Enter fullscreen (f)')
+
+    act(() => enter?.click())
+    expect(requestFullscreen).toHaveBeenCalledTimes(2)
+    const exit = topBarButton(host, 'Exit fullscreen')
+    expect(exit).toBeDefined()
+    expect(exit?.getAttribute('aria-pressed')).toBe('true')
+    expect(exit?.getAttribute('title')).toBe('Exit fullscreen (f)')
+
+    act(() => exit?.click())
+    expect(exitFullscreen).toHaveBeenCalledTimes(2)
+    expect(
+      topBarButton(host, 'Enter fullscreen')?.getAttribute('aria-pressed'),
+    ).toBe('false')
+  })
+
+  it('lists f under Fullscreen and F under Layout in Help when supported', async () => {
+    stubFullscreen()
+    const { host } = await opened()
+
+    press('?')
+    const headings = [
+      ...host.querySelectorAll('[aria-label="Keyboard help"] section > h3'),
+    ].map((heading) => heading.textContent)
+    expect(headings.slice(0, 2)).toEqual(['Reading', 'Fullscreen'])
+    expect(helpRows(host, 'Fullscreen')).toEqual([
+      ['f', 'enter or leave fullscreen'],
+    ])
+    expect(helpRows(host, 'Layout')).toEqual([
+      ['F', 'two pages side by side, while page turning is on'],
+    ])
+  })
+
+  it.each(['Search', 'Editions', 'Typeface'])(
+    'exits fullscreen before Escape dismisses the focused %s control',
+    async (control) => {
+      stubFullscreen()
+      const { host } = await opened()
+      press('f')
+      press('Tab')
+      let target: HTMLElement | null
+      if (control === 'Search') {
+        press('/')
+        target = host.querySelector('.book-search-box')
+      } else if (control === 'Editions') {
+        editionsOpened(host)
+        target = host.querySelector('[role="menuitemradio"]')
+      } else {
+        press('s')
+        const trigger = host.querySelector<HTMLButtonElement>(
+          '.book-settings [aria-haspopup="listbox"]',
+        )
+        expect(trigger).not.toBeNull()
+        act(() => trigger?.click())
+        target = host.querySelector('[role="listbox"] [role="option"]')
+      }
+      if (!target) throw new Error(`missing ${control} control`)
+      const focused = target
+      act(() => focused.focus())
+      expect(document.activeElement).toBe(focused)
+      expect(document.fullscreenElement).toBe(document.documentElement)
+      const pressEscape = () =>
+        act(() => {
+          focused.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key: 'Escape',
+              bubbles: true,
+              cancelable: true,
+            }),
+          )
+        })
+      pressEscape()
+      expect(focused.isConnected).toBe(true)
+      expect(document.activeElement).toBe(focused)
+      expect(document.fullscreenElement).toBeNull()
+
+      pressEscape()
+      expect(focused.isConnected).toBe(false)
+    },
+  )
+
+  it('exits fullscreen on Escape without closing Help, hiding bars, or leaving', async () => {
+    const { exitFullscreen } = stubFullscreen()
+    const { host, onLeave } = await opened()
+
+    press('Tab')
+    expect(host.querySelector('.reader-top-bar')).not.toBeNull()
+    press('?')
+    expect(
+      host.querySelector('[role="dialog"][aria-label="Keyboard help"]'),
+    ).not.toBeNull()
+    press('f')
+    expect(document.fullscreenElement).toBe(document.documentElement)
+
+    expect(press('Escape').defaultPrevented).toBe(true)
+    expect(exitFullscreen).toHaveBeenCalledTimes(1)
+    expect(document.fullscreenElement).toBeNull()
+    expect(
+      host.querySelector('[role="dialog"][aria-label="Keyboard help"]'),
+    ).not.toBeNull()
+    expect(host.querySelector('.reader-top-bar')).not.toBeNull()
+    expect(onLeave).not.toHaveBeenCalled()
+
+    press('Escape')
+    expect(
+      host.querySelector('[role="dialog"][aria-label="Keyboard help"]'),
+    ).toBeNull()
+    expect(host.querySelector('.reader-top-bar')).not.toBeNull()
+    expect(onLeave).not.toHaveBeenCalled()
+
+    press('Escape')
+    expect(host.querySelector('.reader-top-bar')).toBeNull()
+    expect(onLeave).not.toHaveBeenCalled()
+
+    press('Escape')
+    expect(onLeave).toHaveBeenCalledOnce()
+  })
+
+  it('exits fullscreen on Escape before closing a full-size figure', async () => {
+    const { exitFullscreen } = stubFullscreen()
+    const { host } = await opened(undefined, figured)
+    press('f')
+    touch(host, { on: host.querySelector('.book-figure img') })
+    expect(
+      host.querySelector<HTMLDialogElement>('dialog.book-figure-full')?.open,
+    ).toBe(true)
+    expect(press('Escape').defaultPrevented).toBe(true)
+    expect(exitFullscreen).toHaveBeenCalledTimes(1)
+    expect(
+      host.querySelector<HTMLDialogElement>('dialog.book-figure-full')?.open,
+    ).toBe(true)
+    press('Escape')
+    expect(host.querySelector('dialog.book-figure-full')).toBeNull()
+  })
+
+  it('exits fullscreen on Escape before closing a footnote', async () => {
+    const { exitFullscreen } = stubFullscreen()
+    const { host } = await opened(undefined, linked)
+    press('f')
+    touch(host, { on: linkIn(host, 1) })
+    expect(footnote(host)?.open).toBe(true)
+    expect(press('Escape').defaultPrevented).toBe(true)
+    expect(exitFullscreen).toHaveBeenCalledTimes(1)
+    expect(footnote(host)?.open).toBe(true)
+    press('Escape')
+    expect(footnote(host)).toBeNull()
+  })
+
+  it('keeps F toggling Two pages while paged when fullscreen is supported', async () => {
+    const { requestFullscreen } = stubFullscreen()
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const { host } = await opened()
+
+    press('F')
+    expect(host.querySelector<HTMLElement>('.book-text')?.dataset.spread).toBe(
+      'true',
+    )
+    expect(requestFullscreen).not.toHaveBeenCalled()
+
+    expect(press('f').defaultPrevented).toBe(true)
+    expect(requestFullscreen).toHaveBeenCalledTimes(1)
+    expect(host.querySelector<HTMLElement>('.book-text')?.dataset.spread).toBe(
+      'true',
+    )
+  })
+
+  it('omits the fullscreen button and Help section and leaves f unclaimed when unsupported', async () => {
+    const { host } = await opened()
+
+    press('Tab')
+    expect(host.querySelector('.reader-fullscreen')).toBeNull()
+
+    press('?')
+    expect(helpRows(host, 'Fullscreen')).toBeUndefined()
+    const keys = [
+      ...host.querySelectorAll('[aria-label="Keyboard help"] kbd'),
+    ].map((k) => k.textContent)
+    expect(keys).not.toContain('f')
+    press('Escape')
+
+    expect(press('f').defaultPrevented).toBe(false)
+  })
 })
 
 describe('a search match lit in a block', () => {

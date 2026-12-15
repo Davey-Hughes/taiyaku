@@ -64,6 +64,7 @@ import {
   type History,
 } from './history'
 import { whenViewSettled } from './firstView'
+import { useFullscreen } from './fullscreen'
 import { Gap } from './Gap'
 import { gestureOfPress, type Press } from './gestures'
 import { GroupView } from './GroupView'
@@ -123,6 +124,10 @@ import {
   type Direction,
 } from './modules/direction'
 import { fitModule, hugForCell, type ArtworkHug } from './modules/fit'
+import {
+  fullscreenModule,
+  TOGGLE_INTENT as FULLSCREEN_TOGGLE_INTENT,
+} from './modules/fullscreen'
 import {
   enabledModules,
   helpModule,
@@ -1246,6 +1251,9 @@ function App({
   // `keyboardHoldsBars`. The ring puts focus in the bars as it brings them
   // up; `c` brings them up without it, so it says `shown`.
   const keyboardBars = useKeyboardBars()
+  const fullscreen = useFullscreen()
+  const fullscreenSupportedRef = useLatest(fullscreen.supported)
+  const fullscreenToggleRef = useLatest(fullscreen.toggle)
 
   // A swap whose incoming page has not been measured yet. Set by the keydown
   // handler, which is the last moment the outgoing page is still on screen to
@@ -1471,6 +1479,7 @@ function App({
           creditsPanel: creditsPrefsRef.current.panel,
           helpEnabled: helpPrefsRef.current.enabled,
           mayCorrect: mayCorrectRef.current,
+          fullscreenSupported: fullscreenSupportedRef.current,
         },
       )
       if (!plan) return
@@ -1715,6 +1724,8 @@ function App({
         }
         case HELP_TOGGLE_INTENT:
           return setHelpVisible((shown) => !shown)
+        case FULLSCREEN_TOGGLE_INTENT:
+          return fullscreenToggleRef.current()
       }
     }
     /**
@@ -3509,6 +3520,7 @@ function App({
     // reader's one landmark.
     <main
       className="reader"
+      data-fullscreen={fullscreen.active || undefined}
       ref={rootRef}
       style={{
         display: 'flex',
@@ -3783,6 +3795,11 @@ function App({
         layouts={editions.length > 1 ? PAGE_LAYOUTS_COMPARED : PAGE_LAYOUTS}
         mode={layout}
         onMode={setMode}
+        fullscreen={
+          fullscreen.supported
+            ? { active: fullscreen.active, onToggle: fullscreen.toggle }
+            : undefined
+        }
         settingsOpen={settingsVisible}
         onSettings={() => setSettingsVisible((open) => !open)}
         // Gated as `?` and `h` are (`keyplan.ts`'s `helpEnabled`).
@@ -3969,7 +3986,9 @@ function App({
           module whose off switch it cannot see. */}
       <Help
         visible={helpVisible}
-        modules={enabledModules(registry.all(), prefsMap)}
+        modules={enabledModules(registry.all(), prefsMap).filter(
+          (m) => fullscreen.supported || m.id !== fullscreenModule.id,
+        )}
         reading={effectiveReading}
         mayCorrect={mayCorrect}
         putsSeriesUnder={putsSeriesUnder}
