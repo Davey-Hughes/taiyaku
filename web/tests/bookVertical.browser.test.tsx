@@ -1,12 +1,13 @@
 import { act, type CSSProperties, type ReactNode } from 'react'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { selectionIn } from '../src/bookNotes'
-import { sizeFlows, wordNodes } from '../src/bookPages'
+import { sizeFlows, turn, wordNodes } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
 import { typeInto } from './support/input'
 import { numberBox } from './support/lineNumber'
 import { mount } from './support/mount'
+import { everyLine, everyPage } from './support/spreads'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
 
@@ -32,7 +33,13 @@ function vertical(
     paged = false,
     indent = false,
     column = 544,
-  }: { paged?: boolean; indent?: boolean; column?: number } = {},
+    margins,
+  }: {
+    paged?: boolean
+    indent?: boolean
+    column?: number
+    margins?: string
+  } = {},
 ): HTMLElement {
   const host = mount(
     <div
@@ -49,6 +56,7 @@ function vertical(
         data-vertical
         data-paged={paged || undefined}
         data-indent={indent || undefined}
+        data-margins={margins}
         lang="ja"
         style={
           {
@@ -135,6 +143,18 @@ describe('vertical text, its axes', () => {
       const bottom = Math.max(...shown.map((r) => r.bottom))
       expect(bottom).toBeLessThanOrEqual(box.bottom - PAD + 1)
     }
+  })
+
+  it('turns on a page at a time at wide margins, every line wholly inside its page', async () => {
+    const el = vertical(paragraphs(12), { paged: true, margins: 'wide' })
+    const flow = getComputedStyle(el.querySelector('.book-flow') as Element)
+    expect([flow.paddingTop, flow.paddingBottom]).toEqual(['64px', '64px'])
+    const all = everyLine(el)
+    const { pages, astray, turns } = await everyPage(el, () => turn(el, 1))
+    expect(pages.length, 'more than one page').toBeGreaterThan(2)
+    expect(astray, 'lines not inside their page').toEqual([])
+    expect(turns, 'turns of other than a page').toEqual([])
+    expect(pages.flat(), 'every line once, in order').toEqual(all)
   })
 })
 
@@ -453,7 +473,12 @@ function boxOf(
 
 describe('a number in vertical text', () => {
   it('of one or two digits is set upright across its line, a longer one along it', async () => {
-    const text = await reader(numbered)
+    // Justified, a full line's spare length is shared out between its
+    // characters, an upright number's too, which would widen its em.
+    const text = await reader(numbered, {
+      writingDirection: 'vertical',
+      justify: false,
+    })
     expect(text.dataset.vertical).toBe('true')
     const em = Number.parseFloat(getComputedStyle(text).fontSize)
     const nodes = wordsIn(text)

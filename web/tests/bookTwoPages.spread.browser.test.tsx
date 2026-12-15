@@ -228,6 +228,15 @@ describe('horizontal spreads', () => {
       edition: undefined,
       search: false,
     },
+    {
+      name: `${LANDSCAPE.name}, at wide margins`,
+      view: LANDSCAPE,
+      sent: english,
+      layout: SPREAD,
+      typeset: { margins: 'wide' },
+      edition: undefined,
+      search: false,
+    },
   ]
   for (const { name, view, sent, layout, typeset, edition, search } of cases) {
     it(`lays every line of every spread inside one of its pages, and each line on one spread only, ${name}`, async () => {
@@ -244,6 +253,12 @@ describe('horizontal spreads', () => {
           Number.parseFloat(style.paddingLeft),
           'the side padding 1em',
         ).toBe(Number.parseFloat(style.fontSize))
+      }
+      if ('margins' in typeset) {
+        const style = getComputedStyle(
+          text.querySelector('.book-flow') as HTMLElement,
+        )
+        expect(style.paddingLeft, 'the side padding wide').toBe('64px')
       }
       if (search) {
         const wide = text.clientWidth

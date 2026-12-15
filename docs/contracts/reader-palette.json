@@ -3,5 +3,11 @@
   "text": [236, 228, 212],
   "muted": [193, 182, 162],
   "line": [62, 57, 50],
-  "readerAccent": [255, 157, 136]
+  "readerAccent": [255, 157, 136],
+  "bookPages": {
+    "sepia": {
+      "background": [244, 236, 216],
+      "ink": [59, 46, 30]
+    }
+  }
 }

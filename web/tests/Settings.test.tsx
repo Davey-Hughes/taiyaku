@@ -260,7 +260,12 @@ describe('Settings', () => {
       [
         ['scroll', 'one edition'],
         ['compare', 'compare editions'],
-        ['interlinear', 'each sentence over its translation'],
+        ['interlinear', 'interlinear'],
+      ],
+      [
+        ['slide', 'slide'],
+        ['fade', 'fade'],
+        ['instant', 'instant'],
       ],
       [
         ['smooth', 'smooth (softer lines)'],
@@ -271,7 +276,8 @@ describe('Settings', () => {
       selects.map((s) => [s.value, s.selectedOptions[0]?.textContent]),
     ).toEqual([
       ['two', 'two pages'],
-      ['interlinear', 'each sentence over its translation'],
+      ['interlinear', 'interlinear'],
+      ['instant', 'instant'],
       ['crisp', 'crisp (sharp, blocky edges)'],
     ])
   })

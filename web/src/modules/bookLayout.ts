@@ -6,15 +6,15 @@ import {
 } from '../layouts'
 import type { ReaderModule } from '../module'
 
+/** Page turn transition style in paged book mode, matching iOS `BookPageTransition`. */
+export const PAGE_TRANSITIONS = ['slide', 'fade', 'instant'] as const
+export type PageTransition = (typeof PAGE_TRANSITIONS)[number]
+
 /**
- * How a book is laid out, kept as the page reader's `layout` is: one edition,
- * two compared, or one interlinear, either scrolled or turned page by page;
- * paged, one page at a time or two side by side as an open book shows them,
- * each chapter on a new page or run on from the last; and whether an
- * interlinear translation waits for a tap, to test oneself.
- * The settings panel labels a field from its key, so `twoPages` reads as
- * "two pages", the top bar's name for its switch. `paged` would read as
- * "paged", so it declares the top bar's name, `PAGED_WORDS` (O603).
+ * How a book is laid out: one edition, two compared, or interlinear, scrolled
+ * or paged; when paged, one or two pages side by side, chapter breaks, and the
+ * page-turn transition; and whether interlinear translations wait for a tap.
+ * `paged` declares the top bar's name (`PAGED_WORDS`, O603).
  */
 export interface BookLayoutPrefs {
   mode: BookLayout
@@ -22,6 +22,7 @@ export interface BookLayoutPrefs {
   twoPages: boolean
   chapterBreaks: boolean
   hideTranslation: boolean
+  pageTransition: PageTransition
 }
 
 /** f, for facing pages. */
@@ -37,6 +38,7 @@ export const bookLayoutModule: ReaderModule<BookLayoutPrefs> = {
     twoPages: false,
     chapterBreaks: true,
     hideTranslation: false,
+    pageTransition: 'instant',
   },
   keys: [
     {
@@ -45,10 +47,14 @@ export const bookLayoutModule: ReaderModule<BookLayoutPrefs> = {
       label: 'two pages side by side, while page turning is on',
     },
   ],
-  options: { mode: [...BOOK_LAYOUTS] },
+  options: {
+    mode: [...BOOK_LAYOUTS],
+    pageTransition: [...PAGE_TRANSITIONS],
+  },
   optionWords: { mode: BOOK_LAYOUT_WORDS },
   fieldLabels: {
     paged: PAGED_WORDS,
     chapterBreaks: 'Start chapters on a new page',
+    pageTransition: 'Page transition',
   },
 }

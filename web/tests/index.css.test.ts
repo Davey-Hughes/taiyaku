@@ -939,3 +939,34 @@ describe('an open volume’s panel', () => {
     expect(panel).toBeLessThan(layer('.view-panel'))
   })
 })
+
+/** `--name: #rrggbb;` in `tokens.css`, for the book page's fixed palettes. */
+function hexToken(name: string): Rgb {
+  const m = tokensSource.match(
+    new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})\\s*;`),
+  )
+  if (!m) throw new Error(`tokens.css has no hex value for --${name}`)
+  return hex(m[1])
+}
+
+const BOOK_PAGES = [
+  'paper',
+  'warm-paper',
+  'sepia',
+  'sage',
+  'slate',
+  'dusk',
+  'midnight',
+  'oled-black',
+] as const
+
+describe('book page themes clear WCAG AA and APCA', () => {
+  for (const name of BOOK_PAGES) {
+    it(`${name} clears 4.5:1 and |Lc| 60`, () => {
+      const ground = hexToken(`book-${name}`)
+      const ink = hexToken(`book-${name}-ink`)
+      expect(contrast(ink, ground)).toBeGreaterThanOrEqual(4.5)
+      expect(Math.abs(apcaLc(ink, ground))).toBeGreaterThanOrEqual(60)
+    })
+  }
+})

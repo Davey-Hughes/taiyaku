@@ -1,6 +1,17 @@
-import type { CSSProperties, MouseEvent, ReactNode } from 'react'
+import {
+  type CSSProperties,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from 'react-router'
+import { HeldButton } from './HeldButton'
 import { type AnyLayout, PAGED_WORDS } from './layouts'
+import { READ_KEY } from './modules/readAloud'
 import { TOGGLE_KEY as SETTINGS_KEY } from './modules/settings'
 import type { Mode } from './pairing'
 
@@ -82,7 +93,7 @@ const barStyle: CSSProperties = {
   height: 'calc(var(--reader-top-bar) + var(--safe-top))',
   display: 'flex',
   alignItems: 'center',
-  gap: 'var(--space-2)',
+  gap: 'var(--reader-bar-gap, var(--space-2))',
   padding:
     'var(--safe-top) calc(var(--space-2) + var(--safe-right)) 0 calc(var(--space-3) + var(--safe-left))',
 }
@@ -113,6 +124,17 @@ export interface TopBarProps<L extends AnyLayout = Mode> {
   layoutWords: Record<L, string>
   mode?: L
   onMode?: (mode: L) => void
+  /**
+   * Whether the layouts are one menu button named by the layout on screen
+   * rather than a row of icons: the book reader's, whose views need words
+   * that no icon says.
+   */
+  layoutMenu?: boolean
+  /**
+   * Hide translation, drawn in the layout menu wherever it is given; the
+   * reader gives it only where there is a translation to hide.
+   */
+  hideTranslation?: { on: boolean; onToggle: () => void }
   /** Whether the text is turned page by page, and its switch, drawn in the layout group, or alone in it. */
   paged?: boolean
   onPaged?: () => void
@@ -126,6 +148,11 @@ export interface TopBarProps<L extends AnyLayout = Mode> {
   onTwoPages?: () => void
   twoPagesIdle?: string
   twoPagesKey?: string
+  /**
+   * Whether the read aloud panel is open, and its toggle: the book reader's,
+   * drawn before ⚙ only where given, so the page reader's bar is as it was.
+   */
+  readAloud?: { open: boolean; onToggle: () => void }
   /** Whether the settings panel is open, which ⚙ toggles. */
   settingsOpen: boolean
   onSettings: () => void
@@ -156,12 +183,15 @@ export function TopBar<L extends AnyLayout = Mode>({
   layoutWords,
   mode,
   onMode,
+  layoutMenu = false,
+  hideTranslation,
   paged,
   onPaged,
   twoPages,
   onTwoPages,
   twoPagesIdle,
   twoPagesKey,
+  readAloud,
   settingsOpen,
   onSettings,
   onLeave,
@@ -169,11 +199,14 @@ export function TopBar<L extends AnyLayout = Mode>({
   style,
 }: TopBarProps<L>) {
   const switchable = layouts && mode !== undefined && onMode
+  const [menuOpen, setMenuOpen] = useState<MenuOpen>(false)
   return (
     <div
       className="reader-top-bar"
       data-ring="top"
-      style={{ ...barStyle, ...style }}
+      // A docked panel stands at the bar's level, and drawn after it, would
+      // cover the menu hanging below the bar.
+      style={{ ...barStyle, ...(menuOpen && { zIndex: 4 }), ...style }}
     >
       <button type="button" className="reader-back" onClick={onLeave}>
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -210,9 +243,21 @@ export function TopBar<L extends AnyLayout = Mode>({
           </span>
         </span>
       </div>
-      {(switchable || onPaged) && (
+      {switchable && layoutMenu && (
+        <LayoutMenu
+          open={menuOpen}
+          setOpen={setMenuOpen}
+          layouts={layouts}
+          layoutWords={layoutWords}
+          mode={mode}
+          onMode={onMode}
+          hideTranslation={hideTranslation}
+        />
+      )}
+      {((switchable && !layoutMenu) || onPaged) && (
         <div className="reader-layout" role="group" aria-label="Layout">
           {switchable &&
+            !layoutMenu &&
             layouts.map((m) => (
               <button
                 key={m}
@@ -241,8 +286,9 @@ export function TopBar<L extends AnyLayout = Mode>({
             </button>
           )}
           {paged && onTwoPages && (
-            <button
+            <HeldButton
               type="button"
+              held={Boolean(twoPagesIdle)}
               aria-pressed={twoPages}
               title={`${TWO_PAGES_WORDS}: ${twoPages ? 'on' : 'off'}${
                 twoPagesIdle ? `, ${twoPagesIdle}` : ''
@@ -253,9 +299,24 @@ export function TopBar<L extends AnyLayout = Mode>({
                 {TWO_PAGES_ICON}
               </svg>
               <span className="visually-hidden">{TWO_PAGES_WORDS}</span>
-            </button>
+            </HeldButton>
           )}
         </div>
+      )}
+      {readAloud && (
+        <button
+          type="button"
+          className="reader-icon-button"
+          aria-expanded={readAloud.open}
+          title={`Read aloud (${READ_KEY})`}
+          onClick={readAloud.onToggle}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" />
+            <path d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" />
+          </svg>
+          <span className="visually-hidden">Read aloud</span>
+        </button>
       )}
       <button
         type="button"
@@ -270,6 +331,157 @@ export function TopBar<L extends AnyLayout = Mode>({
         </svg>
         <span className="visually-hidden">Settings</span>
       </button>
+    </div>
+  )
+}
+
+const HIDE_TRANSLATION_WORDS = 'Hide translation'
+
+/** Closed, or open with focus on the item an opening key asks for. */
+type MenuOpen = 'first' | 'last' | false
+
+const itemsOf = (menu: HTMLElement | null) => [
+  ...(menu?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? []),
+]
+
+/**
+ * The layouts as a menu button (WAI-ARIA's menu button pattern): opened, focus
+ * goes to the layout on screen, the arrows, Home and End move among the
+ * items, and Escape closes it, focus back on the button. A press outside or
+ * focus leaving closes it too. While it is open it keeps every key from the
+ * reader, as a panel does, so a letter typed there turns no page under it.
+ */
+function LayoutMenu<L extends AnyLayout>({
+  open,
+  setOpen,
+  layouts,
+  layoutWords,
+  mode,
+  onMode,
+  hideTranslation,
+}: {
+  open: MenuOpen
+  setOpen: (open: MenuOpen | ((was: MenuOpen) => MenuOpen)) => void
+  layouts: readonly L[]
+  layoutWords: Record<L, string>
+  mode: L
+  onMode: (mode: L) => void
+  hideTranslation?: { on: boolean; onToggle: () => void }
+}) {
+  const wrap = useRef<HTMLDivElement>(null)
+  const button = useRef<HTMLButtonElement>(null)
+  const menu = useRef<HTMLDivElement>(null)
+  const menuId = useId()
+  useEffect(() => {
+    if (!open) return
+    const all = itemsOf(menu.current)
+    const checked = all.find(
+      (i) =>
+        i.getAttribute('role') === 'menuitemradio' &&
+        i.getAttribute('aria-checked') === 'true',
+    )
+    ;(open === 'last' ? all.at(-1) : (checked ?? all[0]))?.focus()
+    // A press outside, or focus going elsewhere, Tab's included.
+    const onAway = (event: Event) => {
+      const target = event.target
+      if (!(target instanceof Node && wrap.current?.contains(target)))
+        setOpen(false)
+    }
+    document.addEventListener('pointerdown', onAway)
+    document.addEventListener('focusin', onAway)
+    return () => {
+      document.removeEventListener('pointerdown', onAway)
+      document.removeEventListener('focusin', onAway)
+    }
+  }, [open, setOpen])
+  const closed = () => {
+    setOpen(false)
+    button.current?.focus()
+  }
+  const onMenuKey = (event: KeyboardEvent) => {
+    if (event.key === 'Tab') return
+    event.stopPropagation()
+    const all = itemsOf(menu.current)
+    const at = all.indexOf(document.activeElement as HTMLElement)
+    const to = {
+      ArrowDown: (at + 1) % all.length,
+      ArrowUp: (at - 1 + all.length) % all.length,
+      Home: 0,
+      End: all.length - 1,
+    }[event.key]
+    if (to !== undefined) {
+      event.preventDefault()
+      all[to]?.focus()
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      closed()
+    }
+  }
+  return (
+    <div className="reader-layout-menu" ref={wrap}>
+      <button
+        type="button"
+        ref={button}
+        aria-haspopup="menu"
+        aria-expanded={open !== false}
+        aria-controls={open ? menuId : undefined}
+        onClick={() => setOpen((was) => (was ? false : 'first'))}
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+          event.preventDefault()
+          event.stopPropagation()
+          setOpen(event.key === 'ArrowUp' ? 'last' : 'first')
+        }}
+      >
+        <span className="visually-hidden">Editions: </span>
+        <span className="reader-layout-menu-words">{layoutWords[mode]}</span>
+        <svg viewBox="0 0 12 12" aria-hidden="true">
+          <path d="M3 4.5l3 3 3-3" />
+        </svg>
+      </button>
+      {open && (
+        <div
+          id={menuId}
+          ref={menu}
+          role="menu"
+          aria-label="Editions"
+          className="reader-layout-menu-list"
+          onKeyDown={onMenuKey}
+        >
+          {layouts.map((m) => (
+            <button
+              key={m}
+              type="button"
+              role="menuitemradio"
+              aria-checked={m === mode}
+              tabIndex={-1}
+              onClick={() => {
+                onMode(m)
+                closed()
+              }}
+            >
+              {layoutWords[m]}
+            </button>
+          ))}
+          {hideTranslation && (
+            <>
+              <hr />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={hideTranslation.on}
+                tabIndex={-1}
+                onClick={() => {
+                  hideTranslation.onToggle()
+                  closed()
+                }}
+              >
+                {HIDE_TRANSLATION_WORDS}
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   )
 }

@@ -721,9 +721,12 @@ describe('a word beside the panel, where the screen is wider than it', () => {
 })
 
 describe('turning the phone with the panel open', () => {
+  // Vertical, the turn sets the word's line afresh, so where it lands rides
+  // on the line's length: each share is one whose word lands well into the
+  // new screen's lower half.
   it.each([
     { flow: FLOWS[0], share: 0.35 },
-    { flow: FLOWS[2], share: 0.35 },
+    { flow: FLOWS[2], share: 0.15 },
     { flow: FLOWS[3], share: 0.2 },
   ])(
     'chooses the side again for the new screen, $flow.name',
@@ -735,6 +738,11 @@ describe('turning the phone with the panel open', () => {
       await wait(500)
       const word = litBoxes()
       expect(word.length).toBeGreaterThan(0)
+      // THE STATE THIS TEST NAMES: the word now has more room above it.
+      expect(
+        Math.min(...word.map((box) => box.top)),
+        'the word in the lower half',
+      ).toBeGreaterThan(window.innerHeight / 2)
       expect(sideOf()).toBe('top')
       for (const box of word) expect(meets(box, panelBox())).toBe(false)
     },

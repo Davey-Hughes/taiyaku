@@ -3,6 +3,49 @@ import Testing
 import ZIPFoundation
 @testable import ArchiveReader
 
+private struct BookJapaneseDetectionContract: Decodable {
+    struct LanguageTagVector: Decodable {
+        let tag: String?
+        let expected: Bool?
+    }
+
+    struct TextSampleVector: Decodable {
+        let name: String
+        let sample: String
+        let expected: Bool
+    }
+
+    let languageTags: [LanguageTagVector]
+    let textSamples: [TextSampleVector]
+}
+
+private func loadArchiveContract<T: Decodable>(
+    _ name: String,
+    as type: T.Type,
+    filePath: StaticString = #filePath
+) throws -> T {
+    var cursor = URL(fileURLWithPath: "\(filePath)").deletingLastPathComponent()
+    var foundURL: URL?
+    for _ in 0..<12 {
+        let candidate = cursor.appendingPathComponent("docs/contracts/\(name).json")
+        if FileManager.default.fileExists(atPath: candidate.path) {
+            foundURL = candidate
+            break
+        }
+        let parent = cursor.deletingLastPathComponent()
+        if parent.path == cursor.path {
+            break
+        }
+        cursor = parent
+    }
+    let contractURL = try #require(
+        foundURL,
+        "Missing cross-client contract file docs/contracts/\(name).json"
+    )
+    let data = try Data(contentsOf: contractURL)
+    return try JSONDecoder().decode(T.self, from: data)
+}
+
 struct EPUBArchiveTests {
     @Test func testParsesEPUB3MetadataSpineNavTOCCoverAndResources() async throws {
         let tempDir = try makeTempDirectory()
@@ -906,6 +949,27 @@ struct EPUBArchiveTests {
                 htmlSamples: ["<html><body class=\"vrtl\"></body></html>"]
             ) == false
         )
+    }
+
+    @Test("Japanese detection matches docs/contracts/book-japanese.json")
+    func japaneseDetectionMatchesContract() throws {
+        let contract = try loadArchiveContract("book-japanese", as: BookJapaneseDetectionContract.self)
+
+        for vector in contract.languageTags {
+            let actual = EPUBJapaneseDetector.metadataHint(forLanguage: vector.tag)
+            #expect(
+                actual == vector.expected,
+                "language tag=\(vector.tag.map { "\"\($0)\"" } ?? "nil")"
+            )
+        }
+
+        for vector in contract.textSamples {
+            let actual = EPUBJapaneseDetector.isJapaneseText(vector.sample)
+            #expect(
+                actual == vector.expected,
+                "text sample=\(vector.name)"
+            )
+        }
     }
 
     private func makeTempDirectory() throws -> URL {

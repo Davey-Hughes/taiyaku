@@ -18,7 +18,16 @@
  * where this path resolves, and `vite.config.ts`'s `server.fs.allow` names
  * it, with and without the query; its comment says why.
  */
+import atkinsonHyperlegible from '@fontsource/atkinson-hyperlegible/LICENSE?raw'
+import dmSans from '@fontsource/dm-sans/LICENSE?raw'
+import ebGaramond from '@fontsource/eb-garamond/LICENSE?raw'
+import inter from '@fontsource/inter/LICENSE?raw'
+import jetbrainsMono from '@fontsource/jetbrains-mono/LICENSE?raw'
+import libreBaskerville from '@fontsource/libre-baskerville/LICENSE?raw'
+import literata from '@fontsource/literata/LICENSE?raw'
+import lora from '@fontsource/lora/LICENSE?raw'
 import shipporiMincho from '@fontsource/shippori-mincho-b1/LICENSE?raw'
+import sourceSerif4 from '@fontsource/source-serif-4/LICENSE?raw'
 import zenKakuGothicNew from '@fontsource/zen-kaku-gothic-new/LICENSE?raw'
 import taiyaku from '../../LICENSE?raw'
 import adobeCmaps from './licences/adobe-cmaps-LICENSE.txt?raw'
@@ -29,11 +38,20 @@ import marks from './styles/fonts/OFL.txt?raw'
 
 export {
   adobeCmaps,
+  atkinsonHyperlegible,
+  dmSans,
+  ebGaramond,
   foxitFonts,
   hayro,
+  inter,
+  jetbrainsMono,
   libarchive,
+  libreBaskerville,
+  literata,
+  lora,
   marks,
   shipporiMincho,
+  sourceSerif4,
   taiyaku,
   zenKakuGothicNew,
 }

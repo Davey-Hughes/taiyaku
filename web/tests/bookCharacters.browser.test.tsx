@@ -747,16 +747,27 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
     expect(marks('book-mention')).toEqual(['1:Ned', '2:Ned Reed'])
     key('Tab')
     await wait(250)
-    const layout = (name: string) =>
-      [...host.querySelectorAll<HTMLElement>('.reader-layout button')].find(
-        (button) => button.textContent === name,
-      ) as HTMLElement
-    await press(pointer, middleOf(layout('Compare editions')))
+    const layout = async (name: string) => {
+      await press(
+        pointer,
+        middleOf(
+          host.querySelector(
+            '.reader-top-bar [aria-haspopup="menu"]',
+          ) as HTMLElement,
+        ),
+      )
+      return [
+        ...host.querySelectorAll<HTMLElement>(
+          '[role="menu"] [role^="menuitem"]',
+        ),
+      ].find((item) => item.textContent === name) as HTMLElement
+    }
+    await press(pointer, middleOf(await layout('Compare editions')))
     expect(host.querySelector('[data-compared]')).not.toBeNull()
     expect(cardEls()).toHaveLength(1)
     expect(CSS.highlights.has('book-mention')).toBe(false)
     expect(CSS.highlights.has('book-lookup-word')).toBe(false)
-    await press(pointer, middleOf(layout('One edition')))
+    await press(pointer, middleOf(await layout('One edition')))
     expect(host.querySelector('[data-compared]')).toBeNull()
     expect(cardEls()).toHaveLength(1)
     expect(marks('book-mention')).toEqual(['1:Ned', '2:Ned Reed'])
@@ -832,10 +843,14 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
         )
         .map((range) => range.getBoundingClientRect())
       // A name in the middle third, where a press off it would turn no page.
+      const beforeArea = readingArea(text)
+      const beforeThird = (beforeArea.right - beforeArea.left) / 3
       const name = names.find(
         (box) =>
-          box.left > screen.left + screen.width * 0.4 &&
-          box.right < screen.left + screen.width * 0.6 &&
+          box.left + 8 > beforeArea.left + beforeThird &&
+          box.left + 8 < beforeArea.right - beforeThird &&
+          box.left >= screen.left &&
+          box.right <= screen.right &&
           box.top > screen.top &&
           box.bottom < screen.bottom,
       )

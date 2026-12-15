@@ -11,6 +11,8 @@ const shown = (looked: Parameters<typeof LookupPanel>[0]['looked']) =>
     <LookupPanel
       word="hablaron"
       looked={looked}
+      earlier
+      onEarlier={vi.fn()}
       onSave={vi.fn()}
       onClose={vi.fn()}
     />,
@@ -22,6 +24,51 @@ describe('the look-up panel', () => {
     expect(shown({ kind: 'failed', why: 'Error: 500' }).textContent).toContain(
       'Error: 500',
     )
+  })
+
+  it('draws Include earlier books as a switch that reports being turned off', () => {
+    const onEarlier = vi.fn()
+    const host = mount(
+      <LookupPanel
+        word="hablaron"
+        looked={{ kind: 'looking' }}
+        earlier
+        onEarlier={onEarlier}
+        onClose={vi.fn()}
+      />,
+    )
+    const box = host.querySelector<HTMLInputElement>(
+      'input[role="switch"][type="checkbox"]',
+    )
+    expect(host.textContent).toContain('Include earlier books')
+    expect(box?.checked).toBe(true)
+    act(() => box?.click())
+    expect(onEarlier).toHaveBeenCalledWith(false)
+  })
+
+  it('draws no Include earlier books where nothing is asked of earlier books', () => {
+    const host = mount(
+      <LookupPanel
+        word="hablaron"
+        looked={{ kind: 'looking' }}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(host.textContent).not.toContain('Include earlier books')
+    expect(host.querySelector('input[role="switch"]')).toBeNull()
+  })
+
+  it('draws the switch off when earlier books are left out', () => {
+    const host = mount(
+      <LookupPanel
+        word="hablaron"
+        looked={{ kind: 'looking' }}
+        earlier={false}
+        onEarlier={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(host.querySelector<HTMLInputElement>('input')?.checked).toBe(false)
   })
 
   it('says when the dictionary holds no such word', () => {
@@ -59,6 +106,8 @@ describe('the cards above the entries', () => {
           ],
         }}
         cards={cards}
+        earlier
+        onEarlier={vi.fn()}
         onSave={vi.fn()}
         onClose={vi.fn()}
       />,

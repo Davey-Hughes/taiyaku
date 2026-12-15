@@ -606,13 +606,14 @@ function onCharacter(
   const style = getComputedStyle(range.startContainer.parentElement as Element)
   const vertical = isVertical(style)
   const line = Number.parseFloat(style.lineHeight) || 0
+  const em = Number.parseFloat(style.fontSize) || 0
   const inBlock = [...block.getClientRects()].some((box) => inside(box, x, y))
   const [along, across] = vertical ? [y, x] : [x, y]
   return [...range.getClientRects()].some((box) => {
     const [start, end, top, bottom] = vertical
       ? [box.top, box.bottom, box.left, box.right]
       : [box.left, box.right, box.top, box.bottom]
-    const leading = line - (bottom - top)
+    const leading = Math.max(line - (bottom - top), line - em, 0)
     const inGlyph = across >= top && across <= bottom
     const inLeading =
       inBlock && across >= top - leading && across <= bottom + leading

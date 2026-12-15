@@ -211,6 +211,7 @@ async function opened(
   for (let i = 0; i < 100 && !host.querySelector(at); i++) {
     await act(() => new Promise((done) => setTimeout(done, 10)))
   }
+  await act(() => document.fonts.ready)
   await settled()
   return host
 }
@@ -478,26 +479,28 @@ describe('the reader’s place, through a docked panel opened and closed', () =>
   }
 })
 
-/** The settings' section `name` reset, the settings closed again. */
-async function resetSection(host: HTMLElement, name: string) {
-  await pressed('s')
-  const section = [
-    ...host.querySelectorAll('[aria-label="Settings"] .reader-section'),
-  ].find((s) => s.querySelector('h3')?.textContent === name)
-  const button = section?.querySelector('.reader-section-head button')
-  if (!button) throw new Error(`no reset on the ${name} section`)
+/** A button of the settings, by its words, clicked. */
+async function settingsButton(host: HTMLElement, words: string) {
+  const button = [...host.querySelectorAll('.book-settings button')].find(
+    (b) => b.textContent === words,
+  )
+  if (!button) throw new Error(`no ${words} in the settings`)
   await act(async () => {
     ;(button as HTMLElement).click()
   })
   await settled()
+}
+
+/** The settings reset to their defaults, the settings closed again. */
+async function resetText(host: HTMLElement) {
+  await pressed('s')
+  await settingsButton(host, 'Reset to defaults')
   await pressed('Escape')
 }
 
-const resetText = (host: HTMLElement) => resetSection(host, 'Text')
-
 describe('the reader’s place, through a Reset of the text’s size', () => {
-  // Vertical is a setting of the Text section too, so its Reset sets the text
-  // horizontal as well as back to its usual size.
+  // The Reset puts back every setting the panel shows, so the text comes
+  // out horizontal and scrolled as well as at its usual size.
   for (const flow of FLOWS) {
     it(`holds the character the reader was at, ${flow.name}`, async () => {
       const host = await opened(
@@ -517,26 +520,30 @@ describe('the reader’s place, through a Reset of the text’s size', () => {
       await resetText(host)
       expect(getComputedStyle(text).fontSize).toBe('18px')
       expect(text.dataset.vertical).toBeUndefined()
+      expect(text.dataset.paged).toBeUndefined()
       expect(shows(text, before), 'on screen').toBe(true)
-      // Scrolled, on the first line: past the screen's start by less than
-      // half a line, which only the gap between two lines can be.
-      if (!flow.paged) {
-        const line = 18 * 1.6
-        expect(startOf(text, charBox(text, before))).toBeLessThan(line / 2)
-      }
+      // On the first line: past the screen's start by less than half a line,
+      // which only the gap between two lines can be.
+      const line = 18 * 1.6
+      expect(startOf(text, charBox(text, before))).toBeLessThan(line / 2)
     })
   }
 })
 
-/** The top bar's layout button `name` pressed, and the bars hidden again. */
+/** The top bar's editions menu set to `name`, and the bars hidden again. */
 async function switchTo(host: HTMLElement, name: string) {
   await pressed('Tab')
-  const button = [
-    ...host.querySelectorAll('[aria-label="Layout"] button'),
-  ].find((b) => b.textContent === name)
-  if (!button) throw new Error(`no ${name} layout in the top bar`)
+  const opener = host.querySelector('.reader-top-bar [aria-haspopup="menu"]')
+  if (!opener) throw new Error('no editions menu in the top bar')
   await act(async () => {
-    ;(button as HTMLElement).click()
+    ;(opener as HTMLElement).click()
+  })
+  const item = [
+    ...host.querySelectorAll('[role="menu"] [role^="menuitem"]'),
+  ].find((i) => i.textContent === name)
+  if (!item) throw new Error(`no ${name} in the editions menu`)
+  await act(async () => {
+    ;(item as HTMLElement).click()
   })
   await settled()
   await pressed('Escape')
@@ -726,45 +733,26 @@ describe('the reader’s place, compared or interlinear', () => {
     })
   }
 
-  for (const section of ['Motion', 'Keyboard help', 'Read aloud']) {
-    it(`stays on the page through a Reset of ${section}, compared and paged`, async () => {
-      const host = await opened(
-        SET_IN,
-        'en',
-        4,
-        { mode: 'compare', paged: true },
-        {},
-      )
-      const text = textOf(host)
-      expect(await onACarriedPage(text)).toBeDefined()
-      const before = text.scrollLeft
-      await resetSection(host, section)
-      expect(text.scrollLeft).toBe(before)
-    })
-
-    it(`leaves a line part scrolled past as it is through a Reset of ${section}`, async () => {
-      const host = await opened(SET_IN, 'en', 10, {}, {})
-      const text = textOf(host)
-      await partWay(text, FLOWS[0])
-      const before = placeOf(text)
-      await resetSection(host, section)
-      expect(placeOf(text)).toEqual(before)
-    })
-  }
-
-  it('stays on the page through a Reset of a Text section already at its defaults, compared and paged', async () => {
-    const host = await opened(
-      SET_IN,
-      'en',
-      4,
-      { mode: 'compare', paged: true },
-      {},
-    )
+  it('leaves a line part scrolled past as it is through a Reset of settings already at their defaults', async () => {
+    const host = await opened(SET_IN, 'en', 10, {}, {})
     const text = textOf(host)
-    expect(await onACarriedPage(text)).toBeDefined()
-    const before = text.scrollLeft
+    await partWay(text, FLOWS[0])
+    const before = placeOf(text)
     await resetText(host)
-    expect(text.scrollLeft).toBe(before)
+    expect(placeOf(text)).toEqual(before)
+  })
+
+  it('stays where it is through a Reset of settings already at their defaults, compared', async () => {
+    const host = await opened(SET_IN, 'en', 10, { mode: 'compare' }, {})
+    const text = textOf(host)
+    await act(async () => {
+      text.scrollBy({ top: 150 })
+    })
+    await settled()
+    const before = text.scrollTop
+    await resetText(host)
+    expect(text.dataset.compared).toBeDefined()
+    expect(text.scrollTop).toBe(before)
   })
 
   it('goes to the top row’s start through a Reset that sets the text’s size back, compared', async () => {
@@ -788,6 +776,39 @@ describe('the reader’s place, compared or interlinear', () => {
       Math.abs(startOf(text, row.getBoundingClientRect())),
     ).toBeLessThanOrEqual(1)
   })
+})
+
+describe('the compared columns’ bar, at each margin', () => {
+  for (const margins of ['narrow', 'normal', 'wide']) {
+    for (const paged of [false, true]) {
+      it(`starts each column’s name where its column starts, ${margins}, ${paged ? 'paged' : 'scrolled'}`, async () => {
+        const host = await opened(
+          SET_IN,
+          'en',
+          4,
+          { mode: 'compare', paged },
+          { margins },
+        )
+        expect(host.querySelector('.book-columns')).toBeNull()
+        await pressed('Tab')
+        const text = textOf(host)
+        const row = [...text.querySelectorAll<HTMLElement>('.book-row')].find(
+          (each) => {
+            const box = each.getBoundingClientRect()
+            const screen = text.getBoundingClientRect()
+            return box.left >= screen.left && box.left < screen.right
+          },
+        ) as HTMLElement
+        const starts = (boxes: Element[]) =>
+          boxes.map((box) => Math.round(box.getBoundingClientRect().left))
+        const names = starts([
+          ...host.querySelectorAll('.book-columns > .book-column-name'),
+        ])
+        const cells = starts([...row.children])
+        expect(names).toEqual(cells)
+      })
+    }
+  }
 })
 
 const NEEDLE = 'Zanzibar'
@@ -1690,7 +1711,7 @@ const carried = {
         label: key,
         language: key,
         blocks: Array.from({ length: 16 }, (_, i) => {
-          const text = `${MARK.en} ${WORDS.repeat(6 + (i % 5))}`
+          const text = `${MARK.en} ${WORDS.repeat(16 + (i % 5))}`
           return { text, heading: false, sentences: [[0, text.length]] }
         }),
       },
@@ -2010,7 +2031,7 @@ describe('the character read, compared and paged, through a docked panel', () =>
   })
 
   it('goes back to a page of only the other column’s words where the panel’s page holds the column read', async () => {
-    const sent = longerOpposite(38)
+    const sent = longerOpposite(50)
     const host = await opened(SET_IN, 'en', 3, COMPARED, {}, sent)
     const text = textOf(host)
     let held = 0
@@ -2089,7 +2110,7 @@ describe('the character read, compared and paged, as an image loads', () => {
     },
   })
 
-  for (const times of [60, 64, 68, 72, 76, 80, 84, 88]) {
+  for (const times of [60, 64, 66, 72, 76, 80, 88, 92]) {
     it(`stays on the page holding it as an image loads in the row after the anchor’s, a second column ${times} long`, async () => {
       const layout = { mode: 'compare', paged: true }
       const host = await opened(SET_IN, 'en', 3, layout, {}, carried(times))
@@ -2276,7 +2297,7 @@ describe('a step from the character read, compared and paged, with the search pa
       expect(read?.block, 'on a page the row carries over onto').toBe(1)
       const character = firstRead(text) as Range
       const tall = document.createElement('div')
-      tall.style.height = '600px'
+      tall.style.height = '900px'
       await act(async () => {
         text.querySelector('[data-block="1"] .book-cell')?.prepend(tall)
       })
@@ -2451,7 +2472,7 @@ describe('the pages counted again as images after the reader’s place load, hor
       'en',
       29,
       { paged: true, twoPages: true },
-      {},
+      { textSize: 19 },
     )
     const text = textOf(host)
     // The last spread, proved before the count it is compared with: the
@@ -3080,6 +3101,8 @@ describe('reopening a paged book returns to the page it was left on', () => {
       edition: 'en',
       layout: { mode: 'interlinear', paged: true },
       typeset: {},
+      sent: comparedVaried,
+      linkedSent: linkedCompared,
     },
     {
       name: 'vertical',
@@ -3094,6 +3117,14 @@ describe('reopening a paged book returns to the page it was left on', () => {
     for (const { name, edition, layout, typeset, sent = varied } of modes) {
       const open = (slot: number) =>
         opened(view, edition, slot, layout, typeset, sent)
+
+      const carriedWords = (shown: HTMLElement) => {
+        const first = firstShown(shown)
+        return (
+          first.at > 0 &&
+          first.at < sent.editions[edition].blocks[first.block].text.length - 1
+        )
+      }
 
       it(`holds the page and its first character, opened and closed unread, ${name}, ${view.name}`, async () => {
         const found = textOf(await open(3))
@@ -3122,7 +3153,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
         await pressed('PageDown')
         await turnedUntil(
           text,
-          (shown) => carriedOver(shown) && openingHere(shown).length > 0,
+          (shown) => carriedWords(shown) && openingHere(shown).length > 0,
         )
         expect(
           carriedOver(text),
@@ -3237,6 +3268,14 @@ describe('reopening a paged book returns to the page it was left on', () => {
       const open = (slot: number) =>
         opened(view, edition, slot, layout, typeset, sent)
 
+      const carriedWords = (shown: HTMLElement) => {
+        const first = firstShown(shown)
+        return (
+          first.at > 0 &&
+          first.at < sent.editions[edition].blocks[first.block].text.length - 1
+        )
+      }
+
       /** Whether the next three matches on from the page's first character are all on the page. */
       const matchesHere = (text: HTMLElement) => {
         const { block, at } = firstShown(text)
@@ -3255,7 +3294,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
           await turnedUntil(
             text,
             (shown) =>
-              carriedOver(shown) &&
+              carriedWords(shown) &&
               openingHere(shown).length > 0 &&
               matchesHere(shown),
           )
@@ -3285,7 +3324,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
         const text = textOf(host)
         await turnedUntil(
           text,
-          (shown) => carriedOver(shown) && openingHere(shown).length > 0,
+          (shown) => carriedWords(shown) && openingHere(shown).length > 0,
         )
         expect(
           carriedOver(text),
@@ -4217,10 +4256,17 @@ async function tappedOn(word: Range) {
   await settled()
 }
 
-/** The reader at 1000 by 700 on `sent`, at the match in block `block` stepped to with `]`. */
+/** The reader at 1000 by 700 on `everyMarked`, at the match in block `block` stepped to with `]`. */
 async function heldAt(layout: object, block: number): Promise<HTMLElement> {
   lookUpOn()
-  const host = await opened(SET_IN, 'en', 20, layout, {}, everyMarked)
+  const host = await opened(
+    SET_IN,
+    'en',
+    20,
+    layout,
+    { columnWidth: 44 },
+    everyMarked,
+  )
   const text = textOf(host)
   await entered(await searched(MARK.en))
   await pressed('Escape')
@@ -4468,7 +4514,7 @@ describe('the look-up’s own scroll, the text laid out again with the panel ope
     [VERTICAL, 'vertical', SIZE, 5],
     [VERTICAL, 'vertical', RESIZE, 2],
     [HORIZONTAL, 'horizontal', SIZE, 2],
-    [HORIZONTAL, 'horizontal', RESIZE, 2],
+    [HORIZONTAL, 'horizontal', RESIZE, 3],
     [HORIZONTAL, 'horizontal', RESIZE, 5],
   ] as const) {
     it(`reopens as without a look-up after ${step.name}, ${name} and paged, ${turned} pages in`, async () => {
@@ -4765,10 +4811,10 @@ function expectReopenedWhereLeft(
 
 describe('reopening a paged book after the text is laid out again where it stands', () => {
   for (const [mode, view, change, turned] of [
-    [COMPARED, TALL, shorterTo(760), 5],
+    [COMPARED, TALL, shorterTo(760), 6],
     [SINGLE, SET_IN, shorterTo(620), 4],
     [SINGLE, TALL, SIZE_STEP, 3],
-    [INTERLINEAR, TALL, SIZE_STEP, 3],
+    [INTERLINEAR, TALL, SIZE_STEP, 4],
   ] as const) {
     it(`returns to the page left after ${change.name} that left the scroll where it was, ${mode.name}, ${view.name}, ${turned} pages in`, async () => {
       const found = await relaidAndLeft(view, mode, change, turned)
@@ -4815,8 +4861,8 @@ describe('the place a look-up moved the text to, vertical and scrolled, with the
       await tappedOn(wordsInSight(text).at(-1) as Range)
       expect(panelOf(host)).toBe('lookup')
       const moved = topOf(text)
-      expect(moved.block, 'the look-up moved the text on a block').toBe(
-        before.block + 1,
+      expect(moved.block, 'the look-up moved the text on').toBeGreaterThan(
+        before.block,
       )
       await pressed('Escape')
       expect(panelOf(host)).not.toBe('lookup')

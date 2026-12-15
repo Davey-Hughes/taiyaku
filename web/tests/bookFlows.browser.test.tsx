@@ -186,20 +186,20 @@ function charBox(text: HTMLElement, anchor: Anchor): DOMRect {
   throw new Error(`no character ${anchor.at} in block ${anchor.block}`)
 }
 
-/** The settings' Start chapters on a new page box. */
+/** The settings' Chapters start on a new page switch. */
 function chaptersBox(): HTMLInputElement {
   const box = [
     ...document.querySelectorAll<HTMLInputElement>(
-      '[aria-label="Settings"] input[type="checkbox"]',
+      '.book-settings input[type="checkbox"]',
     ),
   ].find(
-    (b) => b.closest('label')?.textContent === 'Start chapters on a new page',
+    (b) => b.closest('label')?.textContent === 'Chapters start on a new page',
   )
-  if (!box) throw new Error('no Start chapters on a new page box')
+  if (!box) throw new Error('no Chapters start on a new page switch')
   return box
 }
 
-/** Start chapters on a new page clicked in the settings, the settings closed again. */
+/** Chapters start on a new page clicked in the settings, the settings closed again. */
 async function chaptersClicked() {
   await pressed('s')
   await clickedForReal(chaptersBox())
@@ -755,9 +755,9 @@ describe('a paged book in chapter flows', () => {
   // page, beside the end of the chapter before: a peek there lengthens that
   // chapter's flow, which takes the heading on a page but not the page read.
   it.each([
-    ['words', 16, 4, 'slot'],
-    ['words', 16, 4, 'Contents'],
-    ['a figure', 26, 2, 'slot'],
+    ['words', 27, 5, 'slot'],
+    ['words', 27, 5, 'Contents'],
+    ['a figure', 32, 2, 'slot'],
   ] as const)(
     'a peek on a spread’s left page of %s keeps the spread, at %ipx, chapter %i placed by its %s',
     async (left, textSize, chapter, by) => {

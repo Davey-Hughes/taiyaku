@@ -297,10 +297,7 @@ describe('the reader’s top bar', () => {
     await each([
       ['One edition', 'One edition'],
       ['Compare editions', 'Compare editions'],
-      [
-        'Each sentence over its translation',
-        'Each sentence over its translation',
-      ],
+      ['Interlinear', 'Interlinear'],
       ['Page turning', 'Page turning: on'],
       ['Settings', 'Settings (s)'],
     ])
