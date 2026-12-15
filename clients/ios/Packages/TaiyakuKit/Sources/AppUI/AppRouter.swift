@@ -1207,10 +1207,31 @@ public final class AppEnvironment {
     }
 
     public func preferredCoverURL(for volume: Volume) -> URL? {
+        localCoverThumbnailURL(for: volume) ?? volume.coverURL
+    }
+
+    func standaloneBookTileCoverURL(for item: Series, volume: Volume?, scope: LibraryScope) -> URL? {
+        if case .taiyakuLibrary = scope {
+            return volume.flatMap { localCoverThumbnailURL(for: $0) } ?? item.coverURL
+        }
+        return volume.flatMap { preferredCoverURL(for: $0) } ?? item.coverURL
+    }
+
+    func seriesDetailHeaderCoverURL(for series: Series, firstVolume: Volume?, taiyakuLibraryID: String?) -> URL? {
+        series.coverURL ?? firstVolume.flatMap { volume in
+            // Scoped remote artwork is already projected onto the series.
+            if taiyakuLibraryID != nil {
+                return localCoverThumbnailURL(for: volume)
+            }
+            return preferredCoverURL(for: volume)
+        }
+    }
+
+    private func localCoverThumbnailURL(for volume: Volume) -> URL? {
         downloadManager.localThumbnailURL(
             forVolumeID: volume.id,
             preferredEditionKey: volume.progress?.editionKey ?? volume.editions.first(where: \.isDefault)?.key
-        ) ?? volume.coverURL
+        )
     }
 
     // MARK: - Source Management & Sync

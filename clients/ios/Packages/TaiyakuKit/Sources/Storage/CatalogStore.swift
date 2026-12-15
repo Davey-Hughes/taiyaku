@@ -364,7 +364,7 @@ public struct CatalogStore: Sendable {
                     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
                     ON CONFLICT(libraryID, seriesID) DO UPDATE SET
                         sourceID = excluded.sourceID,
-                        coverURL = COALESCE(excluded.coverURL, taiyaku_library_series.coverURL),
+                        coverURL = excluded.coverURL,
                         volumeCount = excluded.volumeCount,
                         editionCount = excluded.editionCount,
                         unreadCount = excluded.unreadCount,
@@ -601,7 +601,7 @@ public struct CatalogStore: Sendable {
                         s.id,
                         s.sourceID,
                         s.title,
-                        COALESCE(ls.coverURL, s.coverURL) AS coverURL,
+                        ls.coverURL AS coverURL,
                         ls.volumeCount AS volumeCount,
                         ls.unreadCount AS unreadCount,
                         s.updatedAt,

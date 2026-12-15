@@ -1246,7 +1246,7 @@ struct StorageTests {
         let libraries = try catalog.fetchTaiyakuLibraries(sourceID: source.id)
         #expect(libraries == [libManga, libBooks])
 
-        // Per-library series projection respects sortOrder, counts, and coverURL fallback.
+        // Per-library series projection uses membership sort order, counts, and covers.
         let mangaSeries = try catalog.fetchSeries(
             sourceID: source.id,
             taiyakuLibraryID: libManga.id,
@@ -1268,7 +1268,7 @@ struct StorageTests {
         #expect(booksSeries[0].editionCount == 2)
         #expect(booksSeries[0].unreadCount == 1)
         #expect(booksSeries[0].coverURL == booksCover)
-        #expect(booksSeries[1].coverURL == standaloneBook.coverURL)
+        #expect(booksSeries[1].coverURL == nil)
         #expect(booksSeries[1].itemKind == .book)
         #expect(booksSeries[1].standaloneVolumeID == vBook.id)
 
@@ -1610,6 +1610,67 @@ struct StorageTests {
         #expect(globalVolumes.map(\.id) == [vAUpdated.id])
         #expect(globalVolumes[0].editions.map(\.id) == [edAUpdated.id])
         #expect(try catalog.fetchVolume(id: vB.id) == nil)
+    }
+
+    enum ScopedCoverWrite {
+        case detail
+        case grid
+    }
+
+    @Test(arguments: [ScopedCoverWrite.detail, .grid]) func testScopedCoverReset(write: ScopedCoverWrite) throws {
+        let catalog = CatalogStore(database: try DatabaseManager.inMemory())
+        let source = Source(id: "src-cover", kind: .taiyaku, name: "Taiyaku")
+        let libA = TaiyakuLibrary(id: "src-cover:lib:1", sourceID: source.id, remoteID: 1, name: "Library A")
+        let libB = TaiyakuLibrary(id: "src-cover:lib:2", sourceID: source.id, remoteID: 2, name: "Library B")
+        let globalCover = try #require(URL(string: "https://taiyaku.example.com/covers/global.jpg"))
+        let customCover = try #require(URL(string: "https://taiyaku.example.com/covers/lib-a.jpg"))
+        let siblingCover = try #require(URL(string: "https://taiyaku.example.com/covers/lib-b.jpg"))
+        let replacementCover = try #require(URL(string: "https://taiyaku.example.com/covers/lib-a-replacement.jpg"))
+        let series = Series(id: "src-cover:series:1", sourceID: source.id, title: "Shared Series", coverURL: globalCover)
+        try catalog.upsertSources([source])
+        try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: [], editions: [])
+
+        func writeGrid(coverURL: URL?) throws {
+            try catalog.upsertTaiyakuLibraries(
+                sourceID: source.id,
+                libraries: [libA, libB],
+                seriesMemberships: [
+                    TaiyakuLibrarySeriesMembership(libraryID: libA.id, seriesID: series.id, sourceID: source.id, coverURL: coverURL),
+                    TaiyakuLibrarySeriesMembership(libraryID: libB.id, seriesID: series.id, sourceID: source.id, coverURL: siblingCover),
+                ],
+                volumeMemberships: []
+            )
+        }
+
+        func expectCovers(libraryACover: URL?) throws {
+            let libraryA = try #require(try catalog.fetchSeries(
+                sourceID: source.id, taiyakuLibraryID: libA.id, includeEPUBOnly: true
+            ).first { $0.id == series.id })
+            let libraryB = try #require(try catalog.fetchSeries(
+                sourceID: source.id, taiyakuLibraryID: libB.id, includeEPUBOnly: true
+            ).first { $0.id == series.id })
+            let global = try #require(try catalog.fetchSeries(
+                sourceID: source.id, includeEPUBOnly: true
+            ).first { $0.id == series.id })
+            #expect(libraryA.coverURL == libraryACover)
+            #expect(libraryB.coverURL == siblingCover)
+            #expect(global.coverURL == globalCover)
+        }
+
+        try writeGrid(coverURL: customCover)
+        try expectCovers(libraryACover: customCover)
+
+        for coverURL in [nil, replacementCover] {
+            switch write {
+            case .detail:
+                var detail = series
+                detail.coverURL = coverURL
+                try catalog.upsertSeriesDetail(sourceID: source.id, series: detail, volumes: [], taiyakuLibraryID: libA.id)
+            case .grid:
+                try writeGrid(coverURL: coverURL)
+            }
+            try expectCovers(libraryACover: coverURL)
+        }
     }
 
     @Test func testUpsertSeriesDetailScopedLibraryPreservesSiblingLibraryEditionsOnSharedVolume() throws {
