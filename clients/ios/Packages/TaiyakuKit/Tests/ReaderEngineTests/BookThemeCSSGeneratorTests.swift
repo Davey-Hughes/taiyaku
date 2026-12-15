@@ -202,6 +202,160 @@ struct BookThemeCSSGeneratorTests {
         #expect(BookTapZoneCalculator.action(forXFraction: .nan, isRTL: false) == .toggleHUD)
     }
 
+    @Test func testTapGesturePolicyExpandsDriftToleranceDuringRapidInstantTaps() {
+        var policy = BookTapGesturePolicy()
+
+        // Baseline thresholds before any rapid-tap burst.
+        #expect(policy.allowableMovement(layoutMode: .scroll, pageTransition: .instant, at: 10.0) == 12.0)
+        #expect(policy.allowableMovement(layoutMode: .paged, pageTransition: .slide, at: 10.0) == 16.0)
+        #expect(policy.allowableMovement(layoutMode: .paged, pageTransition: .instant, at: 10.0) == 24.0)
+
+        // First instant tap with 22pt drift succeeds and starts the rapid-tap burst window.
+        #expect(
+            policy.shouldRecognizeTap(
+                dx: 22.0,
+                dy: 0.0,
+                duration: 0.08,
+                layoutMode: .paged,
+                pageTransition: .instant,
+                at: 10.0
+            ) == true
+        )
+        policy.recordPageTurnTap(at: 10.0)
+
+        // Within the burst window, 42pt drift in instant mode still registers as a tap (not a swipe).
+        #expect(policy.allowableMovement(layoutMode: .paged, pageTransition: .instant, at: 10.2) == 48.0)
+        #expect(
+            policy.shouldRecognizeTap(
+                dx: 42.0,
+                dy: 4.0,
+                duration: 0.09,
+                layoutMode: .paged,
+                pageTransition: .instant,
+                at: 10.2
+            ) == true
+        )
+        // Slide/fade burst expands modestly without swallowing intentional swipes.
+        #expect(policy.allowableMovement(layoutMode: .paged, pageTransition: .slide, at: 10.2) == 28.0)
+        // Scroll mode never expands into a tap burst.
+        #expect(policy.allowableMovement(layoutMode: .scroll, pageTransition: .instant, at: 10.2) == 12.0)
+
+        // Once the burst window expires, threshold returns to baseline.
+        #expect(policy.allowableMovement(layoutMode: .paged, pageTransition: .instant, at: 11.0) == 24.0)
+        #expect(
+            policy.shouldRecognizeTap(
+                dx: 42.0,
+                dy: 0.0,
+                duration: 0.09,
+                layoutMode: .paged,
+                pageTransition: .instant,
+                at: 11.0
+            ) == false
+        )
+    }
+
+    @Test func testTapGesturePolicyResetsOnDragAndRejectsLongOrInvalidTouches() {
+        var policy = BookTapGesturePolicy()
+        policy.recordPageTurnTap(at: 5.0)
+        #expect(policy.allowableMovement(layoutMode: .paged, pageTransition: .instant, at: 5.1) == 48.0)
+
+        // Starting a real drag resets the burst window immediately.
+        policy.recordDragOrReset()
+        #expect(policy.allowableMovement(layoutMode: .paged, pageTransition: .instant, at: 5.2) == 24.0)
+
+        // Long press (> maxTapDuration) or non-finite values fail tap recognition.
+        #expect(
+            policy.shouldRecognizeTap(
+                dx: 2.0,
+                dy: 2.0,
+                duration: 0.45,
+                layoutMode: .paged,
+                pageTransition: .instant,
+                at: 5.3
+            ) == false
+        )
+        #expect(
+            policy.shouldRecognizeTap(
+                dx: .nan,
+                dy: 0.0,
+                duration: 0.05,
+                layoutMode: .paged,
+                pageTransition: .instant,
+                at: 5.3
+            ) == false
+        )
+    }
+
+    @Test func testBridgeScriptHandleTapAtClassifiesPageLinkAndSelectionDismissal() {
+        let script = BookThemeCSSGenerator.makeBridgeScript(
+            viewportWidth: 1024,
+            viewportHeight: 768,
+            isPaged: true,
+            isVertical: false
+        )
+        let context = JSContext()!
+        var exceptionMessage: String?
+        context.exceptionHandler = { _, exception in
+            exceptionMessage = exception?.toString()
+        }
+
+        context.evaluateScript(makeDOMShimScript(
+            innerWidth: 1024,
+            innerHeight: 768,
+            scrollWidth: 2048,
+            scrollHeight: 768,
+            readyState: "complete",
+            executeRAFs: true
+        ))
+        context.evaluateScript("""
+        var currentSelectionText = '';
+        var removeAllRangesCount = 0;
+        window.getSelection = function() {
+          return {
+            toString: function() { return currentSelectionText; },
+            removeAllRanges: function() {
+              removeAllRangesCount += 1;
+              currentSelectionText = '';
+            }
+          };
+        };
+        var linkEl = makeEl('a', [makeEl('span', ['Chapter 2'])]);
+        linkEl.setAttribute('href', 'ch2.xhtml#sec1');
+        linkEl.href = 'taiyaku-epub://book/ch2.xhtml#sec1';
+        var plainPara = makeEl('p', ['Ordinary text']);
+        document.body.appendChild(linkEl);
+        document.body.appendChild(plainPara);
+        var hitTarget = plainPara;
+        document.elementFromPoint = function(x, y) { return hitTarget; };
+        """)
+        context.evaluateScript(script)
+        #expect(exceptionMessage == nil)
+
+        // Plain paragraph with empty selection triggers a normal page turn.
+        let pageResult = context.evaluateScript("window.__taiyakuReader.handleTapAt(900, 400)")!
+        #expect(pageResult.objectForKeyedSubscript("kind").toString() == "page")
+
+        // Tapping a nested element inside <a href> resolves the link href for native navigation.
+        context.evaluateScript("hitTarget = linkEl.firstChild;")
+        let linkResult = context.evaluateScript("window.__taiyakuReader.handleTapAt(100, 100)")!
+        #expect(linkResult.objectForKeyedSubscript("kind").toString() == "link")
+        #expect(linkResult.objectForKeyedSubscript("href").toString() == "taiyaku-epub://book/ch2.xhtml#sec1")
+
+        // Tapping with an active text selection clears the selection and does NOT turn the page.
+        context.evaluateScript("hitTarget = plainPara; currentSelectionText = 'selected';")
+        let selResult = context.evaluateScript("window.__taiyakuReader.handleTapAt(900, 400)")!
+        #expect(selResult.objectForKeyedSubscript("kind").toString() == "selection")
+        #expect(context.evaluateScript("removeAllRangesCount")!.toInt32() == 1)
+
+        // Subsequent tap immediately resumes normal page turning with zero cooldown drop.
+        let nextPageResult = context.evaluateScript("window.__taiyakuReader.handleTapAt(900, 400)")!
+        #expect(nextPageResult.objectForKeyedSubscript("kind").toString() == "page")
+
+        // Old click-based tap posting must not exist to avoid double-firing with native gesture.
+        #expect(!script.contains("post('tap'"))
+        #expect(exceptionMessage == nil)
+    }
+
     @Test func testViewportMetricsAndCSSGuardNonFiniteInputs() {
         let metrics = BookViewportMetrics(
             width: .nan,
@@ -489,6 +643,201 @@ struct BookThemeCSSGeneratorTests {
             isRTL: true
         )
         #expect(singleBackward == .previousChapter)
+    }
+
+    @Test func testBoundarySwipeMathComputesOneToOneLTRAndRTLTransforms() {
+        // LTR forward (.next): dragging finger left 200pt with 92pt UIScrollView rubber-band overscroll.
+        let ltrNext = BookBoundarySwipeMath.computeInteractiveTransform(
+            direction: .next,
+            viewportWidth: 1000,
+            overscrollMagnitude: 92,
+            fingerTranslationX: -200,
+            isRTL: false
+        )
+        #expect(ltrNext.currentExtraShiftX == -108)
+        #expect(ltrNext.neighborOffsetX == 800)
+        #expect(abs(ltrNext.progress - 0.20) < 0.0001)
+        #expect(ltrNext.commitCurrentExtraShiftX == -908)
+        #expect(ltrNext.cancelNeighborOffsetX == 1000)
+
+        // LTR backward (.previous): dragging finger right 250pt with 110pt overscroll.
+        let ltrPrev = BookBoundarySwipeMath.computeInteractiveTransform(
+            direction: .previous,
+            viewportWidth: 1000,
+            overscrollMagnitude: 110,
+            fingerTranslationX: 250,
+            isRTL: false
+        )
+        #expect(ltrPrev.currentExtraShiftX == 140)
+        #expect(ltrPrev.neighborOffsetX == -750)
+        #expect(abs(ltrPrev.progress - 0.25) < 0.0001)
+        #expect(ltrPrev.commitCurrentExtraShiftX == 890)
+        #expect(ltrPrev.cancelNeighborOffsetX == -1000)
+
+        // RTL vertical Japanese forward (.next): dragging finger right 300pt pulls next chapter in from left.
+        let rtlNext = BookBoundarySwipeMath.computeInteractiveTransform(
+            direction: .next,
+            viewportWidth: 1000,
+            overscrollMagnitude: 120,
+            fingerTranslationX: 300,
+            isRTL: true
+        )
+        #expect(rtlNext.currentExtraShiftX == 180)
+        #expect(rtlNext.neighborOffsetX == -700)
+        #expect(abs(rtlNext.progress - 0.30) < 0.0001)
+        #expect(rtlNext.commitCurrentExtraShiftX == 880)
+        #expect(rtlNext.cancelNeighborOffsetX == -1000)
+
+        // RTL vertical Japanese backward (.previous): dragging finger left pulls previous chapter in from right.
+        let rtlPrev = BookBoundarySwipeMath.computeInteractiveTransform(
+            direction: .previous,
+            viewportWidth: 1000,
+            overscrollMagnitude: 80,
+            fingerTranslationX: -180,
+            isRTL: true
+        )
+        #expect(rtlPrev.currentExtraShiftX == -100)
+        #expect(rtlPrev.neighborOffsetX == 820)
+        #expect(rtlPrev.commitCurrentExtraShiftX == -920)
+        #expect(rtlPrev.cancelNeighborOffsetX == 1000)
+    }
+
+    @Test func testBoundarySwipeCommitDecisionRespectsProgressAndFlickVelocity() {
+        // LTR forward: slow drag past 50% midpoint commits; slow drag under 50% glides back like UIScrollView.
+        #expect(
+            BookBoundarySwipeMath.shouldCommit(
+                progress: 0.52,
+                fingerVelocityX: 0.0,
+                viewportWidth: 1000,
+                direction: .next,
+                isRTL: false
+            ) == true
+        )
+        #expect(
+            BookBoundarySwipeMath.shouldCommit(
+                progress: 0.30,
+                fingerVelocityX: 0.0,
+                viewportWidth: 1000,
+                direction: .next,
+                isRTL: false
+            ) == false
+        )
+        // LTR forward: leftward finger flick (negative pan velocityX) commits even at small drag distance.
+        #expect(
+            BookBoundarySwipeMath.shouldCommit(
+                progress: 0.08,
+                fingerVelocityX: -450.0,
+                viewportWidth: 1000,
+                direction: .next,
+                isRTL: false
+            ) == true
+        )
+        // LTR forward: dragging forward past midpoint then flicking back right cancels cleanly.
+        #expect(
+            BookBoundarySwipeMath.shouldCommit(
+                progress: 0.65,
+                fingerVelocityX: 500.0,
+                viewportWidth: 1000,
+                direction: .next,
+                isRTL: false
+            ) == false
+        )
+        // RTL forward: rightward finger flick (positive pan velocityX) commits.
+        #expect(
+            BookBoundarySwipeMath.shouldCommit(
+                progress: 0.09,
+                fingerVelocityX: 450.0,
+                viewportWidth: 1000,
+                direction: .next,
+                isRTL: true
+            ) == true
+        )
+        // RTL previous: leftward finger flick (negative pan velocityX) commits.
+        #expect(
+            BookBoundarySwipeMath.shouldCommit(
+                progress: 0.09,
+                fingerVelocityX: -450.0,
+                viewportWidth: 1000,
+                direction: .previous,
+                isRTL: true
+            ) == true
+        )
+
+        // Critically damped spring matches finger release velocity without overshoot.
+        let commitSpring = BookBoundarySwipeMath.springParameters(
+            remainingDistanceX: -700.0,
+            fingerVelocityX: -1400.0
+        )
+        #expect(commitSpring.mass == 1.0)
+        #expect(abs(commitSpring.damping - 2.0 * sqrt(commitSpring.stiffness)) < 0.0001)
+        #expect(abs(commitSpring.initialVelocityDX - 2.0) < 0.0001)
+
+        // Opposing velocity on cancel stays negative so the page decelerates to zero before reversing.
+        let reverseSpring = BookBoundarySwipeMath.springParameters(
+            remainingDistanceX: 200.0,
+            fingerVelocityX: -100.0
+        )
+        #expect(abs(reverseSpring.initialVelocityDX - (-0.5)) < 0.0001)
+
+        // Very high velocity right near the destination clamps below critical frequency to prevent overshoot.
+        let nearTargetSpring = BookBoundarySwipeMath.springParameters(
+            remainingDistanceX: -10.0,
+            fingerVelocityX: -3000.0
+        )
+        #expect(nearTargetSpring.initialVelocityDX > 0)
+        #expect(nearTargetSpring.initialVelocityDX < sqrt(nearTargetSpring.stiffness))
+
+        // Pinned interactive transform (overscrollMagnitude = 0) tracks 1:1 with zero rubber-band offset.
+        let pinnedLTR = BookBoundarySwipeMath.computeInteractiveTransform(
+            direction: .next,
+            viewportWidth: 1000,
+            fingerTranslationX: -240,
+            isRTL: false
+        )
+        #expect(pinnedLTR.currentExtraShiftX == -240)
+        #expect(pinnedLTR.neighborOffsetX == 760)
+        #expect(pinnedLTR.commitCurrentExtraShiftX == -1000)
+        #expect(pinnedLTR.cancelNeighborOffsetX == 1000)
+
+        // Unified closed-form critically damped spring preserves start position, matches release velocity,
+        // never overshoots target even under very fast flicks, and settles cleanly.
+        let spring = BookSwipeSpringState(
+            startValue: -200.0,
+            targetValue: -1000.0,
+            initialVelocity: -1600.0
+        )
+        let t0 = spring.evaluate(at: 0.0)
+        #expect(abs(t0.value - (-200.0)) < 0.0001)
+        #expect(abs(t0.velocity - (-1600.0)) < 0.0001)
+        #expect(t0.isSettled == false)
+
+        // Monotonic approach with zero overshoot past -1000 across the entire trajectory.
+        var prev = t0.value
+        for step in 1...60 {
+            let sample = spring.evaluate(at: Double(step) * 0.02)
+            #expect(sample.value <= prev + 0.001)
+            #expect(sample.value >= -1000.0 - 0.001)
+            prev = sample.value
+        }
+        let settled = spring.evaluate(at: 1.2)
+        #expect(settled.isSettled == true)
+        #expect(settled.value == -1000.0)
+
+        // Extreme near-target flick clamps velocity so it never overshoots target.
+        let extremeFlick = BookSwipeSpringState(
+            startValue: -990.0,
+            targetValue: -1000.0,
+            initialVelocity: -5000.0
+        )
+        for step in 1...40 {
+            let sample = extremeFlick.evaluate(at: Double(step) * 0.01)
+            #expect(sample.value >= -1000.0 - 0.001)
+        }
+
+        // Rubber-band damping stays monotonic and strictly below linear drag at book edges.
+        let rb = BookBoundarySwipeMath.rubberBand(200.0, dimension: 1000.0)
+        #expect(rb > 0 && rb < 200.0)
+        #expect(abs(BookBoundarySwipeMath.rubberBand(-200.0, dimension: 1000.0) + rb) < 0.0001)
     }
 
     @Test func testCSSIncludesSearchHighlightStyleAndPreservesItUnderPublisherColorOverride() {
@@ -1322,5 +1671,190 @@ struct BookThemeCSSGeneratorTests {
         #expect(context.evaluateScript("Array.prototype.map.call(extra.querySelectorAll('span.taiyaku-upright'), function(s) { return s.textContent; }).join('|')")!.toString() == "20|5|6")
         #expect(context.evaluateScript("inlineCombined.querySelectorAll('span.taiyaku-upright').length")!.toInt32() == 0)
         #expect(exceptionMessage == nil)
+    }
+
+    @Test("BookViewportMetrics.resolve computes initial safe-area insets with minimum reading floors")
+    func viewportMetricsResolveInitial() {
+        let ipadHiddenChrome = BookViewportMetrics.resolve(
+            width: 1032,
+            height: 1376,
+            safeAreaTop: 0,
+            safeAreaBottom: 0,
+            previous: nil
+        )
+        #expect(ipadHiddenChrome == BookViewportMetrics(width: 1032, height: 1376, topInset: 40, bottomInset: 44))
+
+        let iphoneDynamicIsland = BookViewportMetrics.resolve(
+            width: 440,
+            height: 956,
+            safeAreaTop: 59,
+            safeAreaBottom: 34,
+            previous: nil
+        )
+        #expect(iphoneDynamicIsland == BookViewportMetrics(width: 440, height: 956, topInset: 73, bottomInset: 68))
+    }
+
+    @Test("BookViewportMetrics.resolve keeps insets invariant when HUD toggles safe area at unchanged size")
+    func viewportMetricsResolveIgnoresHUDChromeSafeAreaToggle() {
+        let reading = BookViewportMetrics.resolve(
+            width: 1032,
+            height: 1376,
+            safeAreaTop: 0,
+            safeAreaBottom: 0,
+            previous: nil
+        )
+
+        // Opening HUD shows iPadOS top bar / status bar and home indicator.
+        let hudOpen = BookViewportMetrics.resolve(
+            width: 1032,
+            height: 1376,
+            safeAreaTop: 32,
+            safeAreaBottom: 20,
+            previous: reading
+        )
+        #expect(hudOpen == reading)
+
+        // Closing HUD hides them again.
+        let hudClosed = BookViewportMetrics.resolve(
+            width: 1032,
+            height: 1376,
+            safeAreaTop: 0,
+            safeAreaBottom: 0,
+            previous: hudOpen
+        )
+        #expect(hudClosed == reading)
+    }
+
+    @Test("BookViewportMetrics.resolve preserves vertical insets across width-only resize and recomputes on height change")
+    func viewportMetricsResolveHandlesSidePanelAndRotation() {
+        let initial = BookViewportMetrics.resolve(
+            width: 1032,
+            height: 1376,
+            safeAreaTop: 0,
+            safeAreaBottom: 0,
+            previous: nil
+        )
+
+        // Opening docked search panel while HUD is visible narrows width but keeps height unchanged.
+        let withSearchPanel = BookViewportMetrics.resolve(
+            width: 692,
+            height: 1376,
+            safeAreaTop: 32,
+            safeAreaBottom: 20,
+            previous: initial
+        )
+        #expect(withSearchPanel.width == 692)
+        #expect(withSearchPanel.height == 1376)
+        #expect(withSearchPanel.topInset == initial.topInset)
+        #expect(withSearchPanel.bottomInset == initial.bottomInset)
+
+        // Rotating iPhone from portrait (Dynamic Island top=59) to landscape (top=0) changes height -> recompute insets.
+        let iphonePortrait = BookViewportMetrics.resolve(
+            width: 440,
+            height: 956,
+            safeAreaTop: 59,
+            safeAreaBottom: 34,
+            previous: nil
+        )
+        let iphoneLandscape = BookViewportMetrics.resolve(
+            width: 956,
+            height: 440,
+            safeAreaTop: 0,
+            safeAreaBottom: 21,
+            previous: iphonePortrait
+        )
+        #expect(iphoneLandscape == BookViewportMetrics(width: 956, height: 440, topInset: 40, bottomInset: 55))
+    }
+
+    @Test("BookBoundarySwipeMath.shouldTriggerVolumeBoundary respects overscroll threshold and rejects backward cancel flicks")
+    func boundarySwipeMathVolumeBoundaryTrigger() {
+        // Deliberate pull >= 36pt past end of LTR book triggers volume boundary.
+        #expect(BookBoundarySwipeMath.shouldTriggerVolumeBoundary(
+            rawPull: 42,
+            fingerVelocityX: -10,
+            viewportWidth: 1032,
+            direction: .next,
+            isRTL: false
+        ))
+
+        // Pulling > 36pt then flicking backward to cancel (> 250 pt/s opposite direction) must NOT trigger.
+        #expect(!BookBoundarySwipeMath.shouldTriggerVolumeBoundary(
+            rawPull: 90,
+            fingerVelocityX: 400,
+            viewportWidth: 1032,
+            direction: .next,
+            isRTL: false
+        ))
+
+        // RTL vertical Japanese: forward is rightward (+X), backward cancel is leftward (-X).
+        #expect(BookBoundarySwipeMath.shouldTriggerVolumeBoundary(
+            rawPull: 40,
+            fingerVelocityX: 15,
+            viewportWidth: 1032,
+            direction: .next,
+            isRTL: true
+        ))
+        #expect(!BookBoundarySwipeMath.shouldTriggerVolumeBoundary(
+            rawPull: 90,
+            fingerVelocityX: -350,
+            viewportWidth: 1032,
+            direction: .next,
+            isRTL: true
+        ))
+
+        // Small accidental nudge below threshold with low velocity does not trigger.
+        #expect(!BookBoundarySwipeMath.shouldTriggerVolumeBoundary(
+            rawPull: 18,
+            fingerVelocityX: -40,
+            viewportWidth: 1032,
+            direction: .next,
+            isRTL: false
+        ))
+    }
+
+    @Test("BookThemeCSSGenerator.hasMatchingLayoutPreferences ignores pageTransition changes only")
+    func layoutPreferencesIgnorePageTransition() {
+        let base = BookReaderPreferences(pageTransition: .slide)
+        let instant = BookReaderPreferences(pageTransition: .instant)
+        let fade = BookReaderPreferences(pageTransition: .fade)
+        let biggerFont = BookReaderPreferences(fontSize: base.fontSize + 2, pageTransition: .slide)
+
+        #expect(BookThemeCSSGenerator.hasMatchingLayoutPreferences(base, instant))
+        #expect(BookThemeCSSGenerator.hasMatchingLayoutPreferences(base, fade))
+        #expect(!BookThemeCSSGenerator.hasMatchingLayoutPreferences(base, biggerFont))
+    }
+
+    @Test("JS handleTapAt resolves SVG anchor href.baseVal strings")
+    func jsHandleTapAtResolvesSVGAnchorBaseVal() {
+        let script = BookThemeCSSGenerator.makeBridgeScript(
+            viewportWidth: 800,
+            viewportHeight: 1000,
+            isPaged: true,
+            isVertical: false
+        )
+        let context = JSContext()!
+        var exceptionMessage: String?
+        context.exceptionHandler = { _, exception in
+            exceptionMessage = exception?.toString()
+        }
+        context.evaluateScript(makeDOMShimScript(
+            innerWidth: 800,
+            innerHeight: 1000,
+            scrollWidth: 800,
+            scrollHeight: 1000,
+            readyState: "complete",
+            executeRAFs: false
+        ))
+        context.evaluateScript("""
+        var svgAnchor = makeEl('a', ['SVG Link']);
+        svgAnchor.setAttribute('href', 'ch2.xhtml#sec1');
+        svgAnchor.href = { baseVal: 'taiyaku-epub://book/ch2.xhtml#sec1', animVal: 'taiyaku-epub://book/ch2.xhtml#sec1' };
+        document.elementFromPoint = function() { return svgAnchor; };
+        """)
+        context.evaluateScript(script)
+        let result = context.evaluateScript("window.__taiyakuReader.handleTapAt(100, 100)")!
+        #expect(exceptionMessage == nil)
+        #expect(result.objectForKeyedSubscript("kind").toString() == "link")
+        #expect(result.objectForKeyedSubscript("href").toString() == "taiyaku-epub://book/ch2.xhtml#sec1")
     }
 }
