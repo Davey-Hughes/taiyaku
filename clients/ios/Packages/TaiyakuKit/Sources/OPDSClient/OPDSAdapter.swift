@@ -236,10 +236,11 @@ public struct OPDSAdapter: Sendable {
             let mergedImages = lhs.images.isEmpty ? rhs.images : lhs.images
             let mergedOrder = lhs.readingOrder.isEmpty ? rhs.readingOrder : lhs.readingOrder
 
+            let lhsHasAuthors = lhs.authors.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             let mergedPub = OPDSPublication(
                 id: lhs.id,
                 title: lhs.title.isEmpty ? rhs.title : lhs.title,
-                authors: lhs.authors.isEmpty ? rhs.authors : lhs.authors,
+                authors: lhsHasAuthors ? lhs.authors : rhs.authors,
                 summary: lhs.summary ?? rhs.summary,
                 updatedAt: lhs.updatedAt ?? rhs.updatedAt,
                 pageCount: lhs.pageCount ?? rhs.pageCount,
@@ -630,6 +631,7 @@ public struct OPDSAdapter: Sendable {
             let pub = item.publication
             let volumeNumber = pub.series?.position ?? Self.extractVolumeNumber(from: pub.title)
             let volumeID = "\(sourceID):vol:\(pub.id)"
+            let primaryAuthor = pub.primaryAuthor
             let seriesID: String
 
             if let seriesInfo = pub.series, !seriesInfo.name.isEmpty {
@@ -641,6 +643,7 @@ public struct OPDSAdapter: Sendable {
                     title: seriesInfo.name,
                     explicitCoverURL: item.seriesContext?.coverURL,
                     fallbackCoverURL: pub.coverURL,
+                    author: primaryAuthor,
                     volumeNumber: volumeNumber,
                     updatedAt: pub.updatedAt,
                     itemKind: .series,
@@ -660,6 +663,7 @@ public struct OPDSAdapter: Sendable {
                     title: context.title,
                     explicitCoverURL: context.coverURL,
                     fallbackCoverURL: pub.coverURL,
+                    author: primaryAuthor,
                     volumeNumber: volumeNumber,
                     updatedAt: pub.updatedAt,
                     itemKind: .series,
@@ -679,6 +683,7 @@ public struct OPDSAdapter: Sendable {
                     title: pub.title,
                     explicitCoverURL: nil,
                     fallbackCoverURL: pub.coverURL,
+                    author: primaryAuthor,
                     volumeNumber: volumeNumber,
                     updatedAt: pub.updatedAt,
                     itemKind: .book,
@@ -717,7 +722,8 @@ public struct OPDSAdapter: Sendable {
                 volumeNumber: volumeNumber,
                 coverURL: pub.coverURL,
                 mediaKind: mediaKind,
-                editions: [edition]
+                editions: [edition],
+                author: primaryAuthor
             )
             volumes.append(volume)
             editions.append(edition)
@@ -733,6 +739,7 @@ public struct OPDSAdapter: Sendable {
         title: String,
         explicitCoverURL: URL?,
         fallbackCoverURL: URL?,
+        author: String?,
         volumeNumber: Double?,
         updatedAt: Date?,
         itemKind: CatalogItemKind,
@@ -749,6 +756,9 @@ public struct OPDSAdapter: Sendable {
             if seriesList[idx].volumeCount > 1 {
                 seriesList[idx].itemKind = .series
                 seriesList[idx].standaloneVolumeID = nil
+            }
+            if seriesList[idx].author == nil, let author {
+                seriesList[idx].author = author
             }
             if let explicitCoverURL, !hasExplicitSeriesCover.contains(key) {
                 seriesList[idx].coverURL = explicitCoverURL
@@ -794,7 +804,8 @@ public struct OPDSAdapter: Sendable {
             updatedAt: updatedAt ?? Date(),
             itemKind: itemKind,
             editionCount: max(1, editionCount),
-            standaloneVolumeID: standaloneVolumeID
+            standaloneVolumeID: standaloneVolumeID,
+            author: author
         )
         seriesIndexByKey[key] = seriesList.count
         seriesList.append(series)

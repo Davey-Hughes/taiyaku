@@ -1065,6 +1065,7 @@ private struct ContinueReadingCard: View {
                         url: coverURL,
                         authHeader: authHeader,
                         title: volume.title,
+                        author: volume.author,
                         cornerRadius: TaiyakuTheme.cardCornerRadius
                     )
 
@@ -1182,6 +1183,7 @@ private struct SeriesGridTile: View {
                 url: coverURL ?? series.coverURL,
                 authHeader: authHeader,
                 title: series.title,
+                author: series.author,
                 cornerRadius: TaiyakuTheme.cardCornerRadius
             )
             .overlay(alignment: .topTrailing) {

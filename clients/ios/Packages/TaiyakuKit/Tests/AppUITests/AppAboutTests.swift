@@ -241,6 +241,7 @@ struct LicensedWorkTests {
     }
 }
 
+#if os(macOS)
 @Suite("InjectBuildInfoScript")
 struct InjectBuildInfoScriptTests {
     private let explicitHash = "fedcba9876543210fedcba9876543210fedcba98"
@@ -566,3 +567,4 @@ struct InjectBuildInfoScriptTests {
         return outText
     }
 }
+#endif
