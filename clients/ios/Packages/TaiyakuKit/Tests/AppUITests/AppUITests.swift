@@ -1915,9 +1915,9 @@ struct AppUITests {
         #expect(detailRequestCount.get() == 0)
     }
 
-    @Test("preferredCoverURL returns local thumbnail when downloaded and falls back to remote URL otherwise")
+    @Test("Cover selection prefers downloaded thumbnails and respects library artwork on standalone book tiles")
     @MainActor
-    func testPreferredCoverURLUsesLocalThumbnailWhenDownloaded() throws {
+    func testStandaloneBookTileCoverPrecedence() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-appui-thumb-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -1993,10 +1993,109 @@ struct AppUITests {
         #expect(env.preferredCoverURL(for: downloadedVol) == thumbURL)
         #expect(env.preferredCoverURL(for: remoteOnlyVol) == remoteCover)
 
+        let scopedCover = URL(string: "https://example.com/covers/lib-a.jpg")!
+        let libraryScope = LibraryScope.taiyakuLibrary(sourceID: "src-1", libraryID: "lib-a")
+        var book = Series(
+            id: "ser-1",
+            sourceID: "src-1",
+            title: "Book",
+            coverURL: scopedCover,
+            itemKind: .book,
+            standaloneVolumeID: "vol-1"
+        )
+        #expect(env.standaloneBookTileCoverURL(for: book, volume: downloadedVol, scope: libraryScope) == thumbURL)
+
         // When the local thumbnail file does not exist, fall back to the remote URL.
         try FileManager.default.removeItem(at: thumbURL)
         #expect(env.preferredCoverURL(for: record, fallback: remoteCover) == remoteCover)
         #expect(env.preferredCoverURL(for: downloadedVol) == remoteCover)
+
+        #expect(env.standaloneBookTileCoverURL(for: book, volume: downloadedVol, scope: libraryScope) == scopedCover)
+        #expect(env.standaloneBookTileCoverURL(for: book, volume: downloadedVol, scope: .all) == remoteCover)
+        #expect(env.standaloneBookTileCoverURL(for: book, volume: downloadedVol, scope: .source(sourceID: "src-1")) == remoteCover)
+        #expect(env.standaloneBookTileCoverURL(for: book, volume: nil, scope: .all) == scopedCover)
+
+        book.coverURL = nil
+        #expect(env.standaloneBookTileCoverURL(for: book, volume: downloadedVol, scope: libraryScope) == nil)
+    }
+
+    @Test("A scoped series header never borrows artwork from a sibling library's shared volume")
+    @MainActor
+    func testScopedSeriesDetailHeaderCoverAfterSiblingRefresh() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-header-cover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let db = try DatabaseManager.inMemory()
+        let downloadStore = DownloadStore(database: db)
+        let source = Source(id: "tyk-header", kind: .taiyaku, name: "Taiyaku")
+        let libraryA = TaiyakuLibrary(id: "tyk-header:lib:1", sourceID: source.id, remoteID: 1, name: "Library A")
+        let libraryB = TaiyakuLibrary(id: "tyk-header:lib:2", sourceID: source.id, remoteID: 2, name: "Library B")
+        let series = Series(id: "tyk-header:series:10", sourceID: source.id, title: "Shared Series", volumeCount: 1)
+        let volume = Volume(id: "tyk-header:work:v1", sourceID: source.id, seriesID: series.id, title: "Volume 1")
+        let archiveURL = tempRoot.appendingPathComponent("v1.cbz")
+        try makeMinimalCBZ(at: archiveURL)
+        try downloadStore.enqueue(
+            sourceID: source.id, volumeID: volume.id, editionKey: "jp",
+            remoteURL: URL(string: "https://example.com/v1.cbz")!
+        )
+        try downloadStore.updateState(
+            sourceID: source.id, volumeID: volume.id, editionKey: "jp",
+            state: .completed(localPath: archiveURL.path, byteSize: 512)
+        )
+        let manager = DownloadManager(
+            downloadStore: downloadStore, transport: CapturingTransport(), downloadsDirectory: tempRoot
+        )
+        let suiteName = "taiyaku.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let env = AppEnvironment(database: db, downloadManager: manager, userDefaults: defaults)
+        let catalog = env.catalogStore
+        try catalog.upsertSources([source])
+        try catalog.upsertTaiyakuLibraries(
+            sourceID: source.id, libraries: [libraryA, libraryB], seriesMemberships: [], volumeMemberships: []
+        )
+
+        let coverA = try #require(URL(string: "https://example.com/covers/a.jpg"))
+        let coverB = try #require(URL(string: "https://example.com/covers/b.jpg"))
+
+        func saveDetail(in library: TaiyakuLibrary, cover: URL?) throws {
+            var hydratedSeries = series
+            hydratedSeries.coverURL = cover
+            var hydratedVolume = volume
+            hydratedVolume.coverURL = cover
+            try catalog.upsertSeriesDetail(
+                sourceID: source.id, series: hydratedSeries, volumes: [hydratedVolume], taiyakuLibraryID: library.id
+            )
+        }
+
+        func scopedSeries(in library: TaiyakuLibrary) throws -> Series {
+            try #require(try catalog.fetchSeries(
+                sourceID: source.id, taiyakuLibraryID: library.id, includeEPUBOnly: true
+            ).first { $0.id == series.id })
+        }
+
+        try saveDetail(in: libraryA, cover: coverA)
+        #expect(try scopedSeries(in: libraryA).coverURL == coverA)
+        try saveDetail(in: libraryA, cover: nil)
+        try saveDetail(in: libraryB, cover: coverB)
+
+        let resetSeries = try scopedSeries(in: libraryA)
+        let sharedVolume = try #require(try catalog.fetchVolumes(
+            seriesID: series.id, taiyakuLibraryID: libraryA.id, includeEPUB: true
+        ).first)
+        #expect(resetSeries.coverURL == nil)
+        #expect(sharedVolume.coverURL == coverB)
+        #expect(env.seriesDetailHeaderCoverURL(for: resetSeries, firstVolume: sharedVolume, taiyakuLibraryID: libraryA.id) == nil)
+        #expect(env.seriesDetailHeaderCoverURL(for: series, firstVolume: sharedVolume, taiyakuLibraryID: nil) == coverB)
+
+        let thumbnail = DownloadManager.thumbnailURL(forArchiveURL: archiveURL)
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: thumbnail)
+        #expect(env.seriesDetailHeaderCoverURL(for: resetSeries, firstVolume: sharedVolume, taiyakuLibraryID: libraryA.id) == thumbnail)
+
+        let siblingSeries = try scopedSeries(in: libraryB)
+        #expect(env.seriesDetailHeaderCoverURL(for: siblingSeries, firstVolume: sharedVolume, taiyakuLibraryID: libraryB.id) == coverB)
     }
 
     @Test("deleteDownloads(ids:) batch-deletes multiple downloads while preserving reading progress")

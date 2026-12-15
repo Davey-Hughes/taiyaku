@@ -721,9 +721,9 @@ public struct LibraryView: View {
 
                     if item.itemKind == .book {
                         let standaloneVolume = resolvedStandaloneVolume(for: item)
-                        let bookCoverURL = standaloneVolume.flatMap {
-                            environment.preferredCoverURL(for: $0)
-                        } ?? item.coverURL
+                        let bookCoverURL = environment.standaloneBookTileCoverURL(
+                            for: item, volume: standaloneVolume, scope: activeScope
+                        )
                         Button {
                             environment.openStandaloneBook(series: item)
                         } label: {
