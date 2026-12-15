@@ -111,6 +111,9 @@ let package = Package(
                 "DownloadEngine",
                 "ReaderEngine",
                 "TaiyakuDesign",
+            ],
+            resources: [
+                .copy("Resources/Licences"),
             ]
         ),
         .testTarget(
