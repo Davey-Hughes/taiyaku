@@ -510,7 +510,7 @@ describe('vertical text where neither engine setting exists', () => {
     ].find((b) => b.textContent === 'Two pages')
     expect(button?.getAttribute('aria-pressed'), 'the switch on').toBe('true')
     expect(button?.getAttribute('title')).toBe(
-      'Two pages: on, not for vertical text in this browser (f)',
+      'Two pages: on, not for vertical text in this browser (F)',
     )
   })
 })

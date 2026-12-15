@@ -25,8 +25,8 @@ export interface BookLayoutPrefs {
   pageTransition: PageTransition
 }
 
-/** f, for facing pages. */
-export const TWO_PAGES_KEY = 'f'
+/** F, for facing pages. */
+export const TWO_PAGES_KEY = 'F'
 export const TWO_PAGES_INTENT = 'book-layout:two-pages'
 
 export const bookLayoutModule: ReaderModule<BookLayoutPrefs> = {

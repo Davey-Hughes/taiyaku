@@ -159,6 +159,24 @@ describe('Chrome', () => {
     expect(onSettings).toHaveBeenCalledOnce()
   })
 
+  it('threads fullscreen through to TopBar when given, and omits it when not given', () => {
+    const host = mount(<Chrome {...baseProps} />)
+    expect(host.querySelector('.reader-fullscreen')).toBeNull()
+
+    const onToggle = vi.fn()
+    rerender(<Chrome {...baseProps} fullscreen={{ active: false, onToggle }} />)
+    const btn = host.querySelector('.reader-fullscreen') as HTMLButtonElement
+    expect(btn).not.toBeNull()
+    expect(btn.getAttribute('aria-pressed')).toBe('false')
+    expect(btn.getAttribute('title')).toBe('Enter fullscreen (f)')
+    btn.click()
+    expect(onToggle).toHaveBeenCalledOnce()
+
+    rerender(<Chrome {...baseProps} fullscreen={{ active: true, onToggle }} />)
+    expect(btn.getAttribute('aria-pressed')).toBe('true')
+    expect(btn.getAttribute('title')).toBe('Exit fullscreen (f)')
+  })
+
   it('draws no top bar while correcting, when the banner has the top edge', () => {
     const host = mount(
       <MemoryRouter>

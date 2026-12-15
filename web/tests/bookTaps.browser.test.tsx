@@ -9,6 +9,7 @@ import {
   vi,
 } from 'vitest'
 import { cdp, page, userEvent } from 'vitest/browser'
+import { destination } from '../src/back'
 import type { Block, Book, Link } from '../src/book'
 import { BookReader } from '../src/BookReader'
 import { topOf } from '../src/bookPages'
@@ -164,6 +165,7 @@ const noteLinked = {
 async function reader(
   drawn: object = book,
   onLeave = () => {},
+  leaveTo?: ReturnType<typeof destination>,
 ): Promise<HTMLElement> {
   vi.stubGlobal(
     'fetch',
@@ -181,7 +183,7 @@ async function reader(
   )
   const host = mount(
     <div style={{ position: 'fixed', inset: 0 }}>
-      <BookReader work="w" onLeave={onLeave} />
+      <BookReader work="w" onLeave={onLeave} leaveTo={leaveTo} />
     </div>,
   )
   const image = () =>
@@ -3080,6 +3082,87 @@ describe('the book’s top bar at a phone’s width, at its fullest', () => {
       ko: { ...book.editions.en, label: 'Korean', language: 'ko' },
     },
   }
+
+  it.each([
+    [375, 667],
+    [390, 844],
+  ])(
+    'fits the active fullscreen controls at %i×%i with Series as the way back',
+    async (width, height) => {
+      await page.viewport(width, height)
+      onTestFinished(pointerRulesAs('phone'))
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ paged: true, twoPages: true }),
+      )
+      onTestFinished(() => localStorage.removeItem('taiyaku.prefs.book-layout'))
+      const host = await reader(bilingual, undefined, destination('/series/s'))
+      await userEvent.keyboard('f')
+      await userEvent.keyboard('{Tab}')
+      await settled()
+      await document.fonts.ready
+      expect(document.fullscreenElement).toBe(document.documentElement)
+
+      const bar = host.querySelector('.reader-top-bar') as HTMLElement
+      const at = bar.getBoundingClientRect()
+      const controls = [...bar.querySelectorAll('button')]
+      expect(controls.map((button) => button.textContent)).toEqual([
+        'Series',
+        'Editions: One edition',
+        'Page turning',
+        'Two pages',
+        'Read aloud',
+        'Exit fullscreen',
+        'Settings',
+      ])
+      const bounds = controls.map((control) => {
+        const box = control.getBoundingClientRect()
+        const { x, y } = middleOf(control)
+        return {
+          name: control.textContent,
+          left: box.left,
+          right: box.right,
+          top: box.top,
+          bottom: box.bottom,
+          width: box.width,
+          height: box.height,
+          reachable: control.contains(document.elementFromPoint(x, y)),
+        }
+      })
+      expect(
+        bounds.filter(
+          (box) =>
+            box.left < Math.max(at.left, 0) ||
+            box.right > Math.min(at.right, window.innerWidth) ||
+            box.top < at.top ||
+            box.bottom > at.bottom ||
+            box.width < 44 ||
+            box.height < 44 ||
+            !box.reachable,
+        ),
+      ).toEqual([])
+      for (let i = 1; i < bounds.length; i++) {
+        const previous = bounds[i - 1]
+        const next = bounds[i]
+        expect(
+          previous.bottom <= next.top || previous.right <= next.left,
+          `${previous.name} overlaps ${next.name}`,
+        ).toBe(true)
+      }
+      expect(
+        bar.querySelector('.reader-title')?.getBoundingClientRect().width,
+      ).toBeGreaterThanOrEqual(72)
+
+      const editions = bar.querySelector<HTMLButtonElement>(
+        '[aria-haspopup="menu"]',
+      ) as HTMLButtonElement
+      act(() => editions.click())
+      const menu = bar.querySelector('[role="menu"]') as HTMLElement
+      const menuBox = menu.getBoundingClientRect()
+      expect(menuBox.left).toBeGreaterThanOrEqual(0)
+      expect(menuBox.right).toBeLessThanOrEqual(window.innerWidth)
+    },
+  )
 
   for (const device of ['mouse', 'tablet with trackpad', 'phone'] as const) {
     it.each([

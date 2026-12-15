@@ -96,7 +96,7 @@ describe('the book laid out again by a switch', () => {
     const commits = await pagedOpen()
     await act(async () => {
       window.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'f', cancelable: true }),
+        new KeyboardEvent('keydown', { key: 'F', cancelable: true }),
       )
     })
     await settled()

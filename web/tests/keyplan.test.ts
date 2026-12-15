@@ -17,6 +17,7 @@ import {
 } from '../src/modules/annotations'
 import { PANEL_INTENT } from '../src/modules/credits'
 import { TOGGLE_INTENT as DIRECTION_INTENT } from '../src/modules/direction'
+import { TOGGLE_INTENT as FULLSCREEN_TOGGLE_INTENT } from '../src/modules/fullscreen'
 import { TOGGLE_INTENT as HELP_TOGGLE_INTENT } from '../src/modules/help'
 import { registry } from '../src/modules/registry'
 import { TOGGLE_INTENT as REGROUP_INTENT } from '../src/modules/regroup'
@@ -45,6 +46,7 @@ const CALM: Guards = {
   creditsPanel: true,
   helpEnabled: true,
   mayCorrect: true,
+  fullscreenSupported: true,
 }
 
 const guards = (over: Partial<Guards> = {}): Guards => ({ ...CALM, ...over })
@@ -528,6 +530,26 @@ describe('keyPlan, module keys', () => {
     expect(plan).toEqual({ action: { kind: 'inert' }, preventDefault: true })
   })
 
+  it('routes fullscreen toggle when supported and leaves it unclaimed when unsupported', () => {
+    expect(
+      keyPlan(
+        'f',
+        mod(FULLSCREEN_TOGGLE_INTENT),
+        guards({ fullscreenSupported: true }),
+      ),
+    ).toEqual({
+      action: { kind: 'module', intent: FULLSCREEN_TOGGLE_INTENT },
+      preventDefault: true,
+    })
+    expect(
+      keyPlan(
+        'f',
+        mod(FULLSCREEN_TOGGLE_INTENT),
+        guards({ fullscreenSupported: false }),
+      ),
+    ).toBeUndefined()
+  })
+
   /** A module registered later gets no gate here by default — it does something, and its own case says what. */
   it('routes an intent this module has never heard of', () => {
     expect(act('x', mod('future:thing'))).toEqual({
@@ -627,6 +649,11 @@ describe('keyPlan, against intentOf', () => {
     })
     expect(press('z')?.action).toEqual({ kind: 'module', intent: UNDO_INTENT })
     expect(press('Z')?.action).toEqual({ kind: 'module', intent: REDO_INTENT })
+    expect(press('f', { fullscreenSupported: true })).toEqual({
+      action: { kind: 'module', intent: FULLSCREEN_TOGGLE_INTENT },
+      preventDefault: true,
+    })
+    expect(press('f', { fullscreenSupported: false })).toBeUndefined()
   })
 
   /**

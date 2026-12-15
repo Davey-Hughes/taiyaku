@@ -259,6 +259,53 @@
   color: var(--text);
 }
 
+/* Hide enter-fullscreen on phone-layout bars so it does not crowd the title,
+   while keeping exit-fullscreen reachable when already active. */
+@media (width < 900px) or (height < 500px) {
+  .reader-fullscreen:not([aria-pressed="true"]) {
+    display: none;
+  }
+
+  @media (pointer: coarse) {
+    /* A row for the title lets Exit share the controls' row with 44 px
+       targets. The shared height keeps the panels below both rows. */
+    .reader[data-fullscreen] {
+      --reader-top-bar: 104px;
+    }
+
+    .reader[data-fullscreen] .reader-top-bar {
+      --reader-top-display: grid;
+      --reader-menu-left: 0;
+      --reader-menu-right: auto;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      grid-template-rows: repeat(2, minmax(0, 1fr));
+      row-gap: 0;
+
+      > .reader-back {
+        grid-column: span 2;
+        justify-self: start;
+      }
+
+      > .reader-title {
+        grid-column: span 4;
+      }
+
+      > .reader-layout {
+        grid-column: span 4;
+        justify-self: start;
+      }
+
+      .reader-layout-menu > button {
+        width: 100%;
+      }
+    }
+
+    .book-reader[data-fullscreen] .reader-top-bar > .reader-layout {
+      grid-column: span 2;
+    }
+  }
+}
+
 /* The book reader's editions menu (`TopBar.tsx`). The title shrinks first,
    down to its floor of 4.5rem; past that the menu's words are cut, since at
    375–390 px the bar's other buttons and the longest view's words would
@@ -314,7 +361,8 @@
 .reader-layout-menu-list {
   position: absolute;
   top: calc(100% + var(--space-1));
-  right: 0;
+  left: var(--reader-menu-left, auto);
+  right: var(--reader-menu-right, 0);
   display: flex;
   flex-direction: column;
   width: max-content;

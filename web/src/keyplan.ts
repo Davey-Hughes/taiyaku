@@ -15,6 +15,7 @@
 import type { ControlKind, Intent } from './keys'
 import { NEW_INTENT, REVIEW_INTENT } from './modules/annotations'
 import { PANEL_INTENT } from './modules/credits'
+import { TOGGLE_INTENT as FULLSCREEN_TOGGLE_INTENT } from './modules/fullscreen'
 import { TOGGLE_INTENT as HELP_TOGGLE_INTENT } from './modules/help'
 import {
   IN_INTENT as ZOOM_IN_INTENT,
@@ -90,6 +91,8 @@ export interface Guards {
   helpEnabled: boolean
   /** The account is an administrator, the only one whose correction the server takes (O58). */
   mayCorrect: boolean
+  /** Whether the browser allows entering fullscreen on `documentElement`. */
+  fullscreenSupported: boolean
 }
 
 export type KeyAction =
@@ -331,6 +334,13 @@ export function keyPlan(
     return { action: { kind: 'begin-correction' }, preventDefault: true }
   }
   if (intent.kind === 'module') {
+    // When Fullscreen API is unavailable, leave `f` unclaimed for the browser.
+    if (
+      intent.intent === FULLSCREEN_TOGGLE_INTENT &&
+      !guards.fullscreenSupported
+    ) {
+      return undefined
+    }
     return moduleKeyLive(intent.intent, guards)
       ? {
           action: { kind: 'module', intent: intent.intent },
