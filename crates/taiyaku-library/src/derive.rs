@@ -1834,6 +1834,12 @@ struct Entry {
     layout: Option<Layout>,
 }
 
+#[derive(Clone)]
+enum CandidateTitle {
+    Rule(String),
+    File(String),
+}
+
 /// A resolved entry that will become one member.
 struct Candidate {
     /// **Absolute.** A member path in a `taiyaku.json` is relative to that
@@ -1876,7 +1882,7 @@ struct Candidate {
     /// order like a chapter rather than kept as a copy ([`copy_sets`]).
     part: Option<f64>,
     /// A rule's `title` capture, or else the title the file declares.
-    title: Option<String>,
+    title: Option<CandidateTitle>,
     /// What the rules resolved for `edition.kind` on **this entry's own**
     /// path, unvalidated: `rule.set_kind` is a bare `TEXT` column while
     /// `edition.kind` is a closed set, and one edition can gather entries
@@ -1995,6 +2001,17 @@ impl Candidate {
         self.chapter.is_some() || self.place.is_some()
     }
 
+    fn epub_title(&self) -> Option<&str> {
+        match &self.title {
+            Some(CandidateTitle::File(title))
+                if self.format == taiyaku_read::Format::EpubReflow && !title.trim().is_empty() =>
+            {
+                Some(title)
+            }
+            _ => None,
+        }
+    }
+
     /// Its own path, then each of its copies'.
     fn paths(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.path).chain(self.copies.iter().map(|k| &k.path))
@@ -2013,6 +2030,8 @@ struct Placed {
     /// Not a guest's edition: a host's work is never keyed by it, and the row
     /// its file left stays with whatever its own group left behind.
     claims: HashMap<String, GroupKey>,
+    /// The ordinary numbered addresses groups occupy before any work is written.
+    volumes: HashMap<String, Vec<f64>>,
     /// Every path a range's group holds, which [`ranges_on`] reads.
     ranged: HashSet<String>,
     /// The key of every chapter entry's group by its series and address,
@@ -2023,7 +2042,12 @@ struct Placed {
 impl Placed {
     fn of(groups: &BTreeMap<GroupKey, Group>) -> Result<Self, String> {
         let mut claims = HashMap::new();
+        let mut volumes: HashMap<String, Vec<f64>> = HashMap::new();
         for (key, group) in groups {
+            if let (Some(series), Some(volume), None) = (&group.series, group.volume, group.through)
+            {
+                volumes.entry(series.clone()).or_default().push(volume);
+            }
             for (edition, candidates) in &group.editions {
                 if candidates.iter().all(|c| c.joined_by.is_none()) {
                     let doc = document(group, Some(edition));
@@ -2034,6 +2058,7 @@ impl Placed {
         Ok(Self {
             paths: groups.values().flat_map(Group::paths).cloned().collect(),
             claims,
+            volumes,
             ranged: groups
                 .values()
                 .filter(|group| group.through.is_some())
@@ -2747,7 +2772,10 @@ fn classify(
             place,
             layout: entry.layout,
             part,
-            title: resolved.title.or(entry.title),
+            title: resolved
+                .title
+                .map(CandidateTitle::Rule)
+                .or_else(|| entry.title.map(CandidateTitle::File)),
             kind: resolved.kind,
             language: resolved.language,
             copies: Vec::new(),
@@ -3340,6 +3368,7 @@ fn unchanged(
         || entry != group.entry
         || entry_address != group.entry_address
         || (group.entry && title.as_deref() != Some(doc.work.title.as_str()))
+        || stale_epub_title(conn, work_id, group, &doc.hub)?.is_some()
     {
         return Ok(None);
     }
@@ -3465,6 +3494,30 @@ fn retitled(conn: &Connection, work_id: i64, title: &str) -> Result<(), String> 
     )
     .map_err(|e| format!("retitling work {work_id}: {e}"))?;
     Ok(())
+}
+
+/// A scan can refresh an EPUB title on its own work. The document's hub can
+/// stand in for a missing hub when hashing the work, but cannot then name it.
+fn stale_epub_title<'a>(
+    conn: &Connection,
+    work_id: i64,
+    group: &'a Group,
+    hub_key: &str,
+) -> Result<Option<&'a str>, String> {
+    if group.entry || group.through.is_some() {
+        return Ok(None);
+    }
+    let Some(title) = first_hub_member(group, hub_key).epub_title() else {
+        return Ok(None);
+    };
+    let stale: bool = conn
+        .prepare_cached(
+            "SELECT sidecar_path IS NULL AND hub = ?2 AND title_derived IS NOT ?3
+               FROM work WHERE id = ?1",
+        )
+        .and_then(|mut q| q.query_row(rusqlite::params![work_id, hub_key, title], |r| r.get(0)))
+        .map_err(|e| format!("checking the scanned title of work {work_id}: {e}"))?;
+    Ok(stale.then_some(title))
 }
 
 /// The `work.volume_end` a derive leaves: the range's end, unless a person
@@ -3787,6 +3840,8 @@ fn write_work(
             && ranges_before != ranges_on(conn, work_id, placed)?)
     {
         retitled(conn, work_id, &doc.work.title)?;
+    } else if !inserted && let Some(title) = stale_epub_title(conn, work_id, group, &doc.hub)? {
+        retitled(conn, work_id, title)?;
     }
     // **Counted after the import, where `rekeyed` above had to be counted
     // before it.** The two are not the same shape: a `content_key` is
@@ -3972,11 +4027,10 @@ fn write_work(
         // A work whose range changes is titled by what it is now (copies spec
         // §2): by its range where it gains an end or its end or first volume
         // moves, by its file where the end goes; so is a row that stops being
-        // an entry, numbered by hand or not. A scan keeps a found row's title
-        // otherwise, which would name what the work no longer is. A hand title
-        // stands over the derived one, written under it as [`retitled`] writes
-        // it, and the slug stays. Each `CASE` reads the row as it was before
-        // this `UPDATE`, so only that derive retitles.
+        // an entry, numbered by hand or not. A hand title stands over the
+        // derived one, written under it as [`retitled`] writes it, and the slug
+        // stays. Each `CASE` reads the row as it was before this `UPDATE`, so
+        // only that derive retitles.
         "UPDATE work
             SET series_id  = COALESCE(series_id_hand, ?1),
                 volume     = COALESCE(volume_hand, ?2),
@@ -4986,6 +5040,9 @@ fn held_work(
     group: &Group,
     placed: &Placed,
 ) -> Result<Option<(i64, String, String)>, String> {
+    if let Some(row) = renumbered_epub(conn, series_id, group, placed)? {
+        return Ok(Some(row));
+    }
     // Every statement orders by `HELD_FIRST`, so none can differ on which of
     // two rows at one address is this group's. A volume numbers a book only
     // within its series, so in none it is no address: two `1 - …` books
@@ -5217,6 +5274,97 @@ fn held_work(
     Ok(None)
 }
 
+/// A hand number can hide a work from its file-derived address. Treat a
+/// same-path EPUB title change as an edit before probing that address, which
+/// another work may now occupy. The shortcut needs one edition with one shown
+/// member on both sides. If a group occupies the hand number, leave the row
+/// to normal matching so two groups cannot write it in turn.
+fn renumbered_epub(
+    conn: &Connection,
+    series_id: Option<i64>,
+    group: &Group,
+    placed: &Placed,
+) -> Result<Option<(i64, String, String)>, String> {
+    if group.entry || group.through.is_some() {
+        return Ok(None);
+    }
+    let mut editions = group.editions.iter();
+    let (Some((hub, candidates)), None) = (editions.next(), editions.next()) else {
+        return Ok(None);
+    };
+    let [book] = candidates.as_slice() else {
+        return Ok(None);
+    };
+    if book.joined_by.is_some() || book.is_chapter() || book.epub_title().is_none() {
+        return Ok(None);
+    }
+    let failed =
+        |e: rusqlite::Error| format!("looking up a renumbered EPUB at `{}`: {e}", book.path);
+    let old_digest: Option<String> = conn
+        .prepare_cached(
+            "SELECT held_sha256 FROM scan_entry
+              WHERE root_id = ?1 AND rel_path = ?2 AND sha256 = ?3
+                AND held_format = 'epub-reflow' AND held_sha256 IS NOT NULL
+                AND title IS NOT held_title",
+        )
+        .and_then(|mut q| {
+            q.query_row(
+                rusqlite::params![book.root_id, book.rel_path, book.sha256],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .map_err(failed)?;
+    let Some(old_digest) = old_digest else {
+        return Ok(None);
+    };
+    let old_key = crate::identity::key_over([old_digest.as_str()]);
+    let new_key = crate::identity::key_over([book.sha256.as_str()]);
+    if placed.claims.contains_key(&old_key) || crate::import::find_by_key(conn, &new_key)?.is_some()
+    {
+        return Ok(None);
+    }
+    let work: Option<(i64, f64)> = conn
+        .prepare_cached(
+            "SELECT w.id, w.volume_hand FROM work w
+               JOIN edition e ON e.work_id = w.id AND e.key = w.hub
+               JOIN member m ON m.edition_id = e.id
+              WHERE w.content_key = ?1 AND w.hub = ?2
+                AND w.series_id IS ?3 AND w.volume IS NOT ?4 AND w.volume_hand IS NOT NULL
+                AND w.sidecar_path IS NULL AND w.chapter_entry = 0 AND w.volume_end IS NULL
+                AND m.path = ?5 AND m.root_id = ?6 AND m.sha256 = ?7
+                AND NOT EXISTS (SELECT 1 FROM edition other
+                                 WHERE other.work_id = w.id AND other.id != e.id)
+                AND NOT EXISTS (SELECT 1 FROM member other
+                                 WHERE other.edition_id = e.id AND other.id != m.id)",
+        )
+        .and_then(|mut q| {
+            q.query_row(
+                rusqlite::params![
+                    old_key,
+                    hub,
+                    series_id,
+                    group.volume,
+                    book.path,
+                    book.root_id,
+                    old_digest
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+        .map_err(failed)?;
+    let Some((id, hand_volume)) = work else {
+        return Ok(None);
+    };
+    let contested = group
+        .series
+        .as_ref()
+        .and_then(|series| placed.volumes.get(series))
+        .is_some_and(|volumes| volumes.contains(&hand_volume));
+    Ok((!contested).then(|| (id, hub.clone(), old_key)))
+}
+
 /// The work a store from before copies wrote for `group`, whose hub holds
 /// one of its editions' shown files and their spares, stitched in page order
 /// as that store merged them (copies spec Checks 3: every work keeps its id).
@@ -5439,6 +5587,18 @@ fn kept_editions(conn: &Connection, work_id: i64, doc: &Sidecar) -> Result<usize
         .count())
 }
 
+fn first_hub_member<'a>(group: &'a Group, hub_key: &str) -> &'a Candidate {
+    group
+        .editions
+        .get(hub_key)
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .min_by(|a, b| taiyaku_read::natural_cmp(&a.rel_path, &b.rel_path))
+        })
+        .expect("the hub key names one of this group's own editions")
+}
+
 /// What to call this work.
 ///
 /// A rule's `title` capture, the file's own (a book's `dc:title`), or the name
@@ -5481,16 +5641,8 @@ fn title_of(group: &Group, hub_key: &str) -> String {
     if let (Some(volume), Some(through)) = (group.volume, group.through) {
         return format!("Volumes {volume}–{through}");
     }
-    let first = group
-        .editions
-        .get(hub_key)
-        .and_then(|candidates| {
-            candidates
-                .iter()
-                .min_by(|a, b| taiyaku_read::natural_cmp(&a.rel_path, &b.rel_path))
-        })
-        .expect("the hub key names one of this group's own editions");
-    if let Some(title) = &first.title {
+    let first = first_hub_member(group, hub_key);
+    if let Some(CandidateTitle::Rule(title) | CandidateTitle::File(title)) = &first.title {
         return title.clone();
     }
     let name = if first.rel_path.is_empty() {
