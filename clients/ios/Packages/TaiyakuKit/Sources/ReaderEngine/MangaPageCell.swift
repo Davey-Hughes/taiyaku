@@ -62,6 +62,9 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     /// Invoked on single tap with the normalized horizontal tap position in `0...1`.
     public var onSingleTap: ((CGFloat) -> Void)?
 
+    /// Invoked on single tap with both the normalized horizontal tap position and point in cell bounds.
+    public var onSingleTapPoint: ((_ normalizedX: CGFloat, _ locationInCell: CGPoint) -> Void)?
+
     public override init(frame: CGRect) {
         super.init(frame: frame)
         setupHierarchy()
@@ -117,6 +120,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         pendingCenterTapTask = nil
         configurationToken = UUID()
         onSingleTap = nil
+        onSingleTapPoint = nil
         resetZoom(animated: false)
         leftImageView.image = nil
         rightImageView.image = nil
@@ -340,6 +344,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
             pendingCenterTapTask?.cancel()
             pendingCenterTapTask = nil
             onSingleTap?(normalizedX)
+            onSingleTapPoint?(normalizedX, location)
             return
         }
 
@@ -351,6 +356,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
             guard !Task.isCancelled, let self else { return }
             self.pendingCenterTapTask = nil
             self.onSingleTap?(normalizedX)
+            self.onSingleTapPoint?(normalizedX, location)
         }
     }
 

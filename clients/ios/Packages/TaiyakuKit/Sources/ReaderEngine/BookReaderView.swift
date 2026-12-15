@@ -64,10 +64,13 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
     let editions: [Edition]
     let activeEditionKey: String
     let initialLocator: BookLocator?
+    let isActiveSession: Bool
     let preferences: BookReaderPreferences
     let bridge: BookReaderBridge
     let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     let onSearchHighlightCleared: (@MainActor () -> Void)?
+    let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
+    let onFirstContentReady: (@MainActor () -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -84,6 +87,7 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
         )
         context.coordinator.lastArchiveFileURL = archive.fileURL
         context.coordinator.lastEditionKey = activeEditionKey
+        controller.isActiveSession = isActiveSession
 
         bridge.controller = controller
         bridge.update(from: controller.currentSnapshot)
@@ -99,13 +103,18 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
         }
         controller.onProgressChange = onProgressChange
         controller.onSearchHighlightCleared = onSearchHighlightCleared
+        controller.onReachVolumeBoundary = onReachVolumeBoundary
+        controller.onFirstContentReady = onFirstContentReady
 
         return controller
     }
 
     func updateUIViewController(_ uiViewController: BookReaderViewController, context: Context) {
+        uiViewController.isActiveSession = isActiveSession
         uiViewController.onProgressChange = onProgressChange
         uiViewController.onSearchHighlightCleared = onSearchHighlightCleared
+        uiViewController.onReachVolumeBoundary = onReachVolumeBoundary
+        uiViewController.onFirstContentReady = onFirstContentReady
         uiViewController.applyPreferences(preferences)
 
         if context.coordinator.lastArchiveFileURL != archive.fileURL
@@ -135,9 +144,16 @@ public struct BookReaderView: View {
     private let editions: [Edition]
     private let activeEditionKey: String
     private let initialLocator: BookLocator?
+    private let isActiveSession: Bool
+    private let currentVolumeShortLabel: String
+    private let nextVolumeHint: NextVolumeHint?
+    private let previousVolumeHint: NextVolumeHint?
     private let onProgressChange: (@MainActor (ReadingProgress) -> Void)?
     private let onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)?
     private let onSelectEdition: (@MainActor (Edition) -> Void)?
+    private let onAdvanceToNextVolume: (@MainActor () -> Void)?
+    private let onRetreatToPreviousVolume: (@MainActor () -> Void)?
+    private let onFirstContentReady: (@MainActor () -> Void)?
     private let onDismiss: (@MainActor () -> Void)?
 
     @Environment(\.dismiss) private var dismiss
@@ -147,6 +163,9 @@ public struct BookReaderView: View {
     @State private var bridge: BookReaderBridge
     @State private var preferences: BookReaderPreferences
     @State private var searchController: BookSearchController
+    @State private var endOfVolume = EndOfVolumeCoordinator()
+    @State private var topHUDHeight: CGFloat = 56
+    @State private var bottomHUDHeight: CGFloat = 108
     @State private var showAppearanceSheet = false
     @State private var showTOCSheet = false
     @State private var showEditionSheet = false
@@ -159,7 +178,39 @@ public struct BookReaderView: View {
     }
 
     private var showSearchStepperPill: Bool {
-        !bridge.showHUD && !showSearchPanel && !showAppearanceSheet && searchController.hasActiveHighlight
+        !bridge.showHUD
+            && !showSearchPanel
+            && !showAppearanceSheet
+            && !endOfVolume.isVisible
+            && searchController.hasActiveHighlight
+    }
+
+    private var resolvedCurrentShortLabel: String {
+        let explicit = currentVolumeShortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return explicit
+        }
+        if let hintLabel = nextVolumeHint?.currentShortLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hintLabel.isEmpty
+        {
+            return hintLabel
+        }
+        if let hintLabel = previousVolumeHint?.currentShortLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hintLabel.isEmpty
+        {
+            return hintLabel
+        }
+        if let number = volume.volumeNumber, number.isFinite, number > 0 {
+            if number.truncatingRemainder(dividingBy: 1) == 0, number < Double(Int.max) {
+                return "Vol. \(Int(number))"
+            }
+            return "Vol. \(number)"
+        }
+        let title = volume.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty {
+            return title
+        }
+        return archive.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public init(
@@ -168,10 +219,17 @@ public struct BookReaderView: View {
         editions: [Edition],
         activeEditionKey: String,
         initialLocator: BookLocator? = nil,
+        isActiveSession: Bool = true,
         initialPreferences: BookReaderPreferences = .default,
+        currentVolumeShortLabel: String = "",
+        nextVolumeHint: NextVolumeHint? = nil,
+        previousVolumeHint: NextVolumeHint? = nil,
         onProgressChange: (@MainActor (ReadingProgress) -> Void)? = nil,
         onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)? = nil,
         onSelectEdition: (@MainActor (Edition) -> Void)? = nil,
+        onAdvanceToNextVolume: (@MainActor () -> Void)? = nil,
+        onRetreatToPreviousVolume: (@MainActor () -> Void)? = nil,
+        onFirstContentReady: (@MainActor () -> Void)? = nil,
         onDismiss: (@MainActor () -> Void)? = nil
     ) {
         self.volume = volume
@@ -179,9 +237,16 @@ public struct BookReaderView: View {
         self.editions = editions
         self.activeEditionKey = activeEditionKey
         self.initialLocator = initialLocator
+        self.isActiveSession = isActiveSession
+        self.currentVolumeShortLabel = currentVolumeShortLabel
+        self.nextVolumeHint = nextVolumeHint
+        self.previousVolumeHint = previousVolumeHint
         self.onProgressChange = onProgressChange
         self.onPreferencesChange = onPreferencesChange
         self.onSelectEdition = onSelectEdition
+        self.onAdvanceToNextVolume = onAdvanceToNextVolume
+        self.onRetreatToPreviousVolume = onRetreatToPreviousVolume
+        self.onFirstContentReady = onFirstContentReady
         self.onDismiss = onDismiss
 
         let activeEdition = editions.first(where: { $0.key == activeEditionKey })
@@ -252,13 +317,22 @@ public struct BookReaderView: View {
         }
         .onChange(of: archive.fileURL) { _, _ in
             searchController.updateArchive(archive)
+            endOfVolume.disarm()
         }
         .onChange(of: activeEditionKey) { _, _ in
             searchController.updateArchive(archive)
             searchController.clearActiveMatch()
             bridge.controller?.clearSearchHighlight()
+            endOfVolume.disarm()
+        }
+        .onChange(of: nextVolumeHint) { _, _ in
+            endOfVolume.disarm()
+        }
+        .onChange(of: previousVolumeHint) { _, _ in
+            endOfVolume.disarm()
         }
         .onChange(of: bridge.snapshot.chapterIndex) { _, newChapterIndex in
+            endOfVolume.disarm()
             if let activeIndex = searchController.activeMatchIndex,
                let results = searchController.results,
                results.allLocators.indices.contains(activeIndex),
@@ -267,12 +341,33 @@ public struct BookReaderView: View {
                 searchController.clearActiveMatch()
             }
         }
+        .onChange(of: bridge.snapshot.pageInChapter) { _, _ in
+            endOfVolume.disarm()
+        }
+        .onChange(of: bridge.snapshot.chapterProgress) { oldProgress, newProgress in
+            if preferences.layoutMode == .scroll {
+                switch endOfVolume.bannerState.boundaryDirection {
+                case .next where newProgress < oldProgress - 0.02:
+                    endOfVolume.disarm()
+                case .previous where newProgress > oldProgress + 0.02:
+                    endOfVolume.disarm()
+                default:
+                    break
+                }
+            }
+        }
+        .onChange(of: preferences.layoutMode) { _, _ in
+            endOfVolume.disarm()
+        }
         .onChange(of: searchController.hasActiveHighlight) { wasActive, isActive in
             if wasActive && !isActive {
                 bridge.controller?.clearSearchHighlight()
             }
         }
         .onChange(of: showSearchPanel) { wasOpen, isOpen in
+            if isOpen {
+                endOfVolume.disarm()
+            }
             if wasOpen && !isOpen {
                 shouldFocusSearchOnOpen = false
                 if searchController.isSearching {
@@ -285,7 +380,23 @@ public struct BookReaderView: View {
                 }
             }
         }
+        .onChange(of: showTOCSheet) { _, isOpen in
+            if isOpen {
+                endOfVolume.disarm()
+            }
+        }
+        .onChange(of: showAppearanceSheet) { _, isOpen in
+            if isOpen {
+                endOfVolume.disarm()
+            }
+        }
+        .onChange(of: showEditionSheet) { _, isOpen in
+            if isOpen {
+                endOfVolume.disarm()
+            }
+        }
         .onDisappear {
+            endOfVolume.disarm()
             searchController.cancelInFlightSearch()
         }
         .sheet(isPresented: Binding(
@@ -349,7 +460,7 @@ public struct BookReaderView: View {
 
     private var readerStage: some View {
         let isPadLayout = horizontalSizeClass == .regular && verticalSizeClass == .regular
-        let stepperBottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
+        let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
         let activeSearchController = searchController
 
         return ZStack {
@@ -359,17 +470,42 @@ public struct BookReaderView: View {
                 editions: editions,
                 activeEditionKey: activeEditionKey,
                 initialLocator: initialLocator,
+                isActiveSession: isActiveSession,
                 preferences: preferences,
                 bridge: bridge,
                 onProgressChange: onProgressChange,
                 onSearchHighlightCleared: { [weak activeSearchController] in
                     activeSearchController?.clearActiveMatch()
-                }
+                },
+                onReachVolumeBoundary: { direction, anchor, interaction in
+                    guard !showTOCSheet,
+                          !showEditionSheet,
+                          !(!usesSidePanel && (showSearchPanel || showAppearanceSheet))
+                    else {
+                        return
+                    }
+                    let targetHint = direction == .next ? nextVolumeHint : previousVolumeHint
+                    endOfVolume.handleBoundaryAttempt(
+                        direction: direction,
+                        targetVolume: targetHint,
+                        currentShortLabel: resolvedCurrentShortLabel,
+                        anchor: anchor,
+                        interaction: interaction
+                    ) { confirmedDirection, _ in
+                        switch confirmedDirection {
+                        case .next:
+                            onAdvanceToNextVolume?()
+                        case .previous:
+                            onRetreatToPreviousVolume?()
+                        }
+                    }
+                },
+                onFirstContentReady: onFirstContentReady
             )
             .ignoresSafeArea()
 
             // Minimal always-visible reading footer (sits cleanly inside reserved bottom margin).
-            if !bridge.showHUD && !showSearchStepperPill {
+            if !bridge.showHUD && !showSearchStepperPill && !endOfVolume.isVisible {
                 VStack {
                     Spacer()
                     minimalFooter
@@ -381,8 +517,26 @@ public struct BookReaderView: View {
             if bridge.showHUD {
                 VStack(spacing: 0) {
                     topHUD
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onAppear { topHUDHeight = proxy.size.height }
+                                    .onChange(of: proxy.size.height) { _, newHeight in
+                                        topHUDHeight = newHeight
+                                    }
+                            }
+                        }
                     Spacer()
                     bottomHUD
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onAppear { bottomHUDHeight = proxy.size.height }
+                                    .onChange(of: proxy.size.height) { _, newHeight in
+                                        bottomHUDHeight = newHeight
+                                    }
+                            }
+                        }
                 }
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
@@ -417,10 +571,28 @@ public struct BookReaderView: View {
                         }
                     )
                     .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
-                    .padding(.bottom, stepperBottomFloat)
+                    .padding(.bottom, bottomFloat)
                 }
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            VolumeBoundaryBannerOverlay(
+                state: endOfVolume.bannerState,
+                anchor: endOfVolume.displayAnchor,
+                showHUD: bridge.showHUD,
+                topHUDHeight: topHUDHeight,
+                bottomHUDHeight: bottomHUDHeight,
+                bottomFloatMargin: bottomFloat
+            ) {
+                endOfVolume.confirmArmedTransition { confirmedDirection, _ in
+                    switch confirmedDirection {
+                    case .next:
+                        onAdvanceToNextVolume?()
+                    case .previous:
+                        onRetreatToPreviousVolume?()
+                    }
+                }
             }
 
             // Ephemeral toast notice (start/end of book, etc.).
@@ -511,21 +683,23 @@ public struct BookReaderView: View {
 
     private var keyboardShortcutButtons: some View {
         Group {
-            Button("Search Book") {
-                openSearchPanel(focusSearchField: true)
-            }
-            .keyboardShortcut("f", modifiers: .command)
-
-            if let results = searchController.results, !results.allLocators.isEmpty {
-                Button("Next Search Match") {
-                    stepSearchMatch(delta: 1)
+            if isActiveSession {
+                Button("Search Book") {
+                    openSearchPanel(focusSearchField: true)
                 }
-                .keyboardShortcut("g", modifiers: .command)
+                .keyboardShortcut("f", modifiers: .command)
 
-                Button("Previous Search Match") {
-                    stepSearchMatch(delta: -1)
+                if let results = searchController.results, !results.allLocators.isEmpty {
+                    Button("Next Search Match") {
+                        stepSearchMatch(delta: 1)
+                    }
+                    .keyboardShortcut("g", modifiers: .command)
+
+                    Button("Previous Search Match") {
+                        stepSearchMatch(delta: -1)
+                    }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
                 }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
             }
         }
         .frame(width: 0, height: 0)
@@ -569,6 +743,7 @@ public struct BookReaderView: View {
         dismissCompactSheet: Bool
     ) {
         guard let jump else { return }
+        endOfVolume.disarm()
         bridge.controller?.navigateToSearchLocator(
             jump.locator,
             query: jump.query,
